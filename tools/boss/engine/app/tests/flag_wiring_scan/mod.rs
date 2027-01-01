@@ -2,8 +2,47 @@
 //! test fixtures, comments, or documentation as if they were call sites.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use syn::visit::{self, Visit};
+
+macro_rules! phase {
+    ($name:literal, $($arg:tt)*) => {{
+        eprintln!("[flag_wiring_scan] phase={} {}", $name, format_args!($($arg)*));
+    }};
+}
+
+fn scan_fingerprint(scan: &Scan) -> u64 {
+    let declarations: BTreeMap<&str, usize> = scan
+        .declarations
+        .iter()
+        .map(|(source, count)| {
+            (
+                source
+                    .rsplit_once("tools/boss/")
+                    .map_or(source.as_str(), |(_, suffix)| suffix),
+                *count,
+            )
+        })
+        .collect();
+    let lookups: BTreeSet<(&str, &str)> = scan
+        .lookups
+        .iter()
+        .map(|(source, name)| {
+            (
+                source
+                    .rsplit_once("tools/boss/")
+                    .map_or(source.as_str(), |(_, suffix)| suffix),
+                name.as_str(),
+            )
+        })
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    declarations.hash(&mut hasher);
+    lookups.hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Default, Debug)]
 pub struct Scan {
@@ -18,6 +57,15 @@ struct Bindings {
     settings_receivers: BTreeSet<Receiver>,
     flag_receivers: BTreeSet<Receiver>,
     calls: Vec<(String, Option<Receiver>, syn::Expr)>,
+}
+
+#[derive(Default)]
+struct FileScan {
+    scan: Scan,
+    bindings: Bindings,
+    item_constants: BTreeMap<(String, String), BTreeSet<String>>,
+    children: Vec<PathBuf>,
+    in_macro_tokens: bool,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -40,17 +88,56 @@ fn contains_type(ty: &syn::Type, name: &str) -> bool {
 }
 
 pub fn sources(root: &Path) -> BTreeMap<PathBuf, String> {
-    let mut result = BTreeMap::new();
-    for entry in std::fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            result.extend(sources(&path));
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let source = std::fs::read_to_string(&path).unwrap();
-            result.insert(path, source);
+    fn read_all(root: &Path, result: &mut BTreeMap<PathBuf, String>) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_all(&path, result);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                result.insert(path, source);
+            }
         }
     }
+
+    let started = Instant::now();
+    let mut result = BTreeMap::new();
+    read_all(root, &mut result);
+    phase!(
+        "sources",
+        "files={} bytes={} elapsed_ms={:.1}",
+        result.len(),
+        result.values().map(String::len).sum::<usize>(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     result
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn contains_keyword(source: &str, keyword: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find(keyword) {
+        let start = offset + found;
+        let end = start + keyword.len();
+        let starts_token = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let ends_token = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if starts_token && ends_token {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn may_affect_scan(source: &str) -> bool {
+    contains_keyword(source, "mod")
+        || contains_keyword(source, "const")
+        || source.contains("is_enabled")
+        || source.contains("declare_flags")
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
@@ -78,9 +165,7 @@ fn test_only(attrs: &[syn::Attribute]) -> bool {
 struct Visitor<'a> {
     source: &'a Path,
     module_dir: PathBuf,
-    scan: &'a mut Scan,
-    bindings: &'a mut Bindings,
-    children: Vec<PathBuf>,
+    file: &'a mut FileScan,
 }
 
 impl<'ast> Visit<'ast> for Visitor<'_> {
@@ -124,10 +209,13 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 None
             });
             if let Some(path) = explicit {
-                self.children.push(self.source.parent().unwrap().join(path));
+                self.file.children.push(self.source.parent().unwrap().join(path));
             } else {
-                self.children.push(self.module_dir.join(format!("{}.rs", item.ident)));
-                self.children
+                self.file
+                    .children
+                    .push(self.module_dir.join(format!("{}.rs", item.ident)));
+                self.file
+                    .children
                     .push(self.module_dir.join(item.ident.to_string()).join("mod.rs"));
             }
         }
@@ -141,6 +229,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .is_some_and(|segment| segment.ident == "declare_flags")
         {
             *self
+                .file
                 .scan
                 .declarations
                 .entry(self.source.to_string_lossy().into_owned())
@@ -148,31 +237,39 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             return;
         }
         let tokens = node.tokens.to_string();
-        if visit_macro_tokens(self, &tokens) {
+        let was_in_macro_tokens = self.file.in_macro_tokens;
+        self.file.in_macro_tokens = true;
+        let handled = visit_macro_tokens(self, &tokens);
+        self.file.in_macro_tokens = was_in_macro_tokens;
+        if handled {
             return;
         }
-        record_is_enabled_from_token_text(self.bindings, self.source, &tokens);
+        record_is_enabled_from_token_text(&mut self.file.bindings, self.source, &tokens);
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
+        record_str_const(self.file, self.source, &item.ident.to_string(), &item.expr);
         visit::visit_item_const(self, item);
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
+        record_str_const(self.file, self.source, &item.ident.to_string(), &item.expr);
         visit::visit_impl_item_const(self, item);
     }
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
         if let Some(name) = &field.ident {
             if contains_type(&field.ty, "SettingsStore") {
-                self.bindings
+                self.file
+                    .bindings
                     .settings_receivers
                     .insert(Receiver::Field(name.to_string()));
             }
             if contains_type(&field.ty, "FeatureFlagsStore") {
-                self.bindings.flag_receivers.insert(Receiver::Field(name.to_string()));
+                self.file
+                    .bindings
+                    .flag_receivers
+                    .insert(Receiver::Field(name.to_string()));
             }
         }
         visit::visit_field(self, field);
@@ -201,9 +298,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         {
             let receiver = Receiver::Local(self.source.to_string_lossy().into_owned(), name.ident.to_string());
             if constructs(&init.expr, "SettingsStore") {
-                self.bindings.settings_receivers.insert(receiver);
+                self.file.bindings.settings_receivers.insert(receiver);
             } else if constructs(&init.expr, "FeatureFlagsStore") {
-                self.bindings.flag_receivers.insert(receiver);
+                self.file.bindings.flag_receivers.insert(receiver);
             }
         }
         visit::visit_local(self, local);
@@ -213,9 +310,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         if let syn::Pat::Ident(name) = &*pat.pat {
             let receiver = Receiver::Local(self.source.to_string_lossy().into_owned(), name.ident.to_string());
             if contains_type(&pat.ty, "SettingsStore") {
-                self.bindings.settings_receivers.insert(receiver);
+                self.file.bindings.settings_receivers.insert(receiver);
             } else if contains_type(&pat.ty, "FeatureFlagsStore") {
-                self.bindings.flag_receivers.insert(receiver);
+                self.file.bindings.flag_receivers.insert(receiver);
             }
         }
         visit::visit_pat_type(self, pat);
@@ -225,21 +322,25 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         if node.method == "is_enabled"
             && let Some(argument) = node.args.first()
         {
-            record_is_enabled_call(self.bindings, self.source, &node.receiver, argument);
+            record_is_enabled_call(&mut self.file.bindings, self.source, &node.receiver, argument);
         }
         visit::visit_expr_method_call(self, node);
     }
 }
 
-fn record_str_const(bindings: &mut Bindings, source: &Path, ident: &str, expr: &syn::Expr) {
+fn record_str_const(file: &mut FileScan, source: &Path, ident: &str, expr: &syn::Expr) {
     if let syn::Expr::Lit(lit) = expr
         && let syn::Lit::Str(value) = &lit.lit
     {
-        bindings
+        let key = (source.to_string_lossy().into_owned(), ident.to_string());
+        file.bindings
             .constants
-            .entry((source.to_string_lossy().into_owned(), ident.to_string()))
+            .entry(key.clone())
             .or_default()
             .insert(value.value());
+        if !file.in_macro_tokens {
+            file.item_constants.entry(key).or_default().insert(value.value());
+        }
     }
 }
 
@@ -345,41 +446,6 @@ fn first_paren_arg(rest: &str) -> Option<&str> {
     None
 }
 
-struct ConstantVisitor<'a> {
-    source: &'a Path,
-    bindings: &'a mut Bindings,
-}
-
-impl<'ast> Visit<'ast> for ConstantVisitor<'_> {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        let attrs = match item {
-            syn::Item::Mod(i) => &i.attrs,
-            syn::Item::Fn(i) => &i.attrs,
-            syn::Item::Impl(i) => &i.attrs,
-            syn::Item::Const(i) => &i.attrs,
-            syn::Item::Static(i) => &i.attrs,
-            syn::Item::Macro(i) => &i.attrs,
-            _ => {
-                visit::visit_item(self, item);
-                return;
-            }
-        };
-        if !test_only(attrs) {
-            visit::visit_item(self, item);
-        }
-    }
-
-    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
-        visit::visit_item_const(self, item);
-    }
-
-    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        record_str_const(self.bindings, self.source, &item.ident.to_string(), &item.expr);
-        visit::visit_impl_item_const(self, item);
-    }
-}
-
 fn crate_root(path: &str) -> &str {
     path.rsplit_once("/src/").map(|(root, _)| root).unwrap_or(path)
 }
@@ -463,6 +529,62 @@ fn resolve_constant_values(
 }
 
 pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
+    let started = Instant::now();
+
+    let parse_started = Instant::now();
+    let mut files: BTreeMap<PathBuf, FileScan> = BTreeMap::new();
+    let mut skipped_test_files = 0;
+    let mut skipped_prefilter_files = 0;
+    for (path, source) in sources {
+        if !may_affect_scan(source) {
+            skipped_prefilter_files += 1;
+            continue;
+        }
+        let file = syn::parse_file(source).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        if test_only(&file.attrs) {
+            skipped_test_files += 1;
+            continue;
+        }
+        let parent = path.parent().unwrap();
+        let module_dir = if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("lib.rs" | "main.rs" | "mod.rs")
+        ) {
+            parent.to_path_buf()
+        } else {
+            parent.join(path.file_stem().unwrap())
+        };
+        let mut file_scan = FileScan::default();
+        let mut visitor = Visitor {
+            source: path,
+            module_dir,
+            file: &mut file_scan,
+        };
+        visitor.visit_file(&file);
+        files.insert(path.clone(), file_scan);
+    }
+    let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+    phase!(
+        "parse",
+        "parsed_files={} skipped_prefilter_files={} skipped_test_files={} constants={} elapsed_ms={:.1}",
+        files.len(),
+        skipped_prefilter_files,
+        skipped_test_files,
+        files.values().map(|file| file.item_constants.len()).sum::<usize>(),
+        parse_ms
+    );
+
+    let bindings_started = Instant::now();
+    let mut bindings = Bindings::default();
+    for file in files.values() {
+        for (key, values) in &file.item_constants {
+            bindings
+                .constants
+                .entry(key.clone())
+                .or_default()
+                .extend(values.iter().cloned());
+        }
+    }
     let mut pending: Vec<_> = sources
         .keys()
         .filter(|path| {
@@ -475,49 +597,37 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         .collect();
     let mut visited = BTreeSet::new();
     let mut scan = Scan::default();
-    let mut bindings = Bindings::default();
-    for (path, source) in sources {
-        let file = syn::parse_file(source).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        if test_only(&file.attrs) {
-            continue;
-        }
-        let mut visitor = ConstantVisitor {
-            source: path,
-            bindings: &mut bindings,
-        };
-        visitor.visit_file(&file);
-    }
     while let Some(path) = pending.pop() {
         if !visited.insert(path.clone()) {
             continue;
         }
-        let Some(source) = sources.get(&path) else {
+        let Some(file) = files.get_mut(&path) else {
             continue;
         };
-        let file = syn::parse_file(source).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        if test_only(&file.attrs) {
-            continue;
-        }
-        let parent = path.parent().unwrap();
-        let module_dir = if matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("lib.rs" | "main.rs" | "mod.rs")
-        ) {
-            parent.to_path_buf()
-        } else {
-            parent.join(path.file_stem().unwrap())
-        };
-        let mut visitor = Visitor {
-            source: &path,
-            module_dir,
-            scan: &mut scan,
-            bindings: &mut bindings,
-            children: vec![],
-        };
-        visitor.visit_file(&file);
-        pending.extend(visitor.children);
+        bindings.constants.append(&mut file.bindings.constants);
+        scan.declarations.append(&mut file.scan.declarations);
+        bindings
+            .settings_receivers
+            .append(&mut file.bindings.settings_receivers);
+        bindings.flag_receivers.append(&mut file.bindings.flag_receivers);
+        bindings.calls.append(&mut file.bindings.calls);
+        pending.extend(std::mem::take(&mut file.children));
     }
+    let bindings_ms = bindings_started.elapsed().as_secs_f64() * 1000.0;
+    phase!(
+        "bindings",
+        "visited_files={} production_files={} declarations={} calls={} constants={} elapsed_ms={:.1}",
+        visited.len(),
+        files.len(),
+        scan.declarations.len(),
+        bindings.calls.len(),
+        bindings.constants.len(),
+        bindings_ms
+    );
+    let resolve_started = Instant::now();
+    let mut call_count = 0;
     for (source, receiver, argument) in bindings.calls {
+        call_count += 1;
         // SettingsStore has an unrelated method with the same name. Resolve
         // its declared field type, rather than exempting any setting keys.
         if receiver.is_some_and(|field| {
@@ -545,12 +655,43 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
             _ => {}
         }
     }
+    let calls_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
+    phase!(
+        "calls",
+        "calls={} references={} elapsed_ms={:.1}",
+        call_count,
+        bindings.references.len(),
+        calls_ms
+    );
+    let references_started = Instant::now();
+    let reference_count = bindings.references.len();
     for (source, symbol) in bindings.references {
         let values =
             resolve_constant_values(&source, &symbol, &bindings.constants).unwrap_or_else(|error| panic!("{error}"));
         scan.lookups
             .extend(values.into_iter().map(|value| (source.clone(), value)));
     }
+    let references_ms = references_started.elapsed().as_secs_f64() * 1000.0;
+    phase!(
+        "references",
+        "references={} lookups={} elapsed_ms={:.1}",
+        reference_count,
+        scan.lookups.len(),
+        references_ms
+    );
+    phase!(
+        "total",
+        "files={} declarations={} lookups={} fingerprint={:016x} parse_ms={:.1} bindings_ms={:.1} calls_ms={:.1} references_ms={:.1} elapsed_ms={:.1}",
+        sources.len(),
+        scan.declarations.len(),
+        scan.lookups.len(),
+        scan_fingerprint(&scan),
+        parse_ms,
+        bindings_ms,
+        calls_ms,
+        references_ms,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
     scan
 }
 
@@ -661,6 +802,44 @@ fn scanner_skips_settings_store_inside_macros_and_records_flag_lookups() {
             ("src/lib.rs".into(), "macro_flag".into()),
             ("src/lib.rs".into(), "json_flag".into()),
         ])
+    );
+}
+
+#[test]
+fn prefilter_only_skips_files_that_cannot_contribute() {
+    assert!(may_affect_scan("pub const FLAG: &str = \"value\";"));
+    assert!(may_affect_scan("mod child;"));
+    assert!(may_affect_scan("fn read() { flags.is_enabled(FLAG); }"));
+    assert!(may_affect_scan("boss_feature_flags::declare_flags! {}"));
+    assert!(!may_affect_scan("pub use crate::flags::FLAG;"));
+    assert!(!may_affect_scan("fn helper() { /* constants stay elsewhere */ }"));
+}
+
+#[test]
+fn scanner_prefilter_keeps_constants_used_through_imports_and_reexports() {
+    let inputs = BTreeMap::from([
+        (
+            PathBuf::from("engine/example/src/lib.rs"),
+            r#"
+            mod flags;
+            use crate::constants::FLAG;
+            fn production() { flags.is_enabled(FLAG); }
+        "#
+            .into(),
+        ),
+        (
+            PathBuf::from("engine/example/src/flags.rs"),
+            "pub use crate::constants::FLAG;".into(),
+        ),
+        (
+            PathBuf::from("engine/example/src/constants.rs"),
+            r#"pub const FLAG: &str = "reexported_flag";"#.into(),
+        ),
+    ]);
+    let found = scan(&inputs);
+    assert_eq!(
+        found.lookups,
+        BTreeSet::from([("engine/example/src/lib.rs".into(), "reexported_flag".into())])
     );
 }
 

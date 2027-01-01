@@ -505,6 +505,11 @@ crate.annotation(
     patches = ["//third_party/patches:wit-parser-0.244.0-sorted-sources.patch"],
     repositories = ["mono_crates_rs"],
 )
+crate.annotation(
+    crate = "syn",
+    repositories = ["mono_crates_rs"],
+    rustc_flags = ["-Copt-level=3"],
+)
 crate.from_cargo(
     name = "mono_crates_rs",
     cargo_lock = "//:Cargo.lock",
