@@ -78,9 +78,8 @@ async fn conflict_auto_resolved_by_rung1_rebase_without_spawning_worker() {
     );
 }
 
-/// Without a `CubeClient` (rung 1 disabled / flag off), detection preserves the
-/// pre-ladder worker path exactly: a revision is spawned and the parent stays
-/// in Review with an in-flight attempt.
+/// Without a `CubeClient`, detection takes the worker-only path: a revision is
+/// spawned and the parent stays in Review with an in-flight attempt.
 #[tokio::test]
 async fn conflict_without_cube_client_spawns_worker_as_before() {
     let dir = tempdir().unwrap();

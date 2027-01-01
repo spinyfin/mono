@@ -213,9 +213,7 @@ fn repeated_declared_blocker_holds(work_db: &WorkDb, candidate: &PendingMergeChe
 /// first attempts the engine-direct mechanical rebase (rung 1) before spawning
 /// a worker — see [`crate::conflict_ladder`]. A clean rebase resolves and
 /// pushes the PR with no agent; the harness retires the attempt and this
-/// returns early. `None` (passed whenever the
-/// `conflict_ladder_mechanical_rebase` flag, enabled by default, has been set
-/// to `false`) takes the worker-only path.
+/// returns early. `None` (missing cube client) takes the worker-only path.
 pub async fn on_conflict_detected(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -565,9 +563,8 @@ pub(crate) async fn rebase_for_merge(
 /// the merge poller's detection task is what blinded merge/conflict
 /// detection for tens of minutes at a time (see [`crate::conflict_remediation`]).
 pub enum ConflictRemediationMode<'a> {
-    /// The ladder is off (no cube client / feature flag disabled): spawn the
-    /// worker revision directly, i.e. straight to rung 3. Pre-ladder
-    /// behaviour, preserved exactly.
+    /// The ladder is off (no cube client): spawn the worker revision
+    /// directly, i.e. straight to rung 3.
     Disabled,
     /// The mechanical ladder is off, but failed workspaces still recover.
     WorkerOnly(&'a ConflictRemediationQueue),
@@ -1489,8 +1486,7 @@ pub async fn on_conflict_detected_with(
             // the conflict is resolved and pushed with no agent; the harness
             // retires this attempt and clears the parent back to Review, so we
             // return without ever spawning a worker. `cube_client` is `Some`
-            // only when the mechanical-rebase flag is enabled (gated at the
-            // sweep call site); `None` preserves the pre-ladder worker path.
+            // when the host supplied one; `None` takes the worker-only path.
             //
             // A `FellThrough` residue that is bounded (`rung2_eligible`) means
             // the residual conflict is a small, focused fix rather than a
@@ -1632,10 +1628,9 @@ pub async fn on_conflict_detected_with(
                     conflict_ladder::LadderOutcome::WorkspacePreparationFailed => return true,
                 }
             } else {
-                // No cube client → the mechanical-rebase flag was set to false, so the
-                // escalation ladder (rungs 0/1, including the deterministic
-                // lockfile resolver) is not attempted this dispatch at all.
-                // This used to be a debug-only line, invisible in the
+                // No cube client, so the escalation ladder (rungs 0/1, including
+                // the deterministic lockfile resolver) is not attempted this
+                // dispatch. This used to be a debug-only line, invisible in the
                 // production trace and therefore unfalsifiable from the
                 // outside (spinyfin/mono#2032): promote to INFO
                 // with the canonical routing-verdict line so "why no rung
@@ -1651,14 +1646,14 @@ pub async fn on_conflict_detected_with(
                     a,
                     "engine_rebase",
                     "skipped",
-                    "conflict_ladder_mechanical_rebase feature flag is off; no cube client",
+                    "no cube client; mechanical rungs not attempted",
                 );
                 conflict_ladder::log_routing_verdict(
                     &candidate.work_item_id,
                     stored_pr_number(&candidate.pr_url).map(|n| n as u64),
                     &[],
                     "skip",
-                    "conflict_ladder_mechanical_rebase feature flag is off; ladder (rungs 0/1) never attempted",
+                    "no cube client; ladder (rungs 0/1) never attempted",
                 );
             }
             // Fresh attempt — try to spawn a revision, unless the ladder

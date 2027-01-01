@@ -158,7 +158,9 @@ pub struct UnparkEnv {
     pub work_db: Arc<WorkDb>,
     pub probe: Arc<dyn MergeProbe>,
     pub publisher: Arc<dyn ExecutionPublisher>,
-    pub cube_client: Arc<dyn CubeClient>,
+    /// Cube client used for mechanical conflict repair. Production always
+    /// supplies one. Tests that omit it take the missing-client worker path.
+    pub cube_client: Option<Arc<dyn CubeClient>>,
     pub completion: Arc<dyn CompletionRequests>,
     /// The merge poller's host, shared with the poller itself so conflict
     /// remediation started here goes through the same bounded queue and
@@ -502,7 +504,7 @@ async fn pr_steps(env: &UnparkEnv, task: &Task, github: GithubAccess, outcome: &
         &env.work_db,
         env.probe.as_ref(),
         env.publisher.as_ref(),
-        Some(env.cube_client.as_ref()),
+        env.cube_client.as_deref(),
         Some(env.completion.as_ref()),
         Some(env.host.as_ref()),
         pr_url,

@@ -1536,28 +1536,26 @@ async fn sweep_one_inner(
                     // known-open; feed that observation to the gate via a
                     // static checker rather than a redundant `gh pr view`.
                     //
-                    // Escalation ladder: enabled while the
-                    // `conflict_ladder_mechanical_rebase` flag is on (its
-                    // default). Set to false (or no completion handler) →
-                    // `Disabled` takes the worker-only path.
+                    // Escalation ladder: always enabled for a freshly observed
+                    // conflict. The host still takes the worker-only path when
+                    // the cube client is missing, and recovery re-arm uses
+                    // `ConflictResponse::WORKER_ONLY`.
                     //
-                    // When it IS on, the ladder must never be awaited here.
-                    // This function is the detection path: `run_one_pass`
-                    // awaits it one candidate at a time on the poller's single
-                    // task, so a rung-1 rebase awaited inline (cube lease +
-                    // real rebase + push-gate, observed at 1.5–8.75 minutes
-                    // per PR) stops every other PR's merge/conflict state from
-                    // being observed for that entire window — the 32-minute
+                    // The ladder must never be awaited here. This function is
+                    // the detection path: `run_one_pass` awaits it one
+                    // candidate at a time on the poller's single task, so a
+                    // rung-1 rebase awaited inline (cube lease + real rebase +
+                    // push-gate, observed at 1.5–8.75 minutes per PR) stops
+                    // every other PR's merge/conflict state from being
+                    // observed for that entire window — the 32-minute
                     // detection blackout `e64dda13b` (#1968) introduced.
                     // `Deferred` hands the ladder to the bounded background
                     // remediator and returns immediately.
                     //
                     // Which remediator runs (the host's bounded background
                     // queue, an inline ladder, or none) is the host's call;
-                    // the sweep supplies only the flag and the cube client.
-                    let ladder_enabled = completion_handler
-                        .map(|h| h.mechanical_rebase_enabled())
-                        .unwrap_or(false);
+                    // the sweep supplies the cube client when it has one.
+                    let ladder_enabled = true;
                     if parked_for_action() {
                         tracing::debug!(
                             work_item_id = %candidate.work_item_id,

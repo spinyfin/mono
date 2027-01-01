@@ -4,14 +4,14 @@ use crate::*;
 /// The full-worker fallback rung (design's rung 3). Rung 1 (engine-direct
 /// mechanical rebase) and rung 0 (deterministic resolvers,
 /// `crate::conflict_ladder::attempt_rung0`, live by default as of
-/// `RUNG0_APPLY_LIVE`) are both live on the `conflict_watch` path when the
-/// `conflict_ladder_mechanical_rebase` feature flag is enabled (its default); rung 2 (the
-/// small pre-staged agent) is also live, bounded to a single residual file
-/// (the single-residual-file bound for rung 2 is specified in
+/// `RUNG0_APPLY_LIVE`) are both live on the `conflict_watch` path when a cube
+/// client is available; rung 2 (the small pre-staged agent) is also live,
+/// bounded to a single residual file (the single-residual-file bound for
+/// rung 2 is specified in
 /// `merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.md`).
-/// Every conflict not resolved by a mechanical rung — or evaluated while the
-/// ladder itself is disabled — still falls through to a full worker doing
-/// the whole job by hand.
+/// Every conflict not resolved by a mechanical rung — or evaluated without a
+/// cube client — still falls through to a full worker doing the whole job
+/// by hand.
 pub(crate) const RUNG_FULL_WORKER: i64 = 3;
 /// The deterministic-resolver rung: lockfile regeneration and keep-both
 /// resolution with no agent involved.

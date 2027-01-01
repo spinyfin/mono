@@ -98,7 +98,7 @@ async fn a_conflicting_pr_enters_the_conflict_resolution_path() {
 }
 
 #[tokio::test]
-async fn with_the_mechanical_rebase_rung_on_the_conflict_goes_to_the_poller_remediator() {
+async fn with_the_poller_remediator_the_conflict_goes_to_the_bounded_queue() {
     let ladder = Arc::new(RecordingLadder::default());
     let f = Fixture::with_ladder(ladder.clone());
     let pr = "https://github.com/foo/bar/pull/7212";
