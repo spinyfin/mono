@@ -27,7 +27,8 @@ final class DiffContextExpansionViewTests: XCTestCase {
     private func makeView(_ document: DiffDocument, highlighter: (any SyntaxHighlighting)? = nil,
                           contents: (any DiffContentProvider)? = nil,
                           mode: DiffMode = .unified,
-                          frame: NSRect? = nil) async throws -> DiffNSView {
+                          frame: NSRect? = nil,
+                          waitForSettled: Bool = true) async throws -> DiffNSView {
         let frame = frame ?? self.frame
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -37,7 +38,9 @@ final class DiffContextExpansionViewTests: XCTestCase {
         window.contentView = view
         view.document = document
         view.layoutSubtreeIfNeeded()
-        repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        if waitForSettled {
+            repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        }
         return view
     }
 
@@ -345,12 +348,19 @@ final class DiffContextExpansionViewTests: XCTestCase {
         let provider = GatedProvider(contents: DiffFileContents(old: old),
                                      gatedFile: document.files[1].id, gate: gate)
         let view = try await makeView(document, contents: provider,
-                                      frame: NSRect(x: 0, y: 0, width: 700, height: 150))
+                                      frame: NSRect(x: 0, y: 0, width: 700, height: 150),
+                                      waitForSettled: false)
         var events: [DiffAnnotationEvent] = []
         view.onAnnotationEvent = { events.append($0) }
         let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 12)
         view.annotations = [DiffAnnotation(id: "note", address: address, range: 0..<7)]
         view.layoutSubtreeIfNeeded()
+        // Wait for file 0's context contents so only file 1 (below the viewport) arrives after activation.
+        let file0Deadline = ContinuousClock.now + .seconds(2)
+        while view.model?.expansion(ofFile: 0)?.contents == nil, ContinuousClock.now < file0Deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(view.model?.expansion(ofFile: 0)?.contents)
         // Wait until file 1's request is suspended at the gate.
         let startedDeadline = ContinuousClock.now + .seconds(2)
         while !(await gate.hasWaiter), ContinuousClock.now < startedDeadline {
@@ -366,10 +376,10 @@ final class DiffContextExpansionViewTests: XCTestCase {
 
         await gate.open()
         let arrivedDeadline = ContinuousClock.now + .seconds(2)
-        while view.model?.expansion(ofFile: 1) == nil, ContinuousClock.now < arrivedDeadline {
+        while view.model?.expansion(ofFile: 1)?.contents == nil, ContinuousClock.now < arrivedDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        XCTAssertNotNil(view.model?.expansion(ofFile: 1))
+        XCTAssertNotNil(view.model?.expansion(ofFile: 1)?.contents)
         XCTAssertFalse(events.contains { if case .dismissed = $0 { return true }; return false },
                        "background context update below the viewport must not dismiss annotations")
     }
