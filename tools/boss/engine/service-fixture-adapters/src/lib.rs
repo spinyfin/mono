@@ -92,9 +92,7 @@ pub fn hook_event(event: WorkerEvent, run_id: Option<String>, transcript_path: O
 pub use boss_work_db_test_support::report_pr_created;
 
 boss_execution_fixture_recipes::session_sink_adapter!(boss_rpc_session_queue, ProductionSession, {
-    let metrics = Arc::new(boss_metrics::Registry::new());
-    boss_rpc_session_queue::frontend_metrics::register_metrics(&metrics);
-    metrics
+    boss_rpc_session_queue::frontend_metrics::__fixture_test_registry()
 });
 
 pub mod merge_poller;
