@@ -470,14 +470,18 @@ final class CoordinatorChatFollowState {
         if allowPrePhaseYield, sawPrePhaseClipJump {
             // Discrete wheel events move NSClipView bounds synchronously before
             // SwiftUI commits the interacting ScrollPhase at BeforeWaiting.
-            // Defer to the next RunLoop block pass (after BeforeWaiting) so that
-            // phase transition can unpin first; if none arrives, commit then.
+            // RunLoop.perform can execute before BeforeWaiting in the same
+            // iteration. Use a late one-shot observer so SwiftUI's phase
+            // transition can unpin first; if none arrives, commit then.
             sawPrePhaseClipJump = false
-            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            let observer = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Int.max
+            ) { [weak self] _, _ in
                 MainActor.assumeIsolated {
                     self?.flushScheduledCatchUp(allowPrePhaseYield: false)
                 }
             }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
             return
         }
         catchUpScheduled = false

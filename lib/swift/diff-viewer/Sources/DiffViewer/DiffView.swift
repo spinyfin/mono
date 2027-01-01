@@ -31,6 +31,10 @@ public struct DiffView: NSViewRepresentable {
     private let onMovesChange: ((DiffMoves) -> Void)?
     private let annotations: [DiffAnnotation]
     private let onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+    private let pickedRange: Binding<DiffLineRange?>?
+    private let onPickedLinesChange: ((DiffPickedLines?) -> Void)?
+    private let marks: [DiffLineMark]
+    private let onMarkClick: ((DiffLineMark) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again. Source text is coloured by
@@ -51,7 +55,11 @@ public struct DiffView: NSViewRepresentable {
                 wrapsLines: Bool = true,
                 onMovesChange: ((DiffMoves) -> Void)? = nil,
                 annotations: [DiffAnnotation] = [],
-                onAnnotationEvent: ((DiffAnnotationEvent) -> Void)? = nil) {
+                onAnnotationEvent: ((DiffAnnotationEvent) -> Void)? = nil,
+                pickedRange: Binding<DiffLineRange?>? = nil,
+                onPickedLinesChange: ((DiffPickedLines?) -> Void)? = nil,
+                marks: [DiffLineMark] = [],
+                onMarkClick: ((DiffLineMark) -> Void)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
@@ -65,6 +73,10 @@ public struct DiffView: NSViewRepresentable {
         self.onMovesChange = onMovesChange
         self.annotations = annotations
         self.onAnnotationEvent = onAnnotationEvent
+        self.pickedRange = pickedRange
+        self.onPickedLinesChange = onPickedLinesChange
+        self.marks = marks
+        self.onMarkClick = onMarkClick
     }
 
     @MainActor
@@ -74,6 +86,9 @@ public struct DiffView: NSViewRepresentable {
         var onVisibleFileChange: ((DiffFileID) -> Void)?
         var onMovesChange: ((DiffMoves) -> Void)?
         var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+        var pickedRange: Binding<DiffLineRange?>?
+        var onPickedLinesChange: ((DiffPickedLines?) -> Void)?
+        var onMarkClick: ((DiffLineMark) -> Void)?
 
         package func reportVisibleFile(_ file: DiffFileID, in view: DiffNSView) {
             guard view.visibleFile == file else { return }
@@ -116,6 +131,15 @@ public struct DiffView: NSViewRepresentable {
             // Some events arise during a view update, when state cannot be set.
             Task { coordinator?.onAnnotationEvent?(event) }
         }
+        view.onPickedRangeChange = { [weak coordinator] range in
+            coordinator?.pickedRange?.wrappedValue = range
+        }
+        view.onPickedLinesChange = { [weak coordinator] picked in
+            coordinator?.onPickedLinesChange?(picked)
+        }
+        view.onMarkClick = { [weak coordinator] mark in
+            coordinator?.onMarkClick?(mark)
+        }
         return view
     }
 
@@ -124,6 +148,9 @@ public struct DiffView: NSViewRepresentable {
         coordinator.onVisibleFileChange = onVisibleFileChange
         coordinator.onMovesChange = onMovesChange
         coordinator.onAnnotationEvent = onAnnotationEvent
+        coordinator.pickedRange = pickedRange
+        coordinator.onPickedLinesChange = onPickedLinesChange
+        coordinator.onMarkClick = onMarkClick
         view.theme = theme
         view.mode = mode
         view.highlighter = highlighter
@@ -131,6 +158,15 @@ public struct DiffView: NSViewRepresentable {
         view.showsMoves = showsMoves
         view.wrapsLines = wrapsLines
         view.contextPolicy = contextPolicy
+        view.linePickingEnabled = pickedRange != nil
+        if let pickedRange {
+            if view.pickedRange != pickedRange.wrappedValue {
+                view.pickedRange = pickedRange.wrappedValue
+            }
+        } else if view.pickedRange != nil {
+            view.pickedRange = nil
+        }
+        if view.marks != marks { view.marks = marks }
         view.document = document
         view.annotations = annotations
         guard let target = scrollTarget else {

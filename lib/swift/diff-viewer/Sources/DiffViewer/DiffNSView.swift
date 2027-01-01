@@ -69,6 +69,33 @@ public final class DiffNSView: NSView {
     /// Called when the move overlay is applied or cleared.
     public var onMovesChange: ((DiffMoves) -> Void)?
 
+    public var linePickingEnabled: Bool = false {
+        didSet {
+            if linePickingEnabled != oldValue { rebuildDecorations() }
+        }
+    }
+
+    public var pickedRange: DiffLineRange? {
+        didSet {
+            if pickedRange != oldValue {
+                canvas.pickedRange = pickedRange
+                if !isCommittingPick {
+                    canvas.pickAnchor = pickedRange?.first
+                }
+            }
+        }
+    }
+
+    public var marks: [DiffLineMark] = [] {
+        didSet {
+            if marks != oldValue { rebuildDecorations() }
+        }
+    }
+
+    public var onPickedRangeChange: ((DiffLineRange?) -> Void)?
+    public var onPickedLinesChange: ((DiffPickedLines?) -> Void)?
+    public var onMarkClick: ((DiffLineMark) -> Void)?
+
     /// The overlay currently shown. Empty while detection is still running or
     /// when `showsMoves` is false.
     public var moves: DiffMoves { model?.moves ?? .empty }
@@ -110,6 +137,11 @@ public final class DiffNSView: NSView {
     var request: (file: Int, offset: CGFloat)?
     /// The hunk last gone to, while the view stays where that put it.
     package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
+    package var markCursor: (address: DiffLineAddress, offset: CGFloat)?
+    var lineCursor: DiffLineAddress? {
+        didSet { canvas.lineCursor = lineCursor }
+    }
+    private var isCommittingPick = false
     /// What the last mode switch kept at the top.
     var modeAnchor: DiffTopAnchor?
     /// Where `copy` writes.
@@ -198,6 +230,10 @@ public final class DiffNSView: NSView {
             self?.expandContextFromControl($0.amount, file: $0.file, gap: $0.gap)
         }
         canvas.onToggleContext = { [weak self] in self?.toggleExtraContext(file: $0) }
+        canvas.onLineCursorChange = { [weak self] in self?.lineCursor = $0 }
+        canvas.onPickRange = { [weak self] range in self?.commitPickedRange(range) }
+        canvas.onMarkClick = { [weak self] mark in self?.onMarkClick?(mark) }
+        canvas.onMarkNavigate = { [weak self] forward in self?.showMark(forward: forward) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
@@ -260,6 +296,7 @@ public final class DiffNSView: NSView {
         guard let model, let position = model.position(of: address) else { return }
         hunkCursor = nil
         request = nil
+        lineCursor = address
         scrollClip(toY: clamped(model.offset(of: position) - model.metrics.fileHeaderHeight))
     }
 
@@ -363,10 +400,13 @@ public final class DiffNSView: NSView {
 
         request = nil
         hunkCursor = nil
+        markCursor = nil
+        lineCursor = nil
         modeAnchor = nil
         textWidth = 0
         canvas.cache.removeAll()
         canvas.endDrag()
+        canvas.endPickDrag()
         canvas.selection = nil
         canvas.resetAccessibility()
         cancelContents()
@@ -384,7 +424,9 @@ public final class DiffNSView: NSView {
         let viewport = scrollView.contentView.bounds.width
         model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
                            collapsed: collapsed, wrapsLines: wrapsLines,
-                           viewportWidth: viewport > 1 ? viewport : .greatestFiniteMagnitude)
+                           viewportWidth: viewport > 1 ? viewport : .greatestFiniteMagnitude,
+                           picksLines: linePickingEnabled, marks: marks)
+        canvas.pickedRange = pickedRange
         canvas.syntax = contentStore(for: document)
         let words = ChangedWordStore()
         words.onChange = { [weak self] in self?.canvas.contentArrived(in: $0) }
@@ -762,6 +804,73 @@ public final class DiffNSView: NSView {
             stickyHeader.needsDisplay = true
         }
         canvas.resetAccessibility()
+    }
+
+    private func rebuildDecorations() {
+        guard let old = model else { return }
+        let clip = scrollView.contentView.bounds
+        let top = old.position(atOffset: clip.minY + canvas.coveredHeight)
+        let inset = top.map { old.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
+        let rebuilt = old.rebuilt(metrics: old.metrics, mode: old.mode,
+                                  picksLines: linePickingEnabled, marks: marks)
+        model = rebuilt
+        canvas.cache.removeAll()
+        canvas.resetAccessibility()
+        reposition {
+            updateGeometry()
+            if let top, let inset {
+                scrollClip(toY: clamped(rebuilt.offset(of: top, keepingInset: inset, coveredHeight: covered)))
+            }
+        }
+    }
+
+    func commitPickedRange(_ range: DiffLineRange?) {
+        isCommittingPick = true
+        pickedRange = range
+        isCommittingPick = false
+        onPickedRangeChange?(range)
+        onPickedLinesChange?(range.flatMap { pickedLines(for: $0) })
+    }
+
+    /// Resolves the picked endpoints to their exact text and hunk identity.
+    /// Revealed context lines are read from the file's expansion contents and
+    /// attributed to the following hunk (or the last hunk for trailing context).
+    public func pickedLines(for range: DiffLineRange) -> DiffPickedLines? {
+        guard let model,
+              let fileIndex = model.document.files.firstIndex(where: { $0.id == range.file })
+        else { return nil }
+        let file = model.diffFile(at: fileIndex)
+        let source = model.source(ofFile: fileIndex)
+        func hunkID(forGap gap: Int) -> DiffHunkID? {
+            guard !file.hunks.isEmpty else { return nil }
+            let index = file.hunks.indices.contains(gap) ? gap : file.hunks.count - 1
+            return file.hunks[index].id
+        }
+        func found(_ number: Int) -> (text: String, hunkID: DiffHunkID?, gap: Int?)? {
+            for hunk in file.hunks {
+                for line in hunk.lines {
+                    if line.address(in: file.id, side: range.side)?.lineNumber == number {
+                        let text = String(decoding: source.document.bytes[line.byteRange], as: UTF8.self)
+                        return (text, hunk.id, nil)
+                    }
+                }
+            }
+            if let row = model.row(side: range.side, lineNumber: number, inFile: fileIndex),
+               case let .expandedContext(gap, offset) = model[DiffRowPosition(file: fileIndex, row: row)],
+               let expansion = model.expansion(ofFile: fileIndex),
+               expansion.gaps.indices.contains(gap),
+               let contents = expansion.contents {
+                let text = String(decoding: contents.bytes(in: expansion.gaps[gap], offset: offset), as: UTF8.self)
+                return (text, nil, gap)
+            }
+            return nil
+        }
+        guard let first = found(range.firstLine), let last = found(range.lastLine),
+              let hunkID = first.hunkID ?? last.hunkID
+                  ?? first.gap.flatMap(hunkID(forGap:)) ?? last.gap.flatMap(hunkID(forGap:))
+        else { return nil }
+        return DiffPickedLines(range: range, firstText: first.text, lastText: last.text, hunkID: hunkID)
     }
 
     // MARK: Collapsing

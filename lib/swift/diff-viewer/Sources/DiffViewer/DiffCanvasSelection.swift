@@ -209,18 +209,36 @@ extension DiffCanvasView {
     }
 
     package override func mouseDragged(with event: NSEvent) {
+        if pickDrag != nil {
+            pickDrag?.event = event
+            if pickDrag?.timer == nil {
+                pickDrag?.timer = dragTimer { $0.continuePickDrag() }
+            }
+            continuePickDrag()
+            return
+        }
         guard drag != nil else { return }
         dragAnnotation(to: convert(event.locationInWindow, from: nil))
         drag?.event = event
         if drag?.timer == nil {
-            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
-                guard let self else { return timer.invalidate() }
-                MainActor.assumeIsolated { self.continueDrag() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            drag?.timer = timer
+            drag?.timer = dragTimer { $0.continueDrag() }
         }
         continueDrag()
+    }
+
+    private func dragTimer(_ action: @escaping @MainActor (DiffCanvasView) -> Void) -> Timer {
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated { action(self) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
+    private func continuePickDrag() {
+        guard let event = pickDrag?.event else { return }
+        autoscroll(with: event)
+        continuePick(at: convert(event.locationInWindow, from: nil))
     }
 
     private func continueDrag() {
@@ -233,6 +251,7 @@ extension DiffCanvasView {
     package override func mouseUp(with event: NSEvent) {
         endDrag()
         releaseAnnotation(at: convert(event.locationInWindow, from: nil))
+        endPickDrag()
     }
 
     func endDrag() {

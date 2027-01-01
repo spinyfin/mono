@@ -50,12 +50,30 @@ struct DiffViewerDemo {
         view.showsMoves = options.showsMoves
         view.wrapsLines = options.wrapsLines
         view.contextPolicy = options.contextPolicy
+        view.linePickingEnabled = options.pick != nil || options.hover != nil || !options.keys.isEmpty
+        view.marks = try options.marks.enumerated().map { index, mark in
+            DiffLineMark(id: "mark-\(index)",
+                         address: DiffLineAddress(file: try file(mark.path), side: mark.side,
+                                                  lineNumber: mark.line),
+                         symbol: mark.symbol, accessibilityLabel: "Mark \(index + 1)", count: mark.count)
+        }
+        if let pick = options.pick {
+            let file = try file(pick.path)
+            view.pickedRange = DiffLineRange(
+                first: DiffLineAddress(file: file, side: pick.side, lineNumber: pick.first),
+                last: DiffLineAddress(file: file, side: pick.side, lineNumber: pick.last))
+        }
         window.contentView = view
         // Whether scroll bars show depends on this machine's settings.
         view.scrollView.hasVerticalScroller = false
         view.scrollView.hasHorizontalScroller = false
         view.document = document
         view.layoutSubtreeIfNeeded()
+        if let hover = options.hover {
+            let file = try file(hover.path)
+            view.canvas.showAddButton(at: DiffLineAddress(file: file, side: hover.side,
+                                                          lineNumber: hover.first))
+        }
         for path in options.collapse { view.setCollapsed(true, file: try file(path)) }
         if let path = options.scrollTo { view.scroll(to: try file(path)) }
 
@@ -77,6 +95,16 @@ struct DiffViewerDemo {
         // Scrolling sideways needs the line widths found above.
         view.scroll(by: options.scrollBy)
         try drawAndSettle()
+        for key in options.keys {
+            let text = String(key)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                               timestamp: 0, windowNumber: window.windowNumber,
+                                               context: nil, characters: text, charactersIgnoringModifiers: text,
+                                               isARepeat: false, keyCode: 0) else {
+                throw DemoError(message: "could not create capture key event")
+            }
+            view.keyDown(with: event)
+        }
         if let select = options.select {
             func point(_ point: CGPoint) -> CGPoint { view.canvas.convert(point, from: view) }
             guard let selection = view.canvas.selection(from: point(select.from), to: point(select.to)) else {
