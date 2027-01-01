@@ -402,7 +402,7 @@ fn kill_switch_keeps_gap_only_and_refuses_an_inflight_acceptance() {
     let (origin, execution) = fixture(&db);
     submit(&db, &origin, &execution, "queued", Some(&setup()), false);
     let binding = claim(&db, &origin);
-    db.set_metadata(boss_feature_flags::REQUIRED_HUMAN_SETUP_TASKS_FLAG, "false")
+    db.set_metadata(crate::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name, "false")
         .unwrap();
     assert!(
         db.resolve_gatekeeper_event(

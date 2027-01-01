@@ -212,7 +212,7 @@ impl GatekeeperTimeoutSweep {
                 self.feature_flags.is_enabled("background_coordinator")
                     && self
                         .feature_flags
-                        .is_enabled(boss_feature_flags::REQUIRED_HUMAN_SETUP_TASKS_FLAG)
+                        .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
             }
             GatekeeperTriggerKind::CandidateReview => {
                 self.feature_flags.is_enabled("background_coordinator")

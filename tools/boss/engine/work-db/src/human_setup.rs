@@ -1,5 +1,16 @@
 //! Durable review of required human setup, separate from the original gap.
 use super::*;
+
+boss_feature_flags::declare_flags! {
+    pub const REQUIRED_HUMAN_SETUP_TASKS: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "required_human_setup_tasks",
+        description: "Review blocked worker gaps for strictly required human-only setup. The background coordinator creates or updates one human-driven setup task per PR, links named dependent work, and archives setup when its PR closes unmerged. DEFAULT ON. Turning this off restores gap-only recording and stops setup review and lifecycle mutations.",
+        category: "coordinator",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
+}
 use boss_protocol::{GatekeeperEvent, GatekeeperEventState, GatekeeperTriggerKind, RequiredHumanSetup};
 
 pub use boss_engine_proposal_validation::human_setup::GUIDANCE;
@@ -34,7 +45,7 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM metadata WHERE key = ?1",
-            [boss_feature_flags::REQUIRED_HUMAN_SETUP_TASKS_FLAG],
+            [crate::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name],
             |r| r.get(0),
         )
         .optional()?;
