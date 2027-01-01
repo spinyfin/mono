@@ -80,8 +80,9 @@ impl SessionSink {
         line: &str,
         session_id: &str,
     ) -> io::Result<()> {
-        self.set_in_flight(Some(EnvelopeSummary::from_line(line)));
-        log_write_started(session_id, line);
+        let summary = EnvelopeSummary::from_line(line);
+        log_write_started(session_id, &summary);
+        self.set_in_flight(Some(summary));
         let result = self.write_bytes(writer, &[line.as_bytes(), b"\n"]).await;
         self.finish_write(session_id, line.len(), &result);
         self.set_in_flight(None);
@@ -134,16 +135,13 @@ impl SessionSink {
     }
 }
 
-/// Log before awaiting the write: shutdown may cancel it in the middle of a
-/// frame. Samples are bounded raw bytes, not UTF-8 slices, so a multibyte
-/// character at either boundary is harmless.
-pub fn log_write_started(session_id: &str, line: &str) {
-    let bytes = line.as_bytes();
+/// Log routing metadata before awaiting a potentially cancelled write.
+pub fn log_write_started(session_id: &str, summary: &EnvelopeSummary) {
     tracing::info!(
         session_id,
-        length_bytes = bytes.len(),
-        prefix_bytes = ?&bytes[..bytes.len().min(128)],
-        suffix_bytes = ?&bytes[bytes.len().saturating_sub(128)..],
+        length_bytes = summary.size_bytes,
+        kind = %summary.kind,
+        topic = ?summary.topic,
         "frontend frame write started"
     );
 }

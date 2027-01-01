@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     io::BufRead,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use boss_acp_client::journal::{Direction, WireRecord};
@@ -215,6 +216,7 @@ pub struct OpencodeProgress {
     state: JournalState,
     config: ProgressSessionConfig,
     subagent: bool,
+    last_text_progress: BTreeMap<String, Instant>,
 }
 
 impl OpencodeProgress {
@@ -223,6 +225,7 @@ impl OpencodeProgress {
             state: JournalState::default(),
             config: config.clone(),
             subagent: false,
+            last_text_progress: BTreeMap::new(),
         }
     }
 }
@@ -235,30 +238,11 @@ impl ProgressSessionNormalizer for OpencodeProgress {
             .ok_or_else(|| NormalizeError::UnknownEvent("ACP bookkeeping".into()))
     }
     fn normalize_progress_events(&mut self, raw: &Value) -> Result<Vec<WorkerEvent>, NormalizeError> {
-        self.subagent = frame(raw)
-            .ok()
-            .and_then(|f| f["params"]["sessionId"].as_str().map(str::to_owned))
-            .is_some_and(|id| self.state.root.as_ref().is_some_and(|root| root != &id));
-        let before = serde_json::to_value(&self.state).expect("journal state serialization");
-        let events = self.state.decode(raw)?;
-        if events.iter().any(|e| matches!(e, WorkerEvent::SessionStart { .. }))
-            && let (Some(store), Some(run), Some(root)) =
-                (&self.config.identity_store, &self.config.run_id, &self.state.root)
-        {
-            let result = store.claim_progress_identity_if_absent(run, root);
-            let error = match result {
-                Ok((stored, _)) if stored == *root => None,
-                Ok(_) => Some(NormalizeError::Malformed(
-                    "ACP session differs from recorded root".into(),
-                )),
-                Err(e) => Some(NormalizeError::IdentityStoreTransient(e)),
-            };
-            if let Some(error) = error {
-                self.state = serde_json::from_value(before).expect("saved journal state");
-                return Err(error);
-            }
-        }
-        Ok(events)
+        self.normalize_at(
+            raw,
+            Instant::now(),
+            super::TEXT_PROGRESS_BATCHING.load(std::sync::atomic::Ordering::Acquire),
+        )
     }
     fn tool_call_id(&self, raw: &Value) -> Option<String> {
         let f = frame(raw).ok()?;
@@ -310,5 +294,60 @@ impl crate::ProgressFileBinding for JournalBinding {
             }
         }
         Ok(None)
+    }
+}
+
+impl OpencodeProgress {
+    pub(super) fn normalize_at(
+        &mut self,
+        raw: &Value,
+        now: Instant,
+        batching: bool,
+    ) -> Result<Vec<WorkerEvent>, NormalizeError> {
+        self.subagent = frame(raw)
+            .ok()
+            .and_then(|f| f["params"]["sessionId"].as_str().map(str::to_owned))
+            .is_some_and(|id| self.state.root.as_ref().is_some_and(|root| root != &id));
+        let before = serde_json::to_value(&self.state).expect("journal state serialization");
+        let events = self.state.decode(raw)?;
+        if events.iter().any(|e| matches!(e, WorkerEvent::SessionStart { .. }))
+            && let (Some(store), Some(run), Some(root)) =
+                (&self.config.identity_store, &self.config.run_id, &self.state.root)
+        {
+            let result = store.claim_progress_identity_if_absent(run, root);
+            let error = match result {
+                Ok((stored, _)) if stored == *root => None,
+                Ok(_) => Some(NormalizeError::Malformed(
+                    "ACP session differs from recorded root".into(),
+                )),
+                Err(e) => Some(NormalizeError::IdentityStoreTransient(e)),
+            };
+            if let Some(error) = error {
+                self.state = serde_json::from_value(before).expect("saved journal state");
+                return Err(error);
+            }
+        }
+        // The journal retains every text chunk for transcript projection. Only
+        // payload-free liveness notifications are coalesced here; tools and
+        // terminal events are never buffered or reordered.
+        if batching
+            && events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::ModelProgress { .. }))
+        {
+            let session = frame(raw)?["params"]["sessionId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if self
+                .last_text_progress
+                .get(&session)
+                .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(1))
+            {
+                return Ok(Vec::new());
+            }
+            self.last_text_progress.insert(session, now);
+        }
+        Ok(events)
     }
 }

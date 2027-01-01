@@ -50,7 +50,7 @@ impl ServerState {
 /// arrive before the run has been registered (e.g., the spawn flow
 /// hasn't recorded the slot yet) are silently dropped — once the
 /// registration lands, subsequent events will hit the live entry.
-fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
+pub(super) fn worker_event_kind(event: &boss_protocol::WorkerEvent) -> &'static str {
     use boss_protocol::WorkerEvent;
     match event {
         WorkerEvent::SessionStart { .. } => "session_start",
