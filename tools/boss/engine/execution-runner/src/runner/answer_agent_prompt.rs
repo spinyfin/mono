@@ -132,19 +132,29 @@ pub(crate) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &Wo
         }
     }
 
-    prompt.push_str(&format!(
+    prompt.push_str(&document_answer_task());
+    prompt
+}
+
+fn document_answer_task() -> String {
+    format!(
         "## Your task\n\n\
          Answer the question above as thoroughly and accurately as you can. You may read \
          anything the engine can see and read code in your leased workspace, but \
          you may not edit, push, or mutate any state. When you have a complete answer, post \
          it with:\n\n\
          ```\n{cmd} --body \"<your comprehensive answer>\"\n```\n\n\
-         Post exactly one reply, then stop. Your answer may include a concrete proposed edit \
-         as a prose sketch, but you have no mechanism to apply it — do not attempt to.\n",
+         When recommending a change to this document, include --proposed-edit with a JSON object \
+         alongside --body: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}. \
+         Prefer `--proposed-edit -` and pipe the JSON on stdin (not a file path). \
+         The instruction must cover everything your answer recommends, including related changes \
+         elsewhere in the document, not only the quoted sentence. Optional replacements contain \
+         path, old_text, and new_text strings; include exact replacements only when confident. \
+         Keep the complete written answer in --body. The owner can approve, edit then approve, \
+         or dismiss the proposal. You remain read-only and must never approve your own proposal. \
+         Post exactly one reply, then stop.\n",
         cmd = crate::answer_agent::THREAD_REPLY_COMMAND,
-    ));
-
-    prompt
+    )
 }
 
 /// A diagnosable fallback prompt for when the comment/target this run was
@@ -344,6 +354,17 @@ mod tests {
     };
     use crate::work::{ExecutionKind, ExecutionStatus, PublishReviewGuideOutcome};
     use boss_protocol::{CommentAnchor, CreateCommentInput, WorkItemPatch};
+
+    #[test]
+    fn document_answer_task_requires_complete_structured_proposal_and_owner_approval() {
+        let prompt = document_answer_task();
+        assert!(prompt.contains("--proposed-edit -"));
+        assert!(prompt.contains("everything your answer recommends"));
+        assert!(prompt.contains("elsewhere in the document"));
+        assert!(prompt.contains("complete written answer in --body"));
+        assert!(prompt.contains("never approve your own proposal"));
+        assert!(!prompt.contains("no mechanism to apply"));
+    }
 
     fn seed_guide_comment(db: &WorkDb) -> (String, boss_protocol::WorkComment) {
         let (root, series) = seed_published_guide(db, 9);

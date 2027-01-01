@@ -7,6 +7,14 @@ use boss_feature_flags::{
 };
 
 boss_feature_flags::declare_flags! {
+    pub const DOCUMENT_ANSWER_PROPOSALS: KillSwitch = KillSwitch {
+        name: "document_answer_proposals",
+        category: "comments",
+        description: "Allow owners to approve structured document answers through the document revision flow. Turn off to stop document proposal approvals; review-guide proposals are unchanged.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2027, 1, 1),
+    };
     pub const HUMAN_TASK_PLACEMENT: KillSwitch = KillSwitch {
         name: "human_task_placement",
         category: "coordinator",

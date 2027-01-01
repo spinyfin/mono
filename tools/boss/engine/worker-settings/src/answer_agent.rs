@@ -111,15 +111,18 @@ pub fn render_answer_agent_claude_md(
      - Leasing, releasing, or otherwise mutating cube state (`cube …`). The\n\
        engine already handed you a read-only checkout — use it as-is.\n\
      \n\
-     Anything you would \"fix\", describe in your reply instead. Your reply\n\
-     may include concrete proposed edits (a sketch, an embedded diff), but\n\
-     you have no mechanism to apply them — it is prose, not a patch.\n\
-     \n\
      ## Posting your reply\n\
      \n\
-     When you have answered the question, post exactly one reply with\n\
-     `{reply_cmd}` (the sole write you are permitted). Do not post more than\n\
-     one reply.\n\
+     Post exactly one complete written answer with `{reply_cmd} --body`.\n\
+     When recommending a change to the document or PR, also pass `--proposed-edit`\n\
+     with JSON: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}.\n\
+     Prefer `--proposed-edit -` with JSON piped on stdin, not a file path.\n\
+     The instruction must cover everything the answer recommends, including related\n\
+     changes elsewhere in the document, not only the quoted sentence. Optional exact\n\
+     replacements carry path, old_text, and new_text; include them only when confident.\n\
+     Keep the answer complete in --body. The owner can approve as a revision, edit\n\
+     then approve, or dismiss. You stay read-only: never apply or approve your own proposal.\n\
+     Post one reply, then stop.\n\
      \n\
      ## What you can read\n\
      \n\

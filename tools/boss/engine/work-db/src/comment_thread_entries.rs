@@ -128,7 +128,7 @@ pub(crate) fn validate_proposal(proposal: &ProposedEditInput) -> Result<()> {
     boss_engine_proposal_validation::validate_proposed_edit(proposal).map_err(|e| anyhow::anyhow!(e))
 }
 
-/// Build a validated proposal for a review-guide question. A comment already
+/// Build a validated proposal for a document or review-guide question. A comment already
 /// classified as a revision goes straight to revision, so its proposal is superseded.
 pub(crate) fn new_stored_proposal(
     comment: &boss_protocol::WorkComment,
@@ -136,8 +136,8 @@ pub(crate) fn new_stored_proposal(
 ) -> Result<AnswerProposedEdit> {
     validate_proposal(&proposal)?;
     anyhow::ensure!(
-        comment.artifact_kind == "pr_review_guide",
-        "proposed edits require a review-guide question"
+        matches!(comment.artifact_kind.as_str(), "pr_review_guide" | "pr_doc"),
+        "proposed edits require a document or review-guide question"
     );
     let state = if comment.intent.as_deref() == Some(boss_protocol::INTENT_REVISION) {
         ProposedEditState::Superseded
@@ -230,6 +230,30 @@ impl WorkDb {
         query_comment(&conn, &entry.comment_id)?.context("unknown comment")
     }
 
+    /// Keep a failed document approval visible across comment reloads. The
+    /// proposal stays actionable; a racing successful approval wins instead.
+    pub fn record_document_approval_failed(&self, entry_id: &str, reason: &str) -> Result<Option<WorkComment>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entry = load_entry(&tx, entry_id)?;
+        let comment = query_comment(&tx, &entry.comment_id)?.context("unknown comment")?;
+        if comment.artifact_kind != "pr_doc"
+            || comment.status != "answered"
+            || !entry
+                .proposed_edit
+                .is_some_and(|proposal| proposal.state == ProposedEditState::Proposed)
+        {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE work_comments SET revise_error = ?2, revise_failed_at = ?3, updated_at = ?3 WHERE id = ?1",
+            params![comment.id, reason, now_string()],
+        )?;
+        let comment = query_comment(&tx, &comment.id)?;
+        tx.commit()?;
+        Ok(comment)
+    }
+
     /// Keep a proposal for audit while removing its actions. Dismissing an
     /// already-dismissed proposal is a no-op.
     pub fn dismiss_proposed_edit(&self, entry_id: &str) -> Result<WorkComment> {
@@ -251,10 +275,10 @@ impl WorkDb {
         Ok(comment)
     }
 
-    /// Approve a proposal into the review-guide same-PR revision path. The
+    /// Approve a proposal through its artifact's existing revision path. The
     /// approval, the comment's reopening and the revision insert commit
     /// together; a repeat approval returns the revision already created, and a
-    /// closed PR leaves the proposal untouched.
+    /// closed guide PR leaves the proposal untouched; documents use a chore.
     pub fn approve_proposed_edit(
         &self,
         entry_id: &str,
@@ -267,16 +291,16 @@ impl WorkDb {
             load_entry(&conn, entry_id)?
         };
         let comment = self.get_comment(&entry.comment_id)?.context("unknown comment")?;
-        self.revise_guide_pr_with_approval(
-            ReviseDocInput::builder()
-                .artifact_kind(comment.artifact_kind)
-                .artifact_id(comment.artifact_id)
-                .comment_ids(vec![comment.id])
-                .build(),
-            pr_checker,
-            actor,
-            Some((entry_id, instruction)),
-        )
+        let input = ReviseDocInput::builder()
+            .artifact_kind(comment.artifact_kind.clone())
+            .artifact_id(comment.artifact_id)
+            .comment_ids(vec![comment.id])
+            .build();
+        if comment.artifact_kind == "pr_doc" {
+            self.revise_doc_with_approval(input, pr_checker, actor, Some((entry_id, instruction)))
+        } else {
+            self.revise_guide_pr_with_approval(input, pr_checker, actor, Some((entry_id, instruction)))
+        }
     }
 }
 

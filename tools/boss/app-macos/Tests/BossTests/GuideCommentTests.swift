@@ -5,10 +5,17 @@ import SwiftUI
 @MainActor
 final class GuideCommentTests: XCTestCase {
     func testProposalWireMappingAndEachRenderedState() throws {
+        try checkProposalStates(artifact: .reviewGuide(seriesID: "series", versionID: "new"))
+    }
+
+    func testDocumentProposalWireMappingAndEachRenderedState() throws {
+        try checkProposalStates(artifact: .prDoc(repoRemoteURL: "repo", branch: "main", path: "design.md"))
+    }
+
+    private func checkProposalStates(artifact: CommentArtifactRef) throws {
         let layer = CommentLayer()
         let backend = GuideCommentBackend()
-        layer.configure(source: "Same quote", baseURL: nil,
-                        artifact: .reviewGuide(seriesID: "series", versionID: "new"), backend: backend)
+        layer.configure(source: "Same quote", baseURL: nil, artifact: artifact, backend: backend)
         for state in ["proposed", "approved", "dismissed", "superseded"] {
             let json = """
             {"id":"answer","comment_id":"question","entry_kind":"answer","author":"engine",
@@ -46,6 +53,39 @@ final class GuideCommentTests: XCTestCase {
         layer.revealRevision("revision", productID: "prod_other")
         XCTAssertEqual(backend.revealedRevision, "revision")
         XCTAssertEqual(backend.revealedProduct, "prod_other")
+    }
+
+    func testDocumentApprovalFailureStaysOnItsCommentAndRetryUsesEditedInstruction() throws {
+        let engine = EngineClient(socketPath: "/tmp/document-proposal-\(UUID().uuidString).sock")
+        engine.simulateConnectedForTesting = true
+        let bridge = CommentEngineBridge(engine: engine, draftStore: GuideCommentDrafts(directory: nil))
+        let artifact = CommentArtifactRef.prDoc(repoRemoteURL: "repo", branch: "main", path: "design.md")
+        let layer = CommentLayer()
+        layer.configure(source: "Gate cutover", baseURL: nil, artifact: artifact, backend: bridge)
+        let rows = CommentPanelComponentScene.proposalComments(for: "proposal", artifactId: artifact.id)
+        layer.applyList(rows)
+        let entry = try XCTUnwrap(layer.comments.first?.threadEntries.first)
+        var sent: [[String: Any]] = []
+        engine.outboundRecorder = { sent.append($0) }
+
+        layer.approveEdit(entryID: entry.id, instruction: "Update both sections and the migration example.")
+        let first = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertTrue(bridge.settleReviseDocError(message: "Cannot check the PR", requestId: first))
+        XCTAssertEqual(layer.comments.first?.reviseError, "Cannot check the PR")
+        XCTAssertEqual(ProposedEditCard.visibleActions(for: try XCTUnwrap(layer.comments.first?.threadEntries.first?.proposedEdit)),
+                       [.approveAsRevision, .editThenApprove, .dismiss])
+        XCTAssertFalse(bridge.settleReviseDocError(message: "Unrelated error", requestId: "other"))
+
+        layer.approveEdit(entryID: entry.id, instruction: "Update both sections and the migration example.")
+        XCTAssertEqual(sent.last?["instruction"] as? String, "Update both sections and the migration example.")
+        let retry = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertNotEqual(first, retry)
+        let approved = CommentPanelComponentScene.proposalComments(for: "proposal-approved", artifactId: artifact.id)
+        bridge.handleCommentResult(approved[0].comment, requestId: retry)
+        bridge.handleCommentsList(artifactKind: artifact.kind, artifactId: artifact.id, comments: approved)
+        XCTAssertTrue(bridge.pendingReviseDocRequests.isEmpty)
+        XCTAssertNil(layer.comments.first?.reviseError)
+        XCTAssertEqual(ProposedEditCard.visibleActions(for: try XCTUnwrap(layer.comments.first?.threadEntries.first?.proposedEdit)), [.openRevision])
     }
 
     func testAuthoringUsesVersionAndOriginalProjection() {

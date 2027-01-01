@@ -233,7 +233,20 @@ final class CommentEngineBridge: CommentBackend {
     }
 
     func approveEdit(entryID: String, instruction: String?) {
-        engine.sendCommentsApproveEdit(entryID: entryID, instruction: instruction)
+        guard let comment = registrations.values.compactMap({ $0.layer }).flatMap({ $0.comments })
+            .first(where: { $0.threadEntries.contains(where: { $0.id == entryID }) }) else { return }
+        guard let requestId = engine.sendCommentsApproveEdit(entryID: entryID, instruction: instruction) else {
+            forEachLayer(containing: comment.id) {
+                $0.applyReviseDocFailure(commentIds: [comment.id], reason: "Approval was not sent. Connect to the engine or clear the Retry queue, then try again.")
+            }
+            return
+        }
+        guard let registration = registrations.values.first(where: {
+            $0.layer?.comments.contains(where: { $0.id == comment.id }) == true
+        }) else { return }
+        pendingReviseDocRequests[requestId] = PendingReviseDocRequest(
+            kind: registration.artifactKind, id: registration.artifactId, commentIds: [comment.id]
+        )
     }
 
     func dismissEdit(entryID: String) {
@@ -303,6 +316,7 @@ final class CommentEngineBridge: CommentBackend {
     /// stay fresh after a self-initiated create/dismiss.
     func handleCommentResult(_ comment: WorkComment, requestId: String? = nil) {
         draftStore.acknowledge(comment)
+        if let requestId { _ = removePendingReviseDocRequest(requestId: requestId) }
         let matchesIntent = requestId.flatMap { pendingIntentRequests.removeValue(forKey: $0) } == comment.id
         let settlesSelection = matchesIntent && latestIntentRequest[comment.id] == requestId
         if settlesSelection { latestIntentRequest[comment.id] = nil }

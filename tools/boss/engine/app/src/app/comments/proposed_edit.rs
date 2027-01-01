@@ -32,27 +32,37 @@ async fn handle_comments_proposed_edit(ctx: Dispatch, entry_id: String, instruct
         );
         return;
     }
-    let result = if approve {
-        work_db
-            .approve_proposed_edit(
-                &entry_id,
-                instruction,
-                server_state.pr_state_checker.as_ref(),
-                crate::app::process_signals::resolve_status_actor(&server_state, peer_pid),
-            )
-            .and_then(|outcome| match outcome {
-                ReviseDocOutcome::Created { task_id, .. } | ReviseDocOutcome::AlreadyInFlight { task_id } => {
-                    Ok(task_id)
-                }
-                ReviseDocOutcome::PrClosed { reason } | ReviseDocOutcome::NotApplicable { reason } => {
-                    anyhow::bail!(reason)
-                }
-                ReviseDocOutcome::NoUnresolvedComments => anyhow::bail!("proposal is no longer actionable"),
-            })
-            .map(Some)
-    } else {
-        work_db.dismiss_proposed_edit(&entry_id).map(|_| None)
-    };
+    let result = (|| {
+        if approve {
+            let comment = work_db.comment_for_proposed_edit(&entry_id)?;
+            anyhow::ensure!(
+                comment.artifact_kind != "pr_doc"
+                    || server_state
+                        .feature_flags
+                        .is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS),
+                "Document proposal approval is temporarily disabled. Try again when it is enabled."
+            );
+            work_db
+                .approve_proposed_edit(
+                    &entry_id,
+                    instruction,
+                    server_state.pr_state_checker.as_ref(),
+                    crate::app::process_signals::resolve_status_actor(&server_state, peer_pid),
+                )
+                .and_then(|outcome| match outcome {
+                    ReviseDocOutcome::Created { task_id, .. } | ReviseDocOutcome::AlreadyInFlight { task_id } => {
+                        Ok(task_id)
+                    }
+                    ReviseDocOutcome::PrClosed { reason } | ReviseDocOutcome::NotApplicable { reason } => {
+                        anyhow::bail!(reason)
+                    }
+                    ReviseDocOutcome::NoUnresolvedComments => anyhow::bail!("proposal is no longer actionable"),
+                })
+                .map(Some)
+        } else {
+            work_db.dismiss_proposed_edit(&entry_id).map(|_| None)
+        }
+    })();
     match result {
         Ok(task_id) => {
             if let Some(task_id) = task_id {
@@ -87,6 +97,25 @@ async fn handle_comments_proposed_edit(ctx: Dispatch, entry_id: String, instruct
             )
             .await;
         }
-        Err(err) => send_work_error(&sink, &request_id, &err),
+        Err(err) => {
+            if approve {
+                match work_db.record_document_approval_failed(&entry_id, &format!("{err:#}")) {
+                    Ok(Some(comment)) => {
+                        publish_comment_invalidation(
+                            &server_state,
+                            &session_id,
+                            &request_id,
+                            &comment.artifact_kind,
+                            &comment.artifact_id,
+                            "answer_proposal_approval_failed",
+                        )
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(record_error) => tracing::warn!(?record_error, "could not persist document approval failure"),
+                }
+            }
+            send_work_error(&sink, &request_id, &err);
+        }
     }
 }
