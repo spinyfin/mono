@@ -72,6 +72,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    /// AppDelegate keeps this controller, and `isReleasedWhenClosed` is false, so
+    /// `close()` / `orderOut` take the window off screen while the tab hosts stay
+    /// mounted. Activate and order that same window front so Settings can be found
+    /// again; `NSWindowController.showWindow` already re-shows an offscreen window,
+    /// and the explicit `makeKeyAndOrderFront` also recovers a miniaturized one.
     override func showWindow(_ sender: Any?) {
         guard let window else {
             super.showWindow(sender)

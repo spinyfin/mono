@@ -696,7 +696,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .flags))
         FeatureFlagsPageDiagnostics.reset()
         FeatureFlagDuration.resetTooltipCallCount()
-        controller.showWindow(nil)
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
@@ -751,7 +751,7 @@ final class FeatureFlagFilterTests: XCTestCase {
 
         FeatureFlagsPageDiagnostics.reset()
         WindowVisibility.resetTestOverrides()
-        controller.showWindow(nil)
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0,

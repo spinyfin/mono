@@ -1656,7 +1656,7 @@ final class ActivityFeedTests: XCTestCase {
         window.contentView = host
         window.alphaValue = 0
         defer { window.close() }
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         XCTAssertGreaterThanOrEqual(sent().count, 1)
         reply(model, ActivityFeedFixtures.busyDay())
@@ -1670,7 +1670,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(sent().count, loaded,
                        "a reconnect while covered must not catch up until the window returns")
 
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         XCTAssertGreaterThan(sent().count, loaded,
@@ -1692,7 +1692,7 @@ final class ActivityFeedTests: XCTestCase {
         window.contentView = host
         window.alphaValue = 0
         defer { window.close() }
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         reply(model, ActivityFeedFixtures.busyDay())
         let loaded = sent().count
@@ -1706,7 +1706,7 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(sent().count, loaded,
                        "a wake while covered must not catch up until the window returns")
 
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         XCTAssertGreaterThan(sent().count, loaded,

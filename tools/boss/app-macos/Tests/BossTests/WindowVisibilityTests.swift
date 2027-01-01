@@ -30,7 +30,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump()
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0)
 
@@ -57,7 +57,7 @@ final class WindowVisibilityTests: XCTestCase {
 
         HiddenWindowTimelineDiagnostics.reset()
         WindowVisibility.resetTestOverrides()
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         pump()
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0,
@@ -82,7 +82,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump(0.2)
         XCTAssertTrue(vm.windowIsOpen)
         guard case .loading = vm.state else {
@@ -111,7 +111,7 @@ final class WindowVisibilityTests: XCTestCase {
         XCTAssertEqual(HiddenWindowTimelineDiagnostics.reviewTerminalContentEvaluations, contentAtHide,
                        "an independent terminal VM publish must not redraw a hidden window")
 
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         pump(0.2)
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.reviewTerminalContentEvaluations, contentAtHide)
@@ -136,7 +136,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump(0.2)
 
         window.orderOut(nil)
@@ -148,7 +148,7 @@ final class WindowVisibilityTests: XCTestCase {
         XCTAssertEqual(HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks, ticksAtHide,
                        "the stale-pill TimelineView must pause while the window is hidden")
 
-        window.makeKeyAndOrderFront(nil)
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         pump(0.2)
         XCTAssertGreaterThanOrEqual(HiddenWindowTimelineDiagnostics.tokenUsageStaleTicks, ticksAtHide)

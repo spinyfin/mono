@@ -96,13 +96,23 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         XCTAssertTrue(window.isVisible)
         window.orderOut(nil)
         XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(window.isReleasedWhenClosed)
+        XCTAssertTrue(controller.window === window)
+        XCTAssertNotNil(window.contentViewController,
+                        "orderOut must keep the tab hosts mounted on the retained window")
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible, "Settings must reorder an existing window to the front")
 
         window.close()
         XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(window.isReleasedWhenClosed)
+        XCTAssertTrue(controller.window === window,
+                      "close must keep the cached Settings window object")
+        XCTAssertNotNil(window.contentViewController,
+                        "close must keep the tab hosts mounted, which is how Feature Flags kept drawing while the window was gone")
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible, "Settings must reopen an existing closed window")
+        XCTAssertTrue(controller.window === window)
     }
 
     func testIntegerDraftSurvivesOrderOutAndAppHide() throws {
@@ -131,7 +141,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         window.alphaValue = 0
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
-        controller.showWindow(nil)
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
 
@@ -151,7 +161,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         WindowVisibility.testAppHidden = false
         WindowVisibility.ping(window)
-        controller.showWindow(nil)
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
 
