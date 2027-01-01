@@ -1982,7 +1982,7 @@ pub(crate) mod sol_selection {
         let flag_key = crate::post_start_streak::OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY;
         let not_owner_question = |prefix: &str| {
             format!(
-                "NOT ({prefix}terminal_cause = '{awaiting}' AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')"
+                "NOT (COALESCE({prefix}terminal_cause, '') = '{awaiting}' AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')"
             )
         };
         let exec_not_oq = not_owner_question("NEW.");
@@ -2054,7 +2054,7 @@ pub(crate) mod sol_selection {
                     "SELECT EXISTS (SELECT 1 FROM sol_failed_work_items WHERE work_item_id=?1) OR EXISTS (
                 SELECT 1 FROM work_executions e
                 WHERE e.work_item_id=?1 AND e.model=?2
-                  AND NOT (e.terminal_cause = '{awaiting}'
+                  AND NOT (COALESCE(e.terminal_cause, '') = '{awaiting}'
                        AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')
                   AND (e.status IN ({FAILURE_STATUSES})
                        OR e.run_undeclared_at IS NOT NULL

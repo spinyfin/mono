@@ -233,14 +233,14 @@ fn blocked_run_without_owner_question_still_counts() {
     assert_eq!(alerts[0].consecutive_failures, 5);
 }
 
-fn insert_work_run(fx: &Fx, run_id: &str, execution_id: &str, work_item_id: &str, model: Option<&str>) {
+fn insert_work_run(fx: &Fx, run_id: &str, execution_id: &str, _work_item_id: &str, model: Option<&str>) {
     let model_sql = match model {
         Some(m) => format!("'{m}'"),
         None => "NULL".to_owned(),
     };
     fx.sql(&format!(
-        "INSERT INTO work_runs (id, execution_id, work_item_id, driver, execution_kind, status, model, created_at)
-         VALUES ('{run_id}', '{execution_id}', '{work_item_id}', 'codex', 'task_implementation', 'running', {model_sql}, '{}')",
+        "INSERT INTO work_runs (id, execution_id, agent_id, status, model, created_at)
+         VALUES ('{run_id}', '{execution_id}', 'codex', 'running', {model_sql}, '{}')",
         now()
     ));
 }
@@ -397,8 +397,10 @@ fn failed_auto_split_falls_back_to_neutral_owner_question() {
 
     // Point the task at a foreign product's project so auto-apply rolls back
     // and returns Ok(None), falling through to an ordinary owner question.
+    // Make the task `active` so the fallback question is parked rather than
+    // withdrawn as `task_not_parkable`.
     fx.sql(&format!(
-        "UPDATE tasks SET project_id = '{foreign_project}', description = '{}' WHERE id = '{}'",
+        "UPDATE tasks SET status = 'active', blocked_reason = NULL, project_id = '{foreign_project}', description = '{}' WHERE id = '{}'",
         "x".repeat(501),
         items[0]
     ));
@@ -492,7 +494,7 @@ fn engine_raised_confirmation_question_on_bare_blocked_run_still_counts_and_keep
     };
     let rev_item = fx.stuck_chore("Revision item");
     fx.sql(&format!(
-        "UPDATE tasks SET kind = 'revision', pr_url = '{pr_url}', parent_id = '{}' WHERE id = '{rev_item}'",
+        "UPDATE tasks SET kind = 'revision', pr_url = '{pr_url}', parent_task_id = '{}' WHERE id = '{rev_item}'",
         items[0]
     ));
     let rev_exec = fx.post_start_run(
@@ -550,6 +552,9 @@ fn sol_escalation_ignores_owner_question_but_catches_bare_blocked() {
     let fx = fx();
     fx.db.set_codex_sol_percentage(100).unwrap();
 
+    let sol = boss_engine_driver::codex::SOL_MODEL;
+    let astra = boss_engine_driver::codex::ASTRA_MODEL;
+
     let oq_item = fx.stuck_chore("Owner question Sol item");
     let oq_exec = fx.post_start_run(
         &oq_item,
@@ -560,9 +565,9 @@ fn sol_escalation_ignores_owner_question_but_catches_bare_blocked() {
         now(),
     );
     fx.sql(&format!(
-        "UPDATE work_executions SET model = 'codex:sol', run_done_outcome = 'blocked' WHERE id = '{oq_exec}'"
+        "UPDATE work_executions SET model = '{sol}', run_done_outcome = 'blocked' WHERE id = '{oq_exec}'"
     ));
-    insert_work_run(&fx, "run_sol_oq", &oq_exec, &oq_item, Some("codex:sol"));
+    insert_work_run(&fx, "run_sol_oq", &oq_exec, &oq_item, Some(sol));
     fx.db
         .record_worker_awaiting_operator_answer(&oq_exec, "worker asked owner", &owner_question())
         .unwrap();
@@ -589,11 +594,8 @@ fn sol_escalation_ignores_owner_question_but_catches_bare_blocked() {
         None,
         now(),
     );
-    let selected = fx
-        .db
-        .select_codex_sol_model(&next_oq_exec, true, "codex:astra")
-        .unwrap();
-    assert_eq!(selected, "codex:sol", "owner-question run must not escalate off Sol");
+    let selected = fx.db.select_codex_sol_model(&next_oq_exec, true, astra).unwrap();
+    assert_eq!(selected, sol, "owner-question run must not escalate off Sol");
 
     // A bare-blocked Sol run must still escalate off Sol.
     let blocked_item = fx.stuck_chore("Bare blocked Sol item");
@@ -606,9 +608,9 @@ fn sol_escalation_ignores_owner_question_but_catches_bare_blocked() {
         now(),
     );
     fx.sql(&format!(
-        "UPDATE work_executions SET model = 'codex:sol', run_done_outcome = 'blocked' WHERE id = '{blocked_exec}'"
+        "UPDATE work_executions SET model = '{sol}', run_done_outcome = 'blocked' WHERE id = '{blocked_exec}'"
     ));
-    insert_work_run(&fx, "run_sol_blocked", &blocked_exec, &blocked_item, Some("codex:sol"));
+    insert_work_run(&fx, "run_sol_blocked", &blocked_exec, &blocked_item, Some(sol));
     fx.db
         .record_worker_failure_with_basis(
             &blocked_exec,
@@ -625,9 +627,6 @@ fn sol_escalation_ignores_owner_question_but_catches_bare_blocked() {
         None,
         now(),
     );
-    let selected = fx
-        .db
-        .select_codex_sol_model(&next_blocked_exec, true, "codex:astra")
-        .unwrap();
-    assert_eq!(selected, "codex:astra", "bare-blocked run must still escalate off Sol");
+    let selected = fx.db.select_codex_sol_model(&next_blocked_exec, true, astra).unwrap();
+    assert_eq!(selected, astra, "bare-blocked run must still escalate off Sol");
 }

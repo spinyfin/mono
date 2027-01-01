@@ -504,7 +504,6 @@ pub(super) fn all() -> Vec<Migration> {
         },
         Migration {
             id: "20261229_0635_sol_triggers_ignore_owner_question".into(),
-            legacy_version: None,
             apply: driver_allocation::sol_selection::refresh_triggers,
         },
         Migration {
