@@ -54,7 +54,7 @@ fn qualifying_post_start_where_sql(x: &str) -> String {
 }
 
 /// Metadata key backing the `owner_question_neutral_run` kill switch.
-pub(crate) const OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY: &str = "owner_question_neutral_run";
+pub(crate) const OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY: &str = crate::flags::OWNER_QUESTION_NEUTRAL_RUN.name;
 
 /// Whether runs ending on a worker-submitted owner question are treated as
 /// neutral (`terminal_cause = 'awaiting_owner_answer'`). Defaults to `true`.

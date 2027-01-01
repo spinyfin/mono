@@ -1728,7 +1728,7 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG),
         )?;
         work_db.set_owner_question_neutral_run(
-            feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_NEUTRAL_RUN_FLAG),
+            feature_flags.is_enabled(&boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN),
         )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();

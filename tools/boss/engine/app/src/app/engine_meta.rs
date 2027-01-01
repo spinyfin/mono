@@ -586,7 +586,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 }
                 server_state.broadcast_engine_health().await;
             }
-            if name == boss_feature_flags::OWNER_QUESTION_NEUTRAL_RUN_FLAG {
+            if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
                     send_work_error(&sink, &request_id, &err);
                     return;
@@ -1013,7 +1013,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 }
                 server_state.broadcast_engine_health().await;
             }
-            if name == boss_feature_flags::OWNER_QUESTION_NEUTRAL_RUN_FLAG {
+            if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
                     send_work_error(&sink, &request_id, &err);
                     return;

@@ -1,5 +1,14 @@
-//! Shared shutoff for runbook storage, checks, polling and RPC services.
+//! Typed flags owned by work-db.
 boss_feature_flags::declare_flags! {
+    /// Treat runs that end with an owner question as neutral instead of failed.
+    pub const OWNER_QUESTION_NEUTRAL_RUN: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "owner_question_neutral_run",
+        category: "coordinator",
+        description: "Treat runs ending with an owner question as neutral (terminal_cause = 'awaiting_owner_answer') instead of failed runs in failure streaks, restart/churn limits, and Sol escalation. DEFAULT ON. Turn off to stop recording the cause/waiting text and count existing awaiting_owner_answer rows again.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
     pub const RUNBOOK_SURFACE: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "runbook_surface",
         description: "Enable runbook checks, active-build polling, RunbookService, navigator projections and automatic human-task completion. Off restores manual human tasks and stops runbook operations.",
