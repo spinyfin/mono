@@ -2117,7 +2117,7 @@ async fn run_resume_post_handshake(
         KIRO_SONNET_MODEL,
         Some("high"),
         Some(&session_id),
-        crate::BoundaryControlOptions::default(),
+        crate::BoundaryControlOptions,
     )
     .unwrap();
     fs::write(

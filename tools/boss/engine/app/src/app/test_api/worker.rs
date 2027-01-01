@@ -35,12 +35,6 @@ impl TestServer {
         self.inner.next_fanout_seq()
     }
 
-    /// Fixture-only forwarder of the production `verified_kiro_resume_enabled` operation. Shipped
-    /// binaries must not call this.
-    pub fn verified_kiro_resume_enabled(&self) -> bool {
-        self.inner.verified_kiro_resume_enabled()
-    }
-
     /// Fixture-only forwarder of the production `resume_failed_turn_worker` operation. Shipped
     /// binaries must not call this.
     pub async fn resume_failed_turn_worker(

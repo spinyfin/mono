@@ -207,7 +207,7 @@ impl KiroDriver {
     /// `--resume-id`, rerunning the full pre-brief integrity gate and confirming
     /// in-session effort when the model advertises a ladder.
     pub fn spawn_resume_invocation(&self, request: SpawnRequest<'_>, resume_session_id: &str) -> SpawnPlan {
-        self.spawn_resume_invocation_with_options(request, resume_session_id, crate::BoundaryControlOptions::default())
+        self.spawn_resume_invocation_with_options(request, resume_session_id, crate::BoundaryControlOptions)
     }
 
     pub fn spawn_resume_invocation_with_options(
@@ -692,7 +692,7 @@ impl AgentDriver for KiroDriver {
     }
 
     fn boundary_control(&self, run_id: &str) -> Option<Box<dyn crate::BoundaryControl>> {
-        self.boundary_control_with_options(run_id, crate::BoundaryControlOptions::default())
+        self.boundary_control_with_options(run_id, crate::BoundaryControlOptions)
     }
 
     fn boundary_control_with_options(

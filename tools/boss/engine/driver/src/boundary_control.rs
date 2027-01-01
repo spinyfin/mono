@@ -1,27 +1,10 @@
 //! Native prompt admission, interruption and explicit deadline checks.
 
 /// Engine runtime switches for a driver's boundary control.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BoundaryControlOptions {
-    /// Count only native turns that consumed a prompt admission, and ignore
-    /// `user` records that carry no prompt, when deciding whether the pane is
-    /// settled. Off restores the raw turn-count comparison.
-    pub attribute_native_turns: bool,
-    /// Reconcile prompt admissions by native transcript offsets and completed
-    /// hook records, normalize composer paste text before digest authorization,
-    /// skip Escape when no native turn is active, and fail unrecoverable sends
-    /// terminally instead of leaving them queued.
-    pub kiro_probe_delivery: bool,
-}
-
-impl Default for BoundaryControlOptions {
-    fn default() -> Self {
-        Self {
-            attribute_native_turns: true,
-            kiro_probe_delivery: true,
-        }
-    }
-}
+///
+/// Native turn attribution and probe delivery are always on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryControlOptions;
 
 /// Additional native evidence required before a persistent terminal accepts input.
 /// This is a control contract, not an activity reducer. Engines retain prompts in

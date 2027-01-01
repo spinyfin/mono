@@ -175,31 +175,8 @@ async fn probe_to_idle_kiro_worker_is_typed_without_escape_and_admitted_by_hook(
         },
     );
 
-    // Flag OFF reproduces the exact 3-Escape interrupt_failed wedge on an idle worker.
-    state
-        .feature_flags
-        .set(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG, false)
-        .unwrap();
-    let failed_probe = state.queue_probe(run.clone(), "status check while flag off".into(), false);
-    let failed = app::probe_interrupt::deliver_probe_interrupting(&state, &run, &failed_probe).await;
-    assert_eq!(failed.state, ProbeDeliveryState::InterruptFailed, "{:?}", failed.detail);
-    assert_eq!(failed.attempts, 3);
-    assert_eq!(runner.escape_presses(), 3);
-    assert!(runner.stdin().is_empty(), "failed interrupt must type nothing");
-    let detail = failed.detail.unwrap_or_default();
-    assert!(detail.contains("active turn: None"), "{detail}");
-    assert!(
-        detail.contains("native turns: 3; ended turns: 3; admitted prompts: 3"),
-        "{detail}"
-    );
-    assert!(detail.contains("admitted native turns: 2"), "{detail}");
-
-    // Flag ON (default): idle Kiro worker skips Escape, preserves queued notices,
-    // normalizes composer paste characters, and passes kiro-hook.py.
-    state
-        .feature_flags
-        .set(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG, true)
-        .unwrap();
+    // Idle Kiro worker skips Escape, preserves queued notices, normalizes
+    // composer paste characters, and passes kiro-hook.py.
     let escapes_before = runner.escape_presses();
     let probe = state.queue_probe(run.clone(), "report\tprogress\r\nand remaining checks".into(), false);
     let delivery = app::probe_interrupt::deliver_probe_interrupting(&state, &run, &probe).await;
@@ -405,32 +382,7 @@ async fn send_to_idle_kiro_worker_with_closed_fence_fails_terminally_instead_of_
     let control = state.boundary_control_for_run(&run).unwrap();
     control.stop_delivery().unwrap();
 
-    // Flag OFF reproduces the old silent-queue defect.
-    state
-        .feature_flags
-        .set(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG, false)
-        .unwrap();
-    let (_, legacy_probe) = state
-        .send_input_to_worker_with_receipt(&run, "legacy send".into())
-        .await
-        .unwrap();
-    let legacy_probe = legacy_probe.unwrap();
-    assert_eq!(
-        state.probe_lifecycle_state(&legacy_probe),
-        Some(ProbeDeliveryState::Queued),
-        "flag off reproduces indefinite queued state"
-    );
-    state.drain_pending_probes(
-        &run,
-        ProbeDeliveryState::Dropped,
-        "clean legacy queue before testing flag-on behaviour",
-    );
-
-    // Flag ON: fails immediately with a terminal state visible to the sender.
-    state
-        .feature_flags
-        .set(boss_feature_flags::KIRO_PROBE_DELIVERY_FLAG, true)
-        .unwrap();
+    // Closed idle fence fails immediately with a terminal state visible to the sender.
     let err = state
         .send_input_to_worker_with_receipt(&run, "must fail visibly".into())
         .await

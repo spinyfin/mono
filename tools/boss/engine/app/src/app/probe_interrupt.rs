@@ -427,8 +427,7 @@ async fn interrupt_and_confirm(
 ) -> Result<(ProbeInterruptOutcome, u8), InterruptFailure> {
     if let Some(control) = server_state.boundary_control_for_run(run_id) {
         refuse_if_write_transport_not_ready(server_state, run_id)?;
-        let probe_delivery_fix = server_state.kiro_probe_delivery_enabled();
-        if probe_delivery_fix && control.input_ready().unwrap_or(false) {
+        if control.input_ready().unwrap_or(false) {
             return Ok((ProbeInterruptOutcome::NotNeeded, 0));
         }
         let min_window = server_state
@@ -438,12 +437,7 @@ async fn interrupt_and_confirm(
             .map_or(budget.minimum_window, |p| {
                 p.worst_case_duration() + Duration::from_secs(1)
             });
-        let settled = if probe_delivery_fix {
-            control.input_ready().unwrap_or(false)
-        } else {
-            control.interrupt_settled().unwrap_or(false)
-        };
-        if !settled && budget.deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
+        if budget.deadline.saturating_duration_since(tokio::time::Instant::now()) < min_window {
             return Err(InterruptFailure {
                 outcome: ProbeInterruptOutcome::DeadlineExceeded,
                 attempts: 0,

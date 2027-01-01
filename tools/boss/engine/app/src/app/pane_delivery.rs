@@ -809,8 +809,7 @@ impl ServerState {
         // revocation all use the same composer-stable text.
         let text = driver.prepare_pane_text(text);
         let text = text.as_ref();
-        let control_options = self.boundary_control_options();
-        let control = driver.boundary_control_with_options(run_id, control_options);
+        let control = driver.boundary_control(run_id);
         let prepared_text = driver.prepare_pane_text(text);
         let prepared_text = match control.as_ref() {
             Some(control) => std::borrow::Cow::Owned(control.prepare_input(&prepared_text).into_owned()),

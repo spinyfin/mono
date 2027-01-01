@@ -617,7 +617,7 @@ fn session_turn_baseline(
     kiro_home: &Path,
     control_dir: &Path,
     session_id: &str,
-    options: crate::BoundaryControlOptions,
+    _options: crate::BoundaryControlOptions,
 ) -> anyhow::Result<SessionTurnBaseline> {
     let Ok(sessions_dir) = fs::read_dir(kiro_home.join("sessions")) else {
         return Ok(SessionTurnBaseline::default());
@@ -655,14 +655,6 @@ fn session_turn_baseline(
             }
             ledger.apply_refused_turns(&refused);
             let turns = ledger.turns.len() as u64;
-            if !options.kiro_probe_delivery {
-                return Ok(SessionTurnBaseline {
-                    turn_starts,
-                    // Resume ignores the live attribution switch: self-started
-                    // turns and blank cancellation records never consumed admission.
-                    admitted_turns: admission.admitted_turns(turns) as usize,
-                });
-            }
             let transcript_attributed =
                 turns.saturating_sub(admission.self_started_with_completed) + admission.steered_admissions;
             let admitted_turns = super::pending_input::inspect(control_dir, |state| {

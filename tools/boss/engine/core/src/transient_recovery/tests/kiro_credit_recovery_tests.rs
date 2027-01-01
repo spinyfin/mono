@@ -9,7 +9,6 @@ mod provider_stall_move_tests;
 struct KiroNudger {
     pane: String,
     fail: bool,
-    verified: bool,
     nudged: tokio::sync::Mutex<Vec<String>>,
     captures: std::sync::atomic::AtomicUsize,
     interrupts: std::sync::atomic::AtomicUsize,
@@ -17,9 +16,6 @@ struct KiroNudger {
 
 #[async_trait]
 impl WorkerNudger for KiroNudger {
-    fn verified_kiro_resume_enabled(&self) -> bool {
-        self.verified
-    }
     async fn capture_worker(&self, _: &str) -> Result<String, String> {
         self.captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.pane.clone())
@@ -117,7 +113,6 @@ impl Fixture {
         KiroNudger {
             pane: refusal_pane(),
             fail,
-            verified: true,
             nudged: Default::default(),
             captures: Default::default(),
             interrupts: Default::default(),
@@ -180,9 +175,6 @@ struct ResumeError {
 
 #[async_trait]
 impl WorkerNudger for ResumeError {
-    fn verified_kiro_resume_enabled(&self) -> bool {
-        self.inner.verified
-    }
     async fn capture_worker(&self, id: &str) -> Result<String, String> {
         self.inner.capture_worker(id).await
     }
@@ -228,37 +220,6 @@ async fn owner_draft_keeps_the_worker_then_escalates_without_requeue() {
             .body_markdown
             .contains("same worker and workspace are preserved")
     );
-    // Turning the kill switch off restores requeue even after credit retries
-    // were exhausted and escalated.
-    let flag_off = ResumeError {
-        inner: KiroNudger {
-            verified: false,
-            ..f.nudger(false)
-        },
-        error: ResumeTurnError::Resumable("Kiro composer is not empty and idle; no retry text written".into()),
-    };
-    assert_eq!(f.pass(&flag_off, 750).await.resumed, 1);
-    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
-    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
-}
-
-#[tokio::test]
-async fn flag_off_failed_credit_resume_requeues_without_retry_budget_charge() {
-    let f = Fixture::new(&[]).await;
-    let nudger = KiroNudger {
-        verified: false,
-        ..f.nudger(true)
-    };
-    f.pass(&nudger, 0).await;
-    assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
-    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
-    let execution = f.db.get_execution(&f.exec).unwrap();
-    assert_eq!(execution.status, ExecutionStatus::Orphaned);
-    assert_eq!(execution.transient_failure_count, 2);
-    assert_eq!(
-        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
-        f.clock + 600
-    );
 }
 
 #[tokio::test]
@@ -292,7 +253,6 @@ async fn ordinary_idle_does_not_hold_or_resume() {
     let nudger = KiroNudger {
         pane: "> ask a question or describe a task".into(),
         fail: false,
-        verified: true,
         nudged: Default::default(),
         captures: Default::default(),
         interrupts: Default::default(),
@@ -311,7 +271,6 @@ async fn native_error_is_preferred_and_needs_no_pane_text() {
     let nudger = KiroNudger {
         pane: String::new(),
         fail: false,
-        verified: true,
         nudged: Default::default(),
         captures: Default::default(),
         interrupts: Default::default(),

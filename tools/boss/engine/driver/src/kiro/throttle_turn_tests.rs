@@ -129,34 +129,10 @@ async fn throttled_turn_placeholder_prompt_no_longer_wedges_input_after_acknowle
     for row in rows(REQUESTS) {
         fx.append(&row);
     }
-    // With native turn attribution off, the empty trailing user record
-    // wedges input until prepare_throttled_turn_retry acknowledges it.
-    let legacy = KiroDriver::default()
-        .boundary_control_with_options(
-            &fx.run,
-            crate::BoundaryControlOptions {
-                attribute_native_turns: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(!legacy.input_ready().unwrap());
-    assert!(legacy.unsettled_detail().unwrap().contains("pending user record: true"));
-    legacy.prepare_throttled_turn_retry().unwrap();
-    assert!(legacy.input_ready().unwrap());
-    // The acknowledgement is durable across a fresh ledger read.
-    super::super::native_records::forget(&fx.run);
-    assert!(legacy.input_ready().unwrap());
-    // Idempotent once nothing is pending.
-    legacy.prepare_throttled_turn_retry().unwrap();
-
-    // With native turn attribution on (default), blank user records are
-    // already non-pending, and a real prompt afterwards still blocks input.
     let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
     assert!(control.input_ready().unwrap());
     control.prepare_throttled_turn_retry().unwrap();
     fx.append(&json!({"id":"real", "payload":{"type":"user", "content":[{"type":"text","text":"continue"}]}}));
-    assert!(!legacy.input_ready().unwrap());
     assert!(!control.input_ready().unwrap());
     assert!(control.prepare_throttled_turn_retry().is_err());
 }
@@ -173,20 +149,8 @@ async fn refused(name: &str, rows: Vec<Value>, admitted: u64) -> bool {
         Ok(())
     })
     .unwrap();
-    let legacy = KiroDriver::default()
-        .boundary_control_with_options(
-            &fx.run,
-            crate::BoundaryControlOptions {
-                attribute_native_turns: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let legacy_refused = legacy.prepare_throttled_turn_retry().is_err();
-    assert!(!legacy.input_ready().unwrap(), "{name} must stay closed");
     let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
-    let default_refused = control.prepare_throttled_turn_retry().is_err();
-    legacy_refused && default_refused
+    control.prepare_throttled_turn_retry().is_err()
 }
 
 #[tokio::test]
@@ -222,16 +186,10 @@ async fn interrupt_acknowledges_only_unadmitted_empty_error_residue() {
         fx.append(&row);
     }
     let driver = KiroDriver::default();
-    let control = driver
-        .boundary_control_with_options(
-            &fx.run,
-            crate::BoundaryControlOptions {
-                attribute_native_turns: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(!control.input_ready().unwrap());
+    let control = driver.boundary_control(&fx.run).unwrap();
+    // Native attribution treats the empty trailing user record as non-pending,
+    // so the fence is already open. Interrupt still acknowledges that residue.
+    assert!(control.input_ready().unwrap());
     control.begin_interrupt().unwrap();
     assert!(control.interrupt_settled().unwrap());
     control.finish_interrupt().unwrap();
@@ -251,24 +209,12 @@ async fn interrupt_acknowledges_only_unadmitted_empty_error_residue() {
 }
 
 #[tokio::test]
-async fn pending_admission_and_disabled_delivery_switch_keep_error_residue_closed() {
+async fn pending_admission_keeps_error_residue_closed() {
     let fx = NativeFixture::new("error-interrupt-pending").await;
     for row in rows(CREDITS) {
         fx.append(&row);
     }
     let driver = KiroDriver::default();
-    let disabled = driver
-        .boundary_control_with_options(
-            &fx.run,
-            crate::BoundaryControlOptions {
-                attribute_native_turns: false,
-                kiro_probe_delivery: false,
-            },
-        )
-        .unwrap();
-    disabled.begin_interrupt().unwrap();
-    assert!(!disabled.interrupt_settled().unwrap());
-    disabled.abort_interrupt().unwrap();
     super::super::pending_input::update(&fx.control, |state| {
         state.admitted = 2;
         Ok(())

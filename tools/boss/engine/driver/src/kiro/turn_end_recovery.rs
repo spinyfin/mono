@@ -29,19 +29,15 @@ const PARKED_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 
 pub(super) struct KiroControl {
     run: String,
-    options: BoundaryControlOptions,
 }
 
 impl KiroControl {
     pub fn new(run: impl Into<String>) -> Self {
-        Self::with_options(run, BoundaryControlOptions::default())
+        Self { run: run.into() }
     }
 
-    pub fn with_options(run: impl Into<String>, options: BoundaryControlOptions) -> Self {
-        Self {
-            run: run.into(),
-            options,
-        }
+    pub fn with_options(run: impl Into<String>, _options: BoundaryControlOptions) -> Self {
+        Self::new(run)
     }
 
     fn binding(&self) -> KiroBinding {
@@ -49,18 +45,9 @@ impl KiroControl {
     }
 
     pub fn validate_resume(&self) -> anyhow::Result<()> {
-        // Resume always attributes native turns, independently of the runtime
-        // switch for live boundary checks; only the delivery switch applies.
-        let resume = Self::with_options(
-            &self.run,
-            BoundaryControlOptions {
-                attribute_native_turns: true,
-                ..self.options
-            },
-        );
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             ensure!(
-                !state.interrupting && state.permitted.is_none() && resume.settled(state)?,
+                !state.interrupting && state.permitted.is_none() && self.settled(state)?,
                 "Kiro resume requires all admitted turns to have recorded boundaries"
             );
             Ok(())
@@ -78,27 +65,13 @@ impl KiroControl {
         records: &native_records::NativeRecords,
         state: &pending_input::InputAdmission,
     ) -> u64 {
-        let turns = records.ledger.turns.len() as u64;
-        if !self.options.attribute_native_turns {
-            return turns;
-        }
-        if self.options.kiro_probe_delivery {
-            records
-                .admission
-                .consumed_admissions(state.admitted, &state.admitted_at_bytes)
-        } else {
-            records.admission.admitted_turns(turns)
-        }
+        records
+            .admission
+            .consumed_admissions(state.admitted, &state.admitted_at_bytes)
     }
 
     fn has_pending_prompt(&self, records: &native_records::NativeRecords) -> bool {
-        if !self.options.attribute_native_turns {
-            records.pending_user
-        } else if self.options.kiro_probe_delivery {
-            records.admission.pending_unstarted_prompt
-        } else {
-            records.admission.pending_prompt
-        }
+        records.admission.pending_unstarted_prompt
     }
 
     /// Every hook admission has its native turn and no native prompt is
@@ -114,7 +87,7 @@ impl KiroControl {
     /// Release empty or hook-refused input left by a failed turn only after
     /// every admitted prompt has a settled turn. No admitted input is consumed.
     fn settle_error_prompt(&self, state: &pending_input::InputAdmission) -> anyhow::Result<()> {
-        if !self.options.kiro_probe_delivery || state.permitted.is_some() {
+        if state.permitted.is_some() {
             return Ok(());
         }
         let orphaned = native_records::read(&self.run, |records, complete| {
@@ -155,19 +128,15 @@ impl BoundaryControl for KiroControl {
     }
 
     fn prepare_input<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.options.kiro_probe_delivery {
-            std::borrow::Cow::Owned(super::composer_text::composer_stable(text))
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        }
+        std::borrow::Cow::Owned(super::composer_text::composer_stable(text))
     }
 
     fn pane_submit_settle(&self) -> Option<Duration> {
-        self.options.kiro_probe_delivery.then_some(SUBMIT_SETTLE)
+        Some(SUBMIT_SETTLE)
     }
 
     fn parked_confirm_timeout(&self) -> Option<Duration> {
-        self.options.kiro_probe_delivery.then_some(PARKED_CONFIRM_WINDOW)
+        Some(PARKED_CONFIRM_WINDOW)
     }
 
     fn interrupt_active(&self) -> anyhow::Result<bool> {
@@ -175,9 +144,6 @@ impl BoundaryControl for KiroControl {
     }
 
     fn reserved_input_started(&self) -> anyhow::Result<bool> {
-        if !self.options.kiro_probe_delivery {
-            return Ok(false);
-        }
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             if state.stopped
                 || state.interrupting
@@ -195,9 +161,6 @@ impl BoundaryControl for KiroControl {
     }
 
     fn reserved_input_awaiting_turn_start(&self) -> anyhow::Result<bool> {
-        if !self.options.kiro_probe_delivery {
-            return Ok(false);
-        }
         pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
             if state.stopped
                 || state.interrupting
@@ -225,22 +188,20 @@ impl BoundaryControl for KiroControl {
     }
 
     fn prepare_failed_turn_retry(&self, pane: &str) -> anyhow::Result<()> {
-        if self.options.kiro_probe_delivery {
-            let settled = pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
-                ensure!(
-                    !state.stopped && !state.interrupting && state.permitted.is_none(),
-                    "Kiro admission fence is closed"
-                );
-                self.binding().verify_boundary()?;
-                self.settle_error_prompt(state)?;
-                Ok(self.settled(state)?
-                    && native_records::read(&self.run, |records, _| {
-                        Ok(records.last_stop_reason.as_deref() == Some("error"))
-                    })?)
-            })?;
-            if settled {
-                return Ok(());
-            }
+        let settled = pending_input::inspect(&home::control_dir_for_run(&self.run)?, |state| {
+            ensure!(
+                !state.stopped && !state.interrupting && state.permitted.is_none(),
+                "Kiro admission fence is closed"
+            );
+            self.binding().verify_boundary()?;
+            self.settle_error_prompt(state)?;
+            Ok(self.settled(state)?
+                && native_records::read(&self.run, |records, _| {
+                    Ok(records.last_stop_reason.as_deref() == Some("error"))
+                })?)
+        })?;
+        if settled {
+            return Ok(());
         }
         ensure!(
             super::turn_failure::from_pane(pane).is_some(),
@@ -298,11 +259,7 @@ impl BoundaryControl for KiroControl {
                     "Kiro throttle retry requires a settled turn that ended in error and no pending admission"
                 );
                 let orphaned = records.orphaned_prompt().map(str::to_owned);
-                let pending = if self.options.attribute_native_turns {
-                    self.has_pending_prompt(records)
-                } else {
-                    records.pending_user && orphaned.is_none()
-                };
+                let pending = self.has_pending_prompt(records);
                 ensure!(
                     !pending,
                     "Kiro throttle retry found a pending prompt that is not an empty placeholder"
@@ -343,13 +300,13 @@ impl BoundaryControl for KiroControl {
                 "Kiro input requires a recorded boundary and no pending admission"
             );
             self.binding().verify_boundary()?;
-            pending_input::reserve_with_composer(state, text, self.options.kiro_probe_delivery);
+            pending_input::reserve_with_composer(state, text, true);
             Ok(())
         })
     }
 
     fn revoke_input(&self, text: &str) -> anyhow::Result<()> {
-        let expected = pending_input::prompt_digest_with_composer(text, self.options.kiro_probe_delivery);
+        let expected = pending_input::prompt_digest_with_composer(text, true);
         pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             if state.permitted.as_deref() == Some(expected.as_str()) {
                 state.permitted = None;
@@ -480,12 +437,8 @@ impl BoundaryControl for KiroControl {
                     records.admission.detail(),
                     records.pending_user,
                     complete,
-                    if self.options.attribute_native_turns {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    if self.options.kiro_probe_delivery { "on" } else { "off" },
+                    "on",
+                    "on",
                 ))
             })
         })

@@ -236,11 +236,6 @@ macro_rules! forward_test_server_runtime_traits {
                 boss_engine_runtime::transient_recovery::WorkerNudger::nudge_worker($delegate, run_id, text).await
             }
 
-            fn verified_kiro_resume_enabled(&self) -> bool {
-                let $self = self;
-                boss_engine_runtime::transient_recovery::WorkerNudger::verified_kiro_resume_enabled($delegate)
-            }
-
             async fn resume_failed_turn_worker(
                 &self,
                 run_id: &str,

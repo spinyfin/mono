@@ -49,10 +49,6 @@ impl std::error::Error for ResumeTurnError {}
 pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
 
-    fn verified_kiro_resume_enabled(&self) -> bool {
-        true
-    }
-
     /// Resume a corroborated turn failure through the driver's admission control.
     /// Skip interruption when cancellation was already sent or the failure must
     /// only be retried at its observed idle prompt.

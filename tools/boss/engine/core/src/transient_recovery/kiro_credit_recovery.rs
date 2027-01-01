@@ -13,7 +13,7 @@ use super::*;
 use crate::driver::kiro::credit_rate_limit::is_credit_rate_limit;
 use crate::driver::kiro::retry_log::{self, RetryEvidence};
 use crate::driver::kiro::turn_failure::{
-    NETWORK_MESSAGE, from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
+    from_pane, is_network_failure, is_recoverable, pane_is_busy, pane_observation,
 };
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
 use boss_engine_storage_values::attention_kinds::{
@@ -140,37 +140,22 @@ pub(super) async fn recover(
         },
         None => None,
     };
-    // Structured, flagged provider errors take precedence. Pane matching is
-    // only a fallback when the native tail supplies no error at all.
-    // Recovered records must not keep forcing pane captures or metadata writes.
-    let verified = cx.nudger.verified_kiro_resume_enabled();
-    if !verified
-        && recovery
-            .as_ref()
-            .is_some_and(|previous| previous.identity.starts_with("kiro-network-turn:"))
-    {
-        cx.work_db.delete_metadata(&key)?;
-        tracing::info!(
-            execution_id = execution.id,
-            "Kiro structured network recovery disabled; retiring pending retry"
-        );
-        recovery = None;
-    }
+    // Structured provider errors take precedence. Pane matching is only a
+    // fallback when the native tail supplies no error at all. Recovered
+    // records must not keep forcing pane captures or metadata writes.
     let network_pending = recovery
         .as_ref()
-        .is_some_and(|previous| structured_network_failure(verified, &previous.evidence) && !previous.recovered);
+        .is_some_and(|previous| structured_network_failure(&previous.evidence) && !previous.recovered);
     let retry = {
         let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
     };
     // A structured throttle turn end is definitive; no pane text is needed.
     let throttled = throttle::observe(&inspection.lines);
-    let network = verified
-        .then(|| crate::driver::kiro::error_turn::network_failure(&inspection.lines))
-        .flatten();
+    let network = crate::driver::kiro::error_turn::network_failure(&inspection.lines);
     let display = inspection.lines.iter().rev().find(|line| line["key"] == "displayError");
     let decision = serde_json::json!({
-        "verified_resume": verified,
+        "verified_resume": true,
         "transcript_available": !inspection.lines.is_empty(),
         "error_type": display.map(|line| &line["value"]["errorType"]),
         "retry_error_type": display.map(|line| &line["value"]["retryErrorType"]),
@@ -203,7 +188,7 @@ pub(super) async fn recover(
             None
         }
         RetryLook::Miss | RetryLook::Skipped => match inspection.trailing_error.as_deref() {
-            Some(error) if recoverable_structured_error(verified, error) => {
+            Some(error) if recoverable_structured_error(error) => {
                 let idle = should_inspect(state.activity)
                     || cx
                         .nudger
@@ -235,11 +220,7 @@ pub(super) async fn recover(
                 Some(text) => {
                     note_pane_capture(cx.throttle, &execution.id, now);
                     pane_busy = pane_is_busy(&text);
-                    let observation = if cx.nudger.verified_kiro_resume_enabled() {
-                        pane_observation(&text)
-                    } else {
-                        crate::driver::kiro::turn_failure::legacy_pane_observation(&text)
-                    };
+                    let observation = pane_observation(&text);
                     pane_absent = observation.is_none();
                     observation.map(|(text, pane_identity)| {
                         let identity = if is_network_failure(&text) {
@@ -272,7 +253,7 @@ pub(super) async fn recover(
     }
     if evidence
         .as_ref()
-        .is_some_and(|(message, _, _)| structured_network_failure(verified, message))
+        .is_some_and(|(message, _, _)| structured_network_failure(message))
         || (evidence.is_none() && network_pending)
     {
         return network::recover(
@@ -489,7 +470,7 @@ pub(super) async fn recover(
         return Ok(RecoveryResult::Handled);
     }
     if recovery.resume_at.is_none() {
-        if cx.nudger.verified_kiro_resume_enabled() && recovery.credit_attempts >= cx.policy.max_attempts() {
+        if recovery.credit_attempts >= cx.policy.max_attempts() {
             let last = recovery
                 .delivery_error
                 .clone()
@@ -534,7 +515,7 @@ pub(super) async fn recover(
                 return Ok(RecoveryResult::Handled);
             }
             Err(error) => {
-                if cx.nudger.verified_kiro_resume_enabled() && !error.is_worker_lost() {
+                if !error.is_worker_lost() {
                     return hold_resumable_credit_failure(cx, execution, &key, recovery, now, error.message(), outcome)
                         .await;
                 }
@@ -676,20 +657,12 @@ fn retry_look(
         .unwrap_or(RetryLook::Miss)
 }
 
-fn structured_network_failure(verified: bool, text: &str) -> bool {
-    if verified {
-        is_network_failure(text)
-    } else {
-        text.contains(NETWORK_MESSAGE)
-    }
+fn structured_network_failure(text: &str) -> bool {
+    is_network_failure(text)
 }
 
-fn recoverable_structured_error(verified: bool, text: &str) -> bool {
-    if verified {
-        is_recoverable(text)
-    } else {
-        text.contains(NETWORK_MESSAGE) || is_credit_rate_limit(text)
-    }
+fn recoverable_structured_error(text: &str) -> bool {
+    is_recoverable(text)
 }
 
 fn retry_loop_still_live(execution_id: &str, lines: &[Value], recovery: &Recovery) -> bool {

@@ -1546,12 +1546,7 @@ impl PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions {
-            attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
-            kiro_probe_delivery: self
-                .feature_flags
-                .is_enabled(crate::feature_flags::KIRO_PROBE_DELIVERY_FLAG),
-        });
+        launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions);
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {
                 model: &spawn_config.model,
