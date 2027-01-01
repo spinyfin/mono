@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Finished command runs the real check</title>
+    <link rel="stylesheet" href="runbook-ui.css" />
+  </head>
+  <body>
+    <div class="app">
+      <div class="traffic">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <div class="titlebar">Boss — Release Boss iOS to TestFlight</div>
+      </div>
+      <div class="body">
+        <aside class="nav">
+          <h2>Needs Attention</h2>
+          <div class="card selected">
+            <div class="name">Release Boss iOS to TestFlight</div>
+            <div class="progress"><span></span></div>
+            <div class="turn">Checking S5 after your command</div>
+          </div>
+        </aside>
+        <section class="main">
+          <div class="banner">
+            <div class="topline">
+              <h1>Release Boss iOS to TestFlight</h1>
+              <span class="pill">Boss iOS</span>
+            </div>
+            <div class="counts">
+              <span><b>4</b> checked</span><span><b>1</b> checking…</span>
+            </div>
+          </div>
+          <div class="split">
+            <div class="outline">
+              <div class="filters"><span class="filter on">All (8)</span></div>
+              <div class="step sel">
+                <svg class="icon" viewBox="0 0 16 16">
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6"
+                    fill="none"
+                    stroke="#5c6170"
+                    stroke-width="2"
+                    stroke-dasharray="3 2"
+                  />
+                </svg>
+                <div>
+                  <div>
+                    <span class="code">S5</span>
+                    <span class="stitle">Store four new Buildkite cluster secrets</span>
+                  </div>
+                  <div class="sub">Checking after your command…</div>
+                </div>
+              </div>
+            </div>
+            <div class="workbench">
+              <div class="work">
+                <div class="box">
+                  <h2>
+                    <span class="code">S5</span> Store four new Buildkite cluster secrets
+                    <span class="badge">Checking…</span>
+                  </h2>
+                </div>
+                <div class="box">
+                  <div class="prose">
+                    The command exited 0. Boss is running S5’s real Buildkite check (secret names
+                    and <code>mono-boss-ios-release</code> access policy). A failed command would
+                    not have started this check.
+                  </div>
+                  <div class="evidence">
+                    Not found yet · checked after your command — 4 of 8 names, pipeline access still
+                    missing on the shared secrets
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="terminal">
+            <div class="term-head">
+              <b>Your Terminal</b>
+              <span>~</span>
+              <span class="lock">Private · Not read by agents or saved</span>
+              <span style="flex: 1"></span>
+              <span>Following S5</span>
+            </div>
+            <div class="checking-note">
+              Command finished · running S5’s real check (exit status stays in Boss.app)
+            </div>
+            <div class="term-body">
+              <span class="prompt">brianduff@mac ~ %</span> base64 -i ~/Desktop/dist.p12 | tr -d
+              '\n' | pbcopy <span class="prompt">brianduff@mac ~ %</span>
+              <span class="cursor"></span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <p class="caption">
+      A command that exits 0 is only a reason to run the step’s real check. CHECKED is written only
+      if that check passes; the exit code never leaves the Mac.
+    </p>
+  </body>
+</html>

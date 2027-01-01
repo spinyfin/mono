@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ask about selection</title>
+    <link rel="stylesheet" href="runbook-ui.css" />
+  </head>
+  <body>
+    <div class="app" style="position: relative">
+      <div class="traffic">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <div class="titlebar">Boss — Release Boss iOS to TestFlight</div>
+      </div>
+      <div class="body">
+        <aside class="nav">
+          <h2>Needs Attention</h2>
+          <div class="card selected"><div class="name">Release Boss iOS to TestFlight</div></div>
+        </aside>
+        <section class="main">
+          <div class="banner">
+            <div class="topline"><h1>Release Boss iOS to TestFlight</h1></div>
+          </div>
+          <div class="split">
+            <div class="outline">
+              <div class="filters"><span class="filter on">All (8)</span></div>
+              <div class="step sel need">
+                <div class="icon"></div>
+                <div>
+                  <div>
+                    <span class="code">S5</span>
+                    <span class="stitle">Store four new Buildkite cluster secrets</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="workbench">
+              <div class="work">
+                <div class="box">
+                  <h2><span class="code">S5</span> Store four new Buildkite cluster secrets</h2>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="terminal">
+            <div class="term-head">
+              <b>Your Terminal</b>
+              <span>~</span>
+              <span class="lock">Private · Not read by agents or saved</span>
+              <span style="flex: 1"></span>
+              <button class="btn">Ask about selection…</button>
+            </div>
+            <div class="term-body">
+              <span class="prompt">brianduff@mac ~ %</span> bk cluster secret list KEY POLICY
+              BOSS_DEVELOPER_TEAM_ID flunge-macos APP_STORE_CONNECT_KEY_ID flunge-macos
+              APP_STORE_CONNECT_ISSUER_ID flunge-macos APP_STORE_CONNECT_PRIVATE_KEY flunge-macos
+            </div>
+          </div>
+        </section>
+      </div>
+      <div class="overlay">
+        <div class="sheet" style="width: 520px">
+          <h3>Ask about this selection</h3>
+          <p>
+            Only this text is sent, after you click Send to chat. Remove secrets first. Nothing is
+            placed in Coordinator Chat before then.
+          </p>
+          <div class="preview">
+            KEY POLICY BOSS_DEVELOPER_TEAM_ID flunge-macos APP_STORE_CONNECT_KEY_ID flunge-macos
+          </div>
+          <div class="qfield">Why don’t these four shared secrets list mono-boss-ios-release?</div>
+          <div class="row">
+            <button class="btn">Cancel</button>
+            <button class="btn primary">Send to chat</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="caption">
+      Ask about selection… shows an editable preview of the exact terminal text that will be sent
+      with the question and the step name. Cancel sends nothing.
+    </p>
+  </body>
+</html>

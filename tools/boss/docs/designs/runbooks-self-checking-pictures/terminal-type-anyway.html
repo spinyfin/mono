@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Type Anyway confirmation</title>
+    <link rel="stylesheet" href="runbook-ui.css" />
+  </head>
+  <body>
+    <div class="app" style="position: relative">
+      <div class="traffic">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <div class="titlebar">Boss — Release Boss iOS to TestFlight</div>
+      </div>
+      <div class="body">
+        <aside class="nav">
+          <h2>Needs Attention</h2>
+          <div class="card selected"><div class="name">Release Boss iOS to TestFlight</div></div>
+        </aside>
+        <section class="main">
+          <div class="banner">
+            <div class="topline"><h1>Release Boss iOS to TestFlight</h1></div>
+          </div>
+          <div class="split">
+            <div class="outline">
+              <div class="filters"><span class="filter on">All (8)</span></div>
+              <div class="step sel need">
+                <div class="icon"></div>
+                <div>
+                  <div>
+                    <span class="code">S5</span>
+                    <span class="stitle">Store four new Buildkite cluster secrets</span>
+                  </div>
+                  <div class="sub amber">Your turn (you)</div>
+                </div>
+              </div>
+            </div>
+            <div class="workbench">
+              <div class="work">
+                <div class="box">
+                  <h2><span class="code">S5</span> Store four new Buildkite cluster secrets</h2>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="terminal">
+            <div class="term-head">
+              <b>Your Terminal</b><span>~</span
+              ><span class="lock">Private · Not read by agents or saved</span>
+            </div>
+            <div class="term-body">
+              PID USER %CPU COMMAND 412 brian 3.1 top 220 root 0.4 WindowServer
+
+              <span class="prompt">top</span> is in front of the shell.
+            </div>
+          </div>
+        </section>
+      </div>
+      <div class="overlay">
+        <div class="sheet">
+          <h3>top is running here</h3>
+          <p>
+            Type the command anyway? Put in terminal will type one line and will not press Return.
+            Cancel is the default.
+          </p>
+          <div class="row">
+            <button class="btn primary">Cancel</button>
+            <button class="btn">Type Anyway</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="caption">
+      Confirmation before typing into another foreground program (case d). Default is Cancel.
+      Close/quit while a command is running uses the same pattern: Keep It Open (default) vs Close
+      and Stop It.
+    </p>
+  </body>
+</html>
