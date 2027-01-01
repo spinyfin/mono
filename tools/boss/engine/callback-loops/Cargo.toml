@@ -1,0 +1,14 @@
+[package]
+name = "boss-engine-callback-loops"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-engine-callback-registry = { path = "../callback-registry" }
+boss-event-bus = { path = "../event-bus" }
+boss-task-scope = { path = "../task-scope" }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }

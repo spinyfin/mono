@@ -1340,6 +1340,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-callback-loops"
+version = "0.1.0"
+dependencies = [
+ "boss-engine-callback-registry",
+ "boss-event-bus",
+ "boss-task-scope",
+ "tokio",
+]
+
+[[package]]
 name = "boss-engine-callback-registry"
 version = "0.1.0"
 dependencies = [
@@ -2092,6 +2102,7 @@ dependencies = [
  "boss-engine-acp-worker",
  "boss-engine-attachments",
  "boss-engine-automation-schedule",
+ "boss-engine-callback-loops",
  "boss-engine-callback-registry",
  "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",
