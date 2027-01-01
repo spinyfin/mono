@@ -32,6 +32,8 @@ pub(super) struct ApplyOutcome {
     /// Tasks dropped from the plan that stay open, and are held, because
     /// unstarted work outside the plan still waits on them.
     pub keep_gating: Vec<String>,
+    /// Applied entries with no known task, which were therefore left alone.
+    pub unidentified: Vec<String>,
 }
 
 /// One merged correction: the plan the tasks came from and its replacement.
@@ -112,10 +114,12 @@ pub(super) fn apply_plan_to_tasks(
 
     // Capture every old entry's task before anything is mutated.
     let mut old_tasks: HashMap<usize, String> = HashMap::new();
+    let mut unidentified = Vec::new();
     let mut before: HashMap<String, Before> = HashMap::new();
     for entry in &diff.matched {
         let Some(old_index) = entry.old_index else { continue };
         let Some((task_id, name, description, priority)) = mapped_task(tx, &design.id, &entry.key)? else {
+            unidentified.push(applied.entries[old_index].title.trim().to_owned());
             continue;
         };
         let Some(task) = query_task(tx, &task_id)? else {
@@ -127,7 +131,10 @@ pub(super) fn apply_plan_to_tasks(
         before.insert(task_id, Before { task, underway, edited });
     }
 
-    let mut out = ApplyOutcome::default();
+    let mut out = ApplyOutcome {
+        unidentified,
+        ..Default::default()
+    };
     let mut new_tasks: HashMap<usize, String> = HashMap::new();
     let mut archived: HashSet<String> = HashSet::new();
     let mut renames: Vec<(String, String)> = Vec::new();

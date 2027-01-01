@@ -1646,3 +1646,163 @@ fn merge_signoff_of_a_correction_follows_the_correcting_pr() {
     merge_reviewed(&db, &followup, &head);
     assert!(applied(&db, &project));
 }
+
+/// Turn the database back into one written before corrections existed, then
+/// reopen it so the migration runs against populated rows.
+fn reopen_as_pre_correction(dir: &tempfile::TempDir, db: WorkDb) -> WorkDb {
+    let path: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER project_plan_correction_opens;
+         DROP TABLE project_plan_entry_tasks;
+         DROP TABLE project_plan_holds;
+         DROP TABLE project_plan_correction_decisions;",
+    )
+    .unwrap();
+    for column in [
+        "applied_plan_json",
+        "applied_at",
+        "applied_pr_url",
+        "applied_pr_sha",
+        "correction_work_item_id",
+        "correction_pr_url",
+        "correction_summary",
+        "continues_json",
+        "correction_merged_pr_url",
+        "correction_merged_pr_sha",
+        "correction_ended",
+    ] {
+        conn.execute_batch(&format!("ALTER TABLE project_plan_proposals DROP COLUMN {column}"))
+            .unwrap();
+    }
+    conn.execute(
+        "DELETE FROM schema_migrations WHERE id = ?1",
+        [crate::project_plans::CORRECTION_MIGRATION_ID],
+    )
+    .unwrap();
+    drop(conn);
+    drop(db);
+    assert!(std::path::Path::new(&path).starts_with(dir.path().canonicalize().unwrap()));
+    crate::test_support::open_with_cached_schema(path.into()).unwrap()
+}
+
+#[test]
+fn a_plan_populated_before_corrections_existed_can_be_corrected() {
+    let (dir, db, design, execution) = fixture();
+    let old = graph(
+        vec![
+            idless(Some("cleanup"), "Clean flags"),
+            idless(Some("renamed"), "Remove leftover files"),
+            idless(Some("lost"), "Tidy the docs"),
+        ],
+        vec![],
+    );
+    assert_eq!(
+        submit(&db, &design, &execution, &old, "old").state,
+        ProposalState::Applied
+    );
+    let project = project_id(&db, &design);
+    let product = task(&db, &design).product_id;
+    // What materialization of the era wrote: tasks tagged with the planner run.
+    let run = db
+        .claim_planner_run(crate::ClaimPlannerRunInput {
+            project_id: &project,
+            product_id: &product,
+            design_task_id: Some(&design),
+            caller: "merge_trigger",
+        })
+        .unwrap()
+        .unwrap();
+    execute(
+        &db,
+        "UPDATE planner_runs SET model = 'project_plan_proposal' WHERE id = ?1",
+        &run.id,
+    );
+    for (index, planned) in old.entries.iter().enumerate() {
+        let projected = boss_engine_planner_validation::plan_projection::project_entry(planned, index, true);
+        let created = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(product.clone())
+                    .project_id(project.clone())
+                    .name(projected.name)
+                    .description(projected.description)
+                    .effort_level(projected.effort)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET planner_run_id = ?2 WHERE id = ?1",
+                params![created.id, run.id],
+            )
+            .unwrap();
+    }
+    let renamed = task_named(&db, &project, "Remove leftover files").id;
+    execute(&db, "UPDATE tasks SET name = 'Owner title' WHERE id = ?1", &renamed);
+    let lost = task_named(&db, &project, "Tidy the docs").id;
+    execute(
+        &db,
+        "UPDATE tasks SET name = 'Docs', description = 'Rewritten by the owner' WHERE id = ?1",
+        &lost,
+    );
+    // Same title as an entry, but no planner run created it.
+    let stranger = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product.clone())
+                .project_id(project.clone())
+                .name("Tidy the docs")
+                .description("Unrelated work.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    execute(
+        &db,
+        "UPDATE project_plan_proposals SET review_status = 'approved' WHERE design_task_id = ?1",
+        &design,
+    );
+
+    let db = reopen_as_pre_correction(&dir, db);
+
+    let new = graph(
+        vec![
+            entry("cleanup", "Clean core flags"),
+            entry("renamed", "Remove leftover files"),
+            entry("lost", "Rewrite the docs"),
+        ],
+        vec![],
+    );
+    let continues = ["cleanup", "renamed", "lost"]
+        .into_iter()
+        .map(|id| PlanEntryContinuation {
+            new: id.into(),
+            previous: id.into(),
+        })
+        .collect();
+    let (followup, follow_exec) = open_followup(&db, &design, "Correct the old plan", CORRECTION_PR);
+    let accepted = submit_correction(&db, &design, &follow_exec, &new, continues, CORRECTION_PR, "upgrade");
+    assert_eq!(accepted.state, ProposalState::Applied);
+    merge_correction(&db, &followup, CORRECTION_PR);
+
+    assert_eq!(status_of(&db, &project, "Clean core flags"), TaskStatus::Todo);
+    assert_eq!(task(&db, &renamed).name, "Owner title");
+    assert_eq!(task(&db, &lost).name, "Docs");
+    assert_eq!(task(&db, &stranger.id).description, "Unrelated work.");
+    assert!(
+        db.list_attention_items_for_work_item(&design)
+            .unwrap()
+            .iter()
+            .any(|item| item.body_markdown.contains("could not be identified")
+                && item.body_markdown.contains("Tidy the docs"))
+    );
+}

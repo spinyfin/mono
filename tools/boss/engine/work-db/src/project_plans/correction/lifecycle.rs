@@ -338,12 +338,28 @@ pub(crate) fn apply_deferred_correction_in_tx(
         pr_sha: pr_sha.as_deref(),
         now,
     };
-    apply_to_tasks(tx, pending, &correction)?;
+    let unidentified = apply_to_tasks(tx, pending, &correction)?;
     crate::resolve_attention_kind_in_tx(tx, design_task_id, PROJECT_PLAN_CORRECTION_BLOCKED)?;
+    if !unidentified.is_empty() {
+        raise_blocked(
+            tx,
+            design_task_id,
+            &format!(
+                "{} merged and its plan was applied, but the task for these earlier entries could not be \
+                 identified, so the correction left it alone: {}. Update or archive those tasks by hand.",
+                pr_label(Some(&pr_url)),
+                unidentified.join(", ")
+            ),
+        )?;
+    }
     Ok(true)
 }
 
-fn apply_to_tasks(tx: &Transaction<'_>, pending: &mut PendingEvents, correction: &apply::Correction<'_>) -> Result<()> {
+fn apply_to_tasks(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    correction: &apply::Correction<'_>,
+) -> Result<Vec<String>> {
     let outcome = apply::apply_plan_to_tasks(tx, pending, correction)?;
     let apply::Correction {
         design,
@@ -372,7 +388,8 @@ fn apply_to_tasks(tx: &Transaction<'_>, pending: &mut PendingEvents, correction:
         crate::project_plans::stage_task_board_change(pending, tx, task_id)?;
     }
     decisions::queue(tx, &design.id, pr_url, outcome.proposals)?;
-    decisions::raise_next(tx, pending, &design.id, now)
+    decisions::raise_next(tx, pending, &design.id, now)?;
+    Ok(outcome.unidentified)
 }
 
 /// The owner rejected a plan whose PR had already merged: drop the correction.
