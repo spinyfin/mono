@@ -472,8 +472,30 @@ fn is_resource_kill(line: &str) -> bool {
         .any(|needle| line.contains(needle))
 }
 
+/// Runtime options controlling optional classification rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassifyOptions {
+    /// Recognise `[ci-env] error: the remote executor at <host> port <port> did
+    /// not accept a connection within <n>s after a <n>s retry window` as
+    /// `TransientSignal::RemoteExecutionUnavailable`.
+    pub ci_env_remote_executor_connect_failure: bool,
+}
+
+impl Default for ClassifyOptions {
+    fn default() -> Self {
+        Self {
+            ci_env_remote_executor_connect_failure: true,
+        }
+    }
+}
+
 /// Classify one failed job from its structured record and cleaned log tail.
 pub fn classify_job(evidence: &JobEvidence) -> Verdict {
+    classify_job_with_options(evidence, ClassifyOptions::default())
+}
+
+/// Classify one failed job using explicit runtime classification options.
+pub fn classify_job_with_options(evidence: &JobEvidence, options: ClassifyOptions) -> Verdict {
     // 1. Structured Buildkite signals (never host name alone).
     if let Some(reason) = evidence.signal_reason.as_deref()
         && let Some((_, summary)) = AGENT_SIGNAL_REASONS.iter().find(|(r, _)| *r == reason)
@@ -516,7 +538,10 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
             Some(BAZEL_REMOTE_ERROR_EXIT | BAZEL_LOCAL_ENVIRONMENTAL_EXIT)
         )
     {
-        let line_evidence = evidence.log_tail.as_deref().and_then(first_host_infra_signature);
+        let line_evidence = evidence
+            .log_tail
+            .as_deref()
+            .and_then(|log| first_host_infra_signature_with_options(log, options));
         if let Some((signal, summary, line)) = line_evidence {
             return Verdict::Transient {
                 signal,
@@ -553,7 +578,7 @@ pub fn classify_job(evidence: &JobEvidence) -> Verdict {
     //    produce generic Bazel build-aborted footers (`FAILED: Build did NOT
     //    complete`, `ERROR: Analysis of target`), so they run before the
     //    generic terminator check below.
-    if let Some((signal, summary, line)) = first_host_infra_signature(log) {
+    if let Some((signal, summary, line)) = first_host_infra_signature_with_options(log, options) {
         return Verdict::Transient {
             signal,
             summary: summary.to_owned(),
@@ -714,6 +739,13 @@ fn first_bazel_build_terminator(log: &str) -> Option<(String, &'static str)> {
 /// symptoms (`CacheIoError` or `BazelExit34`) in the same log. Never matches
 /// on host name alone.
 fn first_host_infra_signature(log: &str) -> Option<(TransientSignal, &'static str, String)> {
+    first_host_infra_signature_with_options(log, ClassifyOptions::default())
+}
+
+fn first_host_infra_signature_with_options(
+    log: &str,
+    options: ClassifyOptions,
+) -> Option<(TransientSignal, &'static str, String)> {
     // Pass 1: disk full / ENOSPC (highest specificity — e.g. a `java.io.IOException`
     // in disk_cache with `(No space left on device)` reports `"disk full"`).
     for line in log.lines() {
@@ -769,7 +801,9 @@ fn first_host_infra_signature(log: &str) -> Option<(TransientSignal, &'static st
     // Pass 6: Remote execution unavailable (ignoring non-fatal `WARNING:` lines).
     for line in log.lines() {
         let trimmed = line.trim();
-        if let Some(summary) = remote_execution_unavailable_summary(trimmed) {
+        if let Some(summary) =
+            remote_execution_unavailable_summary_with_options(trimmed, options.ci_env_remote_executor_connect_failure)
+        {
             return Some((
                 TransientSignal::RemoteExecutionUnavailable,
                 summary,
@@ -813,9 +847,15 @@ fn external_repo_corruption_summary(line: &str) -> Option<&'static str> {
 
 /// Match fatal remote-execution unavailability (excluding non-fatal `WARNING:`
 /// cache lines that Bazel continues past).
-fn remote_execution_unavailable_summary(line: &str) -> Option<&'static str> {
+fn remote_execution_unavailable_summary_with_options(
+    line: &str,
+    allow_ci_env_connect_timeout: bool,
+) -> Option<&'static str> {
     if line.starts_with("WARNING:") {
         return None;
+    }
+    if allow_ci_env_connect_timeout && is_ci_env_remote_executor_connect_timeout(line) {
+        return Some("remote execution unavailable");
     }
     if let Some((_, summary)) = REMOTE_EXEC_UNAVAILABLE_SIGNATURES
         .iter()
@@ -834,6 +874,41 @@ fn remote_execution_unavailable_summary(line: &str) -> Option<&'static str> {
         return Some("remote execution unavailable");
     }
     None
+}
+
+/// Match the CI setup script's terminal error when the remote executor did not
+/// accept a connection before the retry window expired:
+/// `[ci-env] error: the remote executor at <host> port <port> did not accept a connection within <n>s after a <n>s retry window`
+///
+/// The transient `retrying in ...` lines emitted while polling are
+/// deliberately ignored so a job that eventually connects and then fails on
+/// real code is never classified as infrastructure.
+fn is_ci_env_remote_executor_connect_timeout(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("[ci-env] error: the remote executor at ") else {
+        return false;
+    };
+    let Some((host, rest)) = rest.split_once(" port ") else {
+        return false;
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((port, rest)) = rest.split_once(" did not accept a connection within ") else {
+        return false;
+    };
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some((connect_secs, rest)) = rest.split_once("s after a ") else {
+        return false;
+    };
+    if connect_secs.is_empty() || !connect_secs.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some(window_secs) = rest.strip_suffix("s retry window") else {
+        return false;
+    };
+    !window_secs.is_empty() && window_secs.chars().all(|c| c.is_ascii_digit())
 }
 
 /// `error[<check-id>]: <message>` from checkleft's human output, excluding
@@ -1652,6 +1727,105 @@ FAILED: Build did NOT complete successfully
         let infra_ev = failed(1, "java.io.IOException: No space left on device");
         let infra_v = classify_job(&infra_ev);
         assert!(!is_ambiguous_for_coordinator(&infra_ev, &infra_v));
+    }
+
+    /// Verbatim excerpt from spinyfin/mono#5872 build 43590
+    /// (job 01a2ce91-7adf-4645-b63e-133944da5347, host empiricist-2).
+    const CI_ENV_REMOTE_EXECUTOR_RBE_LOCAL_LOG: &str = "\
+[ci-env] the remote executor at rbe.local port 50051 did not accept a connection within 5s; retrying in 19s (19s of the 180s retry window remaining)
+^^^ +++
+[ci-env] error: the remote executor at rbe.local port 50051 did not accept a connection within 5s after a 180s retry window
+^^^ +++
+🚨 Error: The command exited with status 1
+";
+
+    /// Verbatim excerpt from spinyfin/mono#5872 build 43590
+    /// (`mac-app-build`, job 01a2ce94-8ee0-4f51-b4b3-03f148458da0, host rascal-2).
+    const CI_ENV_REMOTE_EXECUTOR_RBE_DUBH_ORG_LOG: &str = "\
+[ci-env] error: the remote executor at rbe.dubh.org port 50051 did not accept a connection within 5s after a 180s retry window
+";
+
+    #[test]
+    fn ci_env_remote_executor_connect_timeout_is_transient_infra() {
+        for (name, log, expected_line) in [
+            (
+                "rbe.local",
+                CI_ENV_REMOTE_EXECUTOR_RBE_LOCAL_LOG,
+                "[ci-env] error: the remote executor at rbe.local port 50051 did not accept a connection within 5s after a 180s retry window",
+            ),
+            (
+                "rbe.dubh.org",
+                CI_ENV_REMOTE_EXECUTOR_RBE_DUBH_ORG_LOG,
+                "[ci-env] error: the remote executor at rbe.dubh.org port 50051 did not accept a connection within 5s after a 180s retry window",
+            ),
+            (
+                "arbitrary host/port/timings",
+                "[ci-env] error: the remote executor at rbe-alt.internal.example port 8443 did not accept a connection within 12s after a 300s retry window\n",
+                "[ci-env] error: the remote executor at rbe-alt.internal.example port 8443 did not accept a connection within 12s after a 300s retry window",
+            ),
+        ] {
+            let verdict = classify_job(&failed(1, log));
+            match verdict {
+                Verdict::Transient {
+                    signal,
+                    summary,
+                    evidence,
+                } => {
+                    assert_eq!(signal, TransientSignal::RemoteExecutionUnavailable, "{name}");
+                    assert_eq!(summary, "remote execution unavailable", "{name}");
+                    assert_eq!(evidence, expected_line, "{name}");
+                }
+                other => panic!("{name}: expected transient, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ci_env_remote_executor_retrying_then_test_failure_is_not_infra() {
+        let log = "\
+[ci-env] the remote executor at rbe.local port 50051 did not accept a connection within 5s; retrying in 5s (175s of the 180s retry window remaining)
+[ci-env] the remote executor at rbe.dubh.org port 50051 did not accept a connection within 5s; retrying in 10s (165s of the 180s retry window remaining)
+--- [ci-env] remote execution on: connected
+INFO: From Testing //tools/boss/engine/ci-log-reader:ci-log-reader_test:
+FAIL: //tools/boss/engine/ci-log-reader:ci-log-reader_test (Exit 101)
+INFO: Build completed, 1 test FAILED, 10 total actions
+🚨 Error: The command exited with status 1
+";
+        let verdict = classify_job(&failed(1, log));
+        assert!(
+            matches!(verdict, Verdict::Deterministic { .. }),
+            "retrying then failing a test must be deterministic, got {verdict:?}"
+        );
+
+        let retry_only_log = "\
+[ci-env] the remote executor at rbe.local port 50051 did not accept a connection within 5s; retrying in 19s (19s of the 180s retry window remaining)
+some unrelated failure without terminal error line
+🚨 Error: The command exited with status 1
+";
+        let retry_only_verdict = classify_job(&failed(1, retry_only_log));
+        assert!(
+            matches!(retry_only_verdict, Verdict::Indeterminate { .. }),
+            "retrying line without terminal error must stay indeterminate, got {retry_only_verdict:?}"
+        );
+    }
+
+    #[test]
+    fn ci_env_remote_executor_connect_timeout_flag_off_restores_indeterminate() {
+        let flag_off = ClassifyOptions {
+            ci_env_remote_executor_connect_failure: false,
+        };
+        for log in [
+            CI_ENV_REMOTE_EXECUTOR_RBE_LOCAL_LOG,
+            CI_ENV_REMOTE_EXECUTOR_RBE_DUBH_ORG_LOG,
+        ] {
+            let verdict = classify_job_with_options(&failed(1, log), flag_off);
+            match verdict {
+                Verdict::Indeterminate { reason } => {
+                    assert_eq!(reason, "no transient evidence (state=failed, exit_status=1)");
+                }
+                other => panic!("expected indeterminate when flag is off, got {other:?}"),
+            }
+        }
     }
 }
 

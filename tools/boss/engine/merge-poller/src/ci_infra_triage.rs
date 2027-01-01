@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_feature_flags::{
     CI_BG_COORDINATOR_JUDGEMENT_FLAG, CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG, CI_INFRA_FAILURE_RETRY_FLAG,
+    CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG,
 };
 use boss_protocol::{
     BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
@@ -23,7 +24,8 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log, is_ambiguous_for_coordinator,
+    ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
+    is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -312,6 +314,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         return InfraTriageOutcome::fallback_empty();
     }
     let early_failure_lines = publisher.feature_flag_enabled(CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG);
+    let remote_executor_connect_failure = publisher.feature_flag_enabled(CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG);
 
     let task_reader = crate::ci_watch::try_task_ci_log_reader_factory();
     let build_reader = |provider: CiProvider, url: &str| -> Box<dyn CiLogReader> {
@@ -579,7 +582,12 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                         signal_reason: job_record.as_ref().and_then(|j| j.outcome.signal_reason.clone()),
                         log_tail: cleaned_log.clone(),
                     };
-                    let verdict = classify_job(&evidence);
+                    let verdict = classify_job_with_options(
+                        &evidence,
+                        ClassifyOptions {
+                            ci_env_remote_executor_connect_failure: remote_executor_connect_failure,
+                        },
+                    );
                     let verdict = if publisher.feature_flag_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG) {
                         provider_call(sweep_deadline, || {
                             boss_ci_log_reader::flaky::refine_test_failure(
