@@ -147,8 +147,12 @@ pub(crate) fn preserve_major(
         let root = crate::chain_helpers::chain_root(conn, &run.work_item_id)?;
         let available = crate::query_task(conn, &root)?
             .is_some_and(|origin| origin.deleted_at.is_none() && origin.status != TaskStatus::Archived);
-        if available {
-            prepare_major(conn, execution, proposal)?;
+        if available
+            && let Some(payload) = major_later_payload(conn, proposal)?
+            && let CandidateIntakeOutcome::DuplicateTask(id) =
+                prepare_major_payload(conn, execution, proposal, &payload)?
+        {
+            return Ok(Some(id));
         }
         if let Some(id) = candidate_for_proposal(conn, proposal)? {
             let candidate = crate::candidate_tasks::get_candidate_in_tx(conn, &id)?.context("candidate missing")?;

@@ -1729,12 +1729,12 @@ fn merging_unanswered_major_later_work_saves_it_without_reviving_a_drop() {
                 .completed_task
                 .is_some()
         );
+        assert!(deferred_scope_followups(&db, &product).is_empty());
         let conn = db.connect().unwrap();
         let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &id)
             .unwrap()
             .unwrap();
         assert!(candidate.accepted_task_id.is_none());
-        assert!(deferred_scope_followups(&db, &product).is_empty());
         let created: i64 = conn
             .query_row(
                 "SELECT count(*) FROM tasks WHERE created_via = ?1",
@@ -1743,6 +1743,7 @@ fn merging_unanswered_major_later_work_saves_it_without_reviving_a_drop() {
             )
             .unwrap();
         assert_eq!(created, 0);
+        drop(conn);
         let open = db
             .list_operator_questions(&origin)
             .unwrap()
@@ -1802,6 +1803,7 @@ fn unavailable_major_origin_keeps_work_held_and_respects_prior_drop() {
             &payload.marker_line(),
         )
         .unwrap();
+        drop(conn);
         let followups = deferred_scope_followups(&db, &product);
         if dropped {
             assert!(result.is_none());
@@ -1812,4 +1814,55 @@ fn unavailable_major_origin_keeps_work_held_and_respects_prior_drop() {
             assert!(!followups[0].autostart);
         }
     }
+}
+
+#[test]
+fn merging_major_deferral_reuses_existing_covering_work() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product, origin, execution) = setup_chore_with_execution(&db, "Publish comparisons");
+    let covering = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Deferred: 97 of 102 comparisons remain")
+                .description("Finish the remaining comparisons")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+        .category(boss_protocol::DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .build();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &origin,
+            kind: ProposalKind::DeferredScope,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: "covered-major",
+        },
+        ProposalApplyFlags::default(),
+    )
+    .unwrap()
+    .unwrap();
+    bind_pr_keep_blocked(&db, &origin, MERGE_PR);
+    assert!(
+        db.observe_chore_pr_merged(&origin, MERGE_PR)
+            .unwrap()
+            .completed_task
+            .is_some()
+    );
+    assert!(deferred_scope_followups(&db, &product).is_empty());
+    assert!(!get_chore(&db, &covering.id).autostart);
+    let conn = db.connect().unwrap();
+    let preserved: String = conn
+        .query_row(
+            "SELECT followup_task_id FROM deferred_scope_owner_decisions WHERE origin_task_id = ?1",
+            [&origin],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved, covering.id);
 }

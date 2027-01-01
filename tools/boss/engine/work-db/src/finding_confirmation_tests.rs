@@ -1330,7 +1330,10 @@ fn per_item(answers: &[(&str, &str)]) -> OperatorAnswer {
 
 /// Live tasks whose `created_via` matches, oldest first.
 fn created_via(db: &WorkDb, pattern: &str) -> Vec<Task> {
-    let conn = db.connect().unwrap();
+    created_via_in_conn(&db.connect().unwrap(), pattern)
+}
+
+fn created_via_in_conn(conn: &Connection, pattern: &str) -> Vec<Task> {
     let ids = conn
         .prepare("SELECT id FROM tasks WHERE created_via LIKE ?1 AND deleted_at IS NULL ORDER BY rowid")
         .unwrap()
@@ -1338,7 +1341,7 @@ fn created_via(db: &WorkDb, pattern: &str) -> Vec<Task> {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    ids.iter().map(|id| query_task(&conn, id).unwrap().unwrap()).collect()
+    ids.iter().map(|id| query_task(conn, id).unwrap().unwrap()).collect()
 }
 
 fn blockers(db: &WorkDb, task: &str) -> Vec<String> {
@@ -1593,9 +1596,12 @@ fn dropping_shared_work_records_a_final_decision_for_every_origin() {
     crate::left_out_work::store_outcome(&conn, &fixture.split, &ProposedOutcome::File { parts }).unwrap();
     crate::candidate_review::enqueue_candidate_review_in_transaction(&conn, &fixture.split, Some(&fixture.execution))
         .unwrap();
-    let tx = conn.transaction().unwrap();
-    crate::left_out_filing::file_candidate_in_tx(&mut PendingEvents::new(), &tx, &fixture.split, "human").unwrap();
-    tx.commit().unwrap();
+    // An approval persisted before File answers started creating work immediately.
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&fixture.split)],
+    )
+    .unwrap();
     let approved: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
@@ -1845,7 +1851,6 @@ fn coordinator_cannot_drop_or_raise_work_after_owner_approved_filing() {
         [crate::left_out_filing::approval_key(&fixture.split)],
     )
     .unwrap();
-    let conn = fixture.db.connect().unwrap();
     assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
 
     let drop_err = crate::left_out_work::reviewed_outcome(
@@ -1943,6 +1948,15 @@ fn paused_product_approval_does_not_block_unrelated_delivery_or_merge() {
     let execution = crate::test_support::create_execution_started_now(&fixture.db, &other);
     fixture
         .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    fixture
+        .db
         .record_worker_pr_completion(
             &execution,
             LEFT_OUT_PR,
@@ -1956,7 +1970,7 @@ fn paused_product_approval_does_not_block_unrelated_delivery_or_merge() {
     assert!(observed.completed_task.is_some());
     let conn = fixture.db.connect().unwrap();
     assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
-    assert!(created_via(&fixture.db, "candidate:%").is_empty());
+    assert!(created_via_in_conn(&conn, "candidate:%").is_empty());
 }
 
 #[test]
@@ -1990,7 +2004,7 @@ fn failed_legacy_approval_rolls_back_its_tasks_and_keeps_other_approvals() {
     let mut failed_events = PendingEvents::new();
     crate::left_out_filing::file_ready_in_tx(&conn, &mut failed_events).unwrap();
     assert!(failed_events.is_empty(), "rolled-back tasks must publish no events");
-    assert!(created_via(&fixture.db, "candidate:%").is_empty());
+    assert!(created_via_in_conn(&conn, "candidate:%").is_empty());
     conn.execute(
         "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
         [crate::left_out_filing::approval_key(&fixture.plain)],
@@ -2002,7 +2016,7 @@ fn failed_legacy_approval_rolls_back_its_tasks_and_keeps_other_approvals() {
     conn.execute_batch("COMMIT").unwrap();
     assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
     assert!(!crate::left_out_filing::has_approval(&conn, &fixture.plain).unwrap());
-    let tasks = created_via(&fixture.db, "candidate:%");
+    let tasks = created_via_in_conn(&conn, "candidate:%");
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].name, "Cover the empty case");
     assert!(
