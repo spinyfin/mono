@@ -17,6 +17,17 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
     };
+    pub const SCOPED_BOARD_REFRESH: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "scoped_board_refresh",
+        description: "Refresh only the board cards a change affects when a project, dependency, \
+             attention, idea, planner run, review batch or automation is written, and re-read a \
+             waiting card only when its wait changed. DEFAULT ON. OFF restores a complete board \
+             rebuild for each of those writes and a full re-read of every waiting card.",
+        category: "board",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
+    };
 }
 
 pub(crate) fn enabled(conn: &crate::Connection) -> crate::Result<bool> {

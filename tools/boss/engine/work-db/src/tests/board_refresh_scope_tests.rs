@@ -315,7 +315,7 @@ fn waiting_cards_with_long_histories_do_not_force_a_rebuild() {
     };
     finish("waiting_human");
     assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Incremental(1));
-    db.set_metadata(boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG, "false")
+    db.set_metadata(crate::flags::SCOPED_BOARD_REFRESH.name, "false")
         .unwrap();
     finish("running");
     assert_eq!(
@@ -335,10 +335,7 @@ fn turning_scoped_refresh_off_restores_the_rebuild_for_board_wide_tables() {
         write(&db, &format!("UPDATE {table} SET name = '{name}' WHERE id = '{id}'"));
         check(&db, &product, &mut model, NOW)
     };
-    let set = |value: &str| {
-        db.set_metadata(boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG, value)
-            .unwrap()
-    };
+    let set = |value: &str| db.set_metadata(crate::flags::SCOPED_BOARD_REFRESH.name, value).unwrap();
     assert_eq!(rename("projects", &parent, "one"), Refresh::Incremental(1));
     set("false");
     assert_eq!(rename("projects", &parent, "two"), Refresh::Snapshot("broad_input"));

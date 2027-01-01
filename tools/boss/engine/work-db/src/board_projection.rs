@@ -278,7 +278,7 @@ fn incremental(
 ) -> Result<std::result::Result<usize, &'static str>> {
     let scoped: bool = conn.query_row(
         "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG],
+        [crate::flags::SCOPED_BOARD_REFRESH.name],
         |row| row.get(0),
     )?;
     let journal = Journal::since(conn, cached.model.revision())?;

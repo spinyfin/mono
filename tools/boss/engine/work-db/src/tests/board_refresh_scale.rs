@@ -192,7 +192,7 @@ fn measure_mix(board: &str, long_families: bool, scoped: bool) {
         add_long_families(&db);
     }
     db.set_metadata(
-        boss_feature_flags::SCOPED_BOARD_REFRESH_FLAG,
+        crate::flags::SCOPED_BOARD_REFRESH.name,
         if scoped { "true" } else { "false" },
     )
     .unwrap();
