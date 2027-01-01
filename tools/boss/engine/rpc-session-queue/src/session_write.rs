@@ -80,8 +80,9 @@ impl SessionSink {
         line: &str,
         session_id: &str,
     ) -> io::Result<()> {
-        self.set_in_flight(Some(EnvelopeSummary::from_line(line)));
-        log_write_started(session_id, line);
+        let summary = EnvelopeSummary::from_line(line);
+        log_write_started(session_id, &summary);
+        self.set_in_flight(Some(summary));
         let result = self.write_bytes(writer, &[line.as_bytes(), b"\n"]).await;
         self.finish_write(session_id, line.len(), &result);
         self.set_in_flight(None);
@@ -135,8 +136,7 @@ impl SessionSink {
 }
 
 /// Log routing metadata before awaiting a potentially cancelled write.
-pub fn log_write_started(session_id: &str, line: &str) {
-    let summary = EnvelopeSummary::from_line(line);
+pub fn log_write_started(session_id: &str, summary: &EnvelopeSummary) {
     tracing::info!(
         session_id,
         length_bytes = summary.size_bytes,

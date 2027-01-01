@@ -127,8 +127,8 @@ impl<W: AsyncWrite + Unpin> SessionWriter<W> {
         self.write_stage(trace.as_ref(), segment::SOCKET_WRITE).await?;
         let write_start = Instant::now();
         let length_bytes = frame.line.len();
+        log_write_started(&self.session_id, &frame.summary);
         self.sink.set_in_flight(Some(frame.summary));
-        log_write_started(&self.session_id, &frame.line);
         let result = if interleave {
             self.write_fragments(&frame.line).await
         } else {
@@ -226,8 +226,8 @@ impl<W: AsyncWrite + Unpin> SessionWriter<W> {
         };
         let mut unit = Vec::with_capacity(frame.line.len() + 2);
         encode_overtaking(&frame.line, &mut unit);
+        log_write_started(&self.session_id, &frame.summary);
         let interrupted = self.sink.set_in_flight(Some(frame.summary));
-        log_write_started(&self.session_id, &frame.line);
         let result = self.sink.write_bytes(&mut self.writer, &[&unit]).await;
         self.sink.finish_write(&self.session_id, frame.line.len(), &result);
         self.sink.set_in_flight(interrupted);

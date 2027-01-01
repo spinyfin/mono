@@ -1752,3 +1752,74 @@ async fn agy_credit_switch_changes_dispatch_and_unset_restores_default() {
     ));
     assert!(state.work_db.driver_availability().unwrap().blocked.is_empty());
 }
+
+#[tokio::test]
+async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
+    use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
+
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let flag = boss_feature_flags::OPENCODE_TEXT_PROGRESS_BATCHING_FLAG;
+    let driver = boss_engine_driver::OpencodeBedrockDriver::new();
+    let mut session = driver.progress_session(&ProgressSessionConfig::default()).unwrap();
+    let record = |dir: &str, frame: serde_json::Value| {
+        serde_json::json!({
+            "seq": 1,
+            "ts_ms": 1000,
+            "dir": dir,
+            "line": frame.to_string(),
+        })
+    };
+    session
+        .normalize_progress_events(&record(
+            "to_agent",
+            serde_json::json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    session
+        .normalize_progress_events(&record(
+            "from_agent",
+            serde_json::json!({"id": 1, "result": {"sessionId": "root"}}),
+        ))
+        .unwrap();
+    let chunk = || {
+        record(
+            "from_agent",
+            serde_json::json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "progress"}
+                    }
+                }
+            }),
+        )
+    };
+
+    // Default on: an immediate follow-up heartbeat is coalesced.
+    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+
+    // Explicitly disabling the flag reaches the already-created session now.
+    set(&state, &sink, "batching-off", flag, false, Some("bossctl")).await;
+    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+    assert_eq!(session.normalize_progress_events(&chunk()).unwrap().len(), 1);
+
+    // Unsetting restores the default-on behaviour on that same session.
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "batching-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "batching-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    let _ = session.normalize_progress_events(&chunk()).unwrap();
+    assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
+}
