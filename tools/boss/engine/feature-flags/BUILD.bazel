@@ -130,6 +130,7 @@ rust_library(
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/experiments:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",
@@ -228,5 +229,9 @@ rust_test(
     size = "small",
     srcs = ["public_flags_test.rs"],
     edition = "2024",
-    deps = [":feature-flags"],
+    deps = [
+        ":feature-flags",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//toml",
+    ],
 )

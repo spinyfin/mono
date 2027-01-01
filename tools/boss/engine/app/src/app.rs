@@ -1270,7 +1270,11 @@ impl ServerState {
             Some((flags, experiments)) => {
                 boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
             }
-            None => boss_feature_flags::FeatureFlagsStore::new(flags_path),
+            None => boss_feature_flags::FeatureFlagsStore::with_registries(
+                flags_path,
+                crate::flags::ENGINE_FLAGS.clone(),
+                crate::flags::ENGINE_EXPERIMENTS.clone(),
+            ),
         });
         if let Err(err) = feature_flags.load() {
             tracing::warn!(

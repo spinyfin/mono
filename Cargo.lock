@@ -1176,6 +1176,7 @@ dependencies = [
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-execution-runner",
+ "boss-experiments",
  "boss-feature-flags",
  "boss-finding-decision",
  "boss-frame-lanes",
@@ -1217,10 +1218,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.117",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "toml",
  "tonic",
  "tracing",
  "wiremock",
@@ -2479,6 +2482,13 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "boss-experiments"
+version = "0.1.0"
+dependencies = [
+ "boss-feature-flags",
 ]
 
 [[package]]

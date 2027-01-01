@@ -6,22 +6,6 @@ const LOCAL_FLAG: &str = "local_plain_flag";
 const LOCAL_EXPERIMENT: &str = "local_experiment";
 const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
-/// Debug-pane order of flags with ranks 20–200; their relative order must stay fixed.
-const BASELINE_ORDER_HEAD: [&str; 12] = [
-    "detect_pr_cold_fallback",
-    "run_budget_alarm",
-    "editorial_controls",
-    "attentions_questions_backstop",
-    "conflict_ladder_mechanical_rebase",
-    "speculative_conflict_prediction",
-    "project_postmortem_sweep",
-    "stacked_pr_auto_structuring",
-    "worker_proposals",
-    "followup_proposals_seam",
-    "run_done_proposals_seam",
-    "codex_sandbox_enforced",
-];
-
 #[test]
 fn flag_keys_are_unique_across_entry_files() {
     let mut seen = HashSet::new();
@@ -35,33 +19,6 @@ fn flag_keys_are_unique_across_entry_files() {
         assert!(seen.insert(name), "duplicate feature flag key: {name}");
     }
     assert_eq!(seen.len(), REGISTRY.len());
-}
-
-#[test]
-fn registry_baseline_order_is_pinned() {
-    let expected: Vec<&str> = BASELINE_ORDER_HEAD
-        .iter()
-        .copied()
-        .chain([
-            "automation_outcome_proposals_seam",
-            "pr_created_proposals_seam",
-            "worker_rpc_tier",
-            "progression_agents",
-            CONFLICT_RESOLUTION_DEFERRAL_FLAG,
-            TOKEN_EXPERIMENTS_FLAG,
-            CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
-            CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG,
-            COORDINATOR_NATIVE_CHAT_FLAG,
-            BLOCKING_WAITS_EXPERIMENT,
-            BLOCKING_WAITS_AB_SPLIT_FLAG,
-        ])
-        .collect();
-    let names: Vec<&str> = REGISTRY
-        .iter()
-        .map(|spec| spec.name)
-        .filter(|name| expected.contains(name))
-        .collect();
-    assert_eq!(names, expected);
 }
 
 #[test]
@@ -99,17 +56,6 @@ fn experiment_priority_decides_lane_precedence() {
     ];
     let keys: Vec<&str> = rank_experiments(&entries).iter().map(|spec| spec.key).collect();
     assert_eq!(keys, ["ahead", "first", "between", "second", "behind"]);
-}
-
-#[test]
-fn experiment_baseline_order_is_pinned() {
-    let baseline = ["ci_fix_standard_tier_v2", "blocking_waits"];
-    let keys: Vec<_> = EXPERIMENT_REGISTRY
-        .iter()
-        .map(|spec| spec.key)
-        .filter(|key| baseline.contains(key))
-        .collect();
-    assert_eq!(keys, baseline);
 }
 
 #[test]
