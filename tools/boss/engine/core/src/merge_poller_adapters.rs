@@ -695,14 +695,6 @@ impl ConflictHandling for CoreSweepHost {
         // attempt can be settled: requested again if it still stands, ended
         // with its reason if not. It runs second so a merge the line above
         // just re-requested is seen as the live submission it is.
-        let keep_minor_review_fix = self
-            .feature_flags
-            .as_deref()
-            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG));
-        let delta_ai_review = self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG));
         if let Some(flags) = self.feature_flags.as_deref() {
             let _ = work_db.set_merge_intent_review_fix_settlement(
                 flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG),
@@ -725,12 +717,6 @@ impl ConflictHandling for CoreSweepHost {
                         .feature_flags
                         .as_deref()
                         .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
-                    keep_minor_review_fix,
-                    delta_ai_review,
-                    review_wakeup: self
-                        .feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
                 },
                 remediation_diff_review,
             },

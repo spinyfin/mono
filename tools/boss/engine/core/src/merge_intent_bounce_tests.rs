@@ -1,8 +1,7 @@
 use super::*;
 use boss_engine_merge_intent_review::{RepairReviewContext, ReviewFixContext, TransientFailure};
 use boss_protocol::{
-    CreateRevisionInput, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    CreateRevisionInput, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
     MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeHeadBounceReason, TaskStatus,
 };
 use boss_work_db::WorkDbTestCreators;
@@ -116,7 +115,6 @@ fn publish_findings(f: &DeltaReviewScene, before: &str, after: &str) {
 fn options(enabled: bool) -> SettleOptions {
     SettleOptions {
         auto_review_bounce: enabled,
-        delta_ai_review: true,
         ..Default::default()
     }
 }
@@ -405,7 +403,6 @@ async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
     full_pool.pool_size = 0;
     let enabled = SettleOptions {
         auto_review_bounce: true,
-        delta_ai_review: false,
         ..Default::default()
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&full_pool), enabled)
@@ -598,90 +595,37 @@ async fn merge_intent_bounce_does_not_remint_a_completed_full_pair_review() {
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_completed_full_pair_wakeup_flag_gates_single_pass_enqueue() {
+async fn merge_intent_bounce_completed_full_pair_wakeup_enqueues_in_single_pass() {
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
 
-    let on = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&on, APPROVED, FIXED);
-    let dispatcher_on = StubDeltaReviewDispatcher::new("base111");
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    publish(&f, APPROVED, FIXED);
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
     assert!(matches!(
-        dispatcher_on
-            .dispatch_delta_review(&on.db, &on.candidate.work_item_id, PR, FIXED)
+        dispatcher
+            .dispatch_delta_review(&f.db, &f.candidate.work_item_id, PR, FIXED)
             .await
             .unwrap(),
         ReviewBatchDispatch::Created { .. }
     ));
-    apply_batch_verdict(&on.db, &on.candidate.work_item_id, PR, FIXED, false);
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
     settle_with_delta_options(
-        &on.db,
-        &on.candidate,
-        &on.github,
+        &f.db,
+        &f.candidate,
+        &f.github,
         &review,
-        Some(&dispatcher_on),
+        Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            review_wakeup: true,
             ..Default::default()
         },
     )
     .await
     .unwrap();
     assert_eq!(
-        on.github.merges(),
+        f.github.merges(),
         vec![FIXED],
-        "flag ON reuses the completed full-pair review and enqueues in one pass"
-    );
-
-    let off = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&off, APPROVED, FIXED);
-    let dispatcher_off = StubDeltaReviewDispatcher::new("base111");
-    assert!(matches!(
-        dispatcher_off
-            .dispatch_delta_review(&off.db, &off.candidate.work_item_id, PR, FIXED)
-            .await
-            .unwrap(),
-        ReviewBatchDispatch::Created { .. }
-    ));
-    apply_batch_verdict(&off.db, &off.candidate.work_item_id, PR, FIXED, false);
-    let off_opts = SettleOptions {
-        auto_review_bounce: true,
-        delta_ai_review: true,
-        review_wakeup: false,
-        ..Default::default()
-    };
-    settle_with_delta_options(
-        &off.db,
-        &off.candidate,
-        &off.github,
-        &review,
-        Some(&dispatcher_off),
-        off_opts,
-    )
-    .await
-    .unwrap();
-    assert!(
-        off.github.merges().is_empty(),
-        "flag OFF must hold the completed review instead of enqueuing in the same pass"
-    );
-    assert_eq!(
-        off.standing().unwrap().reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-    );
-    settle_with_delta_options(
-        &off.db,
-        &off.candidate,
-        &off.github,
-        &review,
-        Some(&dispatcher_off),
-        off_opts,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        off.github.merges(),
-        vec![FIXED],
-        "the next settle pass still enqueues after the completed review was held"
+        "the completed full-pair review is reused and enqueued in one pass"
     );
 }
 
@@ -1068,7 +1012,6 @@ fn publish_held_review_fix(f: &DeltaReviewScene, before: &str, after: &str) {
                 .autostart(false)
                 .build(),
             &FakePrStateChecker::always(PrOpenState::Open),
-            true,
         )
         .unwrap();
     let execution =
@@ -1094,65 +1037,7 @@ fn publish_held_review_fix(f: &DeltaReviewScene, before: &str, after: &str) {
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_respects_keep_minor_review_fix_off_for_waiting_hold() {
-    for has_automatic_chain in [true, false] {
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        f.db.connect()
-            .unwrap()
-            .execute("DELETE FROM ci_remediations", [])
-            .unwrap();
-        if has_automatic_chain {
-            publish_held_review_fix(&f, APPROVED, FIXED);
-            f.probe_with_prior_review(FIXED, "success");
-        } else {
-            let intent = f.standing().unwrap();
-            f.db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE merge_intents SET reason = ?2 WHERE id = ?1",
-                    rusqlite::params![intent.id, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX],
-                )
-                .unwrap();
-            f.probe_with_prior_review(HUMAN, "success");
-        }
-        assert_eq!(
-            f.standing().unwrap().reason.as_deref(),
-            Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
-        );
-        let review = BounceDecisionReview::review_fix(
-            MergeHeadBounceReason::CommitsAppended,
-            Decision::Equivalent("minor wording tweak".into()),
-        );
-        let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            SettleOptions {
-                auto_review_bounce: true,
-                delta_ai_review: true,
-                keep_minor_review_fix: false,
-                review_wakeup: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(f.standing().is_none(), "has_automatic_chain={has_automatic_chain}");
-        assert!(dispatcher.dispatched().is_empty());
-        assert_eq!(review.review_fix_calls.load(Ordering::SeqCst), 0);
-        let ended = ending_card(&f).merge_intent.unwrap();
-        assert_eq!(ended.status, MERGE_INTENT_INVALIDATED);
-        assert_eq!(
-            ended.reason.as_deref(),
-            Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
-        );
-    }
-}
-
-#[tokio::test]
-async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_keep_minor_is_on() {
+async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix() {
     // Minor review fix passes the significance gate and then queues a full pair review.
     let minor = DeltaReviewScene::new(APPROVED, FIXED);
     minor
@@ -1186,9 +1071,6 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
         Some(&minor_dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: true,
-            review_wakeup: false,
         },
     )
     .await
@@ -1236,9 +1118,6 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
         Some(&sig_dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: true,
-            review_wakeup: false,
         },
     )
     .await
@@ -1278,9 +1157,6 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
         },
     )
     .await
@@ -1387,6 +1263,11 @@ async fn merge_intent_bounce_failed_batches_exhaust_with_durable_chain() {
         .unwrap();
         conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
             .unwrap();
+        conn.execute(
+            "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+            [],
+        )
+        .unwrap();
     }
     settle_with_delta_options(
         &f.db,

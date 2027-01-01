@@ -20,7 +20,7 @@ use std::sync::{LazyLock, Mutex};
 
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
-    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
+    MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
     MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
     MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
@@ -46,15 +46,6 @@ const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 pub struct SettleOptions {
     /// Automatically re-review a head published by engine repairs.
     pub auto_review_bounce: bool,
-    /// Whether `merge_intent_keep_minor_review_fix` is enabled.
-    pub keep_minor_review_fix: bool,
-    /// Whether `merge_intent_delta_ai_review` is enabled.
-    pub delta_ai_review: bool,
-    /// Whether `merge_flow_review_wakeup` is enabled. When on, bounce
-    /// settlement continues in the same pass after attaching an already-
-    /// completed full-pair review, and recorded delta batches use retry backoff.
-    /// When off, bounce only records progress and failed batches retry immediately.
-    pub review_wakeup: bool,
 }
 
 /// Runtime options pairing [`SettleOptions`] with the
@@ -247,9 +238,6 @@ struct Facts {
     /// The product's Trunk submission was cancelled for a review fix and is
     /// kept until the hold is released, so there is something to resubmit.
     held_submission: bool,
-    /// Whether the kill switch `merge_intent_keep_minor_review_fix` is enabled.
-    /// Default false falls back to ending the request on any review-finding revision.
-    keep_minor_review_fix: bool,
 }
 
 fn short(sha: &str) -> &str {
@@ -322,17 +310,6 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     };
     let has_review_fix = remediation.review_fix_revisions > 0
         || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
-    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) && !facts.keep_minor_review_fix {
-        return Outcome::Return(MergeIntentEnd {
-            status: MERGE_INTENT_INVALIDATED,
-            reason: MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-            detail: Some(
-                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
-                    .to_owned(),
-            ),
-            decided_head_sha: current_head.map(str::to_owned),
-        });
-    }
     let unchanged = approved == current;
     // A submission taken out of the queue for a review fix goes back in even
     // when the fix left the approved head as it was.
@@ -735,30 +712,6 @@ async fn settle(
 }
 
 #[cfg(test)]
-async fn settle_with_options(
-    db: &WorkDb,
-    candidate: &PendingMergeCheck,
-    executor: &dyn DirectMergeExecutor,
-    review: &dyn boss_engine_merge_intent_review::RepairReview,
-    keep_minor_review_fix: bool,
-) -> anyhow::Result<Option<Settled>> {
-    settle_with_delta_options(
-        db,
-        candidate,
-        executor,
-        review,
-        None,
-        SettleOptions {
-            auto_review_bounce: false,
-            keep_minor_review_fix,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
-    )
-    .await
-}
-
-#[cfg(test)]
 async fn settle_with_delta_options(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
@@ -1003,11 +956,7 @@ async fn settle_with_remediation_options(
         .head_bounce
         .as_ref()
         .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
-    let delta_ai_review = if bounce_for_head.is_some() {
-        options.auto_review_bounce
-    } else {
-        options.delta_ai_review
-    };
+    let delta_ai_review = bounce_for_head.is_none() || options.auto_review_bounce;
     let delta_review = delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
     if !options.auto_review_bounce
         && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -1103,7 +1052,7 @@ async fn settle_with_remediation_options(
     }
     if review_fix_settlement
         && let Some(head) = current_head.as_deref()
-        && db.merge_intent_review_fix_skip_allowed(&intent, options.keep_minor_review_fix, options.delta_ai_review)
+        && db.merge_intent_review_fix_skip_allowed(&intent)
         && matches!(
             intent.reason.as_deref(),
             Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX | MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -1116,8 +1065,6 @@ async fn settle_with_remediation_options(
             &candidate.pr_url,
             head,
             None,
-            options.keep_minor_review_fix,
-            options.delta_ai_review,
         )?;
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
             return Ok(Some(Settled::ReviewProgress));
@@ -1211,14 +1158,8 @@ async fn settle_with_remediation_options(
                                 return Ok(None);
                             }
                             return Ok(
-                                match continuation::dispatch_delta_review_for_head(
-                                    db,
-                                    &intent,
-                                    head,
-                                    dispatcher,
-                                    options.review_wakeup,
-                                )
-                                .await?
+                                match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                    .await?
                                 {
                                     continuation::Assessment::Unchanged => None,
                                     _ => Some(Settled::ReviewProgress),
@@ -1232,14 +1173,8 @@ async fn settle_with_remediation_options(
                                 || db.merge_intent_review_fix_head_accounted(&intent, head)?;
                             if head_accounted {
                                 return Ok(
-                                    match continuation::dispatch_delta_review_for_head(
-                                        db,
-                                        &intent,
-                                        head,
-                                        dispatcher,
-                                        options.review_wakeup,
-                                    )
-                                    .await?
+                                    match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                        .await?
                                     {
                                         continuation::Assessment::Unchanged => None,
                                         _ => Some(Settled::ReviewProgress),
@@ -1271,7 +1206,6 @@ async fn settle_with_remediation_options(
         })
         .can_remerge(merges_directly(db, &candidate.product_id))
         .held_submission(held_submission)
-        .keep_minor_review_fix(options.keep_minor_review_fix)
         .build();
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => {

@@ -150,15 +150,13 @@ pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool 
 /// Prepare any active human merge request on `(root_id, pr_url)` before
 /// inserting a review-finding revision in the same transaction.
 ///
-/// - When `hold_enabled` is `true` and the revision is an automatic pre-merge
+/// - When `hold_enabled` is true and the revision is an automatic pre-merge
 ///   review-finding revision: holds the active human intent with
 ///   `reason = 'waiting_for_review_fix'` so the trigger keeps it active, and
 ///   marks any live `github_merge_intents` submission `disarm_pending` so
 ///   GitHub auto-merge cannot merge the revision's push before CI, re-review,
-///   and significance review pass.
-/// - When `hold_enabled` is `false` (default / kill switch off): clears any
-///   prior `waiting_for_review_fix` hold reason so the trigger immediately
-///   ends the request with today's behaviour.
+///   and significance review pass. Generic revision creation passes false:
+///   its revision ends the request through the normal revision trigger.
 ///
 /// - When `post_cap_release_max_cycles` is `Some(max_cycles)` and post-cap
 ///   findings churn is already exhausted on an active `waiting_for_review_fix`

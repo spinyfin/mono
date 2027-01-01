@@ -234,9 +234,6 @@ async fn settle(f: &DeltaReviewScene, review: &FetcherBackedRepairReview, dispat
         Some(dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
         },
     )
     .await
@@ -347,10 +344,7 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
         SourceError::Incomplete("HTTP 404: Not Found".into()),
         SourceError::Incomplete("invalid or truncated unified patch".into()),
     ];
-    for (delta_ai_review, error) in [true, false]
-        .into_iter()
-        .flat_map(|d| errors.iter().map(move |e| (d, e)))
-    {
+    for error in &errors {
         for failing in [Prerequisite::Metadata, Prerequisite::Before, Prerequisite::After] {
             let f = DeltaReviewScene::new(APPROVED, FIXED);
             let requested = f.standing().unwrap();
@@ -358,9 +352,6 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
             let dispatcher = StubDeltaReviewDispatcher::new("base-new");
             let options = SettleOptions {
                 auto_review_bounce: true,
-                delta_ai_review,
-                keep_minor_review_fix: false,
-                review_wakeup: false,
             };
             let settle = async || {
                 settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -381,10 +372,7 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
                 assert!(dispatcher.dispatched().is_empty());
                 assert!(f.open_decision_chores().is_empty());
             }
-            if delta_ai_review
-                && matches!(failing, Prerequisite::After)
-                && error.to_string() == "invalid or truncated unified patch"
-            {
+            if matches!(failing, Prerequisite::After) && error.to_string() == "invalid or truncated unified patch" {
                 capture_fixture(&f, "legacy-snapshot-unverifiable");
             }
             *review.fetcher.prerequisite_failure.lock().unwrap() = None;
@@ -428,9 +416,6 @@ async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
     let review = ModelDownAfterSnapshot(AtomicUsize::new(0));
     let options = SettleOptions {
         auto_review_bounce: true,
-        delta_ai_review: false,
-        keep_minor_review_fix: false,
-        review_wakeup: false,
     };
     let settle = async || {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, None, options)

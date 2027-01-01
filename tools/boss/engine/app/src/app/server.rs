@@ -1672,10 +1672,10 @@ async fn serve_scoped(
         server_state.metrics.clone(),
         (server_state.pr_reconciler_kick.clone(), pr_reconcile_requests),
     );
-    // Event-driven merge-flow reconciler (kill switch: `merge_flow_event_bus`,
-    // default ON). Reacts immediately to queue dequeue, direct-merge failure,
-    // PR mergeability becoming conflicting, and resolution/readiness events;
-    // the periodic merge poller above remains the backstop.
+    // Event-driven merge-flow reconciler. Reacts immediately to queue
+    // dequeue, direct-merge failure, PR mergeability becoming conflicting, and
+    // resolution/readiness events; the periodic merge poller above remains the
+    // backstop.
     let _merge_flow_subscriber_handle = boss_engine_merge_poller::spawn_merge_flow_subscriber(
         boss_engine_merge_poller::MergeFlowSubscriberServices::builder()
             .work_db(server_state.work_db.clone())
@@ -1687,7 +1687,6 @@ async fn serve_scoped(
             )
             .host(server_state.sweep_host.clone())
             .event_bus(server_state.event_bus.clone())
-            .feature_flags(server_state.feature_flags.clone())
             .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
             .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
             .build(),

@@ -957,17 +957,14 @@ impl WorkDb {
     }
 
     /// One reason-specific authorization rule for completion and clean probes.
-    pub fn merge_intent_review_fix_skip_allowed(
-        &self,
-        intent: &MergeIntent,
-        keep_minor_review_fix: bool,
-        delta_ai_review: bool,
-    ) -> bool {
-        match intent.reason.as_deref() {
-            Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) => keep_minor_review_fix,
-            Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) => delta_ai_review,
-            _ => false,
-        }
+    pub fn merge_intent_review_fix_skip_allowed(&self, intent: &MergeIntent) -> bool {
+        matches!(
+            intent.reason.as_deref(),
+            Some(
+                boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX
+                    | boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW
+            )
+        )
     }
 
     /// Approve `head` on an active `waiting_for_review_fix` (or findings-fixing
@@ -980,8 +977,6 @@ impl WorkDb {
         pr_url: &str,
         head: &str,
         skip_reason: Option<&str>,
-        keep_minor_review_fix: bool,
-        delta_ai_review: bool,
     ) -> Result<bool> {
         let head = head.trim();
         if head.is_empty() {
@@ -1015,7 +1010,7 @@ impl WorkDb {
         };
         let intent = crate::merge_intent::query_intent(&tx, "id = ?1", [&intent_id])?
             .expect("active intent selected in this transaction");
-        if !self.merge_intent_review_fix_skip_allowed(&intent, keep_minor_review_fix, delta_ai_review) {
+        if !self.merge_intent_review_fix_skip_allowed(&intent) {
             return Ok(false);
         }
         if !merge_intent_review_fix_head_accounted_in(&tx, &intent, head)? {
@@ -1544,16 +1539,16 @@ impl WorkDb {
     /// claim that has not yet recorded a batch (`detail` empty) spend no delay.
     /// Batch pacing is runtime-switchable; batch exhaustion is reported by the
     /// failed-status caller, never silently capped here.
-    pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str, pace_batches: bool) -> Result<bool> {
+    pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM merge_intent_review_attempts
              WHERE intent_id = ?1 AND head_sha = ?2
                AND ((error_class = 'delta_dispatch_error'
                      AND (attempts >= 3 OR last_attempt > unixepoch() - 60 * attempts))
-                 OR (?3 AND error_class = 'awaiting_delta_review'
+                 OR (error_class = 'awaiting_delta_review'
                      AND attempts > 0 AND NULLIF(detail, '') IS NOT NULL
                      AND last_attempt > unixepoch() - 60 * attempts)))",
-            params![intent_id, head, pace_batches],
+            params![intent_id, head],
             |row| row.get(0),
         )?)
     }

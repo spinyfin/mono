@@ -29,7 +29,7 @@ fn skipped_fix() -> ReviewFixScene {
             }),
         )
         .unwrap();
-    let rev = scene.create_review_revision("prop_guards", "Review findings", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_guards", "Review findings", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
     let execution = scene
         .db
@@ -52,7 +52,7 @@ fn skipped_fix() -> ReviewFixScene {
     scene
 }
 
-fn approve(scene: &ReviewFixScene, reason: &str, keep_minor: bool, delta: bool) -> bool {
+fn approve(scene: &ReviewFixScene, reason: &str) -> bool {
     let execution = scene.db.list_executions(None).unwrap().into_iter().next().unwrap();
     scene
         .db
@@ -67,39 +67,8 @@ fn approve(scene: &ReviewFixScene, reason: &str, keep_minor: bool, delta: bool) 
         .unwrap();
     scene
         .db
-        .approve_merge_intent_after_trivial_review_fix_skip(
-            &scene.candidate.work_item_id,
-            PR,
-            FIXED_1,
-            Some(reason),
-            keep_minor,
-            delta,
-        )
+        .approve_merge_intent_after_trivial_review_fix_skip(&scene.candidate.work_item_id, PR, FIXED_1, Some(reason))
         .unwrap()
-}
-
-#[test]
-fn review_fix_approval_obeys_each_reason_flag() {
-    let scene = skipped_fix();
-    assert!(!approve(&scene, "trivial_diff", false, true));
-    let held = scene
-        .db
-        .active_merge_intent(&scene.candidate.work_item_id, PR)
-        .unwrap()
-        .unwrap();
-    assert_eq!(held.approved_head_sha.as_deref(), Some(APPROVED));
-    assert_eq!(held.reason.as_deref(), Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
-    scene
-        .db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE merge_intents SET reason = 'awaiting_delta_review' WHERE id = ?1",
-            [&held.id],
-        )
-        .unwrap();
-    assert!(!approve(&scene, "trivial_diff", true, false));
-    assert!(approve(&scene, "trivial_diff", false, true));
 }
 
 #[test]
@@ -139,7 +108,7 @@ fn review_fix_approval_preserves_blocked_parent_and_open_question_holds() {
             .unwrap();
         }
         drop(conn);
-        assert!(!approve(&scene, "trivial_diff", true, true));
+        assert!(!approve(&scene, "trivial_diff"));
         let held = scene.db.active_merge_intent(id, PR).unwrap().unwrap();
         assert_eq!(held.reason.as_deref(), Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
         assert_eq!(held.approved_head_sha.as_deref(), Some(APPROVED));
@@ -153,22 +122,16 @@ fn review_fix_approval_preserves_blocked_parent_and_open_question_holds() {
 #[tokio::test]
 async fn review_fix_pure_rebase_with_findings_stays_held_on_later_probe() {
     let scene = skipped_fix();
-    assert!(!approve(&scene, "pure_rebase", true, true));
+    assert!(!approve(&scene, "pure_rebase"));
     let held = scene
         .db
         .active_merge_intent(&scene.candidate.work_item_id, PR)
         .unwrap()
         .unwrap();
     assert!(held.detail.unwrap().contains("does not resolve the findings"));
-    let result = settle_with_options(
-        &scene.db,
-        &scene.candidate,
-        &scene.executor,
-        &UnconfiguredReviewer,
-        true,
-    )
-    .await
-    .unwrap();
+    let result = settle(&scene.db, &scene.candidate, &scene.executor, &UnconfiguredReviewer)
+        .await
+        .unwrap();
     assert!(result.is_none());
     assert!(scene.executor.merges().is_empty());
     assert_eq!(
@@ -227,16 +190,10 @@ async fn review_fix_expired_retry_with_blocking_gate_does_not_rearm() {
         .unwrap();
     for _ in 0..3 {
         assert!(
-            settle_with_options(
-                &scene.db,
-                &scene.candidate,
-                &scene.executor,
-                &UnconfiguredReviewer,
-                true
-            )
-            .await
-            .unwrap()
-            .is_none()
+            settle(&scene.db, &scene.candidate, &scene.executor, &UnconfiguredReviewer)
+                .await
+                .unwrap()
+                .is_none()
         );
         assert_eq!(
             scene
@@ -259,7 +216,7 @@ async fn review_fix_legacy_skip_without_evidence_assesses_the_diff() {
         None
     );
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Adjusted the finding.".into())));
-    let result = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let result = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(!reviewer.calls().is_empty());
@@ -285,7 +242,7 @@ impl DeltaReviewDispatcher for DeferredReviewFixDispatcher {
 #[tokio::test]
 async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
     let scene = skipped_fix();
-    assert!(!approve(&scene, "pure_rebase", true, true));
+    assert!(!approve(&scene, "pure_rebase"));
     let intent = scene
         .db
         .active_merge_intent(&scene.candidate.work_item_id, PR)
@@ -303,10 +260,7 @@ async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
         &UnconfiguredReviewer,
         Some(&dispatcher),
         SettleOptions {
-            keep_minor_review_fix: true,
-            delta_ai_review: true,
             auto_review_bounce: false,
-            review_wakeup: false,
         },
     )
     .await
@@ -346,7 +300,7 @@ fn skipped_fix_preserves_delta_review_progress_and_failure_details() {
                 rusqlite::params![scene.candidate.work_item_id, detail],
             )
             .unwrap();
-        assert!(!approve(&scene, "pure_rebase", true, true));
+        assert!(!approve(&scene, "pure_rebase"));
         let intent = scene
             .db
             .active_merge_intent(&scene.candidate.work_item_id, PR)

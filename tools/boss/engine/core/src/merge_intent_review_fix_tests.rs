@@ -196,7 +196,7 @@ impl ReviewFixScene {
         }
     }
 
-    fn create_review_revision(&self, id_suffix: &str, name: &str, file: &str, hold: bool) -> Task {
+    fn create_review_revision(&self, id_suffix: &str, name: &str, file: &str) -> Task {
         let description = format!(
             "### [medium] Clarify error wording\n**File:** `{file}`  \n**Category:** readability  \n**Confidence:** high\n\nClarify wording.\n"
         );
@@ -210,7 +210,6 @@ impl ReviewFixScene {
                     .autostart(false)
                     .build(),
                 &FakePrStateChecker::always(PrOpenState::Open),
-                hold,
             )
             .unwrap()
     }
@@ -293,7 +292,7 @@ impl ReviewFixScene {
 #[tokio::test]
 async fn minor_review_fix_holds_disarms_and_reapplies_merge_request() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_1", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_1", "PR #4330 review: 1 finding(s)", "src/a.rs");
 
     let held = scene
         .db
@@ -314,7 +313,7 @@ async fn minor_review_fix_holds_disarms_and_reapplies_merge_request() {
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent(
         "Clarified the retry wording in `src/a.rs`.".into(),
     )));
-    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(matches!(
@@ -349,7 +348,7 @@ async fn minor_review_fix_holds_disarms_and_reapplies_merge_request() {
 #[tokio::test]
 async fn significant_review_fix_holds_for_owner_decision_with_structured_explanation() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_sig", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_sig", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
 
     let finding = MergeRepairReview {
@@ -362,7 +361,7 @@ async fn significant_review_fix_holds_for_owner_decision_with_structured_explana
         detail: "Inspect `src/a.rs` against the approved head before merging.".into(),
     };
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::StructuredNeedsReview(finding.clone())));
-    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert_eq!(settled, Some(Settled::ReviewProgress));
@@ -401,19 +400,13 @@ async fn significant_review_fix_holds_for_owner_decision_with_structured_explana
 #[tokio::test]
 async fn unclassifiable_review_fix_fails_closed_with_owner_decision() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_unclass", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_unclass", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
 
     // UnconfiguredReviewer inherits the fail-closed default on RepairReview::assess_review_fix.
-    let settled = settle_with_options(
-        &scene.db,
-        &scene.candidate,
-        &scene.executor,
-        &UnconfiguredReviewer,
-        true,
-    )
-    .await
-    .unwrap();
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &UnconfiguredReviewer)
+        .await
+        .unwrap();
     assert_eq!(settled, Some(Settled::ReviewProgress));
     assert!(scene.executor.merges().is_empty());
     let held = scene.on_card().unwrap();
@@ -432,12 +425,12 @@ async fn unclassifiable_review_fix_fails_closed_with_owner_decision() {
 #[tokio::test]
 async fn review_fix_failure_backs_off_and_holds_for_owner_decision_after_three_attempts() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_retry", "Review findings", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_retry", "Review findings", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
     let reviewer = RecordingReviewFixReviewer::returning(Err(TransientFailure("service unavailable".into())));
     for attempt in 1..=3 {
         for _ in 0..2 {
-            settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+            settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
                 .await
                 .unwrap();
         }
@@ -479,70 +472,12 @@ async fn review_fix_failure_backs_off_and_holds_for_owner_decision_after_three_a
 }
 
 #[tokio::test]
-async fn flag_off_keeps_current_behaviour_at_creation_and_mid_hold() {
-    // 1. Flag off at revision creation: immediately ends request with today's text.
-    let off_scene = ReviewFixScene::new();
-    let _rev = off_scene.create_review_revision("prop_off", "PR #4330 review: 1 finding(s)", "src/a.rs", false);
-    assert!(
-        off_scene
-            .db
-            .active_merge_intent(&off_scene.candidate.work_item_id, PR)
-            .unwrap()
-            .is_none()
-    );
-    let ended = off_scene.on_card().unwrap();
-    assert_eq!(ended.status, MERGE_INTENT_INVALIDATED);
-    assert_eq!(
-        ended.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
-    );
-    assert!(
-        ended
-            .detail
-            .as_deref()
-            .unwrap()
-            .contains("The revision that ended this request was “PR #4330 review: 1 finding(s)”")
-    );
-
-    // 2. Flag turned OFF mid-hold before settlement: ends request without calling reviewer or merging.
-    let mid_scene = ReviewFixScene::new();
-    let rev = mid_scene.create_review_revision("prop_mid", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
-    mid_scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
-    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("minor".into())));
-    let settled = settle_with_options(
-        &mid_scene.db,
-        &mid_scene.candidate,
-        &mid_scene.executor,
-        &reviewer,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(settled, Some(Settled::Ended(_))));
-    assert!(mid_scene.executor.merges().is_empty());
-    assert!(reviewer.calls().is_empty());
-    let ended = mid_scene.on_card().unwrap();
-    assert_eq!(ended.status, MERGE_INTENT_INVALIDATED);
-    assert_eq!(
-        ended.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
-    );
-    assert!(
-        ended
-            .detail
-            .as_deref()
-            .unwrap()
-            .contains("PR #4330 review: 1 finding(s)")
-    );
-}
-
-#[tokio::test]
 async fn second_revision_during_hold_handles_both_review_fix_and_human_revision() {
     // 1. A second automatic review-finding revision keeps the hold and evaluates
     //    the cumulative diff against the original APPROVED head with union finding files.
     let scene = ReviewFixScene::new();
-    let rev1 = scene.create_review_revision("prop_r1", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
-    let rev2 = scene.create_review_revision("prop_r2", "PR #4330 review: 1 finding(s) (round 2)", "src/b.rs", true);
+    let rev1 = scene.create_review_revision("prop_r1", "PR #4330 review: 1 finding(s)", "src/a.rs");
+    let rev2 = scene.create_review_revision("prop_r2", "PR #4330 review: 1 finding(s) (round 2)", "src/b.rs");
     assert!(
         scene
             .db
@@ -555,7 +490,7 @@ async fn second_revision_during_hold_handles_both_review_fix_and_human_revision(
         "Updated wording in `src/a.rs` and `src/b.rs`.".into(),
     )));
     // While rev2 is still pending, settlement must wait and not remerge.
-    let while_pending = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let while_pending = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(while_pending.is_none());
@@ -563,7 +498,7 @@ async fn second_revision_during_hold_handles_both_review_fix_and_human_revision(
 
     // Once rev2 finishes at FIXED_2, settlement compares APPROVED -> FIXED_2 with both finding files.
     scene.finish_revision_and_green_pr(&rev2.id, FIXED_2);
-    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(matches!(
@@ -585,7 +520,7 @@ async fn second_revision_during_hold_handles_both_review_fix_and_human_revision(
 
     // 2. A human-requested revision created during the hold immediately invalidates it.
     let human_scene = ReviewFixScene::new();
-    let _rev1 = human_scene.create_review_revision("prop_h1", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let _rev1 = human_scene.create_review_revision("prop_h1", "PR #4330 review: 1 finding(s)", "src/a.rs");
     human_scene
         .db
         .create_revision(
@@ -618,7 +553,7 @@ async fn second_revision_during_hold_handles_both_review_fix_and_human_revision(
 async fn human_cancellation_during_hold_never_reapplies_merge() {
     // 1. Moving the card out of review during the hold withdraws the request permanently.
     let move_scene = ReviewFixScene::new();
-    let rev = move_scene.create_review_revision("prop_c1", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = move_scene.create_review_revision("prop_c1", "PR #4330 review: 1 finding(s)", "src/a.rs");
     move_scene
         .db
         .update_work_item(
@@ -648,15 +583,9 @@ async fn human_cancellation_during_hold_never_reapplies_merge() {
         .unwrap();
     move_scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("minor".into())));
-    let settled = settle_with_options(
-        &move_scene.db,
-        &move_scene.candidate,
-        &move_scene.executor,
-        &reviewer,
-        true,
-    )
-    .await
-    .unwrap();
+    let settled = settle(&move_scene.db, &move_scene.candidate, &move_scene.executor, &reviewer)
+        .await
+        .unwrap();
     assert!(settled.is_none());
     assert!(move_scene.executor.merges().is_empty());
     assert!(reviewer.calls().is_empty());
@@ -674,7 +603,7 @@ async fn human_cancellation_during_hold_never_reapplies_merge() {
 
     // 2. Parking during the hold invalidates the request even if unparked before settlement.
     let park_scene = ReviewFixScene::new();
-    let rev = park_scene.create_review_revision("prop_c2", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = park_scene.create_review_revision("prop_c2", "PR #4330 review: 1 finding(s)", "src/a.rs");
     park_scene
         .db
         .park_work_item_as_actor(&park_scene.candidate.work_item_id, true, Some("hold off"), "human")
@@ -684,15 +613,9 @@ async fn human_cancellation_during_hold_never_reapplies_merge() {
         .park_work_item_as_actor(&park_scene.candidate.work_item_id, false, None, "human")
         .unwrap();
     park_scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
-    let settled = settle_with_options(
-        &park_scene.db,
-        &park_scene.candidate,
-        &park_scene.executor,
-        &reviewer,
-        true,
-    )
-    .await
-    .unwrap();
+    let settled = settle(&park_scene.db, &park_scene.candidate, &park_scene.executor, &reviewer)
+        .await
+        .unwrap();
     assert!(settled.is_none());
     assert!(park_scene.executor.merges().is_empty());
 }
@@ -719,7 +642,7 @@ impl RepairReview for NewRevisionDuringAssessment<'_> {
         _: &ReviewFixContext,
     ) -> Result<Decision, TransientFailure> {
         self.0
-            .create_review_revision("prop_race", "Second review finding", "src/b.rs", true);
+            .create_review_revision("prop_race", "Second review finding", "src/b.rs");
         Ok(Decision::Equivalent("Clarified the wording.".into()))
     }
 }
@@ -727,18 +650,17 @@ impl RepairReview for NewRevisionDuringAssessment<'_> {
 #[tokio::test]
 async fn stale_assessment_preserves_new_revision_hold_without_merging() {
     let scene = ReviewFixScene::new();
-    let revision = scene.create_review_revision("prop_first", "First review finding", "src/a.rs", true);
+    let revision = scene.create_review_revision("prop_first", "First review finding", "src/a.rs");
     scene.finish_revision_and_green_pr(&revision.id, FIXED_1);
     let generation = scene
         .db
         .merge_intent_revision_generation(&scene.candidate.work_item_id)
         .unwrap();
-    let result = settle_with_options(
+    let result = settle(
         &scene.db,
         &scene.candidate,
         &scene.executor,
         &NewRevisionDuringAssessment(&scene),
-        true,
     )
     .await
     .unwrap();
@@ -768,47 +690,6 @@ async fn stale_assessment_preserves_new_revision_hold_without_merging() {
         .unwrap()
         .unwrap();
     assert_eq!(held.reason.as_deref(), Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
-}
-
-#[tokio::test]
-async fn disabling_flag_after_continuation_preserves_the_reviewed_request() {
-    let scene = ReviewFixScene::new();
-    let revision = scene.create_review_revision("prop_flag", "Review finding", "src/a.rs", true);
-    scene.finish_revision_and_green_pr(&revision.id, FIXED_1);
-    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Clarified the wording.".into())));
-    settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
-        .await
-        .unwrap();
-    // Simulate a later queue eviction. The live submission must no longer
-    // short-circuit settlement before it evaluates the standing request.
-    scene
-        .db
-        .connect()
-        .unwrap()
-        .execute(
-            "UPDATE github_merge_intents SET status = 'cancelled' WHERE work_item_id = ?1",
-            [&scene.candidate.work_item_id],
-        )
-        .unwrap();
-    scene
-        .db
-        .set_task_merge_queue_state(&scene.candidate.work_item_id, None, None)
-        .unwrap();
-    // Settlement on a later clean probe must honor the already recorded decision.
-    let result = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, false)
-        .await
-        .unwrap();
-    assert!(matches!(result, Some(Settled::Remerged { .. })), "{result:?}");
-    let active = scene
-        .db
-        .active_merge_intent(&scene.candidate.work_item_id, PR)
-        .unwrap()
-        .unwrap();
-    assert_eq!(active.decided_head_sha.as_deref(), Some(FIXED_1));
-    assert_ne!(
-        active.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
-    );
 }
 
 #[tokio::test]
@@ -1016,7 +897,7 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
                 }),
             )
             .unwrap();
-        let fix_rev = scene.create_review_revision("prop_5280", "PR #4330 review: 1 finding(s)", "docs/guide.md", true);
+        let fix_rev = scene.create_review_revision("prop_5280", "PR #4330 review: 1 finding(s)", "docs/guide.md");
 
         let held = scene
             .db
@@ -1100,8 +981,6 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
                         PR,
                         TRIVIAL_5280,
                         Some("trivial_diff"),
-                        true,
-                        true,
                     )
                     .unwrap()
             );
@@ -1109,15 +988,9 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
 
         // UnconfiguredReviewer panics/fails closed if assess_review_fix is called;
         // trivial_diff noop skip must advance approved_head_sha to TRIVIAL_5280 and re-arm directly.
-        let settled = settle_with_options(
-            &scene.db,
-            &scene.candidate,
-            &scene.executor,
-            &UnconfiguredReviewer,
-            true,
-        )
-        .await
-        .unwrap();
+        let settled = settle(&scene.db, &scene.candidate, &scene.executor, &UnconfiguredReviewer)
+            .await
+            .unwrap();
         assert!(
             matches!(
                 settled,
@@ -1208,7 +1081,7 @@ fn post_conflict_review_fix_scene() -> ReviewFixScene {
             }),
         )
         .unwrap();
-    let rev = scene.create_review_revision("prop_post_conflict", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_post_conflict", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene
         .db
         .connect()
@@ -1258,7 +1131,7 @@ async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_re
 
     let reviewer =
         RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Adjusted `src/a.rs` per the finding.".into())));
-    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(matches!(
@@ -1281,7 +1154,7 @@ async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_re
 #[tokio::test]
 async fn in_review_revision_without_completed_execution_concludes_instead_of_hanging_in_hold() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_abandoned", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_abandoned", "PR #4330 review: 1 finding(s)", "src/a.rs");
     let exec = scene
         .db
         .create_execution(
@@ -1327,15 +1200,9 @@ async fn in_review_revision_without_completed_execution_concludes_instead_of_han
         "an in_review revision with zero live executions must not wedge merge_intent_repair_pending forever"
     );
 
-    let settled = settle_with_options(
-        &scene.db,
-        &scene.candidate,
-        &scene.executor,
-        &UnconfiguredReviewer,
-        true,
-    )
-    .await
-    .unwrap();
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &UnconfiguredReviewer)
+        .await
+        .unwrap();
     assert!(matches!(settled, Some(Settled::Ended(_))), "got {settled:?}");
     assert!(scene.executor.merges().is_empty());
     let ended = scene.on_card().unwrap();
@@ -1346,7 +1213,7 @@ async fn in_review_revision_without_completed_execution_concludes_instead_of_han
 async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
     let scene = ReviewFixScene::new();
     scene.db.set_merge_intent_review_fix_settlement(false).unwrap();
-    let rev = scene.create_review_revision("prop_flag_off", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_flag_off", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
     let fix_exec_id = scene
         .db
@@ -1376,14 +1243,12 @@ async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
                 PR,
                 FIXED_1,
                 Some("trivial_diff"),
-                true,
-                true,
             )
             .unwrap(),
-        "flag off must disable trivial-skip auto-approval"
+        "review-fix settlement flag off must disable trivial-skip auto-approval"
     );
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Clarified wording.".into())));
-    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let settled = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert!(matches!(settled, Some(Settled::Remerged { .. })));
@@ -1420,7 +1285,7 @@ async fn released_review_fix_hold_owes_trunk_one_resubmission() {
         )
         .unwrap()
         .expect("submission");
-    let rev = scene.create_review_revision("prop_trunk", "Review findings", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_trunk", "Review findings", "src/a.rs");
     let submission_state = || {
         scene
             .db
@@ -1441,7 +1306,7 @@ async fn released_review_fix_hold_owes_trunk_one_resubmission() {
         .unwrap();
 
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("minor".into())));
-    let settle = || settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true);
+    let settle = || settle(&scene.db, &scene.candidate, &scene.executor, &reviewer);
     settle().await.unwrap();
     assert_eq!(
         submission_state().as_deref(),
@@ -1505,7 +1370,7 @@ async fn a_background_review_fix_is_found_again_under_its_distinct_baseline() {
         "Adjusted `src/a.rs` per the finding.".into(),
     ))));
     let reviewer = background(&scene.db, inner.clone());
-    let pass = || settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true);
+    let pass = || settle(&scene.db, &scene.candidate, &scene.executor, &reviewer);
     let attempts = || -> i64 {
         scene
             .db
@@ -1537,13 +1402,13 @@ async fn a_background_review_fix_is_found_again_under_its_distinct_baseline() {
 #[tokio::test]
 async fn deleting_open_decision_chore_recovers_on_next_settle() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_orphan", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_orphan", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
 
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::NeedsReview(
         "The review fix widened retry behavior.".into(),
     )));
-    let first = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let first = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert_eq!(first, Some(Settled::ReviewProgress));
@@ -1568,7 +1433,7 @@ async fn deleting_open_decision_chore_recovers_on_next_settle() {
 
     // The next settle must reconcile the orphaned awaiting_owner_decision hold,
     // preserve its review result and raise the same question on a fresh chore.
-    let recovered = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    let recovered = settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     assert_eq!(recovered, None, "restored owner decision must keep settlement waiting");
@@ -1595,13 +1460,13 @@ async fn deleting_open_decision_chore_recovers_on_next_settle() {
 #[tokio::test]
 async fn resume_answer_without_active_intent_preserves_operator_answer_attribution() {
     let scene = ReviewFixScene::new();
-    let rev = scene.create_review_revision("prop_resume", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let rev = scene.create_review_revision("prop_resume", "PR #4330 review: 1 finding(s)", "src/a.rs");
     scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
 
     let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::NeedsReview(
         "The review fix widened retry behavior.".into(),
     )));
-    settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+    settle(&scene.db, &scene.candidate, &scene.executor, &reviewer)
         .await
         .unwrap();
     let decision = scene.open_decision_chores()[0].clone();
@@ -1663,7 +1528,7 @@ async fn review_fix_owner_holds_survive_delta_review_recovery() {
     use crate::merge_flow_test_stubs::StubDeltaReviewDispatcher;
     for exhausted in [false, true] {
         let scene = ReviewFixScene::new();
-        let rev = scene.create_review_revision("prop_delta_hold", "Review findings", "src/a.rs", true);
+        let rev = scene.create_review_revision("prop_delta_hold", "Review findings", "src/a.rs");
         scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
         let reviewer = RecordingReviewFixReviewer::returning(if exhausted {
             Err(TransientFailure("service unavailable".into()))
@@ -1675,9 +1540,6 @@ async fn review_fix_owner_holds_survive_delta_review_recovery() {
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
         let options = SettleOptions {
             auto_review_bounce: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: true,
-            review_wakeup: false,
         };
         for _ in 0..if exhausted { 3 } else { 1 } {
             settle_with_delta_options(

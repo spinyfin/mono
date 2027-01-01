@@ -1891,8 +1891,6 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 pr_url,
                 head,
                 Some(skip_reason),
-                feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
-                feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
             )
         {
             tracing::warn!(

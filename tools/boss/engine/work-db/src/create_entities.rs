@@ -485,16 +485,14 @@ impl WorkDb {
         self.create_revision_inner(input, pr_checker, options)
     }
 
-    /// Create an automatic pre-merge PR review-finding revision, optionally
-    /// holding an active human merge request (`hold_merge_intent = true`) for
-    /// post-fix significance review when the kill-switch flag is enabled.
+    /// Create an automatic pre-merge PR review-finding revision, holding an
+    /// active human merge request for post-fix significance review.
     pub fn create_review_finding_revision(
         &self,
         input: CreateRevisionInput,
         pr_checker: &dyn PrStateChecker,
-        hold_merge_intent: bool,
     ) -> Result<Task> {
-        self.create_review_finding_revision_with_max_cycles(input, pr_checker, hold_merge_intent, None)
+        self.create_review_finding_revision_with_max_cycles(input, pr_checker, None)
     }
 
     /// Also release an exhausted post-cap hold in the revision insert transaction.
@@ -502,7 +500,6 @@ impl WorkDb {
         &self,
         input: CreateRevisionInput,
         pr_checker: &dyn PrStateChecker,
-        hold_merge_intent: bool,
         post_cap_release_max_cycles: Option<usize>,
     ) -> Result<Task> {
         let trigger = {
@@ -515,7 +512,7 @@ impl WorkDb {
             actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
             provenance: None,
             creation_provenance: None,
-            hold_merge_intent_for_review_fix: hold_merge_intent,
+            hold_merge_intent_for_review_fix: true,
             post_cap_release_max_cycles,
             trigger: trigger.into(),
         };
