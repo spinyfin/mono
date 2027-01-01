@@ -2,6 +2,7 @@
 
 use super::tests::{dispatch_ctx, make_session_sink, seed_answering_guide_question};
 use super::*;
+use boss_work_db_test_support::WorkDbTestCreators;
 
 // ── Proposed-edit approve / dismiss handler ─────────────────────────────
 
