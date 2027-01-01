@@ -220,13 +220,14 @@ impl WorkItemHistoryEventKind {
             Self::WorkItemCreated => Some(C::Created),
             Self::WorkItemStarted | Self::WorkItemResumed => Some(C::Started),
             Self::WorkItemFailed => Some(C::Failed),
-            Self::AttentionRaised | Self::DecisionRecorded | Self::CiResult => Some(C::Attention),
+            Self::AttentionRaised | Self::AttentionResolved | Self::DecisionRecorded | Self::CiResult => {
+                Some(C::Attention)
+            }
             Self::PrOpened | Self::PrDrafted | Self::PrPublished | Self::PrReturnedToDraft => Some(C::PullRequest),
             Self::ReviewStarted | Self::ReviewCompleted => Some(C::Review),
             Self::MergeRequested | Self::MergeCancelled | Self::MergeDequeued | Self::PrMerged => Some(C::Merge),
             Self::WorkItemArchived | Self::WorkItemDeleted | Self::WorkItemRestored => Some(C::Removed),
-            Self::AttentionResolved
-            | Self::ExecutionAbandoned
+            Self::ExecutionAbandoned
             | Self::MergeDeferred
             | Self::MergeEnded
             | Self::MergeNote

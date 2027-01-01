@@ -383,7 +383,10 @@ fn load_guide_failed_attempts(
     Ok(rows)
 }
 
-fn load_operator_questions(conn: &Connection, family_ids: &[String]) -> Result<Vec<HistoryOperatorQuestionRecord>> {
+pub(crate) fn load_operator_questions(
+    conn: &Connection,
+    family_ids: &[String],
+) -> Result<Vec<HistoryOperatorQuestionRecord>> {
     if family_ids.is_empty() {
         return Ok(Vec::new());
     }
