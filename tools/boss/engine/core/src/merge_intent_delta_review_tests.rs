@@ -63,7 +63,6 @@ fn ended_note(reason: boss_protocol::MergeRequestEndReason, count: usize) -> bos
 
 fn ending_review(note: boss_protocol::MergeRequestEnded) -> FixedDecisionReview {
     FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
-        summary: "The automatic fix needs review before merging.".into(),
         reason: note.detail.clone(),
         detail: note.detail.clone(),
         review: None,
@@ -143,7 +142,6 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
         "Automatic fix changed an out-of-scope file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     let child = f.open_decision_chores().pop().unwrap();
@@ -222,6 +220,24 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
     );
 }
 
+#[test]
+fn repair_return_to_ready_poller_audit_migrates_legacy_questions() {
+    use boss_engine_merge_poller::SweepHost;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    f.db.hold_merge_intent_for_owner_judgement(
+        &f.standing().unwrap().id,
+        FIXED,
+        "Automatic fix changed another file",
+        "Review the unrelated change",
+        "Out-of-scope files: `src/extra.rs`",
+    )
+    .unwrap();
+    assert_eq!(f.open_decision_chores().len(), 1);
+    crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).emit_merge_intent_audit(&f.db);
+    assert!(f.standing().is_none());
+    assert!(f.open_decision_chores().is_empty());
+}
+
 #[tokio::test]
 async fn repair_return_to_ready_does_not_require_delta_ai_review() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
@@ -286,7 +302,6 @@ fn repair_return_to_ready_migration_rolls_back_and_leaves_unrelated_questions_al
         "Automatic fix changed another file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     f.db.connect()
@@ -625,7 +640,6 @@ fn repair_return_to_ready_migrates_stale_head_question_off_card() {
         "Automatic fix changed an out-of-scope file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     // Advance pr_head_sha directly so the legacy question is still active when
@@ -1398,7 +1412,6 @@ async fn recovered_parked_item_still_ends_on_owner_judgement() {
 
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
         ending: None,
-        summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,
@@ -1535,7 +1548,6 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
         ending: None,
-        summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,

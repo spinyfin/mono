@@ -295,7 +295,6 @@ async fn assess_comparison(
                 "Can't verify rebase equivalence. The merge request is held for your decision.",
                 "Boss could not verify that the rebase preserves the approved change. Inspect the approved and current PR changes, then confirm or decline the merge decision.",
                 &detail,
-                None,
             )?;
             observe_wait(db, &intent.work_item_id, "cannot_verify_rebase_equivalence");
             Ok(Assessment::Progress)

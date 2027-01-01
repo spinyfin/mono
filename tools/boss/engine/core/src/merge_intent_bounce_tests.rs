@@ -1263,7 +1263,6 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
     let review = BounceDecisionReview::repair(
         MergeHeadBounceReason::ReviewedCommitsRewritten,
         Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
-            summary: "The automatic fix needs review before merging.".into(),
             reason: note.detail.clone(),
             detail: note.detail.clone(),
             review: None,

@@ -122,7 +122,6 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
     assert!(escalation.reason.contains("src/unrelated.rs"));
-    assert!(escalation.summary.contains("src/unrelated.rs"));
     let note = escalation.ending.unwrap();
     assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::OutsideScope);
     assert_eq!(note.files, vec!["src/unrelated.rs"]);

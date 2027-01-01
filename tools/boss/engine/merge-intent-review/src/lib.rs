@@ -95,8 +95,6 @@ pub struct RepairReviewContext {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerJudgementEscalation {
     pub ending: Option<Box<boss_protocol::MergeRequestEnded>>,
-    /// One-line plain summary for the card and popover.
-    pub summary: String,
     /// Concrete plain-language context explaining what changed and why it needs
     /// the owner's call.
     pub reason: String,
@@ -978,17 +976,6 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_
     let reason = format!(
         "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: {files_list}. Confirm whether these out-of-scope edits belong in this pull request."
     );
-    let summary = if out_of_scope.len() == 1 {
-        format!(
-            "Automatic fix touched out-of-scope file `{}` outside the approved PR.",
-            out_of_scope[0]
-        )
-    } else {
-        format!(
-            "Automatic fix touched {} files outside the approved PR's original scope.",
-            out_of_scope.len()
-        )
-    };
     let end_reason = if main_aware
         && comparison.before.merge_base != comparison.after.merge_base
         && comparison.current_main.is_none()
@@ -1008,14 +995,12 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
             ending: Some(Box::new(ending.clone())),
-            summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{}", review.detail),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
             ending: Some(Box::new(ending.clone())),
-            summary,
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{detail}"),
             review: None,
@@ -1479,14 +1464,12 @@ fn maybe_escalate_reversed_owner_decision(
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
             ending: Some(Box::new(ending.clone())),
-            summary: review.summary.clone(),
             reason,
             detail: review.detail.clone(),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
             ending: Some(Box::new(ending.clone())),
-            summary: reply.verdict.trim().to_owned(),
             reason,
             detail,
             review: None,
