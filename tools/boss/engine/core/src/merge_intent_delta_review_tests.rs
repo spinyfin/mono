@@ -916,9 +916,8 @@ impl DeltaReviewScene {
     }
 
     /// Seed the legacy diff-check owner hold that items parked before delta AI
-    /// review rolled out carry. Production code still recovers exactly this
-    /// state, so tests for the recovery path set it up directly now that the
-    /// old flag can no longer produce it.
+    /// review rolled out carry. Production still recovers this stored state and
+    /// no current code path creates it, so tests seed it directly.
     fn seed_legacy_diff_check_hold(&self) {
         self.db
             .hold_merge_intent_for_owner_decision(

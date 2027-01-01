@@ -223,10 +223,10 @@ enum Outcome {
 struct Facts {
     /// The fixes it started since the merge was requested.
     remediation: MergeIntentRemediation,
-    /// A finished repair (or automatic review-finding revision when enabled)
-    /// records the current head. A started or failed attempt alone cannot
-    /// account for it. Semantic review compares the whole repaired patch with
-    /// the original approval before submission.
+    /// A finished repair (or automatic review-finding revision) records the
+    /// current head. A started or failed attempt alone cannot account for it.
+    /// Semantic review compares the whole repaired patch with the original
+    /// approval before submission.
     head_accounted_for: bool,
     /// `current_head` was durably re-approved by an automatic delta review or
     /// trivial review-fix skip (`delta_review_approved`).
@@ -949,14 +949,14 @@ async fn settle_with_remediation_options(
         return end_request(db, &intent, end, parked_trunk.as_ref());
     }
 
-    // The bounce switch owns retries of reviews it admitted, independently of
-    // the older semantic-delta switch. Turning it off stops new bounce batches.
-    // A stale bounce after approval or a later head move must not redirect.
+    // The bounce switch owns retries of reviews it admitted. Turning it off
+    // stops new bounce batches, so delta review is only available when no
+    // bounce is live for this head. A stale bounce after approval or a later
+    // head move must not redirect.
     let bounce_for_head = intent
         .head_bounce
         .as_ref()
         .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
-    let delta_ai_review = bounce_for_head.is_none() || options.auto_review_bounce;
     let delta_review = delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
     if !options.auto_review_bounce
         && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -1012,10 +1012,7 @@ async fn settle_with_remediation_options(
         observe_wait(db, &candidate.work_item_id, not_ready_wait_reason(&task));
         return Ok(None);
     }
-    if delta_ai_review
-        && delta_review.is_some()
-        && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())?
-    {
+    if delta_review.is_some() && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())? {
         let head = current_head
             .as_deref()
             .expect("recoverable diff-check hold verified current head");
@@ -1150,7 +1147,7 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
-                        if delta_ai_review && let Some(dispatcher) = delta_review {
+                        if let Some(dispatcher) = delta_review {
                             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
                                 db.report_merge_intent_delta_review_failure(&intent.id, &format!(
                                 "Automatic repair review failed after {attempts} batches on commit {head}; last batch: {batch_id}. Restore review after resolving the review failure."
@@ -1168,7 +1165,7 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::NotDispatched => {
-                        if delta_ai_review && let Some(dispatcher) = delta_review {
+                        if let Some(dispatcher) = delta_review {
                             let head_accounted = db.merge_intent_repaired_head(&intent, head)?
                                 || db.merge_intent_review_fix_head_accounted(&intent, head)?;
                             if head_accounted {
@@ -1237,14 +1234,6 @@ async fn settle_with_remediation_options(
             end_request(db, &intent, end, parked_trunk.as_ref())
         }
         Outcome::Return(mut end) => {
-            if end.reason == MERGE_INTENT_REASON_NON_REMEDIATION_REVISION
-                && let Ok(ctx) = db.merge_intent_review_fix_context(&intent)
-                && let Some(name) = ctx.latest_revision_name
-            {
-                end.detail = Some(format!(
-                    "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
-                ));
-            }
             if end.reason == MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION
                 && let Some(head) = current_head.as_deref()
             {
@@ -1262,7 +1251,7 @@ async fn settle_with_remediation_options(
                             &intent,
                             &head,
                             review,
-                            delta_ai_review.then_some(delta_review).flatten(),
+                            delta_review,
                             RemediationSettleOptions {
                                 settle: options,
                                 remediation_diff_review,

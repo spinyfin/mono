@@ -419,8 +419,6 @@ pub struct MergeIntentReviewFixContext {
     pub finding_files: Vec<String>,
     /// Short human-readable finding titles/summaries.
     pub finding_summaries: Vec<String>,
-    /// Name of the most recent review-finding revision (for kill-switch fallback).
-    pub latest_revision_name: Option<String>,
 }
 
 /// Extract `**File:** \`path\`` and `### [severity] title` entries from a
@@ -1331,12 +1329,10 @@ impl WorkDb {
 
         let mut all_files = Vec::new();
         let mut all_summaries = Vec::new();
-        let mut latest_revision_name = None;
         let mut any_missing_files = false;
 
         for row in rows {
-            let (_id, name, _created_via, description, payload_json, proposal_id) = row;
-            latest_revision_name = Some(name);
+            let (_id, _name, _created_via, description, payload_json, proposal_id) = row;
 
             let mut rev_files = Vec::new();
             let mut rev_summaries = Vec::new();
@@ -1396,7 +1392,6 @@ impl WorkDb {
         Ok(MergeIntentReviewFixContext {
             finding_files: if any_missing_files { Vec::new() } else { all_files },
             finding_summaries: all_summaries,
-            latest_revision_name,
         })
     }
 
@@ -1537,7 +1532,7 @@ impl WorkDb {
     /// Real dispatch failures and failed batches are durable and backed off.
     /// Admission deferrals, the first hold (`attempts = 0`), and a significance
     /// claim that has not yet recorded a batch (`detail` empty) spend no delay.
-    /// Batch pacing is runtime-switchable; batch exhaustion is reported by the
+    /// Failed batches are always paced; batch exhaustion is reported by the
     /// failed-status caller, never silently capped here.
     pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
@@ -2013,8 +2008,8 @@ fn has_unanswered_scope_hold_in(conn: &rusqlite::Connection, work_item_id: &str)
 
 /// Re-approve `head` on an active `awaiting_delta_review` merge intent inside
 /// an existing write transaction (used both by `commit_applied_review_verdict`
-/// when a clean pre-merge review verdict commits and by `settle_with_options`
-/// as a safety net).
+/// when a clean pre-merge review verdict commits and by
+/// `settle_with_remediation_options` as a safety net).
 pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     tx: &rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
