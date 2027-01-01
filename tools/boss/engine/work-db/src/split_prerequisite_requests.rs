@@ -93,13 +93,11 @@ impl WorkDb {
             boss_event_bus::EventKind::DependencyPrereqsSatisfied,
         ));
         tokio::spawn(async move {
-            let replay = (|| -> Result<Vec<String>> {
-                let conn = db.connect()?;
-                let mut stmt = conn.prepare("SELECT key FROM metadata WHERE key GLOB ?1")?;
-                Ok(stmt
-                    .query_map([format!("{PREFIX}*")], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
-            })();
+            let replay = db.query_vec(
+                "SELECT key FROM metadata WHERE key GLOB ?1",
+                [format!("{PREFIX}*")],
+                |row| row.get::<_, String>(0),
+            );
             match replay {
                 Ok(keys) => {
                     for key in keys {

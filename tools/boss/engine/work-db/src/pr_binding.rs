@@ -220,7 +220,7 @@ impl WorkDb {
     /// [`PrBindingRepairCandidate::has_live_review`] so only the doc-pointer
     /// repair runs while it is live.
     pub fn list_pr_binding_repair_candidates(&self) -> Result<Vec<PrBindingRepairCandidate>> {
-        // Scoped so the connection is released before the per-row branch
+        // query_vec releases the connection before the per-row branch
         // lookups below take their own.
         let selected = {
             // A parked row's binding is left as it is while parked: repair is
