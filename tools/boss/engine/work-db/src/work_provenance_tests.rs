@@ -77,6 +77,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     let product = create_test_product_named(&db, "Attribution");
 
     // 1. User CLI chore (with positive human terminal evidence).
+    let cli_ctx = CreationProvenance::builder().source_kind("human_rpc").build();
     let cli_chore = db
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
@@ -86,7 +87,7 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
             Some("rpc:create_chore peer=socket_client human_evidence=tty"),
-            None,
+            Some(&cli_ctx),
             crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
@@ -1462,6 +1463,12 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             }
             let read = task_from_item(db.get_work_item(&created.id).unwrap());
             let prov = read.provenance.unwrap();
+            if legacy && via == "operator" {
+                // Without the creation record or a peer=mac_app audit basis,
+                // an old operator row keeps neutral legacy wording.
+                assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+                continue;
+            }
             assert_eq!(prov.creator_kind, kind);
             assert_ne!(prov.availability, WorkProvenanceAvailability::Unavailable);
             assert!(prov.summary.starts_with(summary), "{}", prov.summary);
@@ -1861,6 +1868,7 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
         } if session == "sess_1" && generation == "gen_1" && transport == "chat"
     )));
 
+    let person_ctx = CreationProvenance::builder().source_kind("human_rpc").build();
     let person = db
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
@@ -1870,7 +1878,7 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
             Some("rpc:create_chore peer=socket_client pid=1234 session=s2 request=r2 human_evidence=tty"),
-            None,
+            Some(&person_ctx),
             crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();

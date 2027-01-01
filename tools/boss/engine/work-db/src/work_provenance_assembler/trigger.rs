@@ -17,12 +17,12 @@ pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, 
         // carries the source links. The generic engine and unknown lines say
         // nothing, so they are replaced — except an unidentified CLI RPC whose
         // neutral "Created from the command line" wording is already exact.
-        CreationTrigger::DirectRequest { created_via, .. }
+        CreationTrigger::DirectRequest { .. }
             if !matches!(
                 provenance.creator_kind,
                 WorkProvenanceCreatorKind::LegacyUnknown | WorkProvenanceCreatorKind::EngineAuto
             ) || (provenance.creator_kind == WorkProvenanceCreatorKind::LegacyUnknown
-                && (created_via == "cli" || created_via == "bossctl")
+                && matches!(provenance.created_via.as_deref(), Some("cli" | "bossctl"))
                 && provenance.summary == "Created from the command line") =>
         {
             return;
