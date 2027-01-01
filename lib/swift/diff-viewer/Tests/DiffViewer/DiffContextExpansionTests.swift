@@ -207,9 +207,9 @@ final class DiffContextExpansionViewTests: XCTestCase {
         try press(view, "-")
         XCTAssertEqual(view.model?.expansion(ofFile: 0)?.isExpanded, false)
 
-        view.showNextHunk(nil)
-        view.showNextHunk(nil)
+        view.scroll(by: CGPoint(x: 0, y: -top(view)))
         view.layoutSubtreeIfNeeded()
+        try goToHunk(view, hunk: 1)
         let beforeStar = try XCTUnwrap(rowBelowStickyHeader())
         XCTAssertEqual(view.model?[beforeStar], .hunkHeader(hunk: 1))
 
@@ -348,12 +348,12 @@ final class DiffContextExpansionViewTests: XCTestCase {
         let provider = GatedProvider(contents: DiffFileContents(old: old),
                                      gatedFile: document.files[1].id, gate: gate)
         let view = try await makeView(document, contents: provider,
-                                      frame: NSRect(x: 0, y: 0, width: 700, height: 150),
+                                      frame: NSRect(x: 0, y: 0, width: 700, height: 180),
                                       waitForSettled: false)
         var events: [DiffAnnotationEvent] = []
         view.onAnnotationEvent = { events.append($0) }
-        let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 12)
-        view.annotations = [DiffAnnotation(id: "note", address: address, range: 0..<7)]
+        let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 9)
+        view.annotations = [DiffAnnotation(id: "note", address: address, range: 0..<4)]
         view.layoutSubtreeIfNeeded()
         // Wait for file 0's context contents so only file 1 (below the viewport) arrives after activation.
         let file0Deadline = ContinuousClock.now + .seconds(2)
@@ -369,7 +369,10 @@ final class DiffContextExpansionViewTests: XCTestCase {
         let hasWaiter = await gate.hasWaiter
         XCTAssertTrue(hasWaiter)
 
-        let row = try XCTUnwrap(view.model?.row(side: .new, lineNumber: 12, inFile: 0))
+        let layout = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(layout.row(side: .new, lineNumber: 9, inFile: 0))
+        XCTAssertGreaterThanOrEqual(layout.fileTop(1), view.scrollView.contentView.bounds.maxY,
+                                    "expected file 1 to be below the viewport")
         try click(view, at: point(view, row: row, column: 2))
         XCTAssertTrue(events.contains { if case .activated = $0 { return true }; return false })
         events.removeAll()
@@ -408,9 +411,10 @@ final class DiffContextExpansionViewTests: XCTestCase {
         let view = try await makeView(document, highlighter: CommentThenKeyword(), contents: provider,
                                       frame: NSRect(x: 0, y: 0, width: 700, height: 150))
         try await waitForExpansion(view, file: 0)
-        XCTAssertTrue(view.expandContext(.fromAbove, file: 0, gap: 0))
+        XCTAssertTrue(view.expandContext(.all, file: 0, gap: 0))
         let revealedBefore = try XCTUnwrap(view.model?.expansion(ofFile: 0)?.revealed[0])
-        XCTAssertGreaterThan(revealedBefore.fromAbove, 0)
+        XCTAssertTrue(revealedBefore.isOpen)
+        XCTAssertNotNil(view.model?.row(side: .old, lineNumber: 1, inFile: 0))
 
         // Scroll through the remaining files to evict file 0 from SyntaxSpanCache (limit 8).
         for index in 1..<files.count {
