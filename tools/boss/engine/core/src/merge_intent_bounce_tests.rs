@@ -115,7 +115,6 @@ fn publish_findings(f: &DeltaReviewScene, before: &str, after: &str) {
 fn options(enabled: bool) -> SettleOptions {
     SettleOptions {
         auto_review_bounce: enabled,
-        ..Default::default()
     }
 }
 
@@ -403,7 +402,6 @@ async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
     full_pool.pool_size = 0;
     let enabled = SettleOptions {
         auto_review_bounce: true,
-        ..Default::default()
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&full_pool), enabled)
         .await
@@ -617,7 +615,6 @@ async fn merge_intent_bounce_completed_full_pair_wakeup_enqueues_in_single_pass(
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            ..Default::default()
         },
     )
     .await

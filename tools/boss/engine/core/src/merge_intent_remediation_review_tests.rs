@@ -842,7 +842,6 @@ fn out_of_diff_scope_expanding_finding_awaits_the_owner_without_holding_the_merg
             Some(&delta_review),
             SettleOptions {
                 auto_review_bounce: true,
-                ..Default::default()
             },
         ));
     assert!(
@@ -1106,7 +1105,7 @@ async fn settlement_waits_on_unanswered_scope_hold_instead_of_requesting_repair_
         &review,
         Some(&dispatcher),
         RemediationSettleOptions {
-            settle: SettleOptions { ..Default::default() },
+            settle: SettleOptions::default(),
             remediation_diff_review: true,
         },
     )
