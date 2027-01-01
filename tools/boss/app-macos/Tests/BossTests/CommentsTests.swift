@@ -1884,7 +1884,8 @@ final class CommentLayerTests: XCTestCase {
         """
         let cases: [(selection: String, expectedPrefixSuffix: (String, String))] = [
             ("nested bullet target", ("Verify ", " before cutover.")),
-            ("unchecked task target", ("[ ] Complete ", " in staging.")),
+            // A task marker is drawn as a checkbox, so it is not selectable text.
+            ("unchecked task target", ("before cutover.Complete ", " in staging.")),
             ("bold emphasis phrase", ("Confirm ", " and inline_socket_flag")),
             ("inline_socket_flag", ("bold emphasis phrase and ", " behavior.")),
             ("item tailSecond item head", ("First ", " continues here.")),
