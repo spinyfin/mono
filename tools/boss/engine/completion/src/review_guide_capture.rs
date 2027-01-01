@@ -57,7 +57,7 @@ impl SourcePacketCollector {
     }
 
     #[doc(hidden)]
-    pub fn __fixture_fixture_with_metadata_base(
+    fn __fixture_fixture_with_metadata_base(
         collect: PacketCollectFn,
         packet: SourcePacket,
         metadata_base: String,

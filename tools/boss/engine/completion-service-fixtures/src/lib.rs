@@ -56,7 +56,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 boss_completion_fixture_recipes::counting_source_collector!();
 
-/// Compatibility namespace for suites previously linked to completion_test_support.
+/// Lets suites that alias this crate as `boss_engine_completion` import helpers from
+/// `boss_engine_completion::tests`.
 pub mod tests {
     pub use super::*;
 }

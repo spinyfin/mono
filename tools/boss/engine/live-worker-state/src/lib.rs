@@ -167,6 +167,8 @@ pub struct LiveWorkerStateRegistry {
 /// and tools that have no use for it.
 #[derive(Default)]
 struct Collaborators {
+    /// Signalled once `with_semantic_progress` has taken the persistence lock
+    /// and captured its checkpoint, immediately before `consume` runs.
     persist_boundary: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     parked_activity: Mutex<Option<std::sync::Arc<dyn ParkedActivitySource>>>,
     persona_store: Option<std::sync::Arc<boss_work_db::WorkDb>>,
@@ -192,9 +194,6 @@ struct SerialLocks {
 pub struct TestHooks {
     pub persona_boundary: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub lifecycle_waiter: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    /// Signalled once `with_semantic_progress` has taken the persistence lock
-    /// and captured its checkpoint, immediately before `consume` runs.
-    pub persist_boundary: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// Hook evidence buffered for a run before its slot entry exists.
@@ -599,8 +598,6 @@ impl LiveWorkerStateRegistry {
         let _persist = self.serial.persist.lock().unwrap_or_else(|e| e.into_inner());
         let checkpoint = self.capture_semantic_progress(slot_id, Some(run_id));
         let boundary = self.collaborators.persist_boundary.lock().unwrap().take();
-        #[cfg(any(test, feature = "test-support"))]
-        let boundary = boundary.or_else(|| self.test_hooks.persist_boundary.lock().unwrap().take());
         if let Some(boundary) = boundary {
             let _ = boundary.send(());
         }
