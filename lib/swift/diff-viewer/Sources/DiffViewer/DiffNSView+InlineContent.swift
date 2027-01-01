@@ -1,14 +1,6 @@
 import AppKit
 import DiffModel
 
-private final class InlineKeyEventBox: @unchecked Sendable {
-    let event: NSEvent
-
-    init(_ event: NSEvent) {
-        self.event = event
-    }
-}
-
 extension DiffNSView {
     func updateInlineContent() {
         let items = inlineContent.map(\.item)
@@ -34,9 +26,14 @@ extension DiffNSView {
         }
         guard inlineEscapeMonitor == nil else { return }
         inlineEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let box = InlineKeyEventBox(event)
+            // The monitor is called on the main thread. Pass only Sendable
+            // values into the actor-isolated check; NSEvent is not Sendable.
+            let keyCode = event.keyCode
+            let windowNumber = event.windowNumber
             let consume = MainActor.assumeIsolated {
-                guard let self, self.shouldConsumeInlineEscape(box.event) else { return false }
+                guard let self,
+                      self.shouldConsumeInlineEscape(keyCode: keyCode, windowNumber: windowNumber)
+                else { return false }
                 self.window?.makeFirstResponder(self)
                 return true
             }
@@ -45,7 +42,11 @@ extension DiffNSView {
     }
 
     package func shouldConsumeInlineEscape(_ event: NSEvent) -> Bool {
-        guard event.keyCode == 53, event.window === window, inlineContentHasFocus else { return false }
+        shouldConsumeInlineEscape(keyCode: event.keyCode, windowNumber: event.windowNumber)
+    }
+
+    private func shouldConsumeInlineEscape(keyCode: UInt16, windowNumber: Int) -> Bool {
+        guard keyCode == 53, window?.windowNumber == windowNumber, inlineContentHasFocus else { return false }
         if let input = window?.firstResponder as? NSTextInputClient, input.hasMarkedText() {
             return false
         }

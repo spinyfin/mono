@@ -673,15 +673,19 @@ package struct DiffLayout {
                                                   collapsedFiles: collapsed, expansions: expansions,
                                                   inlineItems: items)
         for (index, computedDocument) in computed {
-            let complete = Self.completeLineCounts(of: computedDocument.files[0],
-                                                   in: computedDocument)
+            let items = byFile[index] ?? []
+            let lineCounts = items.isEmpty
+                ? nil
+                : Self.completeLineCounts(of: computedDocument.files[0], in: computedDocument)
+                    ?? contextLineCounts[index]
             rebuiltProjection.replaceFile(at: index, with: computedDocument.files[0],
                                           isCollapsed: collapsed.contains(index),
                                           expansion: expansions[index],
-                                          lineCounts: complete ?? contextLineCounts[index],
-                                          inlineItems: byFile[index] ?? [])
+                                          lineCounts: lineCounts,
+                                          inlineItems: items)
         }
-        for index in contextLineCounts.keys where computed[index] == nil {
+        for index in contextLineCounts.keys
+        where computed[index] == nil && byFile[index]?.isEmpty == false {
             let complete = Self.completeLineCounts(of: document.files[index], in: document)
             rebuiltProjection.replaceFile(at: index, with: document.files[index],
                                           isCollapsed: collapsed.contains(index),

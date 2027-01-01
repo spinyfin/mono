@@ -270,7 +270,12 @@ extension DiffFile {
         guard hasFullContent(for: side), let data = document.fullContent(for: self, side: side) else {
             return nil
         }
-        let bytes = Array(data)
-        return splitFileLines(bytes, in: 0..<bytes.count).count
+        // Same LF-delimited shape as splitFileLines, without copying the file
+        // into an array and allocating every line just to count it.
+        guard !data.isEmpty else { return 0 }
+        var count = 0
+        for byte in data where byte == 10 { count += 1 }
+        if data.last != 10 { count += 1 }
+        return count
     }
 }

@@ -121,6 +121,13 @@ public final class DiffNSView: NSView {
         didSet { updateInlineContent() }
     }
 
+    /// Re-measures one item's hosted AppKit view after its intrinsic or
+    /// constraint-driven size changed without a frame change. SwiftUI content
+    /// reports its own size changes.
+    public func invalidateInlineContent(_ id: String) {
+        canvas.invalidateInlineContent(id)
+    }
+
     /// Called once for each content item whose addressed line is absent after
     /// a document or content change. The item is hidden, never moved to a
     /// nearby line.

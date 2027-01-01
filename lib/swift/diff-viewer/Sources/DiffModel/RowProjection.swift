@@ -308,7 +308,6 @@ package struct DiffRowProjection: Sendable {
     package private(set) var unknownInlineIDs: Set<String>
     /// Where each placed item's row is, after insertion.
     private var inlinePositions: [String: DiffRowPosition]
-    private var lineCounts: [Int: DiffLineCounts]
 
     package init(document: DiffDocument, mode: DiffMode, collapsedFiles: Set<Int> = [],
                  expansions: [Int: DiffFileExpansion] = [:],
@@ -329,7 +328,6 @@ package struct DiffRowProjection: Sendable {
                 new: candidate.completeLineCount(for: .new, in: document))
             if counts.old != nil || counts.new != nil { knownCounts[file] = counts }
         }
-        lineCounts = knownCounts
         files = Self.rows(of: document.files, mode: mode, collapsedFiles: collapsedFiles,
                           expansions: expansions, inlineItems: itemsByFile, lineCounts: knownCounts)
         self.fileIndices = fileIndices
@@ -372,7 +370,6 @@ package struct DiffRowProjection: Sendable {
                                       lineCounts: DiffLineCounts? = nil,
                                       inlineItems: [DiffInlineItem] = []) {
         precondition(file.id == files[index].id, "A replacement must keep the file's identity")
-        self.lineCounts[index] = lineCounts
         files[index] = DiffFileRows(file: file, mode: mode, isCollapsed: isCollapsed,
                                     expansion: expansion, lineCounts: lineCounts,
                                     inlineItems: inlineItems)

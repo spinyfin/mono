@@ -34,7 +34,10 @@ public struct DiffInlineContent: Identifiable {
     }
 
     /// AppKit equivalent, for hosts that already have a view. The viewer takes
-    /// over its frame; the host must not add it elsewhere.
+    /// over its frame; the host must not add it elsewhere. Frame height changes
+    /// are followed automatically. If the view changes its intrinsic or
+    /// constraint-driven size without changing its frame, call
+    /// `DiffNSView.invalidateInlineContent(_:)` after the change.
     public init(id: String, address: DiffLineAddress, appKitView: NSView) {
         self.id = id
         self.address = address
@@ -42,6 +45,9 @@ public struct DiffInlineContent: Identifiable {
         self.source = .appKit(appKitView)
     }
 
+    /// AppKit equivalent for a range. As with `init(id:address:appKitView:)`,
+    /// call `DiffNSView.invalidateInlineContent(_:)` when the view's intrinsic
+    /// or constraint-driven size changes without a frame change.
     public init(id: String, range: DiffLineRange, appKitView: NSView) {
         self.id = id
         self.address = range.last
@@ -100,9 +106,14 @@ final class DiffInlineHostingView: NSHostingView<DiffInlineRoot> {
     }
 }
 
-/// The focus a root-view replacement has to put back.
+/// The focus a root-view replacement has to put back. `focusedView` is the
+/// actual first responder, which may be an NSTextView whose delegate is not a
+/// view (for example a SwiftUI TextEditor). `controlIndex` points at the
+/// editable control that owns a field editor, when there is one.
 private struct FocusSnapshot {
+    let focusedView: NSView
     let controlIndex: Int?
+    let prefersControlIndex: Bool
     let selectedRange: NSRange?
 }
 
@@ -117,13 +128,19 @@ package final class DiffInlineContentHostView: NSView {
     private var swiftUIMaker: (@MainActor () -> AnyView)?
     private var naturalWidth: CGFloat = 0
     private var naturalWidthDirty = true
+    var needsNaturalWidthMeasurement: Bool { naturalWidthDirty }
+    private var naturalWidthProbe: NSHostingController<AnyView>?
     private var isMeasuring = false
     private var lastObservedHeight: CGFloat = 0
+    private var lastObservedFittingHeight: CGFloat?
+    private var lastObservedIntrinsicHeight: CGFloat?
     /// False after a measurement until the content or descriptor changes.
     private(set) var needsRemeasure = true
     /// The width used by the last measurement, if any.
     private(set) var lastMeasuredWidth: CGFloat?
     package private(set) var measureCount = 0
+    /// Number of reusable natural-width probe controllers created.
+    package private(set) var naturalWidthProbeCount = 0
     /// Invalidates a focus restore when another update has started.
     private var focusRestoreGeneration = 0
 
@@ -142,14 +159,7 @@ package final class DiffInlineContentHostView: NSView {
         super.init(frame: .zero)
         clipsToBounds = true
         addSubview(contentView)
-        if let hosting {
-            hosting.onInvalidate = { [weak self] in self?.contentInvalidated() }
-        } else {
-            contentView.postsFrameChangedNotifications = true
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(contentFrameChanged), name: NSView.frameDidChangeNotification,
-                object: contentView)
-        }
+        observeContent()
     }
 
     @available(*, unavailable)
@@ -177,25 +187,25 @@ package final class DiffInlineContentHostView: NSView {
     func update(descriptor: DiffInlineContent) {
         switch descriptor.source {
         case let .swiftUI(make):
-            guard let hosting, let widthModel else { return }
             swiftUIMaker = make
             let focus = captureFocus()
-            hosting.rootView = DiffInlineRoot(model: widthModel, content: make())
+            if let hosting, let widthModel {
+                hosting.rootView = DiffInlineRoot(model: widthModel, content: make())
+            } else {
+                // This host was created for an AppKit descriptor. Give the
+                // SwiftUI content the same id a hosting view instead of
+                // leaving the old NSView on screen.
+                installContent(Self.makeContent(descriptor.source))
+                naturalWidthProbe = nil
+            }
             restoreFocus(focus)
         case let .appKit(view):
             guard view !== contentView else { break }
-            contentView.removeFromSuperview()
-            NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification,
-                                                      object: contentView)
-            contentView = view
-            hosting = nil
-            widthModel = nil
+            let focus = captureFocus()
+            installContent((view, nil, nil))
             swiftUIMaker = nil
-            addSubview(contentView)
-            contentView.postsFrameChangedNotifications = true
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(contentFrameChanged), name: NSView.frameDidChangeNotification,
-                object: contentView)
+            naturalWidthProbe = nil
+            restoreFocus(focus)
         }
         naturalWidthDirty = true
         needsRemeasure = true
@@ -203,10 +213,50 @@ package final class DiffInlineContentHostView: NSView {
         onNeedsLayout?()
     }
 
+    private func observeContent() {
+        if let hosting {
+            hosting.onInvalidate = { [weak self] in self?.contentInvalidated() }
+        } else {
+            contentView.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(contentFrameChanged), name: NSView.frameDidChangeNotification,
+                object: contentView)
+        }
+    }
+
+    private func installContent(_ made: (view: NSView, hosting: DiffInlineHostingView?,
+                                         model: DiffInlineRootModel?)) {
+        hosting?.onInvalidate = nil
+        NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification,
+                                                  object: contentView)
+        contentView.removeFromSuperview()
+        contentView = made.view
+        hosting = made.hosting
+        widthModel = made.model
+        addSubview(contentView)
+        observeContent()
+    }
+
+    /// Marks this item for a fresh measurement on the next layout without
+    /// requesting another pass. Used when the canvas is already laying out.
+    func markNeedsRemeasure() {
+        naturalWidthDirty = true
+        needsRemeasure = true
+    }
+
+    /// Marks this item for a fresh measurement on the next layout. Use for
+    /// AppKit content whose intrinsic or constraint-driven size changed
+    /// without changing its frame.
+    func invalidateMeasurement() {
+        markNeedsRemeasure()
+        needsLayout = true
+        onNeedsLayout?()
+    }
+
     /// Measures at `width`. The returned width is the content's
     /// width-independent minimum usable width, used to decide whether it
     /// should span both columns in side-by-side mode.
-    func measure(width: CGFloat) -> (height: CGFloat, naturalWidth: CGFloat) {
+    func measure(width: CGFloat, includeNaturalWidth: Bool) -> (height: CGFloat, naturalWidth: CGFloat) {
         isMeasuring = true
         hosting?.isMeasuring = true
         measureCount += 1
@@ -214,7 +264,7 @@ package final class DiffInlineContentHostView: NSView {
             hosting?.isMeasuring = false
             isMeasuring = false
         }
-        if naturalWidthDirty {
+        if includeNaturalWidth, naturalWidthDirty {
             naturalWidth = measuredNaturalWidth()
             naturalWidthDirty = false
         }
@@ -231,7 +281,15 @@ package final class DiffInlineContentHostView: NSView {
 
     private func measuredNaturalWidth() -> CGFloat {
         if let swiftUIMaker {
-            let probe = NSHostingController(rootView: swiftUIMaker())
+            let probe: NSHostingController<AnyView>
+            if let existing = naturalWidthProbe {
+                existing.rootView = swiftUIMaker()
+                probe = existing
+            } else {
+                probe = NSHostingController(rootView: swiftUIMaker())
+                naturalWidthProbe = probe
+                naturalWidthProbeCount += 1
+            }
             let size = probe.sizeThatFits(in: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
             return size.width.isFinite ? max(0, size.width) : 0
         }
@@ -250,7 +308,20 @@ package final class DiffInlineContentHostView: NSView {
         }
         contentView.layoutSubtreeIfNeeded()
         let fitting = contentView.fittingSize.height
-        if fitting.isFinite, fitting > 0 { return fitting }
+        let intrinsic = contentView.intrinsicContentSize.height
+        let validFitting = fitting.isFinite && fitting > 0 ? fitting : 0
+        let validIntrinsic = intrinsic.isFinite && intrinsic > 0 ? intrinsic : 0
+        let fittingChanged = validFitting != (lastObservedFittingHeight ?? -1)
+        let intrinsicChanged = validIntrinsic != (lastObservedIntrinsicHeight ?? -1)
+        lastObservedFittingHeight = validFitting
+        lastObservedIntrinsicHeight = validIntrinsic
+        // Prefer the constraint-derived size. If constraints did not change
+        // but the view's intrinsic size did, the content grew on its own (a
+        // wrapping label, for example) and the row must follow it.
+        if fittingChanged, validFitting > 0 { return validFitting }
+        if intrinsicChanged, validIntrinsic > 0 { return validIntrinsic }
+        if validFitting > 0 { return validFitting }
+        if validIntrinsic > 0 { return validIntrinsic }
         return contentView.frame.height
     }
 
@@ -270,13 +341,29 @@ package final class DiffInlineContentHostView: NSView {
     private func captureFocus() -> FocusSnapshot? {
         guard let responder = window?.firstResponder as? NSView,
               responder === self || responder.isDescendant(of: self) else { return nil }
-        let control = (responder as? NSTextField)
-            ?? ((responder as? NSTextView)?.delegate as? NSView)
+        let control: NSView
+        let prefersControlIndex: Bool
+        if let field = responder as? NSTextField {
+            control = field
+            prefersControlIndex = true
+        } else if let editor = responder as? NSTextView,
+                  let field = editor.delegate as? NSTextField {
+            // A text field's first responder is its shared field editor.
+            // Restore through the field so AppKit rebuilds that relationship.
+            control = field
+            prefersControlIndex = true
+        } else {
+            // This includes a SwiftUI TextEditor: its NSTextView is the
+            // directly focused view and its delegate is not an NSView.
+            control = responder
+            prefersControlIndex = false
+        }
         let controls = focusableControls()
-        let index = control.flatMap { controls.firstIndex(of: $0) }
+        let index = controls.firstIndex(of: control)
         let range = (responder as? NSTextView)?.selectedRange
             ?? (control as? NSTextField)?.currentEditor()?.selectedRange
-        return FocusSnapshot(controlIndex: index, selectedRange: range)
+        return FocusSnapshot(focusedView: responder, controlIndex: index,
+                             prefersControlIndex: prefersControlIndex, selectedRange: range)
     }
 
     private func restoreFocus(_ snapshot: FocusSnapshot?) {
@@ -286,16 +373,27 @@ package final class DiffInlineContentHostView: NSView {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.focusRestoreGeneration == generation,
                   let window = self.window else { return }
-            // The user may have moved on while the new root was built.
-            if let current = window.firstResponder as? NSView,
-               current !== window, current !== self, !current.isDescendant(of: self) {
+            // A root replacement can leave focus in the host. If it did, the
+            // current first responder is already right: re-making it first
+            // responder would restart a field editor (ending IME composition
+            // and its undo) for no reason. If the user moved outside the host,
+            // leave that focus alone too.
+            if window.firstResponder is NSView {
                 return
             }
             let controls = self.focusableControls()
-            guard !controls.isEmpty else { return }
-            let index = snapshot.controlIndex.flatMap { $0 < controls.count ? $0 : nil } ?? 0
-            let target = controls[index]
-            guard window.makeFirstResponder(target) else { return }
+            let indexed = snapshot.controlIndex.flatMap { controls.indices.contains($0) ? controls[$0] : nil }
+            let direct = snapshot.focusedView
+            let directIsAvailable = direct.window === window
+                && (direct === self || direct.isDescendant(of: self))
+                && direct.acceptsFirstResponder
+            let directTarget = directIsAvailable ? direct : nil
+            let target = snapshot.prefersControlIndex
+                ? (indexed ?? directTarget)
+                : (directTarget ?? indexed)
+            // The focused view may have disappeared with the old root. Never
+            // guess at control 0: that could move focus to another field.
+            guard let target, window.makeFirstResponder(target) else { return }
             if let range = snapshot.selectedRange {
                 if let editor = (target as? NSTextField)?.currentEditor() as? NSTextView {
                     editor.selectedRange = range
