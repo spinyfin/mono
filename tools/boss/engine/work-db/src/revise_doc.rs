@@ -125,7 +125,7 @@ impl WorkDb {
                         .created_via(created_via.clone())
                         // Two racing CommentsReviseDoc calls on the same
                         // artifact produce identical task names; the
-                        // guarded UPDATE in `claim_revisable_comments` is
+                        // guarded UPDATE in `claim_revisable_comments_in_tx` is
                         // the single source of race arbitration
                         // (AlreadyInFlight), so the recent-duplicate guard
                         // must not preempt it here.
@@ -206,15 +206,6 @@ impl WorkDb {
             }),
             ClaimOutcome::NoneLeft => Ok(ReviseDocOutcome::NoUnresolvedComments),
         }
-    }
-
-    #[cfg(test)]
-    fn claim_revisable_comments(&self, candidates: &[WorkComment], task_id: &str) -> Result<ClaimOutcome> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = claim_revisable_comments_in_tx(&tx, candidates, task_id)?;
-        tx.commit()?;
-        Ok(outcome)
     }
 }
 
@@ -361,53 +352,60 @@ pub fn push_comment_directive_block(conn: &Connection, out: &mut String, comment
     out.push_str(&comment.body);
     out.push('\n');
 
+    let entries = super::comment_thread_entries::list_comment_thread_entries_on(conn, &comment.id).unwrap_or_default();
+    // Approval assigns the revision id only after this directive is composed
+    // in the same transaction, so an approved proposal with no revision yet
+    // is the one being approved now; earlier approvals are conversation history.
+    let approved_answers: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.proposed_edit.as_ref().is_some_and(|edit| {
+                edit.state == boss_protocol::ProposedEditState::Approved && edit.revision_id.is_none()
+            })
+        })
+        .collect();
     // Only a genuinely `replied` run is bridge context. A run the operator
     // stood down by reclassifying the comment (`superseded`) is a question
     // they retracted — feeding its answer into the directive would put a
     // stale answer to a withdrawn question in front of the worker. Guarding
     // on the status rather than on `reply_body` being present keeps that
     // true even if a future terminal state starts carrying a partial body.
+    // Skip the prior-reply block when an approved original answer below is
+    // the same text, so the worker sees the answer once.
     if let Ok(Some(run)) = super::answer_agent_runs::latest_answer_agent_run_for_comment_on(conn, &comment.id)
         && run.status == ANSWER_AGENT_RUN_STATUS_REPLIED
         && let Some(reply) = run.reply_body.as_deref()
+        && !approved_answers.iter().any(|entry| entry.body == reply)
     {
         out.push_str("\nPrior answer-agent reply on this thread (bucket-2 bridge context):\n> ");
         out.push_str(reply);
         out.push('\n');
     }
-    if let Ok(entries) = super::comment_thread_entries::list_comment_thread_entries_on(conn, &comment.id) {
-        for entry in &entries {
-            // Approval assigns the revision id only after this directive is
-            // composed in the same transaction, so an approved proposal with
-            // no revision yet is the one being approved now; earlier approvals
-            // are conversation history.
-            if let Some(edit) = &entry.proposed_edit
-                && edit.state == boss_protocol::ProposedEditState::Approved
-                && edit.revision_id.is_none()
-            {
-                out.push_str(&format!(
-                    "\nApproved proposed edit: {}\nOriginating comment: {} (answer {})\n{}\n",
-                    edit.proposal.title, comment.id, entry.id, edit.proposal.instruction
-                ));
-                out.push_str("\nOriginal answer:\n");
-                out.push_str(&entry.body);
-                out.push('\n');
-                for replacement in &edit.proposal.replacements {
-                    out.push_str(&format!(
-                        "\n{}\nOld text:\n{}\nNew text:\n{}\n",
-                        replacement.path, replacement.old_text, replacement.new_text
-                    ));
-                }
-            }
+    for entry in &approved_answers {
+        let Some(edit) = entry.proposed_edit.as_ref() else {
+            continue;
+        };
+        out.push_str(&format!(
+            "\nApproved proposed edit: {}\nOriginating comment: {} (answer {})\n{}\n",
+            edit.proposal.title, comment.id, entry.id, edit.proposal.instruction
+        ));
+        out.push_str("\nOriginal answer:\n");
+        out.push_str(&entry.body);
+        out.push('\n');
+        for replacement in &edit.proposal.replacements {
+            out.push_str(&format!(
+                "\n{}\nOld text:\n{}\nNew text:\n{}\n",
+                replacement.path, replacement.old_text, replacement.new_text
+            ));
         }
-        for entry in entries
-            .iter()
-            .filter(|e| e.entry_kind == THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP)
-        {
-            out.push_str("\nOperator follow-up on this thread:\n> ");
-            out.push_str(&entry.body);
-            out.push('\n');
-        }
+    }
+    for entry in entries
+        .iter()
+        .filter(|e| e.entry_kind == THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP)
+    {
+        out.push_str("\nOperator follow-up on this thread:\n> ");
+        out.push_str(&entry.body);
+        out.push('\n');
     }
     out.push('\n');
 }
@@ -418,7 +416,7 @@ pub(crate) mod tests {
     use crate::{FakePrStateChecker, PrOpenState, WorkDb};
     use boss_protocol::{
         CommentAnchor, CreateCommentInput, CreateProductInput, CreateProjectInput, SetProjectDesignDocInput,
-        THREAD_ENTRY_KIND_ANSWER, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP, TaskKind, WorkItemPatch,
+        THREAD_ENTRY_KIND_ANSWER, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP, TaskKind, WorkComment, WorkItemPatch,
     };
     use std::path::PathBuf;
 
@@ -431,6 +429,16 @@ pub(crate) mod tests {
 
     pub(crate) fn open_checker() -> FakePrStateChecker {
         FakePrStateChecker::always(PrOpenState::Open)
+    }
+
+    fn claim_revisable_comments(db: &WorkDb, candidates: &[WorkComment], task_id: &str) -> ClaimOutcome {
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = claim_revisable_comments_in_tx(&tx, candidates, task_id).unwrap();
+        tx.commit().unwrap();
+        outcome
     }
 
     /// Stand up a product + project, point the project's design-doc
@@ -820,7 +828,7 @@ pub(crate) mod tests {
         let c1 = make_comment(&db, &artifact_id, "alpha");
         db.set_comment_intent(&c1.id, "revision", 0.9).unwrap();
 
-        // Exercise `claim_revisable_comments` directly with a candidate
+        // Exercise `claim_revisable_comments_in_tx` directly with a candidate
         // list captured while the comment was still `active` (as
         // `revise_doc` would read it), then simulate the loser of a
         // concurrent `CommentsReviseDoc` race: the comment is claimed
@@ -837,7 +845,7 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        let outcome = db.claim_revisable_comments(&[candidate], "task_loser").unwrap();
+        let outcome = claim_revisable_comments(&db, &[candidate], "task_loser");
         assert!(matches!(
             outcome,
             ClaimOutcome::AlreadyInFlight(task_id) if task_id == winner_task_id
@@ -851,7 +859,7 @@ pub(crate) mod tests {
         let c1 = make_comment(&db, &artifact_id, "alpha");
         db.set_comment_intent(&c1.id, "revision", 0.9).unwrap();
 
-        // Exercise `claim_revisable_comments` directly with a candidate
+        // Exercise `claim_revisable_comments_in_tx` directly with a candidate
         // list captured (as `revise_doc` would) while the comment was
         // still `active`, but the row has since gone non-active out of
         // band, carrying a `revise_task_id` from a prior, already
@@ -868,7 +876,7 @@ pub(crate) mod tests {
             .unwrap();
         }
 
-        let outcome = db.claim_revisable_comments(&[candidate], "task_new").unwrap();
+        let outcome = claim_revisable_comments(&db, &[candidate], "task_new");
         assert!(matches!(outcome, ClaimOutcome::NoneLeft));
     }
 

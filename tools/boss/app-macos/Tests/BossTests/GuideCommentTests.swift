@@ -88,6 +88,33 @@ final class GuideCommentTests: XCTestCase {
         XCTAssertEqual(ProposedEditCard.visibleActions(for: try XCTUnwrap(layer.comments.first?.threadEntries.first?.proposedEdit)), [.openRevision])
     }
 
+    func testDisconnectedApprovalWaitsForRetryAndSettles() throws {
+        let engine = EngineClient(socketPath: "/tmp/document-proposal-disconnected-\(UUID().uuidString).sock")
+        engine.simulateConnectedForTesting = false
+        let bridge = CommentEngineBridge(engine: engine, draftStore: GuideCommentDrafts(directory: nil))
+        let artifact = CommentArtifactRef.prDoc(repoRemoteURL: "repo", branch: "main", path: "design.md")
+        let layer = CommentLayer()
+        layer.configure(source: "Gate cutover", baseURL: nil, artifact: artifact, backend: bridge)
+        let rows = CommentPanelComponentScene.proposalComments(for: "proposal", artifactId: artifact.id)
+        layer.applyList(rows)
+        let entry = try XCTUnwrap(layer.comments.first?.threadEntries.first)
+
+        layer.approveEdit(entryID: entry.id, instruction: "Update both sections and the migration example.")
+        let request = try XCTUnwrap(bridge.pendingReviseDocRequests.keys.first)
+        XCTAssertTrue(engine.isAwaitingRetry(request))
+        XCTAssertNil(layer.comments.first?.reviseError)
+        XCTAssertFalse(layer.comments.first?.reviseNeedsAttention ?? true)
+        XCTAssertEqual(layer.reviseDocMessage, "Will send on Retry.")
+
+        let approved = CommentPanelComponentScene.proposalComments(for: "proposal-approved", artifactId: artifact.id)
+        bridge.handleCommentResult(approved[0].comment, requestId: request)
+        bridge.handleCommentsList(artifactKind: artifact.kind, artifactId: artifact.id, comments: approved)
+        XCTAssertTrue(bridge.pendingReviseDocRequests.isEmpty)
+        XCTAssertNil(layer.comments.first?.reviseError)
+        XCTAssertNil(layer.reviseDocMessage)
+        XCTAssertEqual(ProposedEditCard.visibleActions(for: try XCTUnwrap(layer.comments.first?.threadEntries.first?.proposedEdit)), [.openRevision])
+    }
+
     func testAuthoringUsesVersionAndOriginalProjection() {
         let layer = CommentLayer()
         let backend = GuideCommentBackend()

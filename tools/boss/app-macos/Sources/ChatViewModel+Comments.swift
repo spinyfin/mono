@@ -249,6 +249,10 @@ final class CommentEngineBridge: CommentBackend {
         pendingReviseDocRequests[requestId] = PendingReviseDocRequest(
             kind: registration.artifactKind, id: registration.artifactId, commentIds: [comment.id]
         )
+        pendingReviseDocOrder.append(requestId)
+        if engine.isAwaitingRetry(requestId) {
+            forEachLayer(containing: comment.id) { $0.showReviseRetryNotice() }
+        }
     }
 
     func dismissEdit(entryID: String) {
@@ -318,11 +322,12 @@ final class CommentEngineBridge: CommentBackend {
     /// stay fresh after a self-initiated create/dismiss.
     func handleCommentResult(_ comment: WorkComment, requestId: String? = nil) {
         draftStore.acknowledge(comment)
-        if let requestId { _ = removePendingReviseDocRequest(requestId: requestId) }
+        let settledApproval = requestId.flatMap { removePendingReviseDocRequest(requestId: $0) }
         let matchesIntent = requestId.flatMap { pendingIntentRequests.removeValue(forKey: $0) } == comment.id
         let settlesSelection = matchesIntent && latestIntentRequest[comment.id] == requestId
         if settlesSelection { latestIntentRequest[comment.id] = nil }
         forEachLayer(kind: comment.artifactKind, id: comment.artifactId) {
+            if settledApproval != nil { $0.clearReviseRetryNotice() }
             $0.applyCommentResult(comment, settlesIntent: settlesSelection)
             $0.reload()
         }

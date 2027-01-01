@@ -9,7 +9,9 @@
 //! distinct `answer_agent` capability profile.
 
 use super::*;
-use crate::comment_thread_entries::{insert_comment_thread_entry_on, new_stored_proposal, save_proposal};
+use crate::comment_thread_entries::{
+    accepts_proposed_edit, insert_comment_thread_entry_on, new_stored_proposal, save_proposal,
+};
 use crate::comments::{query_comment, transition_comment_to_answered_on};
 use crate::spoke_projection::{get_spoke_applied_write_on, record_application_on};
 
@@ -279,15 +281,17 @@ impl WorkDb {
         let comment = query_comment(&tx, &run.comment_id)
             .map_err(SpokeWriteError::from_work)?
             .ok_or_else(|| SpokeWriteError::refused("comment is unknown"))?;
-        let proposed_edit = if application.is_some()
-            && comment.artifact_kind != "pr_review_guide"
-            && proposed_edit.is_some()
-        {
-            tracing::warn!(comment_id = %comment.id, "dropping a remote proposal on a non-guide comment; retaining answer");
-            None
-        } else {
-            proposed_edit
-        };
+        let proposed_edit =
+            if application.is_some() && !accepts_proposed_edit(&comment.artifact_kind) && proposed_edit.is_some() {
+                tracing::warn!(
+                    comment_id = %comment.id,
+                    artifact_kind = %comment.artifact_kind,
+                    "dropping a remote proposal on an unsupported artifact kind; retaining answer"
+                );
+                None
+            } else {
+                proposed_edit
+            };
         let stored_proposal = proposed_edit
             .map(|proposal| new_stored_proposal(&comment, proposal))
             .transpose()

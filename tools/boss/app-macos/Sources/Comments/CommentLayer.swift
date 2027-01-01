@@ -946,6 +946,16 @@ final class CommentLayer: NSObject, ObservableObject {
         intentRefusals[commentId] = "Will send on Retry."
     }
 
+    func showReviseRetryNotice() {
+        reviseDocMessage = "Will send on Retry."
+    }
+
+    func clearReviseRetryNotice() {
+        if reviseDocMessage == "Will send on Retry." {
+            reviseDocMessage = nil
+        }
+    }
+
     /// The engine refused the last kind change on `commentId`: the picker
     /// reverts (nothing was ever written locally, so dropping the pending
     /// kind is the revert) and `reason` shows inline until it ages out.

@@ -161,6 +161,7 @@ fn standard_worker_keeps_auto_mode_and_no_allow_list() {
 fn answer_agent_instructions_explain_owner_approved_structured_edits() {
     let instructions = claude_md_for(&answer_agent_input());
     assert!(instructions.contains("--proposed-edit"));
+    assert!(instructions.contains(r"'\''"));
     assert!(instructions.contains("everything the answer recommends"));
     assert!(instructions.contains("Keep the answer complete in --body"));
     assert!(instructions.contains("never apply or approve your own proposal"));

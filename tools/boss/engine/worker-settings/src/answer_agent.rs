@@ -117,6 +117,8 @@ pub fn render_answer_agent_claude_md(
      When recommending a change to the document or PR, also pass `--proposed-edit`\n\
      with JSON: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}.\n\
      Prefer `--proposed-edit -` with JSON piped on stdin, not a file path.\n\
+     If you quote the JSON inline, escape each apostrophe as '\\'' so the single-quoted\n\
+     shell string does not end early.\n\
      The instruction must cover everything the answer recommends, including related\n\
      changes elsewhere in the document, not only the quoted sentence. Optional exact\n\
      replacements carry path, old_text, and new_text; include them only when confident.\n\

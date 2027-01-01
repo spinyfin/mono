@@ -11,8 +11,8 @@ pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_in
 
 use boss_protocol::{
     AnswerAgentRun, COMMENT_STATUS_ACTIVE, COMMENT_STATUS_ANSWERING, COMMENT_STATUS_DISMISSED,
-    COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry, INTENT_REVISION,
-    THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP,
+    COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry,
+    CommentWithThread, INTENT_REVISION, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP,
 };
 
 use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
@@ -950,18 +950,43 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: rpc::CommentsList) 
         artifact_id
     };
     match work_db.list_comments_with_thread(&artifact_kind, &artifact_id, include_resolved) {
-        Ok(comments) => send_response_with_revision(
-            &sink,
-            &request_id,
-            server_state.current_work_revision(),
-            FrontendEvent::CommentsList {
-                artifact_kind,
-                artifact_id,
-                comments,
-            },
-        ),
+        Ok(comments) => {
+            let comments = hide_document_proposals_if_disabled(&server_state, &artifact_kind, comments);
+            send_response_with_revision(
+                &sink,
+                &request_id,
+                server_state.current_work_revision(),
+                FrontendEvent::CommentsList {
+                    artifact_kind,
+                    artifact_id,
+                    comments,
+                },
+            )
+        }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
+}
+
+/// When the document-proposal kill switch is off, hide stored document cards so
+/// approve actions are not offered. Guide proposals are unchanged.
+fn hide_document_proposals_if_disabled(
+    server_state: &ServerState,
+    artifact_kind: &str,
+    mut comments: Vec<CommentWithThread>,
+) -> Vec<CommentWithThread> {
+    if artifact_kind != "pr_doc"
+        || server_state
+            .feature_flags
+            .is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS)
+    {
+        return comments;
+    }
+    for row in &mut comments {
+        for entry in &mut row.thread_entries {
+            entry.proposed_edit = None;
+        }
+    }
+    comments
 }
 
 /// Read-only: one comment + thread + answer-agent-run history. Backs
@@ -969,6 +994,7 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: rpc::CommentsList) 
 /// RPC surface so the coordinator never needs raw sqlite3).
 pub(super) async fn handle_comments_get(ctx: Dispatch, req: rpc::CommentsGet) {
     let Dispatch {
+        server_state,
         work_db,
         sink,
         request_id,
@@ -976,7 +1002,16 @@ pub(super) async fn handle_comments_get(ctx: Dispatch, req: rpc::CommentsGet) {
     } = ctx;
     let rpc::CommentsGet { comment_id } = req;
     match load_comment_detail(&work_db, &comment_id) {
-        Ok(Some((comment, thread_entries, answer_agent_runs))) => {
+        Ok(Some((comment, mut thread_entries, answer_agent_runs))) => {
+            if comment.artifact_kind == "pr_doc"
+                && !server_state
+                    .feature_flags
+                    .is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS)
+            {
+                for entry in &mut thread_entries {
+                    entry.proposed_edit = None;
+                }
+            }
             send_response(
                 &sink,
                 &request_id,

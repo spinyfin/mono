@@ -1520,7 +1520,7 @@ extension EngineClient {
     func sendCommentsApproveEdit(entryID: String, instruction: String?) -> String? {
         var request: [String: Any] = ["type": "comments_approve_edit", "entry_id": entryID]
         if let instruction { request["instruction"] = instruction }
-        return sendLine(request)
+        return sendLine(request, returnRetainedRequestId: true)
     }
 
     /// Dismiss a proposed answer-agent edit without creating a revision.

@@ -128,6 +128,11 @@ pub(crate) fn validate_proposal(proposal: &ProposedEditInput) -> Result<()> {
     boss_engine_proposal_validation::validate_proposed_edit(proposal).map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Artifact kinds that may carry a stored answer-agent proposal.
+pub(crate) fn accepts_proposed_edit(artifact_kind: &str) -> bool {
+    matches!(artifact_kind, "pr_review_guide" | "pr_doc")
+}
+
 /// Build a validated proposal for a document or review-guide question. A comment already
 /// classified as a revision goes straight to revision, so its proposal is superseded.
 pub(crate) fn new_stored_proposal(
@@ -136,7 +141,7 @@ pub(crate) fn new_stored_proposal(
 ) -> Result<AnswerProposedEdit> {
     validate_proposal(&proposal)?;
     anyhow::ensure!(
-        matches!(comment.artifact_kind.as_str(), "pr_review_guide" | "pr_doc"),
+        accepts_proposed_edit(&comment.artifact_kind),
         "proposed edits require a document or review-guide question"
     );
     let state = if comment.intent.as_deref() == Some(boss_protocol::INTENT_REVISION) {

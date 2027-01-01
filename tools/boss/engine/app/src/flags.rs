@@ -10,7 +10,7 @@ boss_feature_flags::declare_flags! {
     pub const DOCUMENT_ANSWER_PROPOSALS: KillSwitch = KillSwitch {
         name: "document_answer_proposals",
         category: "comments",
-        description: "Allow owners to approve structured document answers through the document revision flow. Turn off to stop document proposal approvals; review-guide proposals are unchanged.",
+        description: "Allow owners to approve structured document answers through the document revision flow. Turn off to restore prose-only document answers: new document proposals are not stored, existing document proposal cards are hidden, and document approval is refused. Review-guide proposals are unchanged.",
         default_enabled: true,
         capability_id: None,
         added_on: FlagDate::new(2027, 1, 1),

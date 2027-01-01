@@ -38,6 +38,59 @@ fn document_answer(db: &WorkDb) -> (String, String, String) {
 }
 
 #[test]
+fn remote_document_reply_keeps_the_proposal_and_replays_as_one_approval() {
+    let db = mem_db();
+    let (design, artifact) = seed_design_owned_artifact(&db);
+    db.update_work_item(
+        &design.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some("https://github.com/o/r/pull/1".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    let comment = make_comment(&db, &artifact, "delta-only");
+    db.set_comment_intent(&comment.id, "question", 0.9).unwrap();
+    db.transition_comment_to_answering(&comment.id).unwrap();
+    let run = db
+        .create_answer_agent_run(&comment.id, "pr_doc", &artifact, "v0", 0)
+        .unwrap();
+    let execution = db.create_answer_agent_execution(&comment.id, REPO).unwrap();
+    db.bind_answer_agent_run_execution(&run.id, &execution.id).unwrap();
+    let application = SpokeWriteApplication {
+        key: "doc-remote-reply",
+        host_id: "host-1",
+        contract: "answer-reply",
+    };
+    let edit = proposal();
+    for _ in 0..2 {
+        db.apply_answer_agent_reply(
+            &execution.id,
+            "Explain the cost and update both related sections.",
+            Some(edit.clone()),
+            Some(application),
+        )
+        .unwrap();
+    }
+    let entries = db.list_comment_thread_entries(&comment.id).unwrap();
+    assert_eq!(entries.len(), 1);
+    let stored = entries[0].proposed_edit.as_ref().unwrap();
+    assert_eq!(stored.state, ProposedEditState::Proposed);
+    assert_eq!(stored.proposal, edit);
+    let before = task_count(&db);
+    let ReviseDocOutcome::Created { task_id, .. } =
+        db.approve_proposed_edit(&entries[0].id, None, &open(), ACTOR).unwrap()
+    else {
+        panic!("expected revision")
+    };
+    assert!(
+        matches!(db.approve_proposed_edit(&entries[0].id, None, &open(), ACTOR).unwrap(), ReviseDocOutcome::AlreadyInFlight { task_id: id } if id == task_id)
+    );
+    assert_eq!(task_count(&db), before + 1);
+}
+
+#[test]
 fn document_approval_preserves_complete_instruction_replacements_and_thread_and_is_idempotent() {
     let db = mem_db();
     let (_, comment, entry) = document_answer(&db);
@@ -72,6 +125,14 @@ fn document_approval_preserves_complete_instruction_replacements_and_thread_and_
             task.description
         );
     }
+    assert_eq!(
+        task.description
+            .matches("Explain the cost and update both related sections.")
+            .count(),
+        1,
+        "the original answer must appear once: {}",
+        task.description
+    );
     assert!(
         matches!(db.approve_proposed_edit(&entry, None, &open(), ACTOR).unwrap(), ReviseDocOutcome::AlreadyInFlight { task_id: id } if id == task_id)
     );
