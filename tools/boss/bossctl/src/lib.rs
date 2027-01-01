@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use boss_client::{BossClient, Discovery};
+use boss_client::{BossClient, Discovery, RpcCallError};
 
 mod agents;
 mod api_client;
@@ -52,10 +52,11 @@ mod update;
 mod work_executions;
 mod work_wait;
 mod workspace;
+#[cfg(test)]
+use boss_protocol::FrontendRequest;
 use boss_protocol::{
-    DispatchAdmissionEntryPoint, FrontendEvent, FrontendRequest, HostedPaneState, HostedPaneStatus, LiveWorkerState,
-    MetricLiveEntry, ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem,
-    WorkRun,
+    DispatchAdmissionEntryPoint, FrontendEvent, HostedPaneState, HostedPaneStatus, LiveWorkerState, MetricLiveEntry,
+    ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem, WorkRun, rpc,
 };
 use bossctl_offline_args::{
     DiagnoseArgs, DoctorAction, EnrollmentAction, GhostActiveArgs, GlobalArgs, LogsArgs, StateArgs, StatsArgs, TailArgs,
@@ -1869,6 +1870,21 @@ pub(crate) fn retry_overrides() -> (bool, Option<u64>) {
     RETRY_OVERRIDES.get().copied().unwrap_or_default()
 }
 
+/// Adapt a typed RPC result to the CLI's existing error text while preserving
+/// the transport context, engine rejection message, and unexpected payload.
+fn typed_rpc_reply<T>(result: Result<T, RpcCallError>, sending: &str, rejected: &str) -> Result<T> {
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(RpcCallError::Transport(error)) => Err(error).context(sending.to_owned()),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected {rejected}: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    }
+}
+
 pub(crate) async fn connect(socket_path: &Option<String>) -> Result<BossClient> {
     let (no_retry, max_wait) = retry_overrides();
     let discovery = Discovery::from_env(socket_path.as_deref())
@@ -2525,17 +2541,12 @@ async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<St
 /// SHA + ANTHROPIC_API_KEY presence.
 async fn live_status_debug(socket_path: &Option<String>, json: bool) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::DebugLiveStatusPipeline)
-        .await
-        .context("sending DebugLiveStatusPipeline")?;
-    let report = match response {
-        FrontendEvent::LiveStatusDebugReportEvent { report } => report,
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected live-status debug: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    };
+    let report = typed_rpc_reply(
+        client.call(rpc::DebugLiveStatusPipeline).await,
+        "sending DebugLiveStatusPipeline",
+        "live-status debug",
+    )?
+    .report;
 
     if json {
         println!(

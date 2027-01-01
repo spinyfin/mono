@@ -351,18 +351,14 @@ fn dispatch_pause_state_json_reflects_the_chosen_scope() {
 #[test]
 fn dispatch_pause_state_infers_scope_from_a_legacy_engine_reply() {
     let legacy = |paused, reviews_exempt| {
-        pause::DispatchPauseState::from_event(
-            FrontendEvent::DispatchStateResult {
-                paused,
-                paused_since_epoch_s: None,
-                reviews_exempt,
-                reason: None,
-                scope: None,
-                origin: None,
-            },
-            "test",
-        )
-        .unwrap()
+        pause::DispatchPauseState::from_reply(rpc::replies::DispatchStateResult {
+            paused,
+            paused_since_epoch_s: None,
+            reviews_exempt,
+            reason: None,
+            scope: None,
+            origin: None,
+        })
     };
     let exempting = legacy(true, true);
     assert_eq!(exempting.scope, Some(DispatchPauseScope::NewWork));
@@ -1003,7 +999,7 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
 #[test]
 fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
     for reviews_exempt in [true, false] {
-        let reply = boss_protocol::FrontendEvent::DispatchStateResult {
+        let reply = rpc::replies::DispatchStateResult {
             paused: true,
             paused_since_epoch_s: Some(7),
             reviews_exempt,
@@ -1013,7 +1009,7 @@ fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
         };
         assert!(pause::validate_dispatch_pause_reply(reply, true).is_err());
     }
-    let reply = boss_protocol::FrontendEvent::DispatchStateResult {
+    let reply = rpc::replies::DispatchStateResult {
         paused: true,
         paused_since_epoch_s: Some(7),
         reviews_exempt: false,

@@ -1178,7 +1178,7 @@ RequestCriticalPriority {
     ids: Vec<String>,
     ask: String,
 },
-#[rpc(reply = ExecutionRequested, contract = ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
+#[rpc(reply = [ExecutionRequested, ExecutionCreated, ExecutionResult], contract = ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
 RequestExecution {
     #[serde(flatten)]
     input: RequestExecutionInput,

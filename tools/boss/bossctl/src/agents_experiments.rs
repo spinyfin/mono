@@ -8,7 +8,7 @@
 use super::*;
 use boss_protocol::{
     ExecutionExperiments, ExperimentApplication, ExperimentFamily, FamilyEnrolmentStatus, LaunchPromptState,
-    LaunchPromptSummary,
+    LaunchPromptSummary, rpc,
 };
 use std::collections::BTreeMap;
 
@@ -372,16 +372,10 @@ async fn resolve_execution_id(client: &mut BossClient, agent: &str, states: &[Li
         Ok(state) => Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone())),
         Err(err) => {
             if agent.starts_with("run_") {
-                let response = client
-                    .send_request(&FrontendRequest::GetRun { id: agent.to_owned() })
-                    .await
-                    .context("sending GetRun")?;
-                return match response {
-                    FrontendEvent::RunResult { run } => Ok(run.execution_id),
-                    FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                        bail!("engine rejected run lookup: {message}")
-                    }
-                    other => bail!("engine returned unexpected response: {other:?}"),
+                let response = client.call(rpc::GetRun { id: agent.to_owned() }).await;
+                return match typed_rpc_reply(response, "sending GetRun", "run lookup") {
+                    Ok(reply) => Ok(reply.run.execution_id),
+                    Err(error) => Err(error),
                 };
             }
             let hosted = fetch_hosted_pane_statuses(client).await?;
@@ -409,36 +403,34 @@ pub(crate) async fn agents_prompt(
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let execution_id = resolve_execution_id(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetExecutionLaunchPrompt {
-            execution_id,
-            launch_id: requested_launch,
-        })
-        .await
-        .context("sending GetExecutionLaunchPrompt")?;
-    match response {
-        FrontendEvent::ExecutionLaunchPrompt {
-            execution_id,
-            state,
-            launch,
-            prompt,
-        } => {
-            print!(
-                "{}",
-                prompt_text(
-                    &execution_id,
-                    requested_launch,
-                    state,
-                    launch.as_ref(),
-                    prompt.as_deref(),
-                    json
-                )
-            );
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected prompt read: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let reply = typed_rpc_reply(
+        client
+            .call(rpc::GetExecutionLaunchPrompt {
+                execution_id,
+                launch_id: requested_launch,
+            })
+            .await,
+        "sending GetExecutionLaunchPrompt",
+        "prompt read",
+    )?;
+    let rpc::replies::ExecutionLaunchPrompt {
+        execution_id,
+        state,
+        launch,
+        prompt,
+    } = reply;
+    {
+        print!(
+            "{}",
+            prompt_text(
+                &execution_id,
+                requested_launch,
+                state,
+                launch.as_ref(),
+                prompt.as_deref(),
+                json
+            )
+        );
+        Ok(())
     }
 }

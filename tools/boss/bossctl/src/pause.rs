@@ -3,13 +3,13 @@
 //! automation-pause state, including the operator-supplied reason a pause
 //! must carry (see [`boss_protocol::PauseReason`] at the engine layer).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use boss_protocol::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
-    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, FrontendEvent, FrontendRequest, SpawnFailureStreak,
+    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
 };
 
-use super::{PauseArg, PauseSystem, connect};
+use super::{PauseArg, PauseSystem, connect, typed_rpc_reply};
 
 /// Require an operator-supplied `--reason` before `bossctl pause`
 /// actually pauses anything. `Command::Pause::reason` stays
@@ -47,44 +47,37 @@ pub(super) struct DispatchPauseState {
 }
 
 impl DispatchPauseState {
-    /// Build from the engine's reply. An engine that predates the scope and
-    /// origin fields only had the two historical pauses, which
+    /// Build from the engine's typed reply. An engine that predates the scope
+    /// and origin fields only had the two historical pauses, which
     /// `reviews_exempt` tells apart: an exempting pause was the operator's
     /// default, a reviews-holding one the breaker's.
-    pub(super) fn from_event(event: FrontendEvent, what: &str) -> Result<Self> {
-        match event {
-            FrontendEvent::DispatchStateResult {
-                paused,
-                paused_since_epoch_s,
-                reviews_exempt,
-                reason,
-                scope,
-                origin,
-            } => {
-                let (scope, origin) = if paused {
-                    (
-                        Some(scope.unwrap_or(if reviews_exempt {
-                            DispatchPauseScope::NewWork
-                        } else {
-                            DispatchPauseScope::AllSpawns
-                        })),
-                        Some(origin.unwrap_or_else(|| if reviews_exempt { "operator" } else { "breaker" }.to_owned())),
-                    )
+    pub(super) fn from_reply(reply: rpc::replies::DispatchStateResult) -> Self {
+        let rpc::replies::DispatchStateResult {
+            paused,
+            paused_since_epoch_s,
+            reviews_exempt,
+            reason,
+            scope,
+            origin,
+        } = reply;
+        let (scope, origin) = if paused {
+            (
+                Some(scope.unwrap_or(if reviews_exempt {
+                    DispatchPauseScope::NewWork
                 } else {
-                    (None, None)
-                };
-                Ok(DispatchPauseState {
-                    paused,
-                    paused_since_epoch_s,
-                    reason,
-                    scope,
-                    origin,
-                })
-            }
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected {what}: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
+                    DispatchPauseScope::AllSpawns
+                })),
+                Some(origin.unwrap_or_else(|| if reviews_exempt { "operator" } else { "breaker" }.to_owned())),
+            )
+        } else {
+            (None, None)
+        };
+        DispatchPauseState {
+            paused,
+            paused_since_epoch_s,
+            reason,
+            scope,
+            origin,
         }
     }
 
@@ -137,40 +130,44 @@ async fn set_dispatch_paused_raw(
 ) -> Result<DispatchPauseState> {
     let paused = reason.is_some();
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::SetDispatchPaused {
-            paused,
-            reason,
-            scope: (paused && scope == DispatchPauseScope::AllSpawns).then_some(scope),
-        })
-        .await
-        .context("sending SetDispatchPaused")?;
+    let response = typed_rpc_reply(
+        client
+            .call(rpc::SetDispatchPaused {
+                paused,
+                reason,
+                scope: (paused && scope == DispatchPauseScope::AllSpawns).then_some(scope),
+            })
+            .await,
+        "sending SetDispatchPaused",
+        "SetDispatchPaused",
+    )?;
     validate_dispatch_pause_reply(response, paused && scope == DispatchPauseScope::AllSpawns)
 }
 
 pub(super) fn validate_dispatch_pause_reply(
-    response: FrontendEvent,
+    response: rpc::replies::DispatchStateResult,
     require_all_spawns: bool,
 ) -> Result<DispatchPauseState> {
     if require_all_spawns
-        && !matches!(&response, FrontendEvent::DispatchStateResult {
-        paused: true, scope: Some(DispatchPauseScope::AllSpawns), origin: Some(origin), ..
-    } if origin == "operator")
+        && !(response.paused
+            && response.scope == Some(DispatchPauseScope::AllSpawns)
+            && response.origin.as_deref() == Some("operator"))
     {
         bail!(
             "engine did not confirm an operator all_spawns pause; update the running engine and retry --all-spawns, then verify with dispatch state"
         );
     }
-    DispatchPauseState::from_event(response, "SetDispatchPaused")
+    Ok(DispatchPauseState::from_reply(response))
 }
 
 async fn get_dispatch_state_raw(socket_path: &Option<String>) -> Result<DispatchPauseState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetDispatchState)
-        .await
-        .context("sending GetDispatchState")?;
-    DispatchPauseState::from_event(response, "GetDispatchState")
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetDispatchState).await,
+        "sending GetDispatchState",
+        "GetDispatchState",
+    )?;
+    Ok(DispatchPauseState::from_reply(reply))
 }
 
 /// `reason` is `Some` to pause (with that reason) and `None` to resume.
@@ -180,48 +177,38 @@ async fn set_automation_paused_raw(
 ) -> Result<AutomationPauseState> {
     let paused = reason.is_some();
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::SetAutomationPaused { paused, reason })
-        .await
-        .context("sending SetAutomationPaused")?;
-    match response {
-        FrontendEvent::AutomationStateResult {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        } => Ok(AutomationPauseState {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected SetAutomationPaused: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let rpc::replies::AutomationStateResult {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    } = typed_rpc_reply(
+        client.call(rpc::SetAutomationPaused { paused, reason }).await,
+        "sending SetAutomationPaused",
+        "SetAutomationPaused",
+    )?;
+    Ok(AutomationPauseState {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    })
 }
 
 async fn get_automation_state_raw(socket_path: &Option<String>) -> Result<AutomationPauseState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetAutomationState)
-        .await
-        .context("sending GetAutomationState")?;
-    match response {
-        FrontendEvent::AutomationStateResult {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        } => Ok(AutomationPauseState {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetAutomationState: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let rpc::replies::AutomationStateResult {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    } = typed_rpc_reply(
+        client.call(rpc::GetAutomationState).await,
+        "sending GetAutomationState",
+        "GetAutomationState",
+    )?;
+    Ok(AutomationPauseState {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    })
 }
 
 /// The scope block `dispatch state` prints under a live pause: who paused,
@@ -540,17 +527,13 @@ pub(super) fn format_state_summary(paused: bool, paused_since_epoch_s: Option<u6
 /// notices come from the same report the app's banner renders.
 async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHealthReport> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetEngineHealth)
-        .await
-        .context("sending GetEngineHealth")?;
-    match response {
-        FrontendEvent::EngineHealthResult { report } => Ok(report),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetEngineHealth: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let report = typed_rpc_reply(
+        client.call(rpc::GetEngineHealth).await,
+        "sending GetEngineHealth",
+        "GetEngineHealth",
+    )?
+    .report;
+    Ok(report)
 }
 
 /// Desired vs. running coordinator configuration fetched from
@@ -559,17 +542,12 @@ async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHea
 /// of `bossctl state`.
 async fn get_coordinators_config_raw(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetEnginePoolConfig)
-        .await
-        .context("sending GetEnginePoolConfig")?;
-    match response {
-        FrontendEvent::EnginePoolConfig { coordinators, .. } => Ok(coordinators),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetEnginePoolConfig: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetEnginePoolConfig).await,
+        "sending GetEnginePoolConfig",
+        "GetEnginePoolConfig",
+    )?;
+    Ok(reply.coordinators)
 }
 
 async fn coordinators_report(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>, String> {
@@ -848,17 +826,12 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
 
 async fn fetch_conditions(socket_path: &Option<String>) -> Result<(bool, Vec<boss_protocol::EngineCondition>)> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetConditions)
-        .await
-        .context("sending GetConditions")?;
-    match response {
-        FrontendEvent::ConditionsResult { enabled, conditions } => Ok((enabled, conditions)),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetConditions: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetConditions).await,
+        "sending GetConditions",
+        "GetConditions",
+    )?;
+    Ok((reply.enabled, reply.conditions))
 }
 
 /// Fetch and render live engine conditions (`bossctl conditions [--json]`).

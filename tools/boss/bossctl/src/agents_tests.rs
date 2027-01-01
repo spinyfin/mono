@@ -1,6 +1,22 @@
 use super::*;
 use boss_protocol::{Product, Project, ProjectStatus, Task, TaskKind, TaskStatus};
 
+fn launch_refusal(message: impl Into<String>) -> Result<rpc::replies::RequestExecutionReply, RpcCallError> {
+    Err(RpcCallError::Reply(Box::new(FrontendEvent::WorkError {
+        message: message.into(),
+    })))
+}
+
+fn launch_refusal_message(error: RpcCallError) -> String {
+    match error {
+        RpcCallError::Reply(event) => match *event {
+            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => message,
+            other => panic!("unexpected reply {other:?}"),
+        },
+        RpcCallError::Transport(error) => panic!("unexpected transport error {error:#}"),
+    }
+}
+
 fn failed_run_and_execution() -> (WorkRun, WorkExecution) {
     let run = WorkRun::builder()
         .id("run_1")
@@ -917,11 +933,7 @@ async fn launch_retries_only_cap_refusals() {
             || {
                 calls.set(calls.get() + 1);
                 let message = if calls.get() == 1 { message } else { "different error" };
-                async move {
-                    Ok(FrontendEvent::WorkError {
-                        message: message.into(),
-                    })
-                }
+                async move { launch_refusal(message) }
             },
             wait,
             None,
@@ -930,10 +942,11 @@ async fn launch_retries_only_cap_refusals() {
             |_| {},
         )
         .await
-        .unwrap();
+        .unwrap_err();
         assert_eq!(calls.get(), expected);
-        assert!(
-            matches!(response, FrontendEvent::WorkError { message: m } if m == if expected == 2 { "different error" } else { message })
+        assert_eq!(
+            launch_refusal_message(response),
+            if expected == 2 { "different error" } else { message }
         );
     }
 }
@@ -944,7 +957,11 @@ async fn launch_does_not_retry_transport_errors() {
     let error = launch_with_retry(
         || {
             calls.set(calls.get() + 1);
-            async { bail!("connection lost") }
+            async {
+                Err::<rpc::replies::RequestExecutionReply, _>(RpcCallError::Transport(anyhow::anyhow!(
+                    "connection lost"
+                )))
+            }
         },
         true,
         None,
@@ -967,11 +984,7 @@ async fn launch_short_deadline_returns_cap_refusal_without_another_request() {
         launch_with_retry(
             || {
                 calls.set(calls.get() + 1);
-                async {
-                    Ok(FrontendEvent::WorkError {
-                        message: "pool already at hard cap (16)".into(),
-                    })
-                }
+                async { launch_refusal("pool already at hard cap (16)") }
             },
             true,
             Some(tokio::time::Instant::now() + Duration::from_millis(10)),
@@ -995,11 +1008,7 @@ async fn launch_expired_deadline_never_sends() {
     let result = launch_with_retry(
         || {
             calls.set(calls.get() + 1);
-            async {
-                Ok(FrontendEvent::WorkError {
-                    message: "unexpected".into(),
-                })
-            }
+            async { launch_refusal("unexpected") }
         },
         true,
         Some(tokio::time::Instant::now()),
@@ -1026,7 +1035,7 @@ async fn launch_backoff_doubles_caps_and_notifies_once() {
             } else {
                 "finished waiting".to_owned()
             };
-            async move { Ok(FrontendEvent::WorkError { message }) }
+            async move { launch_refusal(message) }
         },
         true,
         None,
@@ -1035,8 +1044,8 @@ async fn launch_backoff_doubles_caps_and_notifies_once() {
         |message| notices.borrow_mut().push(message.to_owned()),
     )
     .await
-    .unwrap();
-    assert!(matches!(response, FrontendEvent::WorkError { message } if message == "finished waiting"));
+    .unwrap_err();
+    assert_eq!(launch_refusal_message(response), "finished waiting");
     let gaps: Vec<_> = attempts.borrow().windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert_eq!(gaps, [5, 10, 12, 12].map(Duration::from_secs));
     assert_eq!(*notices.borrow(), ["waiting for a worker slot (pool at hard cap)"]);
@@ -1044,30 +1053,31 @@ async fn launch_backoff_doubles_caps_and_notifies_once() {
 
 #[test]
 fn reveal_ambiguous_text_prints_actionable_selectors_without_duplicating_message() {
-    let event = FrontendEvent::WorkItemRevealAmbiguous {
-        selector: "T42".into(),
-        message: "T42 exists in Boss and isse — which one?".into(),
-        candidates: vec![
-            boss_protocol::WorkItemRevealChoice {
-                id: "task_boss".into(),
-                name: "Boss row".into(),
-                product_name: "Boss".into(),
-                product_slug: "boss".into(),
-                status: "active".into(),
-            },
-            boss_protocol::WorkItemRevealChoice {
-                id: "task_isse".into(),
-                name: "isse row".into(),
-                product_name: "isse".into(),
-                product_slug: "isse".into(),
-                status: "todo".into(),
-            },
-        ],
-    };
+    let reply =
+        rpc::replies::RevealWorkItemReply::WorkItemRevealAmbiguous(Box::new(rpc::replies::WorkItemRevealAmbiguous {
+            selector: "T42".into(),
+            message: "T42 exists in Boss and isse — which one?".into(),
+            candidates: vec![
+                boss_protocol::WorkItemRevealChoice {
+                    id: "task_boss".into(),
+                    name: "Boss row".into(),
+                    product_name: "Boss".into(),
+                    product_slug: "boss".into(),
+                    status: "active".into(),
+                },
+                boss_protocol::WorkItemRevealChoice {
+                    id: "task_isse".into(),
+                    name: "isse row".into(),
+                    product_name: "isse".into(),
+                    product_slug: "isse".into(),
+                    status: "todo".into(),
+                },
+            ],
+        }));
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = handle_reveal_response(event, false, &mut out, &mut err);
+    let result = handle_reveal_reply(reply, false, &mut out, &mut err);
     let bail_msg = result.expect_err("ambiguous reveal must fail").to_string();
     let stdout = String::from_utf8(out).unwrap();
     let stderr = String::from_utf8(err).unwrap();
@@ -1097,30 +1107,31 @@ fn reveal_ambiguous_text_prints_actionable_selectors_without_duplicating_message
 
 #[test]
 fn reveal_ambiguous_json_emits_structured_candidates_with_product_slug() {
-    let event = FrontendEvent::WorkItemRevealAmbiguous {
-        selector: "T42".into(),
-        message: "T42 exists in Boss and isse — which one?".into(),
-        candidates: vec![
-            boss_protocol::WorkItemRevealChoice {
-                id: "task_boss".into(),
-                name: "Boss row".into(),
-                product_name: "Boss".into(),
-                product_slug: "boss".into(),
-                status: "active".into(),
-            },
-            boss_protocol::WorkItemRevealChoice {
-                id: "task_isse".into(),
-                name: "isse row".into(),
-                product_name: "isse".into(),
-                product_slug: "isse".into(),
-                status: "todo".into(),
-            },
-        ],
-    };
+    let reply =
+        rpc::replies::RevealWorkItemReply::WorkItemRevealAmbiguous(Box::new(rpc::replies::WorkItemRevealAmbiguous {
+            selector: "T42".into(),
+            message: "T42 exists in Boss and isse — which one?".into(),
+            candidates: vec![
+                boss_protocol::WorkItemRevealChoice {
+                    id: "task_boss".into(),
+                    name: "Boss row".into(),
+                    product_name: "Boss".into(),
+                    product_slug: "boss".into(),
+                    status: "active".into(),
+                },
+                boss_protocol::WorkItemRevealChoice {
+                    id: "task_isse".into(),
+                    name: "isse row".into(),
+                    product_name: "isse".into(),
+                    product_slug: "isse".into(),
+                    status: "todo".into(),
+                },
+            ],
+        }));
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = handle_reveal_response(event, true, &mut out, &mut err);
+    let result = handle_reveal_reply(reply, true, &mut out, &mut err);
     assert!(result.is_err(), "ambiguous reveal must fail in JSON mode too");
     assert!(err.is_empty(), "JSON mode should not write text to stderr");
 

@@ -32,7 +32,8 @@
 //! doing.
 
 use anyhow::{Context, Result, bail};
-use boss_protocol::{FrontendEvent, FrontendRequest, ProbeDeliveryState};
+use boss_client::RpcCallError;
+use boss_protocol::{FrontendEvent, ProbeDeliveryState, rpc};
 
 use crate::{agents, connect};
 
@@ -103,30 +104,40 @@ pub async fn probe_run(
     let mut client = connect(socket_path).await?;
     let states = agents::fetch_live_states(&mut client).await?;
     let run_id = agents::resolve_agent_ref(&agent, &states)?.run_id.clone();
-    let response = client
-        .send_request(&FrontendRequest::ProbeRun {
+    let response = match client
+        .call(rpc::ProbeRun {
             run_id: run_id.clone(),
             text,
             urgent,
             interrupt,
         })
         .await
-        .context("sending ProbeRun")?;
+    {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => return Err(error).context("sending ProbeRun"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected probe: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
     match response {
         // Interrupting delivery: the engine already finished, so this is the
         // real outcome, not an acceptance. Report it as such — and fail when
         // it failed, since the whole reason to interrupt is that the message
         // had to land, and a caller that cannot tell "landed" from "did not"
         // is back where the boundary-only design left them.
-        FrontendEvent::ProbeDelivered {
-            run_id: returned,
-            probe_id,
-            urgent: is_urgent,
-            state,
-            interrupt: interrupt_outcome,
-            interrupt_attempts,
-            detail,
-        } => {
+        rpc::replies::ProbeRunReply::ProbeDelivered(reply) => {
+            let rpc::replies::ProbeDelivered {
+                run_id: returned,
+                probe_id,
+                urgent: is_urgent,
+                state,
+                interrupt: interrupt_outcome,
+                interrupt_attempts,
+                detail,
+            } = *reply;
             let status = interrupting_status(state);
             if json {
                 println!(
@@ -204,12 +215,13 @@ pub async fn probe_run(
                 detail.map(|d| format!("; {d}")).unwrap_or_default(),
             )
         }
-        FrontendEvent::ProbeQueued {
-            run_id: returned,
-            probe_id,
-            urgent: is_urgent,
-            expected_delivery,
-        } => {
+        rpc::replies::ProbeRunReply::ProbeQueued(reply) => {
+            let rpc::replies::ProbeQueued {
+                run_id: returned,
+                probe_id,
+                urgent: is_urgent,
+                expected_delivery,
+            } = *reply;
             // Acceptance is not delivery, and for some drivers it is not even
             // a promise of delivery — see `ProbeDeliveryExpectation::
             // is_best_effort`. An engine too old to report an expectation is
@@ -255,10 +267,11 @@ pub async fn probe_run(
         }
         // Refusal is a failure, not a warning: exit non-zero so a script (or
         // a coordinator) cannot mistake it for an accepted probe.
-        FrontendEvent::ProbeRefused {
-            run_id: returned,
-            reason,
-        } => {
+        rpc::replies::ProbeRunReply::ProbeRefused(reply) => {
+            let rpc::replies::ProbeRefused {
+                run_id: returned,
+                reason,
+            } = *reply;
             if json {
                 println!(
                     "{}",
@@ -272,10 +285,6 @@ pub async fn probe_run(
             }
             bail!("engine refused probe for run {returned}: {reason}")
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected probe: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
 }
 
@@ -375,57 +384,60 @@ fn probe_status_warning(probe_id: &str, state: ProbeDeliveryState) -> Option<Str
 /// [`probe_run`], which refuses before a probe id is ever minted.
 pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: String) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::ProbeStatus {
+    let rpc::replies::ProbeStatusResult {
+        run_id,
+        probe_id: returned,
+        state,
+        urgent,
+        detail,
+        submitted,
+        resumed,
+    } = match client
+        .call(rpc::ProbeStatus {
             probe_id: probe_id.clone(),
         })
         .await
-        .context("sending ProbeStatus")?;
-    match response {
-        FrontendEvent::ProbeStatusResult {
-            run_id,
-            probe_id: returned,
-            state,
-            urgent,
-            detail,
-            submitted,
-            resumed,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    probe_status_json(&returned, &run_id, state, urgent, detail.as_deref(), submitted, resumed)
-                );
-            } else {
-                let urgency = if urgent { " urgent" } else { "" };
-                println!(
-                    "{returned}:{urgency} run={run_id} state={} safe_to_reissue={}",
-                    state.as_str(),
-                    state.is_safe_to_reissue(),
-                );
-                if let Some(detail) = detail.as_deref() {
-                    println!("  {detail}");
-                }
-                if let Some(submitted) = submitted {
-                    println!(
-                        "  submitted={submitted} resumed={}",
-                        resumed.map(boss_protocol::ProbeResumeEvidence::as_str).unwrap_or("n/a"),
-                    );
-                }
+    {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => return Err(error).context("sending ProbeStatus"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine could not report probe status: {message}")
             }
-            // The read succeeded, so this exits 0 whatever the state is —
-            // `delivered` / `state=` carry the judgement. Terminal/unproven
-            // states still warrant a warning, on stderr so it does not corrupt
-            // `--json` stdout.
-            if let Some(warning) = probe_status_warning(&returned, state) {
-                eprintln!("{warning}");
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    {
+        if json {
+            println!(
+                "{}",
+                probe_status_json(&returned, &run_id, state, urgent, detail.as_deref(), submitted, resumed)
+            );
+        } else {
+            let urgency = if urgent { " urgent" } else { "" };
+            println!(
+                "{returned}:{urgency} run={run_id} state={} safe_to_reissue={}",
+                state.as_str(),
+                state.is_safe_to_reissue(),
+            );
+            if let Some(detail) = detail.as_deref() {
+                println!("  {detail}");
             }
-            Ok(())
+            if let Some(submitted) = submitted {
+                println!(
+                    "  submitted={submitted} resumed={}",
+                    resumed.map(boss_protocol::ProbeResumeEvidence::as_str).unwrap_or("n/a"),
+                );
+            }
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine could not report probe status: {message}")
+        // The read succeeded, so this exits 0 whatever the state is —
+        // `delivered` / `state=` carry the judgement. Terminal/unproven
+        // states still warrant a warning, on stderr so it does not corrupt
+        // `--json` stdout.
+        if let Some(warning) = probe_status_warning(&returned, state) {
+            eprintln!("{warning}");
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
+        Ok(())
     }
 }
 

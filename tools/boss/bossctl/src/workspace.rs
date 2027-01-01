@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
-use boss_protocol::{
-    FrontendEvent, FrontendRequest, ResearchWorkspaceOperation, ResearchWorkspaceOutcome, WorkspacePoolEntry,
-};
+use boss_client::RpcCallError;
+use boss_protocol::{FrontendEvent, ResearchWorkspaceOperation, ResearchWorkspaceOutcome, WorkspacePoolEntry, rpc};
 use clap::Subcommand;
 
 use crate::connect;
@@ -52,33 +51,27 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Worksp
 
 async fn workspace_summary(socket_path: &Option<String>, json: bool) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::WorkspacePoolSummary)
-        .await
-        .context("sending WorkspacePoolSummary")?;
-    match response {
-        FrontendEvent::WorkspacePoolSummaryResult { workspaces } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "workspaces": workspaces,
-                    })
-                );
-            } else if workspaces.is_empty() {
-                println!("no cube workspaces exist yet (they are created on demand)");
-            } else {
-                for ws in &workspaces {
-                    print_workspace_entry_short(ws);
-                }
-            }
-            Ok(())
+    let reply = super::typed_rpc_reply(
+        client.call(rpc::WorkspacePoolSummary).await,
+        "sending WorkspacePoolSummary",
+        "workspace summary",
+    )?;
+    let workspaces = reply.workspaces;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "workspaces": workspaces,
+            })
+        );
+    } else if workspaces.is_empty() {
+        println!("no cube workspaces exist yet (they are created on demand)");
+    } else {
+        for ws in &workspaces {
+            print_workspace_entry_short(ws);
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected workspace summary: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 async fn workspace_lease(
@@ -90,8 +83,8 @@ async fn workspace_lease(
     revision: Option<String>,
 ) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::ResearchWorkspace {
+    let reply = match client
+        .call(rpc::ResearchWorkspace {
             operation: ResearchWorkspaceOperation::Lease {
                 repo,
                 task,
@@ -100,16 +93,27 @@ async fn workspace_lease(
             },
         })
         .await
-        .context("sending ResearchWorkspace::Lease")?;
-    match response {
-        FrontendEvent::ResearchWorkspaceResult {
-            outcome:
-                ResearchWorkspaceOutcome::Leased {
-                    lease_id,
-                    repo_id,
-                    workspace_id,
-                    workspace_path,
-                },
+    {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("sending ResearchWorkspace::Lease");
+        }
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected workspace lease: {message}")
+            }
+            FrontendEvent::WorkerTierDenied { denial } => {
+                bail!("engine denied workspace lease ({}): {}", denial.verb, denial.message)
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    match reply.outcome {
+        ResearchWorkspaceOutcome::Leased {
+            lease_id,
+            repo_id,
+            workspace_id,
+            workspace_path,
         } => {
             if json {
                 println!(
@@ -132,28 +136,37 @@ async fn workspace_lease(
             }
             Ok(())
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected workspace lease: {message}")
+        outcome => {
+            let event = FrontendEvent::from(rpc::replies::ResearchWorkspaceResult { outcome });
+            bail!("engine returned unexpected response: {event:?}")
         }
-        FrontendEvent::WorkerTierDenied { denial } => {
-            bail!("engine denied workspace lease ({}): {}", denial.verb, denial.message)
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
 }
 
 async fn workspace_release(socket_path: &Option<String>, json: bool, lease_id: String) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::ResearchWorkspace {
+    let reply = match client
+        .call(rpc::ResearchWorkspace {
             operation: ResearchWorkspaceOperation::Release { lease_id },
         })
         .await
-        .context("sending ResearchWorkspace::Release")?;
-    match response {
-        FrontendEvent::ResearchWorkspaceResult {
-            outcome: ResearchWorkspaceOutcome::Released { lease_id },
-        } => {
+    {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("sending ResearchWorkspace::Release");
+        }
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected workspace release: {message}")
+            }
+            FrontendEvent::WorkerTierDenied { denial } => {
+                bail!("engine denied workspace release ({}): {}", denial.verb, denial.message)
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    match reply.outcome {
+        ResearchWorkspaceOutcome::Released { lease_id } => {
             if json {
                 println!(
                     "{}",
@@ -167,13 +180,10 @@ async fn workspace_release(socket_path: &Option<String>, json: bool, lease_id: S
             }
             Ok(())
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected workspace release: {message}")
+        outcome => {
+            let event = FrontendEvent::from(rpc::replies::ResearchWorkspaceResult { outcome });
+            bail!("engine returned unexpected response: {event:?}")
         }
-        FrontendEvent::WorkerTierDenied { denial } => {
-            bail!("engine denied workspace release ({}): {}", denial.verb, denial.message)
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
 }
 
