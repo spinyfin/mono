@@ -224,22 +224,20 @@ impl WorkDb {
     /// it must not hide the attempt that does when the stale-success and
     /// abandoned-row recovery decide whether that key has to be freed.
     pub fn latest_conflict_attempt_for_work_item(&self, work_item_id: &str) -> Result<Option<ConflictResolution>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {CONFLICT_RESOLUTION_COLUMNS}
+        self.query_opt(
+            &format!(
+                "SELECT {CONFLICT_RESOLUTION_COLUMNS}
              FROM conflict_resolutions
              WHERE work_item_id = ?1
                AND status != '{}'
                AND deferral_end_reason IS NULL
              ORDER BY created_at DESC, id DESC
              LIMIT 1",
-            CONFLICT_STATUS_DEFERRED,
-        ))?;
-        let mut rows = stmt.query_map([work_item_id], map_conflict_resolution)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+                CONFLICT_STATUS_DEFERRED,
+            ),
+            [work_item_id],
+            map_conflict_resolution,
+        )
     }
 
     /// One consistent read of everything the deferral decision depends on.

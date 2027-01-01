@@ -59,6 +59,11 @@ pub struct ProgressionCreateBudget {
     pub window_secs: i64,
 }
 
+sql_table_mapper! {
+    const STATUS_AUDIT_COLUMNS columns;
+    fn map_status_audit -> StatusAuditRow { property, old_value, new_value, actor, basis, changed_at }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Persist the episode at first composition. Retries cannot rewrite the
@@ -97,7 +102,8 @@ impl WorkDb {
     /// returned newest first. Writes to other properties never crowd these out.
     pub fn list_recent_status_audit(&self, work_item_id: &str, limit: i64) -> Result<Vec<StatusAuditRow>> {
         self.query_vec(
-            "SELECT property, old_value, new_value, actor, basis, changed_at
+            &format!(
+                "SELECT {STATUS_AUDIT_COLUMNS}
              FROM task_status_audit
              WHERE id IN (
                  SELECT id FROM (
@@ -111,18 +117,10 @@ impl WorkDb {
                        AND property IN ('blocked_reason', 'dispatch_failed_reason')
                        AND new_value IS NOT NULL
                      ORDER BY id DESC LIMIT 1))
-             ORDER BY id DESC",
+             ORDER BY id DESC"
+            ),
             params![work_item_id, limit],
-            |row| {
-                Ok(StatusAuditRow {
-                    property: row.get(0)?,
-                    old_value: row.get(1)?,
-                    new_value: row.get(2)?,
-                    actor: row.get(3)?,
-                    basis: row.get(4)?,
-                    changed_at: row.get(5)?,
-                })
-            },
+            map_status_audit,
         )
     }
 

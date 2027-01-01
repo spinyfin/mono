@@ -1247,14 +1247,15 @@ impl WorkDb {
     /// The progression candidates, oldest-stuck first. `limit` bounds how many
     /// are returned; `None` returns them all.
     pub fn list_progression_candidates(&self, limit: Option<usize>) -> Result<Vec<ProgressionCandidate>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT work_item_id, stuck_kind, stuck_since, grace_waived FROM progression_candidates
-             ORDER BY stuck_since ASC, work_item_id ASC LIMIT ?1",
-        )?;
         let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-        let rows = stmt.query_map([limit], read_candidate)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        self.query_vec(
+            &format!(
+                "SELECT {CANDIDATE_COLUMNS} FROM progression_candidates
+             ORDER BY stuck_since ASC, work_item_id ASC LIMIT ?1"
+            ),
+            [limit],
+            read_candidate,
+        )
     }
 
     /// Every clause of the predicate for one item, or `None` when the item is
@@ -1570,13 +1571,9 @@ pub struct ProgressionMint {
     pub retracted: Vec<String>,
 }
 
-fn read_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProgressionCandidate> {
-    Ok(ProgressionCandidate {
-        work_item_id: row.get(0)?,
-        stuck_kind: row.get(1)?,
-        stuck_since: row.get(2)?,
-        grace_waived: row.get(3)?,
-    })
+sql_table_mapper! {
+    const CANDIDATE_COLUMNS columns;
+    fn read_candidate -> ProgressionCandidate { work_item_id, stuck_kind, stuck_since, grace_waived }
 }
 
 /// Insert the `ready` progression execution for `work_item_id` and consume the

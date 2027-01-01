@@ -434,22 +434,23 @@ fn declared_blocker_for_revision_on(
         last_failed_command: Option<String>,
         last_error: Option<String>,
     }
+    sql_table_mapper! {
+        const REVISION_EXEC_COLUMNS columns;
+        fn map_revision_exec -> RevisionExecRow {
+            id, run_done_outcome, last_failed_command, last_error
+        }
+    }
     let Some(exec_row) = conn
         .query_row(
-            "SELECT id, run_done_outcome, last_failed_command, last_error
-               FROM work_executions
-              WHERE work_item_id = ?1 AND kind = 'revision_implementation'
-              ORDER BY created_at DESC, rowid DESC
-              LIMIT 1",
+            &format!(
+                "SELECT {REVISION_EXEC_COLUMNS}
+                   FROM work_executions
+                  WHERE work_item_id = ?1 AND kind = 'revision_implementation'
+                  ORDER BY created_at DESC, rowid DESC
+                  LIMIT 1"
+            ),
             [revision_task_id],
-            |row| {
-                Ok(RevisionExecRow {
-                    id: row.get(0)?,
-                    run_done_outcome: row.get(1)?,
-                    last_failed_command: row.get(2)?,
-                    last_error: row.get(3)?,
-                })
-            },
+            map_revision_exec,
         )
         .optional()?
     else {
@@ -1024,13 +1025,11 @@ impl WorkDb {
     /// The remote host whose refusal failed this attempt, if any.
     pub fn conflict_workspace_failure_host(&self, attempt_id: &str) -> Result<Option<String>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT workspace_failure_host FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
                 |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 
@@ -1316,14 +1315,12 @@ impl WorkDb {
     /// `base_sha_at_trigger` when no separate branch tip was recorded).
     pub fn conflict_observed_base_sha(&self, attempt_id: &str) -> Result<Option<String>> {
         Ok(self
-            .connect()?
-            .query_row(
+            .query_opt(
                 "SELECT COALESCE(observed_base_sha, base_sha_at_trigger)
                    FROM conflict_resolutions WHERE id = ?1",
                 [attempt_id],
                 |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
+            )?
             .flatten())
     }
 

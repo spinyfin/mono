@@ -1217,16 +1217,14 @@ impl WorkDb {
     /// task's *current* level — a row that was queued at `high` and raised
     /// to `critical` while waiting is exempt on the very next pass.
     pub fn list_critical_ready_execution_ids(&self) -> Result<HashSet<String>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        let rows = self.query_vec(
             "SELECT we.id FROM work_executions we
              JOIN tasks t ON t.id = we.work_item_id
              WHERE we.status = 'ready' AND t.priority = ?1",
+            [crate::critical_priority::PRIORITY_CRITICAL],
+            |row| row.get::<_, String>(0),
         )?;
-        let rows = stmt.query_map([crate::critical_priority::PRIORITY_CRITICAL], |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.collect::<rusqlite::Result<HashSet<String>>>().map_err(Into::into)
+        Ok(rows.into_iter().collect())
     }
 
     /// Compare-and-swap `ready → claimed` so the product reconciler cannot

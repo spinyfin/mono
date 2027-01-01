@@ -228,31 +228,34 @@ pub(crate) fn resolve_original_head(attempt: &CiRemediation, execution: Option<&
     (!decoded.is_empty()).then(|| decoded.to_owned())
 }
 
-fn map_outcome(row: &Row<'_>) -> rusqlite::Result<CiRepairOutcome> {
-    let exclusion: Option<String> = row.get(4)?;
-    let ci_result: Option<String> = row.get(7)?;
-    let in_flight: i64 = row.get(8)?;
-    let bandaid: String = row.get(9)?;
-    Ok(CiRepairOutcome {
-        attempt_id: row.get(0)?,
-        work_item_id: row.get(1)?,
-        revision_task_id: row.get(2)?,
-        attempt_kind: row.get(3)?,
-        exclusion: CiRepairExclusion::parse(exclusion.as_deref()),
-        original_head: row.get(5)?,
-        repair_head: row.get(6)?,
-        ci_result: CiRepairCiResult::parse(ci_result.as_deref()),
-        ci_in_flight: in_flight != 0,
-        bandaid: CiRepairBandaid::parse(&bandaid),
-        elapsed_ms: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
-    })
+sql_table_mapper! {
+    const OUTCOME_COLUMNS columns;
+    fn map_outcome -> CiRepairOutcome {
+        attempt_id, work_item_id, revision_task_id, attempt_kind,
+        exclusion: (|row: &Row<'_>, index| -> rusqlite::Result<_> {
+            Ok(CiRepairExclusion::parse(row.get::<_, Option<String>>(index)?.as_deref()))
+        }),
+        original_head, repair_head,
+        ci_result: (|row: &Row<'_>, index| -> rusqlite::Result<_> {
+            Ok(CiRepairCiResult::parse(row.get::<_, Option<String>>(index)?.as_deref()))
+        }),
+        ci_in_flight: flag,
+        bandaid: (|row: &Row<'_>, index| -> rusqlite::Result<_> {
+            Ok(CiRepairBandaid::parse(&row.get::<_, String>(index)?))
+        }),
+        elapsed_ms, created_at, updated_at
+    }
 }
 
-const OUTCOME_COLUMNS: &str = "attempt_id, work_item_id, revision_task_id, attempt_kind, exclusion,
-            original_head, repair_head, ci_result, ci_in_flight, bandaid, elapsed_ms,
-            created_at, updated_at";
+sql_table_mapper! {
+    const HEAD_OBSERVATION_COLUMNS columns;
+    fn map_head_observation -> CiHeadFirstObservation {
+        ci_result: (|row: &Row<'_>, index| -> rusqlite::Result<_> {
+            Ok(CiRepairCiResult::parse(row.get::<_, Option<String>>(index)?.as_deref()))
+        }),
+        ci_in_flight: flag
+    }
+}
 
 fn read_outcome(conn: &Connection, attempt_id: &str) -> Result<Option<CiRepairOutcome>> {
     Ok(conn
@@ -854,23 +857,15 @@ impl WorkDb {
         work_item_id: &str,
         head_sha: &str,
     ) -> Result<Option<CiHeadFirstObservation>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT ci_result, ci_in_flight
+        self.query_opt(
+            &format!(
+                "SELECT {HEAD_OBSERVATION_COLUMNS}
                FROM ci_head_first_observations
-              WHERE work_item_id = ?1 AND head_sha = ?2",
+              WHERE work_item_id = ?1 AND head_sha = ?2"
+            ),
             params![work_item_id, head_sha],
-            |row| {
-                let raw_result: Option<String> = row.get(0)?;
-                let in_flight: i64 = row.get(1)?;
-                Ok(CiHeadFirstObservation {
-                    ci_result: CiRepairCiResult::parse(raw_result.as_deref()),
-                    ci_in_flight: in_flight != 0,
-                })
-            },
+            map_head_observation,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     pub fn ci_repair_outcome_for_execution(&self, execution_id: &str) -> Result<Option<CiRepairOutcome>> {

@@ -75,19 +75,16 @@ impl WorkDb {
         pr_url: &str,
         head_sha: &str,
     ) -> Result<Option<(String, String)>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT s.id, c.id
+        self.query_opt(
+            "SELECT s.id, c.id
                  FROM pr_review_guide_source_series s
                  JOIN pr_review_guide_source_comparisons c ON c.id = s.selected_comparison_id
                  WHERE s.root_task_id = ?1 AND s.canonical_pr_url = ?2 AND c.head_sha = ?3
                    AND NOT EXISTS (SELECT 1 FROM pr_review_guide_attempts a WHERE a.comparison_id = c.id)
                    AND NOT EXISTS (SELECT 1 FROM pr_review_guide_versions v WHERE v.comparison_id = c.id)",
-                params![root_task_id, pr_url, head_sha],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+            params![root_task_id, pr_url, head_sha],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Whether the guide series of `root_task_id` has a readable guide for its

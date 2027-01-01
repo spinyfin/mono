@@ -905,15 +905,12 @@ impl WorkDb {
         if detail_lower.contains("no ci fix was started") || detail_lower.contains("could not be confirmed unchanged") {
             return Ok(false);
         }
-        let conn = self.connect()?;
-        let error_class: Option<Option<String>> = conn
-            .query_row(
-                "SELECT error_class FROM merge_intent_review_attempts
+        let error_class: Option<Option<String>> = self.query_opt(
+            "SELECT error_class FROM merge_intent_review_attempts
                  WHERE intent_id = ?1 AND head_sha = ?2",
-                params![intent.id, current],
-                |row| row.get(0),
-            )
-            .optional()?;
+            params![intent.id, current],
+            |row| row.get(0),
+        )?;
         if matches!(
             error_class.flatten().as_deref(),
             Some(OWNER_JUDGEMENT_ERROR_CLASS | REVIEW_FIX_OWNER_DECISION_ERROR_CLASS)

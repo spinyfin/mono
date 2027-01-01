@@ -23,6 +23,11 @@ pub struct MergeObservation {
     pub cleared_queue_state: Option<String>,
 }
 
+sql_table_mapper! {
+    const MERGE_EVIDENCE_COLUMNS columns;
+    fn map_merge_evidence -> MergeEvidence { root_task_id, canonical_pr_url, observed_at }
+}
+
 fn current_binding(conn: &Connection, work_item_id: &str) -> Result<Option<(String, String)>> {
     let root = chain_helpers::chain_root(conn, work_item_id)?;
     let binding: Option<String> = conn
@@ -45,16 +50,12 @@ pub fn read_current(conn: &Connection, work_item_id: &str) -> Result<Option<Merg
     };
     Ok(conn
         .query_row(
-            "SELECT root_task_id, canonical_pr_url, observed_at FROM pr_merge_evidence
-             WHERE root_task_id = ?1 AND canonical_pr_url = ?2",
+            &format!(
+                "SELECT {MERGE_EVIDENCE_COLUMNS} FROM pr_merge_evidence
+             WHERE root_task_id = ?1 AND canonical_pr_url = ?2"
+            ),
             params![root, url],
-            |row| {
-                Ok(MergeEvidence {
-                    root_task_id: row.get(0)?,
-                    canonical_pr_url: row.get(1)?,
-                    observed_at: row.get(2)?,
-                })
-            },
+            map_merge_evidence,
         )
         .optional()?)
 }

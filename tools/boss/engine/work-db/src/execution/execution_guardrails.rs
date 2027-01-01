@@ -307,72 +307,47 @@ pub struct ExecutionGuardrailSummary {
     pub wait_expired_executions: u64,
 }
 
-pub(super) const WAIT_ROW_COLUMNS: &str = "id, execution_id, generation, proposal_id, reason, waiting_on, \
-    declared_at, expires_at, granted_secs, declared_after_seq, state, \
-    superseded_by_generation, ended_at, observed_expired_at, end_reason";
-
-pub(super) fn map_wait_row(row: &Row<'_>) -> rusqlite::Result<DurableWaitRow> {
-    let state_raw: String = row.get(10)?;
-    let state = state_raw.parse::<DurableWaitState>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let generation_i64: i64 = row.get(2)?;
-    let granted_i64: i64 = row.get(8)?;
-    let declared_after_seq: Option<i64> = row.get(9)?;
-    let superseded_by: Option<i64> = row.get(11)?;
-    Ok(DurableWaitRow {
-        id: row.get(0)?,
-        execution_id: row.get(1)?,
-        generation: u64::try_from(generation_i64).unwrap_or(0),
-        proposal_id: row.get(3)?,
-        reason: row.get(4)?,
-        waiting_on: row.get(5)?,
-        declared_at: row.get(6)?,
-        expires_at: row.get(7)?,
-        granted_secs: u64::try_from(granted_i64).unwrap_or(0),
-        declared_after_seq: declared_after_seq.and_then(|v| u64::try_from(v).ok()),
-        state,
-        superseded_by_generation: superseded_by.and_then(|v| u64::try_from(v).ok()),
-        ended_at: row.get(12)?,
-        observed_expired_at: row.get(13)?,
-        end_reason: row.get(14)?,
-    })
+sql_table_mapper! {
+    pub(super) const WAIT_ROW_COLUMNS columns;
+    pub(super) fn map_wait_row -> DurableWaitRow {
+        id, execution_id,
+        generation: (|row: &Row<'_>, index| -> rusqlite::Result<_> { Ok(u64::try_from(row.get::<_, i64>(index)?).unwrap_or(0)) }),
+        proposal_id, reason, waiting_on, declared_at, expires_at,
+        granted_secs: (|row: &Row<'_>, index| -> rusqlite::Result<_> { Ok(u64::try_from(row.get::<_, i64>(index)?).unwrap_or(0)) }),
+        declared_after_seq: (|row: &Row<'_>, index| -> rusqlite::Result<_> { Ok(row.get::<_, Option<i64>>(index)?.and_then(|v| u64::try_from(v).ok())) }),
+        state: (|row: &Row<'_>, index| {
+            row.get::<_, String>(index)?.parse::<DurableWaitState>().map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::from(err.to_string()))
+            })
+        }),
+        superseded_by_generation: (|row: &Row<'_>, index| -> rusqlite::Result<_> { Ok(row.get::<_, Option<i64>>(index)?.and_then(|v| u64::try_from(v).ok())) }),
+        ended_at, observed_expired_at, end_reason
+    }
 }
 
-fn map_guardrail_event_row(row: &Row<'_>) -> rusqlite::Result<ExecutionGuardrailEvent> {
-    let kind_raw: String = row.get(3)?;
-    let event_kind = kind_raw.parse::<ExecutionGuardrailEventKind>().map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::from(err.to_string()))
-    })?;
-    let wait_gen: Option<i64> = row.get(7)?;
-    let reap_path_raw: Option<String> = row.get(8)?;
-    let reap_path = match reap_path_raw {
-        Some(raw) => Some(raw.parse::<StaleReapPath>().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::from(err.to_string()))
-        })?),
-        None => None,
-    };
-    let cleanup_stage_raw: Option<String> = row.get(9)?;
-    let cleanup_stage = match cleanup_stage_raw {
-        Some(raw) => Some(raw.parse::<StaleReapCleanupStage>().map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::from(err.to_string()))
-        })?),
-        None => None,
-    };
-    Ok(ExecutionGuardrailEvent {
-        id: row.get(0)?,
-        event_key: row.get(1)?,
-        execution_id: row.get(2)?,
-        event_kind,
-        occurred_at: row.get(4)?,
-        observed_at: row.get(5)?,
-        wait_id: row.get(6)?,
-        wait_generation: wait_gen.and_then(|v| u64::try_from(v).ok()),
-        reap_path,
-        cleanup_stage,
-        detail: row.get(10)?,
-        details_json: row.get(11)?,
-    })
+sql_table_mapper! {
+    const GUARDRAIL_EVENT_COLUMNS columns;
+    fn map_guardrail_event_row -> ExecutionGuardrailEvent {
+        id, event_key, execution_id,
+        event_kind: (|row: &Row<'_>, index| {
+            row.get::<_, String>(index)?.parse::<ExecutionGuardrailEventKind>().map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::from(err.to_string()))
+            })
+        }),
+        occurred_at, observed_at, wait_id,
+        wait_generation: (|row: &Row<'_>, index| -> rusqlite::Result<_> { Ok(row.get::<_, Option<i64>>(index)?.and_then(|v| u64::try_from(v).ok())) }),
+        reap_path: (|row: &Row<'_>, index| {
+            row.get::<_, Option<String>>(index)?.map(|raw| raw.parse::<StaleReapPath>().map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::from(err.to_string()))
+            })).transpose()
+        }),
+        cleanup_stage: (|row: &Row<'_>, index| {
+            row.get::<_, Option<String>>(index)?.map(|raw| raw.parse::<StaleReapCleanupStage>().map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::from(err.to_string()))
+            })).transpose()
+        }),
+        detail, details_json
+    }
 }
 
 fn expire_wait_row_in_tx(conn: &Connection, wait: &DurableWaitRow, observed_at: i64) -> Result<Option<String>> {
@@ -870,29 +845,30 @@ impl WorkDb {
 
     /// List all durable waits recorded for `execution_id` in generation order.
     pub fn list_durable_waits_for_execution(&self, execution_id: &str) -> Result<Vec<DurableWaitRow>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {WAIT_ROW_COLUMNS}
+        self.query_vec(
+            &format!(
+                "SELECT {WAIT_ROW_COLUMNS}
              FROM execution_declared_waits
              WHERE execution_id = ?1
              ORDER BY generation ASC"
-        ))?;
-        let rows = stmt.query_map(params![execution_id], map_wait_row)?;
-        collect_rows(rows)
+            ),
+            params![execution_id],
+            map_wait_row,
+        )
     }
 
     /// List all guardrail events recorded for `execution_id`, oldest first.
     pub fn list_execution_guardrail_events(&self, execution_id: &str) -> Result<Vec<ExecutionGuardrailEvent>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, event_key, execution_id, event_kind, occurred_at, observed_at,
-                    wait_id, wait_generation, reap_path, cleanup_stage, detail, details_json
+        self.query_vec(
+            &format!(
+                "SELECT {GUARDRAIL_EVENT_COLUMNS}
              FROM execution_guardrail_events
              WHERE execution_id = ?1
-             ORDER BY occurred_at ASC, observed_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![execution_id], map_guardrail_event_row)?;
-        collect_rows(rows)
+             ORDER BY occurred_at ASC, observed_at ASC, id ASC"
+            ),
+            params![execution_id],
+            map_guardrail_event_row,
+        )
     }
 
     /// Aggregate guardrail event counts and distinct affected-execution counts

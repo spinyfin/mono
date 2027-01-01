@@ -917,27 +917,28 @@ impl WorkDb {
     /// keyed by the intent's stored PR URL so a rebound or moved card is still
     /// disarmed.
     pub fn list_pending_merge_disarms(&self) -> Result<Vec<PendingMergeCheck>> {
-        let conn = self.connect()?;
         // Deleting, archiving or finishing a card ends its merge request, so
         // those cards are withdrawn too.
         let ended_cards = crate::merge_end_withdrawal::ENABLED_SQL;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT t.id, t.product_id, i.pr_url
+        self.query_vec(
+            &format!(
+                "SELECT t.id, t.product_id, i.pr_url
              FROM github_merge_intents i
              INNER JOIN tasks t ON t.id = i.work_item_id
              WHERE i.status = ?1
                AND ((t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived'))
                  OR ((t.deleted_at IS NOT NULL OR t.status IN ('done', 'archived')) AND {ended_cards}))
              ORDER BY i.created_at ASC"
-        ))?;
-        let rows = stmt.query_map([DISARM_PENDING], |row| {
-            Ok(PendingMergeCheck {
-                work_item_id: row.get(0)?,
-                product_id: row.get(1)?,
-                pr_url: row.get(2)?,
-            })
-        })?;
-        collect_rows(rows)
+            ),
+            [DISARM_PENDING],
+            |row| {
+                Ok(PendingMergeCheck {
+                    work_item_id: row.get(0)?,
+                    product_id: row.get(1)?,
+                    pr_url: row.get(2)?,
+                })
+            },
+        )
     }
 
     /// Whether this request was stopped while a queued or automatic merge was

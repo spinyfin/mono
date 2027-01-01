@@ -8,12 +8,16 @@ pub struct WaitResumeRecord {
     pub detail: String,
 }
 
+sql_table_mapper! {
+    const WAIT_RESUME_COLUMNS columns;
+    fn map_wait_resume -> WaitResumeRecord { probe_id, state, detail }
+}
+
 impl WorkDb {
     /// Indexed lookup of the latest declaration only; a renewal supersedes any
     /// older expired generation even when the new declaration is cancelled.
     pub fn latest_declared_wait(&self, execution_id: &str) -> Result<Option<DurableWaitRow>> {
-        let conn = self.connect()?;
-        conn.query_row(
+        self.query_opt(
             &format!(
                 "SELECT {} FROM execution_declared_waits WHERE execution_id = ?1 ORDER BY generation DESC LIMIT 1",
                 super::execution_guardrails::WAIT_ROW_COLUMNS
@@ -21,25 +25,14 @@ impl WorkDb {
             params![execution_id],
             super::execution_guardrails::map_wait_row,
         )
-        .optional()
-        .map_err(Into::into)
     }
 
     pub fn wait_resume_record(&self, wait_id: &str) -> Result<Option<WaitResumeRecord>> {
-        self.connect()?
-            .query_row(
-                "SELECT probe_id, state, detail FROM execution_wait_resumes WHERE wait_id = ?1",
-                params![wait_id],
-                |row| {
-                    Ok(WaitResumeRecord {
-                        probe_id: row.get(0)?,
-                        state: row.get(1)?,
-                        detail: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+        self.query_opt(
+            &format!("SELECT {WAIT_RESUME_COLUMNS} FROM execution_wait_resumes WHERE wait_id = ?1"),
+            params![wait_id],
+            map_wait_resume,
+        )
     }
 
     /// Called under the wait submission lock. Only unwritten attempts may be

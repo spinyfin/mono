@@ -409,8 +409,7 @@ impl WorkDb {
     /// `effort_value` and `effort_source` NULL, for exact historical backfill
     /// from durable `pane_spawned` dispatch events.
     pub fn list_executions_for_effort_backfill(&self) -> Result<Vec<ExecutionEffortBackfillCandidate>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        self.query_vec(
             "SELECT id, kind, driver, model
              FROM work_executions
              WHERE driver IS NOT NULL
@@ -418,16 +417,16 @@ impl WorkDb {
                AND effort_value IS NULL
                AND effort_source IS NULL
              ORDER BY created_at, id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ExecutionEffortBackfillCandidate {
-                execution_id: row.get(0)?,
-                kind: row.get(1)?,
-                driver: row.get(2)?,
-                model: row.get(3)?,
-            })
-        })?;
-        collect_rows(rows)
+            [],
+            |row| {
+                Ok(ExecutionEffortBackfillCandidate {
+                    execution_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    driver: row.get(2)?,
+                    model: row.get(3)?,
+                })
+            },
+        )
     }
 
     /// Apply an exact historical backfill update to `work_executions` only when
