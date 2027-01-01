@@ -92,6 +92,31 @@ fn flags(dir: &tempfile::TempDir, pickup_deadlines: bool) -> Arc<FeatureFlagsSto
     flags
 }
 
+#[test]
+fn pickup_deadlines_are_default_and_can_be_disabled_at_runtime() {
+    let (dir, db) = open_db();
+    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+    flags.load().unwrap();
+    let sweep = sweep_with(&Arc::new(db), &flags, 4);
+    assert_eq!(
+        sweep.deadlines(),
+        (
+            GatekeeperDeadlineBasis::Pickup,
+            GATEKEEPER_QUEUE_BOUND_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS
+        )
+    );
+    flags.set(GATEKEEPER_PICKUP_DEADLINES_FLAG, false).unwrap();
+    assert_eq!(
+        sweep.deadlines(),
+        (
+            GatekeeperDeadlineBasis::Enqueue,
+            GATEKEEPER_QUEUED_DEADLINE_SECS,
+            GATEKEEPER_EVALUATION_DEADLINE_SECS
+        )
+    );
+}
+
 #[derive(Debug, Default)]
 struct DrainResult {
     resolved: usize,

@@ -161,8 +161,7 @@ fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> 
 }
 
 /// True when this `candidate_review` event is for a `deferred-scope:` origin
-/// candidate. Ordinary follow-up candidates stay gated on `candidate_tasks`;
-/// deferral-origin reviews stay active on `background_coordinator` alone.
+/// candidate. Only deferral-origin reviews remain active.
 pub fn event_reviews_deferral_origin_candidate(event: &GatekeeperEvent) -> bool {
     if event.trigger_kind != GatekeeperTriggerKind::CandidateReview {
         return false;
@@ -277,19 +276,9 @@ pub fn enqueue_candidate_review_in_transaction(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Bounded retry of unreviewed candidates whose prior review timed out or
-    /// found the coordinator unavailable. Does not park or dispatch origins.
-    pub fn enqueue_candidate_reviews(&self) -> Result<()> {
-        self.enqueue_candidate_reviews_filtered(false)
-    }
-
-    /// Retry only `deferred-scope:` origin candidates. Used when
-    /// `background_coordinator` is on and `candidate_tasks` is off.
+    /// Bounded retry of unreviewed deferred-scope candidates whose prior review
+    /// timed out or found the coordinator unavailable. Does not dispatch origins.
     pub fn enqueue_deferral_origin_candidate_reviews(&self) -> Result<()> {
-        self.enqueue_candidate_reviews_filtered(true)
-    }
-
-    fn enqueue_candidate_reviews_filtered(&self, deferral_origin_only: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         file_stalled_review_attentions(&tx)?;
@@ -309,15 +298,6 @@ impl WorkDb {
             return Ok(());
         }
         let deferral_prefix = format!("{}%", crate::deferred_scope::DEFERRAL_CANDIDATE_SOURCE_PREFIX);
-        let origin_filter = if deferral_origin_only {
-            "AND EXISTS (
-                 SELECT 1 FROM candidate_origins deferral
-                 WHERE deferral.candidate_id = c.id
-                   AND deferral.source_key LIKE ?3
-             )"
-        } else {
-            ""
-        };
         let ids = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT c.id FROM candidate_tasks c
@@ -338,20 +318,16 @@ impl WorkDb {
                    )
                    AND (e.id IS NULL OR (e.state IN ('passthrough', 'resolved')
                         AND {REVIEW_RETRY_BACKOFF_ELAPSED_SQL}))
-                   {origin_filter}
+                   AND EXISTS (
+                       SELECT 1 FROM candidate_origins deferral
+                       WHERE deferral.candidate_id = c.id AND deferral.source_key LIKE ?3
+                   )
                  ORDER BY c.created_at, c.id LIMIT ?1"
             ))?;
-            if deferral_origin_only {
-                stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS, deferral_prefix], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            }
+            stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS, deferral_prefix], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for id in ids {
             enqueue_candidate_review_in_transaction(&tx, &id, None)?;

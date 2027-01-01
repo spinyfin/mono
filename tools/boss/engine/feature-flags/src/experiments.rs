@@ -10,10 +10,6 @@
 //! | `<key>_ab_split`    | on      | On: half of PR families are treated. Off: every family is treated.                          |
 //! | `token_experiments` | on      | Master switch. Off: every experiment resolves to off at once.                               |
 //!
-//! This is the just-in-time conflict-resolution pair
-//! ([`crate::ConflictDeferralArm`]) generalised, with a master switch of the
-//! kind `worker_proposals` already is for the proposal seams.
-//!
 //! The functions here are pure: they take flag values and a bucket and return
 //! an answer. The bucket is a hash of the PR family and the experiment key,
 //! computed by the work database (`boss_work_db::experiment_bucket`), so this

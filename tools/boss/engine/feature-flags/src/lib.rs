@@ -158,43 +158,6 @@ fn rank_trials(entries: &[(u32, RouteTrialSpec)]) -> Vec<RouteTrialSpec> {
 /// entry. App-driven probes persist regardless of this flag.
 pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
 
-/// Whether just-in-time conflict resolution is on for every PR.
-///
-/// The value is a pure function of the deferral flag. It is also written onto
-/// each `conflict_resolutions` row at detection time so the row records
-/// whether the conflict was deferred when it was detected, even if the flag
-/// later changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictDeferralArm {
-    /// Deferral is off: every conflict is resolved on detection.
-    Off,
-    /// The conflict is recorded and resolved only once the PR is otherwise
-    /// ready to merge or a human asks.
-    Deferred,
-}
-
-impl ConflictDeferralArm {
-    /// Map the deferral flag onto whether conflicts wait. With deferral on,
-    /// every PR is deferred.
-    pub fn assign(deferral_enabled: bool) -> Self {
-        if deferral_enabled { Self::Deferred } else { Self::Off }
-    }
-
-    /// Whether a conflict waits for the PR to be ready.
-    pub fn defers(self) -> bool {
-        matches!(self, Self::Deferred)
-    }
-
-    /// Stable value for the ledger's `deferral_arm` column. `None` while
-    /// deferral is off, so rows written with the flag off stay unlabelled.
-    pub fn ledger_label(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Deferred => Some("deferred"),
-        }
-    }
-}
-
 /// Snapshot of one flag's current state for the wire / debug pane.
 /// Mirrors the protocol type one-for-one so the engine can return the
 /// in-memory state without copying field-by-field at the call site.
@@ -690,12 +653,6 @@ impl FeatureFlagsStore {
             inner.overrides.get(name).copied().unwrap_or(default),
             inner.generations.get(name).copied().unwrap_or(0),
         )
-    }
-
-    /// Whether just-in-time conflict resolution is on right now, from the
-    /// live value of the deferral flag.
-    pub fn conflict_deferral_arm(&self) -> ConflictDeferralArm {
-        ConflictDeferralArm::assign(self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG))
     }
 
     /// Override `name` to `enabled` and atomically persist the new

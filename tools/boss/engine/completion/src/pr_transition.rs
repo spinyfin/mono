@@ -1720,7 +1720,6 @@ impl WorkerCompletionHandler {
                         project_id,
                         execution_id,
                         Some(&self.structured_output_dir),
-                        &self.feature_flags,
                     )
                     .await;
                 }

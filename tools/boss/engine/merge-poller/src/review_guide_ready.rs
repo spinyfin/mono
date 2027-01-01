@@ -36,7 +36,7 @@ pub(super) fn maybe_report_ready(
 /// conflict resolver: no rebase attempt, `pending`/`running` conflict
 /// resolution, or live conflict revision is in flight, and conflict handling
 /// has settled into a human-owned state (deferred under
-/// `conflict_resolution_deferral`, opted out of automatic PR maintenance, or
+/// just-in-time resolution, opted out of automatic PR maintenance, or
 /// stopped after a `failed`/`abandoned` attempt).
 fn conflict_resolution_waits_on_human(work_db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> bool {
     if work_db

@@ -34,14 +34,13 @@ impl ConflictRemediationJob for UnfinishedLadder {
 /// the mode the production detection path runs in.
 async fn conflicting_tick(db: &WorkDb, queue: &ConflictRemediationQueue, product: &str, chore: &str, pr: &str) {
     let publisher = RecordingPublisher::default();
-    on_conflict_detected_with(
+    resolve_conflict_now(
         db,
         &publisher,
         ConflictRemediationMode::Deferred(queue),
         &open_checker(),
         &candidate(product, chore, pr),
         &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
-        ConflictDeferralArm::Off,
     )
     .await;
 }
@@ -225,14 +224,13 @@ async fn conflict_superseding_a_ci_attempt_publishes_the_abandoned_row() {
     let queue = ConflictRemediationQueue::new(Arc::new(UnfinishedLadder));
     let publisher = RecordingPublisher::default();
 
-    on_conflict_detected_with(
+    resolve_conflict_now(
         &db,
         &publisher,
         ConflictRemediationMode::Deferred(&queue),
         &open_checker(),
         &candidate(&product, &chore, pr),
         &probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only())),
-        ConflictDeferralArm::Off,
     )
     .await;
 

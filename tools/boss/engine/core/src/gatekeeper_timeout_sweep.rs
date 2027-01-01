@@ -13,10 +13,10 @@
 //! Two bounds exist, and which instant they count from depends on the
 //! `gatekeeper_pickup_deadlines` flag:
 //!
-//! * **Flag off (default).** `queued_deadline_secs` (180 s) bounds a queued,
+//! * **Flag off.** `queued_deadline_secs` (180 s) bounds a queued,
 //!   never-evaluated event from enqueue; `evaluation_deadline_secs` (300 s)
 //!   bounds an evaluating or requeued event from enqueue.
-//! * **Flag on.** `queue_bound_secs` (900 s) bounds a queued event from
+//! * **Flag on (default).** `queue_bound_secs` (900 s) bounds a queued event from
 //!   enqueue; it is the safety net for a dead or stuck coordinator, not a
 //!   pacing budget. `evaluation_deadline_secs` (300 s) starts when the
 //!   coordinator picks the event up (`started_at`), so queue time never counts
@@ -199,7 +199,7 @@ pub fn spawn_loop_with_interval(
 impl GatekeeperTimeoutSweep {
     /// Whether the feature flag governing `trigger_kind` is enabled.
     ///
-    /// Ordinary follow-up `candidate_review` events require `candidate_tasks`.
+    /// Ordinary follow-up candidate reviews are retired.
     /// Use [`Self::is_feature_enabled_for_event`] for a specific event so
     /// `deferred-scope:` origin reviews stay active on `background_coordinator`
     /// alone.
@@ -214,10 +214,7 @@ impl GatekeeperTimeoutSweep {
                         .feature_flags
                         .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
             }
-            GatekeeperTriggerKind::CandidateReview => {
-                self.feature_flags.is_enabled("background_coordinator")
-                    && self.feature_flags.is_enabled("candidate_tasks")
-            }
+            GatekeeperTriggerKind::CandidateReview => false,
             other if other.is_ci_judgement() => self
                 .feature_flags
                 .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG),
@@ -232,10 +229,6 @@ impl GatekeeperTimeoutSweep {
             return self.feature_flags.is_enabled("background_coordinator");
         }
         self.is_feature_enabled(event.trigger_kind)
-    }
-
-    fn is_ordinary_candidate_review_active(&self) -> bool {
-        self.is_feature_enabled(GatekeeperTriggerKind::CandidateReview)
     }
 
     fn is_deferral_candidate_review_active(&self) -> bool {
@@ -315,7 +308,7 @@ impl GatekeeperTimeoutSweep {
         } else {
             self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
-        if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
+        if self.is_deferral_candidate_review_active() {
             if let Ok(candidate_promoted) = self.work_db.fail_open_ordinary_candidate_review_events()
                 && !candidate_promoted.is_empty()
             {
@@ -329,8 +322,7 @@ impl GatekeeperTimeoutSweep {
                     .retain(|e| !promoted_ids.contains(e.id.as_str()));
                 reconciliation.promoted.extend(candidate_promoted);
             }
-        } else if !self.is_ordinary_candidate_review_active()
-            && let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
+        } else if let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
             && !candidate_promoted.is_empty()
         {
             let promoted_ids: std::collections::HashSet<&str> =
@@ -399,11 +391,7 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue required human setup reviews");
             }
-            if self.is_ordinary_candidate_review_active() {
-                if let Err(error) = self.work_db.enqueue_candidate_reviews() {
-                    tracing::warn!(%error, "Could not enqueue stored candidate reviews");
-                }
-            } else if self.is_deferral_candidate_review_active()
+            if self.is_deferral_candidate_review_active()
                 && let Err(error) = self.work_db.enqueue_deferral_origin_candidate_reviews()
             {
                 tracing::warn!(%error, "Could not enqueue deferred-scope candidate reviews");
@@ -444,7 +432,7 @@ impl GatekeeperTimeoutSweep {
                 // open free their slots for the next batch.
                 self.enqueue_followup_backlog(now_epoch, &promoted);
             }
-            if self.is_deferral_candidate_review_active() && !self.is_ordinary_candidate_review_active() {
+            if self.is_deferral_candidate_review_active() {
                 match self.work_db.fail_open_ordinary_candidate_review_events() {
                     Ok(candidate_promoted) => promoted.extend(candidate_promoted),
                     Err(err) => {
@@ -454,7 +442,7 @@ impl GatekeeperTimeoutSweep {
                         );
                     }
                 }
-            } else if !self.is_ordinary_candidate_review_active() {
+            } else {
                 match self.work_db.promote_active_candidate_review_events_unavailable() {
                     Ok(candidate_promoted) => promoted.extend(candidate_promoted),
                     Err(err) => {
@@ -734,6 +722,9 @@ mod tests {
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
+        // These tests exercise the creation-time fallback. Pickup deadlines
+        // and the default are covered in backlog_tests.
+        flags.set(GATEKEEPER_PICKUP_DEADLINES_FLAG, false).unwrap();
         flags
     }
 
@@ -1166,11 +1157,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabling_candidate_tasks_flag_fails_open_active_candidate_review_events() {
+    async fn retired_ordinary_candidate_reviews_fail_open() {
         let (dir, db) = open_db();
         let db = Arc::new(db);
         let flags = flags_with_gatekeeper(&dir);
-        flags.set("candidate_tasks", true).unwrap();
 
         let (q_chore, _q_exec, q_event) = seed_pending_question(&db);
         let product = load_task(&db, &q_chore).product_id;
@@ -1194,32 +1184,21 @@ mod tests {
                 [&origin],
             )
             .unwrap();
-        let payload = serde_json::json!({
-            "proposed_name": "Repair widget parser",
-            "proposed_description": "Widget parser drops the final record",
-            "rationale": "Reproduced a dropped record"
-        })
-        .to_string();
-        db.submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &exec.id,
-                work_item_id: &origin,
-                kind: ProposalKind::FollowupTask,
-                payload_json: &payload,
-                idempotency_key: "cand-kill-switch-1",
-            },
-            ProposalApplyFlags {
-                background_coordinator: true,
-                candidate_tasks: true,
-                ..ProposalApplyFlags::default()
-            },
+        db.intake_candidate_with_review(
+            &crate::work::CandidateIntake::builder()
+                .source_key("historical-followup")
+                .work_item_id(&origin)
+                .name("Repair widget parser")
+                .description("Widget parser drops the final record")
+                .rationale("Reproduced a dropped record")
+                .build(),
+            true,
+            Some(&exec.id),
         )
-        .unwrap()
         .unwrap();
         let review_event = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
         assert_eq!(review_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
 
-        flags.set("candidate_tasks", false).unwrap();
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())
             .feature_flags(flags)
@@ -1238,12 +1217,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferral_origin_candidate_reviews_stay_active_when_candidate_tasks_is_off() {
+    async fn deferral_origin_candidate_reviews_stay_active_while_ordinary_reviews_drain() {
         let (dir, db) = open_db();
         let db = Arc::new(db);
         db.set_bg_coordinator_available(true).unwrap();
         let flags = flags_with_gatekeeper(&dir);
-        flags.set("candidate_tasks", true).unwrap();
 
         let (q_chore, _q_exec, q_event) = seed_pending_question(&db);
         let product = load_task(&db, &q_chore).product_id;
@@ -1268,27 +1246,17 @@ mod tests {
                 [&ordinary_origin],
             )
             .unwrap();
-        let followup_payload = serde_json::json!({
-            "proposed_name": "Repair widget parser",
-            "proposed_description": "Widget parser drops the final record",
-            "rationale": "Reproduced a dropped record"
-        })
-        .to_string();
-        db.submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &ordinary_exec.id,
-                work_item_id: &ordinary_origin,
-                kind: ProposalKind::FollowupTask,
-                payload_json: &followup_payload,
-                idempotency_key: "ordinary-cand-1",
-            },
-            ProposalApplyFlags {
-                background_coordinator: true,
-                candidate_tasks: true,
-                ..ProposalApplyFlags::default()
-            },
+        db.intake_candidate_with_review(
+            &crate::work::CandidateIntake::builder()
+                .source_key("historical-followup")
+                .work_item_id(&ordinary_origin)
+                .name("Repair widget parser")
+                .description("Widget parser drops the final record")
+                .rationale("Reproduced a dropped record")
+                .build(),
+            true,
+            Some(&ordinary_exec.id),
         )
-        .unwrap()
         .unwrap();
         let ordinary_event = db
             .get_active_gatekeeper_event_for_item(&ordinary_origin)
@@ -1387,7 +1355,6 @@ mod tests {
                 .is_none()
         );
 
-        flags.set("candidate_tasks", false).unwrap();
         let sweep = GatekeeperTimeoutSweep::builder()
             .work_db(db.clone())
             .feature_flags(flags)
@@ -1409,7 +1376,7 @@ mod tests {
         let retry_event = db
             .get_active_gatekeeper_event_for_item(&retry_origin)
             .unwrap()
-            .expect("sweep must retry deferred-scope candidate reviews while candidate_tasks is off");
+            .expect("sweep must retry deferred-scope candidate reviews");
         assert_eq!(retry_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
         assert_eq!(retry_event.state, GatekeeperEventState::Queued);
         assert_eq!(

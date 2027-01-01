@@ -150,7 +150,7 @@ async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
 
-    // 1. Deferred conflict (`conflict_resolution_deferral`) with green CI: ready for human review.
+    // 1. Deferred conflict with green CI: ready for human review.
     let pr_deferred = "https://github.com/acme/widget/pull/4900";
     let (product_id, deferred_chore) = make_chore_in_review(&db, "Deferred conflict PR", pr_deferred);
     db.record_conflict_deferral(ConflictResolutionInsertInput {

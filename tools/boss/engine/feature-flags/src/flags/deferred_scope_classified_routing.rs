@@ -3,7 +3,7 @@ use crate::FeatureFlagSpec;
 /// Kill switch for classified deferred-scope admission and routing.
 pub const DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG: &str = "deferred_scope_classified_routing";
 
-/// Debug-pane position: next to `candidate_tasks`.
+/// Debug-pane position for deferred-scope routing.
 pub const RANK: u32 = 182;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {

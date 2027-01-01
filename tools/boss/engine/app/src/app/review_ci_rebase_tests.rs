@@ -12,7 +12,6 @@ use boss_engine_merge_poller::{
 use boss_engine_runtime::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_execution_contracts::{CubeClient, CubeRepoHandle, CubeWorkspaceLease, RebaseOutcome};
-use boss_feature_flags::ConflictDeferralArm;
 use boss_trunk_client::{CallConfig, StaticTokenProvider, TrunkClient};
 use boss_work_db::WorkItemPatch;
 use tokio::sync::oneshot;
@@ -429,10 +428,6 @@ fn test_server(
     (state, temp)
 }
 
-fn enable_conflict_deferral(state: &ServerState) {
-    state.feature_flags.set("conflict_resolution_deferral", true).unwrap();
-}
-
 fn dispatch_ctx(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     Dispatch::builder()
         .server_state(server_state.clone())
@@ -548,11 +543,6 @@ async fn ci_failure_behind_base_rebases_and_merges_when_green_for_odd_and_even_p
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral(&state);
-        assert_eq!(
-            state.feature_flags.conflict_deferral_arm(),
-            ConflictDeferralArm::Deferred
-        );
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-fail-behind", &pr_url, false, false);
         let sink = make_session_sink();
@@ -634,7 +624,6 @@ async fn ci_failure_exhausted_behind_base_rebases_and_merges_when_green() {
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral(&state);
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exh-behind", pr_url, true, trunk);
         let sink = make_session_sink();
@@ -859,11 +848,6 @@ async fn rebase_conflict_hands_off_to_existing_conflict_ladder_for_odd_and_even_
             direct_executor.clone(),
             cube.clone(),
             probe.clone(),
-        );
-        enable_conflict_deferral(&state);
-        assert_eq!(
-            state.feature_flags.conflict_deferral_arm(),
-            ConflictDeferralArm::Deferred
         );
 
         let (_product_id, chore_id) =

@@ -10,7 +10,6 @@ pub(super) use tempfile::tempdir;
 pub(super) use tokio::sync::Mutex;
 
 pub(super) use crate::coordinator::{CubeRepoHandle, CubeWorkspaceLease, RebaseOutcome};
-pub(super) use crate::feature_flags::ConflictDeferralArm;
 pub(super) use crate::merge_poller::{OpenPrStatus, PrLifecycleProbe, PrLifecycleState};
 pub(super) use crate::test_support::*;
 pub(super) use crate::work::PendingMergeCheck;
@@ -19,7 +18,7 @@ pub(super) use boss_engine_runtime::conflict_watch::test_support::{
     on_queue_conflict_eviction, retire_moot_conflict_revisions,
 };
 pub(super) use boss_engine_runtime::conflict_watch::{
-    ConflictRemediationMode, on_conflict_detected, on_conflict_detected_with, on_resolved,
+    ConflictRemediationMode, on_conflict_detected, on_conflict_detected_with, on_resolved, resolve_conflict_now,
 };
 pub(super) use boss_protocol::{CREATED_VIA_MERGE_CONFLICT_PREFIX, FrontendEvent, TaskKind, TaskStatus};
 
