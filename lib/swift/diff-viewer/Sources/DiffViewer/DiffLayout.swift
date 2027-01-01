@@ -94,9 +94,10 @@ package struct DiffLayout {
     private var inlineItemsByFile: [Int: [DiffInlineItem]]
     /// Measured height of each item's content, at the current column width.
     package private(set) var inlineHeights: [String: CGFloat]
-    /// Width the content wants when it is not constrained, for deciding
-    /// whether a side-by-side column is too narrow and the row spans both.
+    /// Width the content measures at the column width, for deciding whether
+    /// side-by-side AppKit content needs the row to span both columns.
     package private(set) var inlineNaturalWidths: [String: CGFloat]
+    private var contextLineCounts: [Int: DiffLineCounts] = [:]
 
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
                  collapsed: Set<Int> = [], wrapsLines: Bool = true,
@@ -242,6 +243,7 @@ package struct DiffLayout {
         rejected.insert(index)
         expansions.removeValue(forKey: index)
         offeredContext.removeValue(forKey: index)
+        contextLineCounts.removeValue(forKey: index)
         wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
     }
@@ -302,12 +304,14 @@ package struct DiffLayout {
     /// are kept and offered in the header, so that nothing moves unasked.
     package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int,
                                              windows: DiffContextWindows? = nil, opening: Bool = true) {
+        contextLineCounts[index] = DiffLineCounts(old: contents.oldLineCount,
+                                                  new: contents.newLineCount)
         guard contents.gaps.contains(where: { $0.count > 0 }) else {
             offeredContext.removeValue(forKey: index)
             if expansions.removeValue(forKey: index) != nil {
                 wrapCache.removeValue(forKey: index)
-                rebuildRows(ofFile: index)
             }
+            rebuildRows(ofFile: index)
             return
         }
         let previousDigits = numberDigits
@@ -332,7 +336,8 @@ package struct DiffLayout {
 
     package mutating func clearContext(ofFile index: Int) {
         offeredContext.removeValue(forKey: index)
-        guard expansions.removeValue(forKey: index) != nil else { return }
+        let hadCounts = contextLineCounts.removeValue(forKey: index) != nil
+        guard expansions.removeValue(forKey: index) != nil || hadCounts else { return }
         wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
     }
@@ -378,6 +383,7 @@ package struct DiffLayout {
         layout.holdsViewportWidth = holdsViewportWidth
         layout.rejected = rejected
         layout.offeredContext = offeredContext
+        layout.contextLineCounts = contextLineCounts
         // `setMoves` rebuilds wrapping heights so a move label that needs its own
         // visual line is counted. Assigning `moves` would leave those rows short.
         layout.setMoves(moves)
@@ -560,6 +566,7 @@ package struct DiffLayout {
     private mutating func rebuildRows(ofFile file: Int) {
         projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file),
                                expansion: expansions[file],
+                               lineCounts: inlineLineCounts(forFile: file),
                                inlineItems: inlineItemsByFile[file] ?? [])
         let previousLaneWidth = markLaneWidth
         markLaneWidth = Self.markLaneWidth(marks, document: document, computed: computed,
@@ -617,6 +624,7 @@ package struct DiffLayout {
     }
 
     package var validInlineIDs: Set<String> { projection.validInlineIDs }
+    package var unknownInlineIDs: Set<String> { projection.unknownInlineIDs }
     /// Items whose rows exist. A collapsed or missing file has none.
     package var placedInlineIDs: Set<String> { projection.placedInlineIDs }
 
@@ -626,6 +634,24 @@ package struct DiffLayout {
 
     package func hasInlineContent(file index: Int) -> Bool {
         projection.hasValidInlineContent(file: index)
+    }
+
+    private static func completeLineCounts(of file: DiffFile,
+                                           in document: DiffDocument) -> DiffLineCounts? {
+        let counts = DiffLineCounts(
+            old: file.completeLineCount(for: .old, in: document),
+            new: file.completeLineCount(for: .new, in: document))
+        return counts.old != nil || counts.new != nil ? counts : nil
+    }
+
+    private func inlineLineCounts(forFile index: Int) -> DiffLineCounts? {
+        guard let items = inlineItemsByFile[index], !items.isEmpty else { return nil }
+        let source = source(ofFile: index)
+        if let complete = Self.completeLineCounts(of: source.document.files[source.index],
+                                                 in: source.document) {
+            return complete
+        }
+        return contextLineCounts[index]
     }
 
     /// Replaces the host's items. Heights of items that are still present are
@@ -642,8 +668,19 @@ package struct DiffLayout {
         let ids = Set(items.map(\.id))
         inlineHeights = inlineHeights.filter { ids.contains($0.key) }
         inlineNaturalWidths = inlineNaturalWidths.filter { ids.contains($0.key) }
-        projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed,
-                                       expansions: expansions, inlineItems: items)
+        var rebuiltProjection = DiffRowProjection(document: document, mode: mode,
+                                                  collapsedFiles: collapsed, expansions: expansions,
+                                                  inlineItems: items)
+        for (index, computedDocument) in computed {
+            let complete = Self.completeLineCounts(of: computedDocument.files[0],
+                                                   in: computedDocument)
+            rebuiltProjection.replaceFile(at: index, with: computedDocument.files[0],
+                                          isCollapsed: collapsed.contains(index),
+                                          expansion: expansions[index],
+                                          lineCounts: complete ?? contextLineCounts[index],
+                                          inlineItems: byFile[index] ?? [])
+        }
+        projection = rebuiltProjection
         markLaneWidth = Self.markLaneWidth(marks, document: document, computed: computed,
                                            projection: projection, collapsed: collapsed,
                                            expansions: expansions, metrics: metrics)
@@ -679,28 +716,6 @@ package struct DiffLayout {
         }
         for file in files { heights.replaceFile(at: file, heights: heights(ofFile: file)) }
         return changed
-    }
-
-    /// Updates one item's measured size and rebuilds only its file's heights.
-    /// Returns true when the layout changed.
-    @discardableResult
-    package mutating func setInlineMetrics(id: String, height: CGFloat, naturalWidth: CGFloat) -> Bool {
-        let height = max(0, height)
-        let naturalWidth = max(0, naturalWidth)
-        var changed = false
-        if inlineHeights[id] != height {
-            inlineHeights[id] = height
-            changed = true
-        }
-        if inlineNaturalWidths[id] != naturalWidth {
-            inlineNaturalWidths[id] = naturalWidth
-            changed = true
-        }
-        guard changed else { return false }
-        if let file = inlineItemsByFile.first(where: { $0.value.contains { $0.id == id } })?.key {
-            heights.replaceFile(at: file, heights: heights(ofFile: file))
-        }
-        return true
     }
 
     private var inlineLayoutWidth: CGFloat {

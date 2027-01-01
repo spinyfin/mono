@@ -31,7 +31,7 @@ package final class DiffCanvasView: NSView {
     var goalX: CGFloat?
     var drag: DiffDrag?
     /// How much of the top of the view the sticky header hides.
-    var coveredHeight: CGFloat = 0
+    package var coveredHeight: CGFloat = 0
     var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
     var annotations = DiffAnnotationState()
     var annotationTracking: NSTrackingArea?

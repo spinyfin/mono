@@ -45,6 +45,20 @@ private struct StatefulReply: View {
 }
 
 @MainActor
+private final class FocusableControl: NSView {
+    override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+}
+
+private struct OldContents: DiffContentProvider {
+    let old: Data
+
+    func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
+        DiffFileContents(old: old)
+    }
+}
+
+@MainActor
 final class DiffInlineContentTests: XCTestCase {
     private let size = NSSize(width: 640, height: 400)
     private var windows: [NSWindow] = []
@@ -105,6 +119,26 @@ final class DiffInlineContentTests: XCTestCase {
                        width: CGFloat = 80, height: CGFloat = 20) -> DiffInlineContent {
         DiffInlineContent(id: id, address: address(line, side),
                           appKitView: FixedView(NSSize(width: width, height: height)))
+    }
+
+    private func fixed(_ id: String, file: DiffFileID, line: Int, side: DiffSide = .new,
+                       width: CGFloat = 80, height: CGFloat = 20) -> DiffInlineContent {
+        DiffInlineContent(id: id, address: DiffLineAddress(file: file, side: side, lineNumber: line),
+                          appKitView: FixedView(NSSize(width: width, height: height)))
+    }
+
+    private func keyEvent(_ characters: String, keyCode: UInt16,
+                          windowNumber: Int) -> NSEvent? {
+        NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: windowNumber, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: keyCode)
+    }
+
+    private func findField(_ view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField { return field }
+        return view.subviews.lazy.compactMap { self.findField($0) }.first
     }
 
     private func contentRow(_ view: DiffNSView, _ id: String) throws -> DiffRowPosition {
@@ -313,10 +347,13 @@ final class DiffInlineContentTests: XCTestCase {
         -two
         +2
         """
+        view.contents = OldContents(old: Data("one\ntwo\n".utf8))
         view.document = DiffDocument(patch: Data(changed.utf8))
         try await settle(view)
         for _ in 0..<100 where reported.isEmpty {
             try await Task.sleep(for: .milliseconds(5))
+            pump()
+            view.layoutSubtreeIfNeeded()
         }
         XCTAssertEqual(reported, ["gone"])
         XCTAssertTrue(view.canvas.inlineContentHost("gone") === goneHost)
@@ -361,19 +398,30 @@ final class DiffInlineContentTests: XCTestCase {
         let content = [DiffInlineContent(id: "reply", address: address(2)) { StatefulReply() }]
         let view = try await makeView(document, content: content)
         let host = try XCTUnwrap(view.canvas.inlineContentHost("reply"))
-        func findField(_ view: NSView) -> NSTextField? {
-            if let field = view as? NSTextField { return field }
-            return view.subviews.lazy.compactMap { findField($0) }.first
-        }
         let field = try XCTUnwrap(findField(host))
         XCTAssertEqual(field.stringValue, "draft")
         XCTAssertEqual(view.window?.makeFirstResponder(field), true)
 
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("!", replacementRange: NSRange(location: 5, length: 0))
+        editor.selectedRange = NSRange(location: 1, length: 3)
+        XCTAssertEqual(field.stringValue, "draft!")
+
+        view.wrapsLines = false
+        try await settle(view)
+        var updated = try XCTUnwrap(findField(try XCTUnwrap(view.canvas.inlineContentHost("reply"))))
+        XCTAssertEqual(updated.stringValue, "draft!")
+        var updatedEditor = try XCTUnwrap(updated.currentEditor() as? NSTextView)
+        XCTAssertEqual(updatedEditor.selectedRange, NSRange(location: 1, length: 3))
+        XCTAssertTrue(view.window?.firstResponder === updatedEditor)
+
         view.inlineContent = content
         try await settle(view)
-        let updated = try XCTUnwrap(findField(try XCTUnwrap(view.canvas.inlineContentHost("reply"))))
-        XCTAssertEqual(updated.stringValue, "draft")
-        XCTAssertTrue(view.window?.firstResponder === updated.currentEditor())
+        updated = try XCTUnwrap(findField(try XCTUnwrap(view.canvas.inlineContentHost("reply"))))
+        XCTAssertEqual(updated.stringValue, "draft!")
+        updatedEditor = try XCTUnwrap(updated.currentEditor() as? NSTextView)
+        XCTAssertEqual(updatedEditor.selectedRange, NSRange(location: 1, length: 3))
+        XCTAssertTrue(view.window?.firstResponder === updatedEditor)
     }
 
     func testTwoHundredItemsSurviveScrollingModeSwitchAndReplacement() async throws {
@@ -402,5 +450,303 @@ final class DiffInlineContentTests: XCTestCase {
         view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: count))
         try await settle(view)
         XCTAssertEqual(view.canvas.inlineContentHost("item-200")?.isHidden, false)
+    }
+
+    func testScrollAloneCreatesMeasuresAndPinsInlineContent() async throws {
+        let lines = (1...300).map { "line \($0) " + String(repeating: "x", count: 100) }
+        let long = DiffDocument(patch: Data(addedFile("many", lines: lines).utf8))
+        let id = try XCTUnwrap(long.files.first).id
+        let content = [
+            fixed("off", file: id, line: 250, width: 30, height: 30),
+            fixed("returning", file: id, line: 2, height: 20),
+        ]
+        let view = try await makeView(long, content: content)
+        view.wrapsLines = false
+        view.widen(to: 2_000)
+        try await settle(view)
+        XCTAssertNil(view.canvas.inlineContentHost("off"))
+
+        let target = DiffLineAddress(file: id, side: .new, lineNumber: 250)
+        view.scroll(to: target)
+        view.layoutSubtreeIfNeeded()
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("off") as? DiffInlineContentHostView)
+        XCTAssertFalse(host.isHidden)
+        XCTAssertEqual(host.frame.height, 30, accuracy: 0.5)
+
+        view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: 1))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(host.isHidden)
+
+        view.scroll(to: target)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(host.isHidden)
+        XCTAssertEqual(host.frame.height, 30, accuracy: 0.5)
+
+        view.scroll(by: CGPoint(x: 150, y: 0))
+        view.layoutSubtreeIfNeeded()
+        let visible = view.scrollView.documentVisibleRect
+        XCTAssertGreaterThan(visible.minX, 0)
+        let expected = try XCTUnwrap(view.model?.inlinePlacement(for: "off", visible: visible)?.frame)
+        XCTAssertEqual(host.frame.minX, expected.minX, accuracy: 0.5)
+    }
+
+    func testFocusedFieldStaysPutWhenAnEarlierLineGrows() async throws {
+        let stream = StreamingModel()
+        let lines = (1...300).map { "line \($0)" }
+        let long = DiffDocument(patch: Data(addedFile("long", lines: lines).utf8))
+        let id = try XCTUnwrap(long.files.first).id
+        let field = NSTextField(string: "draft")
+        let content = [
+            DiffInlineContent(id: "stream", address: DiffLineAddress(
+                file: id, side: .new, lineNumber: 18)) { StreamingContent(model: stream) },
+            DiffInlineContent(id: "field", address: DiffLineAddress(
+                file: id, side: .new, lineNumber: 20), appKitView: field),
+        ]
+        let view = try await makeView(long, content: content)
+        view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: 15))
+        try await settle(view)
+        XCTAssertEqual(view.window?.makeFirstResponder(field), true)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("field"))
+        let before = host.frame.minY - view.scrollView.contentView.bounds.minY
+
+        stream.lines = (1...25).map { "streamed line \($0) with more text" }
+        try await settle(view)
+        let after = host.frame.minY - view.scrollView.contentView.bounds.minY
+        XCTAssertEqual(after, before, accuracy: 0.5)
+    }
+
+    func testFocusedFieldStaysPutWhenAnEarlierItemOnItsLineGrows() async throws {
+        let stream = StreamingModel()
+        let lines = (1...300).map { "line \($0)" }
+        let long = DiffDocument(patch: Data(addedFile("long", lines: lines).utf8))
+        let id = try XCTUnwrap(long.files.first).id
+        let field = NSTextField(string: "draft")
+        let address = DiffLineAddress(file: id, side: .new, lineNumber: 20)
+        let content = [
+            DiffInlineContent(id: "stream", address: address) { StreamingContent(model: stream) },
+            DiffInlineContent(id: "field", address: address, appKitView: field),
+        ]
+        let view = try await makeView(long, content: content)
+        view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: 18))
+        try await settle(view)
+        XCTAssertEqual(view.window?.makeFirstResponder(field), true)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("field"))
+        let before = host.frame.minY - view.scrollView.contentView.bounds.minY
+
+        stream.lines = (1...25).map { "streamed line \($0) with more text" }
+        try await settle(view)
+        let after = host.frame.minY - view.scrollView.contentView.bounds.minY
+        XCTAssertEqual(after, before, accuracy: 0.5)
+    }
+
+    func testSecondStackedItemAtTheTopStaysPutWhenTheFirstGrows() async throws {
+        let stream = StreamingModel()
+        let lines = (1...300).map { "line \($0)" }
+        let long = DiffDocument(patch: Data(addedFile("long", lines: lines).utf8))
+        let id = try XCTUnwrap(long.files.first).id
+        let address = DiffLineAddress(file: id, side: .new, lineNumber: 100)
+        let content = [
+            DiffInlineContent(id: "stream", address: address) { StreamingContent(model: stream) },
+            fixed("second", file: id, line: 100, height: 20),
+        ]
+        let view = try await makeView(long, content: content)
+        view.scroll(to: address)
+        try await settle(view)
+
+        let row = try contentRow(view, "second")
+        let placements = try XCTUnwrap(view.model?.inlinePlacements(
+            at: row, visible: view.scrollView.documentVisibleRect))
+        let second = try XCTUnwrap(placements.first { $0.id == "second" })
+        view.scrollClip(toY: view.clamped(second.frame.minY - view.canvas.coveredHeight))
+        try await settle(view)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("second"))
+        let before = host.frame.minY - view.scrollView.contentView.bounds.minY
+
+        stream.lines = (1...25).map { "streamed line \($0) with more text" }
+        try await settle(view)
+        let after = host.frame.minY - view.scrollView.contentView.bounds.minY
+        XCTAssertEqual(after, before, accuracy: 0.5)
+    }
+
+    func testUnloadedHiddenLineIsNotReportedGoneAfterReplacement() async throws {
+        let hiddenPatch = """
+        diff --git a/f.swift b/f.swift
+        --- a/f.swift
+        +++ b/f.swift
+        @@ -1,2 +1,2 @@
+         one
+        -two
+        +2
+        """
+        let initial = DiffDocument(patch: Data(hiddenPatch.utf8))
+        var reported: [String] = []
+        let view = try await makeView(initial, content: [
+            fixed("hidden", 5, height: 20), fixed("gone", 99, height: 20),
+        ])
+        view.onInlineContentMissing = { reported = $0 }
+        XCTAssertEqual(view.model?.unknownInlineIDs, ["hidden", "gone"])
+
+        view.document = DiffDocument(patch: Data(hiddenPatch.utf8))
+        try await settle(view)
+        XCTAssertEqual(reported, [])
+        XCTAssertEqual(view.model?.unknownInlineIDs, ["hidden", "gone"])
+
+        view.contents = OldContents(old: Data("one\ntwo\nthree\nfour\nfive\nsix\n".utf8))
+        view.document = DiffDocument(patch: Data(hiddenPatch.utf8))
+        for _ in 0..<400 where view.model?.validInlineIDs.contains("hidden") != true {
+            try await Task.sleep(for: .milliseconds(5))
+            pump()
+            view.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(reported, ["gone"])
+        XCTAssertTrue(view.model?.validInlineIDs.contains("hidden") == true)
+        XCTAssertFalse(view.model?.unknownInlineIDs.contains("hidden") == true)
+    }
+
+    func testCollapsedFileDropsLineLookupsAndKeepsKeyboardNavigationSafe() async throws {
+        let view = try await makeView(document, content: [fixed("a", 2, height: 20)])
+        view.linePickingEnabled = true
+        let line = address(2)
+        view.scroll(to: line)
+        try await settle(view)
+        XCTAssertNotNil(view.model?.position(of: line))
+
+        view.setCollapsed(true, file: file)
+        try await settle(view)
+        XCTAssertNil(view.model?.position(of: line))
+
+        let event = try XCTUnwrap(keyEvent("j", keyCode: 38,
+                                           windowNumber: view.window?.windowNumber ?? 0))
+        view.keyDown(with: event)
+        XCTAssertNil(view.model?.position(of: line))
+    }
+
+    func testChangingInlineItemsKeepsComputedDiffs() {
+        let original = DiffDocument(files: [
+            DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+                          source: .unavailable(message: "No patch", canCompute: true)),
+            DiffFileInput(oldPath: "b.swift", newPath: "b.swift", status: .modified,
+                          source: .patch(modifiedFile("b.swift", old: "one", new: "two"))),
+        ])
+        let computedDocument = diffDocument(modifiedFile("a.swift", old: "one", new: "2"))
+        let computed = computedDocument.files[0]
+        let aAddress = DiffLineAddress(file: computed.id, side: .new, lineNumber: 1)
+        let bAddress = DiffLineAddress(file: original.files[1].id, side: .new, lineNumber: 1)
+        let aItem = DiffInlineItem(id: "a", address: aAddress)
+        let bItem = DiffInlineItem(id: "b", address: bAddress)
+        var layout = DiffLayout(document: original, metrics: DiffMetrics(fontSize: 12),
+                                inlineItems: [aItem, bItem])
+        layout.replaceFile(at: 0, with: computedDocument)
+        let computedRows = layout.rowCount(inFile: 0)
+        XCTAssertGreaterThan(computedRows, 1)
+
+        func checkComputedRowsSurvived() {
+            XCTAssertGreaterThanOrEqual(layout.rowCount(inFile: 0), computedRows - 1)
+            for row in 0..<layout.rowCount(inFile: 0) {
+                if case .notice = layout[DiffRowPosition(file: 0, row: row)] {
+                    XCTFail("computed file fell back to its notice row")
+                }
+            }
+            let position = layout.position(of: aAddress)
+            XCTAssertNotNil(position)
+            if let position {
+                guard case .lines = layout[position] else {
+                    return XCTFail("computed file fell back to its notice row")
+                }
+            }
+        }
+
+        layout.setInlineItems([aItem])
+        checkComputedRowsSurvived()
+        layout.setInlineItems([bItem])
+        checkComputedRowsSurvived()
+        layout.setInlineItems([aItem, bItem])
+        checkComputedRowsSurvived()
+    }
+
+    func testLongWrappingSwiftUITextStaysUnderItsSide() async throws {
+        let words = String(repeating: "wrapping words in a comment ", count: 20)
+        let view = try await makeView(document, mode: .sideBySide, content: [
+            DiffInlineContent(id: "wrap", address: address(2, .new)) { Text(words) },
+            fixed("old", 2, side: .old, width: 20, height: 10),
+        ])
+        try await settle(view)
+        let row = try contentRow(view, "wrap")
+        let visible = view.scrollView.documentVisibleRect
+        let placements = try XCTUnwrap(view.model?.inlinePlacements(at: row, visible: visible))
+        let wrap = try XCTUnwrap(placements.first { $0.id == "wrap" })
+        XCTAssertGreaterThan(wrap.frame.minX, visible.midX)
+        XCTAssertLessThan(wrap.frame.width, visible.width / 2)
+    }
+
+    func testEscapeForAnotherWindowIsNotConsumed() async throws {
+        let field = NSTextField(string: "draft")
+        let view = try await makeView(document, content: [
+            DiffInlineContent(id: "field", address: address(2), appKitView: field),
+        ])
+        XCTAssertEqual(view.window?.makeFirstResponder(field), true)
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
+                             styleMask: [.borderless], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        let otherEvent = try XCTUnwrap(keyEvent("\u{1b}", keyCode: 53,
+                                                windowNumber: other.windowNumber))
+        XCTAssertFalse(view.shouldConsumeInlineEscape(otherEvent))
+        let ownEvent = try XCTUnwrap(keyEvent("\u{1b}", keyCode: 53,
+                                              windowNumber: view.window?.windowNumber ?? 0))
+        XCTAssertTrue(view.shouldConsumeInlineEscape(ownEvent))
+    }
+
+    func testEscapePassesThroughWhileComposingText() async throws {
+        let textView = NSTextView()
+        let view = try await makeView(document, content: [
+            DiffInlineContent(id: "text", address: address(2), appKitView: textView),
+        ])
+        XCTAssertEqual(view.window?.makeFirstResponder(textView), true)
+        textView.setMarkedText("composing", selectedRange: NSRange(location: 0, length: 9),
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(textView.hasMarkedText())
+        let event = try XCTUnwrap(keyEvent("\u{1b}", keyCode: 53,
+                                           windowNumber: view.window?.windowNumber ?? 0))
+        XCTAssertFalse(view.shouldConsumeInlineEscape(event))
+    }
+
+    func testKeysFromFocusedInlineControlDoNotRunDiffCommands() async throws {
+        let control = FocusableControl()
+        control.frame = NSRect(x: 0, y: 0, width: 40, height: 20)
+        let view = try await makeView(document, content: [
+            DiffInlineContent(id: "control", address: address(2), appKitView: control),
+        ])
+        view.linePickingEnabled = true
+        let current = address(2)
+        view.lineCursor = current
+        XCTAssertEqual(view.window?.makeFirstResponder(control), true)
+        XCTAssertTrue(view.inlineContentHasFocus)
+        let event = try XCTUnwrap(keyEvent("j", keyCode: 38,
+                                           windowNumber: view.window?.windowNumber ?? 0))
+        view.keyDown(with: event)
+        XCTAssertEqual(view.lineCursor, current)
+    }
+
+    func testUnchangedOffscreenContentIsNotRemeasured() async throws {
+        let lines = (1...300).map { "line \($0)" }
+        let long = DiffDocument(patch: Data(addedFile("long", lines: lines).utf8))
+        let id = try XCTUnwrap(long.files.first).id
+        let view = try await makeView(long, content: [
+            fixed("off", file: id, line: 250, height: 20),
+        ])
+        view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: 250))
+        try await settle(view)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("off") as? DiffInlineContentHostView)
+
+        view.scroll(to: DiffLineAddress(file: id, side: .new, lineNumber: 1))
+        try await settle(view)
+        XCTAssertTrue(host.isHidden)
+        let count = host.measureCount
+
+        for _ in 0..<3 {
+            view.canvas.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(host.measureCount, count)
     }
 }

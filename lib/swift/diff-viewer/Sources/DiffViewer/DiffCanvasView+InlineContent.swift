@@ -99,11 +99,10 @@ extension DiffCanvasView {
             guard !placedNow.contains(id) else { continue }
             guard let placement = layoutModel.inlinePlacement(for: id, visible: visible) else { continue }
             let focused = hasFocus(host)
-            if host.needsRemeasure || host.isHidden || host.lastMeasuredWidth != placement.frame.width {
+            if host.needsRemeasure || host.lastMeasuredWidth != placement.frame.width {
                 // Already created: keep its measured height current even while
                 // it is outside the overscan, so a streamed answer does not
                 // wait for the reader to scroll back before the scroll
-                // geometry is right. Unchanged content is not re-laid-out.
                 if let update = measure(host, for: placement) { measured.append(update) }
             } else {
                 var frame = placement.frame
@@ -114,8 +113,15 @@ extension DiffCanvasView {
             // loop. A view being typed in is kept, wherever it has scrolled.
             host.isHidden = !focused
         }
-        if !measured.isEmpty { onInlineMeasurements?(measured) }
-        inlineLayoutPending = false
+        if !measured.isEmpty {
+            onInlineMeasurements?(measured)
+            inlineLayoutPending = true
+            DispatchQueue.main.async { [weak self] in
+                self?.needsLayout = true
+            }
+        } else {
+            inlineLayoutPending = false
+        }
     }
 
     package override func layout() {

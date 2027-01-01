@@ -72,12 +72,8 @@ struct DiffInlineRoot: View {
     let content: AnyView
 
     var body: some View {
-        if let width = model.width {
-            VStack(alignment: .leading, spacing: 0) { content }
-                .frame(width: width, alignment: .topLeading)
-        } else {
-            VStack(alignment: .leading, spacing: 0) { content }
-        }
+        VStack(alignment: .leading, spacing: 0) { content }
+            .frame(width: model.width, alignment: .topLeading)
     }
 }
 
@@ -110,11 +106,10 @@ private struct FocusSnapshot {
     let selectedRange: NSRange?
 }
 
-/// An `NSView` the canvas can move and resize. It owns the host's view, asks
-/// it for its natural width once, and reports the height it uses at the width
-/// the layout gives it.
+/// An `NSView` the canvas can move and resize. It owns the host's view, measures
+/// it at the width the layout gives it, and reports the height it uses.
 @MainActor
-final class DiffInlineContentHostView: NSView {
+package final class DiffInlineContentHostView: NSView {
     let id: String
     private(set) var contentView: NSView
     private var hosting: DiffInlineHostingView?
@@ -127,6 +122,7 @@ final class DiffInlineContentHostView: NSView {
     private(set) var needsRemeasure = true
     /// The width used by the last measurement, if any.
     private(set) var lastMeasuredWidth: CGFloat?
+    package private(set) var measureCount = 0
     /// Invalidates a focus restore when another update has started.
     private var focusRestoreGeneration = 0
 
@@ -201,22 +197,23 @@ final class DiffInlineContentHostView: NSView {
         onNeedsLayout?()
     }
 
-    /// Measures at `width`. The returned width is what the content wants
-    /// without a constraint, used to decide whether it should span columns.
+    /// Measures at `width`. The returned width is what the content measures
+    /// there, used to decide whether AppKit content should span columns.
     func measure(width: CGFloat) -> (height: CGFloat, naturalWidth: CGFloat) {
         isMeasuring = true
         hosting?.isMeasuring = true
+        measureCount += 1
         defer {
             hosting?.isMeasuring = false
             isMeasuring = false
         }
         let width = max(0, width)
+        if let widthModel, widthModel.width != width { widthModel.width = width }
+        if contentView.frame.width != width { contentView.frame.size.width = width }
         if naturalWidthDirty {
             naturalWidth = measuredNaturalWidth()
             naturalWidthDirty = false
         }
-        if let widthModel { widthModel.width = width }
-        if contentView.frame.width != width { contentView.frame.size.width = width }
         layoutSubtreeIfNeeded()
         let height = max(0, currentHeight())
         lastObservedHeight = height
@@ -226,8 +223,7 @@ final class DiffInlineContentHostView: NSView {
     }
 
     private func measuredNaturalWidth() -> CGFloat {
-        if let hosting, let widthModel {
-            widthModel.width = nil
+        if let hosting {
             hosting.layoutSubtreeIfNeeded()
             let width = hosting.intrinsicContentSize.width
             let fitting = hosting.fittingSize.width
@@ -314,7 +310,7 @@ final class DiffInlineContentHostView: NSView {
         onNeedsLayout?()
     }
 
-    override func layout() {
+    package override func layout() {
         super.layout()
         var frame = contentView.frame
         frame.origin = .zero

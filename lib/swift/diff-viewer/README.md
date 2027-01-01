@@ -162,10 +162,10 @@ DiffView(document: document, inlineContent: [content])
 - Content appears directly below its line, in host order when several items share a line. A range uses its last line. No row index is exposed.
 - The viewer measures the content at the width of its column. Height follows the content as it changes, including typing and streaming answers. Only that file's heights are rebuilt, and the line at the top of the view stays at the same position. When the content itself is at the top, its own top stays put.
 - Content hosted by id is kept, so scrolling, unified/side-by-side switches, expansion and replacement documents preserve its focus, text, cursor and selection. Content that has not been reached yet is created lazily; once created it stays available even far off screen.
-- Side by side, content sits under its side and the row takes the taller side. Content whose natural width exceeds its code column makes the whole row span both columns, so it never overlaps the other side.
+- Side by side, content sits under its side and the row takes the taller side. Content is measured at its column width, not by its unconstrained ideal width: AppKit content that still needs more than that column makes the whole row span both columns, so it never overlaps the other side, while wrapping text stays under its side.
 - While hosted content has focus, keys go to it. Escape returns focus to the diff. VoiceOver reads the content immediately after its line. Selecting and copying code skips it.
 - Collapsing a file hides its content; the file header shows a small bubble when it has any. `DiffLayout.hasInlineContent(file:)` and the spoken header expose the same state.
-- A new document keeps content whose line still exists. `onInlineContentMissing` reports the identifiers whose line is gone; their content is hidden, never moved to a guessed line. Remove those identifiers from `inlineContent` to release their views.
+- A new document keeps content whose line still exists. `onInlineContentMissing` reports the identifiers whose line is known to be gone; their content is hidden, never moved to a guessed line. Remove those identifiers from `inlineContent` to release their views. A line outside the patch's hunks is unknown until its file's contents have arrived: while the viewer has no contents for that file, the item stays unknown and is not reported missing. Once contents arrive, the item is reported only if they show the line is absent.
 
 With no inline content, no rows are inserted and layout, drawing and memory are unchanged.
 

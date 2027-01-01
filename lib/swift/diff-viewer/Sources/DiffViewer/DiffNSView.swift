@@ -153,7 +153,7 @@ public final class DiffNSView: NSView {
     /// The hunk last gone to, while the view stays where that put it.
     package var hunkCursor: (row: DiffRowPosition, offset: CGFloat)?
     package var markCursor: (address: DiffLineAddress, offset: CGFloat)?
-    var lineCursor: DiffLineAddress? {
+    package var lineCursor: DiffLineAddress? {
         didSet { canvas.lineCursor = lineCursor }
     }
     private var isCommittingPick = false
@@ -518,7 +518,7 @@ public final class DiffNSView: NSView {
         }
     }
 
-    func widen(to width: CGFloat) {
+    package func widen(to width: CGFloat) {
         guard width > textWidth else { return }
         textWidth = width
         updateGeometry()
@@ -681,12 +681,16 @@ public final class DiffNSView: NSView {
 
     @objc private func clipDidChange() {
         let bounds = scrollView.contentView.bounds
+        let movedOrResized = bounds != lastClipBounds
         if bounds.size != lastClipBounds.size {
             canvas.dismissAnnotations(.geometryChanged)
         } else if bounds.origin != lastClipBounds.origin {
             canvas.dismissAnnotations(.scrolled)
         }
         lastClipBounds = bounds
+        if movedOrResized, model?.inlineItems.isEmpty == false || !canvas.inlineViews.isEmpty {
+            canvas.needsLayout = true
+        }
         // Scroll bars that take space resize the clip view as they come and go.
         if canvas.frame.size != canvasSize { updateGeometry() }
         if let model, !model.staleWrappingFiles.isEmpty {
@@ -707,11 +711,11 @@ public final class DiffNSView: NSView {
         NSAccessibility.post(element: canvas, notification: .layoutChanged)
     }
 
-    func clamped(_ y: CGFloat) -> CGFloat {
+    package func clamped(_ y: CGFloat) -> CGFloat {
         min(max(0, y), max(0, canvas.frame.height - scrollView.contentView.bounds.height))
     }
 
-    func scrollClip(toY y: CGFloat) {
+    package func scrollClip(toY y: CGFloat) {
         let clip = scrollView.contentView
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         scrollView.reflectScrolledClipView(clip)
@@ -1010,6 +1014,7 @@ public final class DiffNSView: NSView {
             modeAnchor?.offset += delta
         }
         stickyHeader.needsDisplay = true
+        scheduleInlineMissingReport()
     }
 
     /// Records wrap offsets for `file` without rebuilding heights, dropping

@@ -5,6 +5,26 @@ import Dispatch
 
 public enum DiffMode: Sendable, Hashable { case unified, sideBySide }
 
+package enum DiffLineExistence: Sendable, Equatable {
+    case present
+    case absent
+    case unknown
+}
+
+package struct DiffLineCounts: Sendable, Equatable {
+    package let old: Int?
+    package let new: Int?
+
+    package init(old: Int?, new: Int?) {
+        self.old = old
+        self.new = new
+    }
+
+    package func count(for side: DiffSide) -> Int? {
+        side == .old ? old : new
+    }
+}
+
 /// Host content shown below the line it is addressed to. In side-by-side the
 /// row knows both sides, so each item can sit under its own column.
 package struct DiffInlineRow: Sendable, Equatable {
@@ -59,6 +79,7 @@ package struct DiffFileRows: Sendable {
     /// Addresses in this file, including a collapsed one, that can hold
     /// content. Used to tell a missing line from content merely hidden.
     package let validInlineIDs: Set<String>
+    package let unknownInlineIDs: Set<String>
     /// Row of each placed content item, after insertion.
     package let inlineRows: [String: Int]
     private let hunks: [HunkRows]
@@ -75,6 +96,7 @@ package struct DiffFileRows: Sendable {
 
     package init(file: DiffFile, mode: DiffMode, isCollapsed: Bool = false,
                  expansion: DiffFileExpansion? = nil,
+                 lineCounts: DiffLineCounts? = nil,
                  inlineItems: [DiffInlineItem] = []) {
         id = file.id
         var rows: [DiffRow] = [.fileHeader]
@@ -163,6 +185,7 @@ package struct DiffFileRows: Sendable {
         }
 
         var validInlineIDs: Set<String> = []
+        var unknownInlineIDs: Set<String> = []
         var byRow: [Int: [DiffInlineItem]] = [:]
         if !inlineItems.isEmpty {
             for item in inlineItems {
@@ -170,10 +193,16 @@ package struct DiffFileRows: Sendable {
                                       hunks: hunks, extraOld: extraOld, extraNew: extraNew) {
                     validInlineIDs.insert(item.id)
                     byRow[row, default: []].append(item)
-                } else if Self.lineExists(item.address, in: expansion) {
-                    // The line is in hidden context: it exists, but has no row
-                    // until the host reveals it.
-                    validInlineIDs.insert(item.id)
+                } else {
+                    switch Self.lineExistence(item.address, in: expansion, file: file,
+                                              lineCounts: lineCounts) {
+                    case .present:
+                        validInlineIDs.insert(item.id)
+                    case .absent:
+                        break
+                    case .unknown:
+                        unknownInlineIDs.insert(item.id)
+                    }
                 }
             }
         }
@@ -199,20 +228,27 @@ package struct DiffFileRows: Sendable {
         }
         self.rows = rows
         self.validInlineIDs = validInlineIDs
+        self.unknownInlineIDs = unknownInlineIDs
         self.inlineRows = inlineRows
-        self.hunks = hunks
-        self.extraOld = extraOld
-        self.extraNew = extraNew
+        self.hunks = isCollapsed ? [] : hunks
+        self.extraOld = isCollapsed ? [] : extraOld
+        self.extraNew = isCollapsed ? [] : extraNew
     }
 
-    /// Whether `address` names a line of a file whose hidden context is
-    /// loaded, even if that line is not currently revealed.
-    private static func lineExists(_ address: DiffLineAddress, in expansion: DiffFileExpansion?) -> Bool {
-        guard let contents = expansion?.contents, address.lineNumber > 0 else {
-            return false
+    private static func lineExistence(_ address: DiffLineAddress,
+                                      in expansion: DiffFileExpansion?,
+                                      file: DiffFile,
+                                      lineCounts: DiffLineCounts?) -> DiffLineExistence {
+        if let contents = expansion?.contents {
+            guard address.lineNumber > 0 else { return .absent }
+            let count = address.side == .old ? contents.oldLineCount : contents.newLineCount
+            return address.lineNumber <= count ? .present : .absent
         }
-        let count = address.side == .old ? contents.oldLineCount : contents.newLineCount
-        return address.lineNumber <= count
+        if let count = lineCounts?.count(for: address.side) {
+            guard address.lineNumber > 0 else { return .absent }
+            return address.lineNumber <= count ? .present : .absent
+        }
+        return file.canRevealHiddenContext ? .unknown : .absent
     }
 
     /// Nil when no visible row shows that line.
@@ -285,8 +321,10 @@ package struct DiffRowProjection: Sendable {
     private let fileIndices: [DiffFileID: [Int]]
     /// Items whose addressed line exists, even in a collapsed file.
     package private(set) var validInlineIDs: Set<String>
+    package private(set) var unknownInlineIDs: Set<String>
     /// Where each placed item's row is, after insertion.
     private var inlinePositions: [String: DiffRowPosition]
+    private var lineCounts: [Int: DiffLineCounts]
 
     package init(document: DiffDocument, mode: DiffMode, collapsedFiles: Set<Int> = [],
                  expansions: [Int: DiffFileExpansion] = [:],
@@ -299,10 +337,20 @@ package struct DiffRowProjection: Sendable {
                 itemsByFile[file, default: []].append(item)
             }
         }
+        var knownCounts: [Int: DiffLineCounts] = [:]
+        for file in itemsByFile.keys {
+            let candidate = document.files[file]
+            let counts = DiffLineCounts(
+                old: candidate.completeLineCount(for: .old, in: document),
+                new: candidate.completeLineCount(for: .new, in: document))
+            if counts.old != nil || counts.new != nil { knownCounts[file] = counts }
+        }
+        lineCounts = knownCounts
         files = Self.rows(of: document.files, mode: mode, collapsedFiles: collapsedFiles,
-                          expansions: expansions, inlineItems: itemsByFile)
+                          expansions: expansions, inlineItems: itemsByFile, lineCounts: knownCounts)
         self.fileIndices = fileIndices
         validInlineIDs = Set(files.flatMap(\.validInlineIDs))
+        unknownInlineIDs = Set(files.flatMap(\.unknownInlineIDs))
         inlinePositions = Self.inlinePositions(files)
     }
 
@@ -310,14 +358,16 @@ package struct DiffRowProjection: Sendable {
     /// caller is usually the main thread, waiting to draw the first frame.
     private static func rows(of files: [DiffFile], mode: DiffMode, collapsedFiles: Set<Int>,
                              expansions: [Int: DiffFileExpansion],
-                             inlineItems: [Int: [DiffInlineItem]]) -> [DiffFileRows] {
+                             inlineItems: [Int: [DiffInlineItem]],
+                             lineCounts: [Int: DiffLineCounts]) -> [DiffFileRows] {
         [DiffFileRows](unsafeUninitializedCapacity: files.count) { buffer, count in
             // Each iteration initialises its own element.
             nonisolated(unsafe) let elements = buffer
             DispatchQueue.concurrentPerform(iterations: files.count) { index in
                 elements.initializeElement(at: index, to: DiffFileRows(
                     file: files[index], mode: mode, isCollapsed: collapsedFiles.contains(index),
-                    expansion: expansions[index], inlineItems: inlineItems[index] ?? []))
+                    expansion: expansions[index], lineCounts: lineCounts[index],
+                    inlineItems: inlineItems[index] ?? []))
             }
             count = files.count
         }
@@ -335,11 +385,15 @@ package struct DiffRowProjection: Sendable {
     /// for the same paths.
     package mutating func replaceFile(at index: Int, with file: DiffFile, isCollapsed: Bool = false,
                                       expansion: DiffFileExpansion? = nil,
+                                      lineCounts: DiffLineCounts? = nil,
                                       inlineItems: [DiffInlineItem] = []) {
         precondition(file.id == files[index].id, "A replacement must keep the file's identity")
+        self.lineCounts[index] = lineCounts
         files[index] = DiffFileRows(file: file, mode: mode, isCollapsed: isCollapsed,
-                                    expansion: expansion, inlineItems: inlineItems)
+                                    expansion: expansion, lineCounts: lineCounts,
+                                    inlineItems: inlineItems)
         validInlineIDs = Set(files.flatMap(\.validInlineIDs))
+        unknownInlineIDs = Set(files.flatMap(\.unknownInlineIDs))
         inlinePositions = Self.inlinePositions(files)
     }
 
