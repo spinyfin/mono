@@ -3,11 +3,6 @@ use crate::*;
 #[path = "head_reconciliation.rs"]
 mod head_reconciliation;
 
-enum SkipRecording<'a> {
-    Legacy,
-    Settled(Option<&'a str>),
-}
-
 /// The reviewer completed and produced qualifying findings — a revision was
 /// warranted per the severity gate, and (barring a later
 /// `revision_creation_failed` amendment) one was created.
@@ -427,33 +422,14 @@ impl WorkDb {
         Ok(id)
     }
 
-    /// Record a per-head skip verdict (`skipped_noop` or `skipped_cycle_cap`)
-    /// on `cycle_root_id` without modifying `last_reviewed_sha` or
-    /// `review_cycle`. Falls back to `cycle_root_id`'s stored `pr_head_sha`
-    /// when the caller had no `head_sha`, and is idempotent per
-    /// `(execution_id, work_item_id, head_sha, gate_outcome)`.
-    pub fn record_skip_review_verdict(
-        &self,
-        execution_id: &str,
-        cycle_root_id: &str,
-        head_sha: Option<&str>,
-        gate_outcome: &'static str,
-    ) -> Result<()> {
-        self.record_review_skip(
-            execution_id,
-            cycle_root_id,
-            head_sha,
-            gate_outcome,
-            SkipRecording::Legacy,
-            None,
-        )
-    }
-
     /// Settle a completion's skip and its superseded admission request in one
     /// transaction. Callers may supply a baseline only after verifying that
     /// the authored diff is unchanged; its clean verdict is checked here.
     /// Size-gate evidence is saved in the same transaction, independently of
-    /// standing merge requests and their approval gates.
+    /// standing merge requests and their approval gates. Falls back to
+    /// `cycle_root_id`'s stored `pr_head_sha` when the caller had no
+    /// `head_sha`, and is idempotent per
+    /// `(execution_id, work_item_id, head_sha, gate_outcome)`.
     pub fn record_settled_review_skip(
         &self,
         execution_id: &str,
@@ -463,36 +439,11 @@ impl WorkDb {
         clean_baseline: Option<&str>,
         skip_reason: Option<&str>,
     ) -> Result<()> {
-        self.record_review_skip(
-            execution_id,
-            cycle_root_id,
-            head_sha,
-            gate_outcome,
-            SkipRecording::Settled(clean_baseline),
-            skip_reason,
-        )
-    }
-
-    /// Size-gate evidence for a skipped head, absent for verdicts from older engines.
-    pub fn review_skip_reason(&self, work_item_id: &str, head: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        crate::review_skip_policy::reason_at_head(&conn, work_item_id, head)
-    }
-
-    fn record_review_skip(
-        &self,
-        execution_id: &str,
-        cycle_root_id: &str,
-        head_sha: Option<&str>,
-        gate_outcome: &'static str,
-        recording: SkipRecording<'_>,
-        skip_reason: Option<&str>,
-    ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut gate_outcome = gate_outcome;
         if gate_outcome == REVIEW_GATE_OUTCOME_SKIPPED_NOOP
-            && let SkipRecording::Settled(Some(baseline)) = recording
+            && let Some(baseline) = clean_baseline
             && matches!(
                 crate::review_badge::gate_outcome_at_head(&tx, cycle_root_id, baseline)?.as_deref(),
                 Some(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN | REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN)
@@ -550,9 +501,7 @@ impl WorkDb {
                 ],
             )?;
         }
-        if matches!(recording, SkipRecording::Settled(_))
-            && let Some(head) = resolved_head.as_deref()
-        {
+        if let Some(head) = resolved_head.as_deref() {
             crate::review_batches::resolve_admission_deferred_attention_for_cycle_in_tx(&tx, cycle_root_id, head)?;
         }
         let mut pending = PendingEvents::new();
@@ -565,6 +514,12 @@ impl WorkDb {
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
+    }
+
+    /// Size-gate evidence for a skipped head, absent for verdicts from older engines.
+    pub fn review_skip_reason(&self, work_item_id: &str, head: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        crate::review_skip_policy::reason_at_head(&conn, work_item_id, head)
     }
 
     /// Record that the revision a verdict predicted (`gate_outcome =
