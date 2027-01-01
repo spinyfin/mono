@@ -16,17 +16,25 @@ fn seed_execution(db: &WorkDb, id: &str, driver: &str, status: &str, started: i6
 
 async fn reply(state: &Arc<TestServices>, request: FrontendRequest) -> FrontendEvent {
     let sink = make_session_sink();
-    handle(
-        Dispatch::builder()
-            .services(state.clone())
-            .work_db(state.work_db.clone())
-            .sink(sink.clone())
-            .session_id("route-session")
-            .request_id("route-request")
-            .build(),
-        request,
-    )
-    .await;
+    let ctx = Dispatch::builder()
+        .services(state.clone())
+        .work_db(state.work_db.clone())
+        .sink(sink.clone())
+        .session_id("route-session")
+        .request_id("route-request")
+        .build();
+    match request {
+        r @ FrontendRequest::GetExecutionRouteDecisions { .. } => {
+            boss_rpc_handler_context::respond(ctx, r.try_into().unwrap(), execution_decisions).await;
+        }
+        r @ FrontendRequest::GetRouterState => {
+            boss_rpc_handler_context::respond(ctx, r.try_into().unwrap(), router_state).await;
+        }
+        r @ FrontendRequest::ListRouteDecisions { .. } => {
+            boss_rpc_handler_context::respond(ctx, r.try_into().unwrap(), list_decisions).await;
+        }
+        _ => unreachable!("routing tests only send routing requests"),
+    }
     sink.close();
     let envelope = sink.next().await.expect("one response");
     assert_eq!(envelope.request_id.as_deref(), Some("route-request"));
