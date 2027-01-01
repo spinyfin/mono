@@ -507,6 +507,25 @@ fn warm_board_refreshes_when_a_driver_waits_and_then_moves() {
 fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let db = database();
     let batch = batch(&db);
+    // Model a persisted batch with a third leaf; new batches use two leaves.
+    let remaining = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(&batch.cycle_root_id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_batch_members
+             (id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id)
+             VALUES ('remaining-leaf',?1,1,'1','medium','claude','test-model','claude_reviewer','pending','1',?2)",
+            params![batch.id, remaining.id],
+        )
+        .unwrap();
     report(&db, &batch, serde_json::json!([]));
     // Keep Claude available so cancellation cannot finish the batch yet.
     hold(&db, "agy", Some(4 * 86400));
@@ -524,6 +543,7 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
         ReviewBatchStatus::Collecting
     );
     hold(&db, "claude", Some(4 * 86400));
+    hold(&db, "codex", Some(4 * 86400));
     let mut conn = db.connect().unwrap();
     let tx = conn.transaction().unwrap();
     let mut pending = crate::PendingEvents::new();
@@ -534,6 +554,7 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
             if Some(execution_id) == before.execution_id.as_ref()
     )));
     tx.commit().unwrap();
+    drop(conn);
     let after = agy_slot(&db, &batch);
     assert_eq!(after.status, ReviewBatchMemberStatus::Failed);
     assert!(has_event(&db.connect().unwrap(), &after, "dropped").unwrap());
