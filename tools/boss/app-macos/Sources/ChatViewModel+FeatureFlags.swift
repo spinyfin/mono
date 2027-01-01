@@ -88,25 +88,6 @@ extension ChatViewModel {
         featureFlags.first { $0.name == "openrouter_weekly_budget" }?.enabled ?? true
     }
 
-    /// Whether this build links the standalone native diff viewer.
-    /// SwiftPM does not link the standalone viewer and always uses the legacy view.
-    var isNativeDiffViewerEnabled: Bool {
-        #if canImport(DiffViewer)
-        true
-        #else
-        false
-        #endif
-    }
-
-    /// Whether this build shows moved lines in the native viewer.
-    var isNativeDiffMovesEnabled: Bool {
-        #if canImport(DiffViewer)
-        true
-        #else
-        false
-        #endif
-    }
-
     /// Default-on colour for `.proto` files in the native viewer. Off draws
     /// them as plain text in open diffs.
     var isNativeDiffProtoHighlightingEnabled: Bool {

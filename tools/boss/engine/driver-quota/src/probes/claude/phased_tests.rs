@@ -171,7 +171,7 @@ async fn a_successful_cli_leaves_no_descendant_with_redirected_output_running() 
 }
 
 #[tokio::test]
-async fn genuine_failures_keep_their_kind_in_both_switch_positions() {
+async fn genuine_failures_keep_their_kind() {
     let dir = FixtureDir::new();
     let signed_out = dir.script("echo 'Invalid API key · Please run /login' >&2; exit 1");
     let broken = dir.script("echo 'boom' >&2; echo 'second line' >&2; exit 3");

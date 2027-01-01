@@ -321,14 +321,12 @@ fn sample(
             }
             HeadlineMetric::StagePerRun(_) => run_scope.unwrap().matching_runs(family),
         };
-        {
-            let eligible = match metric {
-                HeadlineMetric::StagePerRun(_) => contributing.iter().any(settled),
-                _ => family.merged && contributing.iter().all(settled),
-            };
-            if !eligible {
-                continue;
-            }
+        let eligible = match metric {
+            HeadlineMetric::StagePerRun(_) => contributing.iter().any(settled),
+            _ => family.merged && contributing.iter().all(settled),
+        };
+        if !eligible {
+            continue;
         }
         if !family_is_kiro_only(family) {
             sample.comparison_families += 1;

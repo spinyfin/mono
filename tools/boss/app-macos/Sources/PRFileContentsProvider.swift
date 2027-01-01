@@ -568,8 +568,8 @@ final class PRFileContentsProvider: @unchecked Sendable {
     }
 
     /// Rate limits, pauses, timeouts, admission rejections and transport
-    /// failures are retried while the file is still wanted. Auth, missing
-    /// snapshots and timeouts are not.
+    /// failures are retried while the file is still wanted. Auth failures and
+    /// missing snapshots are not.
     static func isRetryable(_ message: String) -> Bool {
         let text = message.lowercased()
         if isNotRetained(message) { return false }

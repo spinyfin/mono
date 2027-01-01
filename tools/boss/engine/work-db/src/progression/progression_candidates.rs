@@ -1455,10 +1455,10 @@ pub(crate) fn recheck_candidates_sql() -> String {
 /// `ORDER BY`. The key is a correlated lookup so it is sought per candidate
 /// rather than materialized for every task.
 ///
-/// [`candidate_with_family_select_over`] with `driver` put before the candidate
-/// view in the `FROM` clause: `json_each(?1) ids CROSS JOIN` makes the id list
-/// the outer loop, so each candidate is sought by id instead of the open tasks
-/// being walked and filtered.
+/// `driver` is put before the candidate view in the `FROM` clause:
+/// `json_each(?1) ids CROSS JOIN` makes the id list the outer loop, so each
+/// candidate is sought by id instead of the open tasks being walked and
+/// filtered.
 fn candidate_with_family_select_over(driver: &str) -> String {
     format!(
         "SELECT c.work_item_id, c.stuck_kind, c.stuck_since, c.grace_waived,

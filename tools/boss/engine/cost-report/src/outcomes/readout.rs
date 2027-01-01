@@ -154,7 +154,7 @@ pub(super) fn run_qualifies(
 /// The merged families whose tokens and cost are final. A run can read as
 /// completed while its execution is still capturing tokens, so, as for the
 /// headline verdict, a family counts only once every contributing execution
-/// has settled, unless the legacy live verdict is on.
+/// has settled.
 fn measurable<'a>(cohort: &[&'a FamilyOutcomeRecord]) -> Vec<&'a FamilyOutcomeRecord> {
     cohort
         .iter()

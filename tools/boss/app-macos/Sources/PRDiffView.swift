@@ -9,36 +9,36 @@ import DiffViewer
 struct PRDiffView: View {
     let model: ChatViewModel
     @StateObject private var reader: PRDiffReader
+    #if canImport(DiffViewer)
     @State private var nativeProtoHighlightingEnabled: Bool
-
-    private var nativeViewerEnabled: Bool { model.isNativeDiffViewerEnabled }
-    private var nativeMovesEnabled: Bool { model.isNativeDiffMovesEnabled }
+    #endif
 
     init(model: ChatViewModel, url: String) {
         self.model = model
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
+        #if canImport(DiffViewer)
         _nativeProtoHighlightingEnabled = State(initialValue: model.isNativeDiffProtoHighlightingEnabled)
+        #endif
     }
 
     var body: some View {
         diffContent
             .onAppear { load(refresh: false) }
+            #if canImport(DiffViewer)
             .onReceive(model.$featureFlags.map { flags in
                 flags.first(where: { $0.name == "native_diff_proto_highlighting" })?.enabled ?? true
             }.removeDuplicates()) { nativeProtoHighlightingEnabled = $0 }
+            #endif
     }
 
     private var diffContent: PRDiffContent {
         #if canImport(DiffViewer)
-        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
+        PRDiffContent(url: reader.url, state: reader.state,
                       contents: model.prDiffs.contents,
-                      nativeMovesEnabled: nativeMovesEnabled,
                       nativeProtoHighlightingEnabled: nativeProtoHighlightingEnabled,
                       refresh: { load(refresh: true) })
         #else
-        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
-                      nativeMovesEnabled: nativeMovesEnabled,
-                      nativeProtoHighlightingEnabled: nativeProtoHighlightingEnabled,
+        PRDiffContent(url: reader.url, state: reader.state,
                       refresh: { load(refresh: true) })
         #endif
     }
@@ -53,17 +53,15 @@ struct PRDiffView: View {
 struct PRDiffContent: View {
     let url: String
     let state: PRDiffReader.State
-    var nativeViewerEnabled = false
     #if canImport(DiffViewer)
     var contents: PRFileContentsProvider? = nil
     var contentsOverride: (any DiffContentProvider)? = nil
-    #endif
-    var nativeMovesEnabled = true
     var nativeProtoHighlightingEnabled = true
+    #endif
     var initialSelectedPath: String? = nil
     let refresh: () -> Void
-    @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     #if canImport(DiffViewer)
+    @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     @AppStorage(PRDiffLayout.wrapLinesPreferenceKey, store: BossDefaults.store) private var wrapLines = true
     @AppStorage(PRDiffLayout.syntaxContextPreferenceKey, store: BossDefaults.store) private var syntaxContext = true
     #endif
@@ -101,7 +99,7 @@ struct PRDiffContent: View {
             if selectedPath == nil, let initialSelectedPath {
                 selectedPath = initialSelectedPath
                 #if canImport(DiffViewer)
-                if nativeViewerEnabled, case .loaded(let snapshot) = state,
+                if case .loaded(let snapshot) = state,
                    let file = snapshot.files.first(where: { $0.path == initialSelectedPath }) {
                     scrollTarget = PRDiffDocumentAdapter.fileID(file)
                 }
@@ -191,30 +189,28 @@ struct PRDiffContent: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 8)
-                    if nativeViewerEnabled {
-                        #if canImport(DiffViewer)
-                        Toggle("Code context", isOn: $syntaxContext)
+                    #if canImport(DiffViewer)
+                    Toggle("Code context", isOn: $syntaxContext)
+                        .toggleStyle(.checkbox)
+                        .help("Show the enclosing code around changes. Files already on screen stay in place; their header offers Show code context.")
+                        .accessibilityIdentifier("pr-diff-syntax-context")
+                    if DiffLineWrapping.supportsWrapping(path: selected.path) {
+                        Toggle("Wrap", isOn: $wrapLines)
                             .toggleStyle(.checkbox)
-                            .help("Show the enclosing code around changes. Files already on screen stay in place; their header offers Show code context.")
-                            .accessibilityIdentifier("pr-diff-syntax-context")
-                        if DiffLineWrapping.supportsWrapping(path: selected.path) {
-                            Toggle("Wrap", isOn: $wrapLines)
-                                .toggleStyle(.checkbox)
-                                .fixedSize()
-                                .help("Wrap Markdown files and prose in comments and multi-line strings")
-                                .accessibilityIdentifier("pr-diff-wrap")
-                        }
-                        #endif
-                        Picker("Diff layout", selection: $layout) {
-                            Text("Unified").tag(PRDiffLayout.unified)
-                            Text("Side by side").tag(PRDiffLayout.sideBySide)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
-                        .accessibilityIdentifier("pr-diff-layout")
+                            .fixedSize()
+                            .help("Wrap Markdown files and prose in comments and multi-line strings")
+                            .accessibilityIdentifier("pr-diff-wrap")
                     }
+                    Picker("Diff layout", selection: $layout) {
+                        Text("Unified").tag(PRDiffLayout.unified)
+                        Text("Side by side").tag(PRDiffLayout.sideBySide)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("pr-diff-layout")
+                    #endif
                 }
                 .padding(10)
                 Divider()
@@ -227,9 +223,7 @@ struct PRDiffContent: View {
     private func select(_ file: PRDiffFile) {
         selectedPath = file.path
         #if canImport(DiffViewer)
-        if nativeViewerEnabled {
-            scrollTarget = PRDiffDocumentAdapter.fileID(file)
-        }
+        scrollTarget = PRDiffDocumentAdapter.fileID(file)
         #endif
     }
 
@@ -242,7 +236,7 @@ struct PRDiffContent: View {
     }
 
     private func mostlyMovedOrigin(_ file: PRDiffFile) -> DiffFileID? {
-        guard nativeViewerEnabled, nativeMovesEnabled, file.status == "added" else { return nil }
+        guard file.status == "added" else { return nil }
         let summary = moves.fileSummary(for: PRDiffDocumentAdapter.fileID(file))
         guard summary?.isMostlyMoved == true else { return nil }
         return summary?.primaryOrigin
@@ -252,22 +246,18 @@ struct PRDiffContent: View {
     @ViewBuilder
     private func patch(_ file: PRDiffFile, snapshot: PRDiffSnapshot) -> some View {
         #if canImport(DiffViewer)
-        if nativeViewerEnabled {
-            PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
-                             wrapsLines: wrapLines,
-                             syntaxContext: syntaxContext,
-                             highlightsProto: nativeProtoHighlightingEnabled,
-                             scrollTarget: $scrollTarget,
-                             contents: contentsOverride
-                                ?? contents?.binding(snapshot, owner: surfaceID),
-                             onVisibleFileChange: { id in
-                if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
-                    selectedPath = path
-                }
-            }, onMovesChange: { moves = $0 })
-        } else {
-            PRDiffPatch(file: file).id(file.path)
-        }
+        PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: true,
+                         wrapsLines: wrapLines,
+                         syntaxContext: syntaxContext,
+                         highlightsProto: nativeProtoHighlightingEnabled,
+                         scrollTarget: $scrollTarget,
+                         contents: contentsOverride
+                            ?? contents?.binding(snapshot, owner: surfaceID),
+                         onVisibleFileChange: { id in
+            if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
+                selectedPath = path
+            }
+        }, onMovesChange: { moves = $0 })
         #else
         PRDiffPatch(file: file).id(file.path)
         #endif
@@ -282,11 +272,9 @@ struct PRDiffContent: View {
             Text("+\(file.additions)").foregroundStyle(.green)
             Text("−\(file.deletions)").foregroundStyle(.red)
             #if canImport(DiffViewer)
-            if nativeViewerEnabled, nativeMovesEnabled {
-                let count = moves.movedLineCount(in: PRDiffDocumentAdapter.fileID(file))
-                if count > 0 {
-                    Text("\(count) moved").foregroundStyle(Color(nsColor: DiffTheme.system.moveText))
-                }
+            let count = moves.movedLineCount(in: PRDiffDocumentAdapter.fileID(file))
+            if count > 0 {
+                Text("\(count) moved").foregroundStyle(Color(nsColor: DiffTheme.system.moveText))
             }
             #endif
         }
@@ -294,6 +282,7 @@ struct PRDiffContent: View {
     }
 }
 
+#if !canImport(DiffViewer)
 private struct PRDiffPatch: View {
     let file: PRDiffFile
 
@@ -324,6 +313,7 @@ private struct PRDiffPatch: View {
         return .primary
     }
 }
+#endif
 
 func prDiffFileListTitle(_ file: PRDiffFile) -> String {
     if file.status == "renamed", let previous = file.previousPath, previous != file.path {

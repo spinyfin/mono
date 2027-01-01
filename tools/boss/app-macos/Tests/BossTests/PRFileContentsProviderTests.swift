@@ -121,7 +121,7 @@ final class PRFileContentsProviderTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
-            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff),
                           contents: provider, refresh: {}))
         window.contentView?.layoutSubtreeIfNeeded()
         defer {

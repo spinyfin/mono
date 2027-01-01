@@ -289,15 +289,12 @@ private struct PRDiffCaptureContent: View {
                     .padding(12)
             }
             #if canImport(DiffViewer)
-            PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
+            PRDiffContent(url: url, state: state,
                           contentsOverride: PRDiffComponentScene.contentsOverride(state: contentsState),
-                          nativeMovesEnabled: model.isNativeDiffMovesEnabled,
                           nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #else
-            PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
-                          nativeMovesEnabled: model.isNativeDiffMovesEnabled,
-                          nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
+            PRDiffContent(url: url, state: state,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #endif
         }

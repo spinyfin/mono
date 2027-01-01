@@ -10,15 +10,6 @@ import DiffModel
 
 @MainActor
 final class PRDiffNativeViewTests: XCTestCase {
-    func testSwitchDefaultsToAvailableRenderer() {
-        let model = ComponentCaptureContext.makeDisconnectedModel()
-        #if canImport(DiffViewer)
-        XCTAssertTrue(model.isNativeDiffViewerEnabled)
-        #else
-        XCTAssertFalse(model.isNativeDiffViewerEnabled)
-        #endif
-    }
-
     #if canImport(DiffViewer)
     func testAdapterPreservesRenameAndLineNumbers() throws {
         let file = PRDiffFile(path: "new.swift", additions: 1, deletions: 1, status: "renamed",
@@ -154,7 +145,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                 window.isReleasedWhenClosed = false
                 progress.record("hosting.begin", surface: "window-\(surface)")
                 let host = NSHostingView(rootView: PRDiffContent(
-                    url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true, refresh: {}
+                    url: diff.prUrl, state: .loaded(diff), refresh: {}
                 ))
                 progress.record("attach.begin", surface: "window-\(surface)")
                 window.contentView = host
@@ -307,7 +298,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
-            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff),
                           contentsOverride: ComputedSides(), refresh: {}))
         defer { window.close() }
         try await waitUntil {
@@ -338,7 +329,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
-            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff),
                           contents: provider, refresh: {}))
         defer { window.close() }
         try await waitUntil {
