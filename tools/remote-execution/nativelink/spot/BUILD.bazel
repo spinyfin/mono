@@ -1,0 +1,48 @@
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+
+filegroup(
+    name = "scripts",
+    srcs = [
+        "check-spot-admission.py",
+        "config.json",
+        "spot-admin.py",
+        "spot-probe.sh",
+        "spot-requalify.sh",
+        "spotctl.py",
+    ],
+    visibility = ["//tools/remote-execution/runbooks:__pkg__"],
+)
+
+py_library(
+    name = "spotctl_lib",
+    srcs = ["spotctl.py"],
+    data = [
+        "config.json",
+        "spot-admin.py",
+    ],
+    imports = ["."],
+)
+
+py_test(
+    name = "spot_admin_test",
+    size = "small",
+    srcs = ["spot_admin_test.py"],
+    data = ["spot-admin.py"],
+    imports = ["."],
+    main = "spot_admin_test.py",
+)
+
+py_test(
+    name = "spotctl_test",
+    size = "medium",
+    srcs = ["spotctl_test.py"],
+    data = [
+        "config.json",
+        "spot-admin.py",
+        "spotctl.py",
+    ],
+    imports = ["."],
+    main = "spotctl_test.py",
+    deps = [":spotctl_lib"],
+)
