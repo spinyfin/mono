@@ -1157,11 +1157,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
         let automation_outcome_proposals_seam_enabled = true;
         let terminal_policy = self.feature_flags.worker_terminal_policy();
-        let worker_terminal_protocol = if terminal_policy.normal_instructions {
-            crate::worker_setup::WorkerTerminalProtocol::Normal
-        } else {
-            crate::worker_setup::WorkerTerminalProtocol::Legacy
-        };
+        let worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Normal;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch

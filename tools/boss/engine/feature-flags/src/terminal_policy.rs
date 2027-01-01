@@ -17,7 +17,8 @@ pub struct WorkerTerminalPolicy {
 impl FeatureFlagsStore {
     /// Resolve all terminal gates under one lock.
     ///
-    /// Instructions, PR consumption and run-done acceptance are permanent.
+    /// Instructions, PR consumption and run-done acceptance are permanent,
+    /// independent of persisted legacy seam overrides.
     pub fn worker_terminal_policy(&self) -> WorkerTerminalPolicy {
         let inner = self.inner.lock().expect("feature-flags lock poisoned");
         let enabled = |name: &str| {
@@ -44,6 +45,13 @@ mod tests {
         let path = dir.path().join("flags.toml");
         let store = FeatureFlagsStore::new(path.clone());
         store.load().unwrap();
+        for name in [
+            "worker_proposals",
+            "pr_created_proposals_seam",
+            "run_done_proposals_seam",
+        ] {
+            store.set(name, false).unwrap();
+        }
         assert_eq!(
             store.worker_terminal_policy(),
             WorkerTerminalPolicy {

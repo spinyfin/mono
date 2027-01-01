@@ -8,8 +8,7 @@
 //! reconciliation that found no surviving worker, or the existing
 //! unanswered-declaration backstop at a stable idle boundary.
 //!
-//! `pr_inference_recovery_only` (effective only under
-//! `worker_terminal_protocol`) enforces that split at the final transition.
+//! `pr_inference_recovery_only` enforces that split at the final transition.
 //! Turning it off restores the legacy inference decisions without weakening
 //! the existing association, base, revision-contribution, or teardown guards.
 

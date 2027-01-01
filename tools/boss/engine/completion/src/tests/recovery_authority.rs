@@ -14,8 +14,7 @@ use crate::recovery::{RecoveryLivenessProbe, RecoveryWorkerLiveness};
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/4242";
 
-/// Production flag defaults: `worker_terminal_protocol` and the
-/// recovery-only switch are both on.
+/// Production defaults keep PR inference restricted to recovery.
 fn recovery_flags(path: &std::path::Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         path.join("feature-flags.toml"),

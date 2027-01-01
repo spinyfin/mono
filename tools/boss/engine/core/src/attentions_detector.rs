@@ -13,8 +13,8 @@
 //!   `boss propose followup-task`, which upserts a `followup|{task_id}`
 //!   group synchronously. At completion, [`reconcile_task_followups`] also
 //!   reads the engine-owned structured-output artifact (see
-//!   [`crate::structured_output`]) as a counted fallback when
-//!   `followup_proposals_seam` is on. Worker transcripts are not scanned.
+//!   [`crate::structured_output`]) for entries not covered by proposals.
+//!   Worker transcripts are not scanned.
 //!
 //! Both paths are content-idempotent: re-detecting the same PR or
 //! re-emitting the same block never appends duplicate members (the dedup
@@ -296,7 +296,7 @@ fn parse_owner_repo_from_pr_url(pr_url: &str) -> Option<(String, String)> {
 /// `boss propose followup-task` already upserts members into the `followup`
 /// attention group synchronously at submission time
 /// (`crate::work::proposal_apply::stage_followup_task_in_transaction`). This
-/// artifact read is a counted fallback for entries a proposal did not
+/// artifact read reconciles entries a proposal did not
 /// already cover. Worker transcripts are not scanned.
 pub async fn reconcile_task_followups(
     work_db: &WorkDb,

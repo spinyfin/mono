@@ -740,11 +740,7 @@ fn remote_spawn_opts(
 ) -> WorkerSpawnOpts {
     let terminal_policy = flags.worker_terminal_policy();
     WorkerSpawnOpts::builder()
-        .worker_terminal_protocol(if terminal_policy.normal_instructions {
-            crate::worker_setup::WorkerTerminalProtocol::Normal
-        } else {
-            crate::worker_setup::WorkerTerminalProtocol::Legacy
-        })
+        .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)

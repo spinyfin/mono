@@ -2709,6 +2709,8 @@ mod observation_seam_tests {
         ));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
+        flags.set("proposal_only_pr_reports", false).unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

@@ -136,8 +136,8 @@ pub(super) fn fixture_with_pr_merge_executor_and_probe(
             .build(),
     ));
     let fx = into_design(fx.running());
-    // The protocol switch used to keep these readers on their legacy
-    // settings; preserve that behaviour with their own switches.
+    // Exercise design-document verification from a bound PR without requiring
+    // a worker PR report or an explicit recovery authority.
     fx.server_state
         .feature_flags
         .set("proposal_only_pr_reports", false)

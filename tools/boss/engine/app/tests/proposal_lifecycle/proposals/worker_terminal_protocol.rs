@@ -248,7 +248,16 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
                     .as_deref(),
                 Some(slug)
             );
-            // The terminal protocol is permanent; there is no rollback flag to set.
+            for name in [
+                "worker_proposals",
+                "pr_created_proposals_seam",
+                "run_done_proposals_seam",
+            ] {
+                state.feature_flags.set(name, false).unwrap();
+            }
+            state.feature_flags.load().unwrap();
+            let policy = state.feature_flags.worker_terminal_policy();
+            assert!(policy.normal_instructions && policy.pr_created && policy.run_done);
             let driver = registry.require(slug).unwrap();
             let rules_run = fx.execution_id.clone();
             if slug == "kiro" {

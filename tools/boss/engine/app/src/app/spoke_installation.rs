@@ -63,11 +63,7 @@ impl SpawnComposer for Composer {
                 )
                 .opts(
                     boss_execution_runner::WorkerSpawnOpts::builder()
-                        .worker_terminal_protocol(if terminal_policy.normal_instructions {
-                            boss_execution_runner::worker_setup::WorkerTerminalProtocol::Normal
-                        } else {
-                            boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
-                        })
+                        .worker_terminal_protocol(boss_execution_runner::worker_setup::WorkerTerminalProtocol::Normal)
                         .review_signal_checks(boss_engine_runtime::merge_poller::review_signal_checks_for_owner)
                         .bazel_workspace(paths.bazel_workspace)
                         .build(),

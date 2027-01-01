@@ -23,7 +23,9 @@ fn flags_in(dir: &Path) -> Arc<FeatureFlagsStore> {
     .unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
     flags.load().unwrap();
-    // Terminal proposal consumers are permanently enabled.
+    // These fixtures isolate review policy with compatibility PR inference.
+    flags.set("proposal_only_pr_reports", false).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
     flags
 }
 
