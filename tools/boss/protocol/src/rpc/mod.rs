@@ -4,6 +4,7 @@
 //! and background read permission. Unconverted variants still live in `wire`.
 
 use crate::*;
+use std::collections::HashMap;
 
 /// A request and the successful reply shapes accepted by the typed client.
 pub trait RpcRequest: Into<FrontendRequest> {
@@ -17,6 +18,7 @@ pub fn background_read(request: &FrontendRequest) -> Option<bool> {
 
 mod reply_list;
 mod request_list;
+mod request_list_tail;
 
 reply_list::rpc_reply_list!();
 
@@ -54,6 +56,102 @@ mod tests {
         request_round_trip::<GetReviewYieldReport>(json!({
             "type":"get_review_yield_report", "since_epoch_s":1, "until_epoch_s":2,
         }));
+        request_round_trip::<GetEngineHealth>(json!({"type":"get_engine_health"}));
+        request_round_trip::<SetCodexSolPercentage>(json!({"type":"set_codex_sol_percentage", "percentage":37}));
+        request_round_trip::<GrantCiFixAttempt>(json!({"type":"grant_ci_fix_attempt", "work_item_id":"task"}));
+        request_round_trip::<CreateTask>(json!({
+            "type":"create_task", "product_id":"product", "project_id":"project", "name":"task"
+        }));
+        request_round_trip::<UpdateWorkItem>(
+            json!({"type":"update_work_item", "id":"task", "patch":{"pr_url":"https://example/pr/1"}}),
+        );
+        request_round_trip::<DismissOperatorQuestion>(json!({"type":"dismiss_operator_question", "id":"task"}));
+    }
+
+    #[test]
+    fn engine_requests_preserve_exact_wire_bytes() {
+        let cases = [
+            (
+                FrontendRequest::from(GetEngineVersion),
+                r#"{"type":"get_engine_version"}"#,
+            ),
+            (
+                SetCodexSolPercentage { percentage: 37 }.into(),
+                r#"{"type":"set_codex_sol_percentage","percentage":37}"#,
+            ),
+            (
+                GrantCiFixAttempt(crate::GrantCiFixAttempt {
+                    work_item_id: "task".into(),
+                })
+                .into(),
+                r#"{"type":"grant_ci_fix_attempt","work_item_id":"task"}"#,
+            ),
+            (
+                DismissOperatorQuestion {
+                    id: "task".into(),
+                    question_id: None,
+                    note: None,
+                }
+                .into(),
+                r#"{"type":"dismiss_operator_question","id":"task","question_id":null,"note":null}"#,
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(serde_json::to_vec(&request).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn live_runtime_reads_do_not_gain_worker_or_progression_access() {
+        for request in [
+            GetEngineHealth.into(),
+            GetEnginePoolConfig.into(),
+            MetricsListLive.into(),
+            MetricsShowLive { name: "counter".into() }.into(),
+            WorkerPoolSummary.into(),
+            WorkspacePoolSummary.into(),
+        ] {
+            let contract = request_contract(&request);
+            assert_eq!(contract.worker, WorkerAccess::Runtime);
+            assert_eq!(contract.progression, ProgressionAccess::Deny);
+            assert_eq!(contract.admission, AdmissionLane::Live);
+            assert_eq!(background_read(&request), Some(true));
+        }
+        let version = GetEngineVersion.into();
+        assert_eq!(request_contract(&version).worker, WorkerAccess::Allow);
+        assert_eq!(request_contract(&version).progression, ProgressionAccess::Allow);
+        assert_eq!(background_read(&version), Some(true));
+        let settings = GetCodexSolPercentage.into();
+        assert_eq!(background_read(&settings), Some(true));
+        assert_eq!(request_contract(&settings).worker, WorkerAccess::Runtime);
+        assert_eq!(request_contract(&settings).progression, ProgressionAccess::Deny);
+        let questions = ListOperatorQuestions { id: "task".into() }.into();
+        assert_eq!(background_read(&questions), Some(true));
+        assert_eq!(request_contract(&questions).worker, WorkerAccess::Allow);
+        assert_eq!(request_contract(&questions).progression, ProgressionAccess::Allow);
+        for request in [
+            SetCodexSolPercentage { percentage: 37 }.into(),
+            GrantCiFixAttempt(crate::GrantCiFixAttempt {
+                work_item_id: "task".into(),
+            })
+            .into(),
+            DismissOperatorQuestion {
+                id: "task".into(),
+                question_id: None,
+                note: None,
+            }
+            .into(),
+            CaptureWatch {
+                run_id: "run".into(),
+                request_id: "capture".into(),
+                cursor: 0,
+                timeout_ms: 1000,
+            }
+            .into(),
+        ] {
+            assert_eq!(background_read(&request), Some(false));
+            assert_eq!(request_contract(&request).progression, ProgressionAccess::Deny);
+        }
     }
 
     #[test]
@@ -79,7 +177,7 @@ mod tests {
         assert_eq!(request_contract(&request).worker, WorkerAccess::Allow);
         assert_eq!(request_contract(&request).progression, ProgressionAccess::Deny);
         assert_eq!(background_read(&request), Some(false));
-        assert_eq!(background_read(&FrontendRequest::GetEngineVersion), None);
+        assert_eq!(background_read(&FrontendRequest::GetEngineVersion), Some(true));
     }
 
     #[test]

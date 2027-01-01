@@ -3,7 +3,7 @@ use crate::app::ServerStateOverrides;
 use crate::app::review::{PHONE_ANSWER_INNER_SPAWN, PHONE_ANSWER_TEST_HOOKS, PhoneAnswerTestHooks};
 use crate::app::tests::{make_session_sink, test_server_state_with_overrides};
 use crate::app::work_items;
-use crate::app::{Dispatch, FrontendEvent, FrontendRequest};
+use crate::app::{Dispatch, FrontendEvent};
 use boss_client_auth::RedeemInviteInput;
 use boss_client_grpc::{
     ClientOwnerQuestionAnswer, ClientOwnerQuestionAnswerOutcome, ClientOwnerQuestionPerItemAnswer,
@@ -449,7 +449,7 @@ async fn mac_and_phone_racing_different_answers_keeps_the_recorded_one() {
         .expect("phone answer entered spawn");
 
     let sink = make_session_sink();
-    work_items::handle_operator_question(
+    work_items::handle_answer_operator_question(
         Dispatch::builder()
             .server_state(state.clone())
             .work_db(state.work_db.clone())
@@ -459,7 +459,7 @@ async fn mac_and_phone_racing_different_answers_keeps_the_recorded_one() {
             .recv_instant(std::time::Instant::now())
             .decode_ms(0.0)
             .build(),
-        FrontendRequest::AnswerOperatorQuestion {
+        boss_protocol::rpc::AnswerOperatorQuestion {
             suppress_start: false,
             id: seeded.question_id.clone(),
             answer: OperatorAnswer::YesNo { value: false },
@@ -730,7 +730,7 @@ async fn flag_off_returns_unimplemented_and_leaves_mac_and_questions_unaffected(
     );
 
     let sink = make_session_sink();
-    work_items::handle_operator_question(
+    work_items::handle_answer_operator_question(
         Dispatch::builder()
             .server_state(state.clone())
             .work_db(state.work_db.clone())
@@ -740,7 +740,7 @@ async fn flag_off_returns_unimplemented_and_leaves_mac_and_questions_unaffected(
             .recv_instant(std::time::Instant::now())
             .decode_ms(0.0)
             .build(),
-        FrontendRequest::AnswerOperatorQuestion {
+        boss_protocol::rpc::AnswerOperatorQuestion {
             suppress_start: false,
             id: seeded.question_id,
             answer: OperatorAnswer::YesNo { value: true },

@@ -20,7 +20,7 @@ use boss_ci_log_reader::{
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
-    FrontendEvent, FrontendRequest, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
+    FrontendEvent, GatekeeperActionKind, GatekeeperRefusal, GatekeeperResolution,
 };
 use boss_work_db::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use tokio::sync::Mutex;
@@ -821,7 +821,7 @@ async fn refine_classification(
     classification
 }
 
-pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: rpc::ReadCiJobLog) {
     let Dispatch {
         server_state,
         work_db,
@@ -830,9 +830,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ReadCiJobLog { run_id, pr, job } = req else {
-        unreachable!()
-    };
+    let rpc::ReadCiJobLog { run_id, pr, job } = req;
 
     let pr_url = match authorize_ci_log_pr(&server_state, &work_db, peer_pid, run_id.as_deref(), &pr).await {
         Ok(url) => url,
@@ -932,7 +930,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
 }
 
 /// Non-background (human / interactive coordinator) CI job retry handler.
-pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
     let Dispatch {
         server_state,
         work_db,
@@ -940,9 +938,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RetryCiJob { pr, job, reason } = req else {
-        unreachable!()
-    };
+    let rpc::RetryCiJob { pr, job, reason } = req;
 
     if reason.trim().is_empty() {
         send_work_error(&sink, &request_id, anyhow!("--reason is required"));

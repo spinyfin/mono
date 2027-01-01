@@ -70,10 +70,8 @@ pub(super) fn refuse_agent_parking(server_state: &ServerState, peer_pid: Option<
 }
 
 /// Reply with the recorded `deferred` / `autostart` changes of one task.
-pub(super) async fn handle_list_task_field_audit(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::ListTaskFieldAudit { id } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_list_task_field_audit(ctx: Dispatch, req: rpc::ListTaskFieldAudit) {
+    let rpc::ListTaskFieldAudit { id } = req;
     let id = match ctx.server_state.resolve_work_item_id(&id).await {
         Ok(id) => id,
         Err(err) => {
@@ -96,7 +94,25 @@ pub(super) async fn handle_list_task_field_audit(ctx: Dispatch, req: FrontendReq
 /// Each hop of a mutation logs one `operator answer ...` line carrying the
 /// request id, so a slow answer can be attributed to the hop that was slow:
 /// see `tools/boss/docs/operator-answer-latency.md`.
-pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_answer_operator_question(ctx: Dispatch, req: rpc::AnswerOperatorQuestion) {
+    operator_question(ctx, req.id, Some(req.answer), req.suppress_start, None).await;
+}
+
+pub(super) async fn handle_dismiss_operator_question(ctx: Dispatch, req: rpc::DismissOperatorQuestion) {
+    operator_question(ctx, req.id, None, false, Some((req.question_id, req.note))).await;
+}
+
+pub(super) async fn handle_list_operator_questions(ctx: Dispatch, req: rpc::ListOperatorQuestions) {
+    operator_question(ctx, req.id, None, false, None).await;
+}
+
+async fn operator_question(
+    ctx: Dispatch,
+    id: String,
+    answer: Option<boss_protocol::OperatorAnswer>,
+    suppress: bool,
+    dismissal: Option<(Option<String>, Option<String>)>,
+) {
     use boss_metrics::population_timing::elapsed_ms;
     let Dispatch {
         server_state,
@@ -108,25 +124,6 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
         recv_instant,
         ..
     } = ctx;
-    let dismissal = match &req {
-        FrontendRequest::DismissOperatorQuestion { question_id, note, .. } => Some((question_id.clone(), note.clone())),
-        _ => None,
-    };
-    let mut suppress = false;
-    let (id, answer) = match req {
-        FrontendRequest::AnswerOperatorQuestion {
-            id,
-            answer,
-            suppress_start,
-        } => {
-            suppress = suppress_start;
-            (id, Some(answer))
-        }
-        FrontendRequest::ListOperatorQuestions { id } | FrontendRequest::DismissOperatorQuestion { id, .. } => {
-            (id, None)
-        }
-        _ => unreachable!(),
-    };
     let resolved = if id.starts_with("oq_") {
         Ok(id)
     } else {
@@ -311,7 +308,7 @@ pub(super) async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_list_tasks(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_tasks(ctx: Dispatch, req: rpc::ListTasks) {
     let Dispatch {
         server_state,
         work_db,
@@ -319,16 +316,13 @@ pub(super) async fn handle_list_tasks(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListTasks {
+    let rpc::ListTasks {
         product_id,
         project_id,
         query,
         dep_filter,
         include_deleted,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.list_tasks_selected(
         &product_id,
         project_id.as_deref(),
@@ -369,7 +363,7 @@ pub(super) async fn handle_list_tasks(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_revisions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_revisions(ctx: Dispatch, req: rpc::ListRevisions) {
     let Dispatch {
         server_state,
         work_db,
@@ -377,15 +371,12 @@ pub(super) async fn handle_list_revisions(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListRevisions {
+    let rpc::ListRevisions {
         product_id,
         dep_filter,
         include_deleted,
         parent_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.list_revisions(&product_id, dep_filter.as_ref(), include_deleted, parent_id.as_deref()) {
         Ok(revisions) => {
             send_response_with_revision(
@@ -401,7 +392,7 @@ pub(super) async fn handle_list_revisions(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_chores(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_chores(ctx: Dispatch, req: rpc::ListChores) {
     let Dispatch {
         server_state,
         work_db,
@@ -409,14 +400,11 @@ pub(super) async fn handle_list_chores(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListChores {
+    let rpc::ListChores {
         product_id,
         dep_filter,
         include_deleted,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.list_chores(&product_id, dep_filter.as_ref(), include_deleted) {
         Ok(chores) => {
             send_response_with_revision(
@@ -432,7 +420,7 @@ pub(super) async fn handle_list_chores(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_get_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_work_item(ctx: Dispatch, req: rpc::GetWorkItem) {
     let Dispatch {
         server_state,
         work_db,
@@ -440,9 +428,7 @@ pub(super) async fn handle_get_work_item(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetWorkItem { id } = req else {
-        unreachable!()
-    };
+    let rpc::GetWorkItem { id } = req;
     {
         // Shared choke point: bare long ids, T/P/#/bare short ids, and
         // product-scoped slug/n. Short ids are per-product (not globally
@@ -467,7 +453,7 @@ pub(super) async fn handle_get_work_item(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_get_work_item_by_short_id(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_work_item_by_short_id(ctx: Dispatch, req: rpc::GetWorkItemByShortId) {
     let Dispatch {
         server_state,
         work_db,
@@ -475,9 +461,7 @@ pub(super) async fn handle_get_work_item_by_short_id(ctx: Dispatch, req: Fronten
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetWorkItemByShortId { product_id, short_id } = req else {
-        unreachable!()
-    };
+    let rpc::GetWorkItemByShortId { product_id, short_id } = req;
     match work_db.get_work_item_by_short_id(&product_id, short_id) {
         Ok(Some(item)) => {
             send_response_with_revision(
@@ -502,7 +486,7 @@ pub(super) async fn handle_get_work_item_by_short_id(ctx: Dispatch, req: Fronten
     }
 }
 
-pub(super) async fn handle_find_work_items_by_pr(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_find_work_items_by_pr(ctx: Dispatch, req: rpc::FindWorkItemsByPr) {
     let Dispatch {
         server_state,
         work_db,
@@ -510,9 +494,7 @@ pub(super) async fn handle_find_work_items_by_pr(ctx: Dispatch, req: FrontendReq
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::FindWorkItemsByPr { pr_number } = req else {
-        unreachable!()
-    };
+    let rpc::FindWorkItemsByPr { pr_number } = req;
     {
         match work_db.find_work_items_by_pr(pr_number) {
             Ok(matches) => {
@@ -664,7 +646,7 @@ async fn prepare_batch_create_attribution(
     (batch_actor, provenance, creation_prov)
 }
 
-pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_task(ctx: Dispatch, req: rpc::CreateTask) {
     let Dispatch {
         server_state,
         work_db,
@@ -674,9 +656,7 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateTask { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateTask { mut input } = req;
     if input.created_via.is_none() {
         input.created_via = Some(transport_default_created_via(&server_state, &session_id).await);
     }
@@ -715,7 +695,7 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: FrontendRequest) {
     .await;
 }
 
-pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_chore(ctx: Dispatch, req: rpc::CreateChore) {
     let Dispatch {
         server_state,
         work_db,
@@ -725,9 +705,7 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateChore { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateChore { mut input } = req;
     if input.created_via.is_none() {
         input.created_via = Some(transport_default_created_via(&server_state, &session_id).await);
     }
@@ -764,7 +742,7 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: FrontendRequest) {
     .await;
 }
 
-pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: rpc::CreateManyTasks) {
     let Dispatch {
         server_state,
         work_db,
@@ -774,9 +752,7 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateManyTasks { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateManyTasks { mut input } = req;
     {
         let fallback = transport_default_created_via(&server_state, &session_id).await;
         for item in &mut input.items {
@@ -829,7 +805,7 @@ pub(super) async fn handle_create_many_tasks(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: rpc::CreateManyChores) {
     let Dispatch {
         server_state,
         work_db,
@@ -839,9 +815,7 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateManyChores { mut input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateManyChores { mut input } = req;
     {
         let fallback = transport_default_created_via(&server_state, &session_id).await;
         for item in &mut input.items {
@@ -895,10 +869,8 @@ pub(super) async fn handle_create_many_chores(ctx: Dispatch, req: FrontendReques
 }
 
 #[tracing::instrument(name = "update_work_item", level = "debug", skip_all, fields(request_id = %ctx.request_id, item_id = tracing::field::Empty))]
-pub(super) async fn handle_update_work_item(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::UpdateWorkItem { id, patch } = req else {
-        unreachable!()
-    };
+pub(super) async fn handle_update_work_item(ctx: Dispatch, req: rpc::UpdateWorkItem) {
+    let rpc::UpdateWorkItem { id, patch } = req;
     tracing::Span::current().record("item_id", &id);
     tracing::debug!(target: "work_write_timing", boundary = "handler_entry");
     apply_work_item_patch(ctx, id, *patch, None).await;
@@ -907,16 +879,13 @@ pub(super) async fn handle_update_work_item(ctx: Dispatch, req: FrontendRequest)
 /// Park or un-park a task, chore or project. A parking-only `UpdateWorkItem`
 /// through the same path, so both requests share one tier rule.
 #[tracing::instrument(name = "park_work_item", level = "debug", skip_all, fields(request_id = %ctx.request_id, item_id = tracing::field::Empty))]
-pub(super) async fn handle_park_work_item(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::ParkWorkItem {
+pub(super) async fn handle_park_work_item(ctx: Dispatch, req: rpc::ParkWorkItem) {
+    let rpc::ParkWorkItem {
         id,
         parked,
         reason,
         wake,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     tracing::Span::current().record("item_id", &id);
     let patch = WorkItemPatch::builder()
         .parked(parked)
@@ -958,17 +927,14 @@ pub(super) struct BoardDragPauseBypass {
 /// every guard and side effect (the missing-repo precheck, worker teardown
 /// on a terminal move, auto-dispatch into Doing, the gated-`blocked`
 /// refusal) behaves identically whichever way the status was chosen.
-pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::MoveWorkItemOnBoard {
+pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: rpc::MoveWorkItemOnBoard) {
+    let rpc::MoveWorkItemOnBoard {
         id,
         target,
         bypass_dispatch_pause,
         observed_pause_since_epoch_s,
         explicit_status,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let id = match ctx.server_state.resolve_work_item_id(&id).await {
         Ok(id) => id,
         Err(err) => {
@@ -1848,7 +1814,7 @@ pub(super) async fn apply_work_item_patch_from(
     }
 }
 
-pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: rpc::DeleteWorkItem) {
     let Dispatch {
         server_state,
         work_db,
@@ -1858,9 +1824,7 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::DeleteWorkItem { id } = req else {
-        unreachable!()
-    };
+    let rpc::DeleteWorkItem { id } = req;
     let id = match server_state.resolve_work_item_id(&id).await {
         Ok(id) => id,
         Err(err) => {
@@ -1952,7 +1916,7 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: rpc::RestoreWorkItem) {
     let Dispatch {
         server_state,
         work_db,
@@ -1961,9 +1925,7 @@ pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: FrontendRequest
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RestoreWorkItem { id } = req else {
-        unreachable!()
-    };
+    let rpc::RestoreWorkItem { id } = req;
     let id = match server_state.resolve_work_item_id_including_deleted(&id).await {
         Ok(id) => id,
         Err(err) => {
@@ -2001,7 +1963,7 @@ pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: FrontendRequest
 /// answer to a runtime-class invalidation. The reply is stamped with the
 /// revision read *before* the snapshot, like the tree's, so a write that lands
 /// during the read can only make the reply look older than it is.
-pub(super) async fn handle_get_work_runtime_patch(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_work_runtime_patch(ctx: Dispatch, req: rpc::GetWorkRuntimePatch) {
     let Dispatch {
         server_state,
         work_db,
@@ -2009,9 +1971,7 @@ pub(super) async fn handle_get_work_runtime_patch(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetWorkRuntimePatch { product_id, item_ids } = req else {
-        unreachable!()
-    };
+    let rpc::GetWorkRuntimePatch { product_id, item_ids } = req;
     let snapshot_revision = server_state.current_work_revision();
     match work_db.get_work_runtime_patch(&product_id, &item_ids) {
         Ok(patch) => {
@@ -2034,7 +1994,7 @@ pub(super) async fn handle_get_work_runtime_patch(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: rpc::GetWorkTree) {
     let Dispatch {
         server_state,
         work_db,
@@ -2044,15 +2004,12 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
         decode_ms,
         ..
     } = ctx;
-    let FrontendRequest::GetWorkTree {
+    let rpc::GetWorkTree {
         product_id,
         fetch_seq,
         delta,
         done_sections,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     let done_sections = match done_sections {
         Some(selection) => {
@@ -2176,7 +2133,7 @@ pub(super) async fn handle_get_work_tree(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: rpc::RevealWorkItem) {
     let Dispatch {
         server_state,
         sink,
@@ -2185,9 +2142,7 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::RevealWorkItem { id } = req else {
-        unreachable!()
-    };
+    let rpc::RevealWorkItem { id } = req;
     {
         // `bossctl reveal` is a coordinator verb, and the macOS app also
         // sends `RevealWorkItem` when clicking work-item links in the
@@ -2273,7 +2228,7 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: FrontendRequest)
     }
 }
 
-pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_investigation(ctx: Dispatch, req: rpc::CreateInvestigation) {
     let Dispatch {
         server_state,
         work_db,
@@ -2283,9 +2238,7 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateInvestigation { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateInvestigation { input } = req;
     let trigger_transport = match input.created_via.as_ref() {
         Some(value) => value.clone(),
         None => transport_default_created_via(&server_state, &session_id).await,
@@ -2325,7 +2278,7 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: FrontendRequ
     .await;
 }
 
-pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_create_revision(ctx: Dispatch, req: rpc::CreateRevision) {
     let Dispatch {
         server_state,
         work_db,
@@ -2335,9 +2288,7 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::CreateRevision { input } = req else {
-        unreachable!()
-    };
+    let rpc::CreateRevision { input } = req;
     let trigger_transport = match input.created_via.as_ref() {
         Some(value) => value.clone(),
         None => transport_default_created_via(&server_state, &session_id).await,
@@ -2375,7 +2326,7 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: FrontendRequest) 
 /// Set (or clear) a task's per-task doc pointer — operator CLI
 /// (`boss task set-doc`) and the manual-override path when the doc
 /// detector cannot auto-populate. Independent of `kind`.
-pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: rpc::SetTaskDocPointer) {
     let Dispatch {
         server_state,
         work_db,
@@ -2384,9 +2335,7 @@ pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetTaskDocPointer { input } = req else {
-        unreachable!()
-    };
+    let rpc::SetTaskDocPointer { input } = req;
     match work_db.set_task_doc(input) {
         Ok(task) => {
             let item = WorkItem::Task(task);
@@ -2444,7 +2393,7 @@ mod provenance_tests {
             .build();
         handle_create_chore(
             ctx,
-            FrontendRequest::CreateChore {
+            rpc::CreateChore {
                 input: boss_protocol::CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("Coordinator-created chore")
@@ -2506,7 +2455,7 @@ mod provenance_tests {
             .build();
         handle_create_chore(
             ctx_with_record,
-            FrontendRequest::CreateChore {
+            rpc::CreateChore {
                 input: boss_protocol::CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("Coordinator-created chore with session")
@@ -2582,7 +2531,7 @@ mod provenance_tests {
             .build();
         handle_create_many_tasks(
             ctx_tasks,
-            FrontendRequest::CreateManyTasks {
+            rpc::CreateManyTasks {
                 input: boss_protocol::CreateManyTasksInput {
                     items: vec![
                         boss_protocol::CreateTaskInput::builder()
@@ -2636,7 +2585,7 @@ mod provenance_tests {
             .build();
         handle_create_many_chores(
             ctx_chores,
-            FrontendRequest::CreateManyChores {
+            rpc::CreateManyChores {
                 input: boss_protocol::CreateManyChoresInput {
                     items: vec![
                         boss_protocol::CreateChoreInput::builder()
@@ -2742,7 +2691,7 @@ mod provenance_tests {
             .build();
         handle_create_task(
             ctx,
-            FrontendRequest::CreateTask {
+            rpc::CreateTask {
                 input: boss_protocol::CreateTaskInput::builder()
                     .product_id(&product.id)
                     .project_id(&project.id)

@@ -69,39 +69,35 @@ pub(super) fn reset_live_metrics(metrics: &boss_metrics::Registry, name: Option<
     }
 }
 
-pub(super) async fn handle_metrics_show_live(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_metrics_show_live(ctx: Dispatch, req: rpc::MetricsShowLive) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MetricsShowLive { name } = req else {
-        unreachable!()
-    };
+    let rpc::MetricsShowLive { name } = req;
     {
         let entry = live_metric_entry(&server_state.metrics, &name);
         send_response(&sink, &request_id, FrontendEvent::MetricsShowLiveResult { entry });
     }
 }
 
-pub(super) async fn handle_metrics_list_live(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_metrics_list_live(ctx: Dispatch, req: rpc::MetricsListLive) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MetricsListLive = req else {
-        unreachable!()
-    };
+    let rpc::MetricsListLive = req;
     {
         let entries = live_metric_entries(&server_state.metrics);
         send_response(&sink, &request_id, FrontendEvent::MetricsListLiveResult { entries });
     }
 }
 
-pub(super) async fn handle_metrics_reset(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_metrics_reset(ctx: Dispatch, req: rpc::MetricsReset) {
     let Dispatch {
         server_state,
         work_db,
@@ -109,9 +105,7 @@ pub(super) async fn handle_metrics_reset(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MetricsReset { name } = req else {
-        unreachable!()
-    };
+    let rpc::MetricsReset { name } = req;
     {
         let now = boss_metrics::now_ms();
         let (counters_reset, gauges_reset) = reset_live_metrics(&server_state.metrics, name.as_deref());

@@ -152,21 +152,21 @@ async fn handle(ctx: Dispatch, req: FrontendRequest) {
     send_response(&ctx.sink, &ctx.request_id, reply.event);
 }
 
-pub(super) async fn handle_capture_submit(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_capture_submit(ctx: Dispatch, req: rpc::CaptureSubmit) {
+    handle(ctx, req.into()).await;
 }
-pub(super) async fn handle_capture_status(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_capture_status(ctx: Dispatch, req: rpc::CaptureStatus) {
+    handle(ctx, req.into()).await;
 }
-pub(super) async fn handle_capture_watch(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_capture_watch(ctx: Dispatch, req: rpc::CaptureWatch) {
+    handle(ctx, req.into()).await;
 }
-pub(super) async fn handle_cancel_capture(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_cancel_capture(ctx: Dispatch, req: rpc::CancelCapture) {
+    handle(ctx, req.into()).await;
 }
-pub(super) async fn handle_capture_upload_source_chunk(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_capture_upload_source_chunk(ctx: Dispatch, req: rpc::CaptureUploadSourceChunk) {
+    handle(ctx, req.into()).await;
 }
-pub(super) async fn handle_download_capture_result_chunk(ctx: Dispatch, req: FrontendRequest) {
-    handle(ctx, req).await;
+pub(super) async fn handle_download_capture_result_chunk(ctx: Dispatch, req: rpc::DownloadCaptureResultChunk) {
+    handle(ctx, req.into()).await;
 }

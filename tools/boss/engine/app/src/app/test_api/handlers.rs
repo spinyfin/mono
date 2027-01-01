@@ -29,7 +29,30 @@ macro_rules! wrap_rpc {
     };
 }
 
-wrap_rpc!(attachments {
+macro_rules! wrap_typed {
+    ($mod:ident { $($fn:ident),+ $(,)? }) => {
+        #[doc = concat!(
+            "Fixture-only RPC forwarders for `crate::app::", stringify!($mod),
+            "`. Each function has the same request/response contract as production."
+        )]
+        pub mod $mod {
+            use super::super::Dispatch;
+            use boss_protocol::FrontendRequest;
+            $(
+                #[doc = concat!(
+                    "Forwards `", stringify!($fn), "` to `crate::app::", stringify!($mod),
+                    "::", stringify!($fn), "`. Same request/response contract as production. ",
+                    "Fixture-only: shipped binaries must not call this."
+                )]
+                pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
+                    crate::app::$mod::$fn(ctx, req.try_into().expect("matching typed request")).await
+                }
+            )+
+        }
+    };
+}
+
+wrap_typed!(attachments {
     handle_submit_attachment,
     handle_list_attachments,
     handle_list_attachments_for_work_item,
@@ -50,7 +73,7 @@ pub mod context {
     /// Fixture-only forwarder of the production `handle_get_worker_context` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_get_worker_context(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::context::handle_get_worker_context(ctx, req).await
+        crate::app::context::handle_get_worker_context(ctx, req.try_into().expect("matching typed request")).await
     }
 }
 
@@ -187,18 +210,18 @@ pub mod automations {
     wrap_typed!(handle_run_automation);
     wrap_typed!(handle_create_automation_task);
 }
-wrap_rpc!(conflict_rules {
+wrap_typed!(conflict_rules {
     handle_get_conflict_rules
 });
-wrap_rpc!(ci_remediation {
+wrap_typed!(ci_remediation {
     handle_retry_ci_remediation
 });
-wrap_rpc!(metrics {
+wrap_typed!(metrics {
     handle_metrics_list_live
 });
-wrap_rpc!(proposals { handle_submit_proposal });
-wrap_rpc!(planner_ops { handle_release_project });
-wrap_rpc!(attentions {
+wrap_typed!(proposals { handle_submit_proposal });
+wrap_typed!(planner_ops { handle_release_project });
+wrap_typed!(attentions {
     handle_action_attention_group
 });
 
@@ -207,7 +230,7 @@ pub mod engine_meta {
     use super::super::{Dispatch, TestServer};
     use boss_protocol::FrontendRequest;
 
-    macro_rules! wrap {
+    macro_rules! wrap_typed {
         ($($fn:ident),+ $(,)?) => {
             $(
                 #[doc = concat!(
@@ -215,13 +238,13 @@ pub mod engine_meta {
                     "`. Same request/response contract as production. Fixture-only."
                 )]
                 pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
-                    crate::app::engine_meta::$fn(ctx, req).await
+                    crate::app::engine_meta::$fn(ctx, req.try_into().expect("matching typed request")).await
                 }
             )+
         };
     }
 
-    wrap!(
+    wrap_typed!(
         handle_workspace_pool_summary,
         handle_worker_pool_summary,
         handle_get_engine_version,
@@ -244,7 +267,6 @@ pub mod engine_meta {
         handle_set_bedrock_max_workers,
         handle_set_openrouter_max_workers,
         handle_sol_comparison_report,
-        handle_codex_sol_percentage,
         handle_get_review_drivers,
         handle_set_review_drivers,
         handle_set_driver_pacing_override,
@@ -271,7 +293,28 @@ pub mod engine_meta {
         /// Fixture-only forwarder of the production `handle` operation. Shipped binaries must not
         /// call this.
         pub async fn handle(ctx: Dispatch, req: FrontendRequest) {
-            crate::app::engine_meta::flag_cleanup::handle(ctx, req).await
+            crate::app::engine_meta::flag_cleanup::handle(ctx, req.try_into().expect("matching typed request")).await
+        }
+    }
+
+    /// Fixture-only compatibility dispatcher for the former multi-request handler.
+    pub async fn handle_codex_sol_percentage(ctx: Dispatch, req: FrontendRequest) {
+        match req {
+            r @ FrontendRequest::GetCodexSolPercentage => {
+                crate::app::engine_meta::handle_get_codex_sol_percentage(
+                    ctx,
+                    r.try_into().expect("matching typed request"),
+                )
+                .await
+            }
+            r @ FrontendRequest::SetCodexSolPercentage { .. } => {
+                crate::app::engine_meta::handle_set_codex_sol_percentage(
+                    ctx,
+                    r.try_into().expect("matching typed request"),
+                )
+                .await
+            }
+            got => panic!("unexpected request: {got:?}"),
         }
     }
 }
@@ -319,7 +362,7 @@ pub mod work_items {
     use super::super::Dispatch;
     use boss_protocol::FrontendRequest;
 
-    macro_rules! wrap {
+    macro_rules! wrap_typed {
         ($($fn:ident),+ $(,)?) => {
             $(
                 #[doc = concat!(
@@ -327,15 +370,14 @@ pub mod work_items {
                     "`. Same request/response contract as production. Fixture-only."
                 )]
                 pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
-                    crate::app::work_items::$fn(ctx, req).await
+                    crate::app::work_items::$fn(ctx, req.try_into().expect("matching typed request")).await
                 }
             )+
         };
     }
 
-    wrap!(
+    wrap_typed!(
         handle_list_task_field_audit,
-        handle_operator_question,
         handle_create_task,
         handle_create_chore,
         handle_update_work_item,
@@ -345,6 +387,34 @@ pub mod work_items {
         handle_set_task_doc_pointer,
         handle_get_work_runtime_patch,
     );
+
+    /// Fixture-only compatibility dispatcher for the former multi-request handler.
+    pub async fn handle_operator_question(ctx: Dispatch, req: FrontendRequest) {
+        match req {
+            r @ FrontendRequest::AnswerOperatorQuestion { .. } => {
+                crate::app::work_items::handle_answer_operator_question(
+                    ctx,
+                    r.try_into().expect("matching typed request"),
+                )
+                .await
+            }
+            r @ FrontendRequest::DismissOperatorQuestion { .. } => {
+                crate::app::work_items::handle_dismiss_operator_question(
+                    ctx,
+                    r.try_into().expect("matching typed request"),
+                )
+                .await
+            }
+            r @ FrontendRequest::ListOperatorQuestions { .. } => {
+                crate::app::work_items::handle_list_operator_questions(
+                    ctx,
+                    r.try_into().expect("matching typed request"),
+                )
+                .await
+            }
+            got => panic!("unexpected request: {got:?}"),
+        }
+    }
 }
 
 #[doc(inline)]

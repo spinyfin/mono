@@ -301,7 +301,7 @@ pub mod work_items {
     /// Fixture-only forwarder of the production `handle_update_work_item` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_update_work_item(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::work_items::handle_update_work_item(ctx, req).await
+        crate::app::work_items::handle_update_work_item(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `apply_work_item_patch` operation. Shipped binaries
@@ -317,7 +317,7 @@ pub mod proposals {
     /// Fixture-only forwarder of the production `handle_submit_proposal` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::proposals::handle_submit_proposal(ctx, req).await
+        crate::app::proposals::handle_submit_proposal(ctx, req.try_into().expect("matching typed request")).await
     }
 }
 

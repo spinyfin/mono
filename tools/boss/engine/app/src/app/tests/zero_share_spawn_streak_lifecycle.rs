@@ -148,7 +148,7 @@ async fn repeated_exact_split_rechecks_removed_pin() {
         let caller = make_session_sink();
         crate::app::engine_meta::handle_set_driver_traffic_split(
             dispatch(&state, caller.clone(), "same-split"),
-            FrontendRequest::SetDriverTrafficSplit { split },
+            boss_protocol::rpc::SetDriverTrafficSplit { split },
         )
         .await;
         let _ = next_event(&caller, Some("same-split")).await;
@@ -238,7 +238,7 @@ async fn disabling_route_trial_after_off_withdraws_alert() {
     let caller = make_session_sink();
     crate::app::engine_meta::handle_set_feature_flag(
         dispatch(&state, caller.clone(), "trial-disabled"),
-        FrontendRequest::SetFeatureFlag {
+        boss_protocol::rpc::SetFeatureFlag {
             name: boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG.to_owned(),
             enabled: false,
             source: None,

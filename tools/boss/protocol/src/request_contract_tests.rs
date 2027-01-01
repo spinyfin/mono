@@ -162,7 +162,7 @@ fn cross_item_execution_diagnostics_are_replayable_coordinator_reads() {
 }
 
 fn task(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateTask {
+    crate::rpc::CreateTask {
         input: CreateTaskInput::builder()
             .product_id("prod_1")
             .project_id("proj_1")
@@ -170,26 +170,29 @@ fn task(force: bool) -> FrontendRequest {
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 fn chore(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateChore {
+    crate::rpc::CreateChore {
         input: CreateChoreInput::builder()
             .product_id("prod_1")
             .name("a chore")
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 fn investigation(force: bool) -> FrontendRequest {
-    FrontendRequest::CreateInvestigation {
+    crate::rpc::CreateInvestigation {
         input: CreateInvestigationInput::builder()
             .product_id("prod_1")
             .name("an investigation")
             .force_duplicate(force)
             .build(),
     }
+    .into()
 }
 
 /// The live lane's membership is an audit: each handler reads only local
@@ -607,9 +610,12 @@ fn worker_allow_does_not_imply_progression_allow() {
 
 #[test]
 fn update_work_item_redirect_follows_the_patch() {
-    let request = |patch: WorkItemPatch| FrontendRequest::UpdateWorkItem {
-        id: "task_1".into(),
-        patch: Box::new(patch),
+    let request = |patch: WorkItemPatch| -> FrontendRequest {
+        crate::rpc::UpdateWorkItem {
+            id: "task_1".into(),
+            patch: Box::new(patch),
+        }
+        .into()
     };
     assert_eq!(
         request_contract(&request(WorkItemPatch::default())).worker,

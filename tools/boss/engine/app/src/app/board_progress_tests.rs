@@ -240,7 +240,7 @@ async fn get_work_tree_enqueues_all_progress_before_the_reply() {
             .build();
         work_items::handle_get_work_tree(
             ctx,
-            FrontendRequest::GetWorkTree {
+            boss_protocol::rpc::GetWorkTree {
                 product_id: product.id.clone(),
                 fetch_seq: None,
                 delta,

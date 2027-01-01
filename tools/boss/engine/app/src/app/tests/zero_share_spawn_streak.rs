@@ -4,7 +4,7 @@ use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_pr
 use boss_protocol::{
     ConditionKind, ConditionScope, CreateExecutionInput, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX,
     DriverTrafficLevel, DriverTrafficSplit, ExecutionKind, ExecutionStatus, FinishExecutionRunInput, FrontendEvent,
-    FrontendRequest, TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH,
+    TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH,
 };
 
 fn dispatch(state: &Arc<ServerState>, sink: Arc<SessionSink>, request_id: &str) -> Dispatch {
@@ -246,7 +246,7 @@ async fn switching_driver_traffic_to_off_withdraws_standard_banner_generically_a
         let caller = make_session_sink();
         crate::app::engine_meta::handle_set_driver_traffic_split(
             dispatch(&state, caller.clone(), "off-split"),
-            FrontendRequest::SetDriverTrafficSplit { split: off_split },
+            boss_protocol::rpc::SetDriverTrafficSplit { split: off_split },
         )
         .await;
         match next_event(&caller, Some("off-split")).await {
@@ -275,7 +275,7 @@ async fn switching_driver_traffic_to_off_withdraws_standard_banner_generically_a
         let reconnected = make_session_sink();
         crate::app::conditions::handle_get_conditions(
             dispatch(&state, reconnected.clone(), "reconnect-conds"),
-            FrontendRequest::GetConditions,
+            boss_protocol::rpc::GetConditions,
         )
         .await;
         match next_event(&reconnected, Some("reconnect-conds")).await {
@@ -568,7 +568,7 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
     let caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&state, caller.clone(), "preserve-independent"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 100, 0, 0),
         },
     )
@@ -643,7 +643,7 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
     let guide_caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_level(
         dispatch(&guide_fixture_state, guide_caller.clone(), "codex-off-guide"),
-        FrontendRequest::SetDriverTrafficLevel {
+        boss_protocol::rpc::SetDriverTrafficLevel {
             driver: DRIVER_SLUG_CODEX.to_owned(),
             level: DriverTrafficLevel::Off,
         },
@@ -682,7 +682,7 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
     let trial_caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&trial_state, trial_caller.clone(), "trial-off"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 100, 0, 0),
         },
     )
@@ -722,7 +722,7 @@ async fn preserves_unrelated_alerts_and_independently_enabled_paths_on_traffic_o
     let prod_caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&prod_pin_state, prod_caller.clone(), "prod-pin-off"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 100, 0, 0),
         },
     )
@@ -790,7 +790,7 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
     let caller = make_session_sink();
     crate::app::engine_meta::handle_preview_driver_traffic_level(
         dispatch(&state, caller.clone(), "preview-off"),
-        FrontendRequest::PreviewDriverTrafficLevel {
+        boss_protocol::rpc::PreviewDriverTrafficLevel {
             driver: DRIVER_SLUG_BEDROCK.to_owned(),
             level: DriverTrafficLevel::Off,
         },
@@ -808,7 +808,7 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
     // 3. Invalid / rejected split (all drivers 0%) must NOT withdraw the banner.
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&state, caller.clone(), "bad-split"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 0, 0, 0),
         },
     )
@@ -827,7 +827,7 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
     // 4. Runtime kill switch OFF restores prior behavior (explicit Off retains the banner & condition).
     crate::app::engine_meta::handle_set_feature_flag(
         dispatch(&state, caller.clone(), "kill-switch-off"),
-        FrontendRequest::SetFeatureFlag {
+        boss_protocol::rpc::SetFeatureFlag {
             name: boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG.to_owned(),
             enabled: false,
             source: None,
@@ -838,7 +838,7 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
 
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&state, caller.clone(), "off-with-kill-switch-disabled"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 100, 0, 0),
         },
     )
@@ -871,7 +871,7 @@ async fn temporary_unavailability_preview_and_rejected_edits_do_not_withdraw_ban
 
     crate::app::engine_meta::handle_unset_feature_flag(
         dispatch(&state, caller.clone(), "kill-switch-default-on"),
-        FrontendRequest::UnsetFeatureFlag {
+        boss_protocol::rpc::UnsetFeatureFlag {
             name: boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG.to_owned(),
             source: None,
         },
@@ -946,7 +946,7 @@ async fn clearing_pin_or_finishing_pinned_task_withdraws_banner_on_off_preservin
     let caller = make_session_sink();
     crate::app::engine_meta::handle_set_driver_traffic_split(
         dispatch(&state, caller.clone(), "off-after-pin-cleared"),
-        FrontendRequest::SetDriverTrafficSplit {
+        boss_protocol::rpc::SetDriverTrafficSplit {
             split: DriverTrafficSplit::new(0, 100, 0, 0),
         },
     )

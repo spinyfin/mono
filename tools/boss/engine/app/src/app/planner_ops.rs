@@ -16,16 +16,14 @@ use boss_work_db::PlannerRunPatch;
 
 use super::*;
 
-pub(super) async fn handle_list_planner_runs(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_planner_runs(ctx: Dispatch, req: rpc::ListPlannerRuns) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListPlannerRuns { project_id } = req else {
-        unreachable!()
-    };
+    let rpc::ListPlannerRuns { project_id } = req;
     match work_db.list_planner_runs_for_project(&project_id) {
         Ok(runs) => {
             let project_plan = match work_db.project_plan_for_project(&project_id) {
@@ -49,7 +47,7 @@ pub(super) async fn handle_list_planner_runs(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_plan_project(ctx: Dispatch, req: rpc::PlanProject) {
     let Dispatch {
         server_state,
         work_db,
@@ -58,15 +56,12 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::PlanProject {
+    let rpc::PlanProject {
         project_id,
         force,
         dry_run,
         cap,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
 
     // Operator `--cap` overrides the default guardrail; absent keeps the
     // engine constant so behaviour is unchanged when the flag is omitted.
@@ -156,7 +151,7 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_release_project(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_release_project(ctx: Dispatch, req: rpc::ReleaseProject) {
     let Dispatch {
         server_state,
         work_db,
@@ -166,9 +161,7 @@ pub(super) async fn handle_release_project(ctx: Dispatch, req: FrontendRequest) 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::ReleaseProject { project_id } = req else {
-        unreachable!()
-    };
+    let rpc::ReleaseProject { project_id } = req;
 
     let run = match work_db.live_planner_run_for_project(&project_id) {
         Ok(Some(run)) => run,
@@ -256,7 +249,7 @@ pub(super) async fn handle_release_project(ctx: Dispatch, req: FrontendRequest) 
     );
 }
 
-pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: rpc::UnpopulateProject) {
     let Dispatch {
         server_state,
         work_db,
@@ -266,9 +259,7 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::UnpopulateProject { project_id, run_id } = req else {
-        unreachable!()
-    };
+    let rpc::UnpopulateProject { project_id, run_id } = req;
 
     let run = match work_db.get_planner_run(&run_id) {
         Ok(Some(run)) => run,

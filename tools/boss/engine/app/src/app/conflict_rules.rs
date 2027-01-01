@@ -11,7 +11,7 @@
 use super::proposals::{attribute_caller, send_rejection};
 use super::*;
 
-pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: rpc::GetConflictRules) {
     let Dispatch {
         server_state,
         work_db,
@@ -20,9 +20,7 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetConflictRules { run_id, .. } = req else {
-        unreachable!()
-    };
+    let rpc::GetConflictRules { run_id, .. } = req;
 
     if let Err(error) = attribute_caller(&server_state, &work_db, peer_pid, &run_id) {
         tracing::warn!(

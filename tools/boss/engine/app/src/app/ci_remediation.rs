@@ -7,21 +7,18 @@
 
 use super::*;
 
-pub(super) async fn handle_classify_ci_remediation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_classify_ci_remediation(ctx: Dispatch, req: rpc::ClassifyCiRemediation) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ClassifyCiRemediation {
+    let rpc::ClassifyCiRemediation {
         attempt_id,
         triage_class,
         queue_ci_evidence,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // `triage_class` is free-form, so gate everything but the one
     // non-give-up verdict instead of denying a list of known spellings.
     if triage_class != "tractable"
@@ -49,28 +46,25 @@ pub(super) async fn handle_classify_ci_remediation(ctx: Dispatch, req: FrontendR
     }
 }
 
-pub(super) async fn handle_mark_ci_remediation_failed(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_mark_ci_remediation_failed(ctx: Dispatch, req: rpc::MarkCiRemediationFailed) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MarkCiRemediationFailed {
+    let rpc::MarkCiRemediationFailed {
         attempt_id,
         reason,
         queue_ci_evidence,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match run_writes::ci_mark_failed(&server_state, &attempt_id, &reason, queue_ci_evidence.as_ref(), None).await {
         Ok(attempt) => send_response(&sink, &request_id, FrontendEvent::CiRemediationMarkedFailed { attempt }),
         Err(err) => run_writes::send_write_error(&sink, &request_id, err),
     }
 }
 
-pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: rpc::MarkCiRemediationRetriggered) {
     let Dispatch {
         server_state,
         work_db,
@@ -78,9 +72,7 @@ pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: F
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MarkCiRemediationRetriggered { attempt_id, new_id } = req else {
-        unreachable!()
-    };
+    let rpc::MarkCiRemediationRetriggered { attempt_id, new_id } = req;
     {
         // The retrigger marker is the worker's "this is flaky/infra, I
         // re-ran the failing job, there is nothing to push" verdict. The
@@ -245,7 +237,10 @@ pub(super) async fn handle_mark_ci_remediation_retriggered(ctx: Dispatch, req: F
     }
 }
 
-pub(super) async fn handle_mark_ci_remediation_succeeded_via_rebase(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_mark_ci_remediation_succeeded_via_rebase(
+    ctx: Dispatch,
+    req: rpc::MarkCiRemediationSucceededViaRebase,
+) {
     let Dispatch {
         server_state,
         work_db,
@@ -253,9 +248,7 @@ pub(super) async fn handle_mark_ci_remediation_succeeded_via_rebase(ctx: Dispatc
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MarkCiRemediationSucceededViaRebase { attempt_id } = req else {
-        unreachable!()
-    };
+    let rpc::MarkCiRemediationSucceededViaRebase { attempt_id } = req;
     {
         // Postmortem in spinyfin/mono#2023: a worker's "rebase
         // fixed it" claim used to be honored purely on say-so — the
@@ -488,7 +481,7 @@ pub(super) async fn handle_mark_ci_remediation_succeeded_via_rebase(ctx: Dispatc
     }
 }
 
-pub(super) async fn handle_mark_ci_remediation_noop(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_mark_ci_remediation_noop(ctx: Dispatch, req: rpc::MarkCiRemediationNoop) {
     let Dispatch {
         server_state,
         work_db,
@@ -496,14 +489,11 @@ pub(super) async fn handle_mark_ci_remediation_noop(ctx: Dispatch, req: Frontend
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MarkCiRemediationNoop {
+    let rpc::MarkCiRemediationNoop {
         attempt_id,
         observed_sha,
         reason,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     {
         // The validated "there is no CI to fix" terminal signal. Unlike
         // the sibling `Mark*` verbs, the engine does NOT take the
@@ -747,7 +737,7 @@ pub(super) async fn handle_mark_ci_remediation_noop(ctx: Dispatch, req: Frontend
     }
 }
 
-pub(super) async fn handle_list_ci_remediations(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_ci_remediations(ctx: Dispatch, req: rpc::ListCiRemediations) {
     let Dispatch {
         server_state,
         work_db,
@@ -755,15 +745,12 @@ pub(super) async fn handle_list_ci_remediations(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListCiRemediations {
+    let rpc::ListCiRemediations {
         product_id,
         status,
         work_item_id,
         limit,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let work_item_id = match work_item_id {
         Some(id) => match server_state.resolve_work_item_id(&id).await {
             Ok(id) => Some(id),
@@ -785,16 +772,14 @@ pub(super) async fn handle_list_ci_remediations(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_get_ci_remediation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_ci_remediation(ctx: Dispatch, req: rpc::GetCiRemediation) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetCiRemediation { attempt_id } = req else {
-        unreachable!()
-    };
+    let rpc::GetCiRemediation { attempt_id } = req;
     {
         match work_db.get_ci_remediation(&attempt_id) {
             Ok(Some(attempt)) => send_response(&sink, &request_id, FrontendEvent::CiRemediation { attempt }),
@@ -810,7 +795,7 @@ pub(super) async fn handle_get_ci_remediation(ctx: Dispatch, req: FrontendReques
     }
 }
 
-pub(super) async fn handle_retry_ci_remediation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_retry_ci_remediation(ctx: Dispatch, req: rpc::RetryCiRemediation) {
     let Dispatch {
         server_state,
         work_db,
@@ -818,9 +803,7 @@ pub(super) async fn handle_retry_ci_remediation(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RetryCiRemediation { selector } = req else {
-        unreachable!()
-    };
+    let rpc::RetryCiRemediation { selector } = req;
     {
         // The CLI accepts either a `ci_remediations` attempt id
         // or a work-item id (design Q11 "When invoked on an
@@ -881,7 +864,7 @@ pub(super) async fn handle_retry_ci_remediation(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: rpc::GrantCiFixAttempt) {
     let Dispatch {
         server_state,
         work_db,
@@ -889,9 +872,7 @@ pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GrantCiFixAttempt(grant) = req else {
-        unreachable!()
-    };
+    let rpc::GrantCiFixAttempt(grant) = req;
     let work_item_id = grant.work_item_id;
     match boss_engine_merge_poller::ci_watch::grant_ci_fix_attempt(
         work_db.as_ref(),
@@ -940,7 +921,7 @@ pub(super) async fn handle_grant_ci_fix_attempt(ctx: Dispatch, req: FrontendRequ
     }
 }
 
-pub(super) async fn handle_abandon_ci_remediation(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_abandon_ci_remediation(ctx: Dispatch, req: rpc::AbandonCiRemediation) {
     let Dispatch {
         server_state,
         work_db,
@@ -948,9 +929,7 @@ pub(super) async fn handle_abandon_ci_remediation(ctx: Dispatch, req: FrontendRe
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AbandonCiRemediation { attempt_id, reason } = req else {
-        unreachable!()
-    };
+    let rpc::AbandonCiRemediation { attempt_id, reason } = req;
     {
         match work_db.mark_ci_remediation_abandoned(&attempt_id, &reason) {
             Ok(Some(attempt)) => {
@@ -993,7 +972,7 @@ pub(super) async fn handle_abandon_ci_remediation(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_get_ci_budget(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_ci_budget(ctx: Dispatch, req: rpc::GetCiBudget) {
     let Dispatch {
         server_state,
         work_db,
@@ -1001,9 +980,7 @@ pub(super) async fn handle_get_ci_budget(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetCiBudget { work_item_id } = req else {
-        unreachable!()
-    };
+    let rpc::GetCiBudget { work_item_id } = req;
     {
         // Shared id-resolution choke point (short ids / ambiguity).
         let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
@@ -1027,7 +1004,7 @@ pub(super) async fn handle_get_ci_budget(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_set_ci_budget(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_ci_budget(ctx: Dispatch, req: rpc::SetCiBudget) {
     let Dispatch {
         server_state,
         work_db,
@@ -1035,9 +1012,7 @@ pub(super) async fn handle_set_ci_budget(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetCiBudget { work_item_id, budget } = req else {
-        unreachable!()
-    };
+    let rpc::SetCiBudget { work_item_id, budget } = req;
     {
         // Shared id-resolution choke point (short ids / ambiguity).
         let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {

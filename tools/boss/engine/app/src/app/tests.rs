@@ -517,7 +517,7 @@ mod finding_decision_loop {
             .build();
         crate::app::proposals::handle_submit_proposal(
             ctx,
-            FrontendRequest::SubmitProposal {
+            boss_protocol::rpc::SubmitProposal {
                 run_id: other_ticket.run_id().to_owned(),
                 kind: boss_protocol::ProposalKind::FindingDecision,
                 payload: serde_json::json!({
