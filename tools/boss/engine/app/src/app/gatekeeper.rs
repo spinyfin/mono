@@ -234,7 +234,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     let requested_event = match &request {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
         | FrontendRequest::GatekeeperBossBug { event_id, .. }
-        | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
         | FrontendRequest::TriageFollowupProposal { event_id, .. }
         | FrontendRequest::RepairMisfiledItem { event_id, .. }
         | FrontendRequest::AddGatekeeperHumanGate { event_id, .. } => Some(event_id.as_str()),
