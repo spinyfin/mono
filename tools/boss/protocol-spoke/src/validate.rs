@@ -799,7 +799,7 @@ mod tests {
             not_after_unix_ms: 1,
             run: None,
             body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
-                toml: b"github_repo_admin_guard = false\n".to_vec(),
+                toml: b"shell_noexec_and_literal_for = false\n".to_vec(),
                 generation: 1,
             })),
         };

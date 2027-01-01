@@ -31,7 +31,6 @@ struct EngineHandoffPayload: Codable, Equatable, Sendable {
 /// `expires_at_epoch_ms` (so a hung-but-alive app cannot stall CLI auto-start
 /// indefinitely).
 final class EngineHandoffGuard {
-    static let featureFlagName = "engine_upgrade_handoff_gate"
     static let tokenEnvironmentKey = "BOSS_ENGINE_HANDOFF_TOKEN"
     static let defaultTTL: TimeInterval = 60
     static let bazelRunTTL: TimeInterval = 150
@@ -52,15 +51,6 @@ final class EngineHandoffGuard {
 
     deinit {
         release()
-    }
-
-    /// Read `engine_upgrade_handoff_gate` from `<stateRoot>/feature-flags.toml`.
-    /// Missing or unreadable files fall back to the registry default (`true`).
-    static func isGateEnabled(featureFlagsPath: String) -> Bool {
-        guard let contents = try? String(contentsOfFile: featureFlagsPath, encoding: .utf8) else {
-            return true
-        }
-        return parseBoolFlag(contents: contents, flagName: featureFlagName) ?? true
     }
 
     static func parseBoolFlag(contents: String, flagName: String) -> Bool? {

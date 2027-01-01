@@ -147,13 +147,12 @@ pub(super) async fn recover(
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
     };
     // A structured throttle turn end is definitive; no pane text is needed.
-    let throttled = throttle::observe(cx, &inspection.lines);
+    let throttled = throttle::observe(&inspection.lines);
     let network = verified
         .then(|| crate::driver::kiro::error_turn::network_failure(&inspection.lines))
         .flatten();
     let display = inspection.lines.iter().rev().find(|line| line["key"] == "displayError");
     let decision = serde_json::json!({
-        "throttle_enabled": cx.nudger.feature_enabled(crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG),
         "verified_resume": verified,
         "transcript_available": !inspection.lines.is_empty(),
         "error_type": display.map(|line| &line["value"]["errorType"]),
@@ -366,9 +365,6 @@ pub(super) async fn recover(
     let Some(mut recovery) = recovery else {
         return Ok(RecoveryResult::Unhandled);
     };
-    if throttle::drop_if_disabled(cx, execution, state, &recovery, now).await? {
-        return Ok(RecoveryResult::Unhandled);
-    }
     if recovery.recovered {
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.

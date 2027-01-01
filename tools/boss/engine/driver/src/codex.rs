@@ -1472,8 +1472,7 @@ fn materialize_guards_for(
     });
 
     // 2b. GitHub repository settings & administration write guard — armed for
-    //     all workers; controlled at runtime by `github_repo_admin_guard` via
-    //     `BOSS_FEATURE_FLAGS_PATH`.
+    //     all workers. Shared parser flags use the configured feature-flags path.
     planned.push(Planned {
         name: "github_repo_admin_guard",
         source: GuardSource::Inline(crate::github_repo_admin_guard::script().to_owned()),

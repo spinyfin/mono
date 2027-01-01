@@ -303,7 +303,7 @@ final class EngineProcessController: @unchecked Sendable {
             }
 
             if forceRestart, let running = discoverRunningEngine() {
-                handoffGuard = try beginHandoffIfEnabled(
+                handoffGuard = try beginHandoff(
                     replacingPID: running.pid,
                     socketPath: socketPath,
                     commandHint: command
@@ -336,7 +336,7 @@ final class EngineProcessController: @unchecked Sendable {
             }
 
             if handoffGuard == nil {
-                handoffGuard = try beginHandoffIfEnabled(
+                handoffGuard = try beginHandoff(
                     replacingPID: nil,
                     socketPath: socketPath,
                     commandHint: command
@@ -579,7 +579,7 @@ final class EngineProcessController: @unchecked Sendable {
             return true
         }
         if handoffGuard == nil {
-            handoffGuard = try beginHandoffIfEnabled(
+            handoffGuard = try beginHandoff(
                 replacingPID: running.pid,
                 socketPath: socketPath,
                 commandHint: commandHint
@@ -724,7 +724,7 @@ final class EngineProcessController: @unchecked Sendable {
                 let socketPath = paths.socketPath
                 let (command, bossBinDir) = resolveEngineCommand(socketPath: socketPath)
                 let running = discoverRunningEngine()
-                var handoffGuard = try beginHandoffIfEnabled(
+                var handoffGuard: EngineHandoffGuard? = try beginHandoff(
                     replacingPID: running?.pid,
                     socketPath: socketPath,
                     commandHint: command
@@ -907,14 +907,11 @@ final class EngineProcessController: @unchecked Sendable {
         }
     }
 
-    private func beginHandoffIfEnabled(
+    private func beginHandoff(
         replacingPID: pid_t?,
         socketPath: String,
         commandHint: String? = nil
-    ) throws -> EngineHandoffGuard? {
-        guard EngineHandoffGuard.isGateEnabled(featureFlagsPath: paths.featureFlagsPath) else {
-            return nil
-        }
+    ) throws -> EngineHandoffGuard {
         let defaultTTL = (commandHint?.contains(BossEngineBinary.bazelRunCommand) == true)
             ? EngineHandoffGuard.bazelRunTTL
             : EngineHandoffGuard.defaultTTL

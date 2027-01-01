@@ -731,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn github_repo_admin_guard_refuses_writes_and_honors_kill_switch_via_grok_payload() {
+    fn github_repo_admin_guard_refuses_writes_via_grok_payload() {
         if !python3_available() {
             eprintln!("python3 not available; skipping adapter acceptance test");
             return;
@@ -769,14 +769,6 @@ mod tests {
         assert!(reason.contains("repo owner"), "{reason}");
 
         let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
-        assert_eq!(decision, "allow", "{reason}");
-
-        std::fs::write(
-            tmp.path().join("feature-flags.toml"),
-            "github_repo_admin_guard = false\n",
-        )
-        .unwrap();
-        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
         assert_eq!(decision, "allow", "{reason}");
     }
 

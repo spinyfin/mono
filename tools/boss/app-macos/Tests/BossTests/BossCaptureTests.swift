@@ -646,30 +646,6 @@ final class EngineProcessControllerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
     }
 
-    func testKillSwitchInFeatureFlagsTomlSuppressesHandoffMarker() throws {
-        let fixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")
-        try "engine_upgrade_handoff_gate = false\n".write(
-            toFile: fixture.paths.featureFlagsPath,
-            atomically: true,
-            encoding: .utf8
-        )
-        let markerSeenOnShutdown = LockBox<Bool>(false)
-        let markerSeenOnLaunch = LockBox<Bool>(false)
-        fixture.socketControl.onShutdown = {
-            markerSeenOnShutdown.set(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
-        }
-        let controller = fixture.makeController { _, _, _ in
-            markerSeenOnLaunch.set(FileManager.default.fileExists(atPath: fixture.paths.handoffMarkerPath))
-            return 4242
-        }
-        defer { controller.stop() }
-
-        try controller.start()
-
-        XCTAssertFalse(markerSeenOnShutdown.get())
-        XCTAssertFalse(markerSeenOnLaunch.get())
-    }
-
     func testHandoffPublicationFailureAbortsUpgradeAndRestartBeforeShutdown() throws {
         // Blocking `<pidPath>.handoff` with a directory forces `rename` to fail with EISDIR.
         let upgradeFixture = try Fixture(reachableSocket: .primary, runningFingerprint: "stale-engine")

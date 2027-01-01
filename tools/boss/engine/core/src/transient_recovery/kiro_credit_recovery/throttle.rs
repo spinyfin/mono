@@ -11,7 +11,6 @@
 
 use super::*;
 use crate::driver::kiro::throttle_turn::{self, ThrottledTurn};
-use crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG;
 
 /// In-place resumes per execution before the bounded transient policy (which
 /// relaunches on preserved work and escalates once its own budget is spent)
@@ -31,13 +30,9 @@ pub(super) enum Resume {
     Escalate(String),
 }
 
-fn enabled(cx: &RecoveryContext<'_>) -> bool {
-    cx.nudger.feature_enabled(KIRO_THROTTLE_TURN_RECOVERY_FLAG)
-}
-
-/// Structured throttle evidence for the latest parent turn, when enabled.
-pub(super) fn observe(cx: &RecoveryContext<'_>, lines: &[Value]) -> Option<ThrottledTurn> {
-    enabled(cx).then(|| throttle_turn::from_transcript(lines)).flatten()
+/// Structured throttle evidence for the latest parent turn.
+pub(super) fn observe(lines: &[Value]) -> Option<ThrottledTurn> {
+    throttle_turn::from_transcript(lines)
 }
 
 pub(super) fn is_identity(identity: &str) -> bool {
@@ -54,10 +49,9 @@ async fn set_status(cx: &RecoveryContext<'_>, state: &LiveWorkerState, status: S
 /// Re-applied each sweep so an engine restart restores it; the next hook
 /// event from the resumed session clears it.
 pub(super) async fn show_wait(cx: &RecoveryContext<'_>, state: &LiveWorkerState, retry_at: i64) {
-    if enabled(cx)
-        && cx
-            .live_states
-            .set_recovery_wait(state.slot_id, Some("waiting on Kiro rate limit".into()), Some(retry_at))
+    if cx
+        .live_states
+        .set_recovery_wait(state.slot_id, Some("waiting on Kiro rate limit".into()), Some(retry_at))
     {
         cx.nudger.broadcast_live_states().await;
     }
@@ -91,40 +85,6 @@ pub(super) fn audit_hold(
         )
     };
     audit(cx, execution, now, &reason);
-}
-
-/// Drop a persisted structured-throttle wait when the kill switch is off.
-/// Returns true when the record was retired so the caller can fall back to
-/// pane-text and retry-log detection.
-pub(super) async fn drop_if_disabled(
-    cx: &RecoveryContext<'_>,
-    execution: &WorkExecution,
-    state: &LiveWorkerState,
-    recovery: &Recovery,
-    now: i64,
-) -> anyhow::Result<bool> {
-    if enabled(cx) || !is_identity(&recovery.identity) {
-        return Ok(false);
-    }
-    let key = format!("kiro_credit_recovery.{}", execution.id);
-    cx.work_db.delete_metadata(&key)?;
-    if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
-        tracing::warn!(
-            execution_id = execution.id,
-            %error,
-            "could not clear Kiro live refusal after throttle recovery disabled"
-        );
-    }
-    if cx.live_states.set_recovery_status(state.slot_id, None) {
-        cx.nudger.broadcast_live_states().await;
-    }
-    audit(
-        cx,
-        execution,
-        now,
-        "Kiro throttle-turn recovery disabled; dropping the in-place throttle wait",
-    );
-    Ok(true)
 }
 
 /// Resume the same session once the throttle window has elapsed.

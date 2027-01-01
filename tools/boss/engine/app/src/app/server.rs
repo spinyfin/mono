@@ -590,7 +590,7 @@ async fn serve_scoped(
     // drops the runtime. A hung worker thread during that teardown is still
     // this process; the singleton must hold until the kernel closes the fd.
     if let Some(path) = &pid_file_path {
-        match super::handoff::acquire_pid_file_with_handoff_gate(path, &cfg.work.db_path, &cfg.work.cwd) {
+        match super::handoff::acquire_pid_file_with_handoff_gate(path) {
             Ok(super::handoff::StartupLockOutcome::Acquired(guard)) => {
                 tracing::info!(pid = guard.pid, pid_file = %path.display(), "engine pid file is ready");
                 guard.hold_until_process_exit();

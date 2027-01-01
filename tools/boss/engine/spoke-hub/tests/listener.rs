@@ -748,7 +748,7 @@ async fn push_feature_flags_reaches_negotiated_spokes_and_skips_legacy_ones() {
     let stream = hub.stream.clone();
     let push = tokio::spawn(async move {
         stream
-            .push_feature_flags(|| Some((3, b"github_repo_admin_guard = false\n".to_vec())))
+            .push_feature_flags(|| Some((3, b"shell_noexec_and_literal_for = false\n".to_vec())))
             .await;
     });
 
@@ -760,7 +760,7 @@ async fn push_feature_flags_reaches_negotiated_spokes_and_skips_legacy_ones() {
         panic!("expected FeatureFlags command, got {:?}", command.body);
     };
     assert_eq!(flags.generation, 3);
-    assert_eq!(flags.toml, b"github_repo_admin_guard = false\n");
+    assert_eq!(flags.toml, b"shell_noexec_and_literal_for = false\n");
     ack_command_ok(&mut peer_new, &welcome_new.command_journal_id, &command, 1).await;
 
     tokio::time::timeout(STEP, push).await.unwrap().unwrap();
@@ -822,7 +822,7 @@ async fn sync_feature_flags_on_connect_refreshes_spoke_after_disconnect() {
 
     // Disconnect, toggle while disconnected, then reconnect.
     drop(peer);
-    *state.lock().unwrap() = (2, b"github_repo_admin_guard = false\n".to_vec());
+    *state.lock().unwrap() = (2, b"shell_noexec_and_literal_for = false\n".to_vec());
 
     let mut reconnect_greeting = greeting;
     reconnect_greeting.last_record = 1;
@@ -846,7 +846,7 @@ async fn sync_feature_flags_on_connect_refreshes_spoke_after_disconnect() {
         panic!("expected FeatureFlags, got {:?}", second.body);
     };
     assert_eq!(flags2.generation, 2);
-    assert_eq!(flags2.toml, b"github_repo_admin_guard = false\n");
+    assert_eq!(flags2.toml, b"shell_noexec_and_literal_for = false\n");
     ack_command_ok(&mut peer2, &welcome2.command_journal_id, &second, 2).await;
 
     sync_task.abort();
@@ -904,7 +904,7 @@ async fn push_feature_flags_fans_out_so_stalled_host_does_not_delay_other_hosts(
     let stream = hub.stream.clone();
     let push = tokio::spawn(async move {
         stream
-            .push_feature_flags(|| Some((4, b"github_repo_admin_guard = false\n".to_vec())))
+            .push_feature_flags(|| Some((4, b"shell_noexec_and_literal_for = false\n".to_vec())))
             .await;
     });
     let fast_cmd = tokio::time::timeout(std::time::Duration::from_secs(3), peer_fast.next())
@@ -1043,7 +1043,9 @@ async fn push_feature_flags_logs_warning_when_spoke_rejects() {
     let push = tokio::spawn(
         async move {
             stream
-                .push_feature_flags_to_host("edge-1", &|| Some((7, b"github_repo_admin_guard = false\n".to_vec())))
+                .push_feature_flags_to_host("edge-1", &|| {
+                    Some((7, b"shell_noexec_and_literal_for = false\n".to_vec()))
+                })
                 .await;
         }
         .with_subscriber(subscriber),
@@ -1141,7 +1143,9 @@ async fn push_feature_flags_retries_when_host_is_busy() {
     let push_stream = hub.stream.clone();
     let push = tokio::spawn(async move {
         push_stream
-            .push_feature_flags_to_host("edge-1", &|| Some((9, b"github_repo_admin_guard = false\n".to_vec())))
+            .push_feature_flags_to_host("edge-1", &|| {
+                Some((9, b"shell_noexec_and_literal_for = false\n".to_vec()))
+            })
             .await;
     });
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1162,7 +1166,7 @@ async fn push_feature_flags_retries_when_host_is_busy() {
         panic!("expected FeatureFlags body, got {:?}", second_cmd.body);
     };
     assert_eq!(flags.generation, 9);
-    assert_eq!(flags.toml, b"github_repo_admin_guard = false\n");
+    assert_eq!(flags.toml, b"shell_noexec_and_literal_for = false\n");
     ack_command_ok(&mut peer, &welcome.command_journal_id, &second_cmd, 2).await;
 
     tokio::time::timeout(STEP, push).await.unwrap().unwrap();

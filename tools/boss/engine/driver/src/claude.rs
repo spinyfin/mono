@@ -1233,8 +1233,7 @@ impl AgentDriver for ClaudeDriver {
         }));
 
         // 2b. GitHub repository settings & administration write guard (all
-        //     workers, local and remote). Controlled at runtime by the
-        //     `github_repo_admin_guard` feature flag (default ON).
+        //     workers, local and remote), permanently enabled.
         hooks.push(serde_json::json!({
             "matcher": "Bash",
             "hooks": [{"type": "command", "command": crate::github_repo_admin_guard::hook_command(config.feature_flags_path.as_deref())}],

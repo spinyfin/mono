@@ -16,7 +16,7 @@ Network recovery previously recognized flagged `error`/`runError` records and na
 
 Throttle and network retry/cancellation reuse the native admission ledger. After a complete error boundary, an empty, unadmitted user placeholder can be acknowledged durably. Every admitted prompt must already have a settled turn; real pending prompt text, incomplete records, active turns, and admission mismatches remain closed. This closes the cancellation path that previously waited for Escape to consume a record that could never start a turn. Native turn attribution already ignores blank records in the normal mode; the regression also covers raw attribution, pending admissions, and the delivery kill switch.
 
-The existing default-on `kiro_verified_resume` switch controls structured network observation and verified delivery. Disabling it retires a persisted structured network retry. The existing default-on `kiro_probe_delivery` switch controls the additional placeholder acknowledgement during retry and cancellation. `kiro_throttle_turn_recovery` continues to control throttle backoff and in-place resume. No reap timeout or driver allocation is changed. Exhausted retries retain the existing visible attention escalation.
+The existing default-on `kiro_verified_resume` switch controls structured network observation and verified delivery. Disabling it retires a persisted structured network retry. The existing default-on `kiro_probe_delivery` switch controls the additional placeholder acknowledgement during retry and cancellation. Throttle backoff and in-place resume are now permanent behavior. No reap timeout or driver allocation is changed. Exhausted retries retain the existing visible attention escalation.
 
 ## Observability and conditions
 

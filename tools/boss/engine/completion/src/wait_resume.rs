@@ -3,9 +3,6 @@ use super::*;
 
 impl WorkerCompletionHandler {
     pub fn wait_resume_suppression(&self, execution_id: &str) -> anyhow::Result<Option<String>> {
-        if !self.feature_flags.is_enabled("declared_wait_resume") {
-            return Ok(Some("kill switch disabled".into()));
-        }
         let execution = self.work_db.get_execution(execution_id)?;
         if !execution.status.is_live() || !worker_owns_turn_loop(&execution) {
             return Ok(Some("execution no longer owns a live worker turn loop".into()));

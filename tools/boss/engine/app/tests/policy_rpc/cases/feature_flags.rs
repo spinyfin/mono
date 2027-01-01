@@ -1237,7 +1237,7 @@ async fn set_and_unset_feature_flag_pushes_replica_to_connected_spoke() {
     }
 
     let sink = make_session_sink();
-    let flag_name = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
+    let flag_name = "shell_noexec_and_literal_for";
 
     // 1. SetFeatureFlag -> false must push a FeatureFlags replica command.
     set(&state, &sink, "set-off", flag_name, false, Some("bossctl")).await;
@@ -1250,7 +1250,7 @@ async fn set_and_unset_feature_flag_pushes_replica_to_connected_spoke() {
     };
     let set_toml = String::from_utf8_lossy(&set_flags.toml);
     assert!(
-        set_toml.contains("github_repo_admin_guard = false"),
+        set_toml.contains("shell_noexec_and_literal_for = false"),
         "expected disabled guard in pushed TOML, got: {set_toml:?}"
     );
     ack_ok(&tx, &welcome.command_journal_id, &set_cmd, 1).await;
@@ -1284,7 +1284,7 @@ async fn set_and_unset_feature_flag_pushes_replica_to_connected_spoke() {
     );
     let unset_toml = String::from_utf8_lossy(&unset_flags.toml);
     assert!(
-        !unset_toml.contains("github_repo_admin_guard"),
+        !unset_toml.contains("shell_noexec_and_literal_for"),
         "expected cleared guard override in pushed TOML, got: {unset_toml:?}"
     );
     ack_ok(&tx, &welcome.command_journal_id, &unset_cmd, 2).await;

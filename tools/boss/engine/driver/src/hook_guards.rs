@@ -98,8 +98,7 @@ pub(crate) fn guard_commands_with_path_env(
     });
 
     // 2b. GitHub repository settings & administration write guard. Armed for
-    //     all workers; controlled at runtime by `github_repo_admin_guard` via
-    //     `BOSS_FEATURE_FLAGS_PATH` pointing at the resolved feature-flags file.
+    //     all workers. Shared parser flags use the configured feature-flags path.
     out.push(Guard {
         name: "github-admin",
         command: crate::github_repo_admin_guard::hook_command(config.feature_flags_path.as_deref()),

@@ -541,9 +541,7 @@ mod tests {
             workspace.path().join("feature-flags.toml"),
         ));
         feature_flags.set("token_experiments", true).unwrap();
-        feature_flags
-            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
-            .unwrap();
+        feature_flags.set("shell_noexec_and_literal_for", false).unwrap();
         let mut hosts = BTreeMap::<String, HostPaths>::new();
         hosts.insert(
             "spoke".into(),
@@ -608,7 +606,7 @@ mod tests {
                 .map(|env| env.value.as_str())
                 .expect("replica TOML must still be shipped to the spoke");
             assert!(
-                replica_toml.contains("github_repo_admin_guard = false"),
+                replica_toml.contains("shell_noexec_and_literal_for = false"),
                 "persisted guard override must still propagate: {replica_toml:?}"
             );
         }

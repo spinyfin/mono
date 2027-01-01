@@ -1,7 +1,7 @@
 //! Replays recorded Kiro turns that ended on a structured throttle refusal.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Review-findings worker: "sending requests faster" wording.
 const REQUESTS: &str = include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS"));
@@ -16,7 +16,6 @@ const FIXTURES: [(&str, &str); 2] = [
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
 struct ThrottleNudger {
-    disabled: AtomicBool,
     failure: Option<crate::transient_recovery::ResumeTurnError>,
     legacy_resume: bool,
     throttle_resumes: tokio::sync::Mutex<Vec<String>>,
@@ -61,10 +60,6 @@ impl WorkerNudger for ThrottleNudger {
     }
     fn verified_kiro_resume_enabled(&self) -> bool {
         !self.legacy_resume
-    }
-    fn feature_enabled(&self, flag: &str) -> bool {
-        assert_eq!(flag, crate::feature_flags::KIRO_THROTTLE_TURN_RECOVERY_FLAG);
-        !self.disabled.load(Ordering::SeqCst)
     }
 }
 
@@ -281,49 +276,4 @@ async fn lost_worker_and_legacy_throttle_resume_requeue_on_preserved_work() {
         assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
         assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
     }
-}
-
-#[tokio::test]
-async fn kill_switch_off_ignores_the_structured_throttle() {
-    let rows: Vec<&str> = REQUESTS.lines().collect();
-    let f = Fixture::new(&rows).await;
-    let nudger = ThrottleNudger {
-        disabled: AtomicBool::new(true),
-        ..Default::default()
-    };
-    f.pass(&nudger, 0).await;
-    assert_eq!(f.pass(&nudger, 300).await.nudged, 0);
-    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
-    assert!(card_status(&f).is_none());
-    assert!(nudger.throttle_resumes.lock().await.is_empty());
-}
-
-#[tokio::test]
-async fn turning_the_kill_switch_off_drops_a_pending_throttle_resume() {
-    let rows: Vec<&str> = REQUESTS.lines().collect();
-    let f = Fixture::new(&rows).await;
-    let nudger = ThrottleNudger::default();
-    assert_eq!(f.pass(&nudger, 0).await.nudged, 0);
-    assert!(card_status(&f).is_some());
-    assert!(
-        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
-            .unwrap()
-            .is_some()
-    );
-    nudger.disabled.store(true, Ordering::SeqCst);
-    assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
-    assert!(nudger.throttle_resumes.lock().await.is_empty());
-    assert!(card_status(&f).is_none());
-    assert!(
-        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(f.pass(&nudger, 300).await.nudged, 0);
-    assert!(nudger.throttle_resumes.lock().await.is_empty());
-    assert!(
-        audit(&f)
-            .iter()
-            .any(|line| line.contains("throttle-turn recovery disabled"))
-    );
 }

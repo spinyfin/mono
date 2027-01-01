@@ -1089,14 +1089,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compose_remote_spawn_propagates_persisted_github_repo_admin_guard_override() {
+    async fn compose_remote_spawn_propagates_persisted_shell_parser_override() {
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
         let flags_store = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("feature-flags.toml"));
         let (initial_generation, _) = flags_store.snapshot_toml().unwrap();
-        flags_store
-            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
-            .unwrap();
+        flags_store.set("shell_noexec_and_literal_for", false).unwrap();
         let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
@@ -1121,7 +1119,7 @@ mod tests {
             .map(|env| env.value.as_str())
             .expect("BOSS_FEATURE_FLAGS_TOML must be present");
         assert!(
-            toml.contains("github_repo_admin_guard = false"),
+            toml.contains("shell_noexec_and_literal_for = false"),
             "persisted override must be in Spawn.env: {toml:?}"
         );
         let generation: u64 = spawn
@@ -1144,16 +1142,12 @@ mod tests {
 
         let pre_restart = boss_feature_flags::FeatureFlagsStore::new(flags_path.clone());
         for _ in 0..40 {
-            pre_restart
-                .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, false)
-                .unwrap();
+            pre_restart.set("shell_noexec_and_literal_for", false).unwrap();
         }
         let (stale_generation, stale_toml) = pre_restart.snapshot_toml().unwrap();
         // Flip back to true on disk before restart so the post-restart sync
         // carries a different state from the stale outbox command.
-        pre_restart
-            .set(boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG, true)
-            .unwrap();
+        pre_restart.set("shell_noexec_and_literal_for", true).unwrap();
 
         // Simulate an engine restart at a later wall-clock microsecond.
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1180,7 +1174,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&replica_path)
                 .unwrap()
-                .contains("github_repo_admin_guard = false")
+                .contains("shell_noexec_and_literal_for = false")
         );
 
         // The restarted hub's connect-time snapshot must still replace it.
@@ -1197,7 +1191,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&replica_path)
                 .unwrap()
-                .contains("github_repo_admin_guard = true")
+                .contains("shell_noexec_and_literal_for = true")
         );
     }
 

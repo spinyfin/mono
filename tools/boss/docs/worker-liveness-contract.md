@@ -314,8 +314,8 @@ Three things close the ordering hole:
   per-execution cap. The two-hour declaration limit, cumulative cap, expiry,
   teardown cleanup, and other safety checks still apply.
 
-  Expiry does not itself run a timer callback or fail the execution. With
-  `declared_wait_resume` enabled (default on), the existing idle observation,
+  Expiry does not itself run a timer callback or fail the execution. The
+  existing idle observation,
   completion recheck, or 10-second liveness pass sends one non-interrupting
   fallback prompt at or after expiry, without the completion ladder's extra
   silence grace. The prompt asks the same worker to check its pending result
@@ -339,22 +339,6 @@ Three things close the ordering hole:
   transport outcomes and actual resumption, with wait and probe identities.
   Adoption restores the latest durable wait and its original deadline and
   charged duration; it does not require an in-memory nudge intent.
-
-  Turning `declared_wait_resume` off at runtime withdraws queued fallbacks and
-  restores the previous completion path, leaving declared durations intact.
-  In that path the merge poller retains a `WorkerWait` nudge intent and calls
-  `recheck_background_nudge` on subsequent sweeps. Once activity, mid-turn,
-  live-child and build-wait guards permit it, that path re-enters
-  `nudge_or_park`. Three identical nudges are allowed; the next eligible
-  attempt trips the breaker and calls `fail_for_unproductive_nudges`, without
-  sending a fourth nudge or requiring a new Stop. This explains how the
-  2026-11-07 status-question incident could fail at 03:25:24 UTC after its
-  last Stop at 01:49 and wait expiry at 02:19:17: the retained sweep used the
-  three earlier strikes. It was the same nudge breaker, not a separate wait
-  timeout. There is no fixed 66-minute post-expiry delay in this path. The
-  exact sweep timing and suppression observations require the incident
-  engine logs; the historical transcript alone cannot establish which guard
-  or sweep delay accounted for that interval.
 
 ## Delivery bookkeeping never fails a live, productive worker
 

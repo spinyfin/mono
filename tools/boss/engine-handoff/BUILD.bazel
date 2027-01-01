@@ -13,10 +13,7 @@ rust_library(
         "//tools/boss/client:__pkg__",
         "//tools/boss/engine/app:__pkg__",
     ],
-    deps = [
-        "//tools/boss/engine/feature-flags",
-        "//tools/boss/log-files",
-    ] + all_crate_deps(
+    deps = all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -27,10 +24,7 @@ rust_test(
     size = "small",
     crate = ":engine-handoff",
     edition = "2024",
-    deps = [
-        "//tools/boss/engine/feature-flags",
-        "//tools/boss/log-files",
-    ] + all_crate_deps(
+    deps = all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

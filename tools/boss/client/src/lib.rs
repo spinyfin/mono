@@ -38,10 +38,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{sleep, timeout};
 
-pub use handoff::{
-    ENGINE_HANDOFF_TOKEN_ENV, ENGINE_UPGRADE_HANDOFF_GATE_FLAG, EngineHandoffMarker, HandoffMarkerGuard,
-    handoff_marker_path, is_handoff_gate_enabled,
-};
+pub use handoff::{ENGINE_HANDOFF_TOKEN_ENV, EngineHandoffMarker, HandoffMarkerGuard, handoff_marker_path};
 pub use replay::{DUPLICATE_GUARD_WINDOW, ReplaySafety, replay_safety, replay_safety_with, request_name};
 pub use retry::{DEFAULT_MAX_WAIT, EngineUnreachable, MAX_WAIT_ENV, NoticeSink, OutcomeUnknown, RetryPolicy};
 use retry::{RetryState, is_unreachable_kind};
@@ -92,7 +89,6 @@ pub struct Discovery {
     pub legacy_socket_path: Option<String>,
     pub legacy_pid_file_path: Option<String>,
     pub control_token_path: PathBuf,
-    pub feature_flags_path: PathBuf,
     pub autostart: bool,
     pub engine: EngineCommand,
     pub launch_directory: PathBuf,
@@ -140,7 +136,6 @@ impl Discovery {
             None => default_control_token_path()
                 .context("HOME must be set to derive the default engine-control token path")?,
         };
-        let feature_flags_path = handoff::resolve_feature_flags_path(&socket_path);
         let launch_directory = resolve_launch_directory()?;
         let engine = resolve_engine_command(&socket_path)?;
         let worker_environment = non_empty_env(WORKER_RUN_ENV).is_some();
@@ -151,7 +146,6 @@ impl Discovery {
             legacy_socket_path,
             legacy_pid_file_path,
             control_token_path,
-            feature_flags_path,
             autostart: !worker_environment,
             engine,
             launch_directory,
@@ -576,7 +570,7 @@ fn stream_peer_pid(stream: &UnixStream) -> Option<u32> {
 }
 
 fn shutting_down_handoff_peer(discovery: &Discovery, stream: &UnixStream) -> Option<u32> {
-    let handoff = handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)?;
+    let handoff = handoff::active_handoff(&discovery.pid_file_path)?;
     let replacing_pid = handoff.replacing_pid?;
     (stream_peer_pid(stream) == Some(replacing_pid)).then_some(replacing_pid)
 }
@@ -716,7 +710,7 @@ pub fn read_pid_file(pid_file_path: &str) -> Option<u32> {
 }
 
 pub async fn ensure_engine_running(discovery: &Discovery) -> Result<()> {
-    let wait = if let Some(marker) = handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)
+    let wait = if let Some(marker) = handoff::active_handoff(&discovery.pid_file_path)
         && discovery.retry.is_enabled()
     {
         let remaining_ms =
@@ -748,18 +742,16 @@ async fn ensure_engine_running_with(
     // Defer auto-start while the macOS app holds an active upgrade/restart
     // handoff marker: poll for the replacement socket rather than spawning a
     // competing standalone engine. If the marker disappears (app finished,
-    // crashed, expired, or the kill switch was turned off) without leaving a
+    // crashed or expired) without leaving a
     // reachable socket, fall through immediately to normal auto-start.
     let mut waited_on_handoff = false;
-    if handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path).is_some() {
+    if handoff::active_handoff(&discovery.pid_file_path).is_some() {
         waited_on_handoff = true;
         loop {
             if discover_usable_engine_until(discovery, deadline).await.is_some() {
                 return Ok(());
             }
-            let Some(current_handoff) =
-                handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path)
-            else {
+            let Some(current_handoff) = handoff::active_handoff(&discovery.pid_file_path) else {
                 if discover_usable_engine_until(discovery, Instant::now() + CONNECT_ATTEMPT_TIMEOUT)
                     .await
                     .is_some()
@@ -879,7 +871,7 @@ async fn wait_for_discovered_engine_until(
             if discover_usable_engine_until(discovery, deadline).await.is_some() {
                 return Ok(true);
             }
-            if handoff::active_handoff(&discovery.pid_file_path, &discovery.feature_flags_path).is_some() {
+            if handoff::active_handoff(&discovery.pid_file_path).is_some() {
                 *child = None;
                 sleep(Duration::from_millis(50)).await;
                 continue;
@@ -1535,7 +1527,6 @@ mod tests {
             legacy_socket_path: Some(legacy_socket.to_string_lossy().into_owned()),
             legacy_pid_file_path: Some(tmp.path().join("missing-legacy.pid").to_string_lossy().into_owned()),
             control_token_path: tmp.path().join("engine-control.token"),
-            feature_flags_path: tmp.path().join("feature-flags.toml"),
             autostart: false,
             engine: EngineCommand {
                 program: "unused".into(),
@@ -1570,7 +1561,6 @@ mod tests {
             legacy_socket_path: None,
             legacy_pid_file_path: None,
             control_token_path: tmp.path().join("missing.token"),
-            feature_flags_path: tmp.path().join("feature-flags.toml"),
             autostart: false,
             engine: EngineCommand {
                 program: "unused".into(),

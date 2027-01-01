@@ -4,22 +4,15 @@
 //! Exercises real OS processes (`engine_fixture_test` and the `boss` CLI binary)
 //! across the exact 2026-12-14 race window:
 //!   1. Old engine is running with a seeded task and control token.
-//!   2. App publishes `<pid_file>.handoff` (when `engine_upgrade_handoff_gate`
-//!      is enabled), sends the `Shutdown` RPC, and waits for the old engine to
+//!   2. App publishes `<pid_file>.handoff`, sends the `Shutdown` RPC, and waits for the old engine to
 //!      exit.
 //!   3. While the socket is unreachable and no engine holds the instance lock,
 //!      a `boss task show <id> --json` CLI process runs with auto-start enabled.
 //!   4. The app spawns its replacement engine (`BOSS_APP_PID`,
 //!      `BOSS_ENGINE_HANDOFF_TOKEN`).
 //!
-//! Verifies both:
-//!   - Default ON (`engine_upgrade_handoff_gate = true`): the CLI call waits and
-//!     succeeds against the replacement engine, the app's engine alone owns the
-//!     instance lock, and `engine-audit.log` records zero `instance_lock_failed`
-//!     or competing standalone starts.
-//!   - Runtime kill switch OFF (`SetFeatureFlag` RPC before shutdown): restores
-//!     the pre-fix behaviour where the CLI auto-starts a standalone engine in
-//!     the gap and the app's engine loses the instance lock.
+//! Verifies that the CLI waits for the replacement engine, which alone owns
+//! the instance lock, with no competing standalone starts.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -27,10 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use boss_client::{
-    BossClient, ENGINE_HANDOFF_TOKEN_ENV, ENGINE_UPGRADE_HANDOFF_GATE_FLAG, HandoffMarkerGuard, read_pid_file,
-    wait_for_socket,
-};
+use boss_client::{BossClient, ENGINE_HANDOFF_TOKEN_ENV, HandoffMarkerGuard, read_pid_file, wait_for_socket};
 use boss_protocol::{CreateChoreInput, CreateProductInput, FrontendEvent, FrontendRequest, WorkItem};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -214,14 +204,6 @@ fn spawn_cli_task_show(
         .context("spawn boss CLI")
 }
 
-#[test]
-fn client_and_registry_handoff_flag_names_match() {
-    assert_eq!(
-        ENGINE_UPGRADE_HANDOFF_GATE_FLAG,
-        boss_engine::feature_flags::ENGINE_UPGRADE_HANDOFF_GATE_FLAG
-    );
-}
-
 #[tokio::test]
 async fn cli_autostart_in_upgrade_gap_waits_for_app_engine_and_never_steals_lock() -> Result<()> {
     let engine_bin = resolve_runfile("BOSS_HANDOFF_TEST_ENGINE")?;
@@ -340,119 +322,5 @@ async fn cli_autostart_in_upgrade_gap_waits_for_app_engine_and_never_steals_lock
     );
 
     shutdown_engine_and_wait(&mut new_engine, &socket_path, &token_path).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn runtime_kill_switch_off_restores_pre_fix_cli_autostart_race() -> Result<()> {
-    let engine_bin = resolve_runfile("BOSS_HANDOFF_TEST_ENGINE")?;
-    let boss_bin = resolve_runfile("BOSS_HANDOFF_TEST_CLI")?;
-
-    let tmp = tempfile::tempdir()?;
-    let socket_path = tmp.path().join("killswitch.sock");
-    let pid_path = tmp.path().join("killswitch.pid");
-    let token_path = tmp.path().join("killswitch.control-token");
-    let audit_path = tmp.path().join("engine-audit.log");
-
-    let mut old_engine = EngineProcess::spawn(
-        &engine_bin,
-        &socket_path,
-        &audit_path,
-        tmp.path().join("old-engine.stderr"),
-        Some(30_001),
-        None,
-    )?;
-    old_engine.wait_until_listening(&socket_path)?;
-    let task_id = seed_task(&socket_path).await?;
-
-    // Toggle the runtime kill switch OFF through the live engine RPC (`bossctl flags set` path).
-    {
-        let mut client = BossClient::connect_socket(socket_path.to_str().unwrap()).await?;
-        match client
-            .send_request(&FrontendRequest::SetFeatureFlag {
-                name: ENGINE_UPGRADE_HANDOFF_GATE_FLAG.into(),
-                enabled: false,
-                source: Some("bossctl".into()),
-            })
-            .await?
-        {
-            FrontendEvent::FeatureFlagSet { name, enabled } => {
-                assert_eq!(name, ENGINE_UPGRADE_HANDOFF_GATE_FLAG);
-                assert!(!enabled, "kill switch must report disabled");
-            }
-            other => bail!("unexpected SetFeatureFlag response: {other:?}"),
-        }
-    }
-    assert!(
-        !boss_client::is_handoff_gate_enabled(&tmp.path().join("feature-flags.toml")),
-        "SetFeatureFlag RPC must persist engine_upgrade_handoff_gate = false to feature-flags.toml"
-    );
-
-    // Even if a marker were present (and in production the app also skips writing it when off),
-    // turning the kill switch off restores pre-fix CLI autostart in the gap.
-    let app_pid = std::process::id();
-    let _marker = HandoffMarkerGuard::acquire(
-        pid_path.to_str().unwrap(),
-        app_pid,
-        Some(old_engine.pid()),
-        "ignored-when-flag-off",
-        socket_path.to_str().unwrap(),
-        Duration::from_secs(60),
-    )?;
-
-    shutdown_engine_and_wait(&mut old_engine, &socket_path, &token_path).await?;
-
-    // CLI runs in the gap with the kill switch OFF -> spawns a standalone engine that claims the lock.
-    let cli_child = spawn_cli_task_show(&boss_bin, &engine_bin, &socket_path, &audit_path, &task_id)?;
-    let cli_output = tokio::task::spawn_blocking(move || cli_child.wait_with_output())
-        .await
-        .context("join boss CLI wait")??;
-    assert!(
-        cli_output.status.success(),
-        "standalone CLI autostart serves the CLI request when kill switch is off"
-    );
-    let cli_engine_pid = read_pid_file(pid_path.to_str().unwrap()).context("standalone CLI engine wrote pid file")?;
-
-    // Now the app's engine attempts to start and loses the instance lock to the CLI's standalone engine.
-    let mut app_engine = EngineProcess::spawn(
-        &engine_bin,
-        &socket_path,
-        &audit_path,
-        tmp.path().join("app-engine.stderr"),
-        Some(app_pid),
-        Some("ignored-when-flag-off"),
-    )?;
-    let err = app_engine
-        .wait_until_listening(&socket_path)
-        .expect_err("app engine must lose the instance lock when kill switch is off");
-    assert!(
-        format!("{err:#}").contains("instance lock held")
-            || format!("{err:#}").contains("already listening on the events socket"),
-        "expected singleton lock/socket refusal when kill switch is off, got: {err:#}"
-    );
-    assert_eq!(
-        read_pid_file(pid_path.to_str().unwrap()),
-        Some(cli_engine_pid),
-        "standalone CLI engine keeps ownership of the instance lock when kill switch is off"
-    );
-
-    // Clean up the standalone engine started by the CLI so no background child outlives the test.
-    let _ = Command::new("/bin/kill")
-        .args(["-TERM", &cli_engine_pid.to_string()])
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let alive = Command::new("/bin/kill")
-            .args(["-0", &cli_engine_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !alive {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
     Ok(())
 }
