@@ -2144,8 +2144,7 @@ pub trait AgentDriver: Send + Sync {
     /// file. Paired with [`AgentDriver::provision_workspace`], but not its
     /// mirror: cube owns the checkout's lifecycle. The sole workspace cleanup
     /// exception is Kiro's recorded, identity-checked empty configuration
-    /// directories and unchanged Boss-created gitignore, gated by the runtime
-    /// workspace-reclamation flag. Never remove repository or foreign files.
+    /// directories and unchanged Boss-created gitignore. Never remove repository or foreign files.
     ///
     /// `workspace` is informational only (some implementations may use it to
     /// namespace their own state). `run_id` identifies the execution. The

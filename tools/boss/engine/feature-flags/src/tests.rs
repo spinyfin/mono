@@ -551,10 +551,10 @@ fn unchanged_flag_records_first_seen_lower_bound_and_preserves_it_across_reloads
 fn peek_enabled_reads_overrides_without_writing_sidecar() {
     let tmp = TempDir::new().unwrap();
     let path = tmp.path().join("feature-flags.toml");
-    std::fs::write(&path, "kiro_workspace_reclamation = false\n").unwrap();
+    std::fs::write(&path, "detect_pr_cold_fallback = false\n").unwrap();
     let store = FeatureFlagsStore::new(path);
-    assert!(!store.peek_enabled("kiro_workspace_reclamation"));
-    assert!(store.peek_enabled("detect_pr_cold_fallback"));
+    assert!(!store.peek_enabled("detect_pr_cold_fallback"));
+    assert!(store.peek_enabled("worker_proposals"));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }
 
@@ -562,7 +562,7 @@ fn peek_enabled_reads_overrides_without_writing_sidecar() {
 fn peek_enabled_missing_file_uses_registry_default() {
     let tmp = TempDir::new().unwrap();
     let store = FeatureFlagsStore::new(tmp.path().join("feature-flags.toml"));
-    assert!(store.peek_enabled("kiro_workspace_reclamation"));
+    assert!(store.peek_enabled("detect_pr_cold_fallback"));
     assert!(!store.peek_enabled("not-a-registered-flag"));
     assert!(store.state_path().is_some_and(|sidecar| !sidecar.exists()));
 }

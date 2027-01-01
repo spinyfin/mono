@@ -932,7 +932,7 @@ fn claude_spawn_satisfies_flag_contract() {
         run_id: None,
     };
     let options = LaunchOptions::default();
-    let args = claude_spawn_args(req, &options);
+    let args = claude_spawn_args(req);
     let plan = ClaudeDriver.spawn_invocation_with_options(req, &options);
 
     assert!(!args.iter().any(|a| a == "--disable-slash-commands"));
@@ -1022,8 +1022,8 @@ fn claude_flag_probe_classifier_fails_loudly_on_rejected_flags() {
 
 #[test]
 fn installed_claude_accepts_control_launch_flags_when_present() {
+    use crate::driver::SpawnRequest;
     use crate::driver::claude::claude_spawn_args;
-    use crate::driver::{LaunchOptions, SpawnRequest};
     use std::process::Stdio;
 
     let require = require_claude_cli();
@@ -1092,7 +1092,6 @@ fn installed_claude_accepts_control_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions::default(),
         ),
         (
             "control_sonnet_high",
@@ -1104,12 +1103,11 @@ fn installed_claude_accepts_control_launch_flags_when_present() {
                 permission_mode_override: None,
                 run_id: None,
             },
-            LaunchOptions::default(),
         ),
     ];
 
-    for (label, req, opts) in cases {
-        let args = claude_spawn_args(req, &opts);
+    for (label, req) in cases {
+        let args = claude_spawn_args(req);
         let out = run_probe(&args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1189,8 +1187,8 @@ fn wait_for_marker(marker: &std::path::Path, timeout: std::time::Duration) -> bo
 #[test]
 fn installed_claude_keeps_user_env_and_hooks_when_present() {
     use crate::conformance::anthropic_loopback::AnthropicSseLoopback;
+    use crate::driver::SpawnRequest;
     use crate::driver::claude::{CLAUDE_BASE_DISALLOWED_TOOLS, claude_spawn_args};
-    use crate::driver::{LaunchOptions, SpawnRequest};
     use std::time::Duration;
 
     let Some(claude_bin) = require_or_skip_claude() else {
@@ -1268,7 +1266,7 @@ fn installed_claude_keeps_user_env_and_hooks_when_present() {
 
     write_settings(&hook_marker);
     write_mcp(&mcp_marker);
-    let control_args = claude_spawn_args(spawn_req, &LaunchOptions::default());
+    let control_args = claude_spawn_args(spawn_req);
     let control_out = spawn_print_claude(&claude_bin, &ws, &fake_home, tmp.path(), addr, &control_args);
     assert!(
         control_out.status.success(),

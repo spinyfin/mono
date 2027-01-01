@@ -405,7 +405,7 @@ fn settings_value(
     // `permissions` block so the borrow of `hooks` held by
     // `pre_tool_use_hooks` has ended.
     value["hooks"] = serde_json::Value::Object(hooks);
-    if driver.descriptor().name == "claude" && !options.disable_claude_noninteractive {
+    if driver.descriptor().name == "claude" {
         crate::driver::claude::noninteractive::apply_settings(&mut value);
     }
 

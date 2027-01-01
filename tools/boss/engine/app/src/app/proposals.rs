@@ -966,15 +966,11 @@ pub(super) async fn submit_for_caller(
     };
 
     let background_coordinator_enabled = server_state.feature_flags.is_enabled("background_coordinator");
-    let project_plan_submission_gate = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PROJECT_PLAN_SUBMISSION_GATE_FLAG);
-    let plan_at_live_head =
-        if kind == ProposalKind::ProjectPlan && project_plan_submission_gate && background_coordinator_enabled {
-            Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
-        } else {
-            None
-        };
+    let plan_at_live_head = if kind == ProposalKind::ProjectPlan && background_coordinator_enabled {
+        Some(with_live_design_doc_head(server_state, work_db, caller, canonical_json, idempotency_key).await?)
+    } else {
+        None
+    };
     let submission = SubmitWorkerProposalInput {
         execution_id: &caller.execution_id,
         work_item_id: &caller.work_item_id,

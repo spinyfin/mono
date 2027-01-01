@@ -1136,19 +1136,10 @@ pub(crate) fn project_plan_requires_editorial_approval_in_tx(
 type PendingPlanReviewRow = (String, String, String, String, i64, String, i64, Option<String>);
 
 impl WorkDb {
-    /// Snapshot the runtime completion gate for this database handle's operation.
-    /// Clones share storage, but retain their own gate setting.
-    pub fn with_design_plan_completion_gate(mut self, enabled: bool) -> Self {
-        self.design_plan_completion_gate = enabled;
-        self
-    }
-
     /// Read-only admission check; terminal writes repeat it transactionally.
     pub fn require_project_plan_for_completion(&self, execution_id: &str) -> Result<()> {
-        if self.design_plan_completion_gate {
-            let conn = self.connect()?;
-            require_complete(&conn, execution_id)?;
-        }
+        let conn = self.connect()?;
+        require_complete(&conn, execution_id)?;
         Ok(())
     }
 
@@ -1573,7 +1564,7 @@ pub(super) fn apply_project_plan(
         )));
     }
     let mut context = validation_context_for_execution(tx, execution_id)?;
-    let gated = flags.background_coordinator && flags.project_plan_submission_gate;
+    let gated = flags.background_coordinator;
     // The engine fills the payload head from the live PR when it can; the task
     // column only catches up with a push on the next merge-poller pass.
     if gated && let Some(head) = payload.pr_head_sha.as_ref() {

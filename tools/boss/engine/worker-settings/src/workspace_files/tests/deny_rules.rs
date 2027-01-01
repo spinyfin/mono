@@ -561,29 +561,18 @@ fn review_guide_hook_chain_masks_literal_body_and_still_rejects_wrappers() {
 }
 
 #[test]
-fn claude_unattended_settings_cover_local_remote_and_kill_switch() {
+fn claude_unattended_settings_cover_local_and_remote() {
     let input = sample_input();
     for render in [
         render_settings_json_with_options,
         render_remote_settings_json_with_options,
     ] {
-        for disabled in [false, true] {
-            let options = crate::driver::LaunchOptions {
-                disable_claude_noninteractive: disabled,
-                ..Default::default()
-            };
-            let value: serde_json::Value = serde_json::from_str(&render(&input, &ClaudeDriver, &options)).unwrap();
-            if disabled {
-                assert!(value["enabledPlugins"].is_null());
-                assert!(value["permissions"]["denyInsteadOfPrompting"].is_null());
-                assert!(value["env"]["DISABLE_AUTOUPDATER"].is_null());
-            } else {
-                assert_eq!(value["enabledPlugins"]["cc-plugin-plan@builtin"], false);
-                assert_eq!(value["permissions"]["denyInsteadOfPrompting"], true);
-                assert_eq!(value["env"]["DISABLE_AUTOUPDATER"], "1");
-            }
-            assert!(value["hooks"]["Stop"].is_array());
-        }
+        let options = crate::driver::LaunchOptions::default();
+        let value: serde_json::Value = serde_json::from_str(&render(&input, &ClaudeDriver, &options)).unwrap();
+        assert_eq!(value["enabledPlugins"]["cc-plugin-plan@builtin"], false);
+        assert_eq!(value["permissions"]["denyInsteadOfPrompting"], true);
+        assert_eq!(value["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert!(value["hooks"]["Stop"].is_array());
     }
     let other: serde_json::Value =
         serde_json::from_str(&render_settings_json(&input, &crate::driver::CodexDriver::default())).unwrap();
