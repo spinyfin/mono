@@ -369,7 +369,8 @@ impl WorkDb {
                 )?;
             }
         }
-        commit_and_publish(tx, pending, self.event_bus())
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
     }
 }
 
