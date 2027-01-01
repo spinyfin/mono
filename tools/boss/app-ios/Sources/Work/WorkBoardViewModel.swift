@@ -175,8 +175,8 @@ final class WorkBoardViewModel {
     }
 
     /// Catches up from the cursor after foregrounding or a network path change,
-    /// and re-checks capabilities so a restarted engine with changed flags
-    /// resubscribes with the matching section list.
+    /// and re-checks capabilities. A changed `owner-questions/1` replaces the
+    /// stream with a fresh one, whose snapshot matches the engine's flag.
     func resume() {
         guard isActive else { return }
         observeCapabilityUpdates()
@@ -185,8 +185,8 @@ final class WorkBoardViewModel {
             return
         }
         Task {
-            let changed = await refreshCapabilities()
-            if changed || !isActive || self.store !== store { return }
+            await refreshCapabilities()
+            if !isActive || self.store !== store { return }
             switch store.status {
             case .idle, .failed, .upgradeRequired:
                 run(store)
@@ -348,27 +348,30 @@ final class WorkBoardViewModel {
 
     /// Re-checks server capabilities. Leaves last known capabilities unchanged
     /// when the handshake fails.
-    @discardableResult
-    func refreshCapabilities() async -> Bool {
+    func refreshCapabilities() async {
         let merge = await transport.capabilityState(BoardCapabilities.mergeWhenReady)
         let questions = await transport.capabilityState(BoardCapabilities.ownerQuestions)
         let answers = await transport.capabilityState(BoardCapabilities.answerOwnerQuestions)
-        guard !Task.isCancelled else { return false }
-        guard merge != nil || questions != nil || answers != nil else { return false }
-        return applyCapabilities(
+        guard !Task.isCancelled else { return }
+        guard merge != nil || questions != nil || answers != nil else { return }
+        applyCapabilities(
             merge: merge ?? mergeCapability,
             ownerQuestions: questions ?? ownerQuestionsCapability,
             answerOwnerQuestions: answers ?? answerOwnerQuestionsCapability
         )
     }
 
-    @discardableResult
-    private func applyCapabilities(merge: Bool, ownerQuestions: Bool, answerOwnerQuestions: Bool) -> Bool {
+    private func applyCapabilities(merge: Bool, ownerQuestions: Bool, answerOwnerQuestions: Bool) {
         mergeCapability = merge
         answerOwnerQuestionsCapability = answerOwnerQuestions
         let changed = ownerQuestions != ownerQuestionsCapability
         ownerQuestionsCapability = ownerQuestions
-        return changed && store == nil
+        // The engine omits question cards while the capability is off, and a
+        // cursor resume replays only later deltas, so a started stream needs a
+        // new snapshot. An idle one has not subscribed yet.
+        if changed, isActive, let store, store.status != .idle, let selectedProductID {
+            subscribe(to: selectedProductID)
+        }
     }
 
     private func observeCapabilityUpdates() {
@@ -412,8 +415,8 @@ final class WorkBoardViewModel {
     private func run(_ store: NavigatorStreamStore) {
         streamTask?.cancel()
         streamTask = Task {
-            let changed = await refreshCapabilities()
-            guard !Task.isCancelled, self.store === store, !changed else { return }
+            await refreshCapabilities()
+            guard !Task.isCancelled, self.store === store else { return }
             await store.run()
         }
     }

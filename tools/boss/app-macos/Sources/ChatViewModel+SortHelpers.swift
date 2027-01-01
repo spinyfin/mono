@@ -70,15 +70,6 @@ private func needsAttentionRank(for task: WorkTask) -> Int {
     (task.humanDriven && task.operatorQuestion == nil) ? 1 : 0
 }
 
-private func humanTaskPriorityRank(_ priority: String) -> Int {
-    switch priority {
-    case "critical": return 3
-    case "high": return 2
-    case "low": return 0
-    default: return 1
-    }
-}
-
 func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
     let lhsRank = needsAttentionRank(for: lhs)
     let rhsRank = needsAttentionRank(for: rhs)
@@ -91,8 +82,8 @@ func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
             rhsID: rhs.id
         )
     }
-    let lhsPriority = humanTaskPriorityRank(lhs.priority)
-    let rhsPriority = humanTaskPriorityRank(rhs.priority)
+    let lhsPriority = WorkPriority.parse(lhs.priority).rank
+    let rhsPriority = WorkPriority.parse(rhs.priority).rank
     if lhsPriority != rhsPriority { return lhsPriority > rhsPriority }
     return needsAttentionDateSort(
         lhsAsked: AutomationTime.parse(lhs.createdAt),

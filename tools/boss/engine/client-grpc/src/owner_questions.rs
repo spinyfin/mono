@@ -19,7 +19,7 @@ use boss_protocol::{
     TaskStatus,
 };
 use boss_protocol_client::v1::{
-    NavigatorFrame, NavigatorSection, OwnerQuestion, OwnerQuestionAnswerChoice, OwnerQuestionChoiceItem,
+    NavigatorCard, NavigatorFrame, NavigatorSection, OwnerQuestion, OwnerQuestionAnswerChoice, OwnerQuestionChoiceItem,
     OwnerQuestionKind, OwnerQuestionOptionLabels, OwnerQuestionOriginalSnapshot, OwnerQuestionPrerequisiteTask,
     OwnerQuestionProvenance, OwnerQuestionProvenanceOrigin, OwnerQuestionScopeDeferral,
     OwnerQuestionScopeDeferralRecord, OwnerQuestionSubject, OwnerQuestionSummary, WorkItem, navigator_frame,
@@ -129,34 +129,50 @@ pub fn summary_from_full(question: &OwnerQuestion) -> OwnerQuestionSummary {
     }
 }
 
-/// Remove `NAVIGATOR_SECTION_NEEDS_ATTENTION` cards and clear
-/// `NavigatorCard.owner_questions` on a frame when the subscriber did not
-/// request Needs Attention or `client_owner_questions` is disabled.
+/// Strip owner-question data, and the cards a subscriber must not see, from a
+/// frame.
 ///
-/// Delta frames move stripped Needs Attention cards into `removed_root_ids`
-/// so clients immediately drop them if the kill switch flips off mid-stream.
-pub fn strip_owner_questions_from_frame(frame: &mut NavigatorFrame, include_needs_attention: bool) {
-    if include_needs_attention {
+/// A subscriber that did not request Needs Attention gets none of its cards.
+/// One that did, while `client_owner_questions` is disabled, keeps actionable
+/// human-task cards (without their questions, in human-task order) and loses
+/// every other Needs Attention card.
+///
+/// Delta frames move stripped cards into `removed_root_ids` so clients
+/// immediately drop them if the kill switch flips off mid-stream.
+pub fn strip_owner_questions_from_frame(
+    frame: &mut NavigatorFrame,
+    needs_attention_requested: bool,
+    questions_enabled: bool,
+) {
+    if needs_attention_requested && questions_enabled {
         return;
     }
+    // Clears the card's questions and reports whether it stays on the stream.
+    let strip = |card: &mut NavigatorCard| {
+        card.owner_questions.clear();
+        if NavigatorSection::try_from(card.section) != Ok(NavigatorSection::NeedsAttention) {
+            return true;
+        }
+        match &card.human_task_sort_key {
+            Some(key) if needs_attention_requested => {
+                card.sort_key.clone_from(key);
+                true
+            }
+            _ => false,
+        }
+    };
     match frame.body.as_mut() {
         Some(navigator_frame::Body::Snapshot(snapshot)) => {
-            snapshot
-                .cards
-                .retain(|card| NavigatorSection::try_from(card.section) != Ok(NavigatorSection::NeedsAttention));
-            for card in &mut snapshot.cards {
-                card.owner_questions.clear();
-            }
+            snapshot.cards.retain_mut(strip);
         }
         Some(navigator_frame::Body::Delta(delta)) => {
             let mut removed: BTreeSet<String> = delta.removed_root_ids.drain(..).collect();
             let mut kept = Vec::with_capacity(delta.upserted_cards.len());
             for mut card in delta.upserted_cards.drain(..) {
-                if NavigatorSection::try_from(card.section) == Ok(NavigatorSection::NeedsAttention) {
-                    removed.insert(card.root_id);
-                } else {
-                    card.owner_questions.clear();
+                if strip(&mut card) {
                     kept.push(card);
+                } else {
+                    removed.insert(card.root_id);
                 }
             }
             delta.upserted_cards = kept;
@@ -167,13 +183,17 @@ pub fn strip_owner_questions_from_frame(frame: &mut NavigatorFrame, include_need
 }
 
 /// Clear all owner-question fields from a `WorkItem` response when
-/// `client_owner_questions` is disabled.
+/// `client_owner_questions` is disabled. An actionable human-task card stays in
+/// Needs Attention; any other Needs Attention card loses its section.
 pub fn strip_owner_questions_from_work_item(item: &mut WorkItem) {
     item.owner_questions.clear();
     if let Some(card) = item.card.as_mut() {
         card.owner_questions.clear();
         if NavigatorSection::try_from(card.section) == Ok(NavigatorSection::NeedsAttention) {
-            card.section = NavigatorSection::Unspecified as i32;
+            match &card.human_task_sort_key {
+                Some(key) => card.sort_key.clone_from(key),
+                None => card.section = NavigatorSection::Unspecified as i32,
+            }
         }
     }
 }
@@ -948,6 +968,7 @@ mod tests {
             merge: None,
             owner_questions: vec![summary.clone()],
             human_driven: false,
+            human_task_sort_key: None,
         };
         let mut r_card = q_card.clone();
         r_card.root_id = "r".into();
@@ -963,7 +984,7 @@ mod tests {
                 reset_reason: 0,
             })),
         };
-        strip_owner_questions_from_frame(&mut snap, false);
+        strip_owner_questions_from_frame(&mut snap, false, true);
         let Some(navigator_frame::Body::Snapshot(body)) = snap.body else {
             panic!("snapshot");
         };
@@ -982,7 +1003,7 @@ mod tests {
                 removed_root_ids: vec!["old".into()],
             })),
         };
-        strip_owner_questions_from_frame(&mut delta, false);
+        strip_owner_questions_from_frame(&mut delta, false, true);
         let Some(navigator_frame::Body::Delta(body)) = delta.body else {
             panic!("delta");
         };

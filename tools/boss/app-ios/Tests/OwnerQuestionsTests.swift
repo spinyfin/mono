@@ -110,9 +110,29 @@ private final class DynamicQuestionTransport: BoardTransport, Sendable {
     ) -> NavigatorStreamStore {
         requestedSections.withLock { $0.append(sections) }
         let handler = frames
-        return NavigatorStreamStore(projection: NavigatorProjection()) { _, deliver in
-            try await handler(sections, deliver)
+        return NavigatorStreamStore(projection: NavigatorProjection()) { [self] _, deliver in
+            try await handler(sections) { frame in
+                await deliver(engineView(of: frame))
+            }
         }
+    }
+
+    /// Omits question cards from snapshots while the capability is off, as the
+    /// engine does. Human-driven cards stay, without their questions.
+    private func engineView(of frame: Boss_Client_V1_NavigatorFrame) -> Boss_Client_V1_NavigatorFrame {
+        guard !capabilities.withLock({ $0.contains(BoardCapabilities.ownerQuestions) }),
+              case .snapshot(var snapshot) = frame.body
+        else { return frame }
+        snapshot.cards = snapshot.cards
+            .filter { $0.ownerQuestions.isEmpty || $0.humanDriven }
+            .map { card in
+                var card = card
+                card.ownerQuestions = []
+                return card
+            }
+        var result = frame
+        result.body = .snapshot(snapshot)
+        return result
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
@@ -288,10 +308,13 @@ final class OwnerQuestionsTests: XCTestCase {
         XCTAssertTrue(board.liveOwnerQuestions(rootID: "root-q").isEmpty)
         XCTAssertEqual(board.readyCards.map(\.rootID), ["ready-1"])
 
-        // Capability arrives: question card and content appear without hiding NeedsAttention.
+        // Capability arrives: a fresh subscription delivers the question card.
         transport.setCapabilities([BoardCapabilities.ownerQuestions])
         try await waitUntil { board.needsAttentionCards.map(\.rootID) == ["root-q"] }
-        XCTAssertEqual(transport.recordedSections.last, [.working, .ready, .needsAttention])
+        XCTAssertEqual(transport.recordedSections, [
+            [.working, .ready, .needsAttention],
+            [.working, .ready, .needsAttention],
+        ])
 
         // Capability turns off: question card and cached question data disappear immediately.
         transport.setCapabilities([])
