@@ -72,6 +72,8 @@ enum SyntaxContextParser {
     /// What the walk carries between the children of one node.
     private struct Siblings {
         let namesArrowFunction: Bool
+        /// A named declaration encloses this node's parent.
+        let enclosingNamedDeclaration: Bool
         /// The first line of the comments waiting for their code. The first
         /// child starts with whatever was waiting for its parent.
         var leading: Int?
@@ -103,15 +105,17 @@ enum SyntaxContextParser {
         // One cursor, and an explicit stack so deeply nested files cannot overflow.
         let cursor = root.treeCursor
 
-        /// Records the cursor's node and says whether to walk its children.
-        func visit(_ node: Node, _ kind: NodeKind, _ range: Range<Int>, prefix: Int?, named: Bool) -> Bool {
+        /// Records the cursor's node, says whether to walk its children, and
+        /// whether it is a declaration for the code around it.
+        func visit(_ node: Node, _ kind: NodeKind, _ range: Range<Int>, prefix: Int?, named: Bool,
+                   enclosedByNamedDeclaration: Bool) -> (descend: Bool, declaration: Bool) {
             if kind.isError || node.isMissing {
                 errors.append(range)
-                return false
+                return (false, false)
             }
             // Most tokens are leaves and nothing more.
             let hasChildren = node.childCount > 0
-            guard kind.isPiece else { return hasChildren }
+            guard kind.isPiece else { return (hasChildren, false) }
             var bodyStart: Int?
             var computed = false
             if hasChildren, cursor.goToFirstChild() {
@@ -127,18 +131,28 @@ enum SyntaxContextParser {
             let openingEnd = bodyStart.map { $0 + 1 } ?? (range.lowerBound + 3)
             let nameEnd = node.child(byFieldName: "name").map { lines($0).upperBound } ?? range.lowerBound + 1
             let cappedEnd = min(openingEnd, range.lowerBound + 3)
+            // An arrow with no name of its own still identifies its line when
+            // nothing named around it does, as in a wrapped component or a
+            // test callback.
+            let declaration = kind.isDeclaration || (kind.isProperty && computed)
+                || (kind.isArrowFunction && (named || !enclosedByNamedDeclaration))
             nodes.append(SyntaxContextNode(
                 lines: start..<range.upperBound,
                 opening: start..<min(range.upperBound, max(cappedEnd, nameEnd)),
-                declaration: kind.isDeclaration || (kind.isProperty && computed) || (kind.isArrowFunction && named),
+                declaration: declaration,
                 codeStart: range.lowerBound))
-            return hasChildren
+            return (hasChildren, declaration)
         }
 
         let rootKind = lookup(root)
         var stack: [Siblings] = []
-        if visit(root, rootKind, lines(root), prefix: nil, named: false), cursor.goToFirstChild() {
-            stack.append(Siblings(namesArrowFunction: rootKind.namesArrowFunction))
+        let rootVisit = visit(root, rootKind, lines(root), prefix: nil, named: false,
+                              enclosedByNamedDeclaration: false)
+        if rootVisit.descend, cursor.goToFirstChild() {
+            stack.append(Siblings(
+                namesArrowFunction: rootKind.namesArrowFunction,
+                enclosingNamedDeclaration: rootKind.isDeclaration
+                    || (rootKind.isProperty && rootVisit.declaration)))
         }
         while !stack.isEmpty {
             try Task.checkCancellation()
@@ -149,6 +163,7 @@ enum SyntaxContextParser {
             if let end = stack[depth].previousEnd, range.lowerBound > end + 1 { stack[depth].leading = nil }
             let prefix = stack[depth].leading
             let named = stack[depth].namesArrowFunction
+            let enclosingNamedDeclaration = stack[depth].enclosingNamedDeclaration
             if nodeKind.isAttachment {
                 // A comment after code on the same line describes that code,
                 // not the sibling that follows.
@@ -159,8 +174,18 @@ enum SyntaxContextParser {
                 stack[depth].codeEnd = range.upperBound - 1
             }
             stack[depth].previousEnd = range.upperBound - 1
-            if visit(node, nodeKind, range, prefix: prefix, named: named), cursor.goToFirstChild() {
-                stack.append(Siblings(namesArrowFunction: nodeKind.namesArrowFunction, leading: prefix))
+            let result = visit(node, nodeKind, range, prefix: prefix, named: named,
+                               enclosedByNamedDeclaration: enclosingNamedDeclaration)
+            if result.descend, cursor.goToFirstChild() {
+                // Only a declaration with a name hides an anonymous arrow's
+                // own opening. Another anonymous arrow is still a useful,
+                // more specific context for the code inside it.
+                let namesChildren = enclosingNamedDeclaration || nodeKind.isDeclaration
+                    || (nodeKind.isProperty && result.declaration) || (nodeKind.isArrowFunction && named)
+                stack.append(Siblings(
+                    namesArrowFunction: nodeKind.namesArrowFunction,
+                    enclosingNamedDeclaration: namesChildren,
+                    leading: prefix))
                 continue
             }
             while !stack.isEmpty, !cursor.gotoNextSibling() {

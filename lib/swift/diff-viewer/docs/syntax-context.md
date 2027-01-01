@@ -136,7 +136,7 @@ keep a copy of each binary, and alternate `<binary> bench <dir>/benchmark.patch
 --base-dir <dir>/base --output <report.json>`, adding `--mode side-by-side` for
 that layout and `--context patch` or `--context syntax` for the new build. All 30
 invocations exited with code 0. The held-parse test separately verifies that
-first-frame display does not wait for parsing.
+first-frame display does not wait on parsing beyond the bounded time.
 
 ### Context walk cost
 
@@ -145,8 +145,8 @@ array and looked up each node's line range twice. It now uses one tree cursor,
 reads each node's rows from the parser once and does not descend into leaves.
 
 Verdict: **faster** under the syntax policy: background coloring finishes 29.5
-ms (-25.5%) unified and 28.8 ms (-24.9%) side by side earlier. It is still 7.2
-to 7.4 ms (+9 to 10%) later than under the patch policy in the same build.
+ms (-25.5%) unified and 28.8 ms (-24.9%) side by side earlier. It is still 7.4
+to 7.5 ms (+9 to 10%) later than under the patch policy in the same build.
 
 Medians of five fresh processes per layout and variant, `-c opt`, on the same
 Apple M2 Max (macOS 27.3.1), same corpus, viewport and script as above. Before is

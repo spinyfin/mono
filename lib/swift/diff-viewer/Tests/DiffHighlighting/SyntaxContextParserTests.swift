@@ -147,6 +147,29 @@ final class SyntaxContextParserTests: XCTestCase {
             change: "send()", shows: ["const onClick"], hides: ["function Panel"])
     }
 
+    func testWrappedTSXComponentWithoutAnEnclosingDeclarationShowsItsOpening() async throws {
+        let rows = (0..<30).map { "            <Row value={\($0)} />\n" }.joined()
+        let source = "const Panel = forwardRef((props, ref) => {\n"
+            + "    return (\n"
+            + "        <section>\n"
+            + rows
+            + "        </section>\n"
+            + "    );\n"
+            + "});\n"
+        try await assertContext(
+            .tsx, source, change: "<Row value={20} />",
+            shows: ["const Panel = forwardRef", "<Row value={0} />"],
+            hides: ["<Row value={10} />"])
+    }
+
+    func testCallbackWithoutAnEnclosingDeclarationShowsItsOpening() async throws {
+        let body = (0..<30).map { "        step(\($0));\n" }.joined()
+        try await assertContext(
+            .tsx, "it(\"renders the panel\", () => {\n" + body + "});\n",
+            change: "step(20)", shows: ["it(\"renders the panel\""],
+            hides: ["step(10)"])
+    }
+
     func testCommentLongerThanTheBudgetKeepsOnlyTheLinesNearestTheDeclaration() async throws {
         let comment = (0..<40).map { "// reason \($0);\n" }.joined()
         let body = (0..<30).map { "    step(\($0));\n" }.joined()
