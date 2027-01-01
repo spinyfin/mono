@@ -209,8 +209,9 @@ pub(super) fn apply_plan_to_tasks(
                     .filter(|task| !task_is_underway(tx, task).unwrap_or(true))
                     .collect();
                 for dependent in &kept_outside {
-                    out.proposals.push(Proposal::note(
+                    out.proposals.push(Proposal::waits_on_dropped(
                         dependent,
+                        prior.task.id.clone(),
                         format!(
                             "It waits on `{}`, which the plan no longer contains.",
                             prior.task.name.trim()
@@ -555,17 +556,25 @@ fn rewire_blocks(
             None => task_is_underway(tx, &task)?,
         };
         if protected && !archived.contains(dependent) {
-            let names = |ids: Vec<&str>| -> Result<Vec<String>> {
-                ids.into_iter()
-                    .map(|id| Ok(query_task(tx, id)?.map_or_else(|| id.to_owned(), |task| task.name)))
-                    .collect()
-            };
-            let proposed = new
-                .iter()
-                .filter(|(from, _)| from == dependent)
-                .map(|(_, to)| to.as_str())
-                .collect();
-            Proposal::merge_dependencies(&mut out.proposals, &task, names(proposed)?);
+            let mut stmt = tx.prepare(
+                "SELECT prerequisite_id FROM work_item_dependencies
+                 WHERE dependent_id = ?1 AND relation = 'blocks'",
+            )?;
+            let mut proposed: BTreeSet<String> = stmt
+                .query_map([dependent], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for prerequisite in &removed {
+                proposed.remove(*prerequisite);
+            }
+            for prerequisite in &added {
+                proposed.insert((*prerequisite).to_owned());
+            }
+            let mut proposed_names: Vec<String> = proposed
+                .into_iter()
+                .map(|id| Ok(query_task(tx, &id)?.map_or(id, |task| task.name)))
+                .collect::<Result<_>>()?;
+            proposed_names.sort();
+            Proposal::merge_dependencies(&mut out.proposals, &task, proposed_names);
             continue;
         }
         let mut removed_any = false;
@@ -603,29 +612,52 @@ fn rewire_blocks(
 }
 
 /// End keep-gating holds whose dropped tasks no longer have unstarted outside
-/// waiters. `held_task_id` limits the scan to one task; `skip_dependent` treats
-/// that waiter as already resolved (the owner answered its decision).
+/// waiters. `design_task_id` and `held_task_id` limit the scan; `skip_dependent`
+/// treats that waiter as already resolved (the owner answered its decision).
 pub(super) fn settle_keep_gating_holds_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
     now: &str,
+    design_task_id: Option<&str>,
     held_task_id: Option<&str>,
     skip_dependent: Option<&str>,
 ) -> Result<()> {
-    let holds: Vec<(String, Option<String>)> = if let Some(task_id) = held_task_id {
-        let mut stmt = tx.prepare(
-            "SELECT task_id, pr_url FROM project_plan_holds
-             WHERE task_id = ?1 AND correction_work_item_id = design_task_id",
-        )?;
-        let rows = stmt.query_map([task_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    } else {
-        let mut stmt = tx.prepare(
-            "SELECT task_id, pr_url FROM project_plan_holds
-             WHERE correction_work_item_id = design_task_id",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
+    if !super::correction_enabled(tx)? {
+        return Ok(());
+    }
+    let holds: Vec<(String, Option<String>)> = match (design_task_id, held_task_id) {
+        (Some(design_id), Some(task_id)) => {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, pr_url FROM project_plan_holds
+                 WHERE design_task_id = ?1 AND task_id = ?2 AND correction_work_item_id = design_task_id",
+            )?;
+            let rows = stmt.query_map(params![design_id, task_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+        (Some(design_id), None) => {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, pr_url FROM project_plan_holds
+                 WHERE design_task_id = ?1 AND correction_work_item_id = design_task_id",
+            )?;
+            let rows = stmt.query_map([design_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+        (None, Some(task_id)) => {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, pr_url FROM project_plan_holds
+                 WHERE task_id = ?1 AND correction_work_item_id = design_task_id",
+            )?;
+            let rows = stmt.query_map([task_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+        (None, None) => {
+            let mut stmt = tx.prepare(
+                "SELECT task_id, pr_url FROM project_plan_holds
+                 WHERE correction_work_item_id = design_task_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
     };
     for (task_id, pr_url) in holds {
         let waiters = dependents_of(tx, &task_id, Some(RELATION_BLOCKS))?;

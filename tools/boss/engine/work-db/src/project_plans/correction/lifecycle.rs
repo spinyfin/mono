@@ -206,7 +206,7 @@ pub(crate) fn reconcile_open_corrections_in_tx(
     for design_task_id in designs {
         reconcile_one(tx, pending, &design_task_id, background_coordinator_enabled, now)?;
     }
-    apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, None)?;
+    apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, None, None)?;
     for design_task_id in decisions::pending_designs(tx)? {
         decisions::raise_next(tx, pending, &design_task_id, now)?;
     }

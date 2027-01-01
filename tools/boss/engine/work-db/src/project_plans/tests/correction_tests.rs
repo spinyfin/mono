@@ -1442,6 +1442,264 @@ fn a_keep_gating_hold_ends_when_the_outside_dependency_is_removed() {
 }
 
 #[test]
+fn unchanged_followup_preserves_keep_gating_hold() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let owner = task(&db, &design);
+    let outside = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(project.clone())
+                .name("Outside waiter")
+                .description("Waits on generated-file cleanup.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: replace.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+    assert!(hold_reason(&db, &replace.id).is_some());
+
+    let (_followup, follow_exec) =
+        start_followup_from_design(&db, &design, "Doc-only follow-up", "https://github.com/o/r/pull/43");
+    assert!(refusal(&db, &follow_exec, &[]).is_none());
+
+    assert!(
+        hold_reason(&db, &replace.id)
+            .unwrap_or_default()
+            .contains("other work still waits"),
+        "releasing an unchanged follow-up must keep the keep-gating hold: {:?}",
+        hold_reason(&db, &replace.id)
+    );
+    assert_ne!(task(&db, &replace.id).status, TaskStatus::Archived);
+}
+
+#[test]
+fn answering_nothing_on_outside_waiter_keeps_hold_and_edge() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let owner = task(&db, &design);
+    let outside = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(project.clone())
+                .name("Outside waiter")
+                .description("Waits on generated-file cleanup.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: replace.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+
+    let question = open_question(&db, &design);
+    assert!(
+        question
+            .question
+            .explanation
+            .contains("makes this task wait on it instead of the dropped prerequisite"),
+        "{}",
+        question.question.explanation
+    );
+    assert!(
+        question
+            .question
+            .explanation
+            .contains("The dropped prerequisite stays held and this task keeps waiting on it"),
+        "{}",
+        question.question.explanation
+    );
+
+    answer(&db, &question.question.id, "Nothing");
+    assert!(hold_reason(&db, &replace.id).is_some());
+    assert_ne!(task(&db, &replace.id).status, TaskStatus::Archived);
+    assert_eq!(waits_on(&db, &outside.id), ["Delete generated files"]);
+    assert_eq!(task(&db, &outside.id).status, TaskStatus::Blocked);
+}
+
+#[test]
+fn answering_follow_up_on_outside_waiter_repoints_wait_and_settles_only_its_hold() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let keep = task_named(&db, &project, "Keep storage");
+    let owner = task(&db, &design);
+    let outside = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id.clone())
+                .project_id(project.clone())
+                .name("Outside waiter")
+                .description("Waits on generated-file cleanup.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: replace.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+
+    // Seed a separate keep-gating hold belonging to another design task that
+    // the same outside waiter also depends on; answering the first design's
+    // card must not settle the other design's hold.
+    let other_design = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(project.clone())
+                .name("Other design")
+                .description("Another approved design.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: keep.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO project_plan_holds (task_id, design_task_id, correction_work_item_id, pr_url, reason)
+             VALUES (?1, ?2, ?2, ?3, 'other design keep-gating hold')",
+            params![keep.id, other_design.id, CORRECTION_PR],
+        )
+        .unwrap();
+
+    let question = open_question(&db, &design);
+    answer(&db, &question.question.id, "Add a follow-up");
+
+    assert!(hold_reason(&db, &replace.id).is_none());
+    assert_eq!(task(&db, &replace.id).status, TaskStatus::Archived);
+    assert_eq!(
+        hold_reason(&db, &keep.id).as_deref(),
+        Some("other design keep-gating hold"),
+        "answering one design's card must not settle another design's keep-gating hold"
+    );
+    assert_ne!(task(&db, &keep.id).status, TaskStatus::Archived);
+
+    let deps = waits_on(&db, &outside.id);
+    assert!(
+        deps.iter().any(|name| name == "Apply plan correction: Outside waiter"),
+        "outside waiter must wait on the created follow-up: {deps:?}"
+    );
+    assert!(
+        !deps.iter().any(|name| name == "Delete generated files"),
+        "outside waiter must stop waiting on the dropped prerequisite: {deps:?}"
+    );
+    assert_eq!(task(&db, &outside.id).status, TaskStatus::Blocked);
+}
+
+#[test]
+fn removing_dependency_with_switch_off_does_not_settle_keep_gating_hold() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let owner = task(&db, &design);
+    let outside = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(project.clone())
+                .name("Outside waiter")
+                .description("Waits on generated-file cleanup.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: replace.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+    assert!(hold_reason(&db, &replace.id).is_some());
+
+    db.set_project_plan_correction(false).unwrap();
+    db.remove_dependency(boss_protocol::RemoveDependencyInput {
+        dependent: outside.id,
+        prerequisite: replace.id.clone(),
+        relation: None,
+        reason: None,
+    })
+    .unwrap();
+
+    assert!(hold_reason(&db, &replace.id).is_some());
+    assert_ne!(task(&db, &replace.id).status, TaskStatus::Archived);
+}
+
+#[test]
+fn outside_waiter_proposed_dependencies_include_unrelated_prerequisites() {
+    let (_dir, db, design, _, project) = seeded();
+    let keep = task_named(&db, &project, "Keep storage");
+    let owner = task(&db, &design);
+    let unrelated = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id.clone())
+                .project_id(project.clone())
+                .name("Unrelated prerequisite")
+                .description("Must stay in Waits on proposed.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let outside = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(project.clone())
+                .name("Outside running waiter")
+                .description("Waits on both planned storage and an unrelated task.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: keep.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: outside.id.clone(),
+        prerequisite: unrelated.id.clone(),
+        relation: None,
+    })
+    .unwrap();
+    run_task(&db, &outside.id, ExecutionStatus::Running);
+
+    let repo = "https://github.com/o/other";
+    let _other = crate::test_support::create_test_product_with_repo(&db, "Other outside dep", Some(repo));
+    let mut plan = original_plan();
+    plan.entries[0].target_repo_remote_url = Some(repo.to_owned());
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let explanation = open_question(&db, &design).question.explanation;
+    assert!(
+        explanation.contains("Waits on proposed: Keep storage; Unrelated prerequisite"),
+        "{explanation}"
+    );
+}
+
+#[test]
 fn an_interrupted_merge_applies_exactly_once_after_restart() {
     let (dir, db, design, _, project) = seeded();
     let rename = task_named(&db, &project, "Clean leftover flags");

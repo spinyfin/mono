@@ -23,10 +23,11 @@ pub(crate) fn settle_keep_gating_holds_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
     now: &str,
+    design_task_id: Option<&str>,
     held_task_id: Option<&str>,
     skip_dependent: Option<&str>,
 ) -> Result<()> {
-    apply::settle_keep_gating_holds_in_tx(tx, pending, now, held_task_id, skip_dependent)
+    apply::settle_keep_gating_holds_in_tx(tx, pending, now, design_task_id, held_task_id, skip_dependent)
 }
 
 use std::collections::{HashMap, HashSet};
@@ -812,7 +813,8 @@ fn hold_reason(pr_url: Option<&str>) -> String {
 
 fn clear_holds_for_design(tx: &Transaction<'_>, design_task_id: &str) -> Result<()> {
     tx.execute(
-        "DELETE FROM project_plan_holds WHERE design_task_id = ?1",
+        "DELETE FROM project_plan_holds
+         WHERE design_task_id = ?1 AND correction_work_item_id != design_task_id",
         [design_task_id],
     )?;
     Ok(())
@@ -916,6 +918,9 @@ fn place_holds(
         }
     };
     for key in keys {
+        if key.starts_with("dropped:") {
+            continue;
+        }
         let Some((task_id, _, _, _)) = mapped_task(tx, design_task_id, &key)? else {
             continue;
         };
@@ -925,13 +930,21 @@ fn place_holds(
         if !task_is_unstarted(tx, &task)? || task.is_parked() {
             continue;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO project_plan_holds
+        let changed = tx.execute(
+            "INSERT INTO project_plan_holds
                  (task_id, design_task_id, correction_work_item_id, pr_url, reason)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 design_task_id = excluded.design_task_id,
+                 correction_work_item_id = excluded.correction_work_item_id,
+                 pr_url = excluded.pr_url,
+                 reason = excluded.reason
+             WHERE project_plan_holds.correction_work_item_id != project_plan_holds.design_task_id",
             params![task.id, design_task_id, correction_work_item_id, pr_url, reason],
         )?;
-        stage_task_board_change(pending, tx, &task.id)?;
+        if changed > 0 {
+            stage_task_board_change(pending, tx, &task.id)?;
+        }
     }
     Ok(())
 }
@@ -942,7 +955,10 @@ fn clear_holds_for_design_with_events(
     pending: &mut PendingEvents,
 ) -> Result<()> {
     let held: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT task_id FROM project_plan_holds WHERE design_task_id = ?1")?;
+        let mut stmt = tx.prepare(
+            "SELECT task_id FROM project_plan_holds
+             WHERE design_task_id = ?1 AND correction_work_item_id != design_task_id",
+        )?;
         let rows = stmt.query_map([design_task_id], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };

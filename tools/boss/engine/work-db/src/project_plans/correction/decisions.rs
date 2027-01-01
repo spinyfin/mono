@@ -14,9 +14,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{CREATED_VIA_ENGINE_AUTO, live_execution_exists, pr_label};
+use crate::add_dependency_edge_in_tx;
 use crate::event_publish::PendingEvents;
 use crate::project_plans::cards::PlanOwnerCard;
 use crate::project_plans::{query_task, raise_plan_owner_card_in_tx};
+use crate::work_dependencies::{RELATION_BLOCKS, delete_edge};
 
 const TELL: &str = "Tell the agent";
 const REVISE: &str = "Revise the PR";
@@ -37,6 +39,8 @@ pub(crate) struct Proposal {
     pub depends_on: Option<Vec<String>>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub dropped_prerequisites: Vec<String>,
 }
 
 impl Proposal {
@@ -69,6 +73,14 @@ impl Proposal {
         }
     }
 
+    pub(super) fn waits_on_dropped(task: &Task, dropped_task_id: String, note: String) -> Self {
+        Self {
+            notes: vec![note],
+            dropped_prerequisites: vec![dropped_task_id],
+            ..Self::for_task(task)
+        }
+    }
+
     pub(super) fn merge_dependencies(all: &mut Vec<Self>, task: &Task, depends_on: Vec<String>) {
         match all.iter_mut().find(|proposal| proposal.task_id == task.id) {
             Some(proposal) => proposal.depends_on = Some(depends_on),
@@ -85,6 +97,7 @@ impl Proposal {
         self.description = other.description.or(self.description.take());
         self.depends_on = other.depends_on.or(self.depends_on.take());
         self.notes.extend(other.notes);
+        self.dropped_prerequisites.extend(other.dropped_prerequisites);
     }
 }
 
@@ -233,6 +246,7 @@ fn comparison(conn: &Connection, task: &Task, proposal: &Proposal) -> Result<Str
 fn build_card(conn: &Connection, task: &Task, pr_url: &str, proposal: &Proposal) -> Result<PlanOwnerCard> {
     let state = State::of(conn, task)?;
     let choices = state.choices();
+    let dropped_wait = !proposal.dropped_prerequisites.is_empty();
     // The card validator wants one section per button, naming its consequence.
     let effects: String = choices
         .iter()
@@ -240,7 +254,14 @@ fn build_card(conn: &Connection, task: &Task, pr_url: &str, proposal: &Proposal)
             let effect = match *choice {
                 TELL => "Sends the running worker a note with the corrected plan.",
                 REVISE => "Opens a revision on the existing pull request to match the corrected plan.",
+                FOLLOW_UP if dropped_wait => {
+                    "Files a new task, not started, for the remaining plan change, \
+                     and makes this task wait on it instead of the dropped prerequisite."
+                }
                 FOLLOW_UP => "Files a new task, not started, for the remaining plan change.",
+                _ if dropped_wait => {
+                    "Leaves the work as it is. The dropped prerequisite stays held and this task keeps waiting on it."
+                }
                 _ => "Leaves the work as it is.",
             };
             format!("{choice}:\n{effect}\n")
@@ -405,6 +426,7 @@ pub(crate) fn answer_in_tx(
         "The implementation plan was corrected on {pr_url}. Bring this work in line with it.\n\n{}",
         comparison(tx, &task, &proposal)?
     );
+    let mut created_follow_up = None;
     match choice {
         TELL if live_execution_exists(tx, &task.id)? => {
             effect.agent_note = Some(CorrectionAgentNote {
@@ -417,19 +439,38 @@ pub(crate) fn answer_in_tx(
             // The pull request merged or closed since the card was raised.
             Err(err) => {
                 tracing::warn!(?err, task_id = %task.id, "plan correction revision unavailable; filing a follow-up");
-                effect
-                    .touched
-                    .push(follow_up(tx, &design_task_id, &task, &brief, now)?.id);
+                let created = follow_up(tx, &design_task_id, &task, &brief, now)?;
+                effect.touched.push(created.id.clone());
+                created_follow_up = Some(created.id);
             }
         },
         // A worker that stopped before the answer gets the change as a task.
-        TELL | FOLLOW_UP => effect
-            .touched
-            .push(follow_up(tx, &design_task_id, &task, &brief, now)?.id),
+        TELL | FOLLOW_UP => {
+            let created = follow_up(tx, &design_task_id, &task, &brief, now)?;
+            effect.touched.push(created.id.clone());
+            created_follow_up = Some(created.id);
+        }
         _ => {}
     }
     resolve(tx, id, choice, now)?;
-    super::apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, Some(&task_id))?;
+    if let Some(follow_up_id) = created_follow_up.as_deref()
+        && !proposal.dropped_prerequisites.is_empty()
+    {
+        add_dependency_edge_in_tx(pending, tx, &task.id, follow_up_id, RELATION_BLOCKS, now)?;
+        for dropped_id in &proposal.dropped_prerequisites {
+            delete_edge(tx, &task.id, dropped_id, RELATION_BLOCKS)?;
+        }
+        for dropped_id in &proposal.dropped_prerequisites {
+            super::apply::settle_keep_gating_holds_in_tx(
+                tx,
+                pending,
+                now,
+                Some(&design_task_id),
+                Some(dropped_id),
+                Some(&task_id),
+            )?;
+        }
+    }
     raise_next(tx, pending, &design_task_id, now)?;
     Ok(Some(effect))
 }

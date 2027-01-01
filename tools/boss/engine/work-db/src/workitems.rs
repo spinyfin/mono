@@ -2286,6 +2286,7 @@ impl WorkDb {
                 &tx,
                 &mut pending,
                 &now,
+                None,
                 Some(prerequisite_id),
                 None,
             )?;

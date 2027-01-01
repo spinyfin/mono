@@ -30,29 +30,52 @@ pub trait BreakdownSource: Send + Sync {
     async fn file_at(&self, pr_url: &str, path: &str, sha: &str) -> Result<Option<String>>;
 }
 
+#[async_trait]
+trait RevisionsClient: Send + Sync {
+    async fn pr_view_json(&self, pr_url: &str, fields: &str) -> Result<serde_json::Value>;
+    async fn merge_base(&self, repo: &str, base_ref: &str, head_sha: &str) -> Result<String>;
+}
+
+struct GhRevisionsClient;
+
+#[async_trait]
+impl RevisionsClient for GhRevisionsClient {
+    async fn pr_view_json(&self, pr_url: &str, fields: &str) -> Result<serde_json::Value> {
+        boss_github::pr_files::fetch_pr_view_json(pr_url, fields).await
+    }
+
+    async fn merge_base(&self, repo: &str, base_ref: &str, head_sha: &str) -> Result<String> {
+        boss_github::compare::fetch_merge_base(repo, base_ref, head_sha).await
+    }
+}
+
+async fn fetch_pr_revisions(pr_url: &str, client: &impl RevisionsClient) -> Result<PrRevisions> {
+    let view = client.pr_view_json(pr_url, "baseRefOid,headRefOid,files").await?;
+    let sha = |key: &str| {
+        view.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("PR view of {pr_url} has no `{key}`"))
+    };
+    let base_ref = sha("baseRefOid")?;
+    let head_sha = sha("headRefOid")?;
+    let repo = boss_github::pr_url::repo_from_pr_url(pr_url)
+        .with_context(|| format!("`{pr_url}` is not a GitHub pull request URL"))?;
+    let base_sha = client.merge_base(repo, &base_ref, &head_sha).await?;
+    Ok(PrRevisions {
+        base_sha,
+        head_sha,
+        files: boss_github::pr_files::parse_changed_file_paths(&view),
+    })
+}
+
 /// [`BreakdownSource`] backed by `gh`.
 pub struct GhBreakdownSource;
 
 #[async_trait]
 impl BreakdownSource for GhBreakdownSource {
     async fn revisions(&self, pr_url: &str) -> Result<PrRevisions> {
-        let view = boss_github::pr_files::fetch_pr_view_json(pr_url, "baseRefOid,headRefOid,files").await?;
-        let sha = |key: &str| {
-            view.get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .with_context(|| format!("PR view of {pr_url} has no `{key}`"))
-        };
-        let base_ref = sha("baseRefOid")?;
-        let head_sha = sha("headRefOid")?;
-        let repo = boss_github::pr_url::repo_from_pr_url(pr_url)
-            .with_context(|| format!("`{pr_url}` is not a GitHub pull request URL"))?;
-        let base_sha = boss_github::compare::fetch_merge_base(repo, &base_ref, &head_sha).await?;
-        Ok(PrRevisions {
-            base_sha,
-            head_sha,
-            files: boss_github::pr_files::parse_changed_file_paths(&view),
-        })
+        fetch_pr_revisions(pr_url, &GhRevisionsClient).await
     }
 
     async fn file_at(&self, pr_url: &str, path: &str, sha: &str) -> Result<Option<String>> {
@@ -163,6 +186,73 @@ mod tests {
 
     fn design(section: &str) -> String {
         format!("# Design\n\n## Proposed implementation task breakdown\n\n{section}\n")
+    }
+
+    struct StubRevisionsClient {
+        view: serde_json::Value,
+        merge_base_sha: String,
+        compare_args: std::sync::Mutex<Option<(String, String, String)>>,
+    }
+
+    #[async_trait]
+    impl RevisionsClient for StubRevisionsClient {
+        async fn pr_view_json(&self, _pr_url: &str, fields: &str) -> Result<serde_json::Value> {
+            assert_eq!(fields, "baseRefOid,headRefOid,files");
+            Ok(self.view.clone())
+        }
+
+        async fn merge_base(&self, repo: &str, base_ref: &str, head_sha: &str) -> Result<String> {
+            *self.compare_args.lock().unwrap() = Some((repo.to_owned(), base_ref.to_owned(), head_sha.to_owned()));
+            Ok(self.merge_base_sha.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn revisions_uses_merge_base_instead_of_base_ref_oid() {
+        let client = StubRevisionsClient {
+            view: serde_json::json!({
+                "baseRefOid": "base-branch-tip",
+                "headRefOid": "head",
+                "files": [{ "path": "docs/design.md" }],
+            }),
+            merge_base_sha: "merge-base".into(),
+            compare_args: std::sync::Mutex::new(None),
+        };
+        let revisions = fetch_pr_revisions("https://github.com/o/r/pull/1", &client)
+            .await
+            .unwrap();
+        assert_eq!(
+            *client.compare_args.lock().unwrap(),
+            Some(("o/r".into(), "base-branch-tip".into(), "head".into()))
+        );
+        assert_eq!(revisions.base_sha, "merge-base");
+        assert_eq!(revisions.head_sha, "head");
+        assert_eq!(revisions.files, vec!["docs/design.md"]);
+
+        let source: Arc<dyn BreakdownSource> = Arc::new(MapSource {
+            revisions,
+            files: HashMap::from([
+                (
+                    ("docs/design.md".into(), "merge-base".into()),
+                    design("### Implement storage"),
+                ),
+                (
+                    ("docs/design.md".into(), "head".into()),
+                    design("### Implement storage"),
+                ),
+                (
+                    ("docs/design.md".into(), "base-branch-tip".into()),
+                    design("### Implement storage and an index"),
+                ),
+            ]),
+        });
+        let (_, changed) = changed_breakdowns(&source, "https://github.com/o/r/pull/1")
+            .await
+            .unwrap();
+        assert!(
+            changed.is_empty(),
+            "the merge-base section matches the head; a later base-branch tip must not refuse"
+        );
     }
 
     #[tokio::test]
