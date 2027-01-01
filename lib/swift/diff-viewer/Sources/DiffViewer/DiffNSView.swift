@@ -833,26 +833,44 @@ public final class DiffNSView: NSView {
         onPickedLinesChange?(range.flatMap { pickedLines(for: $0) })
     }
 
+    /// Resolves the picked endpoints to their exact text and hunk identity.
+    /// Revealed context lines are read from the file's expansion contents and
+    /// attributed to the following hunk (or the last hunk for trailing context).
     public func pickedLines(for range: DiffLineRange) -> DiffPickedLines? {
         guard let model,
               let fileIndex = model.document.files.firstIndex(where: { $0.id == range.file })
         else { return nil }
         let file = model.diffFile(at: fileIndex)
         let source = model.source(ofFile: fileIndex)
-        func found(_ number: Int) -> (line: DiffLine, hunk: DiffHunk)? {
+        func hunkID(forGap gap: Int) -> DiffHunkID? {
+            guard !file.hunks.isEmpty else { return nil }
+            let index = file.hunks.indices.contains(gap) ? gap : file.hunks.count - 1
+            return file.hunks[index].id
+        }
+        func found(_ number: Int) -> (text: String, hunkID: DiffHunkID?, gap: Int?)? {
             for hunk in file.hunks {
                 for line in hunk.lines {
                     if line.address(in: file.id, side: range.side)?.lineNumber == number {
-                        return (line, hunk)
+                        let text = String(decoding: source.document.bytes[line.byteRange], as: UTF8.self)
+                        return (text, hunk.id, nil)
                     }
                 }
             }
+            if let row = model.row(side: range.side, lineNumber: number, inFile: fileIndex),
+               case let .expandedContext(gap, offset) = model[DiffRowPosition(file: fileIndex, row: row)],
+               let expansion = model.expansion(ofFile: fileIndex),
+               expansion.gaps.indices.contains(gap),
+               let contents = expansion.contents {
+                let text = String(decoding: contents.bytes(in: expansion.gaps[gap], offset: offset), as: UTF8.self)
+                return (text, nil, gap)
+            }
             return nil
         }
-        guard let first = found(range.firstLine), let last = found(range.lastLine) else { return nil }
-        let firstText = String(decoding: source.document.bytes[first.line.byteRange], as: UTF8.self)
-        let lastText = String(decoding: source.document.bytes[last.line.byteRange], as: UTF8.self)
-        return DiffPickedLines(range: range, firstText: firstText, lastText: lastText, hunkID: first.hunk.id)
+        guard let first = found(range.firstLine), let last = found(range.lastLine),
+              let hunkID = first.hunkID ?? last.hunkID
+                  ?? first.gap.flatMap(hunkID(forGap:)) ?? last.gap.flatMap(hunkID(forGap:))
+        else { return nil }
+        return DiffPickedLines(range: range, firstText: first.text, lastText: last.text, hunkID: hunkID)
     }
 
     // MARK: Collapsing

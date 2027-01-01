@@ -231,11 +231,24 @@ package final class DiffCanvasView: NSView {
               expansion.gaps.indices.contains(gap),
               let contents = expansion.contents else { return 0 }
         let line = contents.line(in: expansion.gaps[gap], offset: offset)
+        let fileID = layout.diffFile(at: position.file).id
         let columns = layout.columns(inWidth: painter.visible.width, file: position.file)
         var widest: CGFloat = 0
         for column in columns {
+            let (decorations, addAddress): (GutterDecorations, DiffLineAddress?)
+            if layout.picksLines || !layout.marks.isEmpty {
+                (decorations, addAddress) = self.decorations(
+                    for: line, at: position, column: column, fileID: fileID, in: layout)
+            } else {
+                decorations = GutterDecorations()
+                addAddress = nil
+            }
             let painted = paint(line, at: position, in: column, words: [], moved: false, moveLabel: nil,
-                                decorations: GutterDecorations(), row: row, with: painter, in: layout)
+                                decorations: decorations, row: row, with: painter, in: layout)
+            if let frame = painted.decorations.addButton, let addAddress {
+                addButtons.append(GutterHit(frame: frame, value: addAddress))
+            }
+            markHits.append(contentsOf: painted.decorations.marks)
             widest = max(widest, painted.width)
         }
         if columns.count > 1 { painter.drawDivider(before: columns[1], in: row) }
@@ -394,7 +407,7 @@ package final class DiffCanvasView: NSView {
     private func updateHover(at point: CGPoint) {
         guard let layoutModel, layoutModel.picksLines,
               let row = layoutModel.position(atOffset: point.y),
-              case .lines = layoutModel[row] else { return clearHover() }
+              layoutModel.isCodeRow(row) else { return clearHover() }
         let visible = visibleArea
         let columns = layoutModel.columns(inWidth: visible.width, file: row.file)
         let x = point.x - visible.minX
@@ -411,7 +424,7 @@ package final class DiffCanvasView: NSView {
     private func gutterAddress(at point: CGPoint) -> DiffLineAddress? {
         guard let layoutModel, layoutModel.picksLines,
               let row = layoutModel.position(atOffset: point.y),
-              case .lines = layoutModel[row] else { return nil }
+              layoutModel.isCodeRow(row) else { return nil }
         let visible = visibleArea
         let x = point.x - visible.minX
         let columns = layoutModel.columns(inWidth: visible.width, file: row.file)

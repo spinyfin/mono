@@ -273,25 +273,35 @@ extension DiffNSView: NSUserInterfaceValidations {
     }
 
     private func selectableAddresses(in row: DiffRowPosition, layout: DiffLayout) -> [DiffLineAddress] {
-        guard case let .lines(hunk, old, new) = layout[row] else { return [] }
-        let file = layout.diffFile(at: row.file)
-        let lines = file.hunks[hunk].lines
-        if layout.mode == .sideBySide {
-            if let old, let new, old == new {
-                return lines[new].address(in: file.id, side: .new).map { [$0] } ?? []
+        switch layout[row] {
+        case let .expandedContext(gap, offset):
+            guard let expansion = layout.expansion(ofFile: row.file),
+                  expansion.gaps.indices.contains(gap),
+                  let contents = expansion.contents else { return [] }
+            let line = contents.line(in: expansion.gaps[gap], offset: offset)
+            return line.address(in: layout.diffFile(at: row.file).id, side: .new).map { [$0] } ?? []
+        case let .lines(hunk, old, new):
+            let file = layout.diffFile(at: row.file)
+            let lines = file.hunks[hunk].lines
+            if layout.mode == .sideBySide {
+                if let old, let new, old == new {
+                    return lines[new].address(in: file.id, side: .new).map { [$0] } ?? []
+                }
+                var result: [DiffLineAddress] = []
+                if let old, let address = lines[old].address(in: file.id, side: .old) {
+                    result.append(address)
+                }
+                if let new, let address = lines[new].address(in: file.id, side: .new) {
+                    result.append(address)
+                }
+                return result
             }
-            var result: [DiffLineAddress] = []
-            if let old, let address = lines[old].address(in: file.id, side: .old) {
-                result.append(address)
-            }
-            if let new, let address = lines[new].address(in: file.id, side: .new) {
-                result.append(address)
-            }
-            return result
+            guard let index = old ?? new else { return [] }
+            let side: DiffSide = lines[index].kind == .deletion ? .old : .new
+            return lines[index].address(in: file.id, side: side).map { [$0] } ?? []
+        default:
+            return []
         }
-        guard let index = old ?? new else { return [] }
-        let side: DiffSide = lines[index].kind == .deletion ? .old : .new
-        return lines[index].address(in: file.id, side: side).map { [$0] } ?? []
     }
 
     private func address(in row: DiffRowPosition, side: DiffSide?) -> DiffLineAddress? {

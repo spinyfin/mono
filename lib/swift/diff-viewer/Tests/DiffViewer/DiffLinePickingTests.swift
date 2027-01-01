@@ -954,4 +954,124 @@ final class DiffLinePickingTests: XCTestCase {
         XCTAssertEqual(view.pickedRange?.first, address(view, "notes.md", .new, 3))
     }
 
+    private func expandableSample() -> DiffDocument {
+        let oldLines = (1...30).map { "line \($0)" }
+        var newLines = oldLines
+        newLines.insert("added after 12", at: 12)
+        let old = Data((oldLines.joined(separator: "\n") + "\n").utf8)
+        let new = Data((newLines.joined(separator: "\n") + "\n").utf8)
+        return DiffDocument(files: [
+            DiffFileInput(oldPath: "f.rs", newPath: "f.rs", status: .modified,
+                          source: .contents(old: old, new: new)),
+        ])
+    }
+
+    private func waitForExpansion(_ view: DiffNSView) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if view.model?.expansion(ofFile: 0)?.contents != nil { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("hidden-context expansion never arrived")
+    }
+
+    func testRevealedContextPickingDragAndMarks() async throws {
+        for mode in [DiffMode.unified, .sideBySide] {
+            let document = expandableSample()
+            let view = try await makeView(document, mode: mode,
+                                          frame: NSRect(x: 0, y: 0, width: 700, height: 600), picking: true)
+            try await waitForExpansion(view)
+            let fileID = document.files[0].id
+            let firstHunkID = document.files[0].hunks[0].id
+            let revealedAddress = DiffLineAddress(file: fileID, side: .new, lineNumber: 1)
+            let revealedMark = DiffLineMark(id: "rev-1", address: revealedAddress,
+                                            symbol: "?", accessibilityLabel: "Revealed note")
+            view.marks = [revealedMark]
+            let closedLaneWidth = try XCTUnwrap(view.model?.markLaneWidth)
+            XCTAssertEqual(closedLaneWidth, 0)
+
+            XCTAssertTrue(view.expandContext(.all, file: 0, gap: 0))
+            let openLaneWidth = try XCTUnwrap(view.model?.markLaneWidth)
+            XCTAssertGreaterThan(openLaneWidth, 0)
+
+            var lastPicked: DiffPickedLines?
+            view.onPickedLinesChange = { lastPicked = $0 }
+            var clickedMarks: [DiffLineMark] = []
+            view.onMarkClick = { clickedMarks.append($0) }
+
+            // Hover / add button and pick on a revealed context line.
+            let revealedRow = try XCTUnwrap(view.model?.position(of: revealedAddress))
+            let add = try addHit(view, revealedAddress)
+            try click(view, at: center(add.frame))
+            XCTAssertEqual(view.pickedRange, DiffLineRange(first: revealedAddress, last: revealedAddress))
+            XCTAssertEqual(lastPicked?.firstText, "line 1")
+            XCTAssertEqual(lastPicked?.lastText, "line 1")
+            XCTAssertEqual(lastPicked?.hunkID, firstHunkID)
+
+            // Mark hit on revealed line is recorded and clickable.
+            let mark = try markHit(view, id: revealedMark.id)
+            try click(view, at: center(mark.frame))
+            XCTAssertEqual(clickedMarks, [revealedMark])
+
+            // VoiceOver description includes "picked" and mark label, and actions include pick & mark.
+            draw(view)
+            let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+            let voElement = try XCTUnwrap(children.first {
+                ($0.accessibilityValue() as? String)?.contains("Line 1, unchanged") == true
+            })
+            let voValue = try XCTUnwrap(voElement.accessibilityValue() as? String)
+            XCTAssertTrue(voValue.contains("picked"))
+            XCTAssertTrue(voValue.contains("Revealed note"))
+            let actionNames = voElement.accessibilityCustomActions()?.map(\.name) ?? []
+            XCTAssertTrue(actionNames.contains(mode == .sideBySide ? "Pick New Line" : "Pick Line"))
+            XCTAssertTrue(actionNames.contains("Revealed note"))
+
+            // Clearing pick refreshes VoiceOver description on the revealed row.
+            view.clearPickedRange()
+            let updatedValue = try XCTUnwrap(voElement.accessibilityValue() as? String)
+            XCTAssertFalse(updatedValue.contains("picked"))
+
+            // Gutter click and Shift-click onto revealed lines.
+            let revealedTwo = DiffLineAddress(file: fileID, side: .new, lineNumber: 2)
+            let gutterY = try XCTUnwrap(view.model?.offset(of: revealedRow)) + metrics.lineHeight / 2
+            let gutterColumn = try XCTUnwrap(view.model?.column(mode == .sideBySide ? .new : nil,
+                                                                inWidth: view.scrollView.contentView.bounds.width,
+                                                                file: 0))
+            let gutterPoint = CGPoint(x: gutterColumn.minX + 10, y: gutterY)
+            try click(view, at: gutterPoint)
+            XCTAssertEqual(view.pickedRange, DiffLineRange(first: revealedAddress, last: revealedAddress))
+            let secondRow = try XCTUnwrap(view.model?.position(of: revealedTwo))
+            let secondGutterY = try XCTUnwrap(view.model?.offset(of: secondRow)) + metrics.lineHeight / 2
+            try click(view, at: CGPoint(x: gutterColumn.minX + 10, y: secondGutterY), modifiers: [.shift])
+            XCTAssertEqual(view.pickedRange, DiffLineRange(first: revealedAddress, last: revealedTwo))
+            XCTAssertEqual(lastPicked?.firstText, "line 1")
+            XCTAssertEqual(lastPicked?.lastText, "line 2")
+
+            // Dragging from a hunk line into a revealed context line never yields nil.
+            view.clearPickedRange()
+            let hunkLine = DiffLineAddress(file: fileID, side: .new, lineNumber: document.files[0].hunks[0].id.newStart)
+            let hunkAdd = try addHit(view, hunkLine)
+            try mouse(.leftMouseDown, view, at: center(hunkAdd.frame))
+            try mouse(.leftMouseDragged, view, at: CGPoint(x: gutterColumn.minX + 10, y: gutterY))
+            try mouse(.leftMouseUp, view, at: CGPoint(x: gutterColumn.minX + 10, y: gutterY))
+            XCTAssertEqual(view.pickedRange, DiffLineRange(first: revealedAddress, last: hunkLine))
+            let dragged = try XCTUnwrap(lastPicked)
+            XCTAssertEqual(dragged.firstText, "line 1")
+            XCTAssertEqual(dragged.hunkID, firstHunkID)
+
+            // Keyboard movement and picking reach revealed context lines.
+            view.clearPickedRange()
+            view.scroll(by: CGPoint(x: 0, y: -10_000))
+            try press(view, "x")
+            XCTAssertEqual(view.pickedRange?.first, revealedAddress)
+            try press(view, "j")
+            try press(view, "x")
+            XCTAssertEqual(view.pickedRange?.first, revealedTwo)
+
+            // Closing context shrinks the mark lane width again.
+            XCTAssertTrue(view.resetContext(file: 0))
+            XCTAssertEqual(view.model?.markLaneWidth, 0)
+        }
+    }
+
 }

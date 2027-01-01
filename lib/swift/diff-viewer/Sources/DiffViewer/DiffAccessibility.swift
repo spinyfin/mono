@@ -34,7 +34,14 @@ extension DiffLayout {
             if let expansion = expansion(ofFile: row.file), expansion.gaps.indices.contains(gap),
                let contents = expansion.contents {
                 let line = contents.line(in: expansion.gaps[gap], offset: offset)
-                return spokenLine(line, inFile: row.file, bytes: contents.bytes(in: expansion.gaps[gap], offset: offset))
+                var spoken = spokenLine(line, inFile: row.file,
+                                        bytes: contents.bytes(in: expansion.gaps[gap], offset: offset),
+                                        pickedRange: picksLines ? pickedRange : nil)
+                let marks = marks(on: [line], in: file.id)
+                if !marks.isEmpty {
+                    spoken += ". Marks: " + marks.map(\.accessibilityLabel).joined(separator: ", ")
+                }
+                return spoken
             }
             return "Unchanged line"
         case let .lines(hunk, old, new):
@@ -56,11 +63,15 @@ extension DiffLayout {
     package func marks(in row: DiffRowPosition, file: DiffFile, hunk: Int,
                        indices: [Int?]) -> [DiffLineMark] {
         let lines = file.hunks[hunk].lines
+        return marks(on: indices.compactMap { $0 }.map { lines[$0] }, in: file.id)
+    }
+
+    func marks(on lines: [DiffLine], in fileID: DiffFileID) -> [DiffLineMark] {
         var seen: Set<String> = []
         var result: [DiffLineMark] = []
-        for index in indices.compactMap({ $0 }) {
+        for line in lines {
             for side in [DiffSide.old, .new] {
-                guard let address = lines[index].address(in: file.id, side: side) else { continue }
+                guard let address = line.address(in: fileID, side: side) else { continue }
                 for mark in marks(at: address) where seen.insert(mark.id).inserted {
                     result.append(mark)
                 }
@@ -253,46 +264,77 @@ extension DiffCanvasView {
 
     private func customActions(for row: DiffRowPosition,
                                in layout: DiffLayout) -> [NSAccessibilityCustomAction] {
-        guard case let .lines(hunk, old, new) = layout[row] else { return [] }
         let file = layout.diffFile(at: row.file)
-        let lines = file.hunks[hunk].lines
         var actions: [NSAccessibilityCustomAction] = []
-        if layout.picksLines {
-            var picks: [(side: String, address: DiffLineAddress)] = []
-            if layout.mode == .sideBySide {
-                if let old, let address = lines[old].address(in: file.id, side: .old) {
-                    picks.append(("Old", address))
-                }
-                if let new, let address = lines[new].address(in: file.id, side: .new) {
-                    picks.append(("New", address))
-                }
-            } else {
-                let index = old ?? new
-                if let index {
-                    let side: DiffSide = lines[index].kind == .deletion ? .old : .new
-                    if let address = lines[index].address(in: file.id, side: side) {
-                        picks.append(("", address))
+        let rowMarks: [DiffLineMark]
+        switch layout[row] {
+        case let .lines(hunk, old, new):
+            let lines = file.hunks[hunk].lines
+            if layout.picksLines {
+                var picks: [(side: String, address: DiffLineAddress)] = []
+                if layout.mode == .sideBySide {
+                    if let old, let address = lines[old].address(in: file.id, side: .old) {
+                        picks.append(("Old", address))
+                    }
+                    if let new, let address = lines[new].address(in: file.id, side: .new) {
+                        picks.append(("New", address))
+                    }
+                } else {
+                    if let index = old ?? new {
+                        let side: DiffSide = lines[index].kind == .deletion ? .old : .new
+                        if let address = lines[index].address(in: file.id, side: side) {
+                            picks.append(("", address))
+                        }
                     }
                 }
+                actions.append(contentsOf: pickActions(for: picks))
             }
-            for pick in picks {
-                let prefix = pick.side.isEmpty ? "" : "\(pick.side) "
-                let pickName = "Pick \(prefix)Line"
-                actions.append(NSAccessibilityCustomAction(name: pickName) { [weak self] in
-                    MainActor.assumeIsolated { self?.pick(pick.address, extending: false) }
-                    return true
-                })
-                let extendName = "Extend Picked Range to \(prefix)Line"
-                actions.append(NSAccessibilityCustomAction(name: extendName) { [weak self] in
-                    MainActor.assumeIsolated { self?.pick(pick.address, extending: true) }
-                    return true
-                })
+            let indices = old == new ? [old] : [old, new]
+            rowMarks = layout.marks(in: row, file: file, hunk: hunk, indices: indices)
+        case let .expandedContext(gap, offset):
+            guard let expansion = layout.expansion(ofFile: row.file),
+                  expansion.gaps.indices.contains(gap),
+                  let contents = expansion.contents else { return [] }
+            let line = contents.line(in: expansion.gaps[gap], offset: offset)
+            if layout.picksLines {
+                var picks: [(side: String, address: DiffLineAddress)] = []
+                if layout.mode == .sideBySide {
+                    if let address = line.address(in: file.id, side: .old) {
+                        picks.append(("Old", address))
+                    }
+                    if let address = line.address(in: file.id, side: .new) {
+                        picks.append(("New", address))
+                    }
+                } else if let address = line.address(in: file.id, side: .new) {
+                    picks.append(("", address))
+                }
+                actions.append(contentsOf: pickActions(for: picks))
             }
+            rowMarks = layout.marks(on: [line], in: file.id)
+        default:
+            return []
         }
-        let indices = old == new ? [old] : [old, new]
-        for mark in layout.marks(in: row, file: file, hunk: hunk, indices: indices) {
+        for mark in rowMarks {
             actions.append(NSAccessibilityCustomAction(name: mark.accessibilityLabel) { [weak self] in
                 MainActor.assumeIsolated { self?.onMarkClick?(mark) }
+                return true
+            })
+        }
+        return actions
+    }
+
+    private func pickActions(for picks: [(side: String, address: DiffLineAddress)]) -> [NSAccessibilityCustomAction] {
+        var actions: [NSAccessibilityCustomAction] = []
+        for pick in picks {
+            let prefix = pick.side.isEmpty ? "" : "\(pick.side) "
+            let pickName = "Pick \(prefix)Line"
+            actions.append(NSAccessibilityCustomAction(name: pickName) { [weak self] in
+                MainActor.assumeIsolated { self?.pick(pick.address, extending: false) }
+                return true
+            })
+            let extendName = "Extend Picked Range to \(prefix)Line"
+            actions.append(NSAccessibilityCustomAction(name: extendName) { [weak self] in
+                MainActor.assumeIsolated { self?.pick(pick.address, extending: true) }
                 return true
             })
         }
@@ -325,7 +367,7 @@ extension DiffCanvasView {
     func refreshPickedAccessibility() {
         guard let layoutModel else { return }
         for (row, element) in accessibilityElements where row.row != 0 {
-            if case .lines = layoutModel[row] {
+            if layoutModel.isCodeRow(row) {
                 let description = layoutModel.spokenDescription(of: row, pickedRange: pickedRange)
                 if element.accessibilityRole() == .button {
                     element.setAccessibilityLabel(description)
