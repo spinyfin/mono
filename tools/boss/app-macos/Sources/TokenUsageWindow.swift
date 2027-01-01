@@ -37,6 +37,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
     case overTime
     case experiments
     case reviewYield
+    case routing
 
     var id: String { rawValue }
     var title: String {
@@ -48,6 +49,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
         case .overTime: return "Over time"
         case .experiments: return "Experiments"
         case .reviewYield: return "Review yield"
+        case .routing: return "Routing"
         }
     }
 
@@ -147,6 +149,14 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
     case experimentsDurationFailed = "experiments-duration-failed"
     /// Experiments tab when an older engine omitted execution durations.
     case experimentsDurationUnavailable = "experiments-duration-unavailable"
+    /// Routing tab with a populated decision list.
+    case routing
+    /// Routing tab with no decisions.
+    case routingEmpty = "routing-empty"
+    /// Routing tab after the list request failed.
+    case routingError = "routing-error"
+    /// Routing tab with the first row expanded.
+    case routingExpanded = "routing-expanded"
 
     var isOverTime: Bool {
         switch self {
@@ -194,12 +204,20 @@ enum TokenUsageCaptureScene: String, Equatable, Sendable {
         }
     }
 
+    var isRouting: Bool {
+        switch self {
+        case .routing, .routingEmpty, .routingError, .routingExpanded: return true
+        default: return false
+        }
+    }
+
     var initialTab: TokenUsageTab {
         if isOverTime { return .overTime }
         if isExperiments { return .experiments }
         if self == .topRuns { return .topRuns }
         if isByStage { return .byStage }
         if isWaste { return .waste }
+        if isRouting { return .routing }
         return .breakdown
     }
 }
@@ -266,6 +284,10 @@ struct TokenUsageWindow: View {
     @State private var windowVisible = true
     @State private var refreshGate = TokenUsageRefreshGate()
     @State private var refreshTask: Task<Void, Never>?
+    @State private var routingDriver: String?
+    @State private var routingClass: String?
+    @State private var routingBasis: String?
+    @State private var routingMode: String?
 
     private let captureScene: TokenUsageCaptureScene?
     private let pollTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
@@ -395,6 +417,8 @@ struct TokenUsageWindow: View {
                 experimentsContent
             case .reviewYield:
                 reviewYieldContent
+            case .routing:
+                routingContent
             }
         }
         .frame(minWidth: 900, minHeight: 520)
@@ -425,6 +449,8 @@ struct TokenUsageWindow: View {
                 requestAll()
             } else if tab == .reviewYield {
                 requestReviews()
+            } else if tab == .routing {
+                requestRouteDecisions()
             }
         }
         .onChange(of: chatModel.tokenUsage.invalidations) { _, _ in
@@ -471,6 +497,11 @@ struct TokenUsageWindow: View {
                 }
                 requestExperimentComparison()
             }
+            if newTab == .routing { requestRouteDecisions() }
+        }
+        .onChange(of: routingFingerprint) { _, _ in
+            guard hasAppeared, tab == .routing else { return }
+            requestRouteDecisions()
         }
         .onChange(of: queryFingerprint) { _, _ in
             focusMissedBecauseTruncated = false
@@ -703,6 +734,23 @@ struct TokenUsageWindow: View {
         )
     }
 
+    private var routingContent: some View {
+        let decisions = chatModel.routeDecisions.report ?? []
+        return TokenUsageRoutingView(
+            decisions: decisions,
+            loading: chatModel.routeDecisions.loading,
+            error: chatModel.routeDecisions.error,
+            connected: chatModel.isConnected || chatModel.routeDecisions.report != nil,
+            driver: $routingDriver,
+            workClass: $routingClass,
+            basis: $routingBasis,
+            mode: $routingMode,
+            expandedIDs: captureScene == .routingExpanded
+                ? Set(decisions.prefix(1).map(\.id))
+                : []
+        )
+    }
+
     private var reviewProducts: [(id: String, name: String)] {
         var names = Dictionary(chatModel.products.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         for product in chatModel.reviewYield.report?.scopeDecisions?.products ?? [] {
@@ -738,7 +786,7 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 560)
+                .frame(width: 640)
                 NativeSegmentedPicker(
                     "Range",
                     selection: $range,
@@ -759,7 +807,7 @@ struct TokenUsageWindow: View {
                     Toggle("Roll up revisions", isOn: $rollUpRevisions)
                         .toggleStyle(.checkbox)
                 }
-                if tab != .reviewYield {
+                if tab != .reviewYield && tab != .routing {
                     Toggle("Estimated USD", isOn: estimateUsdBinding)
                         .toggleStyle(.checkbox)
                 }
@@ -814,6 +862,17 @@ struct TokenUsageWindow: View {
                     }
                     Spacer()
                     if experimentComparisonLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            } else if tab == .routing {
+                HStack {
+                    Text("Each row is a stored routing decision. Grouping applies to the other tabs.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if chatModel.routeDecisions.loading {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -1039,6 +1098,7 @@ struct TokenUsageWindow: View {
                 case .byStage, .waste: return chatModel.tokenUsageStageBreakdown.receivedAt
                 case .topRuns: return chatModel.topRuns.receivedAt
                 case .reviewYield: return chatModel.reviewYield.receivedAt
+                case .routing: return chatModel.routeDecisions.receivedAt
                 case .experiments:
                     if effectiveComparisonTarget == .sol {
                         return chatModel.solComparison.receivedAt
@@ -1053,7 +1113,7 @@ struct TokenUsageWindow: View {
                     let age = Date().timeIntervalSince(received)
                     // Where the engine pushes changes, data is current until
                     // it says otherwise, however old the last read is.
-                    let pushed = tab != .reviewYield && chatModel.isConnected
+                    let pushed = tab != .reviewYield && tab != .routing && chatModel.isConnected
                         && chatModel.tokenUsage.report?.listing != nil
                     let stale = pushed
                         ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
@@ -1505,6 +1565,14 @@ struct TokenUsageWindow: View {
         "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(groupSecondary?.rawValue ?? "")-\(rollUpRevisions)-\(estimateUsd)-\(selectedExperiment ?? "")-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
     }
 
+    /// Range plus Routing-tab filters. Kept off `queryFingerprint` so changing
+    /// a routing filter does not re-request the rows the other tabs share.
+    private var routingFingerprint: String {
+        // Custom dates count only while the custom range is selected.
+        let custom = range == .custom ? "\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)" : ""
+        return "\(range.rawValue)-\(custom)-\(routingDriver ?? "")-\(routingClass ?? "")-\(routingBasis ?? "")-\(routingMode ?? "")"
+    }
+
     private var seriesFingerprint: String {
         "\(range.rawValue)-\(customSince.timeIntervalSince1970)-\(customUntil.timeIntervalSince1970)-\(groupPrimary?.rawValue ?? "")-\(estimateUsd)-\(selectedExperiment ?? "")-\(selectedFilterValues.map { "\($0.key.rawValue):\($0.value.sorted().joined(separator: ","))" }.sorted().joined(separator: "|"))"
     }
@@ -1703,6 +1771,7 @@ struct TokenUsageWindow: View {
         if tab.usesStageBreakdown { requestStageBreakdown() }
         if tab == .experiments { requestExperimentComparison() }
         if tab == .reviewYield { requestReviews() }
+        if tab == .routing { requestRouteDecisions() }
     }
 
     /// Re-read after the engine reported a change, once the gate allows it.
@@ -1724,6 +1793,19 @@ struct TokenUsageWindow: View {
         let query = makeQuery()
         chatModel.requestReviewYield(since: query.sinceEpochS, until: query.untilEpochS, experiment: selectedExperiment)
         chatModel.requestFindingRejections(since: query.sinceEpochS, until: query.untilEpochS, product: reviewProduct)
+    }
+
+    private func requestRouteDecisions() {
+        let rows = makeQuery()
+        chatModel.requestRouteDecisions(RouteDecisionFilter(
+            driver: routingDriver,
+            workClass: routingClass,
+            basis: routingBasis,
+            mode: routingMode,
+            sinceEpochS: range == .all ? nil : rows.sinceEpochS,
+            untilEpochS: range == .all ? nil : rows.untilEpochS,
+            limit: RouteFormatter.listLimit
+        ), selection: routingFingerprint)
     }
 
     private func issueRowsQuery() {

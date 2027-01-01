@@ -94,7 +94,18 @@ enum WorkHistoryComponentScene {
         model.isConnected = true
         model.engine.simulateConnectedForTesting = true
         model.engine.outboundRecorder = { payload in
-            guard payload["type"] as? String == "get_work_item_history" else { return }
+            let type = payload["type"] as? String
+            if type == "get_execution_route_decisions" {
+                DispatchQueue.main.async {
+                    let executionId = payload["execution_id"] as? String ?? ""
+                    let requestID = model.executionRoutes[executionId]?.pendingRequestId
+                    model.receiveExecutionRouteDecisions(
+                        executionId: executionId, decisions: [], requestId: requestID
+                    )
+                }
+                return
+            }
+            guard type == "get_work_item_history" else { return }
             DispatchQueue.main.async {
                 let requestID = model.workItemHistories[task.id]?.pendingRequestId
                 if state.hasPrefix("history-disabled") {

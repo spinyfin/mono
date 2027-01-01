@@ -803,6 +803,17 @@ final class ChatViewModel: ObservableObject {
     /// Per-work-item lifetime cost, keyed by work item id, for the cost section
     /// of the work-item detail views.
     @Published var workItemCosts: [String: WorkItemCostSessionState] = [:]
+    /// Token Usage Routing tab: latest `list_route_decisions` reply.
+    @Published var routeDecisions = RouteDecisionSessionState()
+    /// Per-execution routing decisions, keyed by execution id, for the work
+    /// item route section.
+    @Published var executionRoutes: [String: RouteDecisionSessionState] = [:]
+    /// Filters and range of the last Routing tab request.
+    var routeDecisionsSelection: String?
+    /// Route sections on screen, by work item.
+    var routeConsumerTokensByTaskID: [String: Set<UUID>] = [:]
+    /// Executions updated while their decision request was in flight.
+    var executionRoutesStale: Set<String> = []
     @Published var workItemHistories: [String: WorkItemHistoryState] = [:]
     var workItemHistoryRefreshTask: Task<Void, Never>?
     var workItemHistoryRefreshTaskID: String?

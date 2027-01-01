@@ -2037,6 +2037,24 @@ final class EngineClient: @unchecked Sendable {
             } else {
                 emit(.error(message: "received invalid work_item_cost_report payload", requestId: envelopeRequestId))
             }
+        case "route_decisions":
+            if let raw = payload["decisions"], let decisions = RouteDecision.parseList(raw) {
+                emit(.routeDecisions(decisions: decisions, requestId: envelopeRequestId))
+            } else {
+                emit(.error(message: "received invalid route_decisions payload", requestId: envelopeRequestId))
+            }
+        case "execution_route_decisions":
+            let executionId = payload["execution_id"] as? String ?? ""
+            if let raw = payload["decisions"], let decisions = RouteDecision.parseList(raw) {
+                emit(.executionRouteDecisions(
+                    executionId: executionId, decisions: decisions, requestId: envelopeRequestId
+                ))
+            } else {
+                emit(.error(
+                    message: "received invalid execution_route_decisions payload",
+                    requestId: envelopeRequestId
+                ))
+            }
         case "work_item_history":
             if let raw = payload["history"], let history = WorkItemHistory.parse(raw) {
                 emit(.workItemHistory(history: history, requestId: envelopeRequestId))
