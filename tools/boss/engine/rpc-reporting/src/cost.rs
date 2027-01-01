@@ -553,6 +553,7 @@ pub async fn handle_get_token_usage_series(
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
         .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
         .completed_at_start_epoch_s(boss_cost_report::COMPLETED_AT_MIGRATION_EPOCH_S)
+        .reasoning_start_epoch_s(boss_cost_report::REASONING_LAUNCH_TUPLE_MIGRATION_EPOCH_S)
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .maybe_bucket(bucket)
         .maybe_group_by(group_by)

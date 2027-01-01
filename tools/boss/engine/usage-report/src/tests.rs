@@ -362,6 +362,38 @@ fn a_task_with_two_drivers_appears_under_both_groups_with_only_matching_executio
     }
 }
 
+#[test]
+fn reasoning_grouping_prefers_launch_value_and_falls_back_to_task_current() {
+    let mut launched = tokens(run("r1", "e1", "t1", BASE_EPOCH_S), 1, 0, 0, 0);
+    launched.execution_reasoning = Some("investigation".into());
+    let legacy = tokens(run("r2", "e2", "t1", BASE_EPOCH_S + 1), 1, 0, 0, 0);
+    let mut task_record = task("t1", "t1", 2);
+    task_record.reasoning = Some("standard".into());
+    let mut query = window();
+    query.group_by = vec![UsageDimension::Reasoning];
+
+    let report = build(&query, &records(vec![launched, legacy], vec![task_record]));
+
+    let mut groups: Vec<_> = report
+        .groups
+        .iter()
+        .map(|group| (group.key[0].value.as_str(), group.measurement.runs_total))
+        .collect();
+    groups.sort();
+    assert_eq!(groups, [("investigation", 1), ("standard", 1)]);
+    let launched_node = report
+        .groups
+        .iter()
+        .find(|group| group.key[0].value == "investigation")
+        .unwrap()
+        .tasks[0]
+        .executions
+        .iter()
+        .find(|execution| execution.execution_id == "e1")
+        .unwrap();
+    assert_eq!(launched_node.reasoning_launched.as_deref(), Some("investigation"));
+}
+
 // ── Chains ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -2770,6 +2802,7 @@ fn series_excludes_kiro_from_buckets_shares_and_ratios_and_reports_excluded_coun
         .generated_at_epoch_s(day0 + DAY)
         .capture_start_epoch_s(CAPTURE_START)
         .completed_at_start_epoch_s(CAPTURE_START)
+        .reasoning_start_epoch_s(CAPTURE_START)
         .retention_max_age_secs(RETENTION)
         .bucket(UsageBucketWidth::Day)
         .build();

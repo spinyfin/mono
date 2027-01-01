@@ -1021,6 +1021,7 @@ fn launch_record<'a>(
         .driver(&spawn.driver)
         .model(&spawn.model)
         .maybe_effort_level(spawn.effort_level)
+        .maybe_reasoning(spawn.reasoning)
         .maybe_effort_value(spawn.persisted_effort_value())
         .effort_source(spawn.effort_source.as_str())
         .maybe_experiment_arms(spawn.experiment_arms.as_deref())

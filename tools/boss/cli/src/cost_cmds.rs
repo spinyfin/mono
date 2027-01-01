@@ -244,8 +244,9 @@ pub(crate) struct CostRowsArgs {
     /// execution_kind, spend_class, driver, model, effort, reasoning,
     /// task_status, execution_status, end_reason, coverage, host,
     /// experiment_arm, pipeline_stage, pr_outcome, review_round, review_batch_outcome,
-    /// deleted, created_via. Reasoning is the task's current setting; the launch
-    /// tuple does not record it. Group figures and totals always cover every
+    /// deleted, created_via. Reasoning is the execution's launch-time value,
+    /// falling back to the task's current setting for executions that predate
+    /// launch-time capture. Group figures and totals always cover every
     /// matching run.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,

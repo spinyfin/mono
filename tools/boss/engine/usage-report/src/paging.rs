@@ -561,7 +561,7 @@ impl<'a> SortRow<'a> {
             driver: execution.driver.clone().unwrap_or_default(),
             model: unique(execution_models(execution)),
             effort: execution.effort_launched.as_deref().unwrap_or_default(),
-            reasoning: "",
+            reasoning: execution.reasoning_launched.as_deref().unwrap_or_default(),
             status: &execution.status,
             measurement: &execution.measurement,
             calls: &execution.calls,

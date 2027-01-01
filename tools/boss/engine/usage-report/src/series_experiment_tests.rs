@@ -19,6 +19,7 @@ fn query(group_by: UsageDimension, experiment: Option<&str>) -> UsageSeriesQuery
         .generated_at_epoch_s(DAY0 + 2 * DAY)
         .capture_start_epoch_s(CAPTURE_START)
         .completed_at_start_epoch_s(1_782_805_232)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(14 * DAY)
         .bucket(UsageBucketWidth::Day)
         .group_by(group_by)

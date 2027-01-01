@@ -312,6 +312,7 @@ pub fn work_execution_from_proto(value: proto::WorkExecution) -> Result<WorkExec
         driver: value.driver,
         model: value.model,
         effort_level: value.effort_level.map(effort_from_proto).transpose()?,
+        reasoning: None,
         allow_dirty: value.allow_dirty,
         branch_naming: branch_naming_from_proto(
             value.branch_naming.ok_or(ConvertError::MissingField("branch_naming"))?,
@@ -618,6 +619,7 @@ mod tests {
             driver: Some("codex".to_owned()),
             model: Some("gpt-5".to_owned()),
             effort_level: Some(EffortLevel::Large),
+            reasoning: None,
             allow_dirty: true,
             branch_naming: BranchNaming::CustomPrefix {
                 prefix: "custom/".to_owned(),

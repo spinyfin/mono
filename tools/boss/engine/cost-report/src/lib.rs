@@ -350,6 +350,11 @@ pub use boss_usage_report::TOKEN_CAPTURE_START_EPOCH_S;
 /// this instant forward.
 pub const COMPLETED_AT_MIGRATION_EPOCH_S: i64 = 1_782_805_232;
 
+/// 2027-01-01T00:00:00Z — when `work_executions.reasoning` began to be
+/// recorded at spawn. Earlier executions fall back to the task's current
+/// reasoning setting.
+pub const REASONING_LAUNCH_TUPLE_MIGRATION_EPOCH_S: i64 = 1_798_761_600;
+
 pub use boss_engine_storage_values::{CostRunRecord, CostRunRecordBuilder};
 
 const NO_VALUE_LABEL: &str = "(none)";

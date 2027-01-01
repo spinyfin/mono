@@ -424,6 +424,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         driver,
         execution_model: Some(model),
         execution_effort: None,
+        execution_reasoning: None,
         execution_effort_value: None,
         execution_effort_source: None,
         execution_run_done_outcome: None,

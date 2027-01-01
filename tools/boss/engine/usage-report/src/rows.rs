@@ -839,6 +839,7 @@ fn execution_nodes(runs: &[&RunFacts<'_>], time_zone: chrono_tz::Tz) -> Vec<Exec
                 )
                 .maybe_driver(first.driver.map(str::to_owned))
                 .maybe_effort_launched(rec.execution_effort.clone())
+                .maybe_reasoning_launched(rec.execution_reasoning.clone())
                 .maybe_effort_value(reported_effort_value(
                     rec.execution_effort_value.as_deref(),
                     rec.execution_effort_source.as_deref(),

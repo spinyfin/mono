@@ -1204,7 +1204,7 @@ struct TokenUsageWindow: View {
         .width(min: 60, ideal: 70)
         TableColumn("Reasoning", value: \.sortReasoning) { node in
             Text(node.reasoning)
-                .help(node.kind == .task || node.kind == .revision ? "Current setting" : "")
+                .help(node.kind == .task || node.kind == .revision ? "Task's current setting" : "")
         }
         .width(min: 80, ideal: 90)
         TableColumn("Status", value: \.sortStatus) { node in

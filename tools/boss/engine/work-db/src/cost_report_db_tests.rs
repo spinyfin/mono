@@ -101,6 +101,7 @@ fn cancellation_writers_preserve_provenance_without_failure_badges() {
             .generated_at_epoch_s(4_000_000_000)
             .capture_start_epoch_s(0)
             .completed_at_start_epoch_s(0)
+            .reasoning_start_epoch_s(0)
             .retention_max_age_secs(86_400)
             .bucket(boss_protocol::UsageBucketWidth::Week)
             .group_by(boss_protocol::UsageDimension::EndReason)
@@ -391,6 +392,7 @@ fn pre_window_live_peer_is_reported_without_counting_its_tokens() {
         .generated_at_epoch_s(2000)
         .capture_start_epoch_s(0)
         .completed_at_start_epoch_s(0)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(86_400)
         .bucket(boss_protocol::UsageBucketWidth::Hour)
         .build();
@@ -1248,6 +1250,7 @@ fn usage_series_completion_cost_includes_member_run_after_until_independent_of_s
             .generated_at_epoch_s(10_000)
             .capture_start_epoch_s(0)
             .completed_at_start_epoch_s(0)
+            .reasoning_start_epoch_s(0)
             .retention_max_age_secs(14 * 86_400)
             .bucket(UsageBucketWidth::Week)
             .build();
@@ -1294,6 +1297,7 @@ fn usage_series_records_pull_out_of_window_chain_runs_for_tasks_completed_in_win
         .generated_at_epoch_s(now)
         .capture_start_epoch_s(1_785_144_180)
         .completed_at_start_epoch_s(1_782_805_232)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(14 * 86_400)
         .bucket(UsageBucketWidth::Week)
         .build();
@@ -1412,6 +1416,7 @@ fn usage_series_loads_pre_window_runs_of_in_window_finished_executions() {
         .generated_at_epoch_s(6_000)
         .capture_start_epoch_s(0)
         .completed_at_start_epoch_s(0)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(14 * 86_400)
         .bucket(UsageBucketWidth::Hour)
         .group_by(UsageDimension::Model)

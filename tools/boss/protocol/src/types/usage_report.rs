@@ -144,7 +144,8 @@ pub enum UsageDimension {
     EffortValue,
     /// Where the execution's driver-level reasoning effort came from.
     EffortSource,
-    /// The task's *current* reasoning setting; the launch tuple does not record it.
+    /// The execution's launch-time reasoning, falling back to the task's
+    /// current setting for executions that predate launch-time capture.
     Reasoning,
     TaskStatus,
     ExecutionStatus,
@@ -1014,6 +1015,10 @@ pub struct ExecutionUsageNode {
     pub runs: Vec<RunUsageRow>,
     pub driver: Option<String>,
     pub effort_launched: Option<String>,
+    /// The reasoning mode recorded on the execution at launch. `None` for
+    /// executions that predate launch-time reasoning capture.
+    #[serde(default)]
+    pub reasoning_launched: Option<String>,
     /// Resolved driver-level reasoning effort at launch, or `"none"` for a
     /// driver without an effort knob. `None` means unknown.
     #[serde(default)]
