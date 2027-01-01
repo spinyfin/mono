@@ -140,7 +140,7 @@ pub(crate) fn migrate_correction(conn: &Connection) -> Result<()> {
          END;",
     )?;
     decisions::migrate(conn)?;
-    backfill::backfill_applied_plans(conn)
+    backfill::ensure_applied_plans(conn)
 }
 
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq)]
@@ -924,6 +924,7 @@ pub(crate) fn on_correction_submitted_in_tx(
     if !correction_enabled(tx)? {
         return Ok(None);
     }
+    backfill::ensure_applied_plans(tx)?;
     let Some(applied) = load_applied_plan(tx, design_task_id)? else {
         return Ok(None);
     };
@@ -1149,6 +1150,7 @@ pub(crate) fn design_task_id_for_plan_submission(
     if !correction_enabled(conn)? {
         anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
     }
+    backfill::ensure_applied_plans(conn)?;
     let designs = populated_designs(conn, project_id)?;
     if designs.is_empty() {
         anyhow::bail!(
@@ -1180,6 +1182,7 @@ fn gate_changed_breakdowns(
     if !correction_enabled(tx)? {
         return Ok(None);
     }
+    backfill::ensure_applied_plans(tx)?;
     let owner = submitting_work_item_id(tx, execution_id)?;
     let Some(task) = query_task(tx, &owner)? else {
         return Ok(None);
@@ -1271,6 +1274,10 @@ impl crate::WorkDb {
         let now = crate::now_string();
         let mut pending = PendingEvents::new();
         persist_applied_snapshot(&tx, &mut pending, design_task_id, plan, pr_url, pr_sha, &now)?;
+        let created = backfill::created_tasks(&tx, design_task_id, project_id)?;
+        backfill::map_materialized_entries(&tx, design_task_id, &created, plan)?;
+        // Deduped rows keep their original task and are not tagged with this
+        // planner run; bind them only by the name materialization just used.
         for entry in &plan.entries {
             let key = mapping_key(entry);
             if mapped_task(&tx, design_task_id, &key)?.is_some() {
@@ -1315,6 +1322,7 @@ impl crate::WorkDb {
         if !correction_enabled(&conn)? {
             return Ok(false);
         }
+        backfill::ensure_applied_plans(&conn)?;
         conn.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM work_executions we

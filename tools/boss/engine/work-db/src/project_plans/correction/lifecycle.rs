@@ -61,7 +61,11 @@ pub(crate) fn open_correction_in_tx(
     work_item_id: &str,
     pr_url: Option<&str>,
 ) -> Result<()> {
-    if !correction_enabled(tx)? || load_applied_plan(tx, design_task_id)?.is_none() {
+    if !correction_enabled(tx)? {
+        return Ok(());
+    }
+    super::backfill::ensure_applied_plans(tx)?;
+    if load_applied_plan(tx, design_task_id)?.is_none() {
         return Ok(());
     }
     if open_row(tx, design_task_id)?.is_some() {

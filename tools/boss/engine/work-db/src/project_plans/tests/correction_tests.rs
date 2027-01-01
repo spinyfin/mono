@@ -1647,6 +1647,170 @@ fn merge_signoff_of_a_correction_follows_the_correcting_pr() {
     assert!(applied(&db, &project));
 }
 
+fn legacy_plan() -> ProjectPlan {
+    graph(
+        vec![
+            idless(Some("cleanup"), "Clean flags"),
+            idless(Some("renamed"), "Remove leftover files"),
+            idless(Some("lost"), "Tidy the docs"),
+        ],
+        vec![],
+    )
+}
+
+fn corrected_legacy_plan() -> ProjectPlan {
+    graph(
+        vec![
+            entry("cleanup", "Clean core flags"),
+            entry("renamed", "Remove leftover files"),
+            entry("lost", "Rewrite the docs"),
+        ],
+        vec![],
+    )
+}
+
+fn continues_legacy() -> Vec<PlanEntryContinuation> {
+    ["cleanup", "renamed", "lost"]
+        .into_iter()
+        .map(|id| PlanEntryContinuation {
+            new: id.into(),
+            previous: id.into(),
+        })
+        .collect()
+}
+
+struct LegacyIds {
+    renamed: String,
+    lost: String,
+    stranger: String,
+}
+
+struct LegacyMaterialized {
+    dir: tempfile::TempDir,
+    db: WorkDb,
+    design: String,
+    project: String,
+    ids: LegacyIds,
+}
+
+/// Submit a plan and create its tasks the way materialization of that era
+/// did: tagged with the planner run, with no applied snapshot yet.
+fn seed_legacy_materialized() -> LegacyMaterialized {
+    let (dir, db, design, execution) = fixture();
+    let old = legacy_plan();
+    assert_eq!(
+        submit(&db, &design, &execution, &old, "old").state,
+        ProposalState::Applied
+    );
+    let project = project_id(&db, &design);
+    let product = task(&db, &design).product_id;
+    let run = db
+        .claim_planner_run(crate::ClaimPlannerRunInput {
+            project_id: &project,
+            product_id: &product,
+            design_task_id: Some(&design),
+            caller: "merge_trigger",
+        })
+        .unwrap()
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE planner_runs SET model = 'project_plan_proposal', outcome = ?2 WHERE id = ?1",
+            params![run.id, boss_protocol::PLANNER_OUTCOME_STAGED],
+        )
+        .unwrap();
+    for (index, planned) in old.entries.iter().enumerate() {
+        let projected = boss_engine_planner_validation::plan_projection::project_entry(planned, index);
+        let created = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(product.clone())
+                    .project_id(project.clone())
+                    .name(projected.name)
+                    .description(projected.description)
+                    .effort_level(projected.effort)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET planner_run_id = ?2 WHERE id = ?1",
+                params![created.id, run.id],
+            )
+            .unwrap();
+    }
+    let renamed = task_named(&db, &project, "Remove leftover files").id;
+    execute(&db, "UPDATE tasks SET name = 'Owner title' WHERE id = ?1", &renamed);
+    let lost = task_named(&db, &project, "Tidy the docs").id;
+    execute(
+        &db,
+        "UPDATE tasks SET name = 'Docs', description = 'Rewritten by the owner' WHERE id = ?1",
+        &lost,
+    );
+    let stranger = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product)
+                .project_id(project.clone())
+                .name("Tidy the docs")
+                .description("Unrelated work.")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    execute(
+        &db,
+        "UPDATE project_plan_proposals SET review_status = 'approved' WHERE design_task_id = ?1",
+        &design,
+    );
+    LegacyMaterialized {
+        dir,
+        db,
+        design,
+        project,
+        ids: LegacyIds {
+            renamed,
+            lost,
+            stranger: stranger.id,
+        },
+    }
+}
+
+fn submit_legacy_correction(db: &WorkDb, design: &str) -> String {
+    let (followup, follow_exec) = open_followup(db, design, "Correct the old plan", CORRECTION_PR);
+    let accepted = submit_correction(
+        db,
+        design,
+        &follow_exec,
+        &corrected_legacy_plan(),
+        continues_legacy(),
+        CORRECTION_PR,
+        "upgrade",
+    );
+    assert_eq!(accepted.state, ProposalState::Applied);
+    followup
+}
+
+fn assert_legacy_correction_applied(seeded: &LegacyMaterialized) {
+    assert_eq!(
+        status_of(&seeded.db, &seeded.project, "Clean core flags"),
+        TaskStatus::Todo
+    );
+    assert_eq!(task(&seeded.db, &seeded.ids.renamed).name, "Owner title");
+    assert_eq!(task(&seeded.db, &seeded.ids.lost).name, "Docs");
+    assert_eq!(task(&seeded.db, &seeded.ids.stranger).description, "Unrelated work.");
+    let questions = seeded.db.list_operator_questions(&seeded.design).unwrap();
+    assert!(
+        questions
+            .iter()
+            .any(|record| record.question.text.contains("left unchanged")),
+        "{questions:?}"
+    );
+}
+
 /// Turn the database back into one written before corrections existed, then
 /// reopen it so the migration runs against populated rows.
 fn reopen_as_pre_correction(dir: &tempfile::TempDir, db: WorkDb) -> WorkDb {
@@ -1694,115 +1858,81 @@ fn reopen_as_pre_correction(dir: &tempfile::TempDir, db: WorkDb) -> WorkDb {
 
 #[test]
 fn a_plan_populated_before_corrections_existed_can_be_corrected() {
-    let (dir, db, design, execution) = fixture();
-    let old = graph(
-        vec![
-            idless(Some("cleanup"), "Clean flags"),
-            idless(Some("renamed"), "Remove leftover files"),
-            idless(Some("lost"), "Tidy the docs"),
-        ],
-        vec![],
-    );
-    assert_eq!(
-        submit(&db, &design, &execution, &old, "old").state,
-        ProposalState::Applied
-    );
-    let project = project_id(&db, &design);
-    let product = task(&db, &design).product_id;
-    // What materialization of the era wrote: tasks tagged with the planner run.
-    let run = db
-        .claim_planner_run(crate::ClaimPlannerRunInput {
-            project_id: &project,
-            product_id: &product,
-            design_task_id: Some(&design),
-            caller: "merge_trigger",
-        })
+    let mut seeded = seed_legacy_materialized();
+    let db = reopen_as_pre_correction(&seeded.dir, seeded.db);
+    let followup = submit_legacy_correction(&db, &seeded.design);
+    merge_correction(&db, &followup, CORRECTION_PR);
+    seeded.db = db;
+    assert_legacy_correction_applied(&seeded);
+}
+
+#[test]
+fn a_preexisting_plan_is_bound_lazily_on_the_first_correction() {
+    let seeded = seed_legacy_materialized();
+    let applied: Option<String> = seeded
+        .db
+        .connect()
         .unwrap()
-        .unwrap();
-    execute(
-        &db,
-        "UPDATE planner_runs SET model = 'project_plan_proposal' WHERE id = ?1",
-        &run.id,
-    );
-    for (index, planned) in old.entries.iter().enumerate() {
-        let projected = boss_engine_planner_validation::plan_projection::project_entry(planned, index, true);
-        let created = db
-            .create_task(
-                CreateTaskInput::builder()
-                    .product_id(product.clone())
-                    .project_id(project.clone())
-                    .name(projected.name)
-                    .description(projected.description)
-                    .effort_level(projected.effort)
-                    .autostart(false)
-                    .build(),
-            )
-            .unwrap();
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET planner_run_id = ?2 WHERE id = ?1",
-                params![created.id, run.id],
-            )
-            .unwrap();
-    }
-    let renamed = task_named(&db, &project, "Remove leftover files").id;
-    execute(&db, "UPDATE tasks SET name = 'Owner title' WHERE id = ?1", &renamed);
-    let lost = task_named(&db, &project, "Tidy the docs").id;
-    execute(
-        &db,
-        "UPDATE tasks SET name = 'Docs', description = 'Rewritten by the owner' WHERE id = ?1",
-        &lost,
-    );
-    // Same title as an entry, but no planner run created it.
-    let stranger = db
-        .create_task(
-            CreateTaskInput::builder()
-                .product_id(product.clone())
-                .project_id(project.clone())
-                .name("Tidy the docs")
-                .description("Unrelated work.")
-                .autostart(false)
-                .build(),
+        .query_row(
+            "SELECT applied_plan_json FROM project_plan_proposals WHERE design_task_id = ?1",
+            [&seeded.design],
+            |row| row.get(0),
         )
         .unwrap();
-    execute(
-        &db,
-        "UPDATE project_plan_proposals SET review_status = 'approved' WHERE design_task_id = ?1",
-        &design,
-    );
+    assert!(applied.is_none());
+    let followup = submit_legacy_correction(&seeded.db, &seeded.design);
+    merge_correction(&seeded.db, &followup, CORRECTION_PR);
+    assert_legacy_correction_applied(&seeded);
+}
 
-    let db = reopen_as_pre_correction(&dir, db);
-
-    let new = graph(
-        vec![
-            entry("cleanup", "Clean core flags"),
-            entry("renamed", "Remove leftover files"),
-            entry("lost", "Rewrite the docs"),
-        ],
-        vec![],
+#[test]
+fn an_unidentified_legacy_entry_is_reported_when_counts_do_not_match() {
+    let seeded = seed_legacy_materialized();
+    seeded
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET plan_json = ?2 WHERE design_task_id = ?1",
+            params![
+                seeded.design,
+                serde_json::to_string(&graph(
+                    vec![
+                        idless(Some("cleanup"), "Clean flags"),
+                        idless(Some("renamed"), "Remove leftover files"),
+                        idless(Some("lost"), "Tidy the docs"),
+                        idless(Some("ghost"), "Never created"),
+                    ],
+                    vec![],
+                ))
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    let (followup, follow_exec) = open_followup(&seeded.db, &seeded.design, "Correct with a ghost", CORRECTION_PR);
+    let accepted = submit_correction(
+        &seeded.db,
+        &seeded.design,
+        &follow_exec,
+        &corrected_legacy_plan(),
+        continues_legacy(),
+        CORRECTION_PR,
+        "ghost",
     );
-    let continues = ["cleanup", "renamed", "lost"]
-        .into_iter()
-        .map(|id| PlanEntryContinuation {
-            new: id.into(),
-            previous: id.into(),
-        })
-        .collect();
-    let (followup, follow_exec) = open_followup(&db, &design, "Correct the old plan", CORRECTION_PR);
-    let accepted = submit_correction(&db, &design, &follow_exec, &new, continues, CORRECTION_PR, "upgrade");
     assert_eq!(accepted.state, ProposalState::Applied);
-    merge_correction(&db, &followup, CORRECTION_PR);
-
-    assert_eq!(status_of(&db, &project, "Clean core flags"), TaskStatus::Todo);
-    assert_eq!(task(&db, &renamed).name, "Owner title");
-    assert_eq!(task(&db, &lost).name, "Docs");
-    assert_eq!(task(&db, &stranger.id).description, "Unrelated work.");
+    merge_correction(&seeded.db, &followup, CORRECTION_PR);
+    assert_eq!(
+        status_of(&seeded.db, &seeded.project, "Clean core flags"),
+        TaskStatus::Todo
+    );
+    assert_eq!(task(&seeded.db, &seeded.ids.lost).name, "Docs");
     assert!(
-        db.list_attention_items_for_work_item(&design)
+        seeded
+            .db
+            .list_attention_items_for_work_item(&seeded.design)
             .unwrap()
             .iter()
             .any(|item| item.body_markdown.contains("could not be identified")
-                && item.body_markdown.contains("Tidy the docs"))
+                && item.body_markdown.contains("Never created"))
     );
 }
