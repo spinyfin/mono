@@ -172,10 +172,15 @@ package struct DiffLayout {
     /// Shows a diff computed from a file's contents in place of its message.
     /// Rebuilds other wrapping files too if the line-number gutter widened.
     package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
+        installComputedFile(at: index, with: computedDocument, preservingWrapInfo: false)
+    }
+
+    private mutating func installComputedFile(at index: Int, with computedDocument: DiffDocument,
+                                              preservingWrapInfo: Bool) {
         computed[index] = computedDocument
         counts[index] = Self.counts(of: diffFile(at: index))
         counts[index].moved = moves.movedLineCount(in: document.files[index].id)
-        fileWrapInfo.removeValue(forKey: index)
+        if !preservingWrapInfo { fileWrapInfo.removeValue(forKey: index) }
         wrapCache.removeValue(forKey: index)
         staleWrappingFiles.remove(index)
         let previousDigits = numberDigits
@@ -293,7 +298,7 @@ package struct DiffLayout {
         // visual line is counted. Assigning `moves` would leave those rows short.
         layout.setMoves(moves)
         for (index, computedDocument) in computed {
-            layout.replaceFile(at: index, with: computedDocument)
+            layout.installComputedFile(at: index, with: computedDocument, preservingWrapInfo: true)
         }
         let previousDigits = layout.numberDigits
         for (index, expansion) in expansions {

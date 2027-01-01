@@ -293,19 +293,9 @@ package struct LineText {
     /// True for Markdown files and source files whose extension is parsed for
     /// prose wrapping in comments and multi-line strings.
     package static func supportsWrapping(path: String?) -> Bool {
-        guard let path else { return false }
-        if wrapsMarkdown(path: path) { return true }
-        let name = path.split(separator: "/").last.map(String.init) ?? path
-        if name == "BUILD" || name == "WORKSPACE" { return true }
-        guard let dot = name.lastIndex(of: ".") else { return false }
-        let ext = name[name.index(after: dot)...].lowercased()
-        return proseWrappingExtensions.contains(ext)
+        guard let path, let language = DiffSourceLanguage(path: path) else { return false }
+        return language != .markdownInline
     }
-
-    private static let proseWrappingExtensions: Set<String> = [
-        "rs", "swift", "ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx",
-        "py", "pyi", "yaml", "yml", "bzl", "star", "bazel", "proto",
-    ]
 }
 
 struct LaidOutLine {

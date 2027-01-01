@@ -347,7 +347,7 @@ public enum ProseWrapping {
 
             // Reject whole string if it looks like a code/data payload (JSON, SQL).
             if looksLikeStructuredDataBlock(bytes: bytes, lines: lines,
-                                            rows: firstContentRow...lastContentRow) {
+                                            rows: string.startRow...lastContentRow, openingByte: string.startByte) {
                 continue
             }
 
@@ -385,7 +385,8 @@ public enum ProseWrapping {
                 }
 
                 guard activeFence == nil else { continue }
-                guard isProseBytes(content) else { continue }
+                guard !looksLikeSQLStatement(String(decoding: content, as: UTF8.self).uppercased()),
+                      isProseBytes(content) else { continue }
                 result[row] = Int32(textStart - lineRange.lowerBound)
             }
         }
@@ -415,26 +416,47 @@ public enum ProseWrapping {
     /// JSON objects/arrays or SQL queries so individual description strings or
     /// long clauses inside them do not wrap.
     private static func looksLikeStructuredDataBlock(bytes: [UInt8], lines: [Range<Int>],
-                                                     rows: ClosedRange<Int>) -> Bool {
+                                                     rows: ClosedRange<Int>, openingByte: Int) -> Bool {
         var firstNonEmpty: ArraySlice<UInt8>?
         var lastNonEmpty: ArraySlice<UInt8>?
         var sqlKeywordLines = 0
         var jsonKeyLines = 0
+        var hasSQLStatement = false
+        var sqlLines: [String] = []
 
         for row in rows {
             let lineRange = lines[row]
             let end = trimTrailingWhitespace(bytes, from: lineRange.lowerBound, to: trimmedLineEnd(bytes, lineRange))
-            let start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
+            var start = lineRange.lowerBound + leadingWhitespaceCount(bytes, from: lineRange.lowerBound, to: end)
+            if row == rows.lowerBound {
+                // Include payload after the opening delimiter, without surrounding code.
+                start = openingByte
+                while start < end, ![UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`")].contains(bytes[start]) {
+                    start += 1
+                }
+                while start < end, [UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`")].contains(bytes[start]) {
+                    start += 1
+                }
+                start += leadingWhitespaceCount(bytes, from: start, to: end)
+            }
             guard start < end else { continue }
             let slice = bytes[start..<end]
-            if firstNonEmpty == nil { firstNonEmpty = slice }
+            let isFirst = firstNonEmpty == nil
+            if isFirst { firstNonEmpty = slice }
             lastNonEmpty = slice
 
-            if startsWithSQLKeyword(slice) { sqlKeywordLines += 1 }
+            let upper = String(decoding: slice, as: UTF8.self).uppercased()
+            sqlLines.append(upper)
+            let upperBytes = Array(upper.utf8)
+            if startsWithSQLKeyword(upperBytes[...])
+                || ["AFTER ", "WHEN ", "AND ", "OR ", "ON ", "CASE "].contains(where: upper.hasPrefix) {
+                sqlKeywordLines += 1
+            }
+            if isFirst { hasSQLStatement = looksLikeSQLStatement(upper) }
             if looksLikeJSONKeyValue(slice) { jsonKeyLines += 1 }
         }
 
-        if sqlKeywordLines >= 2 { return true }
+        if hasSQLStatement || (sqlKeywordLines >= 2 && looksLikeSQLStatement(sqlLines.joined(separator: " "))) { return true }
         if jsonKeyLines >= 2 { return true }
 
         if let first = firstNonEmpty, let last = lastNonEmpty {
@@ -446,6 +468,19 @@ public enum ProseWrapping {
                 return true
             }
         }
+        return false
+    }
+
+    /// Case-insensitive matching is confined to strings and requires SQL syntax,
+    /// rather than treating ordinary English clause words as SQL.
+    private static func looksLikeSQLStatement(_ upper: String) -> Bool {
+        if upper.hasPrefix("SELECT "), upper.contains(" FROM ") { return true }
+        if upper.hasPrefix("INSERT INTO ") || upper.hasPrefix("DELETE FROM ")
+            || upper.hasPrefix("CREATE TABLE ") || upper.hasPrefix("CREATE TRIGGER ")
+            || upper.hasPrefix("CREATE INDEX ") || upper.hasPrefix("ALTER TABLE ")
+            || upper.hasPrefix("DROP TABLE ") { return true }
+        if upper.hasPrefix("UPDATE "), upper.contains(" SET "), upper.contains("=") { return true }
+        if upper.hasPrefix("WITH "), upper.contains(" AS (") { return true }
         return false
     }
 

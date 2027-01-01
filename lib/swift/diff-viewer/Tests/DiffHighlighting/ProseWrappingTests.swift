@@ -273,6 +273,95 @@ final class ProseWrappingTests: XCTestCase {
         XCTAssertNil(hunkOnly.newFile, "No full contents means no wrap info")
     }
 
+    func testMultilineStringMatrixWithMidStringHunks() async throws {
+        let prose = "This paragraph explains why reviewers should inspect the recovery procedure before continuing."
+        let code = "let result = compute_value(alpha: 1, beta: 2);"
+        let table = "| Column One | Column Two | Column Three |"
+        let cases: [(HighlightLanguage, String, String, String, Int)] = [
+            (.rust, "rs", "let prompt = r#\"", "\"#;", 4),
+            (.swift, "swift", "let prompt = \"\"\"", "\"\"\"", 4),
+            (.typeScript, "ts", "const prompt = `", "`;", 4),
+            (.tsx, "tsx", "const prompt = `", "`;", 4),
+            (.python, "py", "prompt = \"\"\"", "\"\"\"", 4),
+            (.starlark, "bzl", "prompt = \"\"\"", "\"\"\"", 4),
+            (.yaml, "yaml", "prompt: |", "", 4),
+        ]
+        for (language, ext, opener, closer, indent) in cases {
+            let padding = String(repeating: " ", count: indent)
+            let lines = [opener, padding + prose, "", padding + code, padding + table, "",
+                         padding + prose, padding + prose, padding + prose,
+                         padding + prose, padding + prose, padding + prose, closer]
+            let old = lines.joined(separator: "\n") + "\n"
+            var changed = lines
+            changed[8] = padding + prose + " The updated wording makes this requirement clearer."
+            let new = changed.joined(separator: "\n") + "\n"
+            let highlighted = try await highlight(new, language)
+            XCTAssertEqual(highlighted.wrapOffset(at: 2), indent, language.rawValue)
+            XCTAssertNil(highlighted.wrapOffset(at: 4), language.rawValue + " code")
+            XCTAssertNil(highlighted.wrapOffset(at: 5), language.rawValue + " table")
+            // Deliberately supply only a hunk in the middle, with no delimiters.
+            let patch = "diff --git a/prompt.\(ext) b/prompt.\(ext)\n--- a/prompt.\(ext)\n+++ b/prompt.\(ext)\n@@ -9 +9 @@\n-\(lines[8])\n+\(changed[8])\n"
+            let document = DiffDocument(patch: Data(patch.utf8))
+            let file = try XCTUnwrap(document.files.first)
+            let full = try await DiffHighlighter().highlights(
+                document: document, file: file.id, oldContents: Data(old.utf8),
+                newContents: Data(new.utf8), language: language.rawValue)
+            XCTAssertEqual(full.newFile?.wrapOffset(at: 9), indent, language.rawValue)
+            let partial = try await DiffHighlighter().highlights(
+                document: document, file: file.id, oldContents: nil, newContents: nil,
+                language: language.rawValue)
+            XCTAssertNil(partial.newFile?.wrapOffset(at: 9), language.rawValue)
+        }
+    }
+
+    func testAdditionalExtensionAliasesParseAndWrapProse() async throws {
+        for ext in ["mts", "cts", "mjs", "cjs", "pyi", "star"] {
+            let language = try XCTUnwrap(HighlightLanguage(name: ext))
+            let marker = language == .python || language == .starlark ? "#" : "//"
+            let source = marker + " This sentence explains how the recovery procedure preserves every original source line."
+            let result = try await highlight(source, language)
+            XCTAssertNotNil(result.wrapOffset(at: 1), ext)
+            XCTAssertNotNil(DiffSourceLanguage(path: "source." + ext), ext)
+        }
+    }
+
+    func testSQLBeginningOnOpeningLineAndCaseInsensitiveStrings() async throws {
+        let source = """
+        let trigger = r#"CREATE TRIGGER {closed}
+        AFTER UPDATE OF status ON operator_questions
+        WHEN OLD.status = 'open' AND NEW.status <> 'open'
+        BEGIN
+            UPDATE records SET active = false WHERE id = NEW.id;
+        END"#;
+        let lower = r#"
+        select id, title, description from records where active = true
+        "#;
+        let mixed = r#"
+        SeLeCt id, title, description FrOm records WhErE active = true
+        "#;
+        let prose = r#"
+        With the new layout every reviewer can follow the explanation without scrolling sideways.
+        Set the preferred font size before reviewing the documentation for this change.
+        From the first paragraph readers should understand why this change was necessary.
+        Update the explanation whenever the implementation changes during the review process.
+        "#;
+        // With the new layout every reviewer can follow the explanation without scrolling sideways.
+        // Set the preferred font size before reviewing the documentation for this change.
+        // From the first paragraph readers should understand why this change was necessary.
+        // Update the explanation whenever the implementation changes during the review process.
+        """
+        let result = try await highlight(source, .rust)
+        for number in [2, 3, 5, 8, 11] {
+            XCTAssertNil(result.wrapOffset(at: number), "SQL line \(number)")
+        }
+        for number in 14...17 {
+            XCTAssertNotNil(result.wrapOffset(at: number), "Prose string line \(number)")
+        }
+        for number in 19...22 {
+            XCTAssertNotNil(result.wrapOffset(at: number), "Prose comment line \(number)")
+        }
+    }
+
     func testOversizedOrErrorLinesDoNotWrap() async throws {
         let bad = "func broken( { // This comment sits inside a broken syntax construct and should not wrap.\n"
         let badResult = try await highlight(bad, .swift)

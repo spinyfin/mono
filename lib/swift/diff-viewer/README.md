@@ -127,7 +127,7 @@ DiffView(document: document, highlighter: highlighter, contents: Checkout(base: 
 
 In AppKit, pass both to `DiffNSView(highlighter:contents:)` or set `highlighter` and `contents` before `document`; a later change applies to the next document. The language comes from the file's extension. `DiffTheme.syntax` holds the colours.
 
-Text is drawn plain at once, and colour arrives by repainting rows: no row changes height and nothing scrolls. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
+Text is drawn plain at once. Colour and prose wrap offsets arrive together: wrapping can make rows taller, and the scroll offset adjusts to keep the line being read at the same vertical position. Work is done for files within a viewport of the visible area, those in view first, and is cancelled when the document changes.
 
 | File in the document                   | What the provider is asked for | What is shown                                                                                          |
 | -------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------ |

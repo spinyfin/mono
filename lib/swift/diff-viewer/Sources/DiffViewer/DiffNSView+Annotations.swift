@@ -96,7 +96,9 @@ extension DiffNSView {
         } else if rect.maxY > clip.maxY {
             delta.y = rect.maxY - clip.maxY
         }
-        if !model.wraps(mark.row.file) {
+        if model.line(at: mark.row, side: mark.side).flatMap({
+            model.wrapOffset(for: $0, side: mark.side, inFile: mark.row.file)
+        }) == nil {
             let column = model.column(mark.side, inWidth: clip.width, file: mark.row.file)
             let left = clip.minX + model.codeX(column)
             let right = clip.minX + column.maxX - model.metrics.advance

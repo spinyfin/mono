@@ -117,6 +117,7 @@ public final class DiffNSView: NSView {
     /// Tells a scroll from a resize.
     private var lastClipBounds = CGRect.zero
     private var measuring = false
+    private var measurementGeneration: UInt64 = 0
     /// Set while the content has changed but the offset is not yet where it
     /// belongs, so no file is reported for it.
     private(set) var isRepositioning = false
@@ -410,6 +411,8 @@ public final class DiffNSView: NSView {
         let snapshot = layout.document.snapshotID
         let wrappingMarkdown = layout.wrapsLines
         let wrapInfo = layout.wrapsLines ? layout.wrapInfoByFileID : [:]
+        measurementGeneration &+= 1
+        let generation = measurementGeneration
         measuring = true
         Task { [weak self] in
             let columns = await Task.detached {
@@ -417,7 +420,8 @@ public final class DiffNSView: NSView {
                     DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown, wrapInfo: wrapInfo)
                 }.max() ?? 0
             }.value
-            guard let self, let model, model.document.snapshotID == snapshot else { return }
+            guard let self, measurementGeneration == generation,
+                  let model, model.document.snapshotID == snapshot else { return }
             measuring = false
             let measured = CGFloat(columns) * model.metrics.advance
             if shrink {

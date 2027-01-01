@@ -57,6 +57,26 @@ final class DiffProseWrapTests: XCTestCase {
         }
     }
 
+    func testComputedFileRetainsWrappingAcrossModeAndMetricsRebuilds() {
+        let document = diffDocument(addedFile("Doc.swift", lines: ["placeholder"]))
+        let computed = diffDocument(addedFile("Doc.swift", lines: [longProse, longCode]))
+        let row = DiffRowPosition(file: 0, row: 2)
+        var layout = DiffLayout(document: document, metrics: metrics, viewportWidth: 460)
+        layout.replaceFile(at: 0, with: computed)
+        layout.setWrapInfo(.init(old: [], new: [8, -1]), ofFile: 0)
+        for mode in [DiffMode.sideBySide, .unified] {
+            for size in [CGFloat(12), 16] {
+                let nextMetrics = DiffMetrics(fontSize: size)
+                layout = layout.rebuilt(metrics: nextMetrics, mode: mode)
+                XCTAssertGreaterThan(layout.height(of: row), nextMetrics.lineHeight)
+                XCTAssertEqual(layout.height(of: DiffRowPosition(file: 0, row: 3)), nextMetrics.lineHeight)
+            }
+        }
+        // An actual content replacement must discard offsets for the old contents.
+        layout.replaceFile(at: 0, with: computed)
+        XCTAssertEqual(layout.height(of: row), layout.metrics.lineHeight)
+    }
+
     func testContinuationIndentCopyAndModeSwitchingInView() async throws {
         let source = longProse + "\n" + longCode + "\n"
         let document = diffDocument(addedFile("Doc.swift", lines: [longProse, longCode]))
