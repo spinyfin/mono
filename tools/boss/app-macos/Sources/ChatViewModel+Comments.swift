@@ -233,15 +233,17 @@ final class CommentEngineBridge: CommentBackend {
     }
 
     func approveEdit(entryID: String, instruction: String?) {
-        guard let comment = registrations.values.compactMap({ $0.layer }).flatMap({ $0.comments })
-            .first(where: { $0.threadEntries.contains(where: { $0.id == entryID }) }) else { return }
+        let comment = registrations.values.compactMap({ $0.layer }).flatMap({ $0.comments })
+            .first(where: { $0.threadEntries.contains(where: { $0.id == entryID }) })
         guard let requestId = engine.sendCommentsApproveEdit(entryID: entryID, instruction: instruction) else {
-            forEachLayer(containing: comment.id) {
-                $0.applyReviseDocFailure(commentIds: [comment.id], reason: "Approval was not sent. Connect to the engine or clear the Retry queue, then try again.")
+            if let comment {
+                forEachLayer(containing: comment.id) {
+                    $0.applyReviseDocFailure(commentIds: [comment.id], reason: "Approval was not sent. Connect to the engine or clear the Retry queue, then try again.")
+                }
             }
             return
         }
-        guard let registration = registrations.values.first(where: {
+        guard let comment, let registration = registrations.values.first(where: {
             $0.layer?.comments.contains(where: { $0.id == comment.id }) == true
         }) else { return }
         pendingReviseDocRequests[requestId] = PendingReviseDocRequest(
