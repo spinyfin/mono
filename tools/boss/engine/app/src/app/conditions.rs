@@ -98,6 +98,16 @@ impl ConditionSinceTracker {
         map.retain(|(kind, _), _| !is_fleet_review_kind(*kind));
         map.extend(active_keys);
     }
+
+    #[cfg(test)]
+    fn tracked_kinds(&self) -> Vec<ConditionKind> {
+        self.first_seen
+            .lock()
+            .expect("condition since tracker poisoned")
+            .keys()
+            .map(|(kind, _)| *kind)
+            .collect()
+    }
 }
 
 #[derive(bon::Builder)]

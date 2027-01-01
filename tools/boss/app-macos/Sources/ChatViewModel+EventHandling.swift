@@ -685,11 +685,10 @@ extension ChatViewModel {
                     background: updatedBg
                 )
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
             engineConditions = conditions
-            engineConditionsEnabled = conditionsEnabled
         case .driverTrafficSplitResult(let split, let routing, let levels, let requestId):
             applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels, requestId: requestId)
         case .codexSolPercentage(let percentage):

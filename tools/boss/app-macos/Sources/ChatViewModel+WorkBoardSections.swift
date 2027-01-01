@@ -500,7 +500,7 @@ extension ChatViewModel {
         guard let productID = currentSelectedProductID else { return }
         engine.doneRequests.setPagedHistory(usesPagedDoneHistory, productID: productID)
         engine.doneRequests.setFullHistory(
-            !usesPagedDoneHistory && (isWorkSearchActive || navigator.mode == .navigator || revealHistoryProducts.contains(productID)),
+            !usesPagedDoneHistory && (isWorkSearchActive || revealHistoryProducts.contains(productID)),
             productID: productID
         )
     }

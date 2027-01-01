@@ -192,7 +192,7 @@ private struct EngineConfigPane: View {
 
             DriverQuotaSection()
 
-            CurrentConditionsSection(conditions: chatModel.engineConditions, enabled: chatModel.engineConditionsEnabled)
+            CurrentConditionsSection(conditions: chatModel.engineConditions)
 
             if !chatModel.engineHealthIssues.isEmpty {
                 Section {
@@ -1047,14 +1047,10 @@ private struct PermissionModePickerRow: View {
 /// aggregated by the engine (`bossctl conditions`).
 struct CurrentConditionsSection: View {
     let conditions: [EngineCondition]
-    let enabled: Bool
 
     var body: some View {
         Section {
-            if !enabled {
-                Label("Current conditions feed disabled", systemImage: "pause.circle")
-                    .foregroundStyle(.secondary)
-            } else if conditions.isEmpty {
+            if conditions.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
                         .foregroundStyle(.secondary)

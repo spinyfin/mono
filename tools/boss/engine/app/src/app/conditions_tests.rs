@@ -114,6 +114,58 @@ async fn fleet_merge_stall_registry_preserves_typed_evidence_and_clears() {
     );
 }
 
+#[tokio::test]
+async fn fleet_episode_sweep_leaves_display_keys_and_prunes_cleared_fleet_keys() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    state
+        .work_db
+        .record_driver_cli_admission("claude", Some("version mismatch"))
+        .unwrap();
+    state
+        .merge_detection_stall
+        .send_replace(Some(boss_engine_merge_poller::DetectionStall {
+            consecutive_abandoned: 3,
+            first_abandoned_epoch_s: 100,
+            latest_abandoned_epoch_s: 1000,
+            budget: std::time::Duration::from_secs(180),
+            timings: boss_engine_merge_poller::PassTimings {
+                interrupted: false,
+                total: std::time::Duration::from_secs(180),
+                phases: Vec::new(),
+                in_flight: None,
+                probe_work: Default::default(),
+                ci_stall: Default::default(),
+            },
+        }));
+
+    let live = build_current_conditions(&state);
+    assert!(live.iter().any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused));
+    assert!(live.iter().any(|c| c.kind == ConditionKind::MergeDetectionStalled));
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(tracked.contains(&ConditionKind::DriverCliAdmissionRefused));
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    record_fleet_episodes(&state).unwrap();
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(
+        tracked.contains(&ConditionKind::DriverCliAdmissionRefused),
+        "fleet sweep must leave display keys in place: {tracked:?}"
+    );
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    state.merge_detection_stall.send_replace(None);
+    record_fleet_episodes(&state).unwrap();
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(
+        !tracked.contains(&ConditionKind::MergeDetectionStalled),
+        "cleared fleet keys must leave the since tracker: {tracked:?}"
+    );
+    assert!(
+        tracked.contains(&ConditionKind::DriverCliAdmissionRefused),
+        "fleet sweep must not drop display keys when pruning fleet keys: {tracked:?}"
+    );
+}
+
 fn sample_window(id: &str, label: &str, used_percent: f64, resets_at_epoch_s: i64) -> DriverQuotaLimit {
     DriverQuotaLimit::builder()
         .id(id)
@@ -400,7 +452,7 @@ async fn spawn_failure_streak_and_auth_streak_appear_and_expire_on_success() {
 }
 
 #[tokio::test]
-async fn ci_infra_condition_aggregates_by_host_and_honours_kill_switch_flag() {
+async fn ci_infra_condition_aggregates_by_host() {
     let (state, _dir) = super::super::tests::test_server_state();
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(
         &state.work_db,

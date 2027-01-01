@@ -8,17 +8,14 @@ enum ConditionsComponentScene {
         name: "conditions",
         summary: "Settings current conditions: driver credit state",
         defaultSize: CGSize(width: 880, height: 480),
-        states: ["claude-credits", "agy-credits", "codex-credits", "codex-exhausted", "openrouter-budget"],
+        states: ["empty", "claude-credits", "agy-credits", "codex-credits", "codex-exhausted", "openrouter-budget"],
         makeView: { context in
             AnyView(Form {
                 if context.state?.hasPrefix("codex") == true {
                     codexQuotaRow(funded: context.state == "codex-credits")
                 }
                 CurrentConditionsSection(
-                    conditions: context.state == "openrouter-budget"
-                        ? openRouterBudgetConditions
-                        : [condition(state: context.state)],
-                    enabled: true)
+                    conditions: conditions(for: context.state))
             }
             .formStyle(.grouped)
             .frame(width: context.size.width, height: context.size.height))
@@ -69,6 +66,12 @@ enum ConditionsComponentScene {
             kind: kind, scopeKind: "driver", scopeTarget: "openrouter",
             sinceEpochS: 1_797_267_600, lastSeenEpochS: 1_797_267_600,
             evidence: evidence, recommendedHandling: handling)
+    }
+
+    private static func conditions(for state: String?) -> [EngineCondition] {
+        if state == "empty" { return [] }
+        if state == "openrouter-budget" { return openRouterBudgetConditions }
+        return [condition(state: state)]
     }
 
     private static func condition(state: String?) -> EngineCondition {

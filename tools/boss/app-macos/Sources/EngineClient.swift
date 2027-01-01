@@ -1879,8 +1879,7 @@ final class EngineClient: @unchecked Sendable {
             emit(.engineHealthResult(
                 apiKeyPresent: apiKeyPresent,
                 issues: issues,
-                conditions: conditions,
-                conditionsEnabled: Self.optionalBool(from: report, key: "conditions_enabled") ?? false
+                conditions: conditions
             ))
         case "driver_traffic_split_result":
             let raw = payload["split"] as? [String: Any] ?? [:]
