@@ -648,8 +648,17 @@ pub fn validate_payload_with_options(
             to_json(&UnblockProposalPayload {})
         }
         ProposalKind::ProjectPlan => {
-            let (plan, _) = decode_project_plan(payload)?;
-            to_json(&plan)
+            let (plan, continues) = decode_project_plan(payload)?;
+            let mut canonical = to_json(&plan);
+            // `continues` rides beside the plan: dropping it here would lose it
+            // for callers that submit the canonical form.
+            if !continues.is_empty() {
+                let mut value: Value = serde_json::from_str(&canonical)
+                    .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
+                value["continues"] = serde_json::json!(continues);
+                canonical = value.to_string();
+            }
+            canonical
         }
     };
 

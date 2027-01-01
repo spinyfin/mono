@@ -1,4 +1,5 @@
 use super::*;
+use crate::project_plans::ChangedBreakdown;
 use boss_protocol::{
     CreateTaskInput, EffortLevel, PlanEntryContinuation, ProjectPlan, ProjectPlanEntry, ProposedEdge, TaskKind,
     TaskStatus,
@@ -188,6 +189,18 @@ fn submit_correction(
     pr_url: &str,
     key: &str,
 ) -> boss_protocol::WorkerProposal {
+    try_submit_correction(db, design, execution_id, plan, continues, pr_url, key).unwrap()
+}
+
+fn try_submit_correction(
+    db: &WorkDb,
+    design: &str,
+    execution_id: &str,
+    plan: &ProjectPlan,
+    continues: Vec<PlanEntryContinuation>,
+    pr_url: &str,
+    key: &str,
+) -> anyhow::Result<boss_protocol::WorkerProposal> {
     let payload = ProjectPlanProposalPayload {
         design_task_id: design.to_owned(),
         submitted_execution_id: execution_id.to_owned(),
@@ -196,16 +209,16 @@ fn submit_correction(
         plan: plan.clone(),
         continues,
     };
-    db.submit_worker_proposal(SubmitWorkerProposalInput {
-        execution_id,
-        work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
-        kind: ProposalKind::ProjectPlan,
-        payload_json: &serde_json::to_string(&payload).unwrap(),
-        idempotency_key: key,
-    })
-    .unwrap()
-    .unwrap()
-    .proposal
+    Ok(db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
+            kind: ProposalKind::ProjectPlan,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: key,
+        })?
+        .unwrap()
+        .proposal)
 }
 
 fn hold_reason(db: &WorkDb, task_id: &str) -> Option<String> {
@@ -301,9 +314,10 @@ fn correction_holds_touched_unstarted_tasks_and_applies_on_merge() {
 
     merge_correction(&db, &followup, CORRECTION_PR);
     assert_eq!(hold_count(&db), 0);
-    assert_eq!(
-        task_named(&db, &project, "Fix the importer").description,
-        "Fix the importer without dropping live callers."
+    assert!(
+        task_named(&db, &project, "Fix the importer")
+            .description
+            .starts_with("Fix the importer without dropping live callers.")
     );
     assert_eq!(status_of(&db, &project, "Clean core flags"), TaskStatus::Todo);
     assert_eq!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
@@ -419,9 +433,10 @@ fn a_second_correction_diffs_against_the_applied_snapshot() {
     assert!(hold_reason(&db, &covered.id).unwrap_or_default().contains("PR #5900"));
     assert!(hold_reason(&db, &task_named(&db, &project, "Keep storage").id).is_none());
     merge_correction(&db, &second, SECOND_PR);
-    assert_eq!(
-        task_named(&db, &project, "Cover remaining flags").description,
-        "Cover the remaining 33 flags."
+    assert!(
+        task_named(&db, &project, "Cover remaining flags")
+            .description
+            .starts_with("Cover the remaining 33 flags.")
     );
 }
 
@@ -450,11 +465,23 @@ fn hand_edited_unstarted_task_is_not_overwritten() {
     let after = task(&db, &edit.id);
     assert_eq!(after.name, "Importer (owner rewrite)");
     assert_eq!(after.description, "Implement Fix the importer.");
-    let questions = db.list_operator_questions(&followup).unwrap();
+    let question = open_question(&db, &design);
     assert!(
-        questions.iter().any(|q| q.question.text.contains("already under way")
-            && q.question.explanation.contains("Importer (owner rewrite)")),
-        "{questions:?}"
+        question.question.text.contains("left unchanged"),
+        "{}",
+        question.question.text
+    );
+    assert!(
+        question
+            .question
+            .explanation
+            .contains("Title now: Importer (owner rewrite)")
+    );
+    assert!(
+        question
+            .question
+            .explanation
+            .contains("not started, and kept as a person left it")
     );
 }
 
@@ -483,12 +510,7 @@ fn running_task_is_left_alone_and_raised_as_a_decision() {
     assert!(hold_reason(&db, &edit.id).is_none());
     merge_correction(&db, &followup, CORRECTION_PR);
     assert_eq!(task(&db, &edit.id).description, "Implement Fix the importer.");
-    assert!(
-        db.list_operator_questions(&followup)
-            .unwrap()
-            .iter()
-            .any(|q| q.question.explanation.contains("Work is already under way")),
-    );
+    assert!(open_question(&db, &design).question.explanation.contains("running"));
 }
 
 #[test]
@@ -515,11 +537,11 @@ fn open_pr_is_left_alone_and_raised_as_a_decision() {
     assert!(hold_reason(&db, &rename.id).is_none());
     merge_correction(&db, &followup, CORRECTION_PR);
     assert_eq!(task(&db, &rename.id).name, "Clean leftover flags");
+    let explanation = open_question(&db, &design).question.explanation;
+    assert!(explanation.contains("has an open pull request"), "{explanation}");
     assert!(
-        db.list_operator_questions(&followup)
-            .unwrap()
-            .iter()
-            .any(|q| q.question.explanation.contains("Work is already under way")),
+        explanation.contains("Title proposed: Clean core flags"),
+        "{explanation}"
     );
 }
 
@@ -650,20 +672,23 @@ fn extra_continues_are_rejected_when_the_stored_plan_has_ids() {
     );
 }
 
+fn changed_breakdown() -> Vec<ChangedBreakdown> {
+    let base = original_plan().render_markdown();
+    let head = format!("{base}\n### One more row\n");
+    vec![ChangedBreakdown { base, head }]
+}
+
+fn refusal(db: &WorkDb, execution: &str, changed: &[ChangedBreakdown]) -> Option<String> {
+    db.refuse_project_plan_breakdown_without_plan(execution, CORRECTION_PR, "corr-head", changed)
+        .unwrap()
+}
+
 #[test]
 fn breakdown_change_without_a_submitted_plan_is_refused() {
     let (_dir, db, design, _, _) = seeded();
     let (_followup, follow_exec) = open_followup(&db, &design, "Changed the doc only", CORRECTION_PR);
-    let applied = original_plan().render_markdown();
-    assert!(
-        db.refuse_project_plan_breakdown_without_plan(&follow_exec, Some(&applied))
-            .unwrap()
-            .is_none()
-    );
-    let reason = db
-        .refuse_project_plan_breakdown_without_plan(&follow_exec, Some("# different breakdown\n- new row"))
-        .unwrap()
-        .expect("changed breakdown without a plan is refused");
+    assert!(refusal(&db, &follow_exec, &[]).is_none());
+    let reason = refusal(&db, &follow_exec, &changed_breakdown()).expect("changed breakdown without a plan");
     assert!(reason.contains("without an updated plan"), "{reason}");
     submit_correction(
         &db,
@@ -674,11 +699,7 @@ fn breakdown_change_without_a_submitted_plan_is_refused() {
         CORRECTION_PR,
         "then-submit",
     );
-    assert!(
-        db.refuse_project_plan_breakdown_without_plan(&follow_exec, Some("# different breakdown\n- new row"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(refusal(&db, &follow_exec, &changed_breakdown()).is_none());
 }
 
 #[test]
@@ -698,4 +719,930 @@ fn kill_switch_off_skips_apply_and_rejects_follow_up_plans() {
     db.set_project_plan_correction(false).unwrap();
     merge_correction(&db, &followup, CORRECTION_PR);
     assert_ne!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+}
+
+fn open_question(db: &WorkDb, design: &str) -> boss_protocol::OperatorQuestionRecord {
+    db.list_operator_questions(design)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.status == boss_protocol::OperatorQuestionStatus::Open)
+        .expect("an open plan-correction decision")
+}
+
+fn answer(db: &WorkDb, question_id: &str, choice: &str) -> crate::OperatorAnswerOutcome {
+    db.answer_operator_question_with(
+        question_id,
+        boss_protocol::OperatorAnswer::MultipleChoice { value: choice.into() },
+        &crate::pr_state::StaticPrStateChecker(crate::PrOpenState::Open),
+    )
+    .unwrap()
+}
+
+fn execute(db: &WorkDb, sql: &str, id: &str) {
+    db.connect().unwrap().execute(sql, [id]).unwrap();
+}
+
+fn count(db: &WorkDb, sql: &str) -> i64 {
+    db.connect().unwrap().query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn tasks_named(db: &WorkDb, name: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE name = ?1 AND deleted_at IS NULL",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Every task the task `id` waits on, by name.
+fn waits_on(db: &WorkDb, id: &str) -> Vec<String> {
+    let conn = db.connect().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT t.name FROM work_item_dependencies d JOIN tasks t ON t.id = d.prerequisite_id
+             WHERE d.dependent_id = ?1 AND d.relation = 'blocks' ORDER BY t.name",
+        )
+        .unwrap();
+    stmt.query_map([id], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn run_task(db: &WorkDb, task_id: &str, status: ExecutionStatus) -> String {
+    db.create_execution(
+        crate::CreateExecutionInput::builder()
+            .work_item_id(task_id.to_owned())
+            .kind(ExecutionKind::TaskImplementation)
+            .status(status)
+            .build(),
+    )
+    .unwrap()
+    .id
+}
+
+/// Open a follow-up, submit `plan` from it and merge it.
+fn correct(db: &WorkDb, design: &str, plan: &ProjectPlan, pr_url: &str) -> String {
+    let (followup, execution) = open_followup(db, design, &format!("Correction {pr_url}"), pr_url);
+    let submitted = submit_correction(db, design, &execution, plan, vec![], pr_url, pr_url);
+    assert_eq!(
+        submitted.state,
+        ProposalState::Applied,
+        "{:?}",
+        submitted.decision_reason
+    );
+    merge_correction(db, &followup, pr_url);
+    followup
+}
+
+#[test]
+fn decision_stays_open_after_merge_and_each_choice_does_what_it_says() {
+    let (_dir, db, design, _, project) = seeded();
+    let edit = task_named(&db, &project, "Fix the importer");
+    run_task(&db, &edit.id, ExecutionStatus::Running);
+    let rename = task_named(&db, &project, "Clean leftover flags");
+    execute(
+        &db,
+        "UPDATE tasks SET pr_url = 'https://github.com/o/r/pull/11', status = 'in_review' WHERE id = ?1",
+        &rename.id,
+    );
+    let replace = task_named(&db, &project, "Delete generated files");
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'Owner wording.' WHERE id = ?1",
+        &replace.id,
+    );
+    let followup = correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+    assert_ne!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+    assert_eq!(task(&db, &followup).status, TaskStatus::Done);
+
+    // One card at a time; answering each raises the next.
+    let mut answered = Vec::new();
+    for _ in 0..3 {
+        let question = open_question(&db, &design);
+        let explanation = question.question.explanation.clone();
+        for field in [
+            "Title now:",
+            "Title proposed:",
+            "Description now:",
+            "Description proposed:",
+            "Priority now:",
+            "Priority proposed:",
+            "Waits on now:",
+            "Waits on proposed:",
+        ] {
+            assert!(explanation.contains(field), "{field} missing: {explanation}");
+        }
+        let id = question.question.id.clone();
+        if explanation.contains("Title now: Fix the importer") {
+            assert!(explanation.contains("running"), "{explanation}");
+            let note = answer(&db, &id, "Tell the agent")
+                .agent_note
+                .expect("note for the agent");
+            assert_eq!(note.work_item_id, edit.id);
+            assert!(note.text.contains("without dropping live callers"), "{}", note.text);
+            answered.push("tell");
+        } else if explanation.contains("Title now: Clean leftover flags") {
+            let before = count(&db, "SELECT COUNT(*) FROM tasks WHERE kind = 'revision'");
+            answer(&db, &id, "Revise the PR");
+            assert_eq!(
+                count(&db, "SELECT COUNT(*) FROM tasks WHERE kind = 'revision'"),
+                before + 1
+            );
+            answered.push("revise");
+        } else {
+            answer(&db, &id, "Add a follow-up");
+            assert_eq!(tasks_named(&db, "Apply plan correction: Delete generated files"), 1);
+            answered.push("follow-up");
+        }
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, ["follow-up", "revise", "tell"]);
+    assert!(
+        db.list_operator_questions(&design)
+            .unwrap()
+            .iter()
+            .all(|record| record.status != boss_protocol::OperatorQuestionStatus::Open)
+    );
+}
+
+#[test]
+fn choosing_nothing_leaves_the_work_alone() {
+    let (_dir, db, design, _, project) = seeded();
+    let edit = task_named(&db, &project, "Fix the importer");
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'Owner wording.' WHERE id = ?1",
+        &edit.id,
+    );
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+    let before = count(&db, "SELECT COUNT(*) FROM tasks");
+    let outcome = answer(&db, &open_question(&db, &design).question.id, "Nothing");
+    assert!(outcome.agent_note.is_none());
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM tasks"), before);
+    assert_eq!(task(&db, &edit.id).description, "Owner wording.");
+}
+
+#[test]
+fn owner_edits_survive_later_corrections() {
+    let (_dir, db, design, _, project) = seeded();
+    let edit = task_named(&db, &project, "Fix the importer");
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'Owner wording.', priority = 'high' WHERE id = ?1",
+        &edit.id,
+    );
+    let mut unrelated = original_plan();
+    unrelated.entries[1].description = "Keep the CLI, and its help text.".to_owned();
+    correct(&db, &design, &unrelated, CORRECTION_PR);
+
+    let mut touching = unrelated.clone();
+    touching.entries[2].description = "Fix the importer differently.".to_owned();
+    correct(&db, &design, &touching, SECOND_PR);
+
+    let after = task(&db, &edit.id);
+    assert_eq!(after.description, "Owner wording.");
+    assert_eq!(after.priority, "high");
+    assert!(
+        open_question(&db, &design)
+            .question
+            .explanation
+            .contains("Fix the importer differently.")
+    );
+}
+
+fn dependent_in_another_project(db: &WorkDb, design: &str, prerequisite: &str) -> String {
+    let product_id = task(db, design).product_id;
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product_id.clone(),
+            name: "Other project".to_owned(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let dependent = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(product_id)
+                .project_id(project.id)
+                .name("Use the generated output")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.add_dependency(boss_protocol::AddDependencyInput {
+        dependent: dependent.id.clone(),
+        prerequisite: prerequisite.to_owned(),
+        relation: None,
+    })
+    .unwrap();
+    dependent.id
+}
+
+#[test]
+fn outside_dependent_moves_to_the_replacement() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let outside = dependent_in_another_project(&db, &design, &replace.id);
+    let mut plan = corrected_plan();
+    plan.edges.push(ProposedEdge {
+        dependent: outside.clone(),
+        prerequisite: "replace-a".into(),
+    });
+    correct(&db, &design, &plan, CORRECTION_PR);
+    assert_eq!(waits_on(&db, &outside), ["Delete generated Rust files"]);
+    assert_eq!(task(&db, &outside).status, TaskStatus::Blocked);
+    assert_eq!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+    assert!(waits_on(&db, &replace.id).is_empty(), "old edges of a dropped entry go");
+}
+
+#[test]
+fn outside_dependent_with_no_replacement_stays_blocked_and_is_raised() {
+    let (_dir, db, design, _, project) = seeded();
+    let replace = task_named(&db, &project, "Delete generated files");
+    let outside = dependent_in_another_project(&db, &design, &replace.id);
+    correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+    assert_eq!(waits_on(&db, &outside), ["Delete generated files"]);
+    assert_eq!(task(&db, &outside).status, TaskStatus::Blocked);
+    assert!(
+        hold_reason(&db, &replace.id).is_some(),
+        "the dropped task is not dispatched"
+    );
+    assert!(
+        open_question(&db, &design)
+            .question
+            .explanation
+            .contains("which the plan no longer contains")
+    );
+}
+
+#[test]
+fn running_dependent_keeps_its_prerequisites() {
+    let (_dir, db, design, _, project) = seeded();
+    let edit = task_named(&db, &project, "Fix the importer");
+    run_task(&db, &edit.id, ExecutionStatus::Running);
+    let mut plan = original_plan();
+    plan.edges.push(ProposedEdge {
+        dependent: "edit".into(),
+        prerequisite: "keep-b".into(),
+    });
+    correct(&db, &design, &plan, CORRECTION_PR);
+    assert!(waits_on(&db, &edit.id).is_empty());
+    let explanation = open_question(&db, &design).question.explanation;
+    assert!(explanation.contains("Waits on proposed: Keep CLI"), "{explanation}");
+}
+
+#[test]
+fn idless_plan_keeps_the_edges_of_a_running_task_and_changes_nothing_else() {
+    let (_dir, db, design, execution) = fixture();
+    let mut old = graph(
+        vec![idless(Some("a"), "Clean flags A"), idless(Some("b"), "Clean flags B")],
+        vec![ProposedEdge {
+            dependent: "b".into(),
+            prerequisite: "a".into(),
+        }],
+    );
+    submit(&db, &design, &execution, &old, "old");
+    materialize(&db, &design, &old);
+    let project = project_id(&db, &design);
+    let first = task_named(&db, &project, "Clean flags A");
+    run_task(&db, &first.id, ExecutionStatus::Running);
+
+    let continues: Vec<PlanEntryContinuation> = [("new-a", "a"), ("new-b", "b")]
+        .into_iter()
+        .map(|(new, previous)| PlanEntryContinuation {
+            new: new.into(),
+            previous: previous.into(),
+        })
+        .collect();
+    old.entries[0].id = Some("new-a".into());
+    old.entries[0].handle = Some("new-a".into());
+    old.entries[1].id = Some("new-b".into());
+    old.entries[1].handle = Some("new-b".into());
+    old.edges = vec![ProposedEdge {
+        dependent: "new-b".into(),
+        prerequisite: "new-a".into(),
+    }];
+    let (followup, follow_exec) = open_followup(&db, &design, "Add ids", CORRECTION_PR);
+    let submitted = submit_correction(&db, &design, &follow_exec, &old, continues, CORRECTION_PR, "ids");
+    assert_eq!(submitted.state, ProposalState::Applied);
+    assert_eq!(hold_count(&db), 0, "identical entries under new ids hold nothing");
+    merge_correction(&db, &followup, CORRECTION_PR);
+
+    let second = task_named(&db, &project, "Clean flags B");
+    assert_eq!(waits_on(&db, &second.id), ["Clean flags A"]);
+    assert_eq!(second.description, "Implement Clean flags B.");
+    assert!(db.list_operator_questions(&design).unwrap().is_empty());
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM project_plan_entry_tasks WHERE entry_key IN ('id:new-a', 'id:new-b')"
+        ),
+        2,
+        "mappings move to the new ids"
+    );
+}
+
+#[test]
+fn only_one_correction_can_be_open() {
+    let (_dir, db, design, _, project) = seeded();
+    let (first, first_exec) = open_followup(&db, &design, "First", CORRECTION_PR);
+    submit_correction(
+        &db,
+        &design,
+        &first_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "first",
+    );
+    let held = hold_count(&db);
+    let (second, second_exec) = open_followup(&db, &design, "Second", SECOND_PR);
+    for (key, plan) in [("other", corrected_plan()), ("unchanged", original_plan())] {
+        let refused = submit_correction(&db, &design, &second_exec, &plan, vec![], SECOND_PR, key);
+        assert_eq!(refused.state, ProposalState::Rejected, "{key}");
+        let reason = refused.decision_reason.unwrap_or_default();
+        assert!(reason.contains("PR #5864"), "{reason}");
+        assert_eq!(hold_count(&db), held);
+    }
+    db.mark_chore_pr_closed_unmerged(&second, SECOND_PR).unwrap();
+    assert_eq!(hold_count(&db), held, "closing the refused PR leaves the first open");
+    merge_correction(&db, &first, CORRECTION_PR);
+    assert_eq!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+
+    let (_third, third_exec) = open_followup(&db, &design, "Third", "https://github.com/o/r/pull/5901");
+    let mut next = corrected_plan();
+    next.entries[0].description = "Keep storage, carefully.".to_owned();
+    let accepted = submit_correction(
+        &db,
+        &design,
+        &third_exec,
+        &next,
+        vec![],
+        "https://github.com/o/r/pull/5901",
+        "third",
+    );
+    assert_eq!(accepted.state, ProposalState::Applied);
+}
+
+#[test]
+fn unstarted_tasks_wait_from_the_moment_a_correction_opens() {
+    let (_dir, db, design, _, project) = seeded();
+    let edit = task_named(&db, &project, "Fix the importer");
+    let keep = task_named(&db, &project, "Keep CLI");
+    let ready = run_task(&db, &edit.id, ExecutionStatus::Ready);
+    let dispatchable = |db: &WorkDb| db.list_ready_executions().unwrap().iter().any(|e| e.id == ready);
+    assert!(dispatchable(&db));
+
+    let (followup, follow_exec) = open_followup(&db, &design, "Open then submit", CORRECTION_PR);
+    refusal(&db, &follow_exec, &changed_breakdown()).expect("refused");
+    assert!(hold_reason(&db, &edit.id).is_some());
+    assert!(
+        hold_reason(&db, &keep.id).is_some(),
+        "nothing is known to be unaffected yet"
+    );
+    assert!(!dispatchable(&db));
+
+    submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "open-then",
+    );
+    assert!(hold_reason(&db, &keep.id).is_none(), "untouched tasks are released");
+    assert!(hold_reason(&db, &edit.id).is_some());
+    assert!(!dispatchable(&db));
+
+    merge_correction(&db, &followup, CORRECTION_PR);
+    assert!(dispatchable(&db));
+    assert!(
+        task(&db, &edit.id)
+            .description
+            .starts_with("Fix the importer without dropping live callers.")
+    );
+}
+
+#[test]
+fn every_projected_field_of_an_entry_is_applied() {
+    let (_dir, db, design, _, project) = seeded();
+    let keep = task_named(&db, &project, "Keep storage");
+    let cli = task_named(&db, &project, "Keep CLI");
+    let mut plan = original_plan();
+    plan.entries[0].deliverables = vec!["Also migrate the rows".to_owned()];
+    plan.entries[0].likely_changed_files = vec!["src/storage.rs".to_owned()];
+    plan.entries[1].kind = TaskKind::Investigation;
+    plan.entries[1].deferred = true;
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let description = task(&db, &keep.id).description;
+    assert!(description.contains("Also migrate the rows"), "{description}");
+    assert!(description.contains("src/storage.rs"), "{description}");
+    let cli = task(&db, &cli.id);
+    assert_eq!(cli.kind, TaskKind::Investigation);
+    assert!(cli.deferred);
+}
+
+#[test]
+fn entries_for_another_products_repository_are_filed_there() {
+    let (_dir, db, design, _, project) = seeded();
+    let repo = "https://github.com/o/other";
+    let other = crate::test_support::create_test_product_with_repo(&db, "Other", Some(repo));
+    let mut plan = original_plan();
+    plan.entries[0].target_repo_remote_url = Some(repo.to_owned());
+    let mut added = entry("added", "Update the other repository");
+    added.target_repo_remote_url = Some(repo.to_owned());
+    plan.entries.push(added);
+    // The replaced entry waits on the moved one, so its edge must follow.
+    let replace = task_named(&db, &project, "Delete generated files");
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let moved = db.list_chores(&other.id, None, false).unwrap();
+    let mut names: Vec<&str> = moved.iter().map(|task| task.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Keep storage", "Update the other repository"]);
+    assert_eq!(status_of(&db, &project, "Keep storage"), TaskStatus::Archived);
+    assert_eq!(waits_on(&db, &replace.id), ["Keep storage"]);
+    let new_id = moved
+        .iter()
+        .find(|task| task.name == "Keep storage")
+        .unwrap()
+        .id
+        .clone();
+    let blocks: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_item_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2",
+            params![replace.id, new_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(blocks, 1);
+}
+
+#[test]
+fn an_interrupted_merge_applies_exactly_once_after_restart() {
+    let (dir, db, design, _, project) = seeded();
+    let rename = task_named(&db, &project, "Clean leftover flags");
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'Owner wording.' WHERE id = ?1",
+        &rename.id,
+    );
+    let (followup, follow_exec) = open_followup(&db, &design, "Interrupted", CORRECTION_PR);
+    submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "interrupted",
+    );
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER interrupt_apply BEFORE INSERT ON project_plan_correction_decisions
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    execute(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &followup);
+    assert!(db.mark_chore_pr_merged(&followup, CORRECTION_PR).is_err());
+    assert_eq!(tasks_named(&db, "Cover remaining flags"), 0);
+    assert!(hold_count(&db) > 0);
+    db.connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER interrupt_apply;")
+        .unwrap();
+    drop(db);
+
+    let db = WorkDb::open_existing(dir.path().join("state.db")).unwrap();
+    db.mark_chore_pr_merged(&followup, CORRECTION_PR).unwrap();
+    db.mark_chore_pr_merged(&followup, CORRECTION_PR).unwrap();
+    db.reconcile_open_project_plan_corrections(false).unwrap();
+    for name in [
+        "Cover remaining flags",
+        "Delete generated Rust files",
+        "Delete generated Swift files",
+    ] {
+        assert_eq!(tasks_named(&db, name), 1, "{name}");
+    }
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM project_plan_correction_decisions"), 1);
+    assert_eq!(db.list_operator_questions(&design).unwrap().len(), 1);
+    let edit = task_named(&db, &project, "Fix the importer");
+    let history: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_status_audit WHERE work_item_id = ?1 AND basis LIKE 'plan_correction %'",
+            [&edit.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(history >= 1);
+    db.mark_chore_pr_merged(&followup, CORRECTION_PR).unwrap();
+    let after: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_status_audit WHERE work_item_id = ?1 AND basis LIKE 'plan_correction %'",
+            [&edit.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, history);
+}
+
+#[test]
+fn finished_and_parked_tasks_are_kept_for_changed_and_dropped_entries() {
+    for (finished, parked) in [
+        ("Fix the importer", "Delete generated files"),
+        ("Delete generated files", "Fix the importer"),
+    ] {
+        let (_dir, db, design, _, project) = seeded();
+        let done = task_named(&db, &project, finished);
+        execute(
+            &db,
+            "UPDATE tasks SET status = 'done', completed_at = '1' WHERE id = ?1",
+            &done.id,
+        );
+        let waiting = task_named(&db, &project, parked);
+        db.park_work_item_as_actor(&waiting.id, true, Some("later"), "human")
+            .unwrap();
+        correct(&db, &design, &corrected_plan(), CORRECTION_PR);
+
+        let done_after = task(&db, &done.id);
+        assert_eq!(done_after.status, TaskStatus::Done, "{finished}");
+        assert_eq!(done_after.description, done.description, "{finished}");
+        let waiting_after = task(&db, &waiting.id);
+        assert!(waiting_after.is_parked(), "{parked} stays parked");
+        assert_ne!(waiting_after.status, TaskStatus::Archived, "{parked}");
+    }
+}
+
+#[test]
+fn follow_up_plan_is_rejected_with_the_switch_off() {
+    let (_dir, db, design, _, _) = seeded();
+    db.set_project_plan_correction(false).unwrap();
+    let (_followup, follow_exec) = open_followup(&db, &design, "Switched off", CORRECTION_PR);
+    let refused = try_submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "off",
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(hold_count(&db), 0);
+}
+
+/// A second populated design in the same project.
+fn second_design(db: &WorkDb, design: &str) -> String {
+    let owner = task(db, design);
+    let other = db
+        .create_task(
+            CreateTaskInput::builder()
+                .product_id(owner.product_id)
+                .project_id(owner.project_id.unwrap())
+                .name("Second design")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let pr = "https://github.com/o/r/pull/20";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'design', pr_url = ?2, pr_head_sha = 'corr-head' WHERE id = ?1",
+            params![other.id, pr],
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(other.id.clone())
+                .kind(ExecutionKind::ProjectDesign)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let plan = graph(vec![entry("ui", "Draw the panel")], vec![]);
+    let submitted = submit_correction(db, &other.id, &execution.id, &plan, vec![], pr, "second-design");
+    assert_eq!(
+        submitted.state,
+        ProposalState::Applied,
+        "{:?}",
+        submitted.decision_reason
+    );
+    materialize(db, &other.id, &plan);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET applied_pr_url = ?2 WHERE design_task_id = ?1",
+            params![other.id, pr],
+        )
+        .unwrap();
+    other.id
+}
+
+#[test]
+fn a_follow_up_binds_to_the_design_it_names_and_is_refused_when_ambiguous() {
+    let (_dir, db, design, _, _) = seeded();
+    let other = second_design(&db, &design);
+    let (followup, follow_exec) = open_followup(&db, &design, "Which design?", CORRECTION_PR);
+    let refused = try_submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "ambiguous",
+    );
+    let reason = refused.expect_err("ambiguous").to_string();
+    assert!(reason.contains("2 designs"), "{reason}");
+    let unidentified = vec![ChangedBreakdown {
+        base: "no headings".to_owned(),
+        head: "still none".to_owned(),
+    }];
+    let reason = refusal(&db, &follow_exec, &unidentified).expect("ambiguous breakdown change");
+    assert!(reason.contains("does not identify"), "{reason}");
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![followup, format!("Findings on {DESIGN_PR}")],
+        )
+        .unwrap();
+    let accepted = submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "named",
+    );
+    assert_eq!(accepted.state, ProposalState::Applied, "{:?}", accepted.decision_reason);
+    let corrected: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT design_task_id FROM project_plan_proposals WHERE correction_work_item_id = ?1",
+            [&followup],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(corrected, design);
+    assert_ne!(corrected, other);
+}
+
+#[test]
+fn a_correction_whose_task_is_deleted_or_archived_releases_its_holds() {
+    for delete in [true, false] {
+        let (_dir, db, design, _, project) = seeded();
+        let (followup, follow_exec) = open_followup(&db, &design, "Gone", CORRECTION_PR);
+        submit_correction(
+            &db,
+            &design,
+            &follow_exec,
+            &corrected_plan(),
+            vec![],
+            CORRECTION_PR,
+            "gone",
+        );
+        execute(&db, "UPDATE tasks SET pr_url = NULL WHERE id = ?1", &followup);
+        if delete {
+            db.delete_work_item(&followup).unwrap();
+        } else {
+            execute(&db, "UPDATE tasks SET status = 'archived' WHERE id = ?1", &followup);
+        }
+        db.reconcile_open_project_plan_corrections(false).unwrap();
+        assert_eq!(hold_count(&db), 0, "delete={delete}");
+        assert_eq!(
+            task_named(&db, &project, "Fix the importer").description,
+            "Implement Fix the importer."
+        );
+        let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+        assert_eq!(stored.plan, original_plan(), "delete={delete}");
+    }
+}
+
+#[test]
+fn a_merged_plan_that_no_longer_matches_is_raised_to_the_owner() {
+    let (_dir, db, design, _, project) = seeded();
+    let (followup, follow_exec) = open_followup(&db, &design, "Mismatch", CORRECTION_PR);
+    submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "mismatch",
+    );
+    execute(
+        &db,
+        r#"UPDATE project_plan_proposals SET continues_json = '[{"new":"nope","previous":"nope"}]'
+           WHERE design_task_id = ?1"#,
+        &design,
+    );
+    merge_correction(&db, &followup, CORRECTION_PR);
+    assert_eq!(hold_count(&db), 0);
+    assert_ne!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+    assert!(
+        db.list_attention_items_for_work_item(&design)
+            .unwrap()
+            .iter()
+            .any(|item| item.body_markdown.contains("could not be matched"))
+    );
+}
+
+#[test]
+fn a_correction_merged_while_switched_off_is_settled_when_switched_on() {
+    let (_dir, db, design, _, project) = seeded();
+    let (followup, follow_exec) = open_followup(&db, &design, "Off then on", CORRECTION_PR);
+    submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "off-on",
+    );
+    db.set_project_plan_correction(false).unwrap();
+    merge_correction(&db, &followup, CORRECTION_PR);
+    db.set_project_plan_correction(true).unwrap();
+    db.reconcile_open_project_plan_corrections(false).unwrap();
+    assert_eq!(hold_count(&db), 0);
+    assert_eq!(status_of(&db, &project, "Delete generated files"), TaskStatus::Archived);
+}
+
+// --- Review of a correction plan -----------------------------------------
+
+/// A completed design, and a follow-up whose correction is in editorial review.
+fn correction_in_review() -> (tempfile::TempDir, WorkDb, String, String, String, String) {
+    let (dir, db, design, execution, project) = seeded();
+    execute(
+        &db,
+        "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+        &execution,
+    );
+    execute(&db, "UPDATE tasks SET status = 'done' WHERE id = ?1", &design);
+    let (followup, follow_exec) = open_followup(&db, &design, "Reviewed correction", CORRECTION_PR);
+    let payload = ProjectPlanProposalPayload {
+        design_task_id: design.clone(),
+        submitted_execution_id: follow_exec.clone(),
+        pr_url: Some(CORRECTION_PR.to_owned()),
+        pr_head_sha: Some("corr-head".to_owned()),
+        plan: corrected_plan(),
+        continues: vec![],
+    };
+    let submitted = db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &follow_exec,
+                work_item_id: &followup,
+                kind: ProposalKind::ProjectPlan,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: "reviewed",
+            },
+            ProposalApplyFlags::default().with_background_coordinator(true),
+        )
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(
+        submitted.state,
+        ProposalState::Applied,
+        "{:?}",
+        submitted.decision_reason
+    );
+    (dir, db, design, followup, follow_exec, project)
+}
+
+fn merge_reviewed(db: &WorkDb, followup: &str, head: &str) {
+    execute(db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", followup);
+    db.observe_chore_pr_merged_with_plan_gate_at_head(followup, CORRECTION_PR, Some(head), true)
+        .unwrap();
+}
+
+fn resolve_review(db: &WorkDb, design: &str, resolution: boss_protocol::GatekeeperResolution) {
+    let binding = claim_review_event(db, design);
+    db.resolve_structured_gatekeeper_event(&binding, &review_outcome("Reviewed."), resolution)
+        .unwrap();
+}
+
+fn verdict(
+    verdict: boss_protocol::ProjectPlanReviewVerdict,
+    findings: Vec<String>,
+) -> boss_protocol::GatekeeperResolution {
+    boss_protocol::GatekeeperResolution::ProjectPlanReview {
+        verdict,
+        findings,
+        question: None,
+    }
+}
+
+fn applied(db: &WorkDb, project: &str) -> bool {
+    status_of(db, project, "Delete generated files") == TaskStatus::Archived
+}
+
+#[test]
+fn a_correction_with_requested_changes_is_not_applied_at_merge() {
+    let (_dir, db, design, followup, _, project) = correction_in_review();
+    resolve_review(
+        &db,
+        &design,
+        verdict(
+            boss_protocol::ProjectPlanReviewVerdict::RequestChanges,
+            vec!["Split the new entry.".to_owned()],
+        ),
+    );
+    merge_reviewed(&db, &followup, "corr-head");
+    assert!(!applied(&db, &project));
+    assert!(hold_count(&db) > 0);
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(
+        stored.review.status,
+        boss_protocol::ProjectPlanReviewStatus::ChangesRequested
+    );
+    assert!(
+        db.list_attention_items_for_work_item(&design)
+            .unwrap()
+            .iter()
+            .any(|item| item.body_markdown.contains("has not been approved"))
+    );
+}
+
+#[test]
+fn a_correction_merged_during_review_applies_once_approved() {
+    let (_dir, db, design, followup, _, project) = correction_in_review();
+    merge_reviewed(&db, &followup, "corr-head");
+    assert!(!applied(&db, &project), "review has not approved it yet");
+    resolve_review(
+        &db,
+        &design,
+        verdict(boss_protocol::ProjectPlanReviewVerdict::Approve, vec![]),
+    );
+    assert!(applied(&db, &project));
+    assert_eq!(hold_count(&db), 0);
+}
+
+#[test]
+fn an_approved_correction_applies_at_merge() {
+    let (_dir, db, design, followup, _, project) = correction_in_review();
+    resolve_review(
+        &db,
+        &design,
+        verdict(boss_protocol::ProjectPlanReviewVerdict::Approve, vec![]),
+    );
+    merge_reviewed(&db, &followup, "corr-head");
+    assert!(applied(&db, &project));
+}
+
+#[test]
+fn merge_signoff_of_a_correction_follows_the_correcting_pr() {
+    let (_dir, db, design, followup, _, project) = correction_in_review();
+    resolve_review(
+        &db,
+        &design,
+        boss_protocol::GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: true,
+            size_note: Some("One bounded unit each.".to_owned()),
+            scope_decisions: vec![],
+        },
+    );
+    let (proposal_id, head) = match db
+        .preflight_design_plan_merge_signoff(&followup, CORRECTION_PR, true, true)
+        .unwrap()
+    {
+        crate::project_plans::DesignPlanMergePreflight::RequiresPinnedApproval {
+            proposal_id,
+            reviewed_head_sha,
+        } => (proposal_id, reviewed_head_sha),
+        other => panic!("expected a pinned approval, got {other:?}"),
+    };
+    assert_eq!(head.as_str(), "corr-head");
+    assert!(
+        db.record_design_plan_merge_approval(&followup, &proposal_id, CORRECTION_PR, &head, "review_merge")
+            .unwrap()
+    );
+    assert!(!applied(&db, &project));
+    merge_reviewed(&db, &followup, &head);
+    assert!(applied(&db, &project));
 }

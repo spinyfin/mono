@@ -353,6 +353,13 @@ pub fn validate_project_plan_with_options(
             let prerequisite = existing_index_by_id
                 .get(prerequisite.as_str())
                 .and_then(|existing_index| dedup_existing_to_entry.get(existing_index))
+                // A task outside the project names a plan entry's task by
+                // that entry's title or handle.
+                .or_else(|| {
+                    (!existing_index_by_id.contains_key(prerequisite.as_str()))
+                        .then(|| entry_aliases.get(prerequisite.trim()))
+                        .flatten()
+                })
                 .map(|entry_index| format!("entry:{entry_index}"))
                 .unwrap_or_else(|| format!("existing:{prerequisite}"));
             if known.contains(prerequisite.as_str()) {

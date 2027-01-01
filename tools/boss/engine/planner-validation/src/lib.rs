@@ -6,6 +6,7 @@
 
 pub mod breakdown;
 pub mod footprint;
+pub mod plan_projection;
 pub mod project_plan;
 
 pub use project_plan::{

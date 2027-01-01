@@ -31,6 +31,7 @@ boss-engine-driver = { path = "../driver" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-engine-driver-pacing = { path = "../driver-pacing" }
 boss-engine-effort = { path = "../effort" }
+boss-engine-planner-validation = { path = "../planner-validation" }
 boss-engine-proposal-validation = { path = "../proposal-validation" }
 boss-engine-recovery = { path = "../recovery" }
 boss-engine-storage-values = { path = "../storage-values" }

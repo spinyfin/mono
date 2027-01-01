@@ -206,6 +206,8 @@ pub(crate) struct ApplyTransactionContext<'a> {
     pub question_worker: Option<&'a super::stuck_report::QuestionWorkerObservation>,
     pub flags: super::proposals::ProposalApplyFlags,
     pub preserved_attentions: &'a mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+    /// Board events to publish once the transaction commits.
+    pub pending: &'a mut crate::event_publish::PendingEvents,
 }
 
 /// Auto-apply `kind` inside `tx` — the same transaction
@@ -257,6 +259,7 @@ pub(super) fn apply_in_transaction(
             proposal_id,
             &now_string(),
             ctx.flags,
+            ctx.pending,
         ),
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,
@@ -2800,6 +2803,7 @@ mod tests {
             ProposalKind::FollowupTask,
             "prp_missing",
             ApplyTransactionContext {
+                pending: &mut crate::event_publish::PendingEvents::new(),
                 verified_ci: None,
                 prepared_guide: None,
                 question_worker: None,

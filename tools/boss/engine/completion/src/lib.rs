@@ -99,6 +99,8 @@ pub(crate) use boss_work_db as work;
 // Run-termination state and helpers the handler shares with the engine's
 // sweeps and RPC handlers. The engine re-exports each under its historical path.
 mod agy_tool_evidence;
+mod plan_breakdown_gate;
+pub use plan_breakdown_gate::{BreakdownSource, GhBreakdownSource, PrRevisions};
 pub mod answer_agent_observability;
 pub mod automation_triage;
 pub mod background_children;
@@ -1786,6 +1788,8 @@ pub struct WorkerCompletionHandler {
     /// which refuses the worker's no-op claim when this is non-empty for the
     /// execution. See [`crate::codex_unobserved_command`].
     staged_unobserved_commands: Arc<crate::codex_unobserved_command::UnobservedCommandTracker>,
+    /// GitHub reads for the implementation-breakdown gate.
+    breakdown_source: Arc<dyn BreakdownSource>,
     /// Runtime feature flags; unwired tests use registry defaults.
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     /// Layer-2 defence-in-depth verifier. Before a staged PR URL drives

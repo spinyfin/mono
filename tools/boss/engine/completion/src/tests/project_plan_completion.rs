@@ -218,3 +218,142 @@ impl crate::ReviewBatchEnqueuer for PlanReviewEnqueuer {
         db.create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
     }
 }
+
+/// GitHub reads of one PR whose design document goes from `base` to `head`.
+struct StubBreakdownSource {
+    head: &'static str,
+}
+
+#[async_trait::async_trait]
+impl crate::BreakdownSource for StubBreakdownSource {
+    async fn revisions(&self, _pr_url: &str) -> anyhow::Result<crate::PrRevisions> {
+        Ok(crate::PrRevisions {
+            base_sha: "base-sha".into(),
+            head_sha: "head-sha".into(),
+            files: vec!["docs/design.md".into()],
+        })
+    }
+
+    async fn file_at(&self, _pr_url: &str, _path: &str, sha: &str) -> anyhow::Result<Option<String>> {
+        let body = if sha == "base-sha" {
+            "### Implement storage"
+        } else {
+            self.head
+        };
+        Ok(Some(format!(
+            "# Design\n\n## Proposed implementation task breakdown\n\n{body}\n"
+        )))
+    }
+}
+
+/// A follow-up chore in a project whose design already has a materialized plan,
+/// driven through the production PR completion path.
+async fn follow_up_breakdown_gate(head_section: &'static str, expect_refusal: bool) {
+    let workspace = tempdir().unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/827";
+    let (_dir, db, product, work_item, execution) = fixture(workspace.path());
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product.clone(),
+            name: "Corrected plan".into(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design = create_test_chore(&db, product, "Design storage").id;
+    let plan = serde_json::json!({
+        "entries": [{"title": "Implement storage", "kind": "project_task", "deliverables": ["Store records"],
+            "likely_changed_files": ["src/storage.rs"], "estimated_changed_files": 1, "estimated_changed_lines": 100,
+            "effort": "small", "reasoning": "One bounded storage change", "description": "Implement record storage"}],
+        "edges": [], "merge_order_hints": [], "confidence": "high", "notes": "One bounded change"
+    });
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET kind = 'design', project_id = ?2, status = 'done' WHERE id = ?1",
+        rusqlite::params![design, project.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+        rusqlite::params![work_item, project.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO project_plan_proposals (design_task_id, proposal_id, submitted_execution_id, plan_json,
+             applied_plan_json, review_status, created_at, updated_at)
+         VALUES (?1, 'first-plan', ?2, ?3, ?3, 'approved', '1', '1')",
+        rusqlite::params![design, execution, plan.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
+    let handler = handler
+        .with_breakdown_source(Arc::new(StubBreakdownSource { head: head_section }))
+        .with_branch_verifier(StubBranchVerifier::ok(&branch));
+    let complete = || {
+        handler.finalize_pr_transition(
+            &execution,
+            pr_url.to_owned(),
+            WorkerPrCompletionTarget::InReview,
+            "test",
+        )
+    };
+
+    let outcome = complete().await;
+    assert!(!matches!(outcome, StopOutcome::DbError), "{outcome:?}");
+    if !expect_refusal {
+        assert!(
+            db.get_execution(&execution).unwrap().status.is_terminal(),
+            "{outcome:?}"
+        );
+        return;
+    }
+    assert!(db.get_execution(&execution).unwrap().status.is_live(), "{outcome:?}");
+    assert!(
+        probes
+            .snapshot()
+            .iter()
+            .any(|(_, text)| text.contains("propose project-plan")),
+        "{:?}",
+        probes.snapshot()
+    );
+
+    let payload = serde_json::json!({
+        "design_task_id": design,
+        "submitted_execution_id": execution,
+        "pr_url": pr_url,
+        "pr_head_sha": "head-sha",
+        "plan": plan,
+    });
+    let proposal = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &work_item,
+            kind: boss_protocol::ProposalKind::ProjectPlan,
+            payload_json: &payload.to_string(),
+            idempotency_key: "corrected-plan",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal;
+    assert_eq!(proposal.state, boss_protocol::ProposalState::Applied, "{proposal:?}");
+    let outcome = complete().await;
+    assert!(
+        db.get_execution(&execution).unwrap().status.is_terminal(),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn follow_up_changing_the_breakdown_needs_an_updated_plan() {
+    follow_up_breakdown_gate("### Implement storage and an index", true).await;
+}
+
+#[tokio::test]
+async fn follow_up_leaving_the_breakdown_alone_completes() {
+    follow_up_breakdown_gate("### Implement storage", false).await;
+}

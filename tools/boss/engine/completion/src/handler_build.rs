@@ -42,6 +42,7 @@ impl WorkerCompletionHandler {
             staged_revision_pushes: Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new()),
             staged_proposal_channel_errors: Arc::new(crate::proposal_channel_error::ProposalChannelErrorTracker::new()),
             staged_unobserved_commands: Arc::new(crate::codex_unobserved_command::UnobservedCommandTracker::new()),
+            breakdown_source: Arc::new(crate::GhBreakdownSource),
             feature_flags: Arc::new(crate::feature_flags::FeatureFlagsStore::new(std::path::PathBuf::new())),
             branch_verifier: Arc::new(CommandBranchVerifier::new()),
             merge_queue_timeline: None,
@@ -204,6 +205,12 @@ impl WorkerCompletionHandler {
         tracker: Arc<crate::codex_unobserved_command::UnobservedCommandTracker>,
     ) -> Self {
         self.staged_unobserved_commands = tracker;
+        self
+    }
+
+    /// Replace the GitHub reads behind the implementation-breakdown gate.
+    pub fn with_breakdown_source(mut self, source: Arc<dyn crate::BreakdownSource>) -> Self {
+        self.breakdown_source = source;
         self
     }
 

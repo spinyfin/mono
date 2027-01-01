@@ -2122,6 +2122,7 @@ impl WorkDb {
                     work_item_id,
                     pr_url,
                     merged_head_sha,
+                    background_coordinator_enabled,
                     &now,
                 )?;
             }
@@ -2175,6 +2176,7 @@ impl WorkDb {
             work_item_id,
             pr_url,
             merged_head_sha,
+            background_coordinator_enabled,
             &now,
         )?;
         // Capture remaining major deferred-scope before `done` withdraws the
@@ -2310,7 +2312,7 @@ impl WorkDb {
             return Ok(None);
         }
         if task.status == TaskStatus::Done || task.status == TaskStatus::Archived {
-            crate::project_plans::restore_closed_correction_in_tx(&tx, work_item_id, pr_url)?;
+            crate::project_plans::restore_closed_correction_in_tx(&tx, &mut pending, work_item_id, pr_url)?;
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
             commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
@@ -2344,7 +2346,7 @@ impl WorkDb {
         // ever correct them — leaving a `done` row that the client's
         // `isInMergingSection` (see `Models.swift`) still routes into the
         // kanban's "Merging" section.
-        crate::project_plans::restore_closed_correction_in_tx(&tx, work_item_id, pr_url)?;
+        crate::project_plans::restore_closed_correction_in_tx(&tx, &mut pending, work_item_id, pr_url)?;
         crate::task_status_audit::execute(
             &tx,
             "mark_chore_pr_closed_unmerged",

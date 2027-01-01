@@ -782,6 +782,10 @@ impl WorkerCompletionHandler {
             return StopOutcome::DbError;
         }
 
+        if let Some(outcome) = self.stop_for_unplanned_breakdown_change(&execution, &pr_url).await {
+            return outcome;
+        }
+
         // The commit this run produced, captured before any durable reviewer
         // enqueue or terminalization write. A revision keeps the commit
         // GitHub already confirmed for this run (Stop stamp, or the

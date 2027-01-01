@@ -446,20 +446,20 @@ pub(super) fn reconcile_stale_head_merge_signoffs_in_tx(
     if !project_plan_merge_approval_enabled(tx)? {
         return Ok(());
     }
-    let candidates: Vec<(String, Option<String>, Option<String>)> = {
+    let candidates: Vec<(String, String, Option<String>, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT p.design_task_id, t.pr_url, t.pr_head_sha
+            "SELECT p.design_task_id, t.id, t.pr_url, t.pr_head_sha
              FROM project_plan_proposals p
-             JOIN tasks t ON t.id = p.design_task_id
+             JOIN tasks t ON t.id = CASE WHEN p.correction_summary IS NOT NULL THEN COALESCE(p.correction_work_item_id, p.design_task_id) ELSE p.design_task_id END
              WHERE p.review_status = 'awaiting_merge_approval'
                AND t.deleted_at IS NULL
                AND t.status NOT IN ('done', 'archived')
              ORDER BY p.updated_at, p.design_task_id",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (design_task_id, task_pr_url, task_pr_head) in candidates {
+    for (design_task_id, source_id, task_pr_url, task_pr_head) in candidates {
         let Some(stored) = load_project_plan_in_tx(tx, &design_task_id)? else {
             continue;
         };
@@ -489,8 +489,7 @@ pub(super) fn reconcile_stale_head_merge_signoffs_in_tx(
         )?;
         // Wait while a family writer (revision / conflict fix) is still live so
         // its upcoming plan submission isn't raced by an early re-review.
-        if task_url.is_none() || task_head.is_none() || has_unfinished_design_family_writer_in_tx(tx, &design_task_id)?
-        {
+        if task_url.is_none() || task_head.is_none() || has_unfinished_design_family_writer_in_tx(tx, &source_id)? {
             stage_task_board_change(pending, tx, &design_task_id)?;
             continue;
         }
@@ -573,10 +572,11 @@ pub(super) fn rollback_in_flight_merge_signoffs_in_tx(
 
 /// Batched derived projection of [`DesignPlanMergeSignoff`] onto design tasks.
 pub(crate) fn attach_signoff(conn: &Connection, tasks: &mut [Task], chores: &mut [Task], caller: &str) {
+    let correcting = super::correction::correcting_item_ids(conn);
     let design_ids: Vec<&str> = tasks
         .iter()
         .chain(chores.iter())
-        .filter(|t| t.kind == TaskKind::Design)
+        .filter(|t| t.kind == TaskKind::Design || correcting.contains(&t.id))
         .map(|t| t.id.as_str())
         .collect();
     if design_ids.is_empty() {
@@ -593,7 +593,7 @@ pub(crate) fn attach_signoff(conn: &Connection, tasks: &mut [Task], chores: &mut
         return;
     }
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        if task.kind != TaskKind::Design {
+        if task.kind != TaskKind::Design && !correcting.contains(&task.id) {
             continue;
         }
         if let Some(row) = map.get(&task.id) {
@@ -632,11 +632,11 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     let flag_enabled = project_plan_merge_approval_enabled(conn)?;
     let placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
-        "SELECT p.design_task_id, p.proposal_id, p.review_status, p.pr_url, p.pr_head_sha,
+        "SELECT t.id, p.proposal_id, p.review_status, p.pr_url, p.pr_head_sha,
                 t.pr_head_sha, p.merge_disclosures_json, p.merge_approval_json
          FROM project_plan_proposals p
-         JOIN tasks t ON t.id = p.design_task_id
-         WHERE p.design_task_id IN ({placeholders})
+         JOIN tasks t ON t.id = CASE WHEN p.correction_summary IS NOT NULL THEN COALESCE(p.correction_work_item_id, p.design_task_id) ELSE p.design_task_id END
+         WHERE t.id IN ({placeholders})
            AND p.merge_disclosures_json IS NOT NULL"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -870,13 +870,17 @@ impl WorkDb {
         if !background_coordinator_enabled || !project_plan_merge_approval_enabled(&conn)? {
             return Ok(DesignPlanMergePreflight::NotRequired);
         }
-        let Some(stored) = load_project_plan_in_tx(&conn, work_item_id)? else {
+        // While a correction is open the card being merged is the correcting
+        // work item; the design task id remains the plan's identity.
+        let plan_id = super::correction::plan_identity_in_tx(&conn, work_item_id)?;
+        let source_id = super::correction::plan_source_item_in_tx(&conn, &plan_id)?;
+        let Some(stored) = load_project_plan_in_tx(&conn, &plan_id)? else {
             return Ok(DesignPlanMergePreflight::NotRequired);
         };
         let is_design: bool = conn
             .query_row(
                 "SELECT kind = 'design' FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                [work_item_id],
+                [&plan_id],
                 |row| row.get(0),
             )
             .optional()?
@@ -907,7 +911,7 @@ impl WorkDb {
                             .to_owned(),
                     ));
                 }
-                let Some(proposal_id) = current_proposal_id(&conn, work_item_id)? else {
+                let Some(proposal_id) = current_proposal_id(&conn, &plan_id)? else {
                     return Ok(DesignPlanMergePreflight::Refused(
                         "This design’s stored implementation plan could not be loaded; refresh and try again."
                             .to_owned(),
@@ -922,7 +926,7 @@ impl WorkDb {
                 let task_head: Option<String> = conn
                     .query_row(
                         "SELECT pr_head_sha FROM tasks WHERE id = ?1",
-                        [work_item_id],
+                        [&source_id],
                         |row| row.get(0),
                     )
                     .optional()?
@@ -940,7 +944,7 @@ impl WorkDb {
                 if !url_ok || !head_ok {
                     if let Err(err) = conn.execute(
                         "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",
-                        [work_item_id],
+                        [&plan_id],
                     ) {
                         tracing::warn!(%work_item_id, ?err, "could not clear a stale design plan merge approval");
                     }
@@ -974,6 +978,9 @@ impl WorkDb {
             tx.commit()?;
             return Ok(false);
         }
+        let plan_id = super::correction::plan_identity_in_tx(&tx, design_task_id)?;
+        let source_id = super::correction::plan_source_item_in_tx(&tx, &plan_id)?;
+        let design_task_id = plan_id.as_str();
         let Some(stored) = load_project_plan_in_tx(&tx, design_task_id)? else {
             tx.commit()?;
             return Ok(false);
@@ -991,7 +998,7 @@ impl WorkDb {
             return Ok(false);
         };
         let task_head: Option<String> = tx
-            .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [design_task_id], |row| {
+            .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
                 row.get(0)
             })
             .optional()?
@@ -1027,6 +1034,9 @@ impl WorkDb {
         )?;
         let mut pending = PendingEvents::new();
         stage_task_board_change(&mut pending, &tx, design_task_id)?;
+        if source_id != design_task_id {
+            stage_task_board_change(&mut pending, &tx, &source_id)?;
+        }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(true)
     }
@@ -1085,13 +1095,17 @@ impl WorkDb {
         if !background_coordinator_enabled || !project_plan_merge_approval_enabled(&conn)? {
             return Ok(true);
         }
-        let Some(stored) = load_project_plan_in_tx(&conn, work_item_id)? else {
+        // While a correction is open the card being merged is the correcting
+        // work item; the design task id remains the plan's identity.
+        let plan_id = super::correction::plan_identity_in_tx(&conn, work_item_id)?;
+        let source_id = super::correction::plan_source_item_in_tx(&conn, &plan_id)?;
+        let Some(stored) = load_project_plan_in_tx(&conn, &plan_id)? else {
             return Ok(true);
         };
         let is_design: bool = conn
             .query_row(
                 "SELECT kind = 'design' FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                [work_item_id],
+                [&plan_id],
                 |row| row.get(0),
             )
             .optional()?
@@ -1112,11 +1126,11 @@ impl WorkDb {
             }
             ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(false),
             ProjectPlanReviewStatus::AwaitingMergeApproval => {
-                let Some(proposal_id) = current_proposal_id(&conn, work_item_id)? else {
+                let Some(proposal_id) = current_proposal_id(&conn, &plan_id)? else {
                     return Ok(false);
                 };
                 let task_head: Option<String> = conn
-                    .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [work_item_id], |row| {
+                    .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
                         row.get(0)
                     })
                     .optional()?

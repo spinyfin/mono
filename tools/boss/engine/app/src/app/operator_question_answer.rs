@@ -153,6 +153,13 @@ pub(crate) async fn answer_operator_question(
                 );
             }
             let unchanged = outcome.unchanged;
+            if let Some(note) = &outcome.agent_note {
+                for execution in work_db.list_executions(Some(&note.work_item_id)).unwrap_or_default() {
+                    for run_id in work_db.active_run_ids_for_execution(&execution.id).unwrap_or_default() {
+                        server_state.queue_probe(run_id, note.text.clone(), false);
+                    }
+                }
+            }
             let item = outcome.item;
             // An answer that archived the item (an owner `archive` disposition)
             // frees both the latest execution's pane and any worker execution's

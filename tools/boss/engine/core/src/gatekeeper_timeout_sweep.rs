@@ -396,6 +396,12 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue deferred-scope candidate reviews");
             }
+            // Independent of plan review: a correction also applies without it.
+            if let Err(error) = self.work_db.reconcile_open_project_plan_corrections(
+                self.is_feature_enabled(GatekeeperTriggerKind::ProjectPlanReview),
+            ) {
+                tracing::warn!(%error, "Could not reconcile open project plan corrections");
+            }
             if self.is_feature_enabled(GatekeeperTriggerKind::ProjectPlanReview)
                 && let Err(error) = self.work_db.enqueue_project_plan_reviews()
             {

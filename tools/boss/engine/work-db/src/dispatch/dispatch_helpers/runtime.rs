@@ -110,8 +110,11 @@ pub(crate) fn query_task_runtime(conn: &Connection, work_item_id: &str, queries:
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut runtime = compute_task_runtime(conn, work_item_id, queries, now, ReviewNaming::Inline)?.runtime;
     // A card queued with no execution is explained from its task row, which
-    // the execution-keyed projection above never reads.
-    if runtime.dispatch_wait_reason.is_none() {
+    // the execution-keyed projection above never reads. A plan-correction hold
+    // outranks whatever that projection named, as it does on the board.
+    let held = crate::project_plans::correction_enabled(conn)?
+        && crate::project_plans::hold_reason_for_task(conn, work_item_id)?.is_some();
+    if runtime.dispatch_wait_reason.is_none() || held {
         let (annotation, statements) = crate::db_diagnostics::count_statements(conn, || -> Result<()> {
             if let Some(task) = query_task(conn, work_item_id)? {
                 crate::queued_wait::annotate_unscheduled(conn, &task, &mut runtime)?;
