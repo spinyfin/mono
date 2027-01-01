@@ -53,7 +53,7 @@ fn actors_for(event: &ActivityEvent, row: &HistoryAuditRow, facts: &ActivityActo
         return vec![coordinator(verb, background)];
     }
     match kind {
-        Kind::WorkItemStarted | Kind::WorkItemResumed => started(row, facts),
+        Kind::WorkItemStarted | Kind::WorkItemResumed => started(kind, row, facts),
         Kind::PrOpened | Kind::PrDrafted | Kind::PrPublished => pull_request(row, facts),
         Kind::ReviewStarted | Kind::ReviewCompleted => review(kind, row, facts),
         _ => Vec::new(),
@@ -115,8 +115,9 @@ fn agent(run: &ActivityRunRecord, role: &str) -> ActivityActor {
 }
 
 /// The one run started by the write behind `row`. Two candidates means it
-/// cannot be told which, so neither is shown.
-fn started(row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec<ActivityActor> {
+/// cannot be told which, so neither is shown. A coordinator that asked for
+/// that run is shown ahead of the agent doing it.
+fn started(kind: Kind, row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec<ActivityActor> {
     if row.basis != START_EXECUTION_RUN_BASIS {
         return Vec::new();
     }
@@ -128,7 +129,15 @@ fn started(row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec<ActivityAct
             && (0..=START_SKEW_SECS).contains(&(changed_at - started.created_at))
     });
     match (matches.next(), matches.next()) {
-        (Some(only), None) => vec![agent(only, "did the work")],
+        (Some(only), None) => {
+            let requester = facts
+                .coordinator_started
+                .iter()
+                .find(|start| start.run_id == only.source.run_id)
+                .zip(coordinator_verb(kind))
+                .map(|(start, verb)| coordinator(verb, start.background));
+            requester.into_iter().chain([agent(only, "did the work")]).collect()
+        }
         _ => Vec::new(),
     }
 }

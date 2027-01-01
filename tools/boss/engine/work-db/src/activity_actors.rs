@@ -5,10 +5,10 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use boss_engine_storage_values::work_item_history::{
-    ActivityActorFacts, ActivityCoordinatorCreation, ActivityFeedSnapshot, ActivityPrRun, ActivityReviewRun,
-    ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
+    ActivityActorFacts, ActivityCoordinatorCreation, ActivityCoordinatorStart, ActivityFeedSnapshot, ActivityPrRun,
+    ActivityReviewRun, ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
 };
-use boss_protocol::ActivityActorRun;
+use boss_protocol::{ActivityActorRun, StatusActor};
 use rusqlite::{Connection, Row, params};
 use serde_json::Value;
 
@@ -75,6 +75,7 @@ impl WorkDb {
             pr_runs: pr_runs(&conn, &family_ids, &pr_urls)?,
             review_runs: review_runs(&conn, &batch_ids)?,
             coordinator_created: coordinator_created(&conn, &created_items)?,
+            coordinator_started: coordinator_started(&conn, &started_items)?,
         })
     }
 }
@@ -118,6 +119,29 @@ fn started_runs(conn: &Connection, work_item_ids: &str) -> Result<Vec<ActivityRu
         .query_map(params![work_item_ids], run_record)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(runs)
+}
+
+fn coordinator_started(conn: &Connection, work_item_ids: &str) -> Result<Vec<ActivityCoordinatorStart>> {
+    let background = StatusActor::BgCoordinator.as_str();
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, r.start_requester
+         FROM work_executions e
+         JOIN work_runs r ON r.execution_id = e.id
+         WHERE e.work_item_id IN (SELECT value FROM json_each(?1))
+           AND r.start_requester IN (?2, ?3)",
+    )?;
+    let starts = stmt
+        .query_map(
+            params![work_item_ids, boss_protocol::LAST_STATUS_ACTOR_BOSS, background],
+            |row| {
+                Ok(ActivityCoordinatorStart {
+                    run_id: row.get(0)?,
+                    background: row.get::<_, String>(1)? == background,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(starts)
 }
 
 fn pr_runs(conn: &Connection, work_item_ids: &str, pr_urls: &str) -> Result<Vec<ActivityPrRun>> {

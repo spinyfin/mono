@@ -357,6 +357,88 @@ mod tests {
         assert_ne!(run.run_id, cancelled);
     }
 
+    /// The actor names on the started entry after `requester` asks for an
+    /// explicit start and the run starts. `defer_first` puts the first launch
+    /// back in the queue before it reaches a worker.
+    async fn starters_after_explicit_start(requester: &str, defer_first: bool) -> Vec<(String, String)> {
+        let (state, _dir) = test_services();
+        let product = boss_work_db_test_support::create_test_product(&state.work_db);
+        let chore = boss_work_db_test_support::create_test_chore(&state.work_db, &product.id, "Asked for");
+        let execution = state
+            .work_db
+            .request_execution(
+                boss_protocol::RequestExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .explicit_start(true)
+                    .audit_actor(requester)
+                    .build(),
+            )
+            .unwrap();
+        let start = || {
+            state
+                .work_db
+                .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+                .unwrap();
+        };
+        start();
+        if defer_first {
+            let wait = boss_work_db::DriverAllocationWait::builder()
+                .drivers(vec!["claude".to_owned()])
+                .until_epoch_s(2_000_000_000)
+                .build();
+            state.work_db.defer_provider_launch(&execution.id, &wait).unwrap();
+            start();
+        }
+        let request = FrontendRequest::GetActivityFeed {
+            product: Some(product.slug.clone()),
+            kinds: Vec::new(),
+            categories: Vec::new(),
+            importance: None,
+            limit: None,
+            cursor: None,
+        };
+        let FrontendEvent::ActivityFeed { feed } = run_activity_request(&state, request).await else {
+            panic!("expected ActivityFeed");
+        };
+        feed.events
+            .into_iter()
+            .find(|event| event.event.kind == boss_protocol::WorkItemHistoryEventKind::WorkItemStarted)
+            .expect("started work")
+            .actors
+            .into_iter()
+            .map(|actor| (actor.name, actor.role))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_asked_for_a_start_is_shown_with_the_worker() {
+        for (requester, role) in [
+            (boss_protocol::LAST_STATUS_ACTOR_BOSS, "started it as the coordinator"),
+            (
+                boss_protocol::StatusActor::BgCoordinator.as_str(),
+                "started it as the background coordinator",
+            ),
+        ] {
+            for defer_first in [false, true] {
+                let actors = starters_after_explicit_start(requester, defer_first).await;
+                let [coordinator, worker] = actors.as_slice() else {
+                    panic!("coordinator and worker, got {actors:?}");
+                };
+                assert_eq!((coordinator.0.as_str(), coordinator.1.as_str()), ("Picard", role));
+                assert_eq!(worker.1, "did the work");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_who_asked_for_a_start_adds_no_coordinator() {
+        let actors = starters_after_explicit_start(boss_protocol::LAST_STATUS_ACTOR_HUMAN, false).await;
+        let [worker] = actors.as_slice() else {
+            panic!("the worker alone, got {actors:?}");
+        };
+        assert_eq!(worker.1, "did the work");
+    }
+
     #[tokio::test]
     async fn actor_pictures_follow_the_kill_switch() {
         let (state, _dir) = test_services();

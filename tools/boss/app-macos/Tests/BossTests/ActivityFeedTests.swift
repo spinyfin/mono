@@ -148,6 +148,21 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.events[5].actors.map(\.name), ["Kira"])
     }
 
+    func testRefreshToleratesAPageThatRepeatsAnId() {
+        let busy = ActivityFeedFixtures.busyDay()
+        var state = ActivityFeedFixtures.loaded(busy)
+        let order = state.events.map(\.id)
+        var first = busy[5]
+        first.actors = [ActivityActor(name: "Kira", role: "reviewing", agentType: "codex")]
+        var repeated = busy
+        repeated[5] = first
+        repeated.insert(busy[5], at: 6)
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: repeated), requestID: "r")
+        XCTAssertEqual(state.events.map(\.id), order)
+        XCTAssertEqual(state.events[5].actors.map(\.name), ["Kira"])
+    }
+
     func testMoreNewEventsThanOnePageReplacesTheFeed() {
         let many = ActivityFeedFixtures.many(120)
         var state = ActivityFeedFixtures.loaded(Array(many.suffix(50)))

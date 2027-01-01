@@ -1889,6 +1889,7 @@ impl WorkDb {
                 cube_workspace_id
             ],
         )?;
+        crate::explicit_start_requester::hand_to_run(&tx, execution_id, &run_id)?;
 
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let overflow = personas::allocate(&tx, &run_id)?;

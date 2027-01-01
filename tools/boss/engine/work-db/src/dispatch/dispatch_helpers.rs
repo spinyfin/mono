@@ -1815,6 +1815,7 @@ fn request_execution_in_tx_with_pr_checker_inner<F: FnOnce(&str) -> bool>(
         // `owner_started_at` still records the human start so supersede
         // can refuse even while the progression stamp stays.
         stamp_owner_or_board_start(conn, &execution.id)?;
+        crate::explicit_start_requester::record(conn, &execution, actor)?;
     }
     if restore_review && execution.kind == ExecutionKind::PrReview {
         crate::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
