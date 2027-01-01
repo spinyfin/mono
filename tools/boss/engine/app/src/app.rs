@@ -1587,6 +1587,7 @@ impl ServerState {
                 .to_string(),
         )?;
         for flag in [
+            boss_work_db::flag_cleanup_gate::AUTO_FLAG_CLEANUP.name,
             boss_feature_flags::CI_RETRY_REQUIRES_REPAIR_FLAG,
             boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG,
         ] {

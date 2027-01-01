@@ -156,6 +156,8 @@ def engine_fixture_aliases(deps):
 # and `app-test-support` share this so WorkDb / session-queue / runtime types
 # unify with `:app_test_support`.
 APP_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/flag-cleanup": "boss_flag_cleanup_production",
+    "//tools/boss/engine/flag-cleanup:test_support": "boss_flag_cleanup",
     "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
     "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
     "//tools/boss/engine/rpc-read-admission": "boss_rpc_read_admission_production",
@@ -181,6 +183,7 @@ APP_TEST_ALIASES = TEST_ALIASES | {
 }
 
 APP_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/flag-cleanup",
     "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/rpc-read-admission",
     "//tools/boss/engine/rpc-reporting",
@@ -194,6 +197,7 @@ APP_TEST_SWAPS = TEST_SWAPS + [
 ]
 
 APP_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/flag-cleanup:test_support",
     "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
     "//tools/boss/engine/rpc-read-admission:test_support",
     "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support",

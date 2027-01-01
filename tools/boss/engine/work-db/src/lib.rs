@@ -1,3 +1,4 @@
+pub mod flag_cleanup_gate;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

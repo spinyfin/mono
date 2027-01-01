@@ -1946,6 +1946,9 @@ async fn decision_chore_requires_a_long_off_period_and_age_and_files_once_per_sw
         .iter()
         .find(|task| task.created_via.starts_with("feature-flag-decision:"))
         .unwrap();
+    let task = state.work_db.get_task_including_deleted(&task.id).unwrap().unwrap();
+    assert!(task.human_driven);
+    assert!(!task.autostart);
     assert!(task.name.contains("Decide the future"));
     assert!(task.description.contains("Keep it as a `LastingOption`"));
     assert!(task.description.contains("Remove it as `off`"));
@@ -1966,7 +1969,7 @@ async fn auto_cleanup_sweep_holds_legacy_teardown_until_on_switches_drain() {
                 .build(),
         )
         .unwrap();
-    assert!(teardown.autostart);
+    assert!(!teardown.autostart, "held at creation, before the first sweep");
 
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     engine_meta::run_auto_flag_cleanup_sweep(&state, now + 7 * 86_400).await;
@@ -2009,4 +2012,21 @@ async fn auto_cleanup_sweep_holds_legacy_teardown_until_on_switches_drain() {
     engine_meta::run_auto_flag_cleanup_sweep(&state, now + 9 * 86_400).await;
     let released = state.work_db.flag_cleanup_teardown_task(&product).unwrap().unwrap();
     assert!(released.autostart);
+    state
+        .work_db
+        .update_work_item(
+            &released.id,
+            boss_protocol::WorkItemPatch::builder().autostart(false).build(),
+        )
+        .unwrap();
+    engine_meta::run_auto_flag_cleanup_sweep(&state, now + 10 * 86_400).await;
+    assert!(
+        !state
+            .work_db
+            .flag_cleanup_teardown_task(&product)
+            .unwrap()
+            .unwrap()
+            .autostart,
+        "owner pause survives subsequent sweeps"
+    );
 }

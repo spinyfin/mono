@@ -131,6 +131,7 @@ rust_library(
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/experiments:__pkg__",
+        "//tools/boss/engine/flag-cleanup:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",

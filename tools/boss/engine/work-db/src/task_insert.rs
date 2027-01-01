@@ -144,6 +144,7 @@ pub(crate) fn insert_task_row(
             attribution.actor,
         ],
     )?;
+    crate::flag_cleanup_gate::hold_on_create(conn, &row.id, &row.name)?;
     crate::work_provenance::record_creation_provenance_in_tx(
         conn,
         &row.id,

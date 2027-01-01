@@ -37,6 +37,7 @@ rust_library(
         "//tools/boss/engine/driver-quota:__pkg__",
         "//tools/boss/engine/engine-test-support:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/flag-cleanup:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/live-status-redact:__pkg__",
         "//tools/boss/engine/live-status-runtime:__pkg__",

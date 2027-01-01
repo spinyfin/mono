@@ -7,7 +7,7 @@
 //! `--force` / `--dry-run`), `boss project release`, `boss project
 //! unpopulate`, and `boss project plan-runs`.
 
-use boss_protocol::{PLANNER_OUTCOME_APPLIED, PLANNER_OUTCOME_STAGED, UnpopulatePreservedTask, WorkItemPatch};
+use boss_protocol::{PLANNER_OUTCOME_APPLIED, PLANNER_OUTCOME_STAGED, UnpopulatePreservedTask};
 
 use boss_engine_runtime::populator::{
     DEFAULT_MAX_TASKS, LivePopulatorSteps, PopulateOutcome, Populator, PreviewOutcome,
@@ -207,11 +207,7 @@ pub(super) async fn handle_release_project(ctx: Dispatch, req: rpc::ReleaseProje
     let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:release_project").await;
     let mut released = 0usize;
     for task_id in &task_ids {
-        let patch = WorkItemPatch {
-            autostart: Some(true),
-            ..WorkItemPatch::default()
-        };
-        match work_db.update_work_item_with_basis(task_id, patch, actor, &basis) {
+        match work_db.release_project_task_with_cleanup_hold(task_id, actor, &basis) {
             Ok(_) => released += 1,
             Err(err) => {
                 tracing::warn!(task_id, ?err, "release_project: failed to flip autostart");

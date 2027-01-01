@@ -281,9 +281,6 @@ pub const CLASSIFIED_LEGACY_KILL_SWITCHES: &[&str] = &[
     "non_blocking_review_finding_routing",
     "opencode_durable_progress_root",
     "opencode_text_progress_batching",
-    "openrouter_model_scoped_holds",
-    "openrouter_response_host_check",
-    "openrouter_week_scoped_spend_read",
     "operator_app_update",
     "operator_host_provisioning",
     "operator_retention_pass",
@@ -335,6 +332,9 @@ pub const CLASSIFIED_LEGACY_KILL_SWITCHES: &[&str] = &[
 
 /// Flags that must never auto-expire: every `LastingOption`, `ExperimentFlag`, `RouteTrialFlag`, app-local option, and flag awaiting an owner decision.
 pub const PROTECTED_NON_KILL_SWITCH_FLAGS: &[&str] = &[
+    "openrouter_model_scoped_holds",
+    "openrouter_response_host_check",
+    "openrouter_week_scoped_spend_read",
     "agy_credit_aware",
     "auto_flag_cleanup",
     "background_coordinator",

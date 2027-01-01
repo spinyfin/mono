@@ -3,21 +3,11 @@
 use std::sync::LazyLock;
 
 use boss_feature_flags::{
-    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, LastingOption, RetiredExperiment,
+    ExperimentSpec, FeatureFlagSpec, FlagDate, FlagDeclaration, FlagKind, KillSwitch, RetiredExperiment,
     RouteTrialSpec, kill_switches_in,
 };
 
 boss_feature_flags::declare_flags! {
-    /// Operational pause switch for automatic 7-day kill-switch cleanup task
-    /// creation during merge freezes.
-    pub const AUTO_FLAG_CLEANUP: LastingOption = LastingOption {
-        name: "auto_flag_cleanup",
-        category: "coordinator",
-        description: "File batched kill-switch cleanup chores after seven continuous days on.",
-        default_enabled: true,
-        capability_id: None,
-        keep_reason: "Operational pause switch for automatic 7-day kill-switch cleanup task creation during merge freezes.",
-    };
     pub const HUMAN_TASK_PLACEMENT: KillSwitch = KillSwitch {
         name: "human_task_placement",
         category: "coordinator",
@@ -40,8 +30,11 @@ boss_feature_flags::declare_flags! {
     };
 }
 
+pub use boss_work_db::flag_cleanup_gate::AUTO_FLAG_CLEANUP;
+
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     FLAG_DECLARATION,
+    boss_work_db::flag_cleanup_gate::FLAG_DECLARATION,
     boss_experiments::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
 ];

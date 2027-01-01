@@ -247,8 +247,7 @@ flags that landed between that baseline and the Row 2 implementation
 (`left_out_work_outcomes`, `mac_shared_merge_gates`,
 `opencode_text_progress_batching`, `openrouter_model_scoped_holds`,
 `openrouter_response_host_check`, `openrouter_week_scoped_spend_read`):
-each is a default-on off switch for a behavior, so each is a legacy
-`KillSwitch` in `CLASSIFIED_LEGACY_KILL_SWITCHES`. Recorded states are the 2026-12-28 live snapshot; flags added after it show their code default. Three flags the snapshot listed have since been removed and have no row: `bedrock_opencode_acp` (`mono#5736`) and `ci_fix_detailed_brief` with its split flag (`mono#5740`).
+The work-outcome, shared-merge-gate and text-progress-batching switches are temporary rollout fallbacks and are classified as legacy kill switches. The three OpenRouter switches affect provider eligibility, host verification or budget accounting; they remain protected pending the repo owner's classification decision. Recorded states are the 2026-12-28 live snapshot; flags added after it show their code default. Three flags the snapshot listed have since been removed and have no row: `bedrock_opencode_acp` (`mono#5736`) and `ci_fix_detailed_brief` with its split flag (`mono#5740`).
 
 | Flag                                            | Kind             | Recorded state                        | Action        |
 | :---------------------------------------------- | :--------------- | :------------------------------------ | :------------ |
@@ -486,9 +485,9 @@ each is a default-on off switch for a behavior, so each is a legacy
 | `non_blocking_review_finding_routing`           | `KillSwitch`     | on <7d                                | keep          |
 | `opencode_text_progress_batching`               | `KillSwitch`     | on (code default)                     | keep          |
 | `opencode_durable_progress_root`                | `KillSwitch`     | on <7d                                | keep          |
-| `openrouter_model_scoped_holds`                 | `KillSwitch`     | on (code default)                     | keep          |
-| `openrouter_response_host_check`                | `KillSwitch`     | on (code default)                     | keep          |
-| `openrouter_week_scoped_spend_read`             | `KillSwitch`     | on (code default)                     | keep          |
+| `openrouter_model_scoped_holds`                 | `LastingOption`  | on (code default)                     | ask owner     |
+| `openrouter_response_host_check`                | `LastingOption`  | on (code default)                     | ask owner     |
+| `openrouter_week_scoped_spend_read`             | `LastingOption`  | on (code default)                     | ask owner     |
 | `openrouter_opencode_acp`                       | `LastingOption`  | on <7d                                | keep          |
 | `openrouter_traffic_allocation`                 | `LastingOption`  | on <7d                                | keep          |
 | `openrouter_weekly_budget`                      | `LastingOption`  | on <7d                                | keep          |

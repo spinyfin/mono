@@ -19,6 +19,36 @@ pub struct FlagDecisionTaskOutcome {
     pub created: bool,
 }
 
+/// Find a whole-name cleanup claim. Open tasks always own their flags;
+/// completed or declined tasks also own flags for the on-period they covered.
+fn cleanup_claim_in_tx(conn: &Connection, product_id: &str, flag: &str, since: Option<i64>) -> Result<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, created_via FROM tasks WHERE product_id = ?1
+         AND created_via LIKE ?2
+         AND ((status NOT IN ('done', 'archived') AND deleted_at IS NULL)
+              OR (?3 IS NOT NULL AND CAST(created_at AS INTEGER) >= ?3))
+         ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            product_id,
+            format!("{}%", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX),
+            since
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (id, source) = row?;
+        if source
+            .strip_prefix(boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX)
+            .is_some_and(|names| names.split(',').any(|name| name == flag))
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// Insert a project (and, unless `no_design_task`, its auto-minted design
 /// seed task) inside a caller-supplied transaction. Factored out of
 /// [`WorkDb::create_project`] so idea graduation can create the
@@ -391,15 +421,7 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let source = format!("{}{flag}", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX);
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
-             AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
-             ORDER BY created_at, id LIMIT 1",
-                params![product_id, source],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let existing = cleanup_claim_in_tx(&tx, product_id, flag, None)?;
         let task = if let Some(id) = existing {
             query_task(&tx, &id)?
         } else if let Some(mut input) = input {
@@ -418,93 +440,48 @@ impl WorkDb {
         Ok(task)
     }
 
-    /// Resolve or create an automatic batched flag-cleanup chore.
-    ///
-    /// `flags` is normalised (trimmed, deduplicated, sorted) and any flag
-    /// already claimed by an active single-flag UI cleanup is skipped. The
-    /// remaining names are stored as `created_via =
-    /// "feature-flag-cleanup:<sorted_flags>"` in the same `IMMEDIATE`
-    /// transaction that creates the chore, so a concurrent confirmation or
-    /// sweep cannot file a duplicate. Automatic batches are capped at
-    /// [`boss_feature_flags::MAX_ACTIVE_AUTO_FLAG_CLEANUPS`] active chore.
+    /// Filter claims, select a batch and build its instructions in one
+    /// IMMEDIATE transaction. The callback sees exactly the recorded names.
     pub fn flag_cleanup_tasks_batch(
         &self,
         product_id: &str,
-        flags: &[String],
-        input: Option<CreateChoreInput>,
+        candidates: &[boss_feature_flags::ExpiredKillSwitch],
+        build: impl FnOnce(&[boss_feature_flags::ExpiredKillSwitch]) -> Option<CreateChoreInput>,
     ) -> Result<FlagCleanupBatchOutcome> {
-        let mut requested: Vec<String> = flags
-            .iter()
-            .map(|flag| flag.trim().to_owned())
-            .filter(|flag| !flag.is_empty())
-            .collect();
-        requested.sort();
-        requested.dedup();
-        if requested.is_empty() {
-            return Ok(FlagCleanupBatchOutcome {
-                task: None,
-                flags: Vec::new(),
-                created: false,
-            });
-        }
-
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut eligible = Vec::new();
-        for flag in &requested {
-            let source = format!("{}{flag}", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX);
-            let claimed: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
-                     AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
-                     ORDER BY created_at, id LIMIT 1",
-                    params![product_id, source],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if claimed.is_none() {
-                eligible.push(flag.clone());
+        let mut batch = Vec::new();
+        for entry in candidates {
+            if !batch
+                .iter()
+                .any(|e: &boss_feature_flags::ExpiredKillSwitch| e.name == entry.name)
+                && cleanup_claim_in_tx(&tx, product_id, &entry.name, Some(entry.state_since_epoch_s))?.is_none()
+            {
+                batch.push(entry.clone());
             }
         }
-        if eligible.is_empty() {
-            return Ok(FlagCleanupBatchOutcome {
-                task: None,
-                flags: Vec::new(),
-                created: false,
-            });
+        batch.truncate(
+            boss_feature_flags::CLEANUP_BATCH_MAX_FLAGS
+                .min(boss_feature_flags::CLEANUP_BATCH_MAX_FILES / boss_feature_flags::ESTIMATED_FILES_PER_FLAG),
+        );
+        let mut eligible: Vec<String> = batch.iter().map(|entry| entry.name.clone()).collect();
+        eligible.sort();
+        let empty = || FlagCleanupBatchOutcome {
+            task: None,
+            flags: eligible.clone(),
+            created: false,
+        };
+        if batch.is_empty() {
+            return Ok(empty());
         }
-
+        let Some(mut input) = build(&batch) else {
+            return Ok(empty());
+        };
         let source = format!(
             "{}{}",
             boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX,
             eligible.join(",")
         );
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
-                 AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
-                 ORDER BY created_at, id LIMIT 1",
-                params![product_id, source],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            let task = query_task(&tx, &id)?;
-            tx.commit()?;
-            return Ok(FlagCleanupBatchOutcome {
-                task,
-                flags: eligible,
-                created: false,
-            });
-        }
-
-        let Some(mut input) = input else {
-            return Ok(FlagCleanupBatchOutcome {
-                task: None,
-                flags: eligible,
-                created: false,
-            });
-        };
         let active_auto: i64 = tx.query_row(
             "SELECT COUNT(*) FROM tasks t
              JOIN work_item_creation_provenance p ON p.work_item_id = t.id
@@ -633,6 +610,9 @@ impl WorkDb {
             None => Ok(None),
         }
     }
+
+    /// Create a chore with the caller tier, socket identity and structured
+    /// creation-time provenance (for example coordinator session context).
     pub fn create_chore_with_creation_provenance(
         &self,
         input: CreateChoreInput,

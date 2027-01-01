@@ -23,6 +23,7 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/flag-cleanup",
     "//tools/boss/engine/merge-request",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/client-grpc",

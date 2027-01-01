@@ -918,7 +918,7 @@ fn expiry_queues_only_kill_switches_that_have_been_on_for_seven_days() {
 
     // At exactly seven days the classified legacy switch and the typed switch
     // expire. The lasting option, First Cleanup switch and unclassified local
-    // flag never do, even though the latter two were injected as "typed".
+    // flag never do. The typed switch and lasting option were injected as "typed".
     let at_threshold = now + KILL_SWITCH_EXPIRY_SECS;
     assert_eq!(
         expired_names(&store, at_threshold),
@@ -1012,4 +1012,52 @@ fn typed_integrity_backstop_uses_added_on_and_default() {
     assert!(!typed_kill_switch_is_overdue(added_epoch + 45 * 86_400, true, added));
     assert!(typed_kill_switch_is_overdue(added_epoch + 45 * 86_400 + 1, true, added));
     assert!(!typed_kill_switch_is_overdue(added_epoch + 90 * 86_400, false, added));
+}
+
+#[test]
+fn expiry_excludes_typed_and_legacy_experiments_and_route_trials() {
+    mod declarations {
+        use crate::{ExperimentFlag, RouteTrialFlag, test_support};
+        crate::declare_flags! {
+            pub const EXPERIMENT: ExperimentFlag = ExperimentFlag {
+                spec: test_support::experiment("expiry_experiment", None),
+                description: "expiry experiment", split_description: Some("split"),
+            };
+            pub const TRIAL: RouteTrialFlag = RouteTrialFlag {
+                spec: test_support::trial("expiry_trial"), description: "expiry trial",
+            };
+        }
+    }
+    let declarations = &[declarations::FLAG_DECLARATION];
+    let mut flags = REGISTRY.clone();
+    let mut experiments = EXPERIMENT_REGISTRY.clone();
+    for entry in declarations.iter().flat_map(|d| d.entries) {
+        flags.push(entry.spec.clone());
+        flags.extend(entry.companion.clone());
+        if let crate::FlagKind::ExperimentFlag(spec) = entry.kind {
+            experiments.push(spec);
+        }
+    }
+    let now = 1_800_000_000;
+    let (_tmp, store, clock) = clocked_store(flags, experiments, now);
+    let typed = crate::kill_switches_in(declarations);
+    let store = store.with_typed_kill_switches(typed.iter().map(|s| s.name));
+    store.load().unwrap();
+    for spec in store.flag_specs() {
+        store.set(spec.name, true).unwrap();
+    }
+    store.snapshot_all(None);
+    clock.store(now + 8 * 86_400, std::sync::atomic::Ordering::SeqCst);
+    let expired = expired_names(&store, now + 8 * 86_400);
+    assert!(
+        !expired
+            .iter()
+            .any(|n| n == declarations::EXPERIMENT.spec.key || n == declarations::TRIAL.spec.key)
+    );
+    for spec in EXPERIMENT_REGISTRY.iter() {
+        assert!(!expired.iter().any(|n| n == spec.key));
+    }
+    for spec in ROUTE_TRIAL_REGISTRY.iter() {
+        assert!(!expired.iter().any(|n| n == spec.key));
+    }
 }

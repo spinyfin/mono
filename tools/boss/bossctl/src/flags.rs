@@ -128,7 +128,10 @@ async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
     };
     // An older engine or a failed read must not hide the flag list. The
     // overdue summary simply has no open-cleanup suppression in that case.
-    let open_cleanup_flags = fetch_open_cleanup_flags(client).await.unwrap_or_default();
+    let open_cleanup_flags = fetch_open_cleanup_flags(client).await.unwrap_or_else(|error| {
+        eprintln!("Could not read open flag cleanups: {error:#}");
+        Default::default()
+    });
     Ok(FlagsSnapshot {
         flags,
         experiments,
@@ -441,6 +444,61 @@ mod tests {
     const LOCAL_EXPERIMENT: &str = "local_experiment";
     const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
 
+    fn cleanup_fixture(id: &str, status: TaskStatus, names: &str) -> boss_protocol::Task {
+        boss_protocol::Task::builder()
+            .id(id)
+            .product_id("prod_flags")
+            .kind(boss_protocol::TaskKind::Chore)
+            .name(id)
+            .description("")
+            .status(status)
+            .created_via(format!("{CREATED_VIA_FLAG_CLEANUP_PREFIX}{names}"))
+            .created_at("")
+            .updated_at("")
+            .build()
+    }
+
+    #[tokio::test]
+    async fn open_batched_cleanup_claims_are_read_from_the_engine_and_suppress_only_open_flags() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (socket, _) = spawn_engine(&dir);
+        let mut client = super::super::connect(&socket).await.unwrap();
+        let open = fetch_open_cleanup_flags(&mut client).await.unwrap();
+        assert!(open.contains("activity_events"));
+        assert!(open.contains("claimed_switch"));
+        assert!(!open.contains("old_switch"));
+        let now = 1_800_000_000;
+        let flags = ["activity_events", "claimed_switch", "old_switch"]
+            .into_iter()
+            .map(|name| FeatureFlagSnapshot {
+                name: name.into(),
+                description: String::new(),
+                category: "completion".into(),
+                default_enabled: true,
+                enabled: true,
+                capability_present: None,
+                overridden: false,
+                kill_switch: true,
+                state_since_epoch_s: Some(now - 30 * 86_400),
+                state_since_exact: true,
+            })
+            .collect();
+        let text = render_list_at(
+            &FlagsSnapshot {
+                flags,
+                experiments: vec![],
+                open_cleanup_flags: open,
+            },
+            false,
+            now,
+        )
+        .unwrap();
+        let overdue = text.split("overdue kill switches").nth(1).unwrap();
+        assert!(overdue.contains("old_switch"));
+        assert!(!overdue.contains("activity_events"));
+        assert!(!overdue.contains("claimed_switch"));
+    }
+
     /// Serve the three flag RPCs from a real [`FeatureFlagsStore`], the way
     /// the engine does, and return it so a test can read it as the engine's
     /// own consumers do.
@@ -504,11 +562,26 @@ mod tests {
                                     .map(experiment_list_entry)
                                     .collect(),
                             },
-                            FrontendRequest::ListProducts => FrontendEvent::ProductsList { products: vec![] },
+                            FrontendRequest::ListProducts => FrontendEvent::ProductsList {
+                                products: vec![
+                                    boss_protocol::Product::builder()
+                                        .id("prod_flags")
+                                        .name("flags")
+                                        .slug("flags")
+                                        .description("")
+                                        .status("active")
+                                        .created_at("")
+                                        .updated_at("")
+                                        .build(),
+                                ],
+                            },
                             FrontendRequest::ListTasks { product_id, .. } => FrontendEvent::TasksList {
                                 product_id,
                                 project_id: None,
-                                tasks: vec![],
+                                tasks: vec![
+                                    cleanup_fixture("open", TaskStatus::Todo, "activity_events,claimed_switch"),
+                                    cleanup_fixture("done", TaskStatus::Done, "old_switch"),
+                                ],
                             },
                             FrontendRequest::SetFeatureFlag { name, enabled, source } => {
                                 assert_eq!(source.as_deref(), Some("bossctl"));
