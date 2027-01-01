@@ -356,7 +356,8 @@ final class DiffContextExpansionViewTests: XCTestCase {
         while !(await gate.hasWaiter), ContinuousClock.now < startedDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        XCTAssertTrue(await gate.hasWaiter)
+        let hasWaiter = await gate.hasWaiter
+        XCTAssertTrue(hasWaiter)
 
         let row = try XCTUnwrap(view.model?.row(side: .new, lineNumber: 12, inFile: 0))
         try click(view, at: point(view, row: row, column: 2))
