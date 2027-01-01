@@ -35,8 +35,8 @@ mod verdict;
 pub use composition::{compose_prompt, linked_range_ok, valid_linked_path};
 pub use correction::{CorrectionRound, SINGLE_CALL_CORRECTION_LIMIT, render_correction_prompt};
 pub use single_call::{
-    SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, SINGLE_CALL_SOURCE_BUDGET_BYTES,
-    render_single_call_prompt, validate_single_call_output,
+    SINGLE_CALL_DRIVER, SINGLE_CALL_INSTRUCTIONS, SINGLE_CALL_PROMPT_VERSION, render_single_call_prompt,
+    validate_single_call_output,
 };
 
 pub use change_references::CAPTURE_TERMS;
@@ -375,7 +375,7 @@ pub enum GuideValidationIssue {
     /// The first second-level section after the title is not a nonempty
     /// `## Orientation`.
     MissingOrientation,
-    /// Neither format's structure is there: no `## Core implementation`
+    /// The guide's structure is not there: no `## Core implementation`
     /// section, and fewer than [`MIN_SECTION_HEADINGS`] second-level headings.
     TooFewSections { found: usize },
     /// The required Evidence section is missing or empty.
@@ -460,14 +460,14 @@ impl GuideValidationIssue {
     }
 }
 
-/// Minimum count of main section headings in the previous format: the
-/// Orientation plus its five requested sections. Orientation and Evidence are
-/// also checked by name.
+/// Minimum count of main section headings accepted without a
+/// `## Core implementation` section: the Orientation plus five other sections.
+/// Orientation and Evidence are also checked by name.
 pub const MIN_SECTION_HEADINGS: usize = 6;
 
 /// The section that marks a concise guide, which needs no minimum count.
-/// Validation accepts either shape, so switching the format flag never refuses
-/// a guide from a session that launched under the other one.
+/// Guides without it are still accepted when they have at least
+/// [`MIN_SECTION_HEADINGS`] second-level headings.
 const CORE_SECTION: &str = "Core implementation";
 
 /// The Orientation must be the first second-level section and have content.

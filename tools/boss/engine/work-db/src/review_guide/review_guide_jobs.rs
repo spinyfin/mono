@@ -821,6 +821,17 @@ impl WorkDb {
         )
     }
 
+    /// Re-label a recovered single-call attempt with the prompt version it now
+    /// runs under, so its usage and published guide name the wording that
+    /// produced them and a later Retry can correct a reply it refused.
+    pub fn update_pr_review_guide_attempt_prompt_version(&self, attempt_id: &str, prompt_version: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE pr_review_guide_attempts SET prompt_version = ?2 WHERE id = ?1",
+            params![attempt_id, prompt_version],
+        )?;
+        Ok(())
+    }
+
     /// Record the token usage of a single-call attempt. A call has no execution
     /// and so no `work_runs` row; the attempt is the only place its usage lives.
     pub fn record_pr_review_guide_attempt_usage(&self, attempt_id: &str, usage_json: &str) -> Result<()> {
@@ -2210,6 +2221,71 @@ pub mod guide_updates {
             let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
             assert_eq!(summary.lifecycle, "ready");
             assert_eq!(summary.readable_version_id, Some(newer.id));
+        }
+
+        #[test]
+        fn prompt_version_is_recorded_for_full_and_update_attempts() {
+            let (_dir, db) = open_db();
+            let product = create_product(&db);
+            let root = create_active_chore(&db, &product, "guide prompt version");
+            let (series, comparison) = seed_review_guide_series(&db, &root);
+            let full = db.create_pr_review_guide_attempt(&series, &comparison, "test").unwrap();
+            let PublishReviewGuideOutcome::Published(_) = db
+                .publish_pr_review_guide_version(&full.id, "# Original", "original")
+                .unwrap()
+            else {
+                panic!("publish");
+            };
+            let PrSourceCapturePersistOutcome::Stored(new) = db
+                .persist_pr_review_guide_source_capture(
+                    &root,
+                    2,
+                    PrSourceCaptureTrigger::Completion,
+                    &review_guide_source_packet("base", "new-head"),
+                )
+                .unwrap()
+            else {
+                panic!("capture");
+            };
+            let url = db
+                .get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .canonical_pr_url;
+            db.record_review_guide_revision_head(&root, &url, "new-head", "revision", 2)
+                .unwrap();
+            let update = db
+                .create_automatic_pr_review_guide_attempt(&series, &new.comparison_id)
+                .unwrap();
+            assert_eq!(update.prompt_version, boss_review_guide::UPDATE_PROMPT_VERSION);
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE pr_review_guide_attempts SET execution_id = 'full-exec', prompt_version = 'placeholder' WHERE id = ?1",
+                [&full.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE pr_review_guide_attempts SET execution_id = 'update-exec', prompt_version = 'placeholder' WHERE id = ?1",
+                [&update.id],
+            )
+            .unwrap();
+            drop(conn);
+            db.record_pr_review_guide_attempt_prompt_version("full-exec").unwrap();
+            db.record_pr_review_guide_attempt_prompt_version("update-exec").unwrap();
+            assert_eq!(
+                db.get_pr_review_guide_attempt(&full.id)
+                    .unwrap()
+                    .unwrap()
+                    .prompt_version,
+                boss_review_guide::PROMPT_VERSION
+            );
+            assert_eq!(
+                db.get_pr_review_guide_attempt(&update.id)
+                    .unwrap()
+                    .unwrap()
+                    .prompt_version,
+                boss_review_guide::UPDATE_PROMPT_VERSION
+            );
         }
 
         #[test]

@@ -256,14 +256,30 @@ impl SingleCallContext {
     /// Run one attempt to a terminal state. Returns whether a guide was
     /// published.
     async fn run_attempt(&self, attempt: &PrReviewGuideAttempt) -> bool {
-        match self.work_db.get_pr_review_guide_attempt(&attempt.id) {
-            Ok(Some(stored)) if stored.status == "running" => {}
+        let mut stored = match self.work_db.get_pr_review_guide_attempt(&attempt.id) {
+            Ok(Some(stored)) if stored.status == "running" => stored,
             Ok(_) => return false,
             Err(error) => {
                 tracing::warn!(attempt_id = %attempt.id, ?error, "review-guide single call: could not re-read the attempt");
                 return false;
             }
+        };
+        // A stored attempt launched under an older prompt version is rendered
+        // with the current prompt, so relabel it before generating: its usage,
+        // published guide and a later Retry's correction lookup all read this.
+        if stored.prompt_version != boss_review_guide::SINGLE_CALL_PROMPT_VERSION {
+            if let Err(error) = self.work_db.update_pr_review_guide_attempt_prompt_version(
+                &stored.id,
+                boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
+            ) {
+                return self.fail(
+                    &stored,
+                    &format!("could not record the current prompt version: {error:#}"),
+                );
+            }
+            stored.prompt_version = boss_review_guide::SINGLE_CALL_PROMPT_VERSION.to_owned();
         }
+        let attempt = &stored;
         let capture = match self
             .work_db
             .get_pr_review_guide_comparison_by_id(&attempt.comparison_id)
@@ -293,8 +309,6 @@ impl SingleCallContext {
             Ok(screenshots) => screenshots,
             Err(error) => return self.fail(attempt, &format!("could not load the screenshot manifest: {error:#}")),
         };
-        // Stored attempts recorded with an older prompt version now run with
-        // the current single-call prompt and checks.
         let request = boss_review_guide::render_single_call_prompt(packet, &context, &screenshots);
 
         // Only a treated family's guide is written by this path, so the call

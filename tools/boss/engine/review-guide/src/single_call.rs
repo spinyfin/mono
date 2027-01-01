@@ -18,8 +18,6 @@
 //! - The prompt has a size budget. Files are rendered in manifest order until it
 //!   is spent; whatever did not fit is listed, so the model knows what it did
 //!   not see.
-//!
-//! The previous format sent every patch and then every changed file in full.
 
 use std::fmt::Write as _;
 
@@ -37,12 +35,7 @@ pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v14";
 /// execution, which is how every other path tells it apart.
 pub const SINGLE_CALL_DRIVER: &str = "utility_model";
 
-/// Upper bound on the previous format's source material (patches plus numbered
-/// file content), in bytes. Roughly 90k tokens.
-pub const SINGLE_CALL_SOURCE_BUDGET_BYTES: usize = 360_000;
-
-/// Upper bound on the numbered patches: the whole source material of the
-/// concise format, and the patch share of the previous one.
+/// Upper bound on the numbered patches, in bytes: the whole source material.
 const PATCH_BUDGET_BYTES: usize = 160_000;
 
 /// The patch of one file is cut after this many bytes.
@@ -491,7 +484,7 @@ mod tests {
 
     #[test]
     fn source_over_budget_is_listed_as_not_supplied_and_not_linkable() {
-        let big = "x\n".repeat(SINGLE_CALL_SOURCE_BUDGET_BYTES);
+        let big = "x\n".repeat(PATCH_BUDGET_BYTES);
         let packet = packet(vec![
             file("src/big.rs", ChangeKind::Modified, None, None, Some(&big)),
             file("src/small.rs", ChangeKind::Modified, None, None, Some("ok\n")),
@@ -499,7 +492,7 @@ mod tests {
         let prompt = render_single_call_prompt(&packet, &context(), "");
         assert!(prompt.contains("`src/big.rs`: cut"));
         assert!(prompt.contains("- `src/small.rs`: lines 1;"));
-        assert!(!prompt.contains(&format!("- `src/big.rs`: lines 1-{SINGLE_CALL_SOURCE_BUDGET_BYTES};")));
+        assert!(!prompt.contains(&format!("- `src/big.rs`: lines 1-{PATCH_BUDGET_BYTES};")));
     }
 
     #[test]
