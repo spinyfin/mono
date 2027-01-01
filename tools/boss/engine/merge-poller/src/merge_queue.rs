@@ -4,6 +4,7 @@ use super::*;
 tokio::task_local! {
     pub(crate) static TEST_DEQUEUE_RUNNER: crate::probe::TestProbeRunner;
     pub(crate) static TEST_QUEUE_FAILURES: Vec<RequiredCheckFailure>;
+    pub(crate) static TEST_QUEUE_FAILURE_FETCHES: std::sync::Arc<std::sync::atomic::AtomicUsize>;
     pub(crate) static TEST_DEQUEUE_EVENTS: HashMap<String, Vec<MergeQueueDequeueEvent>>;
     /// Lifecycle evidence returned alongside a test's dequeue events, so the
     /// queue-exit path can resolve a merge exactly as the production dequeue
@@ -238,8 +239,11 @@ fn parse_dequeue_output(
 
 async fn queue_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<RequiredCheckFailure> {
     #[cfg(test)]
-    if let Ok(failures) = TEST_QUEUE_FAILURES.try_with(Clone::clone) {
-        return failures;
+    {
+        let _ = TEST_QUEUE_FAILURE_FETCHES.try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        if let Ok(failures) = TEST_QUEUE_FAILURES.try_with(Clone::clone) {
+            return failures;
+        }
     }
     fetch_failing_checks_for_commit(owner_repo, commit_sha).await
 }
@@ -869,6 +873,36 @@ pub(crate) async fn check_merge_queue_rebounce_with_context(
                     work_item_id = %candidate.work_item_id,
                     ?err,
                     "merge poller: failed to check rebounce dedup; continuing",
+                );
+            }
+        }
+        // A first-failure requeue writes no `ci_remediations` row, so the
+        // episode check above does not cover it. The timeline keeps the
+        // dequeue forever and open PRs stay in the probe set, so without
+        // this skip every sweep would re-fetch CI evidence until the PR
+        // closed. Pending recovery, failed-requeue repairs, and a later
+        // second failure still go through.
+        match work_db.merge_queue_requeue_for_head(&candidate.work_item_id, pr_head_sha) {
+            Ok(Some(row)) => {
+                let event_key = event.created_at.as_deref().unwrap_or(before_commit_sha);
+                if crate::ci_watch_requeue::requeue_row_answers_event(&row, event.created_at.as_deref(), event_key) {
+                    tracing::debug!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        pr_head_sha,
+                        before_commit_sha,
+                        requeue_status = %row.status,
+                        "merge poller: requeue already answers this dequeue; skipping re-fetch",
+                    );
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(
+                    work_item_id = %candidate.work_item_id,
+                    ?err,
+                    "merge poller: failed to read merge-queue requeue; continuing",
                 );
             }
         }

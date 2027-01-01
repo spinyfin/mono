@@ -12,7 +12,6 @@ struct FakeRequeuer {
     calls: std::sync::Arc<Mutex<Vec<String>>>,
     fail: bool,
     not_submitted: bool,
-    held: bool,
     inflight: Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>,
 }
 
@@ -34,8 +33,6 @@ impl crate::queue_ci_contract::QueueRequeuer for FakeRequeuer {
         }
         Ok(if self.not_submitted {
             crate::queue_ci_contract::QueueRequeueSubmission::NoActiveRequest
-        } else if self.held {
-            crate::queue_ci_contract::QueueRequeueSubmission::HeldForBaseUpdate
         } else {
             crate::queue_ci_contract::QueueRequeueSubmission::Submitted
         })
@@ -941,28 +938,90 @@ async fn a_submission_in_flight_in_this_process_is_not_treated_as_abandoned() {
 }
 
 #[tokio::test]
-async fn a_base_update_hold_records_the_row_without_repair_or_attention() {
+async fn rebounce_pass_does_not_refetch_ci_after_a_successful_requeue() {
     let (_dir, db) = open_db();
-    let pr = "https://github.com/foo/bar/pull/6018";
-    let (product, chore) = make_in_review(&db, "queue requeue base update hold", pr);
+    let pr = "https://github.com/foo/bar/pull/6020";
+    let (product, chore) = make_in_review(&db, "queue requeue no refetch", pr);
     let candidate = candidate(&product, &chore, pr);
     request_merge(&db, &chore, pr, "head");
-    let intent = db.active_merge_intent(&chore, pr).unwrap().unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE merge_intents SET fix_owed_since = '123' WHERE id = ?1",
-            [&intent.id],
-        )
-        .unwrap();
     let publisher = RecordingPublisher::with_enabled_flag(FLAG);
-    let requeuer = FakeRequeuer {
-        held: true,
-        ..FakeRequeuer::default()
-    };
+    let requeuer = FakeRequeuer::default();
+    let observed = clean_probe(pr, "head");
+    let events = std::collections::HashMap::from([(
+        pr.to_owned(),
+        vec![crate::MergeQueueDequeueEvent {
+            reason: "failed_checks".to_owned(),
+            created_at: Some("2027-01-01T00:00:01Z".to_owned()),
+            pr_head_oid: Some("head".to_owned()),
+            before_commit_oid: Some("queue-1".to_owned()),
+            queue_base_oid: Some("queue-base".to_owned()),
+        }],
+    )]);
+    let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::merge_queue::TEST_QUEUE_FAILURE_FETCHES
+        .scope(
+            fetches.clone(),
+            crate::merge_queue::TEST_QUEUE_FAILURES.scope(one_failure(), async {
+                let mut outcome = crate::SweepOutcome::default();
+                crate::merge_queue::check_merge_queue_rebounce_with_context(
+                    &db,
+                    crate::queue_ci_contract::test_context(&publisher),
+                    &candidate,
+                    &events,
+                    &mut outcome,
+                    crate::queue_ci_contract::QueueRequeueContext {
+                        requeuer: Some(&requeuer),
+                        current_probe: Some(&observed),
+                        event_created_at: None,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the first rebounce pass fetches CI evidence"
+                );
+                assert_eq!(requeuer.calls.lock().unwrap().as_slice(), ["head"]);
+                assert_eq!(
+                    db.merge_queue_requeue_for_head(&chore, "head").unwrap().unwrap().status,
+                    "requeued"
+                );
+                crate::merge_queue::check_merge_queue_rebounce_with_context(
+                    &db,
+                    crate::queue_ci_contract::test_context(&publisher),
+                    &candidate,
+                    &events,
+                    &mut outcome,
+                    crate::queue_ci_contract::QueueRequeueContext {
+                        requeuer: Some(&requeuer),
+                        current_probe: Some(&observed),
+                        event_created_at: None,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "a replayed dequeue after a successful requeue must not fetch CI evidence again"
+                );
+                assert_eq!(requeuer.calls.lock().unwrap().len(), 1);
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn merged_transition_records_fail_then_pass_on_a_requeued_head() {
+    let (_dir, db) = open_db();
+    let pr = "https://github.com/foo/bar/pull/6021";
+    let (product, chore) = make_in_review(&db, "queue requeue merged result", pr);
+    let candidate = candidate(&product, &chore, pr);
+    request_merge(&db, &chore, pr, "head");
+    let publisher = RecordingPublisher::with_enabled_flag(FLAG);
+    let requeuer = FakeRequeuer::default();
 
     assert!(
-        !detect(
+        detect(
             &db,
             &publisher,
             &requeuer,
@@ -976,29 +1035,25 @@ async fn a_base_update_hold_records_the_row_without_repair_or_attention() {
         )
         .await
     );
+    let before = db.merge_queue_requeue_for_head(&chore, "head").unwrap().unwrap();
+    assert_eq!(before.status, "requeued");
+    assert!(before.failed_checks.contains("ci/test"));
 
-    assert_eq!(requeuer.calls.lock().unwrap().len(), 1);
-    assert!(
-        db.list_ci_remediations(None, &[], Some(&chore), None)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(db.list_attention_items_for_work_item(&chore).unwrap().iter().all(
-        |item| item.kind != boss_engine_storage_values::attention_kinds::MERGE_QUEUE_REQUEUE_FAILED_ATTENTION_KIND
-    ));
+    let probe = PrLifecycleProbe::builder()
+        .url(pr.to_owned())
+        .state(PrLifecycleState::Merged)
+        .head_ref_oid("head")
+        .labels(Vec::new())
+        .review(crate::PrReviewState::Unknown)
+        .build();
+    let mut outcome = crate::SweepOutcome::default();
+    crate::sweep::complete_merged_transition(&db, &publisher, None, None, &candidate, &probe, &mut outcome).await;
+
     let row = db.merge_queue_requeue_for_head(&chore, "head").unwrap().unwrap();
-    assert_eq!(row.status, "held_for_base_update");
-    assert!(row.result_detail.unwrap().contains("base is being updated"));
-    let fix_owed: Option<String> = db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT fix_owed_since FROM merge_intents WHERE id = ?1",
-            [&intent.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(fix_owed, None, "the held requeue answers the owed CI fix");
+    assert_eq!(row.status, "merged");
+    assert!(row.failed_checks.contains("ci/test"));
+    assert_eq!(row.queue_commit_sha.as_deref(), Some("queue-1"));
+    assert_eq!(row.pr_head_sha, "head");
 }
 
 #[tokio::test]

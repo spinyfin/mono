@@ -232,9 +232,6 @@ pub enum QueueRequeueSubmission {
     /// GitHub accepted the submission and the merge-intent bookkeeping now
     /// tracks it.
     Submitted,
-    /// The request is still active but its base is being updated first. The
-    /// standing request will submit after the update; nothing was queued now.
-    HeldForBaseUpdate,
     /// No active request asked by a person stands for this head.
     NoActiveRequest,
     /// GitHub accepted the submission, but the request ended while the call
