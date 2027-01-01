@@ -404,6 +404,34 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Guardrails & caveats:** Its 40-reviews-per-arm stop check was met and not tripped. Caveat: agy arm imbalance (32 treatment vs 60 control, SRM p=0.0046), so the whole-family −5.3M token delta (mostly `filed_work`, upstream of the treatment) is driver-mix noise; only the per-review figures are evidence. No significance tests beyond SRM balance checks; duration deltas are not comparable because the launch driver was not recorded; quota estimates are uncalibrated.
 - **Decision:** **Adopted (all)**, 2026-12-15 (~00:15 CST), by the repo owner.
 
+<a id="post_merge_size_eligibility"></a>
+
+### `post_merge_size_eligibility` (retired: dropped 2026-12-31)
+
+**Dropped on 2026-12-31: the saving is too small, and it skips reviews that find serious problems.** The repo owner had already switched it off. The treated path, experiment and split flags, and active registry entry are removed. Any frozen Deep classification qualifies for automatic post-merge review again. The key is retired, never reused, and `boss cost experiment post_merge_size_eligibility` still reads the recorded halves as a finished experiment. The historical size rule and `boss cost review-yield` breakdown remain available. `post_merge_followup_bar_v2` stays off and unchanged.
+
+**Readout:** 2026-12-31 about 22:10 CST, families launched since the split began on 2026-12-23 09:10 CST. Treatment admitted only PRs above the size/complexity floor; control admitted any frozen Deep classification.
+
+| Measure                                    | Treatment   | Control     |
+| ------------------------------------------ | ----------- | ----------- |
+| Families enrolled / merged                 | 226 / 196   | 200 / 172   |
+| Post-merge reviews                         | 83          | 89          |
+| Post-merge review tokens, total            | 240,318,549 | 225,756,354 |
+| Post-merge review tokens per merged family | About 1.23M | About 1.31M |
+| Mean tokens per post-merge review          | 2,925,713   | 2,474,036   |
+| Follow-ups per merged family               | 0.27        | 0.26        |
+| Critical or high follow-ups merged         | 24          | 27          |
+
+Post-merge review tokens per merged family were about 7% lower in treatment; no interval was calculated. Follow-ups per merged family showed no clear difference. The mean per-review delta was +451,676 tokens (95% interval 67,030 to 836,323).
+
+**What it would have skipped:** of 89 control reviews, the size rule would have excluded 11. Those 11 had 26 findings, including two critical or high findings, and led to five merged follow-ups, two from critical or high findings. The 78 kept reviews led to 25 merged critical or high follow-ups.
+
+**Stop rule:** two of 11 is a lower rate than 25 of 78, so the documented stop rule (excluded PRs yield such fixes at the rate kept ones do) was not shown to be met. Eleven reviews is too few to say more. The decision is about the small saving relative to the serious problems missed, not a claim that the stop rule fired.
+
+**Value:** at about $1.77 a review (API list price), skipping 11 reviews in about 8.5 days across roughly half of PRs saves at most about $4 a day if applied to all PRs. Skipped reviews are smaller than average, so the real saving is probably lower. This excludes follow-up work costs.
+
+**Headline caveat:** the report said "Not promising" because it compares tokens per review. Removing small reviews makes the remaining reviews larger by construction; total post-merge tokens per merged family is the fairer measure. The experiment was not dropped for using more tokens. First-attempt CI passed more often in treatment (88.2% versus 76.4%), but the treatment acts only after merge and cannot be credited for that difference.
+
 <a id="slim_worker_brief"></a>
 
 ### `slim_worker_brief` (adopted 2026-12-15)
@@ -686,29 +714,3 @@ These eight experiments have never enrolled any family (no data):
 ### Designed, not started
 
 Listed in design section 9 with no pull request found as of this writing: `post_merge_followup_bar` (R1 step 4), and the coordinator pair `coordinator_autocompact` and `coordinator_size_rotation` (R8).
-
-## `post_merge_size_eligibility`
-
-**Dropped on 2026-12-31: the saving is too small, and it skips reviews that find serious problems.** The repo owner had already switched it off. The treated path, experiment and split flags, and active registry entry are removed. Any frozen Deep classification qualifies for automatic post-merge review again. The key is retired, never reused, and `boss cost experiment post_merge_size_eligibility` still reads the recorded halves as a finished experiment. The historical size rule and `boss cost review-yield` breakdown remain available. `post_merge_followup_bar_v2` stays off and unchanged.
-
-**Readout:** 2026-12-31 about 22:10 CST, families launched since the split began on 2026-12-23 09:10 CST. Treatment admitted only PRs above the size/complexity floor; control admitted any frozen Deep classification.
-
-| Measure                                    | Treatment   | Control     |
-| ------------------------------------------ | ----------- | ----------- |
-| Families enrolled / merged                 | 226 / 196   | 200 / 172   |
-| Post-merge reviews                         | 83          | 89          |
-| Post-merge review tokens, total            | 240,318,549 | 225,756,354 |
-| Post-merge review tokens per merged family | About 1.23M | About 1.31M |
-| Mean tokens per post-merge review          | 2,925,713   | 2,474,036   |
-| Follow-ups per merged family               | 0.27        | 0.26        |
-| Critical or high follow-ups merged         | 24          | 27          |
-
-Post-merge review tokens per merged family were about 7% lower in treatment; no interval was calculated. Follow-ups per merged family showed no clear difference. The mean per-review delta was +451,676 tokens (95% interval 67,030 to 836,323).
-
-**What it would have skipped:** of 89 control reviews, the size rule would have excluded 11. Those 11 had 26 findings, including two critical or high findings, and led to five merged follow-ups, two from critical or high findings. The 78 kept reviews led to 25 merged critical or high follow-ups.
-
-**Stop rule:** two of 11 is a lower rate than 25 of 78, so the documented stop rule (excluded PRs yield such fixes at the rate kept ones do) was not shown to be met. Eleven reviews is too few to say more. The decision is about the small saving relative to the serious problems missed, not a claim that the stop rule fired.
-
-**Value:** at about $1.77 a review (API list price), skipping 11 reviews in about 8.5 days across roughly half of PRs saves at most about $4 a day if applied to all PRs. Skipped reviews are smaller than average, so the real saving is probably lower. This excludes follow-up work costs.
-
-**Headline caveat:** the report said "Not promising" because it compares tokens per review. Removing small reviews makes the remaining reviews larger by construction; total post-merge tokens per merged family is the fairer measure. The experiment was not dropped for using more tokens. First-attempt CI passed more often in treatment (88.2% versus 76.4%), but the treatment acts only after merge and cannot be credited for that difference.
