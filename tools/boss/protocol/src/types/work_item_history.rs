@@ -266,6 +266,37 @@ pub struct ActivityEvent {
     pub ledger_id: i64,
     pub importance: ActivityImportance,
     pub product: ActivityProduct,
+    /// The characters clearly behind this entry, in display order. Empty when
+    /// none is recorded for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<ActivityActor>,
+}
+
+/// One character shown on an Activity entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityActor {
+    /// The crew persona recorded for the run, or the coordinator's.
+    pub name: String,
+    /// What this character did here, in words: `reviewed`, `filed it`.
+    pub role: String,
+    /// Combined the reviews of the entries listed before it.
+    #[serde(default)]
+    pub reconciler: bool,
+    /// The agent type (driver) the run used, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// The run whose transcript shows this work. Absent for the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<ActivityActorRun>,
+}
+
+/// Where to find the transcript of an [`ActivityActor`]'s run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityActorRun {
+    /// The work item the execution belongs to, which may be a revision.
+    pub work_item_id: String,
+    pub execution_id: String,
+    pub run_id: String,
 }
 
 /// Resume a feed read after `seq`, in the ledger epoch `epoch_id`.

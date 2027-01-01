@@ -157,6 +157,7 @@ mod tests {
     #[test]
     fn format_activity_event_uses_root_work_item_link_when_revision_link_comes_first() {
         let event = boss_protocol::ActivityEvent {
+            actors: Vec::new(),
             event: boss_protocol::WorkItemHistoryEvent::builder()
                 .id("audit:3")
                 .work_item_id("root")

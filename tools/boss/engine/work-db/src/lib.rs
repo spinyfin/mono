@@ -779,6 +779,7 @@ pub struct SpokeWriteApplication<'a> {
 
 // ---- module tree ----
 
+mod activity_actors;
 mod activity_feed;
 mod answer_actions;
 mod answer_agent_runs;

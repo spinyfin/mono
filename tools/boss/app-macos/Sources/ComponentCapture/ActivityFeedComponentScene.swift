@@ -15,7 +15,8 @@ enum ActivityFeedFixtures {
 
     static func event(
         ledger: Int64, kind: String, title: String, item: Item, at epoch: Int64,
-        product: ActivityFeedProduct = boss, importance: String = "normal", pullRequest: Int? = nil
+        product: ActivityFeedProduct = boss, importance: String = "normal", pullRequest: Int? = nil,
+        actors: [ActivityActor] = []
     ) -> ActivityFeedEvent {
         var links = [WorkItemHistoryLink(kind: "work_item", label: item.name, target: item.id)]
         if let pullRequest {
@@ -26,7 +27,8 @@ enum ActivityFeedFixtures {
         history.links = links
         history.occurredAtEpochS = epoch
         history.workItemShortId = item.shortID
-        return ActivityFeedEvent(event: history, ledgerId: ledger, importance: importance, product: product)
+        return ActivityFeedEvent(event: history, ledgerId: ledger, importance: importance, product: product,
+                                 actors: actors)
     }
 
     /// Midnight today in the local calendar plus `seconds`.
@@ -49,18 +51,29 @@ enum ActivityFeedFixtures {
             event(ledger: 139, kind: "merge_requested", title: "Set to merge", item: cache, at: at(17, 30), importance: "key"),
             event(ledger: 138, kind: "work_item_deleted", title: "Deleted", item: shim, at: at(16, 58)),
             event(ledger: 137, kind: "review_completed", title: "Review completed: 3 findings, revision created",
-                  item: cache, at: at(16, 20)),
-            event(ledger: 136, kind: "review_started", title: "Review started", item: cache, at: at(15, 55)),
+                  item: cache, at: at(16, 20),
+                  actors: [ActivityActor(name: "Phlox", role: "reviewed", agentType: "claude"),
+                           ActivityActor(name: "Kira", role: "reviewed", agentType: "codex"),
+                           ActivityActor(name: "Seven", role: "combined the reviews", reconciler: true, agentType: "claude")]),
+            event(ledger: 136, kind: "review_started", title: "Review started", item: cache, at: at(15, 55),
+                  actors: [ActivityActor(name: "Phlox", role: "reviewing", agentType: "claude"),
+                           ActivityActor(name: "Kira", role: "reviewing", agentType: "codex")]),
             event(ledger: 135, kind: "pr_opened", title: "Pull request opened: PR #5615", item: retry,
-                  at: at(15, 31), importance: "key", pullRequest: 5615),
+                  at: at(15, 31), importance: "key", pullRequest: 5615,
+                  actors: [ActivityActor(name: "Data", role: "did the work", agentType: "claude")]),
             event(ledger: 134, kind: "work_item_failed", title: "Work failed", item: flaky, at: at(14, 12), importance: "key"),
             event(ledger: 133, kind: "merge_ended", title: "Merge intent cleared", item: docs, at: at(13, 40), importance: "key"),
-            event(ledger: 132, kind: "work_item_started", title: "Started work", item: retry, at: at(11, 5)),
-            event(ledger: 131, kind: "work_item_created", title: "Created", item: retry, at: at(10, 48)),
+            event(ledger: 132, kind: "work_item_started", title: "Started work", item: retry, at: at(11, 5),
+                  actors: [ActivityActor(name: "Data", role: "did the work", agentType: "claude")]),
+            event(ledger: 131, kind: "work_item_created", title: "Created", item: retry, at: at(10, 48),
+                  actors: [ActivityActor(name: "Picard", role: "filed it as the coordinator")]),
             event(ledger: 130, kind: "pr_opened", title: "Pull request opened: PR #5612", item: cache,
-                  at: at(10, 2), importance: "key", pullRequest: 5612),
-            event(ledger: 129, kind: "work_item_started", title: "Started work", item: flaky, at: at(9, 36)),
-            event(ledger: 128, kind: "work_item_started", title: "Started work", item: cache, at: at(9, 10)),
+                  at: at(10, 2), importance: "key", pullRequest: 5612,
+                  actors: [ActivityActor(name: "Worf", role: "did the work", agentType: "claude")]),
+            event(ledger: 129, kind: "work_item_started", title: "Started work", item: flaky, at: at(9, 36),
+                  actors: [ActivityActor(name: "Odo", role: "did the work", agentType: "claude")]),
+            event(ledger: 128, kind: "work_item_started", title: "Started work", item: cache, at: at(9, 10),
+                  actors: [ActivityActor(name: "Worf", role: "did the work", agentType: "claude")]),
             event(ledger: 127, kind: "work_item_created", title: "Created", item: cache, at: at(9, 2)),
         ]
     }
@@ -176,7 +189,7 @@ enum ActivityFeedComponentScene {
         defaultSize: defaultSize,
         states: [
             "busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled",
-            "question-decisions",
+            "question-decisions", "expanded", "expanded-plain",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -195,7 +208,8 @@ enum ActivityFeedComponentScene {
         model.selectWorkProduct(ActivityFeedFixtures.boss.id)
         model.isConnected = true
         model.activityFeed = feedState(state)
-        return ActivityFeedWindow(loadsOnAppear: false)
+        let expandedID = ["expanded", "expanded-plain"].contains(state) ? model.activityFeed.events.first?.id : nil
+        return ActivityFeedWindow(loadsOnAppear: false, initiallyExpandedEventID: expandedID)
             .environmentObject(model)
             .frame(width: size.width, height: size.height)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -233,6 +247,12 @@ enum ActivityFeedComponentScene {
             return loaded
         case "question-decisions":
             return ActivityFeedFixtures.loaded(ActivityFeedFixtures.questionDecisions())
+        case "expanded":
+            return ActivityFeedFixtures.loaded([busy[3]])
+        case "expanded-plain":
+            var plain = busy[3]
+            plain.actors = []
+            return ActivityFeedFixtures.loaded([plain])
         case "disabled":
             var off = ActivityFeedState()
             let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)

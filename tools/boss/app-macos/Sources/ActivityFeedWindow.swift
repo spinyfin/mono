@@ -7,8 +7,11 @@ import SwiftUI
 struct ActivityFeedWindow: View {
     @EnvironmentObject private var model: ChatViewModel
     @Environment(\.openURL) private var openURL
+    @Environment(\.openWindow) private var openWindow
     /// Off for static captures, which preset the state and must not read.
     var loadsOnAppear = true
+    /// Capture-only: expand this row so the Agents field is visible.
+    var initiallyExpandedEventID: String? = nil
     /// Reports each row's top edge in the list's visible area, for hosted tests.
     var rowPositionProbe: ((String, CGFloat) -> Void)?
     /// The row at the top of the list. The scroll view holds it in place when
@@ -157,7 +160,9 @@ struct ActivityFeedWindow: View {
                             ActivityFeedRowView(
                                 row: row, showsProduct: showsProduct,
                                 openLink: { link, _ in open(link, row: row) },
-                                reveal: { reveal(row.event.event.workItemId, row: row) }
+                                reveal: { reveal(row.event.event.workItemId, row: row) },
+                                openRun: openTranscript,
+                                initiallyExpanded: initiallyExpandedEventID == row.id
                             )
                             .onGeometryChange(for: CGFloat.self) { proxy in
                                 proxy.frame(in: .scrollView).minY
@@ -307,6 +312,15 @@ struct ActivityFeedWindow: View {
         }
     }
 
+    private func openTranscript(_ run: ActivityActor.Run) {
+        model.requestTranscriptSelection(taskId: run.workItemId, executionId: run.executionId, runId: run.runId)
+        openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+            taskId: run.workItemId,
+            preselectExecutionId: run.executionId,
+            preselectRunId: run.runId
+        ))
+    }
+
     private func reveal(_ itemID: String, row: ActivityFeedRow) {
         model.revealWorkCard(itemID, productID: row.event.product.id)
         if let main = MainWindowQuit.mainWindow(in: NSApp.windows) {
@@ -395,11 +409,13 @@ struct ActivityFeedRowView: View {
     let showsProduct: Bool
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
     let reveal: () -> Void
+    var openRun: ((ActivityActor.Run) -> Void)?
+    var initiallyExpanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             WorkHistoryEventRow(row: row.presentation, ownPR: nil, openLink: openLink,
-                                origin: nil, initiallyExpanded: false)
+                                origin: nil, initiallyExpanded: initiallyExpanded, actors: row.event.actors, openRun: openRun)
             HStack(spacing: 6) {
                 Button(action: reveal) {
                     HStack(spacing: 6) {

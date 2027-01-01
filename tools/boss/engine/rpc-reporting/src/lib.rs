@@ -24,8 +24,11 @@ pub trait ReportingServices: WorkItemResolver {
 pub mod activity;
 pub mod attention_report;
 pub mod cost;
+pub mod flags;
 pub mod history;
 pub mod route;
+
+pub use flags::{ACTIVITY_ACTOR_PICTURES, FLAG_DECLARATION};
 
 #[cfg(test)]
 mod tests;

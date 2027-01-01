@@ -5,15 +5,20 @@ struct WorkHistoryEventRow: View {
     let ownPR: String?
     let openLink: (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void
     let origin: WorkOriginView?
+    let actors: [ActivityActor]
+    let openRun: ((ActivityActor.Run) -> Void)?
     @State private var expanded: Bool
 
     init(row: WorkHistoryRowPresentation, ownPR: String?,
          openLink: @escaping (WorkItemHistoryLink, WorkItemHistoryEvent) -> Void,
-         origin: WorkOriginView?, initiallyExpanded: Bool) {
+         origin: WorkOriginView?, initiallyExpanded: Bool, actors: [ActivityActor] = [],
+         openRun: ((ActivityActor.Run) -> Void)? = nil) {
         self.row = row
         self.ownPR = ownPR
         self.openLink = openLink
         self.origin = origin
+        self.actors = actors
+        self.openRun = openRun
         _expanded = State(initialValue: initiallyExpanded)
     }
 
@@ -24,6 +29,7 @@ struct WorkHistoryEventRow: View {
                 ForEach(row.inlineLinks(ownPR: ownPR)) { item in
                     linkButton(item, compact: true)
                 }
+                ActivityActorPortraits(actors: actors, openRun: openRun)
                 Text(WorkItemHistoryPresentation.time(row.event))
                     .font(.caption).foregroundStyle(.secondary)
                     .monospacedDigit().fixedSize()
@@ -72,6 +78,9 @@ struct WorkHistoryEventRow: View {
         VStack(alignment: .leading, spacing: 8) {
             if let origin { origin }
             Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 5) {
+                if !actors.isEmpty {
+                    field("Agents", actors.map(ActivityActorPortraits.describe).joined(separator: "\n"))
+                }
                 ForEach(row.records) { event in
                     field(event.kind == "run_started" ? "Started" : "Time",
                           FriendlyDate.format(epochSeconds: event.occurredAtEpochS, includeTodayLabel: true) ?? "Not recorded")
