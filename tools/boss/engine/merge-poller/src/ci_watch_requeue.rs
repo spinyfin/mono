@@ -9,9 +9,11 @@ use crate::ci_watch::{
     merge_queue_rebounce_discriminator, on_queue_side_failure_detected_with_evidence,
     report_merge_queue_requeue_failure,
 };
-use crate::work::{MergeIntentCiFixDecline, PendingMergeCheck, WorkDb};
+use crate::work::{MergeIntentCiFixDecline, MergeQueueRequeue, PendingMergeCheck, WorkDb, WorkItem};
 use crate::{OpenPrMergeability, PrLifecycleState, RequiredCheckFailure};
 use boss_execution_contracts::ExecutionPublisher;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 /// One failed GitHub merge-queue construction, with the dequeue-event
 /// identity and live probe needed for the one-requeue decision.
@@ -22,6 +24,132 @@ pub struct MergeQueueRebounceEvent<'a> {
     pub queue_base_sha: Option<&'a str>,
     pub failures: &'a [RequiredCheckFailure],
     pub requeue: crate::queue_ci_contract::QueueRequeueContext<'a>,
+}
+
+/// Process-local submissions that have claimed their durable row but have not
+/// finished calling GitHub. A second observation in this process must not
+/// treat the pending row as abandoned and enqueue it again.
+fn in_flight_requeues() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn in_flight_key(work_item_id: &str, pr_head_sha: &str) -> String {
+    format!("{work_item_id}\u{0}{pr_head_sha}")
+}
+
+fn lock_in_flight() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    in_flight_requeues()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct InFlightRequeue {
+    key: String,
+}
+
+impl InFlightRequeue {
+    fn claim(work_item_id: &str, pr_head_sha: &str) -> Option<Self> {
+        let key = in_flight_key(work_item_id, pr_head_sha);
+        if !lock_in_flight().insert(key.clone()) {
+            return None;
+        }
+        Some(Self { key })
+    }
+
+    fn is_pending(work_item_id: &str, pr_head_sha: &str) -> bool {
+        lock_in_flight().contains(&in_flight_key(work_item_id, pr_head_sha))
+    }
+}
+
+impl Drop for InFlightRequeue {
+    fn drop(&mut self) {
+        lock_in_flight().remove(&self.key);
+    }
+}
+
+fn event_timestamp(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|parsed| parsed.timestamp())
+}
+
+fn stored_event_timestamp(row: &MergeQueueRequeue) -> Option<i64> {
+    event_timestamp(&row.event_key).or_else(|| row.created_at.parse::<i64>().ok())
+}
+
+/// A second queue failure is only "later" when its dequeue event is newer
+/// than the event already recorded. Events are replayed newest first, so an
+/// older, still-unhandled event must not consume the retry.
+fn event_is_later(row: &MergeQueueRequeue, event_created_at: Option<&str>, event_key: &str) -> bool {
+    let observed = event_created_at
+        .and_then(event_timestamp)
+        .or_else(|| event_timestamp(event_key));
+    match (observed, stored_event_timestamp(row)) {
+        (Some(observed), Some(stored)) => observed > stored,
+        _ => false,
+    }
+}
+
+/// Whether the claimed requeue is actually live: GitHub reports the PR back in
+/// the queue, or the merge-intent ledger holds an active submission for this
+/// head. The stored card is only used when no live probe was available.
+fn requeue_is_live(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    pr_head_sha: &str,
+    probe: Option<&boss_observation_contracts::PrLifecycleProbe>,
+) -> bool {
+    if probe.is_some_and(|probe| probe.in_merge_queue) {
+        return true;
+    }
+    if work_db
+        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)
+        .ok()
+        .flatten()
+        .is_some_and(|intent| intent.head_sha == pr_head_sha)
+    {
+        return true;
+    }
+    if probe.is_none()
+        && let Ok(WorkItem::Task(task) | WorkItem::Chore(task)) = work_db.get_work_item(&candidate.work_item_id)
+    {
+        return task.merge_queue_state.as_deref() == Some("queued");
+    }
+    false
+}
+
+fn mark_requeue_accepted(work_db: &WorkDb, row_id: &str) -> anyhow::Result<Option<MergeQueueRequeue>> {
+    work_db.mark_merge_queue_requeue_requeued(row_id, boss_engine_utils::epoch_time::now_epoch_secs())
+}
+
+/// Show a confirmed requeue on the card and publish the change. The durable
+/// row must already be `requeued`.
+async fn show_requeue_accepted(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    pr_head_sha: &str,
+) {
+    let base_detail = work_db
+        .get_task_merge_queue_detail(&candidate.work_item_id)
+        .ok()
+        .flatten();
+    let detail = queue_requeue_card_detail(work_db, candidate, pr_head_sha, base_detail.clone()).or(base_detail);
+    if let Err(err) = work_db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), detail.as_deref()) {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            ?err,
+            "ci_watch: could not show the merge-queue requeue on the card",
+        );
+    }
+    publisher
+        .publish_work_item_changed(
+            &candidate.product_id,
+            &candidate.work_item_id,
+            "merge_queue_requeued_after_failure",
+        )
+        .await;
 }
 
 /// Entry point for merge-queue rebounce detection.
@@ -38,7 +166,10 @@ pub struct MergeQueueRebounceEvent<'a> {
 /// standing merge request; only a second failure starts a repair. Both
 /// failures' evidence is retained on the repair.
 ///
-/// Returns `true` when the parent transitions to `blocked: ci_failure`.
+/// Returns `true` when this dequeue was handled by requeueing the unchanged
+/// head, or when the parent transitions to `blocked: ci_failure` for a repair.
+/// `false` means the event was already handled, deferred, or declined. The
+/// caller's queue-failure metric therefore counts requeues as well as repairs.
 pub async fn on_merge_queue_rebounce_detected(
     work_db: &WorkDb,
     context: crate::queue_ci_contract::DetectionContext<'_>,
@@ -92,6 +223,7 @@ pub async fn on_merge_queue_rebounce_detected_with_context(
     let mut repair_evidence = None;
     match maybe_requeue_after_queue_failure(work_db, publisher, candidate, event).await {
         QueueRequeueOutcome::NotApplicable | QueueRequeueOutcome::RequeueFailed => {}
+        QueueRequeueOutcome::Deferred => return false,
         QueueRequeueOutcome::Requeued => return true,
         QueueRequeueOutcome::AlreadyHandled => return false,
         QueueRequeueOutcome::RepairWithEvidence(evidence) => repair_evidence = Some(evidence),
@@ -123,8 +255,10 @@ pub async fn on_merge_queue_rebounce_detected_with_context(
     .await
 }
 
+#[derive(Debug)]
 enum QueueRequeueOutcome {
     NotApplicable,
+    Deferred,
     Requeued,
     AlreadyHandled,
     RequeueFailed,
@@ -135,6 +269,11 @@ enum QueueRequeueOutcome {
 /// and perform the requeue before any repair row exists. `Requeued` means the
 /// caller must not mint a repair; `RepairWithEvidence` carries both queue
 /// failures into the ordinary repair path.
+///
+/// The durable row is consulted before any eligibility gate: a replayed event
+/// that already consumed (or is consuming) the head's one requeue must never
+/// become a repair just because the live probe, kill switch, or request state
+/// changed since. The gates apply only when claiming a new allowance.
 async fn maybe_requeue_after_queue_failure(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -148,6 +287,26 @@ async fn maybe_requeue_after_queue_failure(
         failures,
         requeue,
     } = event;
+    let event_key = requeue
+        .event_created_at
+        .map(str::to_owned)
+        .unwrap_or_else(|| before_commit_sha.to_owned());
+
+    match work_db.merge_queue_requeue_for_head(&candidate.work_item_id, pr_head_sha) {
+        Ok(Some(row)) => {
+            return handle_existing_requeue(work_db, publisher, candidate, row, event).await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                ?err,
+                "ci_watch: could not read the merge-queue requeue; using the repair path",
+            );
+            return QueueRequeueOutcome::RequeueFailed;
+        }
+    }
+
     if !publisher.feature_flag_enabled(crate::MERGE_QUEUE_REQUEUE_AFTER_FAILURE.name) {
         return QueueRequeueOutcome::NotApplicable;
     }
@@ -183,20 +342,26 @@ async fn maybe_requeue_after_queue_failure(
     }
     if let Some(probe) = requeue.current_probe {
         match &probe.state {
-            PrLifecycleState::Open(open) if open.mergeability == OpenPrMergeability::Clean => {}
+            PrLifecycleState::Open(open) => match open.mergeability {
+                OpenPrMergeability::Clean => {}
+                OpenPrMergeability::Conflict => return QueueRequeueOutcome::NotApplicable,
+                OpenPrMergeability::Unknown => return QueueRequeueOutcome::Deferred,
+            },
             _ => return QueueRequeueOutcome::NotApplicable,
         }
-    } else if let Ok(crate::work::WorkItem::Task(task) | crate::work::WorkItem::Chore(task)) =
-        work_db.get_work_item(&candidate.work_item_id)
+    } else if let Ok(WorkItem::Task(task) | WorkItem::Chore(task)) = work_db.get_work_item(&candidate.work_item_id)
         && task.pr_mergeable_state.as_deref() == Some("conflicting")
     {
         return QueueRequeueOutcome::NotApplicable;
     }
-    let event_key = requeue
-        .event_created_at
-        .map(str::to_owned)
-        .unwrap_or_else(|| before_commit_sha.to_owned());
+
     let failed_checks = encode_failed_checks(failures);
+    // Claim the process-local in-flight slot before the durable row so two
+    // concurrent sweeps cannot both submit this head. The guard lives until
+    // the GitHub call and its bookkeeping finish.
+    let Some(_in_flight) = InFlightRequeue::claim(&candidate.work_item_id, pr_head_sha) else {
+        return QueueRequeueOutcome::AlreadyHandled;
+    };
     let claim = match work_db.claim_merge_queue_requeue(
         crate::work::MergeQueueRequeueInsertInput::builder()
             .work_item_id(&candidate.work_item_id)
@@ -221,75 +386,23 @@ async fn maybe_requeue_after_queue_failure(
     let row = match claim {
         crate::work::MergeQueueRequeueClaim::Claimed(row) => row,
         crate::work::MergeQueueRequeueClaim::Existing(row) => {
-            if row.event_key == event_key {
-                if matches!(row.status.as_str(), "pending" | "requeued") {
-                    return QueueRequeueOutcome::AlreadyHandled;
-                }
-                return QueueRequeueOutcome::RepairWithEvidence(combine_queue_failure_evidence(
-                    &row,
-                    failures,
-                    before_commit_sha,
-                    queue_base_sha,
-                    requeue.event_created_at,
-                ));
-            }
-            // The same head failed in a later queue construction. Preserve
-            // both constructions' evidence before starting the one repair.
-            let evidence = combine_queue_failure_evidence(
-                &row,
-                failures,
-                before_commit_sha,
-                queue_base_sha,
-                requeue.event_created_at,
-            );
-            if let Err(err) = work_db.mark_merge_queue_requeue_failed_again(
-                &row.id,
-                Some(before_commit_sha),
-                &encode_failed_checks(failures),
-                &event_key,
-            ) {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    ?err,
-                    "ci_watch: could not record the second queue failure",
-                );
-            }
-            return QueueRequeueOutcome::RepairWithEvidence(evidence);
+            // Another sweep inserted the row between our read and claim. Let
+            // the normal existing-row reconciliation decide; our in-flight
+            // guard must not make it look like this process is submitting.
+            drop(_in_flight);
+            return handle_existing_requeue(work_db, publisher, candidate, row, event).await;
         }
     };
     match requeuer.requeue_same_head(work_db, candidate, pr_head_sha).await {
-        Ok(true) => {
-            if let Err(err) =
-                work_db.mark_merge_queue_requeue_requeued(&row.id, boss_engine_utils::epoch_time::now_epoch_secs())
-            {
+        Ok(crate::queue_ci_contract::QueueRequeueSubmission::Submitted) => {
+            if let Err(err) = mark_requeue_accepted(work_db, &row.id) {
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
                     ?err,
                     "ci_watch: could not record accepted merge-queue requeue",
                 );
             }
-            let base_detail = work_db
-                .get_task_merge_queue_detail(&candidate.work_item_id)
-                .ok()
-                .flatten();
-            let detail =
-                queue_requeue_card_detail(work_db, candidate, pr_head_sha, base_detail.clone()).or(base_detail);
-            if let Err(err) =
-                work_db.set_task_merge_queue_state(&candidate.work_item_id, Some("queued"), detail.as_deref())
-            {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    ?err,
-                    "ci_watch: could not show the merge-queue requeue on the card",
-                );
-            }
-            publisher
-                .publish_work_item_changed(
-                    &candidate.product_id,
-                    &candidate.work_item_id,
-                    "merge_queue_requeued_after_failure",
-                )
-                .await;
+            show_requeue_accepted(work_db, publisher, candidate, pr_head_sha).await;
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
                 pr_url = %candidate.pr_url,
@@ -299,7 +412,25 @@ async fn maybe_requeue_after_queue_failure(
             );
             QueueRequeueOutcome::Requeued
         }
-        Ok(false) => {
+        Ok(crate::queue_ci_contract::QueueRequeueSubmission::HeldForBaseUpdate) => {
+            if let Err(err) =
+                work_db.mark_merge_queue_requeue_held(&row.id, "the request's base is being updated first")
+            {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    ?err,
+                    "ci_watch: could not record the held merge-queue requeue",
+                );
+            }
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                pr_head_sha,
+                "ci_watch: the merge-queue requeue waits for the request's base update",
+            );
+            QueueRequeueOutcome::AlreadyHandled
+        }
+        Ok(crate::queue_ci_contract::QueueRequeueSubmission::NoActiveRequest) => {
             let message = "the merge request was not submitted".to_owned();
             let _ = work_db.mark_merge_queue_requeue_failed(&row.id, &message);
             tracing::warn!(
@@ -310,6 +441,16 @@ async fn maybe_requeue_after_queue_failure(
             );
             report_merge_queue_requeue_failure(work_db, publisher, candidate, &message).await;
             QueueRequeueOutcome::RequeueFailed
+        }
+        Ok(crate::queue_ci_contract::QueueRequeueSubmission::RequestEnded) => {
+            let _ = work_db.mark_merge_queue_requeue_request_ended(&row.id);
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                pr_head_sha,
+                "ci_watch: the merge request ended while the queue requeue was in flight",
+            );
+            QueueRequeueOutcome::AlreadyHandled
         }
         Err(err) => {
             let message = format!("{err:#}");
@@ -332,6 +473,119 @@ async fn maybe_requeue_after_queue_failure(
             QueueRequeueOutcome::RequeueFailed
         }
     }
+}
+
+/// Reconcile an observation against the head's durable requeue row. This runs
+/// before any eligibility gate: an already-handled event must not become a
+/// repair because the live probe, kill switch, or request state has changed.
+async fn handle_existing_requeue(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    row: MergeQueueRequeue,
+    event: MergeQueueRebounceEvent<'_>,
+) -> QueueRequeueOutcome {
+    let pr_head_sha = event.pr_head_sha;
+    let before_commit_sha = event.queue_commit_sha;
+    let queue_base_sha = event.queue_base_sha;
+    let failures = event.failures;
+    let event_key = event
+        .requeue
+        .event_created_at
+        .map(str::to_owned)
+        .unwrap_or_else(|| before_commit_sha.to_owned());
+
+    // A submission in this process is not an abandoned claim. Its own task
+    // will record the outcome; a concurrent observation must not enqueue or
+    // repair underneath it.
+    if InFlightRequeue::is_pending(&candidate.work_item_id, pr_head_sha) {
+        return QueueRequeueOutcome::AlreadyHandled;
+    }
+
+    let mut row = row;
+    let mut just_failed = false;
+    if row.status == "pending" {
+        if requeue_is_live(work_db, candidate, pr_head_sha, event.requeue.current_probe) {
+            match mark_requeue_accepted(work_db, &row.id) {
+                Ok(Some(updated)) => row = updated,
+                Ok(None) => return QueueRequeueOutcome::AlreadyHandled,
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        ?err,
+                        "ci_watch: could not confirm the recovered merge-queue requeue",
+                    );
+                    return QueueRequeueOutcome::RequeueFailed;
+                }
+            }
+            show_requeue_accepted(work_db, publisher, candidate, pr_head_sha).await;
+            tracing::info!(
+                work_item_id = %candidate.work_item_id,
+                pr_url = %candidate.pr_url,
+                pr_head_sha,
+                "ci_watch: recovered a merge-queue requeue claimed before the engine stopped",
+            );
+        } else {
+            let message = "the engine stopped after claiming the merge-queue requeue but before GitHub accepted it";
+            match work_db.mark_merge_queue_requeue_failed(&row.id, message) {
+                Ok(Some(updated)) => row = updated,
+                Ok(None) => return QueueRequeueOutcome::AlreadyHandled,
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %candidate.work_item_id,
+                        ?err,
+                        "ci_watch: could not record the abandoned merge-queue requeue",
+                    );
+                    return QueueRequeueOutcome::RequeueFailed;
+                }
+            }
+            report_merge_queue_requeue_failure(work_db, publisher, candidate, message).await;
+            just_failed = true;
+        }
+    }
+
+    if row.event_key == event_key {
+        if just_failed {
+            return QueueRequeueOutcome::RepairWithEvidence(combine_queue_failure_evidence(
+                &row,
+                failures,
+                before_commit_sha,
+                queue_base_sha,
+                event.requeue.event_created_at,
+            ));
+        }
+        return QueueRequeueOutcome::AlreadyHandled;
+    }
+    if !event_is_later(&row, event.requeue.event_created_at, &event_key) {
+        return QueueRequeueOutcome::AlreadyHandled;
+    }
+    if matches!(row.status.as_str(), "merged" | "merged_after_repair") {
+        return QueueRequeueOutcome::AlreadyHandled;
+    }
+    // A genuinely later failure gets the ordinary repair even when a second
+    // submission is no longer eligible, and it carries both failures'
+    // evidence. The active-request, head, and mergeability gates apply only
+    // to claiming a new requeue allowance.
+    let evidence = combine_queue_failure_evidence(
+        &row,
+        failures,
+        before_commit_sha,
+        queue_base_sha,
+        event.requeue.event_created_at,
+    );
+    if let Err(err) = work_db.mark_merge_queue_requeue_failed_again(
+        &row.id,
+        Some(before_commit_sha),
+        &encode_failed_checks(failures),
+        &event_key,
+    ) {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            ?err,
+            "ci_watch: could not record the second queue failure",
+        );
+    }
+    QueueRequeueOutcome::RepairWithEvidence(evidence)
 }
 
 fn annotate_queue_checks(

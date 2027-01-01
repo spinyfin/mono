@@ -526,6 +526,7 @@ pub(crate) async fn reconcile_batch_unlocked(
             host,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer: host.and_then(|host| host.queue_requeuer()),
         },
         &mut outcome,
     )
@@ -597,6 +598,7 @@ pub async fn reconcile_pr_on_demand(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     gh_scope(callers::MERGE_POLLER_REQUESTED, async {
         match tokio::time::timeout(
@@ -604,7 +606,9 @@ pub async fn reconcile_pr_on_demand(
             with_pr_apply_locks(
                 work_db,
                 std::slice::from_ref(&candidate.pr_url),
-                Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
+                Box::pin(reconcile_pr_on_demand_inner(
+                    work_db, probe, publisher, candidate, requeuer,
+                )),
             ),
         )
         .await
@@ -621,6 +625,7 @@ async fn reconcile_pr_on_demand_inner(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     let mut outcome = SweepOutcome::default();
     let urls = std::slice::from_ref(&candidate.pr_url);
@@ -774,6 +779,7 @@ async fn reconcile_pr_on_demand_inner(
             host: None,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer,
         },
         &mut outcome,
     )

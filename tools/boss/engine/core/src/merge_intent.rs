@@ -1516,6 +1516,13 @@ fn merges_directly(db: &WorkDb, product_id: &str) -> bool {
     }
 }
 
+/// What became of a standing request's submit attempt.
+#[derive(Debug)]
+enum StandingSubmit {
+    Submitted(DirectMergeSuccess),
+    HeldForBaseUpdate,
+}
+
 /// Submit `head` through the same executor path a repair remerge uses. The
 /// caller owns the surrounding policy: repair resubmission, queue-failure
 /// requeue, or any other standing-request continuation.
@@ -1525,45 +1532,76 @@ async fn submit_merge_request_at_head(
     executor: &dyn DirectMergeExecutor,
     head: &str,
     basis: &str,
-) -> anyhow::Result<Option<DirectMergeSuccess>> {
+) -> anyhow::Result<StandingSubmit> {
     // An old base is brought up to date first; the request keeps waiting.
     if executor.hold_before_submit(candidate, head).await {
-        return Ok(None);
+        return Ok(StandingSubmit::HeldForBaseUpdate);
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
-    Ok(Some(
+    Ok(StandingSubmit::Submitted(
         executor.execute_matching_head(&candidate.pr_url, Some(head)).await?,
     ))
 }
 
 /// Put the head of a failed merge-queue construction back into the queue once,
-/// under the person's still-active merge request. Returns `false` when there
-/// is nothing safe to submit; an error means GitHub was called and did not
-/// accept, so the caller must fall back to the ordinary repair path without
-/// leaving the PR stranded.
+/// under the person's still-active merge request.
+///
+/// `HeldForBaseUpdate` means a base update now owns the next submission and
+/// the standing request will continue after it. `NoActiveRequest` means there
+/// is nothing safe to submit. An error means GitHub was called and did not
+/// accept, or an accepted merge could not be recorded, so the caller must fall
+/// back to the ordinary repair path without leaving the PR stranded.
 pub(crate) async fn requeue_after_queue_failure(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     head: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
+    use boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission;
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
-        return Ok(false);
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
     };
     if db.active_merge_intent_is_requested_by_person(&candidate.work_item_id, &candidate.pr_url)? != Some(true) {
-        return Ok(false);
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
     }
-    let Some(accepted) = submit_merge_request_at_head(db, candidate, executor, head, "merge_queue_requeue").await?
-    else {
-        return Ok(false);
+    // Capture the GitHub submission this request already owns so a failed
+    // rearm after GitHub accepts can disarm that row instead of treating it
+    // as a newer request that should keep the merge armed.
+    let prior_github = db
+        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+        .map(|github| github.id);
+    let accepted = match submit_merge_request_at_head(db, candidate, executor, head, "merge_queue_requeue").await? {
+        StandingSubmit::HeldForBaseUpdate => return Ok(QueueRequeueSubmission::HeldForBaseUpdate),
+        StandingSubmit::Submitted(accepted) => accepted,
     };
-    match db.record_merge_intent_rearm(&intent.id, &accepted.head_sha)? {
-        MergeIntentRearm::Recorded { .. } | MergeIntentRearm::Superseded => Ok(true),
-        MergeIntentRearm::Ended => {
+    match db.record_merge_queue_requeue_rearm(&intent.id, &accepted.head_sha) {
+        Ok(MergeIntentRearm::Recorded { .. } | MergeIntentRearm::Superseded) => Ok(QueueRequeueSubmission::Submitted),
+        Ok(MergeIntentRearm::Ended) => {
             // The request ended while GitHub was being called. Do not leave
-            // an untracked queue entry behind.
-            db.record_unrecorded_merge_disarm(&candidate.work_item_id, &candidate.pr_url, &accepted.head_sha, None)?;
-            Ok(true)
+            // an untracked queue entry behind, and do not report a requeue.
+            db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            )?;
+            Ok(QueueRequeueSubmission::RequestEnded)
+        }
+        Err(err) => {
+            if let Err(disarm_err) = db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            ) {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?disarm_err,
+                    "merge intent: could not record a disarm after an unrecorded merge-queue requeue",
+                );
+            }
+            Err(err)
         }
     }
 }
@@ -1591,8 +1629,8 @@ async fn remerge(
     }
     // An old base is brought up to date first; the request keeps waiting.
     let result = match submit_merge_request_at_head(db, candidate, executor, &head, basis.as_str()).await {
-        Ok(Some(accepted)) => Ok(accepted),
-        Ok(None) => return Ok(None),
+        Ok(StandingSubmit::Submitted(accepted)) => Ok(accepted),
+        Ok(StandingSubmit::HeldForBaseUpdate) => return Ok(None),
         Err(err) => Err(err),
     };
     let _failure = result.as_ref().err().map(|err| {

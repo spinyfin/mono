@@ -265,11 +265,6 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
         None
     }
 
-    /// Whether this PR family uses the size-based post-merge eligibility experiment.
-    fn post_merge_size_eligibility(&self, _cycle_root_id: &str) -> bool {
-        false
-    }
-
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
 

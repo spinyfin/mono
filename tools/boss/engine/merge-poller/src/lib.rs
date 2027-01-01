@@ -52,18 +52,9 @@ use tokio::sync::Notify;
 
 use boss_event_bus::Event;
 
-boss_feature_flags::declare_flags! {
-    /// Retry a failed GitHub merge-queue construction once before repairing.
-    pub const MERGE_QUEUE_REQUEUE_AFTER_FAILURE: boss_feature_flags::KillSwitch =
-        boss_feature_flags::KillSwitch {
-            name: "merge_queue_requeue_after_failure",
-            category: "ci",
-            description: "After a PR is removed from GitHub's merge queue for failed checks, submit the same head once more before starting an automatic CI repair. A second failure of that head goes straight to repair with evidence from both queue constructions. DEFAULT ON: set false to restore repair-on-first-failure.",
-            default_enabled: true,
-            capability_id: None,
-            added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
-        };
-}
+mod flags;
+pub use flags::{FLAG_DECLARATION, MERGE_QUEUE_REQUEUE_AFTER_FAILURE};
+
 pub use boss_github::{CiProvider, RequiredCheckFailure};
 use boss_github::{fetch_failing_checks_for_commit, parse_provider_job_id, provider_for_url};
 pub(crate) use boss_observation_contracts::{

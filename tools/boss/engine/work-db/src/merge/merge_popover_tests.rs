@@ -2228,3 +2228,39 @@ fn a_request_held_in_merging_still_offers_the_conflict_fix_retry() {
         Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
     );
 }
+
+#[test]
+fn requeued_queue_detail_shows_the_failed_check_and_combines_with_a_review_fix() {
+    let mut task = card();
+    task.merge_queue_state = Some("queued".into());
+    task.merge_queue_detail = Some(
+        r#"{"queue_requeue":{"head_sha":"head","queue_commit_sha":"queue-1","status":"requeued"},"status_label":"Requeued after a merge queue CI failure: ci/test"}"#
+            .into(),
+    );
+    let requeued = resolve(&task, None);
+    assert_eq!(requeued.summary, "Merge: requeued after failure");
+    assert_eq!(requeued.tone, "progress");
+    assert!(requeued.detail.contains("ci/test"), "{}", requeued.detail);
+
+    intent_with(
+        &mut task,
+        "active",
+        None,
+        Some("Merge continued: the review fix was minor — Clarified the retry wording in `client.rs`."),
+        None,
+    );
+    let combined = resolve(&task, None);
+    assert_eq!(combined.summary, "Merge: requeued after failure");
+    assert!(
+        combined.detail.contains("Merge continued: the review fix was minor"),
+        "{}",
+        combined.detail
+    );
+    assert!(
+        combined
+            .detail
+            .contains("Requeued after a merge queue CI failure: ci/test"),
+        "{}",
+        combined.detail
+    );
+}

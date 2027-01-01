@@ -194,6 +194,51 @@ impl WorkDb {
         Ok(row)
     }
 
+    /// Record that the requeue was held because the request's base is being
+    /// updated first. The standing request will submit after the update, so
+    /// this is not a failure and must not attract a repair or an attention.
+    /// The failed-checks fix obligation is answered by the deferred requeue,
+    /// so it is cleared in the same transaction.
+    pub fn mark_merge_queue_requeue_held(&self, id: &str, reason: &str) -> Result<Option<MergeQueueRequeue>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let detail = serde_json::json!({ "held": reason }).to_string();
+        tx.execute(
+            "UPDATE merge_queue_requeues
+                SET status = 'held_for_base_update', result_detail = ?2, updated_at = ?3
+              WHERE id = ?1 AND status = 'pending'",
+            params![id, detail, now_string()],
+        )?;
+        tx.execute(
+            "UPDATE merge_intents SET fix_owed_since = NULL
+              WHERE status = 'active'
+                AND work_item_id = (SELECT work_item_id FROM merge_queue_requeues WHERE id = ?1)
+                AND pr_url = (SELECT pr_url FROM merge_queue_requeues WHERE id = ?1)",
+            params![id],
+        )?;
+        let row = query_requeue(&tx, "id = ?1", &[&id])?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Record that GitHub accepted the requeue but the standing request ended
+    /// while the call was in flight. The merge was disarmed; the row exists so
+    /// a replayed dequeue cannot start a repair or mark a live queue entry.
+    pub fn mark_merge_queue_requeue_request_ended(&self, id: &str) -> Result<Option<MergeQueueRequeue>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let detail = serde_json::json!({ "request_ended": true }).to_string();
+        tx.execute(
+            "UPDATE merge_queue_requeues
+                SET status = 'request_ended', result_detail = ?2, updated_at = ?3
+              WHERE id = ?1 AND status = 'pending'",
+            params![id, detail, now_string()],
+        )?;
+        let row = query_requeue(&tx, "id = ?1", &[&id])?;
+        tx.commit()?;
+        Ok(row)
+    }
+
     pub fn mark_merge_queue_requeue_failed_again(
         &self,
         id: &str,
@@ -214,7 +259,7 @@ impl WorkDb {
         tx.execute(
             "UPDATE merge_queue_requeues
                 SET status = 'failed_again', result_detail = ?2, updated_at = ?3
-              WHERE id = ?1 AND status IN ('pending', 'requeued')",
+              WHERE id = ?1 AND status IN ('pending', 'requeued', 'requeue_failed', 'held_for_base_update')",
             params![id, detail, now_string()],
         )?;
         let row = query_requeue(&tx, "id = ?1", &[&id])?;

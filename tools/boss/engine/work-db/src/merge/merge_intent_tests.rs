@@ -1331,3 +1331,54 @@ fn delta_dispatch_due_caps_only_dispatch_errors() {
         );
     }
 }
+
+#[test]
+fn a_merge_queue_requeue_rearm_clears_the_owed_ci_fix_but_a_remerge_does_not() {
+    let f = fixture();
+    let intent = f.request();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET fix_owed_since = '123' WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert_eq!(
+        f.db.record_merge_queue_requeue_rearm(&intent.id, "head-2").unwrap(),
+        MergeIntentRearm::Recorded { automatic_merges: 1 }
+    );
+    let owed: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT fix_owed_since FROM merge_intents WHERE id = ?1",
+                [&intent.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(owed, None, "the requeue answers the failed-checks obligation");
+
+    let f = fixture();
+    let intent = f.request();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET fix_owed_since = '123' WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert_eq!(
+        f.db.record_merge_intent_rearm(&intent.id, "head-2").unwrap(),
+        MergeIntentRearm::Recorded { automatic_merges: 1 }
+    );
+    let owed: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT fix_owed_since FROM merge_intents WHERE id = ?1",
+                [&intent.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(owed.as_deref(), Some("123"), "remerge callers keep their behaviour");
+}

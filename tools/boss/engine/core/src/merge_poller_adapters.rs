@@ -843,7 +843,7 @@ impl boss_engine_merge_poller::queue_ci_contract::QueueRequeuer for CoreSweepHos
         work_db: &WorkDb,
         candidate: &PendingMergeCheck,
         pr_head_sha: &str,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
         crate::merge_intent::requeue_after_queue_failure(work_db, candidate, self.merge.executor.as_ref(), pr_head_sha)
             .await
     }

@@ -318,6 +318,10 @@ pub(crate) struct QueueExitContext<'a> {
     pub(crate) host: Option<&'a dyn SweepHost>,
     pub(crate) probe_results: Option<&'a HashMap<String, std::result::Result<PrLifecycleProbe, String>>>,
     pub(crate) merge_in_flight: Option<&'a std::collections::HashSet<String>>,
+    /// The standing-merge-request submit path for this pass. Kept separate
+    /// from `host` so an on-demand recheck can supply the requeuer without
+    /// enabling the host's other side effects.
+    pub(crate) requeuer: Option<&'a dyn crate::queue_ci_contract::QueueRequeuer>,
 }
 
 /// Whether a candidate warrants a GitHub merge-queue timeline query given its
@@ -440,7 +444,7 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
         }
         clear_github_merge_intent_on_observed_dequeue(work_db, publisher, candidate, &dequeue_events).await;
         let requeue = crate::queue_ci_contract::QueueRequeueContext {
-            requeuer: queue_context.host.and_then(|host| host.queue_requeuer()),
+            requeuer: queue_context.requeuer,
             current_probe: queue_context
                 .probe_results
                 .and_then(|probes| probes.get(&candidate.pr_url))
@@ -906,7 +910,9 @@ pub(crate) async fn check_merge_queue_rebounce_with_context(
             // already logs it (at most once per before_commit_sha). Don't
             // re-log the same flip here — two log lines for one transition,
             // firing at the same instant, read like two redundant watchers.
-            // Just aggregate the sweep metric.
+            // Just aggregate the sweep metric. Note that `true` also covers a
+            // first-failure requeue, so this metric counts queue failures
+            // handled by a retry as well as those that became a repair.
             outcome.merge_queue_rebounced += 1;
         }
     }

@@ -48,6 +48,14 @@ const APPROVED: &str = "aaaaaaa1111111111111111111111111111111aa";
 const FIXED: &str = "bbbbbbb2222222222222222222222222222222bb";
 const RESOLVED: &str = "ccccccc3333333333333333333333333333333cc";
 
+#[derive(Default)]
+struct FakeGitHubDuring {
+    /// Runs while GitHub is being called, before it answers.
+    callback: Option<Box<dyn FnOnce() + Send>>,
+    /// Report that the PR's base is being updated before any submit.
+    hold_before_submit: bool,
+}
+
 /// Stands in for GitHub: accepts or refuses a merge request and records
 /// what it was asked, so a test can say exactly which merges were made.
 #[derive(Default)]
@@ -58,8 +66,7 @@ struct FakeGitHub {
     refuse_with: Mutex<Option<String>>,
     /// How many requests fail to get an answer before GitHub answers.
     unanswered: Mutex<u32>,
-    /// Runs while GitHub is being called, before it answers.
-    during_merge: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    during: Mutex<FakeGitHubDuring>,
 }
 
 impl FakeGitHub {
@@ -79,7 +86,7 @@ impl DirectMergeExecutor for FakeGitHub {
             .expect("a re-request must be pinned to the head that was checked")
             .to_owned();
         self.merges.lock().unwrap().push(head.clone());
-        if let Some(during) = self.during_merge.lock().unwrap().take() {
+        if let Some(during) = self.during.lock().unwrap().callback.take() {
             during();
         }
         {
@@ -100,6 +107,10 @@ impl DirectMergeExecutor for FakeGitHub {
     async fn disarm(&self, _: &str) -> anyhow::Result<()> {
         *self.disarms.lock().unwrap() += 1;
         Ok(())
+    }
+
+    async fn hold_before_submit(&self, _: &crate::work::PendingMergeCheck, _: &str) -> bool {
+        self.during.lock().unwrap().hold_before_submit
     }
 }
 
@@ -2281,7 +2292,7 @@ async fn a_request_that_ends_while_github_is_called_has_its_merge_turned_off() {
         .unwrap();
     let db = f.db.clone();
     let parked = id.clone();
-    *f.github.during_merge.lock().unwrap() = Some(Box::new(move || {
+    f.github.during.lock().unwrap().callback = Some(Box::new(move || {
         db.park_work_item_as_actor(&parked, true, Some("not now"), "human")
             .unwrap();
     }));
@@ -2894,4 +2905,68 @@ fn recovery_cannot_enter_between_claim_commit_and_live_registration() {
         );
         drop(guard);
     });
+}
+
+#[tokio::test]
+async fn a_queue_requeue_held_for_a_base_update_submits_nothing() {
+    let f = fixture(APPROVED);
+    f.request_accepted(APPROVED);
+    f.github.during.lock().unwrap().hold_before_submit = true;
+    let outcome = requeue_after_queue_failure(&f.db, &f.candidate, &f.github, APPROVED)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission::HeldForBaseUpdate
+    );
+    assert!(f.github.merges().is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_requeue_records_a_disarm_when_rearm_fails_after_acceptance() {
+    let f = fixture(APPROVED);
+    f.request_accepted(APPROVED);
+    f.db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_rearm BEFORE UPDATE OF decided_head_sha ON merge_intents
+             BEGIN SELECT RAISE(ABORT, 'rearm failed'); END;",
+        )
+        .unwrap();
+
+    let err = requeue_after_queue_failure(&f.db, &f.candidate, &f.github, APPROVED)
+        .await
+        .unwrap_err();
+
+    assert!(format!("{err:#}").contains("rearm failed"), "{err:#}");
+    assert_eq!(f.github.merges(), vec![APPROVED.to_owned()]);
+    assert!(
+        f.db.merge_disarm_pending(&f.candidate.work_item_id, PR).unwrap(),
+        "an accepted merge that could not be recorded must be disarmed"
+    );
+}
+
+#[tokio::test]
+async fn a_queue_requeue_reports_a_request_that_ended_during_the_call() {
+    let f = fixture(APPROVED);
+    f.request_accepted(APPROVED);
+    let db = f.db.clone();
+    let work_item_id = f.candidate.work_item_id.clone();
+    f.github.during.lock().unwrap().callback = Some(Box::new(move || {
+        db.park_work_item_as_actor(&work_item_id, true, Some("later"), "human")
+            .unwrap();
+    }));
+
+    let outcome = requeue_after_queue_failure(&f.db, &f.candidate, &f.github, APPROVED)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission::RequestEnded
+    );
+    assert!(
+        f.db.merge_disarm_pending(&f.candidate.work_item_id, PR).unwrap(),
+        "the accepted merge must be disarmed when the request ended"
+    );
 }

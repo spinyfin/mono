@@ -225,6 +225,24 @@ pub struct DetectionContext<'a> {
     pub fetcher: &'a dyn ContractFetcher,
 }
 
+/// What became of an attempt to put a failed queue construction's unchanged
+/// head back into GitHub's merge queue under its standing merge request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueRequeueSubmission {
+    /// GitHub accepted the submission and the merge-intent bookkeeping now
+    /// tracks it.
+    Submitted,
+    /// The request is still active but its base is being updated first. The
+    /// standing request will submit after the update; nothing was queued now.
+    HeldForBaseUpdate,
+    /// No active request asked by a person stands for this head.
+    NoActiveRequest,
+    /// GitHub accepted the submission, but the request ended while the call
+    /// was in flight. The merge was disarmed and must not be recorded as a
+    /// live queue entry.
+    RequestEnded,
+}
+
 /// The engine's existing standing-merge-request submission path, used to put
 /// the same PR head back into GitHub's queue after a first failed queue
 /// construction. Implementations must reuse the merge-intent resubmit path
@@ -232,14 +250,15 @@ pub struct DetectionContext<'a> {
 #[async_trait::async_trait]
 pub trait QueueRequeuer: Send + Sync {
     /// Submit `pr_head_sha` for `candidate` under its active merge request.
-    /// `Ok(true)` means GitHub accepted the submission and the merge-intent
-    /// bookkeeping was updated; `Ok(false)` means nothing was submitted.
+    /// An error means GitHub was called and did not accept (or the accepted
+    /// merge could not be recorded), so the caller must fall back to the
+    /// ordinary repair path.
     async fn requeue_same_head(
         &self,
         work_db: &boss_work_db::WorkDb,
         candidate: &boss_work_db::PendingMergeCheck,
         pr_head_sha: &str,
-    ) -> Result<bool>;
+    ) -> Result<QueueRequeueSubmission>;
 }
 
 /// Per-observation inputs that can enable a single requeue. Absent inputs
