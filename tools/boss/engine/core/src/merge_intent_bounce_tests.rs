@@ -132,13 +132,6 @@ fn last_deferred_reason(f: &DeltaReviewScene) -> Option<String> {
         .ok()
 }
 
-fn restore_attempt_receipt(f: &DeltaReviewScene, after: &str) {
-    f.db.connect()
-        .unwrap()
-        .execute("UPDATE ci_remediations SET head_sha_after = ?1", [after])
-        .unwrap();
-}
-
 #[tokio::test]
 async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_request() {
     for reason in [
@@ -831,33 +824,6 @@ async fn merge_intent_bounce_does_not_rewrite_an_unchanged_note_on_backoff() {
         .await
         .unwrap();
     assert_eq!(f.standing().unwrap().head_bounce, first);
-}
-
-#[tokio::test]
-async fn merge_intent_bounce_restores_attempt_receipt_when_durable_evidence_is_off() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&f, APPROVED, FIXED);
-    restore_attempt_receipt(&f, FIXED);
-    f.db.set_merge_intent_durable_repair_evidence(false).unwrap();
-    f.probe_with_prior_review(FIXED, "success");
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
-    assert!(
-        dispatcher.dispatched().is_empty(),
-        "attempt-receipt accounting must keep the existing continuation path"
-    );
-    assert_eq!(f.github.merges(), vec![FIXED]);
-    assert!(f.standing().is_some());
-    assert!(f.standing().unwrap().head_bounce.is_none());
 }
 
 #[tokio::test]

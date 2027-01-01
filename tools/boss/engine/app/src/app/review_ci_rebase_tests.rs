@@ -2001,9 +2001,8 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
 
 /// A CI-blocked card whose PR already has a conflict resolution running, with
 /// one Merge click on it. Returns the reply and the state after the click.
-async fn click_merge_during_conflict_resolution(
-    engine_owns_conflicts: bool,
-) -> (FrontendEvent, Arc<ServerState>, String, &'static str, tempfile::TempDir) {
+async fn click_merge_during_conflict_resolution()
+-> (FrontendEvent, Arc<ServerState>, String, &'static str, tempfile::TempDir) {
     let server = MockServer::start().await;
     let pr_url = "https://github.com/spinyfin/mono/pull/429";
     let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
@@ -2016,10 +2015,6 @@ async fn click_merge_during_conflict_resolution(
         cube.clone(),
         probe.clone(),
     );
-    state
-        .work_db
-        .set_merge_conflict_engine_owned(engine_owns_conflicts)
-        .unwrap();
     let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-unrelated-conflict", pr_url, false, false);
     state
         .work_db
@@ -2059,7 +2054,7 @@ async fn click_merge_during_conflict_resolution(
 /// click is enough.
 #[tokio::test]
 async fn merge_click_during_a_conflict_resolution_keeps_the_request() {
-    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(true).await;
+    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution().await;
     match reply {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
             assert_eq!(action, merge_when_ready::MergeAction::ResolvingConflicts.as_str());
@@ -2077,24 +2072,6 @@ async fn merge_click_during_a_conflict_resolution_keeps_the_request() {
             .unwrap(),
         "the card must show that the conflict is being resolved"
     );
-}
-
-/// Kill switch off: the click is refused with a retry instruction and records
-/// nothing.
-#[tokio::test]
-async fn merge_click_during_a_conflict_resolution_is_refused_with_the_switch_off() {
-    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(false).await;
-    match reply {
-        FrontendEvent::WorkError { message } => {
-            assert_eq!(
-                message,
-                "Boss is resolving conflicts on this PR; click Merge again once it finishes."
-            );
-            assert_plain_merge_message(&message);
-        }
-        other => panic!("expected WorkError for unrelated conflict, got {other:?}"),
-    }
-    assert!(state.work_db.active_merge_intent(&chore_id, pr_url).unwrap().is_none());
 }
 
 /// With CI-fix budget remaining, a red rebased head spawns a CI-fix revision

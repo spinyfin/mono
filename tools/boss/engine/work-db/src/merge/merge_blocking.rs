@@ -243,10 +243,6 @@ pub(crate) struct MergeBlockingSignals {
     pub ending_revision: Option<String>,
     #[builder(default)]
     pub review_admission_pending: bool,
-    /// The `merge_conflict_engine_owned` kill switch: a conflict under a
-    /// standing merge request is the engine's to resolve.
-    #[builder(default)]
-    pub engine_owns_conflicts: bool,
     /// The `review_waiting_on_person_in_ready` kill switch is off.
     #[builder(default)]
     pub review_waiting_switched_off: bool,
@@ -514,7 +510,7 @@ pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
     task.merge_blocking_state = resolve(task, sig).map(Box::new);
     crate::status_reason::refine_merge_conflict_blocked_summary(task);
     crate::ci::ci_repair_status::refine_merge_owner(task);
-    if sig.is_some_and(|s| s.engine_owns_conflicts && !s.has_live_ci_repair) {
+    if sig.is_some_and(|s| !s.has_live_ci_repair) {
         refine_handed_back_ci_blocked_summary(task);
     }
     apply_stale_head_on_intent(task, sig);
@@ -549,18 +545,7 @@ fn attach_conflict_ownership(
     signals: &mut HashMap<String, MergeBlockingSignals>,
     caller: &str,
 ) {
-    use crate::merge_conflict_handoff::{engine_owns_conflicts, owed_fixes_on};
-    match engine_owns_conflicts(conn) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::warn!(?error, "{caller}: could not read who owns merge conflicts");
-            return;
-        }
-    }
-    for id in ids {
-        signals.entry(id.clone()).or_default().engine_owns_conflicts = true;
-    }
+    use crate::merge_conflict_handoff::owed_fixes_on;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     match owed_fixes_on(conn, &ids) {
         Ok(owed) => {
@@ -1272,9 +1257,6 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
     if trunk.is_none() && request.is_none() {
         return None;
     }
-    if !signals.engine_owns_conflicts {
-        return review_fix_owner_hold(task, false, signals.non_holding_projected_question);
-    }
     let trunk_state = trunk.and_then(|i| i.last_trunk_state.as_deref());
     let live_github_submission = task
         .merge_queue_state
@@ -1333,7 +1315,7 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
     review_fix_owner_hold(task, !stopped, signals.non_holding_projected_question)
 }
 
-/// Card holds remain visible even when automatic repair ownership is disabled.
+/// Card holds that a standing review-fix request still needs a person for.
 fn review_fix_owner_hold(
     task: &Task,
     engine_can_repair: bool,

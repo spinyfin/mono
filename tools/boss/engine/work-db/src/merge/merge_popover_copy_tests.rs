@@ -358,21 +358,12 @@ fn held_review_fix_when_decision_cannot_run_explains_why_and_assigns_owner_respo
             .execution_id("exec_1")
             .build(),
     );
-    let signals = crate::merge_blocking::MergeBlockingSignals {
-        engine_owns_conflicts: true,
-        ..Default::default()
-    };
+    let signals = crate::merge_blocking::MergeBlockingSignals::default();
     question_task.merge_blocking_state = crate::merge_blocking::resolve(&question_task, Some(&signals)).map(Box::new);
     let q_status = rendered_copy(&question_task, "Merge: needs attention", "Waiting on you.");
     assert!(q_status.detail.contains("An open question on this card"));
     assert!(q_status.detail.contains("Answer the question on the card"));
     assert_eq!(q_status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
-    question_task.merge_blocking_state = crate::merge_blocking::resolve(
-        &question_task,
-        Some(&crate::merge_blocking::MergeBlockingSignals::default()),
-    )
-    .map(Box::new);
-    rendered_copy(&question_task, "Merge: needs attention", "Waiting on you.");
 
     let mut blocked_task = requested_card();
     blocked_task.status = TaskStatus::Blocked;

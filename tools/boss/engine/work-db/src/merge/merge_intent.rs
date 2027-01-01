@@ -1379,7 +1379,7 @@ impl WorkDb {
     /// Retire a rejected Trunk intent whose repair will never be minted:
     /// left active and `failed`, it reads as Boss still repairing. The queue
     /// columns are left for the Trunk poller, which clears them and publishes
-    /// the change. No-ops when the kill switch is off.
+    /// the change.
     fn retire_declined_trunk_intent(
         &self,
         work_item_id: &str,
@@ -1387,7 +1387,7 @@ impl WorkDb {
         why: MergeIntentCiFixDecline,
     ) -> Result<()> {
         // An episode already handled has its own attempt, live or stopped.
-        if matches!(why, MergeIntentCiFixDecline::EpisodeAlreadyHandled) || !self.merge_conflict_engine_owned()? {
+        if matches!(why, MergeIntentCiFixDecline::EpisodeAlreadyHandled) {
             return Ok(());
         }
         let Some(intent) = self.get_active_trunk_merge_intent(work_item_id)? else {

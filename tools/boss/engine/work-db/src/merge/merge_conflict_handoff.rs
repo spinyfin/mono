@@ -229,29 +229,14 @@ fn start_resolution_inner(
     })
 }
 
-/// Metadata key mirroring the `merge_conflict_engine_owned` kill switch, so
-/// SQL readers and every crate that holds a [`WorkDb`] see one value.
-const ENGINE_OWNED_METADATA_KEY: &str = "merge_conflict_engine_owned";
-
-/// Whether the engine owns conflicts found during a requested merge. Missing
-/// metadata keeps it enabled (the default-on flag's behavior).
-pub(crate) fn engine_owns_conflicts(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [ENGINE_OWNED_METADATA_KEY],
-        |row| row.get(0),
-    )?)
-}
-
 /// Whether someone has asked to merge `work_item_id` and its conflicts are
 /// the engine's to resolve.
 pub(crate) fn merge_waits_on_conflicts(conn: &Connection, work_item_id: &str) -> Result<bool> {
-    Ok(engine_owns_conflicts(conn)?
-        && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND status = 'active')",
-            [work_item_id],
-            |row| row.get(0),
-        )?)
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_intents WHERE work_item_id = ?1 AND status = 'active')",
+        [work_item_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// An owed fix `o` for the active request `mi` on the task `t` that nothing
@@ -296,7 +281,6 @@ pub struct OwedConflictFix {
 }
 
 /// The unsettled conflict for each of `ids` that has one, keyed by work item.
-/// The caller has checked the kill switch.
 pub(crate) fn owed_fixes_on(conn: &Connection, ids: &[&str]) -> Result<Vec<(String, OwedConflictFix)>> {
     let placeholders = crate::merge_blocking::sql_placeholders(ids.len());
     let mut owed_stmt = conn.prepare(&format!(
@@ -367,11 +351,8 @@ pub(crate) fn conflict_attempt_will_be_retried(failure_reason: Option<&str>) -> 
 }
 
 /// The unsettled conflict reported for the active request on `work_item_id`,
-/// or `None` when there is none or the kill switch is off.
+/// or `None` when there is none.
 pub(crate) fn owed_fix_on(conn: &Connection, work_item_id: &str) -> Result<Option<OwedConflictFix>> {
-    if !engine_owns_conflicts(conn)? {
-        return Ok(None);
-    }
     Ok(owed_fixes_on(conn, &[work_item_id])?.pop().map(|(_, fix)| fix))
 }
 
@@ -386,9 +367,6 @@ pub(crate) fn owe_fix(
     head_sha: Option<&str>,
     observed_at: i64,
 ) -> Result<bool> {
-    if !engine_owns_conflicts(conn)? {
-        return Ok(false);
-    }
     if owed_fix_on(conn, &intent.work_item_id)?.is_some() {
         return Ok(false);
     }
@@ -420,17 +398,13 @@ pub enum ConflictReportOutcome {
     /// when this report put the card into the resolving state, so the caller
     /// publishes the board change.
     Owed { card_changed: bool },
-    /// Nothing was recorded: no merge request stands for the PR, or the
-    /// `merge_conflict_engine_owned` kill switch is off.
+    /// Nothing was recorded: no merge request stands for the PR.
     NotOwned,
 }
 
 /// Keep the standing merge request for a conflict the engine was told about,
 /// record that the engine owes a fix, and show the card as resolving.
 pub fn report_conflict(work_db: &WorkDb, report: &ConflictReport<'_>) -> Result<ConflictReportOutcome> {
-    if !work_db.merge_conflict_engine_owned()? {
-        return Ok(ConflictReportOutcome::NotOwned);
-    }
     let Some(intent) = work_db.active_merge_intent(report.work_item_id, report.pr_url)? else {
         return Ok(ConflictReportOutcome::NotOwned);
     };
@@ -450,21 +424,6 @@ pub fn report_conflict(work_db: &WorkDb, report: &ConflictReport<'_>) -> Result<
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the runtime flag at boot and whenever its override changes.
-    pub fn set_merge_conflict_engine_owned(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![ENGINE_OWNED_METADATA_KEY, if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-
-    /// Whether the `merge_conflict_engine_owned` kill switch is on.
-    pub fn merge_conflict_engine_owned(&self) -> Result<bool> {
-        engine_owns_conflicts(&*self.connect()?)
-    }
-
     /// The unsettled conflict reported for the active request on the item.
     pub fn owed_merge_conflict_fix(&self, work_item_id: &str) -> Result<Option<OwedConflictFix>> {
         owed_fix_on(&*self.connect()?, work_item_id)
@@ -712,22 +671,6 @@ mod tests {
         // Asking again is a new request, owed its own attempt.
         db.record_merge_intent(&id, PR, Some("head")).unwrap();
         assert_eq!(db.owed_merge_conflict_fix(&id).unwrap(), None);
-    }
-
-    #[test]
-    fn the_kill_switch_restores_the_previous_hand_back() {
-        let (db, id) = rejected_by_the_queue("merge_conflict", now());
-        db.set_merge_conflict_engine_owned(false).unwrap();
-
-        assert_eq!(db.owed_merge_conflict_fix(&id).unwrap(), None);
-        let report = ConflictReport {
-            source: ConflictSource::MergeRetryRefused,
-            work_item_id: &id,
-            pr_url: PR,
-            base_branch: None,
-            head_sha: None,
-        };
-        assert_eq!(report_conflict(&db, &report).unwrap(), ConflictReportOutcome::NotOwned);
     }
 
     #[test]

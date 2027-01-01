@@ -58,7 +58,6 @@ pub(super) async fn reconcile(
     if !automatic {
         if db.merge_intent_review_fix_head_accounted(intent, head)?
             || db.merge_bounce_has_legacy_receipt(intent, head)?
-            || db.merge_bounce_falls_back_to_attempt_receipt(intent, head)?
         {
             return Ok(ReconcileOutcome::NotApplicable);
         }

@@ -1,7 +1,5 @@
 //! Guard against hammering GitHub's merge mutations while they are refused.
 //!
-//! Mirrors the engine's `merge_mutation_rate_limit_guard` feature flag. When
-//! on:
 //! - a rate-limited or unanswered merge withdrawal starts an engine-wide
 //!   cooldown (`MERGE_DISARM_COOLDOWN`) during which all pending disarms stand
 //!   down before probing or mutating (GitHub rate limits are account-wide),
@@ -17,7 +15,6 @@
 //! rate-limit cooldown is active.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,21 +40,6 @@ pub const DISARM_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 /// keeps its consecutive-failure count while abandoned obligations cannot leak
 /// unboundedly.
 const DISARM_BACKOFF_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-
-static GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// Turn the merge-mutation rate-limit guard on or off.
-pub fn set_merge_mutation_rate_limit_guard_enabled(enabled: bool) {
-    let was = GUARD_ENABLED.swap(enabled, Ordering::Relaxed);
-    if was != enabled {
-        tracing::info!(enabled, "merge mutation rate-limit guard toggled");
-    }
-}
-
-/// Whether the merge-mutation rate-limit guard is on.
-pub fn merge_mutation_rate_limit_guard_enabled() -> bool {
-    GUARD_ENABLED.load(Ordering::Relaxed)
-}
 
 /// An in-memory engine-wide cooldown deadline for account-wide GitHub refusals.
 #[derive(Debug, Default)]
@@ -198,9 +180,6 @@ pub async fn with_isolated_merge_disarm_cooldown<F: std::future::Future>(fut: F)
 /// Record that a merge withdrawal failed: that work item stands down for
 /// [`DisarmBackoff::delay_after`] the new consecutive-failure count.
 pub fn note_merge_disarm_failure(work_item_id: &str) {
-    if !merge_mutation_rate_limit_guard_enabled() {
-        return;
-    }
     let delay = disarm_backoff().note_failure(work_item_id, Instant::now());
     tracing::warn!(
         work_item_id,
@@ -213,9 +192,6 @@ pub fn note_merge_disarm_failure(work_item_id: &str) {
 /// pauses pending disarms engine-wide for [`MERGE_DISARM_COOLDOWN`] and also
 /// records the failure against `work_item_id`'s per-PR backoff.
 pub fn note_merge_disarm_unanswered(work_item_id: &str) {
-    if !merge_mutation_rate_limit_guard_enabled() {
-        return;
-    }
     let now = Instant::now();
     with_disarm_cooldown(|cooldown| cooldown.start(now, MERGE_DISARM_COOLDOWN));
     let delay = disarm_backoff().note_failure(work_item_id, now);
@@ -229,16 +205,13 @@ pub fn note_merge_disarm_unanswered(work_item_id: &str) {
 
 /// Whether the engine-wide merge-disarm cooldown is active.
 pub fn merge_disarm_global_cooling_down() -> bool {
-    merge_mutation_rate_limit_guard_enabled() && with_disarm_cooldown(|cooldown| cooldown.active(Instant::now()))
+    with_disarm_cooldown(|cooldown| cooldown.active(Instant::now()))
 }
 
 /// Whether this work item's pending merge disarm should wait (either because
 /// the engine-wide rate-limit cooldown is active or this work item is in
 /// per-PR backoff).
 pub fn merge_disarm_cooling_down(work_item_id: &str) -> bool {
-    if !merge_mutation_rate_limit_guard_enabled() {
-        return false;
-    }
     let now = Instant::now();
     with_disarm_cooldown(|cooldown| cooldown.active(now)) || disarm_backoff().cooling_down(work_item_id, now)
 }
