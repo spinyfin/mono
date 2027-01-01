@@ -564,7 +564,10 @@ async fn ci_env_remote_executor_connect_failure_retries_only_when_flag_is_on() {
     fx_off
         .state
         .feature_flags
-        .set(boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG, false)
+        .set(
+            boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name(),
+            false,
+        )
         .unwrap();
     let read_off = fx_off
         .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
@@ -645,7 +648,10 @@ async fn stored_ci_env_connect_failure_respects_flag_changes_without_erasing_his
         assert_eq!(read_on["log"]["classification"]["verdict"], "infra", "{read_on}");
         fx.state
             .feature_flags
-            .set(boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG, false)
+            .set(
+                boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name(),
+                false,
+            )
             .unwrap();
         let read_off = fx
             .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))

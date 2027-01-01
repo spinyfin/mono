@@ -34,6 +34,7 @@ use tokio::process::Command;
 pub mod bandaid;
 pub mod classifier_window;
 pub mod failure_detail;
+pub mod flags;
 pub mod flaky;
 pub mod incomplete_build;
 pub mod test_failures;

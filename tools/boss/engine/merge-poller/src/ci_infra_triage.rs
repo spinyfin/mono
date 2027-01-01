@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use boss_execution_contracts::ExecutionPublisher;
 use boss_feature_flags::{
     CI_BG_COORDINATOR_JUDGEMENT_FLAG, CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG, CI_INFRA_FAILURE_RETRY_FLAG,
-    CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG,
 };
 use boss_protocol::{
     BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
@@ -314,7 +313,8 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         return InfraTriageOutcome::fallback_empty();
     }
     let early_failure_lines = publisher.feature_flag_enabled(CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG);
-    let remote_executor_connect_failure = publisher.feature_flag_enabled(CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG);
+    let remote_executor_connect_failure =
+        publisher.feature_flag_enabled(boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name());
 
     let task_reader = crate::ci_watch::try_task_ci_log_reader_factory();
     let build_reader = |provider: CiProvider, url: &str| -> Box<dyn CiLogReader> {

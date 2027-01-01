@@ -721,7 +721,7 @@ fn classify_resolved_job(
     let options = ClassifyOptions {
         ci_env_remote_executor_connect_failure: server_state
             .feature_flags
-            .is_enabled(boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG),
+            .is_enabled(&boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE),
     };
     if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, &resolved.job_id)
         && stored.verdict == "infra"

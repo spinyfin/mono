@@ -625,6 +625,7 @@ dependencies = [
  "async-trait",
  "bon",
  "boss-engine-utils",
+ "boss-feature-flags",
  "boss-github",
  "chrono",
  "serde",

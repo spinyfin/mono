@@ -48,7 +48,9 @@ impl ExecutionPublisher for FlagPublisher {
     fn feature_flag_enabled(&self, flag_name: &str) -> bool {
         match flag_name {
             CI_INFRA_FAILURE_RETRY_FLAG => self.infra_flag_enabled,
-            boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG => self.remote_executor_connect_failure_enabled,
+            name if name == boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name() => {
+                self.remote_executor_connect_failure_enabled
+            }
             CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG => self.early_failure_lines_enabled,
             boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG => self.test_history_enabled,
             _ => false,
