@@ -15,6 +15,7 @@ use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
 use boss_ci_log_reader::transient::{
     ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
+    is_ci_env_remote_executor_connect_failure_evidence,
 };
 use boss_ci_log_reader::{
     BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
@@ -717,8 +718,19 @@ fn classify_resolved_job(
             .evidence(evidence)
             .build();
     }
+    let options = ClassifyOptions {
+        ci_env_remote_executor_connect_failure: server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG),
+    };
     if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, &resolved.job_id)
         && stored.verdict == "infra"
+        && (options.ci_env_remote_executor_connect_failure
+            || !(stored.matched_signature.as_deref() == Some("remote_execution_unavailable")
+                && stored
+                    .log_excerpt
+                    .as_deref()
+                    .is_some_and(is_ci_env_remote_executor_connect_failure_evidence)))
     {
         return CiJobFailureClassification::builder()
             .verdict("infra")
@@ -737,11 +749,6 @@ fn classify_resolved_job(
         exit_status: job_record.and_then(|j| j.outcome.exit_status),
         signal_reason: job_record.and_then(|j| j.outcome.signal_reason.clone()),
         log_tail: cleaned_tail.map(str::to_owned),
-    };
-    let options = ClassifyOptions {
-        ci_env_remote_executor_connect_failure: server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE_FLAG),
     };
     match classify_job_with_options(&evidence, options) {
         Verdict::Transient {

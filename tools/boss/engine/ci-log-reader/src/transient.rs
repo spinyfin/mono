@@ -739,7 +739,13 @@ fn first_bazel_build_terminator(log: &str) -> Option<(String, &'static str)> {
 /// symptoms (`CacheIoError` or `BazelExit34`) in the same log. Never matches
 /// on host name alone.
 fn first_host_infra_signature(log: &str) -> Option<(TransientSignal, &'static str, String)> {
-    first_host_infra_signature_with_options(log, ClassifyOptions::default())
+    // Line-oriented helpers lack the job boundary needed by the CI setup rule.
+    first_host_infra_signature_with_options(
+        log,
+        ClassifyOptions {
+            ci_env_remote_executor_connect_failure: false,
+        },
+    )
 }
 
 fn first_host_infra_signature_with_options(
@@ -799,11 +805,18 @@ fn first_host_infra_signature_with_options(
         }
     }
     // Pass 6: Remote execution unavailable (ignoring non-fatal `WARNING:` lines).
+    let terminal_error = log
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with("🚨 Error: The command exited with status "))
+        .filter(|line| !line.is_empty() && *line != "^^^ +++")
+        .last();
     for line in log.lines() {
         let trimmed = line.trim();
-        if let Some(summary) =
-            remote_execution_unavailable_summary_with_options(trimmed, options.ci_env_remote_executor_connect_failure)
-        {
+        if let Some(summary) = remote_execution_unavailable_summary_with_options(
+            trimmed,
+            options.ci_env_remote_executor_connect_failure && terminal_error == Some(trimmed),
+        ) {
             return Some((
                 TransientSignal::RemoteExecutionUnavailable,
                 summary,
@@ -874,6 +887,18 @@ fn remote_execution_unavailable_summary_with_options(
         return Some("remote execution unavailable");
     }
     None
+}
+
+/// Identify stored remote-execution evidence attributable only to the CI setup
+/// connection rule. Excerpts can contain context around the matched line; an
+/// independent remote-execution signature must remain valid with the rule off.
+pub fn is_ci_env_remote_executor_connect_failure_evidence(excerpt: &str) -> bool {
+    excerpt
+        .lines()
+        .any(|line| is_ci_env_remote_executor_connect_timeout(line.trim()))
+        && !excerpt
+            .lines()
+            .any(|line| remote_execution_unavailable_summary_with_options(line.trim(), false).is_some())
 }
 
 /// Match the CI setup script's terminal error when the remote executor did not
@@ -1778,6 +1803,40 @@ FAILED: Build did NOT complete successfully
                 other => panic!("{name}: expected transient, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn ci_env_connect_failure_requires_terminal_error() {
+        let error = CI_ENV_REMOTE_EXECUTOR_RBE_DUBH_ORG_LOG.trim();
+        for suffix in [
+            "\nmore step output\nERROR: Build did NOT complete successfully\n",
+            "\nmore step output\nERROR: Build did NOT complete successfully\n🚨 Error: The command exited with status 1\n--- Running global post-command hook\n",
+        ] {
+            let verdict = classify_job(&failed(1, &format!("{error}{suffix}")));
+            assert!(!matches!(verdict, Verdict::Transient { .. }), "{verdict:?}");
+        }
+        for suffix in [
+            "\n\n^^^ +++\n",
+            "\n^^^ +++\n\n🚨 Error: The command exited with status 1\n--- Running global post-command hook\nhook output\n",
+        ] {
+            let verdict = classify_job(&failed(1, &format!("{error}{suffix}")));
+            assert!(matches!(verdict, Verdict::Transient { .. }), "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn ci_env_connect_failure_in_action_output_does_not_mask_defect() {
+        let log = format!(
+            "ERROR: /workspace/pkg/BUILD.bazel:1:1: Generating output failed (Exit 1)\n{}",
+            CI_ENV_REMOTE_EXECUTOR_RBE_DUBH_ORG_LOG
+        );
+        let verdict = classify_job_with_options(
+            &failed(1, &log),
+            ClassifyOptions {
+                ci_env_remote_executor_connect_failure: false,
+            },
+        );
+        assert!(matches!(verdict, Verdict::Deterministic { .. }), "{verdict:?}");
     }
 
     #[test]
