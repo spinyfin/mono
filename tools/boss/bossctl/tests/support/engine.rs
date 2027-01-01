@@ -112,9 +112,8 @@ impl RuntimeExtension for EngineOperations {
     ) -> Result<RetentionPassReport, Box<Status>> {
         self.retention_calls.lock().unwrap().push((target, policy, dry_run));
         // The engine's retention passes are covered in their own crates. This
-        // fixture returns the counts those passes produce for the seeded
-        // switch-parity data, so the bossctl test exercises the typed API
-        // path and rendering without linking the engine runtime.
+        // fixture returns fixed counts so the bossctl test exercises the typed
+        // API path and rendering without linking the engine runtime.
         let report = match target {
             RetentionPassTarget::Executions => RetentionPassReport {
                 deleted: 2,

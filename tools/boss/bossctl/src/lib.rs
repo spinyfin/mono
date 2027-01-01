@@ -1217,11 +1217,11 @@ enum ExecutionsAction {
     Prune {
         /// Only prune rows whose `created_at` is more than this many days
         /// old.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60))]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::execution::DEFAULT_MAX_AGE_SECS / (24 * 60 * 60))]
         older_than_days: i64,
         /// Always keep at least this many of the most recent eligible
         /// executions per work item, regardless of age.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM)]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::execution::DEFAULT_KEEP_PER_WORK_ITEM)]
         keep_per_work_item: u32,
         /// Preview what would be deleted without deleting anything.
         #[arg(long)]
@@ -1249,11 +1249,11 @@ enum AttachmentsAction {
     /// insert leaves behind). Live executions' evidence is never touched.
     Sweep {
         /// Only reclaim attachments created more than this many days ago.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_AGE_DAYS)]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::attachments::DEFAULT_MAX_AGE_DAYS)]
         older_than_days: u64,
         /// Total-bytes backstop across retained evidence: once exceeded, the
         /// oldest is reclaimed first regardless of age.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::attachments::DEFAULT_MAX_TOTAL_BYTES)]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::attachments::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
         /// Preview what would be reclaimed without changing anything.
         #[arg(long)]

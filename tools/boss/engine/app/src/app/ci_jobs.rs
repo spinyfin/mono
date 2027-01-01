@@ -591,6 +591,14 @@ impl ResolvedCiJob {
     fn build_scope(&self) -> Option<String> {
         self.incomplete_build.as_ref().map(incomplete_build::scope_key)
     }
+
+    fn retry_target(&self) -> CiRetryTarget {
+        if self.incomplete_build.is_some() {
+            CiRetryTarget::Build
+        } else {
+            CiRetryTarget::Job
+        }
+    }
 }
 
 /// Buildkite commonly reports a build-level check and per-step checks for the
@@ -1026,6 +1034,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
         }),
     );
 
+    let retry_target = resolved.retry_target();
     let receipt = CiJobRetryReceipt::builder()
         .pr_url(pr_url)
         .maybe_head_sha(ci.head_sha)
@@ -1039,11 +1048,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
         .maybe_signal_label(classification.signal_label)
         .evidence(evidence)
         .reason(reason)
-        .retry_target(if resolved.incomplete_build.is_some() {
-            CiRetryTarget::Build
-        } else {
-            CiRetryTarget::Job
-        })
+        .retry_target(retry_target)
         .build();
 
     send_response(&sink, &request_id, FrontendEvent::CiJobRetried { receipt });
@@ -2254,6 +2259,7 @@ pub(super) async fn handle_bg_retry_ci_job(
                 }),
             );
 
+            let retry_target = resolved.retry_target();
             receipts.push(
                 CiJobRetryReceipt::builder()
                     .pr_url(pr_url.clone())
@@ -2269,11 +2275,7 @@ pub(super) async fn handle_bg_retry_ci_job(
                     .evidence(evidence)
                     .reason(reason.clone())
                     .gatekeeper_action_id(action_id.clone())
-                    .retry_target(if resolved.incomplete_build.is_some() {
-                        CiRetryTarget::Build
-                    } else {
-                        CiRetryTarget::Job
-                    })
+                    .retry_target(retry_target)
                     .build(),
             );
         }

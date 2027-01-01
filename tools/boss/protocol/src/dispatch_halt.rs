@@ -1,5 +1,6 @@
-//! Reason codes carried in `Task::dispatch_failed_reason` and the one-line
-//! headline clients print for them.
+//! Reason codes carried in `Task::dispatch_failed_reason`. The one-line CLI
+//! headline for these codes lives on [`crate::Task`] beside the
+//! `dispatch_failed_reason` field it renders.
 
 /// `tasks.dispatch_failed_reason` value stamped when the orphan sweep trips
 /// the churn guard on an `active` work item and bounces it to Backlog.
@@ -33,18 +34,3 @@ pub const CHURN_GUARD_DISPATCH_FAILED_REASON: &str = "churn_guard";
 /// the park is the stronger, human-only-clearable condition; the churn detail
 /// is folded into the body text instead so the card names both.
 pub const DELIBERATE_PARK_DISPATCH_FAILED_REASON: &str = "deliberate_park";
-
-/// The one-line CLI headline lives on [`crate::Task`] beside the
-/// `dispatch_failed_reason` field it renders.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reason_constants_stay_distinct() {
-        assert_ne!(
-            CHURN_GUARD_DISPATCH_FAILED_REASON,
-            DELIBERATE_PARK_DISPATCH_FAILED_REASON
-        );
-    }
-}

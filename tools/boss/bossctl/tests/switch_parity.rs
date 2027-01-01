@@ -6,17 +6,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use boss_engine_attachments::{AttachmentStore, IngestedImage};
-use boss_engine_driver::codex::{CodexRuntimeState, codex_homes_root};
+use boss_client_operator::{RetentionPassPolicy, RetentionPassTarget};
 use boss_engine_host_load::HostSample;
 use boss_protocol::{
-    AttachmentMediaType, Confidence, CreateChoreInput, CreateProjectInput, EffortLevel, ExecutionKind, ExecutionStatus,
-    MetricLiveEntry, ProjectPlan, ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState,
-    RequestExecutionInput, TaskKind,
+    Confidence, CreateProjectInput, EffortLevel, ExecutionKind, ExecutionStatus, MetricLiveEntry, ProjectPlan,
+    ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
 };
 use boss_work_db::{
-    CreateExecutionInput, CreateProductInput, CreateRunInput, SubmitAttachmentInput, SubmitWorkerProposalInput, WorkDb,
-    WorkDbTestCreators,
+    CreateExecutionInput, CreateProductInput, CreateRunInput, SubmitWorkerProposalInput, WorkDb, WorkDbTestCreators,
 };
 use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl_with_home};
 use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_ARTIFACT_SLUG, ReviewFixture};
@@ -1032,111 +1029,6 @@ fn seed_usage_and_host(db: &WorkDb) {
     .unwrap();
 }
 
-fn seed_old_execution(db: &WorkDb, label: &str) {
-    let product = db
-        .create_product(
-            CreateProductInput::builder()
-                .name(format!("Retention {label}"))
-                .repo_remote_url("git@github.com:spinyfin/mono.git")
-                .build(),
-        )
-        .unwrap();
-    let task = db
-        .create_chore(
-            CreateChoreInput::builder()
-                .product_id(product.id)
-                .name(format!("Old execution {label}"))
-                .autostart(false)
-                .build(),
-        )
-        .unwrap();
-    let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(task.id).build())
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_executions SET status = 'abandoned', created_at = '1', started_at = NULL WHERE id = ?1",
-            [&execution.id],
-        )
-        .unwrap();
-}
-
-/// Seed one attachment and one Codex driver home that the default sweep
-/// policies consider expired. The returned guard owns the home directory.
-fn seed_sweepable_data(db: &WorkDb, state_root: &Path) -> tempfile::TempDir {
-    let product = db
-        .create_product(
-            CreateProductInput::builder()
-                .name("Retention sweeps")
-                .repo_remote_url("git@github.com:spinyfin/mono.git")
-                .build(),
-        )
-        .unwrap();
-    let task = db
-        .create_chore(
-            CreateChoreInput::builder()
-                .product_id(product.id)
-                .name("Old sweepable data")
-                .autostart(false)
-                .build(),
-        )
-        .unwrap();
-    let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(task.id.clone()).build())
-        .unwrap();
-
-    // The CLI subprocess and the in-process engine share TMPDIR, so both
-    // accept a home under this root.
-    let homes_root = codex_homes_root();
-    std::fs::create_dir_all(&homes_root).unwrap();
-    let home = tempfile::tempdir_in(homes_root).unwrap();
-    std::fs::write(home.path().join("history.jsonl"), b"history").unwrap();
-    let state = CodexRuntimeState {
-        codex_home: home.path().to_path_buf(),
-        auth_source_path: state_root.join("auth.json"),
-        auth_fingerprint: "fingerprint".into(),
-        auth_policy: "SnapshotWithRefreshAdoption".into(),
-    }
-    .to_driver_runtime_state();
-    db.set_driver_runtime_state(&execution.id, Some(&state)).unwrap();
-
-    let attachment = db
-        .submit_work_attachment(SubmitAttachmentInput {
-            execution_id: &execution.id,
-            work_item_id: &task.id,
-            image: &IngestedImage {
-                content_digest: "expired_digest".into(),
-                media_type: AttachmentMediaType::Png,
-                pixel_width: 10,
-                pixel_height: 10,
-                size_bytes: 4,
-                source_name: "shot.png".into(),
-            },
-            caption: "",
-        })
-        .unwrap()
-        .unwrap()
-        .attachment;
-    AttachmentStore::under_state_root(state_root)
-        .write_blob("expired_digest", AttachmentMediaType::Png, b"data")
-        .unwrap();
-    let connection = db.connect().unwrap();
-    connection
-        .execute(
-            "UPDATE work_executions SET status = 'abandoned', created_at = '1', finished_at = '1', started_at = NULL WHERE id = ?1",
-            [&execution.id],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "UPDATE work_attachments SET created_at = '1' WHERE id = ?1",
-            [&attachment.id],
-        )
-        .unwrap();
-    home
-}
-
 async fn run_cli(frontend: &Path, args: &[&str], json: bool) -> std::process::Output {
     let mut all = vec!["--socket-path", frontend.to_str().unwrap()];
     if json {
@@ -1314,42 +1206,76 @@ async fn live_metrics_show_ignores_boss_db_path() {
 async fn prune_and_sweeps_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
-    seed_old_execution(&db, "prune");
-    let _codex_home = seed_sweepable_data(&db, dir.path());
     let engine = Engine::start(dir.path(), db).await;
     let root = dir.path().to_str().unwrap();
-    let home = _codex_home.path().to_str().unwrap();
-    let normalize = |out: &str| out.replace(root, "<state-root>").replace(home, "<codex-home>");
+    let normalize = |out: &str| out.replace(root, "<state-root>");
     let mut recorded = String::new();
 
-    let commands: &[&[&str]] = &[
-        &["executions", "prune", "--keep-per-work-item", "0", "--dry-run"],
-        &["attachments", "sweep", "--dry-run"],
-        &["codex-homes", "sweep", "--dry-run"],
-        &["grok-homes", "sweep", "--dry-run"],
-        &["agy-homes", "sweep", "--dry-run"],
+    let day = 24 * 60 * 60;
+    let cases: &[(&[&str], RetentionPassTarget, RetentionPassPolicy)] = &[
+        (
+            &["executions", "prune", "--keep-per-work-item", "0", "--dry-run"],
+            RetentionPassTarget::Executions,
+            RetentionPassPolicy {
+                max_age_secs: 14 * day,
+                max_total_bytes: 0,
+                keep_per_work_item: 0,
+            },
+        ),
+        (
+            &["attachments", "sweep", "--dry-run"],
+            RetentionPassTarget::Attachments,
+            RetentionPassPolicy {
+                max_age_secs: 90 * day,
+                max_total_bytes: 1024 * 1024 * 1024,
+                keep_per_work_item: 0,
+            },
+        ),
+        (
+            &["codex-homes", "sweep", "--dry-run"],
+            RetentionPassTarget::CodexHomes,
+            RetentionPassPolicy {
+                max_age_secs: 14 * day,
+                max_total_bytes: 500 * 1024 * 1024,
+                keep_per_work_item: 0,
+            },
+        ),
+        (
+            &["grok-homes", "sweep", "--dry-run"],
+            RetentionPassTarget::GrokHomes,
+            RetentionPassPolicy {
+                max_age_secs: 14 * day,
+                max_total_bytes: 500 * 1024 * 1024,
+                keep_per_work_item: 0,
+            },
+        ),
+        (
+            &["agy-homes", "sweep", "--dry-run"],
+            RetentionPassTarget::AgyHomes,
+            RetentionPassPolicy {
+                max_age_secs: 14 * day,
+                max_total_bytes: 500 * 1024 * 1024,
+                keep_per_work_item: 0,
+            },
+        ),
     ];
-    for command in commands {
+    for (command, expected_target, expected_policy) in cases {
         let before = engine.retention_calls.lock().unwrap().len();
-        let mut args = command.to_vec();
-        args.extend(["--state-root", dir.path().to_str().unwrap()]);
+        let mut args = (*command).to_vec();
+        args.extend(["--state-root", root]);
         let text = run_cli(&engine.frontend, &args, false).await;
         let json = run_cli(&engine.frontend, &args, true).await;
-        assert_eq!(engine.retention_calls.lock().unwrap().len(), before + 2);
-        append_recorded(&mut recorded, &command.join(" "), &text, &json, true, &normalize);
-        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-        let nonzero: &[&str] = match command[0] {
-            "executions" => &["deleted"],
-            "attachments" => &["scanned", "reclaimed_rows", "reclaimed_bytes"],
-            "codex-homes" => &["scanned", "deleted", "deleted_bytes"],
-            _ => &[],
-        };
-        for field in nonzero {
-            assert!(
-                report[field].as_u64().is_some_and(|count| count > 0),
-                "{command:?}: {field} must count the seeded data: {report}"
-            );
+        {
+            let calls = engine.retention_calls.lock().unwrap();
+            let new_calls = &calls[before..];
+            assert_eq!(new_calls.len(), 2, "{command:?}");
+            for (target, policy, dry_run) in new_calls {
+                assert_eq!(target, expected_target, "{command:?}");
+                assert_eq!(policy, &Some(*expected_policy), "{command:?}");
+                assert!(*dry_run, "{command:?}");
+            }
         }
+        append_recorded(&mut recorded, &command.join(" "), &text, &json, true, &normalize);
     }
     assert_snapshot(&recorded, include_str!("snapshots/retention.txt"), "retention");
     engine.stop().await;
@@ -1360,7 +1286,6 @@ async fn metrics_and_retention_commands_never_fall_back_when_the_api_is_missing(
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     seed_stored_metrics(&db);
-    seed_old_execution(&db, "missing-api");
     let frontend = dir.path().join("engine.sock");
     let frontend_task = bind_dummy_frontend(&frontend).await;
 

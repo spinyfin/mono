@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, RpcCallError};
-use boss_cost_report::outcomes::experiment_list_entry;
-use boss_feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
+use boss_feature_flags::{
+    EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, experiment_list_entry, list_experiments,
+};
 use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, rpc};
 use clap::Subcommand;
 use serde_json::json;

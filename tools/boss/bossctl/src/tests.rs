@@ -1159,7 +1159,7 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
 }
 #[test]
 fn retention_help_prints_the_shared_default_policies() {
-    use boss_engine_storage_values::retention_defaults as defaults;
+    use boss_protocol::retention_defaults as defaults;
 
     let execution_days = format!(
         "[default: {}]",

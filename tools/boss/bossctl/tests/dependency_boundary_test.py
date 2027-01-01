@@ -13,6 +13,13 @@ broken query.
 import pathlib
 import sys
 
+REQUIRED_POSITIVE_CONTROL_LABELS = {
+    "//tools/boss/engine/core:engine_lib",
+    "//tools/boss/engine/core:runtime",
+    "//tools/boss/engine/app:app",
+    "//tools/boss/engine/work-db:work-db",
+}
+
 
 def labels(path: str) -> set[str]:
     return {line.strip() for line in pathlib.Path(path).read_text().splitlines() if line.strip()}
@@ -37,11 +44,12 @@ def main() -> int:
         )
         return 1
 
-    if not positive_control:
+    missing_control = REQUIRED_POSITIVE_CONTROL_LABELS - positive_control
+    if missing_control:
         print(
-            "ERROR: the positive control is empty. The forbidden-dependency query no longer "
-            "finds the engine library it is supposed to detect, so the empty bossctl result "
-            "proves nothing. Fix the query rather than trusting it.",
+            "ERROR: the positive control did not match every forbidden target it is supposed "
+            "to detect: " + ", ".join(sorted(missing_control)) + ". The empty bossctl result "
+            "proves nothing until the shared filter matches all four again.",
             file=sys.stderr,
         )
         return 1

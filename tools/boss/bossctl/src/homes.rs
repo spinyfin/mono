@@ -20,11 +20,11 @@ pub enum HomesAction {
     Sweep {
         /// Only reclaim homes whose execution age anchor (`finished_at`,
         /// else `created_at`) is older than this many days.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_AGE_DAYS)]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::home::DEFAULT_MAX_AGE_DAYS)]
         older_than_days: u64,
         /// Total-bytes backstop across retained terminal homes: once
         /// exceeded, the oldest are reclaimed first regardless of age.
-        #[arg(long, default_value_t = boss_engine_storage_values::retention_defaults::home::DEFAULT_MAX_TOTAL_BYTES)]
+        #[arg(long, default_value_t = boss_protocol::retention_defaults::home::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
         /// Preview what would be deleted without deleting anything.
         #[arg(long)]

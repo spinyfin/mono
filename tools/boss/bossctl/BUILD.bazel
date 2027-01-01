@@ -50,17 +50,14 @@ rust_library(
     crate_name = "bossctl",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/cost-report",
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/pr-review",
-        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
         "//tools/boss/protocol",
@@ -99,17 +96,14 @@ rust_test(
     compile_data = ["tests/snapshots/work_executions.txt"],
     crate = ":bossctl_lib",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/cost-report",
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/pr-review",
-        "//tools/boss/engine/storage-values",
         "//tools/boss/engine/utils",
         "//tools/boss/engine/work-db",
         "//tools/boss/github",
@@ -161,11 +155,9 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
-        "//tools/boss/engine/attachments",
         "//tools/boss/engine/client-auth",
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
-        "//tools/boss/engine/driver",
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/work-db",
@@ -230,14 +222,12 @@ rust_test(
     ),
 )
 
-# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`
-# and `//tools/boss/engine/service-fixture-adapters:fixture_control_boundary_test`.
+# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`.
 filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
     visibility = [
         "//tools/boss/engine/core:__pkg__",
-        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
 )
 
@@ -246,21 +236,24 @@ filegroup(
 # bossctl talks to the engine through the typed client API. Keep engine_lib,
 # the engine runtime, engine/app, and the work database out of its production
 # closure so an engine change no longer rebuilds it and a command cannot grow
-# a direct engine/database path again.
+# a direct engine/database path again. Traverse only `deps` edges from the
+# binary so its intentional `data` edge to bossctl-offline stays out.
+_ENGINE_LINK_GUARD_FILTER = 'filter("^//tools/boss/engine/core:(engine_lib|engine_lib_test|runtime|runtime_test_support)$|^//tools/boss/engine/app:app$|^//tools/boss/engine/work-db:work-db$", %s)'
+
 genquery(
     name = "bossctl_engine_deps",
-    expression = 'filter("^//tools/boss/engine/core:(engine_lib|engine_lib_test|runtime|runtime_test_support)$|^//tools/boss/engine/app:app$|^//tools/boss/engine/work-db:work-db$", deps(//tools/boss/bossctl:bossctl_lib) + deps(//tools/boss/bossctl:bossctl, 1))',
+    expression = _ENGINE_LINK_GUARD_FILTER % 'deps(labels("deps", //tools/boss/bossctl:bossctl))',
     scope = [
         "//tools/boss/bossctl",
-        "//tools/boss/bossctl:bossctl_lib",
     ],
 )
 
-# Positive control: the same filter over the engine binary must find the
-# engine library, so an empty bossctl result cannot mean the query rotted.
+# Positive control: the same filter over the engine binary must find
+# engine_lib, runtime, engine/app and work-db, so an empty bossctl result
+# cannot mean the query rotted.
 genquery(
     name = "bossctl_engine_deps_positive_control",
-    expression = 'filter("^//tools/boss/engine/core:(engine_lib|runtime)$", deps(//tools/boss/engine/core:engine, 1))',
+    expression = _ENGINE_LINK_GUARD_FILTER % "deps(//tools/boss/engine/core:engine)",
     scope = ["//tools/boss/engine/core:engine"],
 )
 
