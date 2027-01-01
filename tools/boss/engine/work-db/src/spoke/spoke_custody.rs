@@ -110,14 +110,14 @@ sql_table_mapper! {
     const COLUMNS columns;
     fn map_custody -> SpokeCustody {
         execution_id,
-        assignment_generation: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        assignment_generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         resource, host_id, run_id, kind,
         state: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(CustodyState::parse(&row.get::<_, String>(index)?))),
         path,
-        materialized: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        materialized: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         total_bytes: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(index)?.map(|n| n as u64))),
         artifact_kind, expected_digest, metadata_json, caught_up: flag, reason,
-        source_sequence: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        source_sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         created_at_ms, updated_at_ms,
     }
 }

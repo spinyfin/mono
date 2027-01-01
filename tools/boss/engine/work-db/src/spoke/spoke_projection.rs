@@ -343,7 +343,7 @@ sql_table_mapper! {
 sql_table_mapper! {
     const SELECT_INGRESS_ROW from "spoke_ingress";
     fn map_ingress_row -> SpokeIngressRow {
-        sequence: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         frame,
         epoch: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u32)),
         features, observed_at_ms,
@@ -354,7 +354,7 @@ sql_table_mapper! {
     const SELECT_TURN_STATE from "spoke_turn_state";
     fn map_turn_state -> SpokeTurnState {
         execution_id,
-        assignment_generation: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        assignment_generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         parked: flag,
     }
 }
@@ -363,11 +363,11 @@ sql_table_mapper! {
     const SELECT_PANE_OBSERVATION from "spoke_pane_observations";
     fn map_pane_observation -> SpokePaneObservation {
         execution_id,
-        assignment_generation: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        assignment_generation: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         host_id, life, session, pane_id,
-        pid: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        pid: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         exit_code, boot_id,
-        source_sequence: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        source_sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         observed_at_ms,
     }
 }

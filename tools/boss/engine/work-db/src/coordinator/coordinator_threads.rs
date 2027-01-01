@@ -533,8 +533,7 @@ impl WorkDb {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut result = std::collections::HashMap::<String, Vec<String>>::new();
-        for row in rows {
-            let (turn, thread) = row;
+        for (turn, thread) in rows {
             result.entry(turn).or_default().push(thread);
         }
         Ok(result)

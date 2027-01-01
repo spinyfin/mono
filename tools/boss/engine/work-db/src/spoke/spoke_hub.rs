@@ -320,7 +320,7 @@ sql_table_mapper! {
 sql_table_mapper! {
     const SELECT_HOST_COMMAND from "host_commands";
     fn map_host_command -> StoredHostCommand {
-        sequence: (|row: &Row<'_>, index| Ok::<_, rusqlite::Error>(row.get::<_, i64>(index)? as u64)),
+        sequence: (|row: &Row<'_>, index| row.get::<_, i64>(index).map(|n| n as u64)),
         wire,
     }
 }

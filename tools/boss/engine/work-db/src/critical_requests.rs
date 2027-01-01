@@ -52,8 +52,7 @@ impl WorkDb {
                 ))
             },
         )?;
-        rows.into_iter().map(|row| {
-            let (id, items, ask, expires_at) = row;
+        rows.into_iter().map(|(id, items, ask, expires_at)| {
             Ok(serde_json::json!({"id": id, "items": serde_json::from_str::<serde_json::Value>(&items)?, "ask": ask, "expires_at": expires_at}))
         }).collect()
     }
