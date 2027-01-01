@@ -586,6 +586,13 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 }
                 server_state.broadcast_engine_health().await;
             }
+            if name == boss_feature_flags::OWNER_QUESTION_NEUTRAL_RUN_FLAG {
+                if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.broadcast_engine_health().await;
+            }
             if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
                 && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
             {
@@ -1001,6 +1008,13 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG {
                 if let Err(err) = server_state.work_db.set_post_start_streak_intentional_outcomes(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.broadcast_engine_health().await;
+            }
+            if name == boss_feature_flags::OWNER_QUESTION_NEUTRAL_RUN_FLAG {
+                if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
                     send_work_error(&sink, &request_id, &err);
                     return;
                 }

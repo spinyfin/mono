@@ -53,11 +53,36 @@ fn qualifying_post_start_where_sql(x: &str) -> String {
     )
 }
 
+/// Metadata key backing the `owner_question_neutral_run` kill switch.
+pub(crate) const OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY: &str = "owner_question_neutral_run";
+
+/// Whether runs ending on a worker-submitted owner question are treated as
+/// neutral (`terminal_cause = 'awaiting_owner_answer'`). Defaults to `true`.
+pub(crate) fn owner_question_neutral_run_enabled(conn: &Connection) -> Result<bool> {
+    let raw: String = conn.query_row(
+        "SELECT COALESCE((SELECT value FROM metadata WHERE key = ?1), 'true')",
+        [OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY],
+        |row| row.get(0),
+    )?;
+    Ok(raw != "false")
+}
+
+/// SQL predicate matching executions with no structured terminal cause, or with
+/// `awaiting_owner_answer` while the `owner_question_neutral_run` kill switch is off.
+/// `prefix` is either `""` (unqualified) or `"alias."` (e.g. `"x."`, `"we."`).
+pub(crate) fn unclassified_terminal_cause_sql(prefix: &str) -> String {
+    let awaiting = boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER;
+    format!(
+        "({prefix}terminal_cause IS NULL OR ({prefix}terminal_cause = '{awaiting}' AND COALESCE((SELECT value FROM metadata WHERE key = '{OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY}'), 'true') = 'false'))"
+    )
+}
+
 /// Engine-classified intentional outcomes are neutral, including completed holds.
 fn streak_participation_sql(x: &str) -> String {
+    let unclassified = unclassified_terminal_cause_sql(&format!("{x}."));
     format!(
         "COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR ({x}.terminal_cause IS NULL AND COALESCE({x}.run_done_outcome, '') <> 'waiting_prerequisites')"
+              OR ({unclassified} AND COALESCE({x}.run_done_outcome, '') <> 'waiting_prerequisites')"
     )
 }
 
@@ -95,6 +120,30 @@ impl WorkDb {
                 "INSERT INTO metadata(key, value) VALUES ('post_start_streak_intentional_outcomes', ?1)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [value],
+            )?;
+            schema::rebuild_intentional_outcomes(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mirror the `owner_question_neutral_run` kill switch and rebuild streak
+    /// membership only on a toggle.
+    pub fn set_owner_question_neutral_run(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: String = tx.query_row(
+            "SELECT COALESCE((SELECT value FROM metadata WHERE key = ?1), 'true')",
+            [OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY],
+            |row| row.get(0),
+        )?;
+        let value = if enabled { "true" } else { "false" };
+        if previous != value {
+            schema::preserve_reset_boundaries(&tx)?;
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY, value],
             )?;
             schema::rebuild_intentional_outcomes(&tx)?;
         }

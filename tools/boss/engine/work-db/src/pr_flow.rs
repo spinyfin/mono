@@ -1006,7 +1006,11 @@ impl WorkDb {
             );
         }
 
-        let raised_confirmation_question = if question.is_none() {
+        // Capture the caller-supplied question before merging any engine-raised
+        // finding-confirmation decision so crashed/bare-blocked runs never look
+        // like a worker-submitted owner question.
+        let worker_question = question;
+        let raised_confirmation_question = if worker_question.is_none() {
             super::finding_confirmation::raise_engine_decision_in_tx(
                 &tx,
                 execution_id,
@@ -1016,7 +1020,7 @@ impl WorkDb {
         } else {
             None
         };
-        let question = question.or(raised_confirmation_question.as_ref());
+        let question = worker_question.or(raised_confirmation_question.as_ref());
 
         let deliberately_blocked: bool = tx.query_row(
             "SELECT COALESCE(run_done_outcome = 'blocked', 0) FROM work_executions WHERE id = ?1",
@@ -1066,15 +1070,6 @@ impl WorkDb {
         } else {
             trimmed.to_owned()
         };
-        tx.execute(
-            "UPDATE work_executions
-             SET status = 'failed',
-                 finished_at = COALESCE(finished_at, ?2),
-                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
-             WHERE id = ?1",
-            params![execution_id, now, failure_error],
-        )?;
-
         // Terminal-failure takeover applies only to rows this path owns
         // (`active` / `todo`). Helper executions share the parent
         // `work_item_id`; stomping `in_review` or a domain-owned
@@ -1112,19 +1107,47 @@ impl WorkDb {
             crate::mappers::map_question,
         ).optional()?;
         // A run that ends because its worker asked the owner a question did not
-        // crash: record a structured cause so failure streaks, restart limits
-        // and progression strikes treat it as an intentional outcome, and show
-        // that it is waiting rather than failed.
-        // Auto-applied over-limit splits keep their own churn exemption, which
-        // re-counts the run when the prerequisite is dropped unfinished.
-        let awaiting_answer_text = (edge_answer.is_none() && auto_split.is_none())
-            .then_some(question)
+        // crash: record a structured cause so failure streaks, restart limits,
+        // Sol escalation and progression strikes treat it as an intentional
+        // outcome, and show that it is waiting rather than failed.
+        // - Only caller-supplied worker questions qualify (not engine-raised
+        //   finding-confirmation questions on crashed or bare-blocked runs).
+        // - Auto-applied over-limit splits keep their own churn exemption, which
+        //   re-counts the run when the prerequisite is dropped unfinished. A
+        //   split question that failed to auto-apply falls through to the owner
+        //   and therefore DOES get the cause and waiting text.
+        // - Gated by the `owner_question_neutral_run` kill switch.
+        let owner_question_neutral = crate::post_start_streak::owner_question_neutral_run_enabled(&tx)?;
+        let awaiting_answer_text = (owner_question_neutral && edge_answer.is_none() && !auto_applied)
+            .then_some(worker_question)
             .flatten()
             .map(|question| format!("Waiting for an answer: {}", question.text.trim()));
+        // Write `terminal_cause` in the same UPDATE as `status = 'failed'` so
+        // triggers (including `sol_failure_execution`) immediately see the
+        // structured cause.
         if let Some(text) = &awaiting_answer_text {
             tx.execute(
-                "UPDATE work_executions SET terminal_cause = ?2, last_error = ?3 WHERE id = ?1",
-                params![execution_id, boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER, text],
+                "UPDATE work_executions
+                 SET status = 'failed',
+                     finished_at = COALESCE(finished_at, ?2),
+                     terminal_cause = ?3,
+                     last_error = ?4
+                 WHERE id = ?1",
+                params![
+                    execution_id,
+                    now,
+                    boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER,
+                    text
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE work_executions
+                 SET status = 'failed',
+                     finished_at = COALESCE(finished_at, ?2),
+                     last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?3)
+                 WHERE id = ?1",
+                params![execution_id, now, failure_error],
             )?;
         }
         let failure_error = awaiting_answer_text.unwrap_or(failure_error);

@@ -503,6 +503,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
         },
         Migration {
+            id: "20261229_0635_sol_triggers_ignore_owner_question".into(),
+            legacy_version: None,
+            apply: driver_allocation::sol_selection::refresh_triggers,
+        },
+        Migration {
             id: recurring_read_indexes::PRODUCT_STATUS_INDEX_MIGRATION_ID.into(),
             apply: recurring_read_indexes::migrate_product_status_index,
         },
