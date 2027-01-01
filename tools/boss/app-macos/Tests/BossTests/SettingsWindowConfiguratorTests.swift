@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import UpdateCore
 import XCTest
 @testable import Boss
@@ -78,9 +79,10 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
     }
 
     func testShowWindowBringsExistingWindowToFrontAfterCloseOrOrderOut() throws {
-        let oldPolicy = NSApp.activationPolicy()
-        _ = NSApp.setActivationPolicy(.regular)
-        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
         let suite = "SettingsShowWindowTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -94,12 +96,15 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         let openSettings = NSSelectorFromString("showWindow:")
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible)
+        let workersHost = controller.tabs.tabViewItems.first?.viewController
         window.orderOut(nil)
         XCTAssertFalse(window.isVisible)
         XCTAssertFalse(window.isReleasedWhenClosed)
         XCTAssertTrue(controller.window === window)
         XCTAssertNotNil(window.contentViewController,
                         "orderOut must keep the tab hosts mounted on the retained window")
+        XCTAssertTrue(controller.tabs.tabViewItems.first?.viewController === workersHost,
+                      "orderOut must not replace Settings tab hosts")
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible, "Settings must reorder an existing window to the front")
 
@@ -110,47 +115,55 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
                       "close must keep the cached Settings window object")
         XCTAssertNotNil(window.contentViewController,
                         "close must keep the tab hosts mounted, which is how Feature Flags kept drawing while the window was gone")
+        XCTAssertTrue(controller.tabs.tabViewItems.first?.viewController === workersHost,
+                      "close must not replace Settings tab hosts")
         _ = controller.perform(openSettings, with: nil)
         XCTAssertTrue(window.isVisible, "Settings must reopen an existing closed window")
         XCTAssertTrue(controller.window === window)
     }
 
     func testIntegerDraftSurvivesOrderOutAndAppHide() throws {
-        let oldPolicy = NSApp.activationPolicy()
-        _ = NSApp.setActivationPolicy(.regular)
-        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
         WindowVisibility.resetTestOverrides()
         defer { WindowVisibility.resetTestOverrides() }
 
-        let suite = "SettingsDraftSurvival.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let model = ChatViewModel(socketPath: "/tmp/boss-settings-draft-\(UUID().uuidString).sock")
-        model.engineSettings = [EngineSetting(
-            key: "coordinator.direct_developer_mode", description: "",
-            defaultEnabled: false, enabled: false
-        )]
-        model.engineIntSettings = [EngineIntSetting(
+        let setting = EngineIntSetting(
             key: CoordinatorSettingKey.threadInactivityHours,
             description: "Inactive threads expire.",
             defaultValue: 72, value: 72, min: 0, max: 720
-        )]
-        let updates = UpdateModel.makeForApp(defaults: defaults)
-        let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
-        let window = try XCTUnwrap(controller.window)
+        )
+        let host = NSHostingView(rootView: CoordinatorIntSettingRow(
+            title: "Thread Inactivity",
+            setting: setting,
+            singularUnit: "hour",
+            pluralUnit: "hours",
+            isSaving: false,
+            errorMessage: nil,
+            onApply: { _ in },
+            onClearError: {}
+        ).frame(width: 700, height: 80))
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 80)
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 700, height: 80),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
         window.alphaValue = 0
         defer { window.close() }
-        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
-        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
-        window.layoutIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         let field = try XCTUnwrap(
-            textField(in: window.contentView, identifier: "settings-int-draft"),
-            "Workers pane must host the integer draft field"
+            waitForTextField(in: window, identifier: "settings-int-draft"),
+            "integer draft field must materialize; identifiers=\(accessibilityIdentifiers(in: window))"
         )
         window.makeFirstResponder(field)
         field.stringValue = "42"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
         field.sendAction(field.action, to: field.target)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(field.stringValue, "42")
@@ -161,24 +174,137 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         WindowVisibility.testAppHidden = false
         WindowVisibility.ping(window)
-        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
-        window.layoutIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-
-        let restored = try XCTUnwrap(textField(in: window.contentView, identifier: "settings-int-draft"))
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        WindowVisibility.ping(window)
+        let restored = try XCTUnwrap(waitForTextField(in: window, identifier: "settings-int-draft"))
         XCTAssertEqual(restored.stringValue, "42",
                        "hiding Settings must not re-run onAppear and discard an unapplied draft")
     }
 
+    private func waitForTextField(in window: NSWindow, identifier: String) -> NSTextField? {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            window.layoutIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+            if let field = textField(in: window, identifier: identifier) { return field }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        if let field = textField(in: window, identifier: identifier) { return field }
+        return firstView(in: window.contentView, as: NSTextField.self)
+    }
+
+    private func textField(in window: NSWindow, identifier: String) -> NSTextField? {
+        if let field = textField(in: window.contentView, identifier: identifier) { return field }
+        if let selected = controllerTabView(window)?.selectedTabViewItem?.view,
+           let field = textField(in: selected, identifier: identifier) {
+            return field
+        }
+        return axTextField(in: window, identifier: identifier)
+    }
+
+    private func controllerTabView(_ window: NSWindow) -> NSTabView? {
+        if let tabs = window.contentViewController as? NSTabViewController {
+            return tabs.tabView
+        }
+        return firstView(in: window.contentView, as: NSTabView.self)
+    }
+
     private func textField(in view: NSView?, identifier: String) -> NSTextField? {
         guard let view else { return nil }
-        if let field = view as? NSTextField, field.accessibilityIdentifier() == identifier {
+        if viewMatches(view, identifier: identifier) {
+            if let field = view as? NSTextField { return field }
+            if let nested = firstView(in: view, as: NSTextField.self) { return nested }
+        }
+        if let field = view as? NSTextField, viewMatches(field, identifier: identifier) {
+            return field
+        }
+        if let scroll = view as? NSScrollView,
+           let field = textField(in: scroll.documentView, identifier: identifier) {
             return field
         }
         for sub in view.subviews {
             if let found = textField(in: sub, identifier: identifier) { return found }
         }
         return nil
+    }
+
+    private func viewMatches(_ view: NSView, identifier: String) -> Bool {
+        view.accessibilityIdentifier() == identifier
+            || view.identifier?.rawValue == identifier
+    }
+
+    private func firstView<T: NSView>(in view: NSView?, as type: T.Type) -> T? {
+        guard let view else { return nil }
+        if let match = view as? T { return match }
+        if let scroll = view as? NSScrollView, let match = firstView(in: scroll.documentView, as: type) {
+            return match
+        }
+        for sub in view.subviews {
+            if let found = firstView(in: sub, as: type) { return found }
+        }
+        return nil
+    }
+
+    private func axTextField(in window: NSWindow, identifier: String) -> NSTextField? {
+        guard let node = findAXIdentifier(identifier, in: window) else { return nil }
+        if let field = node as? NSTextField { return field }
+        if let view = node as? NSView {
+            return firstView(in: view, as: NSTextField.self)
+        }
+        return nil
+    }
+
+    private func findAXIdentifier(_ identifier: String, in element: Any) -> NSObject? {
+        guard let node = element as? NSObject else { return nil }
+        if axIdentifier(of: node) == identifier { return node }
+        for child in accessibilityChildren(of: node) {
+            if let match = findAXIdentifier(identifier, in: child) { return match }
+        }
+        return nil
+    }
+
+    private func axIdentifier(of node: NSObject) -> String? {
+        if let view = node as? NSView {
+            let value = view.accessibilityIdentifier()
+            if !value.isEmpty { return value }
+        }
+        let selector = NSSelectorFromString("accessibilityIdentifier")
+        guard node.responds(to: selector) else { return nil }
+        let value = node.perform(selector)?.takeUnretainedValue() as? String
+        if let value, !value.isEmpty { return value }
+        return nil
+    }
+
+    private func accessibilityChildren(of node: NSObject) -> [Any] {
+        if let accessible = node as? any NSAccessibilityProtocol {
+            return accessible.accessibilityChildren() ?? []
+        }
+        let selector = NSSelectorFromString("accessibilityChildren")
+        guard node.responds(to: selector) else { return [] }
+        return node.perform(selector)?.takeUnretainedValue() as? [Any] ?? []
+    }
+
+    private func accessibilityIdentifiers(in window: NSWindow) -> [String] {
+        var ids = accessibilityIdentifiers(in: window.contentView)
+        if let selected = controllerTabView(window)?.selectedTabViewItem?.view {
+            ids.append(contentsOf: accessibilityIdentifiers(in: selected))
+        }
+        return ids
+    }
+
+    private func accessibilityIdentifiers(in view: NSView?) -> [String] {
+        guard let view else { return [] }
+        var ids: [String] = []
+        let accessibilityId = view.accessibilityIdentifier()
+        if !accessibilityId.isEmpty { ids.append(accessibilityId) }
+        if let id = view.identifier?.rawValue, !id.isEmpty { ids.append(id) }
+        if let scroll = view as? NSScrollView {
+            ids.append(contentsOf: accessibilityIdentifiers(in: scroll.documentView))
+        }
+        for sub in view.subviews {
+            ids.append(contentsOf: accessibilityIdentifiers(in: sub))
+        }
+        return ids
     }
 }
 

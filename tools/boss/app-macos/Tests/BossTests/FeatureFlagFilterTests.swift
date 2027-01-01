@@ -677,9 +677,10 @@ final class FeatureFlagFilterTests: XCTestCase {
 
     @MainActor
     func testFeatureFlagRowsDoNotEvaluateWhileWindowIsHidden() throws {
-        let oldPolicy = NSApp.activationPolicy()
-        _ = NSApp.setActivationPolicy(.regular)
-        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
         WindowVisibility.resetTestOverrides()
         defer { WindowVisibility.resetTestOverrides() }
 
@@ -699,6 +700,9 @@ final class FeatureFlagFilterTests: XCTestCase {
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
+        XCTAssertTrue(window.isVisible, "showWindow must order Settings on screen so the probe can hide later")
+        WindowVisibility.ping(window)
+        pumpRunLoop()
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
         XCTAssertEqual(FeatureFlagsPageDiagnostics.perRowClockInstalls, 0)
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
@@ -719,8 +723,9 @@ final class FeatureFlagFilterTests: XCTestCase {
             model.workErrorMessage = "hidden update"
         }
 
-        FeatureFlagsPageDiagnostics.reset()
         window.orderOut(nil)
+        XCTAssertFalse(window.isVisible)
+        settleHidden(window)
         mutateFlagsAndUnrelatedState()
         pumpRunLoop()
         XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
@@ -729,7 +734,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
 
         WindowVisibility.testAppHidden = true
-        WindowVisibility.ping(window)
+        settleHidden(window)
         mutateFlagsAndUnrelatedState()
         pumpRunLoop()
         XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
@@ -737,13 +742,14 @@ final class FeatureFlagFilterTests: XCTestCase {
 
         WindowVisibility.testAppHidden = false
         WindowVisibility.testOcclusionVisible = false
-        WindowVisibility.ping(window)
+        settleHidden(window)
         mutateFlagsAndUnrelatedState()
         pumpRunLoop()
         XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
                        "a fully covered Settings window must not evaluate flag rows")
 
         window.close()
+        settleHidden(window)
         mutateFlagsAndUnrelatedState()
         pumpRunLoop()
         XCTAssertEqual(FeatureFlagsPageDiagnostics.rowEvaluations, 0,
@@ -779,6 +785,16 @@ final class FeatureFlagFilterTests: XCTestCase {
         }
         XCTAssertEqual(FriendlyDate.formatterCreationCount, before,
                        "repeated formatting must reuse its DateFormatter instances")
+    }
+
+    @MainActor
+    private func settleHidden(_ window: NSWindow) {
+        WindowVisibility.ping(window)
+        pumpRunLoop()
+        // Drop any last layout pass that ran while the window was leaving
+        // the screen. The assertions cover work after it is already hidden.
+        FeatureFlagsPageDiagnostics.reset()
+        FeatureFlagDuration.resetTooltipCallCount()
     }
 
     @MainActor
