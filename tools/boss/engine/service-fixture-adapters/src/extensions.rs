@@ -35,9 +35,7 @@ pub trait WorkerPoolFixtureExt {
 }
 impl WorkerPoolFixtureExt for WorkerPool {
     async fn claim_working(&self, execution: &str, workspace: Option<&str>) -> Option<String> {
-        let worker = self.claim_worker(execution, workspace).await?;
-        self.mark_working(&worker).await;
-        Some(worker)
+        self.__fixture_claim_working(execution, workspace).await
     }
     async fn idle_count(&self) -> usize {
         self.__fixture_idle_count().await

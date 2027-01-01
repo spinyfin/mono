@@ -33,12 +33,6 @@ pub mod board_invalidation_metrics {
     pub fn pushes(registry: &Registry, source: &str, class: InvalidationClass) -> u64 {
         registry.counter_value(&push_counter(source, class)).unwrap_or(0)
     }
-    pub fn pushes_of_class(registry: &Registry, class: InvalidationClass) -> u64 {
-        [SOURCE_MUTATION, SOURCE_BATCH_MUTATION, SOURCE_EXECUTION]
-            .into_iter()
-            .map(|source| pushes(registry, source, class))
-            .sum()
-    }
     pub fn full_assemblies(registry: &Registry) -> u64 {
         registry.counter_value(FULL_ASSEMBLIES).unwrap_or(0)
     }
