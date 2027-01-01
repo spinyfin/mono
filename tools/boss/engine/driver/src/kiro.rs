@@ -207,27 +207,13 @@ impl KiroDriver {
     /// `--resume-id`, rerunning the full pre-brief integrity gate and confirming
     /// in-session effort when the model advertises a ladder.
     pub fn spawn_resume_invocation(&self, request: SpawnRequest<'_>, resume_session_id: &str) -> SpawnPlan {
-        self.spawn_resume_invocation_with_options(request, resume_session_id, crate::BoundaryControlOptions)
-    }
-
-    pub fn spawn_resume_invocation_with_options(
-        &self,
-        request: SpawnRequest<'_>,
-        resume_session_id: &str,
-        options: crate::BoundaryControlOptions,
-    ) -> SpawnPlan {
         if resume_session_id.trim().is_empty() {
             return refuse_kiro_plan(Vec::new(), "kiro resume refused: empty resume_session_id");
         }
-        self.build_spawn_plan(request, Some(resume_session_id), options)
+        self.build_spawn_plan(request, Some(resume_session_id))
     }
 
-    fn build_spawn_plan(
-        &self,
-        request: SpawnRequest<'_>,
-        resume_session_id: Option<&str>,
-        options: crate::BoundaryControlOptions,
-    ) -> SpawnPlan {
+    fn build_spawn_plan(&self, request: SpawnRequest<'_>, resume_session_id: Option<&str>) -> SpawnPlan {
         let Some(run_id) = request.run_id.filter(|id| !id.is_empty()) else {
             return refuse_kiro_plan(
                 Vec::new(),
@@ -391,21 +377,16 @@ impl KiroDriver {
             }
         }
 
-        let sealed = match integrity::seal_manifest_for_spawn(
-            &control_dir,
-            request.model,
-            request.effort,
-            resume_session_id,
-            options,
-        ) {
-            Ok(m) => m,
-            Err(err) => {
-                return refuse_kiro_plan(
-                    env,
-                    &format!("kiro spawn refused: pre-launch integrity verification failed: {err:#}"),
-                );
-            }
-        };
+        let sealed =
+            match integrity::seal_manifest_for_spawn(&control_dir, request.model, request.effort, resume_session_id) {
+                Ok(m) => m,
+                Err(err) => {
+                    return refuse_kiro_plan(
+                        env,
+                        &format!("kiro spawn refused: pre-launch integrity verification failed: {err:#}"),
+                    );
+                }
+            };
         if let Err(err) = integrity::verify_on_disk_scopes(&sealed) {
             return refuse_kiro_plan(
                 env,
@@ -438,8 +419,7 @@ impl KiroDriver {
         }
 
         if resume_session_id.is_some()
-            && let Err(error) =
-                turn_end_recovery::KiroControl::with_options(run_id.to_owned(), options).validate_resume()
+            && let Err(error) = turn_end_recovery::KiroControl::new(run_id.to_owned()).validate_resume()
         {
             return refuse_kiro_plan(env, &format!("kiro resume refused: {error:#}"));
         }
@@ -550,18 +530,13 @@ impl AgentDriver for KiroDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
-        self.spawn_invocation_with_options(request, &crate::LaunchOptions::default())
-    }
-
-    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &crate::LaunchOptions) -> SpawnPlan {
-        let options = options.boundary_control.unwrap_or_default();
         let bound = request
             .run_id
             .map(|run_id| progress::KiroBinding(run_id.to_owned()).bound())
             .transpose();
         match bound {
-            Ok(Some(Some((bound, _)))) => self.build_spawn_plan(request, Some(&bound.session_id), options),
-            Ok(_) => self.build_spawn_plan(request, None, options),
+            Ok(Some(Some((bound, _)))) => self.build_spawn_plan(request, Some(&bound.session_id)),
+            Ok(_) => self.build_spawn_plan(request, None),
             Err(error) => refuse_kiro_plan(Vec::new(), &format!("kiro resume binding invalid: {error:#}")),
         }
     }
@@ -692,15 +667,7 @@ impl AgentDriver for KiroDriver {
     }
 
     fn boundary_control(&self, run_id: &str) -> Option<Box<dyn crate::BoundaryControl>> {
-        self.boundary_control_with_options(run_id, crate::BoundaryControlOptions)
-    }
-
-    fn boundary_control_with_options(
-        &self,
-        run_id: &str,
-        options: crate::BoundaryControlOptions,
-    ) -> Option<Box<dyn crate::BoundaryControl>> {
-        Some(Box::new(turn_end_recovery::KiroControl::with_options(run_id, options)))
+        Some(Box::new(turn_end_recovery::KiroControl::new(run_id)))
     }
 
     fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::{approval_watch, home, native_records, pending_input, progress::KiroBinding};
-use crate::{BoundaryControl, BoundaryControlOptions, InterruptGesture, InterruptPlan, TurnEndEvidence};
+use crate::{BoundaryControl, InterruptGesture, InterruptPlan, TurnEndEvidence};
 use anyhow::ensure;
 
 pub(super) const PLAN: InterruptPlan = InterruptPlan {
@@ -34,10 +34,6 @@ pub(super) struct KiroControl {
 impl KiroControl {
     pub fn new(run: impl Into<String>) -> Self {
         Self { run: run.into() }
-    }
-
-    pub fn with_options(run: impl Into<String>, _options: BoundaryControlOptions) -> Self {
-        Self::new(run)
     }
 
     fn binding(&self) -> KiroBinding {
@@ -300,13 +296,13 @@ impl BoundaryControl for KiroControl {
                 "Kiro input requires a recorded boundary and no pending admission"
             );
             self.binding().verify_boundary()?;
-            pending_input::reserve_with_composer(state, text, true);
+            pending_input::reserve_with_composer(state, text);
             Ok(())
         })
     }
 
     fn revoke_input(&self, text: &str) -> anyhow::Result<()> {
-        let expected = pending_input::prompt_digest_with_composer(text, true);
+        let expected = pending_input::prompt_digest_with_composer(text);
         pending_input::update(&home::control_dir_for_run(&self.run)?, |state| {
             if state.permitted.as_deref() == Some(expected.as_str()) {
                 state.permitted = None;
@@ -426,7 +422,7 @@ impl BoundaryControl for KiroControl {
                 // Enough to explain any mismatch between the hook's admission
                 // count and the native turns without reading the transcript.
                 Ok(format!(
-                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; consumed admissions: {}; recorded admission offsets: {}; admitted native turns: {}; {}; pending user record: {}; transcript complete: {}; turn attribution: {}; probe delivery: {}",
+                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; consumed admissions: {}; recorded admission offsets: {}; admitted native turns: {}; {}; pending user record: {}; transcript complete: {}",
                     records.ledger.active,
                     turns,
                     records.ledger.ended.len(),
@@ -437,8 +433,6 @@ impl BoundaryControl for KiroControl {
                     records.admission.detail(),
                     records.pending_user,
                     complete,
-                    "on",
-                    "on",
                 ))
             })
         })

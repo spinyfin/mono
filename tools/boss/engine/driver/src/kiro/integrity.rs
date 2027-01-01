@@ -399,8 +399,6 @@ pub struct KiroIntegrityArtifactsInput<'a> {
     pub expected_effort: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
     pub workspace_agents_identity: Option<super::workspace::WorkspaceDirectories>,
-    #[builder(default)]
-    pub boundary_control: crate::BoundaryControlOptions,
 }
 
 pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> anyhow::Result<KiroIntegrityManifest> {
@@ -450,7 +448,7 @@ pub fn write_integrity_artifacts(input: &KiroIntegrityArtifactsInput<'_>) -> any
     };
 
     let baseline = if let Some(resume_id) = input.resume_session_id {
-        session_turn_baseline(input.kiro_home, input.control_dir, resume_id, input.boundary_control)?
+        session_turn_baseline(input.kiro_home, input.control_dir, resume_id)?
     } else {
         SessionTurnBaseline::default()
     };
@@ -506,7 +504,6 @@ pub fn seal_manifest_for_spawn(
     expected_model: &str,
     expected_effort: Option<&str>,
     resume_session_id: Option<&str>,
-    options: crate::BoundaryControlOptions,
 ) -> anyhow::Result<KiroIntegrityManifest> {
     let manifest_path = control_dir.join(INTEGRITY_MANIFEST_FILENAME);
     let mut manifest = read_manifest(&manifest_path)?;
@@ -516,7 +513,7 @@ pub fn seal_manifest_for_spawn(
     manifest.expected_effort = expected_effort.map(str::to_owned);
     manifest.resume_session_id = resume_session_id.map(str::to_owned);
     let baseline = if let Some(resume_id) = resume_session_id {
-        session_turn_baseline(&manifest.kiro_home, control_dir, resume_id, options)?
+        session_turn_baseline(&manifest.kiro_home, control_dir, resume_id)?
     } else {
         SessionTurnBaseline::default()
     };
@@ -617,7 +614,6 @@ fn session_turn_baseline(
     kiro_home: &Path,
     control_dir: &Path,
     session_id: &str,
-    _options: crate::BoundaryControlOptions,
 ) -> anyhow::Result<SessionTurnBaseline> {
     let Ok(sessions_dir) = fs::read_dir(kiro_home.join("sessions")) else {
         return Ok(SessionTurnBaseline::default());

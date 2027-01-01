@@ -1,11 +1,5 @@
 //! Native prompt admission, interruption and explicit deadline checks.
 
-/// Engine runtime switches for a driver's boundary control.
-///
-/// Native turn attribution and probe delivery are always on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BoundaryControlOptions;
-
 /// Additional native evidence required before a persistent terminal accepts input.
 /// This is a control contract, not an activity reducer. Engines retain prompts in
 /// their existing queue and use the ordinary progress stream for live activity.

@@ -132,6 +132,11 @@ async fn throttled_turn_placeholder_prompt_no_longer_wedges_input_after_acknowle
     let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
     assert!(control.input_ready().unwrap());
     control.prepare_throttled_turn_retry().unwrap();
+    assert!(
+        !super::super::native_records::orphaned_prompt_acks(&fx.run)
+            .unwrap()
+            .is_empty()
+    );
     fx.append(&json!({"id":"real", "payload":{"type":"user", "content":[{"type":"text","text":"continue"}]}}));
     assert!(!control.input_ready().unwrap());
     assert!(control.prepare_throttled_turn_retry().is_err());
@@ -190,8 +195,18 @@ async fn interrupt_acknowledges_only_unadmitted_empty_error_residue() {
     // Native attribution treats the empty trailing user record as non-pending,
     // so the fence is already open. Interrupt still acknowledges that residue.
     assert!(control.input_ready().unwrap());
+    assert!(
+        super::super::native_records::orphaned_prompt_acks(&fx.run)
+            .unwrap()
+            .is_empty()
+    );
     control.begin_interrupt().unwrap();
     assert!(control.interrupt_settled().unwrap());
+    assert!(
+        !super::super::native_records::orphaned_prompt_acks(&fx.run)
+            .unwrap()
+            .is_empty()
+    );
     control.finish_interrupt().unwrap();
     super::super::native_records::forget(&fx.run);
     assert!(control.input_ready().unwrap());

@@ -1546,7 +1546,6 @@ impl PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions);
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {
                 model: &spawn_config.model,

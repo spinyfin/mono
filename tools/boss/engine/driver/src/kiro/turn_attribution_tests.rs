@@ -326,7 +326,7 @@ async fn real_hook_offsets_settle_when_native_hook_record_is_omitted_and_still_h
 
     // Turn 1: authorized initial brief.
     pending_input::update(&fx.control, |state| {
-        state.permitted = Some(pending_input::prompt_digest_with_composer("initial brief", true));
+        state.permitted = Some(pending_input::prompt_digest_with_composer("initial brief"));
         Ok(())
     })
     .unwrap();

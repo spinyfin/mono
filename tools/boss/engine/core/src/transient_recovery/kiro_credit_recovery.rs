@@ -155,7 +155,6 @@ pub(super) async fn recover(
     let network = crate::driver::kiro::error_turn::network_failure(&inspection.lines);
     let display = inspection.lines.iter().rev().find(|line| line["key"] == "displayError");
     let decision = serde_json::json!({
-        "verified_resume": true,
         "transcript_available": !inspection.lines.is_empty(),
         "error_type": display.map(|line| &line["value"]["errorType"]),
         "retry_error_type": display.map(|line| &line["value"]["retryErrorType"]),
