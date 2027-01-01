@@ -82,7 +82,7 @@ async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEv
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.to_owned(),
             design_plan_consent: None,

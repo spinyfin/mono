@@ -45,7 +45,7 @@ fn caller_instance_id_or_main(state: &ServerState, peer_pid: Option<libc::pid_t>
         .unwrap_or_else(|| boss_work_db::MAIN_COORDINATOR_INSTANCE_ID.to_owned())
 }
 
-pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: boss_protocol::rpc::GetCoordinatorHandoff) {
     let Dispatch {
         work_db,
         server_state,
@@ -54,9 +54,7 @@ pub(super) async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendR
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetCoordinatorHandoff { redeliver } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetCoordinatorHandoff { redeliver } = req;
     let peer_class = server_state.classify_peer(peer_pid);
     if peer_class.is_agent() {
         let expected = work_db.coordinator_handoff_authorization().ok().flatten();
@@ -304,7 +302,10 @@ pub fn authorization_prompt(
     )
 }
 
-pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_verify_coordinator_reset_request(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::VerifyCoordinatorResetRequest,
+) {
     let Dispatch {
         server_state,
         sink,
@@ -312,13 +313,10 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::VerifyCoordinatorResetRequest {
+    let boss_protocol::rpc::VerifyCoordinatorResetRequest {
         request_id: pending_id,
         authorization,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let peer_class = server_state.classify_peer(peer_pid);
     if peer_class.is_agent() || peer_class == PeerClass::BackgroundCoordinator {
         let expected = server_state.work_db.coordinator_handoff_authorization().ok().flatten();
@@ -749,7 +747,7 @@ pub(super) async fn deliver_authorization_for_instance(
     }
 }
 
-pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: boss_protocol::rpc::SetCoordinatorHandoff) {
     let Dispatch {
         work_db,
         server_state,
@@ -758,15 +756,12 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SetCoordinatorHandoff {
+    let boss_protocol::rpc::SetCoordinatorHandoff {
         body,
         authorization,
         expected_write_id,
         mutation,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let caller_instance_id = server_state.coordinator_instance_for_pid(peer_pid);
     let instance_id = caller_instance_id
         .as_deref()

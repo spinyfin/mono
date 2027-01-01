@@ -278,7 +278,7 @@ impl TestServer {
 /// Fixture-only forwarder of the production `handle_coordinator_chat` operation. Shipped binaries
 /// must not call this.
 pub async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_chat::handle_coordinator_chat(ctx, req).await;
+    crate::app::coordinator_chat::handle_coordinator_chat(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `forward_chat_service_events` operation. Shipped
@@ -295,31 +295,47 @@ pub async fn forward_chat_service_events(
 /// Fixture-only forwarder of the production `handle_subscribe` operation. Shipped binaries must not
 /// call this.
 pub async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::subscriptions::handle_subscribe(ctx, req).await;
+    crate::app::subscriptions::handle_subscribe(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `handle_list_coordinator_guidance` operation. Shipped
 /// binaries must not call this.
 pub async fn handle_list_coordinator_guidance(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_guidance::handle_list_coordinator_guidance(ctx, req).await;
+    crate::app::coordinator_guidance::handle_list_coordinator_guidance(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `handle_get_coordinator_handoff` operation. Shipped
 /// binaries must not call this.
 pub async fn handle_get_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_handoff::handle_get_coordinator_handoff(ctx, req).await;
+    crate::app::coordinator_handoff::handle_get_coordinator_handoff(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `handle_set_coordinator_handoff` operation. Shipped
 /// binaries must not call this.
 pub async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_handoff::handle_set_coordinator_handoff(ctx, req).await;
+    crate::app::coordinator_handoff::handle_set_coordinator_handoff(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `handle_verify_coordinator_reset_request` operation.
 /// Shipped binaries must not call this.
 pub async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_handoff::handle_verify_coordinator_reset_request(ctx, req).await;
+    crate::app::coordinator_handoff::handle_verify_coordinator_reset_request(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `deliver_authorization` operation. Shipped binaries
@@ -334,13 +350,13 @@ pub async fn deliver_authorization(
 /// Fixture-only forwarder of the production `handle_recreate_coordinator` operation. Shipped
 /// binaries must not call this.
 pub async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::sessions::handle_recreate_coordinator(ctx, req).await;
+    crate::app::sessions::handle_recreate_coordinator(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `handle_register_app_session` operation. Shipped
 /// binaries must not call this.
 pub async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::sessions::handle_register_app_session(ctx, req).await;
+    crate::app::sessions::handle_register_app_session(ctx, req.try_into().expect("matching typed request")).await;
 }
 
 /// Fixture-only forwarder of the production `attach_coordinator_to_registered_app` operation.
@@ -379,13 +395,21 @@ pub async fn handle_set_setting(ctx: Dispatch, req: FrontendRequest) {
 /// Fixture-only forwarder of the production `handle_get_coordinator_conversation` operation.
 /// Shipped binaries must not call this.
 pub async fn handle_get_coordinator_conversation(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_conversation::handle_get_coordinator_conversation(ctx, req).await;
+    crate::app::coordinator_conversation::handle_get_coordinator_conversation(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `handle_report_coordinator_draft_state` operation.
 /// Shipped binaries must not call this.
 pub async fn handle_report_coordinator_draft_state(ctx: Dispatch, req: FrontendRequest) {
-    crate::app::coordinator_auto_upgrade::handle_report_coordinator_draft_state(ctx, req).await;
+    crate::app::coordinator_auto_upgrade::handle_report_coordinator_draft_state(
+        ctx,
+        req.try_into().expect("matching typed request"),
+    )
+    .await;
 }
 
 /// Fixture-only forwarder of the production `handle_read_ci_job_log` operation. Shipped binaries

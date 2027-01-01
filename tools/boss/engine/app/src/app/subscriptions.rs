@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_subscribe(ctx: Dispatch, req: boss_protocol::rpc::Subscribe) {
     let Dispatch {
         server_state,
         sink,
@@ -15,9 +15,7 @@ pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::Subscribe { topics } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::Subscribe { topics } = req;
     // Conversation topics are app-only, independent of worker RPC tiering.
     // The broker trims topic names, so compare the trimmed name.
     let conversation = topics.iter().map(|topic| topic.trim()).find(|topic| {
@@ -65,7 +63,7 @@ pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_unsubscribe(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_unsubscribe(ctx: Dispatch, req: boss_protocol::rpc::Unsubscribe) {
     let Dispatch {
         server_state,
         sink,
@@ -73,9 +71,7 @@ pub(super) async fn handle_unsubscribe(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::Unsubscribe { topics } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::Unsubscribe { topics } = req;
     {
         let topics = server_state.topic_broker.unsubscribe(&session_id, &topics).await;
         if topics

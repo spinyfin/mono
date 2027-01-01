@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub(super) async fn handle_focus_worker_pane(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_focus_worker_pane(ctx: Dispatch, req: boss_protocol::rpc::FocusWorkerPane) {
     let Dispatch {
         server_state,
         sink,
@@ -15,9 +15,7 @@ pub(super) async fn handle_focus_worker_pane(ctx: Dispatch, req: FrontendRequest
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::FocusWorkerPane { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::FocusWorkerPane { run_id } = req;
     {
         // `bossctl agents focus` is a coordinator verb that
         // raises a sibling worker pane to the front. The
@@ -70,13 +68,11 @@ pub(super) async fn handle_focus_worker_pane(ctx: Dispatch, req: FrontendRequest
 /// request itself, or as `viewer_attach_error` on the live-state topic.
 /// Only the app (or Boss) may ask — a worker must not be able to drive
 /// surface allocation for another worker's pane.
-pub(super) async fn handle_request_worker_pane_attach(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_request_worker_pane_attach(ctx: Dispatch, req: boss_protocol::rpc::RequestWorkerPaneAttach) {
     let Dispatch {
         server_state, peer_pid, ..
     } = ctx;
-    let FrontendRequest::RequestWorkerPaneAttach { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RequestWorkerPaneAttach { run_id } = req;
     if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
         tracing::warn!(
             peer_pid = ?peer_pid,
@@ -91,7 +87,7 @@ pub(super) async fn handle_request_worker_pane_attach(ctx: Dispatch, req: Fronte
     });
 }
 
-pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: boss_protocol::rpc::SendInputToWorker) {
     let Dispatch {
         server_state,
         sink,
@@ -99,9 +95,7 @@ pub(super) async fn handle_send_input_to_worker(ctx: Dispatch, req: FrontendRequ
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::SendInputToWorker { run_id, text } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::SendInputToWorker { run_id, text } = req;
     {
         // `bossctl agents send` writes user-typed input into a
         // sibling worker pane. Same authority story as
@@ -182,7 +176,7 @@ fn delivery_state_reached_or_queued(state: boss_protocol::ProbeDeliveryState) ->
     }
 }
 
-pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: boss_protocol::rpc::InterruptWorkerPane) {
     let Dispatch {
         server_state,
         sink,
@@ -190,9 +184,7 @@ pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: FrontendReq
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::InterruptWorkerPane { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::InterruptWorkerPane { run_id } = req;
     {
         // `bossctl agents interrupt` mirrors the keyboard Esc
         // a human would press inside the worker pane. Same
@@ -244,16 +236,14 @@ pub(super) async fn handle_interrupt_worker_pane(ctx: Dispatch, req: FrontendReq
 
 /// Use the same process corroboration, wait reducer and hang classifier as
 /// automatic refreshes. A click is never itself evidence of recovery.
-pub(super) async fn handle_recheck_worker_liveness(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_recheck_worker_liveness(ctx: Dispatch, req: boss_protocol::rpc::RecheckWorkerLiveness) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecheckWorkerLiveness { run_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RecheckWorkerLiveness { run_id } = req;
     server_state.worker_can_refresh(&run_id).await;
     let changed = match server_state.refresh_worker_liveness().await {
         Ok(changed) => changed,
@@ -274,31 +264,25 @@ pub(super) async fn handle_recheck_worker_liveness(ctx: Dispatch, req: FrontendR
     }
 }
 
-pub(super) async fn handle_list_worker_live_states(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_worker_live_states(ctx: Dispatch, _req: boss_protocol::rpc::ListWorkerLiveStates) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListWorkerLiveStates = req else {
-        unreachable!()
-    };
     {
         send_response(&sink, &request_id, server_state.live_worker_board_snapshot());
     }
 }
 
-pub(super) async fn handle_list_tmux_worker_statuses(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_tmux_worker_statuses(ctx: Dispatch, _req: boss_protocol::rpc::ListTmuxWorkerStatuses) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListTmuxWorkerStatuses = req else {
-        unreachable!()
-    };
     {
         let statuses = server_state.tmux_worker_statuses().await;
         send_response(&sink, &request_id, FrontendEvent::TmuxWorkerStatusesList { statuses });
@@ -447,7 +431,7 @@ fn probe_unavailable_status(execution_id: String, session_name: Option<String>) 
     )
 }
 
-pub(super) async fn handle_retire_pane(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_retire_pane(ctx: Dispatch, req: boss_protocol::rpc::RetirePane) {
     let Dispatch {
         server_state,
         sink,
@@ -455,9 +439,7 @@ pub(super) async fn handle_retire_pane(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::RetirePane { slot_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RetirePane { slot_id } = req;
     {
         // Break-glass admin action, same tier as `reap`: it must not be
         // reachable from inside a worker pane subtree — a worker
@@ -496,7 +478,7 @@ pub(super) async fn handle_retire_pane(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_open_document(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_open_document(ctx: Dispatch, req: boss_protocol::rpc::OpenDocument) {
     let Dispatch {
         server_state,
         sink,
@@ -504,9 +486,7 @@ pub(super) async fn handle_open_document(ctx: Dispatch, req: FrontendRequest) {
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::OpenDocument { path } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::OpenDocument { path } = req;
     {
         // `bossctl open` displays a document in the app, same authority
         // tier as `reveal` / `focus_worker_pane` (both are also
@@ -545,16 +525,13 @@ pub(super) async fn handle_open_document(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_hosted_pane_statuses(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_hosted_pane_statuses(ctx: Dispatch, _req: boss_protocol::rpc::ListHostedPaneStatuses) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListHostedPaneStatuses = req else {
-        unreachable!()
-    };
     {
         match server_state.list_hosted_pane_statuses().await {
             Ok(panes) => {

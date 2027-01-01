@@ -22,7 +22,7 @@ pub(super) const MAX_CONCURRENT_FETCHES: usize = 4;
 /// admission's rejections: this cap is not part of that gate.
 pub(super) const FETCH_LIMIT: &str = "engine busy, retry: coordinator guidance fetch limit reached";
 
-pub(super) async fn handle_list_coordinator_guidance(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_coordinator_guidance(ctx: Dispatch, req: boss_protocol::rpc::ListCoordinatorGuidance) {
     let Dispatch {
         server_state,
         work_db,
@@ -30,9 +30,7 @@ pub(super) async fn handle_list_coordinator_guidance(ctx: Dispatch, req: Fronten
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListCoordinatorGuidance { product_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ListCoordinatorGuidance { product_id } = req;
 
     let products = match product_id {
         Some(product_id) => match work_db.get_product(&product_id) {

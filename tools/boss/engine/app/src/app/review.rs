@@ -164,7 +164,7 @@ pub(super) struct MergeExecutionInput {
 /// standing request is separate (`merge_intent::review_section_allows_settle`)
 /// and still holds the merge until the current head's AI review clears.
 /// Keep this distinction documented in `tools/boss/docs/merge-intent.md`.
-pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: boss_protocol::rpc::MergeWhenReady) {
     let Dispatch {
         server_state,
         work_db,
@@ -175,14 +175,11 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         session_id,
         ..
     } = ctx;
-    let FrontendRequest::MergeWhenReady {
+    let boss_protocol::rpc::MergeWhenReady {
         work_item_id,
         confirmed_revisions,
         design_plan_consent,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let basis = resolve_write_basis(
         &server_state,
         peer_pid,
@@ -2604,7 +2601,7 @@ pub(super) fn refuse_merge_when_ready_typed(
     );
 }
 
-pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: boss_protocol::rpc::OpenReviewTerminal) {
     let Dispatch {
         server_state,
         work_db,
@@ -2612,9 +2609,7 @@ pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::OpenReviewTerminal { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::OpenReviewTerminal { work_item_id } = req;
     let progress = TerminalPreparation::new(sink.clone(), request_id.clone(), work_item_id.clone());
     let details = progress
         .run("Finding PR workspace details", async {
@@ -2672,7 +2667,10 @@ pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequ
 /// own pane is already using. Sending back the path is enough; there is
 /// no matching release handler because the lease belongs to the worker,
 /// not to this terminal window.
-pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_open_live_workspace_terminal(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::OpenLiveWorkspaceTerminal,
+) {
     let Dispatch {
         server_state,
         work_db,
@@ -2680,9 +2678,7 @@ pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: Fron
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::OpenLiveWorkspaceTerminal { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::OpenLiveWorkspaceTerminal { work_item_id } = req;
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -2736,11 +2732,9 @@ pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: Fron
     );
 }
 
-pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: boss_protocol::rpc::ReleaseReviewTerminal) {
     let Dispatch { server_state, .. } = ctx;
-    let FrontendRequest::ReleaseReviewTerminal { lease_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ReleaseReviewTerminal { lease_id } = req;
     {
         let cube_client = server_state.cube_client.clone();
         boss_task_scope::spawn(async move {

@@ -98,7 +98,7 @@ async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserve
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
             design_plan_consent: None,
@@ -495,7 +495,7 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
             design_plan_consent: None,

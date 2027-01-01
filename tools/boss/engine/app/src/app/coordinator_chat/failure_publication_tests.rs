@@ -103,7 +103,7 @@ async fn recorded_chat_failure_publishes_failed_state_on_topic_and_surfaces_in_n
 
     handle_subscribe(
         dispatch(&server_state, &app_sink, "session-app"),
-        FrontendRequest::Subscribe {
+        boss_protocol::rpc::Subscribe {
             topics: vec![TOPIC_COORDINATOR_CHAT.to_owned()],
         },
     )
@@ -144,7 +144,7 @@ async fn recorded_chat_failure_publishes_failed_state_on_topic_and_surfaces_in_n
     let rpc_sink = make_session_sink();
     handle_coordinator_chat(
         dispatch(&server_state, &rpc_sink, "session-app"),
-        FrontendRequest::CoordinatorChat {
+        boss_protocol::rpc::CoordinatorChat {
             operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
         },
     )
@@ -173,7 +173,7 @@ async fn operator_confirmed_replacement_does_not_publish_failed() {
         .await;
     handle_subscribe(
         dispatch(&server_state, &app_sink, "session-app"),
-        FrontendRequest::Subscribe {
+        boss_protocol::rpc::Subscribe {
             topics: vec![TOPIC_COORDINATOR_CHAT.to_owned()],
         },
     )
@@ -266,7 +266,7 @@ async fn operator_confirmed_replacement_does_not_publish_failed() {
     let rpc_sink = make_session_sink();
     handle_coordinator_chat(
         dispatch(&server_state, &rpc_sink, "session-app"),
-        FrontendRequest::CoordinatorChat {
+        boss_protocol::rpc::CoordinatorChat {
             operation: CoordinatorChatOperation::Fetch { after_seq: 0 },
         },
     )
@@ -296,7 +296,7 @@ async fn login_required_replacement_keeps_unauthenticated_auth_state() {
         .await;
     handle_subscribe(
         dispatch(&server_state, &app_sink, "session-app"),
-        FrontendRequest::Subscribe {
+        boss_protocol::rpc::Subscribe {
             topics: vec![TOPIC_COORDINATOR_CHAT.to_owned()],
         },
     )
@@ -369,7 +369,7 @@ async fn send_handoff_write(
     let sink = make_session_sink();
     super::super::coordinator_handoff::handle_set_coordinator_handoff(
         handoff_dispatch(state, &sink, peer_pid),
-        FrontendRequest::SetCoordinatorHandoff {
+        boss_protocol::rpc::SetCoordinatorHandoff {
             body: body.to_owned(),
             authorization: authorization.to_owned(),
             expected_write_id,
@@ -961,7 +961,7 @@ async fn verify_authorization(state: &Arc<ServerState>, peer_pid: libc::pid_t, i
     let sink = make_session_sink();
     super::super::coordinator_handoff::handle_verify_coordinator_reset_request(
         handoff_dispatch(state, &sink, peer_pid),
-        FrontendRequest::VerifyCoordinatorResetRequest {
+        boss_protocol::rpc::VerifyCoordinatorResetRequest {
             request_id: id.to_owned(),
             authorization: true,
         },

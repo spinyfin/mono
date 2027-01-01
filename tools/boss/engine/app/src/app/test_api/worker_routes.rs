@@ -252,7 +252,7 @@ pub mod panes {
     /// Fixture-only forwarder of the production `handle_request_worker_pane_attach` operation.
     /// Shipped binaries must not call this.
     pub async fn handle_request_worker_pane_attach(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::panes::handle_request_worker_pane_attach(ctx, req).await
+        crate::app::panes::handle_request_worker_pane_attach(ctx, req.try_into().expect("matching typed request")).await
     }
 }
 
@@ -262,19 +262,19 @@ pub mod executions {
     /// Fixture-only forwarder of the production `handle_probe_run` operation. Shipped binaries must
     /// not call this.
     pub async fn handle_probe_run(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_probe_run(ctx, req).await
+        crate::app::executions::handle_probe_run(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `handle_probe_status` operation. Shipped binaries
     /// must not call this.
     pub async fn handle_probe_status(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_probe_status(ctx, req).await
+        crate::app::executions::handle_probe_status(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `handle_reap_run` operation. Shipped binaries must
     /// not call this.
     pub async fn handle_reap_run(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_reap_run(ctx, req).await
+        crate::app::executions::handle_reap_run(ctx, req.try_into().expect("matching typed request")).await
     }
 }
 

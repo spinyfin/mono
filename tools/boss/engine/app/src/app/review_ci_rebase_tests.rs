@@ -453,8 +453,8 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
-fn merge_when_ready_request(work_item_id: impl Into<String>) -> FrontendRequest {
-    FrontendRequest::MergeWhenReady {
+fn merge_when_ready_request(work_item_id: impl Into<String>) -> boss_protocol::rpc::MergeWhenReady {
+    boss_protocol::rpc::MergeWhenReady {
         work_item_id: work_item_id.into(),
         confirmed_revisions: vec![],
         design_plan_consent: None,

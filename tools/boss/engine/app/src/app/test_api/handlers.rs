@@ -1,33 +1,10 @@
 //! Production request-handler and helper wrappers for independent app suites.
 //!
 //! Functions stay `pub(super)` in their private production modules and are
-//! exposed here via thin forwarding wrappers (`wrap_rpc!` or `pub [async] fn`).
+//! exposed here via thin forwarding wrappers (`wrap_typed!` or `pub [async] fn`).
 //! Non-function items (types, traits, constants) that cannot be wrapped are
 //! declared `pub` inside their private production module (unreachable outside
 //! `test_api`) and re-exported with `pub use`.
-
-macro_rules! wrap_rpc {
-    ($mod:ident { $($fn:ident),+ $(,)? }) => {
-        #[doc = concat!(
-            "Fixture-only RPC forwarders for `crate::app::", stringify!($mod),
-            "`. Each function has the same request/response contract as production."
-        )]
-        pub mod $mod {
-            use super::super::Dispatch;
-            use boss_protocol::FrontendRequest;
-            $(
-                #[doc = concat!(
-                    "Forwards `", stringify!($fn), "` to `crate::app::", stringify!($mod),
-                    "::", stringify!($fn), "`. Same request/response contract as production. ",
-                    "Fixture-only: shipped binaries must not call this."
-                )]
-                pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
-                    crate::app::$mod::$fn(ctx, req).await
-                }
-            )+
-        }
-    };
-}
 
 macro_rules! wrap_typed {
     ($mod:ident { $($fn:ident),+ $(,)? }) => {
@@ -140,28 +117,28 @@ pub mod pr_status {
     /// Fixture-only forwarder of the production `handle_get_pr_status` operation. Shipped binaries
     /// must not call this.
     pub async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::pr_status::handle_get_pr_status(ctx, req).await
+        crate::app::pr_status::handle_get_pr_status(ctx, req.try_into().expect("matching typed request")).await
     }
     /// Fixture-only forwarder of the production `handle_get_pr_body` operation. Shipped binaries
     /// must not call this.
     pub async fn handle_get_pr_body(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::pr_status::handle_get_pr_body(ctx, req).await
+        crate::app::pr_status::handle_get_pr_body(ctx, req.try_into().expect("matching typed request")).await
     }
     /// Fixture-only forwarder of the production `handle_get_pr_checks` operation. Shipped binaries
     /// must not call this.
     pub async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::pr_status::handle_get_pr_checks(ctx, req).await
+        crate::app::pr_status::handle_get_pr_checks(ctx, req.try_into().expect("matching typed request")).await
     }
     /// Fixture-only forwarder of the production `handle_recheck_pr_checks` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_recheck_pr_checks(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::pr_status::handle_recheck_pr_checks(ctx, req).await
+        crate::app::pr_status::handle_recheck_pr_checks(ctx, req.try_into().expect("matching typed request")).await
     }
 }
-wrap_rpc!(review {
+wrap_typed!(review {
     handle_merge_when_ready
 });
-wrap_rpc!(review_guide {
+wrap_typed!(review_guide {
     handle_generate_review_guide,
     handle_get_review_guide_summary,
     handle_get_review_guide_content,
@@ -327,7 +304,7 @@ pub mod hosts {
     #[doc(inline)]
     pub use crate::app::hosts::HostProvisioner;
 
-    macro_rules! wrap {
+    macro_rules! wrap_typed {
         ($($fn:ident),+ $(,)?) => {
             $(
                 #[doc = concat!(
@@ -335,13 +312,13 @@ pub mod hosts {
                     "`. Same request/response contract as production. Fixture-only."
                 )]
                 pub async fn $fn(ctx: Dispatch, req: FrontendRequest) {
-                    crate::app::hosts::$fn(ctx, req).await
+                    crate::app::hosts::$fn(ctx, req.try_into().expect("matching typed request")).await
                 }
             )+
         };
     }
 
-    wrap!(
+    wrap_typed!(
         handle_list_hosts,
         handle_get_host,
         handle_set_host_enabled,
@@ -353,7 +330,7 @@ pub mod hosts {
     /// Fixture-only forwarder of the production `handle_add_host_with` operation. Shipped binaries
     /// must not call this.
     pub async fn handle_add_host_with(ctx: Dispatch, req: FrontendRequest, provisioner: &dyn HostProvisioner) {
-        crate::app::hosts::handle_add_host_with(ctx, req, provisioner).await
+        crate::app::hosts::handle_add_host_with(ctx, req.try_into().expect("matching typed request"), provisioner).await
     }
 }
 
@@ -428,19 +405,19 @@ pub mod executions {
     /// Fixture-only forwarder of the production `handle_execution_transcript` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_execution_transcript(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_execution_transcript(ctx, req).await
+        crate::app::executions::handle_execution_transcript(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `handle_cancel_execution` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_cancel_execution(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_cancel_execution(ctx, req).await
+        crate::app::executions::handle_cancel_execution(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `handle_request_execution` operation. Shipped
     /// binaries must not call this.
     pub async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest) {
-        crate::app::executions::handle_request_execution(ctx, req).await
+        crate::app::executions::handle_request_execution(ctx, req.try_into().expect("matching typed request")).await
     }
 
     /// Fixture-only forwarder of the production `read_transcript_content` operation. Shipped

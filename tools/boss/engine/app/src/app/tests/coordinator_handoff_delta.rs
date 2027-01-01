@@ -178,7 +178,7 @@ async fn write_handoff(
             .decode_ms(0.0)
             .peer_pid(session.peer_pid)
             .build(),
-        FrontendRequest::SetCoordinatorHandoff {
+        boss_protocol::rpc::SetCoordinatorHandoff {
             body: body.to_owned(),
             authorization: auth,
             expected_write_id,
@@ -205,7 +205,7 @@ async fn read_handoff(state: &Arc<ServerState>, session: &LiveSession) -> Coordi
             .decode_ms(0.0)
             .peer_pid(session.peer_pid)
             .build(),
-        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+        boss_protocol::rpc::GetCoordinatorHandoff { redeliver: false },
     )
     .await;
     sink.close();
@@ -1163,7 +1163,7 @@ async fn a_secondary_never_receives_mains_notes_in_reads_or_mutation_replies() {
     let shown = dispatch_handoff(
         &state,
         &phone,
-        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+        boss_protocol::rpc::GetCoordinatorHandoff { redeliver: false }.into(),
     )
     .await;
     for reply in [added, shown] {
@@ -1176,7 +1176,7 @@ async fn a_secondary_never_receives_mains_notes_in_reads_or_mutation_replies() {
     let shown = dispatch_handoff(
         &state,
         &main,
-        FrontendRequest::GetCoordinatorHandoff { redeliver: false },
+        boss_protocol::rpc::GetCoordinatorHandoff { redeliver: false }.into(),
     )
     .await;
     assert!(
@@ -1203,9 +1203,17 @@ async fn dispatch_handoff(state: &Arc<ServerState>, session: &LiveSession, reque
         .peer_pid(session.peer_pid)
         .build();
     if matches!(request, FrontendRequest::GetCoordinatorHandoff { .. }) {
-        super::coordinator_handoff::handle_get_coordinator_handoff(ctx, request).await;
+        super::coordinator_handoff::handle_get_coordinator_handoff(
+            ctx,
+            request.try_into().expect("matching typed request"),
+        )
+        .await;
     } else {
-        super::coordinator_handoff::handle_set_coordinator_handoff(ctx, request).await;
+        super::coordinator_handoff::handle_set_coordinator_handoff(
+            ctx,
+            request.try_into().expect("matching typed request"),
+        )
+        .await;
     }
     sink.close();
     sink.next().await.expect("handler must reply").payload

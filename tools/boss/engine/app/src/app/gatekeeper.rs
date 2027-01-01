@@ -260,7 +260,10 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 .record_gatekeeper_probe(&binding, run_id, serde_json::json!({"attempt": request}));
             match result {
                 Ok(()) => {
-                    boss_engine_utils::heap_future::on_heap(|| executions::handle_probe_run(ctx, request)).await;
+                    boss_engine_utils::heap_future::on_heap(|| {
+                        executions::handle_probe_run(ctx, request.try_into().expect("matching typed request"))
+                    })
+                    .await;
                     return;
                 }
                 Err(error) => Err(error),
