@@ -52,8 +52,9 @@ public final class DiffNSView: NSView {
         }
     }
 
-    /// Soft-wraps `.md` / `.markdown` files inside the column. Other files never
-    /// wrap. Default on; turning it off restores sideways scrolling for Markdown.
+    /// Soft-wraps Markdown files and prose in comments / multi-line strings
+    /// inside the column. Code and mixed lines stay on one line. Default on;
+    /// turning it off restores sideways scrolling for everything.
     public var wrapsLines = true {
         didSet {
             if wrapsLines != oldValue { changeWrapsLines() }
@@ -403,19 +404,28 @@ public final class DiffNSView: NSView {
         needsLayout = true
     }
 
-    /// Finds the widest line off the main thread, to size horizontal scrolling.
-    private func measure(_ layout: DiffLayout) {
+    /// Finds the widest unwrapped line off the main thread, to size horizontal scrolling.
+    func measure(_ layout: DiffLayout, shrink: Bool = false) {
         let documents = layout.documents
         let snapshot = layout.document.snapshotID
         let wrappingMarkdown = layout.wrapsLines
+        let wrapInfo = layout.wrapsLines ? layout.wrapInfoByFileID : [:]
         measuring = true
         Task { [weak self] in
             let columns = await Task.detached {
-                documents.map { DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown) }.max() ?? 0
+                documents.map {
+                    DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown, wrapInfo: wrapInfo)
+                }.max() ?? 0
             }.value
             guard let self, let model, model.document.snapshotID == snapshot else { return }
             measuring = false
-            widen(to: CGFloat(columns) * model.metrics.advance)
+            let measured = CGFloat(columns) * model.metrics.advance
+            if shrink {
+                textWidth = measured
+                updateGeometry()
+            } else {
+                widen(to: measured)
+            }
         }
     }
 

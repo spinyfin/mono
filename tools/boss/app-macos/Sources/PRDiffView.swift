@@ -91,7 +91,7 @@ struct PRDiffContent: View {
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     #if canImport(DiffViewer)
-    @AppStorage(PRDiffLayout.wrapMarkdownPreferenceKey, store: BossDefaults.store) private var wrapMarkdown = true
+    @AppStorage(PRDiffLayout.wrapLinesPreferenceKey, store: BossDefaults.store) private var wrapLines = true
     #endif
     @State private var selectedPath: String?
     #if canImport(DiffViewer)
@@ -219,10 +219,11 @@ struct PRDiffContent: View {
                     Spacer(minLength: 8)
                     if nativeViewerEnabled {
                         #if canImport(DiffViewer)
-                        if DiffLineWrapping.wrapsMarkdown(path: selected.path) {
-                            Toggle("Wrap", isOn: $wrapMarkdown)
+                        if DiffLineWrapping.supportsWrapping(path: selected.path) {
+                            Toggle("Wrap", isOn: $wrapLines)
                                 .toggleStyle(.checkbox)
                                 .fixedSize()
+                                .help("Wrap Markdown files and prose in comments and multi-line strings")
                                 .accessibilityIdentifier("pr-diff-wrap")
                         }
                         #endif
@@ -275,7 +276,7 @@ struct PRDiffContent: View {
         #if canImport(DiffViewer)
         if nativeViewerEnabled {
             PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
-                             wrapsLines: wrapMarkdown,
+                             wrapsLines: wrapLines,
                              highlightsProto: nativeProtoHighlightingEnabled,
                              scrollTarget: $scrollTarget,
                              contents: contentsOverride

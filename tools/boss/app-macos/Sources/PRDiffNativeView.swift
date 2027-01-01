@@ -5,7 +5,8 @@ enum PRDiffLayout: String, CaseIterable {
     case sideBySide
 
     static let preferenceKey = "prDiff.layout"
-    static let wrapMarkdownPreferenceKey = "prDiff.wrapMarkdown"
+    // Keep the existing defaults key so saved user preferences carry over.
+    static let wrapLinesPreferenceKey = "prDiff.wrapMarkdown"
 }
 
 #if canImport(DiffViewer)

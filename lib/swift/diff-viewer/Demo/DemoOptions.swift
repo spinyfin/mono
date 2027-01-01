@@ -48,6 +48,8 @@ struct DemoOptions {
       --scroll-by <x>,<y>      then scroll by this many points
       --select <x>,<y>,<x>,<y> then select between two points of the view
       --moves on|off           show moved code as moves, default on
+      --wrap on|off            wrap Markdown and prose in comments/strings,
+                               default on
       --expand closed|step|all after the view settles, leave gaps closed,
                                open 20 lines in each, or open them fully
       --runs <n>               times to compute the diff, default 20
@@ -71,6 +73,7 @@ struct DemoOptions {
     var scrollBy = CGPoint.zero
     var select: (from: CGPoint, to: CGPoint)?
     var showsMoves = true
+    var wrapsLines = true
     /// Nil leaves gaps as the view loaded them.
     var expand: DiffContextExpand?
 
@@ -92,7 +95,7 @@ struct DemoOptions {
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
             let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
-                              "--size", "--scale", "--moves"]
+                              "--size", "--scale", "--moves", "--wrap"]
             if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
                 throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
             }
@@ -140,6 +143,9 @@ struct DemoOptions {
             case "--moves":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 showsMoves = value == "on"
+            case "--wrap":
+                guard ["on", "off"].contains(value) else { throw invalid }
+                wrapsLines = value == "on"
             case "--expand":
                 switch value {
                 case "closed": expand = nil

@@ -1,0 +1,303 @@
+import DiffHighlighting
+import DiffModel
+import Foundation
+import XCTest
+
+@MainActor
+final class ProseWrappingTests: XCTestCase {
+    private let highlighter = FullFileHighlighter()
+
+    private func highlight(_ source: String, _ language: HighlightLanguage) async throws -> FileSyntaxHighlights {
+        try await highlighter.highlight(contents: Data(source.utf8), language: language)
+    }
+
+    // MARK: Rust
+
+    func testRustCommentsDocCommentsRawStringsAndMixedLines() async throws {
+        let source = """
+        // This is a long line comment explaining why the scheduler orders tasks before dispatching them.
+        /// Documentation comment describing the invariant that every retry keeps its original attempt identifier.
+        //! Module documentation explaining how the transport retries transient failures without duplicating writes.
+        let value = 42; // Trailing comment explaining the threshold value should never wrap inside a mixed line.
+        let single = "A single-line string literal with plenty of prose words inside it should never wrap.";
+        /*
+         * Block comment prose line describing a subtle interaction between caching layers and eviction timing.
+         *   fn example_code() { let x = 1; }
+         */
+        let prose = r#"
+            This paragraph inside a Rust raw string explains the whole recovery procedure in plain English sentences.
+        "#;
+        let sql = r#"
+            SELECT id, title, description_text
+            FROM work_items
+            WHERE status = 'pending' AND description_text IS NOT NULL
+        "#;
+        let json = r#"{
+            "message": "This is a long description inside a JSON payload that must stay unwrapped.",
+            "status": "ok"
+        }"#;
+        let table = r#"
+            | Column A | Column B | Column C |
+            | -------- | -------- | -------- |
+            | alpha    | beta     | gamma    |
+        "#;
+        let diagram = r#"
+            +-------------+-------------+
+            | Worker Pool | Queue Depth |
+            +-------------+-------------+
+        "#;
+        """
+        let result = try await highlight(source, .rust)
+        let lines = source.components(separatedBy: "\n")
+
+        XCTAssertEqual(result.wrapOffset(at: 1), 3) // "// "
+        XCTAssertEqual(result.wrapOffset(at: 2), 4) // "/// "
+        XCTAssertEqual(result.wrapOffset(at: 3), 4) // "//! "
+        XCTAssertNil(result.wrapOffset(at: 4), "Trailing comment mixes code and text")
+        XCTAssertNil(result.wrapOffset(at: 5), "Single-line string must not wrap")
+        XCTAssertEqual(result.wrapOffset(at: 7), 3) // " * "
+        XCTAssertNil(result.wrapOffset(at: 8), "Code inside block comment must not wrap")
+        XCTAssertNil(result.wrapOffset(at: 10), "Raw string opener must not wrap")
+        XCTAssertEqual(result.wrapOffset(at: 11), 4) // leading indentation inside raw string
+        XCTAssertNil(result.wrapOffset(at: 12), "Raw string closer must not wrap")
+        for lineNumber in 13...26 {
+            XCTAssertNil(result.wrapOffset(at: lineNumber),
+                         "Structured string line \(lineNumber) must not wrap: \(lines[lineNumber - 1])")
+        }
+        // Fenced code inside Rust doc comment
+        let docWithFence = """
+        /// Intro sentence explaining how to call the helper safely across threads.
+        /// ```rust
+        /// let result = compute_something_with_a_very_long_explanatory_comment_inside_code();
+        /// // This looks like a prose comment inside a fenced code block and must stay unwrapped.
+        /// ```
+        /// Closing sentence explaining what the returned value guarantees for callers.
+        """
+        let fenceResult = try await highlight(docWithFence, .rust)
+        XCTAssertEqual(fenceResult.wrapOffset(at: 1), 4)
+        XCTAssertNil(fenceResult.wrapOffset(at: 2))
+        XCTAssertNil(fenceResult.wrapOffset(at: 3))
+        XCTAssertNil(fenceResult.wrapOffset(at: 4))
+        XCTAssertNil(fenceResult.wrapOffset(at: 5))
+        XCTAssertEqual(fenceResult.wrapOffset(at: 6), 4)
+    }
+
+    // MARK: Swift
+
+    func testSwiftCommentsAndBossPaneModelStyleMarkdownString() async throws {
+        let source = #"""
+        /// Summary sentence explaining how the coordinator session preserves operator facts across restarts.
+        let x = 1 // Inline trailing comment with enough words should never wrap.
+        let oneLine = "Single line Swift string with lots of words should never wrap."
+        let prompt = """
+            ## Session handoff (what survives your own restart)
+
+            Your session can end without warning: a Claude Code update, an app restart, a crash, or the engine's restart ceiling replaces you with a fresh session that has none of your context.
+
+            ```sh
+            boss handoff write - <<'HANDOFF'
+            ## World state (operator-stated; timestamp each)
+            - 2026-09-02 19:22 PDT: greyarea CI host is shut down; its disk was raised to 2G. Do not attribute new failures to it.
+            HANDOFF
+            ```
+
+            **When to refresh it:** rewrite the whole handoff in the same turn whenever the operator states a fact that changes the world, makes a decision, or tells you not to do something.
+
+            Value is \(currentValue) and this interpolated line should never wrap even though it reads like prose.
+            """
+        """#
+        let result = try await highlight(source, .swift)
+        XCTAssertEqual(result.wrapOffset(at: 1), 4) // "/// "
+        XCTAssertNil(result.wrapOffset(at: 2))
+        XCTAssertNil(result.wrapOffset(at: 3))
+        XCTAssertNil(result.wrapOffset(at: 4), "Opening delimiter line")
+        XCTAssertEqual(result.wrapOffset(at: 5), 4) // Heading prose
+        XCTAssertEqual(result.wrapOffset(at: 7), 4) // Paragraph prose
+        // Lines 9-14 are fenced sh block
+        for lineNumber in 9...14 {
+            XCTAssertNil(result.wrapOffset(at: lineNumber), "Fenced line \(lineNumber) must not wrap")
+        }
+        XCTAssertEqual(result.wrapOffset(at: 16), 4) // Refresh paragraph
+        XCTAssertNil(result.wrapOffset(at: 18), "Interpolated line must not wrap")
+        XCTAssertNil(result.wrapOffset(at: 19), "Closing delimiter line")
+    }
+
+    // MARK: TypeScript & TSX
+
+    func testTypeScriptCommentsJSDocAndTemplateLiterals() async throws {
+        let source = """
+        // Line comment explaining why the retry loop backs off exponentially between attempts.
+        /**
+         * JSDoc description explaining that this formatter preserves original line endings when copying text.
+         */
+        const a = 1; // Trailing comment that must stay unwrapped on a mixed line.
+        const single = "A single line string with plenty of English words must not wrap.";
+        const instructions = `
+          Please review the generated release notes carefully before publishing them to the main channel.
+          SELECT id, name FROM releases WHERE published = false AND channel = 'beta'
+        `;
+        const withSub = `
+          The value ${user.displayName} appears inside a template substitution and must not wrap.
+        `;
+        """
+        for language in [HighlightLanguage.typeScript, .tsx] {
+            let result = try await highlight(source, language)
+            XCTAssertEqual(result.wrapOffset(at: 1), 3, language.rawValue)
+            XCTAssertEqual(result.wrapOffset(at: 3), 3, language.rawValue) // " * "
+            XCTAssertNil(result.wrapOffset(at: 5), language.rawValue)
+            XCTAssertNil(result.wrapOffset(at: 6), language.rawValue)
+            XCTAssertNil(result.wrapOffset(at: 7), language.rawValue)
+            XCTAssertEqual(result.wrapOffset(at: 8), 2, language.rawValue)
+            XCTAssertNil(result.wrapOffset(at: 9), language.rawValue) // SQL line
+            XCTAssertNil(result.wrapOffset(at: 10), language.rawValue)
+            XCTAssertNil(result.wrapOffset(at: 12), language.rawValue) // template_substitution
+        }
+    }
+
+    // MARK: Python & Starlark
+
+    func testPythonAndStarlarkCommentsAndDocstrings() async throws {
+        let python = """
+        # Top comment explaining why this module parses patches incrementally without allocating copies.
+        def build_report(name):
+            \"\"\"
+            Generates a human-readable summary explaining every change discovered during validation.
+            \"\"\"
+            query = \"\"\"
+            SELECT name, status
+            FROM builds
+            WHERE status = 'failed'
+            \"\"\"
+            x = 1  # Trailing comment must not wrap on a mixed code line.
+            return f\"\"\"
+            Hello {name}, this f-string line contains an interpolation expression and must not wrap.
+            \"\"\"
+        """
+        let pyResult = try await highlight(python, .python)
+        XCTAssertEqual(pyResult.wrapOffset(at: 1), 2) // "# "
+        XCTAssertNil(pyResult.wrapOffset(at: 3))
+        XCTAssertEqual(pyResult.wrapOffset(at: 4), 4)
+        XCTAssertNil(pyResult.wrapOffset(at: 5))
+        XCTAssertNil(pyResult.wrapOffset(at: 7))
+        XCTAssertNil(pyResult.wrapOffset(at: 8))
+        XCTAssertNil(pyResult.wrapOffset(at: 9))
+        XCTAssertNil(pyResult.wrapOffset(at: 11))
+        XCTAssertNil(pyResult.wrapOffset(at: 13))
+
+        let starlark = """
+        # Macro comment explaining how each generated target avoids duplicate source compilation.
+        def my_rule(name):
+            \"\"\"
+            Declares a library target with minimal package visibility for downstream consumers.
+            \"\"\"
+            pass  # Trailing comment on a mixed line must not wrap.
+        """
+        let starResult = try await highlight(starlark, .starlark)
+        XCTAssertEqual(starResult.wrapOffset(at: 1), 2)
+        XCTAssertNil(starResult.wrapOffset(at: 3))
+        XCTAssertEqual(starResult.wrapOffset(at: 4), 4)
+        XCTAssertNil(starResult.wrapOffset(at: 6))
+    }
+
+    // MARK: YAML
+
+    func testYAMLCommentsAndBlockScalars() async throws {
+        let yaml = """
+        # Configuration comment explaining why retries wait longer after each gateway failure.
+        description: |
+          This deployment runs a canary worker before shifting production traffic across the cluster.
+        enabled: true # Trailing inline comment must not wrap on a mixed YAML line.
+        script: |
+          echo "hello" && exit 0;
+        """
+        let result = try await highlight(yaml, .yaml)
+        XCTAssertEqual(result.wrapOffset(at: 1), 2)
+        XCTAssertNil(result.wrapOffset(at: 2))
+        XCTAssertEqual(result.wrapOffset(at: 3), 2)
+        XCTAssertNil(result.wrapOffset(at: 4))
+        XCTAssertNil(result.wrapOffset(at: 6))
+    }
+
+    // MARK: Proto
+
+    func testProtoCommentsAndMixedLines() async throws {
+        let proto = """
+        // Service description explaining how clients stream updates without losing sequence numbers.
+        syntax = "proto3";
+        /*
+         * Block comment explaining compatibility rules when adding optional fields to messages.
+         */
+        message Card {
+          string id = 1; // Trailing comment must not wrap on a mixed proto line.
+        }
+        """
+        let result = try await highlight(proto, .proto)
+        XCTAssertEqual(result.wrapOffset(at: 1), 3)
+        XCTAssertNil(result.wrapOffset(at: 2))
+        XCTAssertEqual(result.wrapOffset(at: 4), 3)
+        XCTAssertNil(result.wrapOffset(at: 7))
+    }
+
+    // MARK: Hunk starting mid-string & fallback without contents
+
+    func testHunkStartingMidStringWrapsOnlyWithFullContents() async throws {
+        let oldFile = #"""
+        let prompt = """
+            First paragraph of a long multi-line Swift string that explains how the viewer behaves.
+
+            Second paragraph that stays unchanged so the hunk starts right inside the string literal.
+
+            Third paragraph that will be modified below in the patch without any triple quote visible.
+            """
+        """#
+        let newFile = oldFile.replacingOccurrences(
+            of: "modified below in the patch",
+            with: "updated inside the patch with an even longer explanatory sentence for reviewers"
+        )
+        let document = DiffDocument(files: [
+            DiffFileInput(oldPath: "Prompt.swift", newPath: "Prompt.swift", status: .modified,
+                          source: .contents(old: Data(oldFile.utf8), new: Data(newFile.utf8))),
+        ])
+        let full = try await DiffHighlighter().highlights(
+            document: document, file: document.files[0].id,
+            oldContents: Data(oldFile.utf8), newContents: Data(newFile.utf8), language: "swift"
+        )
+        XCTAssertEqual(full.newStatus, .highlighted)
+        XCTAssertEqual(full.newFile?.wrapOffset(at: 6), 4, "Mid-string line wraps with whole-file parse")
+
+        let hunkOnly = try await DiffHighlighter().highlights(
+            document: document, file: document.files[0].id,
+            oldContents: nil, newContents: nil, language: "swift"
+        )
+        XCTAssertEqual(hunkOnly.newStatus, .missing)
+        XCTAssertNil(hunkOnly.newFile, "No full contents means no wrap info")
+    }
+
+    func testOversizedOrErrorLinesDoNotWrap() async throws {
+        let bad = "func broken( { // This comment sits inside a broken syntax construct and should not wrap.\n"
+        let badResult = try await highlight(bad, .swift)
+        XCTAssertNil(badResult.wrapOffset(at: 1))
+
+        let tooLarge = Data(repeating: 0x20, count: FullFileHighlighter.maximumContentBytes + 1)
+        do {
+            _ = try await highlighter.highlight(contents: tooLarge, language: .swift)
+            XCTFail("Expected tooLarge")
+        } catch let error as HighlightError {
+            XCTAssertEqual(String(describing: error), "tooLarge")
+        }
+    }
+
+    func testProseHeuristicRejectsCodeTablesAndDiagrams() {
+        XCTAssertTrue(ProseWrapping.isProseLine("This sentence reads cleanly as ordinary prose inside a comment."))
+        XCTAssertTrue(ProseWrapping.isProseLine("Use `DiffLineWrapping` when deciding whether a file can wrap."))
+        XCTAssertTrue(ProseWrapping.isProseLine("`openrouter` shares default to 0 so stored older payloads still decode."))
+        XCTAssertFalse(ProseWrapping.isProseLine("let result = computeValue(alpha: 1, beta: 2);"))
+        XCTAssertFalse(ProseWrapping.isProseLine("SELECT id, name FROM users WHERE active = true"))
+        XCTAssertFalse(ProseWrapping.isProseLine("\"description\": \"Long text inside a JSON property\""))
+        XCTAssertFalse(ProseWrapping.isProseLine("| Column One | Column Two | Column Three |"))
+        XCTAssertFalse(ProseWrapping.isProseLine("+-------------+-------------+"))
+        XCTAssertFalse(ProseWrapping.isProseLine("alpha       beta       gamma       delta"))
+        XCTAssertFalse(ProseWrapping.isProseLine("https://example.com/very/long/path/without/any/spaces/at/all"))
+        XCTAssertFalse(ProseWrapping.isProseLine("```rust"))
+    }
+}

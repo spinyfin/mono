@@ -15,10 +15,11 @@ actor WholeFileParser {
         let offsets = try SyntaxProfile.measure("offsets") { try source.utf8Offsets() }
         guard let utf16 = source.text.data(using: .utf16LittleEndian) else { throw HighlightError.invalidUTF8 }
         var colors = [SyntaxColor](repeating: .plain, count: source.bytes.count)
+        var wrapOffsets: [Int32] = []
         try paint(source: source, utf16: utf16, offsets: offsets, language: language,
-                  range: nil, allowFences: true, colors: &colors)
+                  range: nil, allowFences: true, colors: &colors, wrapOffsets: &wrapOffsets)
         try Task.checkCancellation()
-        return try SyntaxProfile.measure("full.compact") { try source.compact(colors) }
+        return try SyntaxProfile.measure("full.compact") { try source.compact(colors, wrapOffsets: wrapOffsets) }
     }
 
     /// Highlights one side of a diff hunk under the line-local rules:
@@ -162,11 +163,17 @@ actor WholeFileParser {
     }
 
     private func paint(source: SourceText, utf16: Data, offsets: [Int], language: HighlightLanguage,
-                       range: TSRange?, allowFences: Bool, colors: inout [SyntaxColor]) throws {
+                       range: TSRange?, allowFences: Bool, colors: inout [SyntaxColor],
+                       wrapOffsets: inout [Int32]) throws {
         try Task.checkCancellation()
         let config = try configuration(language)
         guard let (tree, root) = try SyntaxProfile.measure("full.parse", { try parseTree(utf16: utf16, language: language, range: range) }) else {
             throw HighlightError.parseFailed
+        }
+        if range == nil {
+            wrapOffsets = try SyntaxProfile.measure("full.wrap") {
+                try ProseWrapping.wrapOffsets(root: root, source: source, offsets: offsets, language: language)
+            }
         }
         let context = try Self.paintCaptures(
             source: source, offsets: offsets, config: config, tree: tree, root: root, phase: "full", colors: &colors
@@ -181,8 +188,9 @@ actor WholeFileParser {
             // Fences are highlighted one level deep. A Markdown fence can still
             // use its inline grammar, but cannot inject another fenced language.
             // Protocol Buffers applies to `.proto` files only, not to fences.
+            var unusedWrap: [Int32] = []
             try paint(source: source, utf16: utf16, offsets: offsets, language: nested,
-                      range: injection.tsRange, allowFences: false, colors: &colors)
+                      range: injection.tsRange, allowFences: false, colors: &colors, wrapOffsets: &unusedWrap)
         }
     }
 

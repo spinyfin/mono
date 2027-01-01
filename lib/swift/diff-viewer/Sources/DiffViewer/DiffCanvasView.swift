@@ -201,11 +201,12 @@ package final class DiffCanvasView: NSView {
     /// The line as drawn and hit-tested, in whatever colour is known for it.
     func laidOutLine(_ line: DiffLine, at position: DiffRowPosition, side: DiffSide?,
                      in layout: DiffLayout) -> LaidOutLine {
-        let wrapWidth = layout.wraps(position.file)
+        let lineWrapOffset = layout.wrapOffset(for: line, side: side, inFile: position.file)
+        let wrapWidth = lineWrapOffset != nil
             ? layout.wrapWidth(layout.column(side, inWidth: visibleArea.width, file: position.file))
             : nil
         return cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
-                          wrapWidth: wrapWidth,
+                          wrapWidth: wrapWidth, wrapOffset: lineWrapOffset,
                           bytes: {
                               layout.bytes(at: position, side: side) ?? layout.bytes(of: line, inFile: position.file)
                           },

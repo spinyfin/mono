@@ -38,12 +38,16 @@ struct RowPainter {
         }
         if let selected { drawSelection(selected, of: laidOut, x: codeX, in: row) }
         for (index, fragment) in laidOut.fragments.enumerated() {
-            draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
+            draw(fragment.line, colored: laidOut.isColored, x: laidOut.fragmentX(index, codeX: codeX),
+                 baseline: baseline(ofFragment: index, in: row))
         }
         for mark in marks { drawMark(mark.range, focused: mark.focused, of: laidOut, x: codeX, in: row) }
 
         var cursor = laidOut.fragments.last?.width ?? laidOut.width
-        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : nil
+        let lastLine = max(0, laidOut.fragments.count - 1)
+        let availableWidth = laidOut.wraps
+            ? max(0, layout.wrapWidth(column) - (lastLine == 0 ? 0 : laidOut.continuationIndent))
+            : nil
         var labelFrame: CGRect?
         let badges: [(text: String, color: NSColor?, isMoveLabel: Bool)] = [
             laidOut.text.isTruncated ? (LineText.truncatedBadge, nil, false) : nil,
@@ -54,10 +58,11 @@ struct RowPainter {
         let placements = LineText.badgePlacements(lastFragmentWidth: cursor, badgeWidths: widths,
                                                   advance: metrics.advance,
                                                   availableWidth: laidOut.wraps ? availableWidth : nil)
-        let lastLine = max(0, laidOut.fragments.count - 1)
         for (entry, placement) in zip(badges, placements) {
-            let badgeRow = fragmentBand(lastLine + placement.line, in: row)
-            let badge = drawBadge(entry.text, x: codeX + placement.x, in: badgeRow, color: entry.color)
+            let badgeLineIndex = lastLine + placement.line
+            let badgeRow = fragmentBand(badgeLineIndex, in: row)
+            let badgeOriginX = laidOut.fragmentX(badgeLineIndex, codeX: codeX)
+            let badge = drawBadge(entry.text, x: badgeOriginX + placement.x, in: badgeRow, color: entry.color)
             if entry.isMoveLabel {
                 let clipped = badge.frame.intersection(clipRect)
                 if clipped.width > 0.5, clipped.height > 0.5 {
@@ -104,10 +109,11 @@ struct RowPainter {
                 || (isLast && (selected.continues || selected.range.upperBound > shown))
             if lower >= upper, !pastFragment { continue }
             if lower >= upper, pastFragment { upper = fragment.range.upperBound }
+            let fx = laidOut.fragmentX(index, codeX: x)
             let start = CTLineGetOffsetForStringIndex(fragment.line, min(lower, shown), nil)
             var end = CTLineGetOffsetForStringIndex(fragment.line, min(upper, shown), nil)
-            if pastFragment { end = max(start, band.maxX - x) }
-            fill(CGRect(x: x + min(start, end), y: band.minY, width: abs(end - start), height: band.height),
+            if pastFragment { end = max(start, band.maxX - fx) }
+            fill(CGRect(x: fx + min(start, end), y: band.minY, width: abs(end - start), height: band.height),
                  theme.selectionBackground)
         }
     }
@@ -118,11 +124,12 @@ struct RowPainter {
             let lower = max(range.lowerBound, fragment.range.lowerBound)
             let upper = min(range.upperBound, fragment.range.upperBound)
             guard lower < upper else { continue }
+            let fx = laidOut.fragmentX(index, codeX: x)
             let start = CTLineGetOffsetForStringIndex(fragment.line, lower, nil)
             let end = CTLineGetOffsetForStringIndex(fragment.line, upper, nil)
             let band = fragmentBand(index, in: row)
             context.setFillColor(color.cgColor)
-            context.addPath(CGPath(roundedRect: CGRect(x: x + min(start, end), y: band.minY + 1,
+            context.addPath(CGPath(roundedRect: CGRect(x: fx + min(start, end), y: band.minY + 1,
                                                        width: max(abs(end - start), 2), height: band.height - 2),
                                    cornerWidth: 2, cornerHeight: 2, transform: nil))
             context.fillPath()

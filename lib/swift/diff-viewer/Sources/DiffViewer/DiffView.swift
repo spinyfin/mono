@@ -1,10 +1,17 @@
 import DiffModel
 import SwiftUI
 
-/// Markdown files wrap by default in `DiffView`.
+/// Markdown files and prose lines inside comments and multi-line strings wrap
+/// by default in `DiffView`.
 public enum DiffLineWrapping {
     public static func wrapsMarkdown(path: String?) -> Bool {
         LineText.wrapsMarkdown(path: path)
+    }
+
+    /// True for Markdown files and source files whose extension is parsed for
+    /// prose wrapping in comments and multi-line strings.
+    public static func supportsWrapping(path: String?) -> Bool {
+        LineText.supportsWrapping(path: path)
     }
 }
 
@@ -30,7 +37,8 @@ public struct DiffView: NSViewRepresentable {
     /// a change to either takes effect with the next document. `showsMoves`
     /// (default true) restyles moved lines; turning it off restores added and
     /// removed colours without reopening the diff. `wrapsLines` (default true)
-    /// soft-wraps Markdown files inside the column; other files never wrap.
+    /// soft-wraps Markdown files and prose inside comments and multi-line
+    /// strings inside the column; code and mixed lines never wrap.
     /// `annotations` marks names, and `onAnnotationEvent` reports what the user
     /// does with them, as on `DiffNSView`, a turn of the main actor later.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,

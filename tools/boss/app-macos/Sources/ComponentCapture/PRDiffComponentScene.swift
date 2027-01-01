@@ -72,7 +72,7 @@ enum PRDiffComponentScene {
             BossDefaults.store.set(context.arguments.contains("--side-by-side") ? "sideBySide" : "unified",
                                    forKey: PRDiffLayout.preferenceKey)
             BossDefaults.store.set(!context.arguments.contains("--no-wrap"),
-                                   forKey: PRDiffLayout.wrapMarkdownPreferenceKey)
+                                   forKey: PRDiffLayout.wrapLinesPreferenceKey)
             let snapshot: PRDiffSnapshot
             if let fixture = context.fixtureFile {
                 let data = try Data(contentsOf: URL(fileURLWithPath: fixture))
