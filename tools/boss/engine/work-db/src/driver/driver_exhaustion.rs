@@ -1508,32 +1508,27 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         }
     }
     crate::driver_quota_failures::annotate(conn, &mut exclusions)?;
-    let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
-        let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
-        for status in &pacing {
-            let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
-            if !already_blocked
-                && configured.share_for(&status.driver).is_some_and(|s| s > 0)
-                && let Some(cap) = status.cap
-                && (cap == 0 || status.active_workers >= cap)
-            {
-                exclusions.push(format!("{} paced: {}", status.driver, status.reason));
-            }
+    let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
+    for status in &pacing {
+        let already_blocked = blocked.iter().any(|b| b.driver == status.driver);
+        if !already_blocked
+            && configured.share_for(&status.driver).is_some_and(|s| s > 0)
+            && let Some(cap) = status.cap
+            && (cap == 0 || status.active_workers >= cap)
+        {
+            exclusions.push(format!("{} paced: {}", status.driver, status.reason));
         }
-        // Drop only time-held (`cap == 0`) drivers from effective routing.
-        // Slot-full drivers (`active >= cap >= 1`) still have quota: work waits
-        // for a free slot rather than treating the pool as unavailable.
-        available.retain(|driver| {
-            pacing
-                .iter()
-                .find(|p| p.driver == *driver)
-                .and_then(|p| p.cap)
-                .is_none_or(|cap| cap > 0)
-        });
+    }
+    // Drop only time-held (`cap == 0`) drivers from effective routing.
+    // Slot-full drivers (`active >= cap >= 1`) still have quota: work waits
+    // for a free slot rather than treating the pool as unavailable.
+    available.retain(|driver| {
         pacing
-    } else {
-        Vec::new()
-    };
+            .iter()
+            .find(|p| p.driver == *driver)
+            .and_then(|p| p.cap)
+            .is_none_or(|cap| cap > 0)
+    });
     let (effective, all_unavailable) = match configured.renormalised_over(&available) {
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),

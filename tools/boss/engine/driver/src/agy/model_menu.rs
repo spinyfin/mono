@@ -35,18 +35,14 @@
 use crate::work_type_policy::WorkTypeModelPolicy;
 use boss_protocol::{EffortLevel, ExecutionKind, ReasoningMode, ReviewModelTier, TaskKind};
 
-pub(super) use boss_driver_model_compat::agy::{
-    FAMILIES, FAMILY_CARBON, FAMILY_HELIUM, FAMILY_HYDROGEN, FAMILY_NEON, existing_rung, family_entry,
-};
+#[cfg(test)]
+pub(super) use boss_driver_model_compat::agy::FAMILY_HYDROGEN;
+pub(super) use boss_driver_model_compat::agy::{FAMILIES, FAMILY_CARBON, FAMILY_HELIUM, existing_rung, family_entry};
 
-// Role choices shared by every selector when `agy_helium_default` is enabled.
+// Role choices shared by every selector.
 pub(super) const STANDARD_FAMILY: &str = FAMILY_HELIUM;
 pub(super) const STRONG_FAMILY: &str = FAMILY_CARBON;
 pub(super) const LIGHT_FAMILY: &str = FAMILY_HELIUM;
-
-// Legacy role choices restored when `agy_helium_default` is disabled.
-pub(super) const LEGACY_STANDARD_FAMILY: &str = FAMILY_NEON;
-pub(super) const LEGACY_LIGHT_FAMILY: &str = FAMILY_HYDROGEN;
 
 const RUNGS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
@@ -138,7 +134,7 @@ pub(super) fn review_model_for_tier(_tier: ReviewModelTier) -> &'static str {
     STANDARD_FAMILY
 }
 
-/// Standard work uses Helium across effort levels while `agy_helium_default` is on.
+/// Standard work uses Helium across effort levels.
 pub(super) fn default_model_for_level(level: EffortLevel) -> &'static str {
     match level {
         EffortLevel::Trivial | EffortLevel::Small => LIGHT_FAMILY,
@@ -150,75 +146,32 @@ fn standard_model_for_effort(level: Option<EffortLevel>) -> &'static str {
     level.map(default_model_for_level).unwrap_or(STANDARD_FAMILY)
 }
 
-/// Legacy selectors restored at runtime when `agy_helium_default` is off:
-/// Hydrogen for light/mechanical work, Neon for medium+ standard work and reviews.
-pub(super) fn legacy_model_for_reasoning(reasoning: ReasoningMode) -> &'static str {
-    match reasoning {
-        ReasoningMode::Standard => LEGACY_LIGHT_FAMILY,
-        ReasoningMode::Investigation => STRONG_FAMILY,
-    }
-}
-
-pub(super) fn legacy_review_model_for_tier(_tier: ReviewModelTier) -> &'static str {
-    LEGACY_STANDARD_FAMILY
-}
-
-pub(super) fn legacy_default_model_for_level(level: EffortLevel) -> &'static str {
-    match level {
-        EffortLevel::Trivial | EffortLevel::Small => LEGACY_LIGHT_FAMILY,
-        EffortLevel::Medium | EffortLevel::Large | EffortLevel::Max => LEGACY_STANDARD_FAMILY,
-    }
-}
-
-fn legacy_standard_model_for_effort(level: Option<EffortLevel>) -> &'static str {
-    level
-        .map(legacy_default_model_for_level)
-        .unwrap_or(LEGACY_STANDARD_FAMILY)
-}
-
-/// One work-type table, parameterized by the light family, standard family,
-/// and effort function so the live Helium policy and the flag-off legacy
-/// policy cannot drift row by row.
-macro_rules! agy_work_type_policy {
-    ($light:expr, $standard:expr, $effort_fn:expr) => {
-        WorkTypeModelPolicy {
-            pool_fallback_model: $light,
-            revision_models: &[
-                (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, $light),
-                (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, $light),
-                (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, $standard),
-            ],
-            kind_models: &[
-                (TaskKind::Design, STRONG_FAMILY),
-                (TaskKind::Investigation, STRONG_FAMILY),
-            ],
-            execution_models: &[
-                (ExecutionKind::Progression, $light),
-                (ExecutionKind::AutomationTriage, $light),
-                (ExecutionKind::AnswerAgent, $light),
-                (ExecutionKind::ConflictResolution, $light),
-                (ExecutionKind::CiRemediation, $light),
-                (ExecutionKind::PrReview, $standard),
-                (ExecutionKind::PrReviewGuide, $standard),
-                (ExecutionKind::ProductDesign, STRONG_FAMILY),
-                (ExecutionKind::ProjectDesign, STRONG_FAMILY),
-                (ExecutionKind::InvestigationImplementation, STRONG_FAMILY),
-            ],
-            standard_model_for_effort: $effort_fn,
-        }
-    };
-}
-
 /// Work roles are data alongside the existing per-driver effort menu.
-pub(super) const WORK_TYPE_POLICY: WorkTypeModelPolicy =
-    agy_work_type_policy!(LIGHT_FAMILY, STANDARD_FAMILY, standard_model_for_effort);
-
-/// Legacy work-type policy restored when `agy_helium_default` is disabled.
-pub(super) const LEGACY_WORK_TYPE_POLICY: WorkTypeModelPolicy = agy_work_type_policy!(
-    LEGACY_LIGHT_FAMILY,
-    LEGACY_STANDARD_FAMILY,
-    legacy_standard_model_for_effort
-);
+pub(super) const WORK_TYPE_POLICY: WorkTypeModelPolicy = WorkTypeModelPolicy {
+    pool_fallback_model: LIGHT_FAMILY,
+    revision_models: &[
+        (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, LIGHT_FAMILY),
+        (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, LIGHT_FAMILY),
+        (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, STANDARD_FAMILY),
+    ],
+    kind_models: &[
+        (TaskKind::Design, STRONG_FAMILY),
+        (TaskKind::Investigation, STRONG_FAMILY),
+    ],
+    execution_models: &[
+        (ExecutionKind::Progression, LIGHT_FAMILY),
+        (ExecutionKind::AutomationTriage, LIGHT_FAMILY),
+        (ExecutionKind::AnswerAgent, LIGHT_FAMILY),
+        (ExecutionKind::ConflictResolution, LIGHT_FAMILY),
+        (ExecutionKind::CiRemediation, LIGHT_FAMILY),
+        (ExecutionKind::PrReview, STANDARD_FAMILY),
+        (ExecutionKind::PrReviewGuide, STANDARD_FAMILY),
+        (ExecutionKind::ProductDesign, STRONG_FAMILY),
+        (ExecutionKind::ProjectDesign, STRONG_FAMILY),
+        (ExecutionKind::InvestigationImplementation, STRONG_FAMILY),
+    ],
+    standard_model_for_effort,
+};
 
 pub(super) fn design_investigation_model() -> &'static str {
     STRONG_FAMILY

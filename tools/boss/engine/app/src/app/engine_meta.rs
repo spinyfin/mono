@@ -452,20 +452,11 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
-                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
                 && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
-                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
                 boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
@@ -637,12 +628,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                     return;
                 }
                 server_state.broadcast_engine_health().await;
-            }
-            if name == boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG
-                && let Err(err) = server_state.work_db.set_cost_review_attribution_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
             }
             if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
                 && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
@@ -967,20 +952,11 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
-                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
                 && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
-                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
                 boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
@@ -1152,12 +1128,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                     return;
                 }
                 server_state.broadcast_engine_health().await;
-            }
-            if name == boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG
-                && let Err(err) = server_state.work_db.set_cost_review_attribution_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
             }
             if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
                 && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
@@ -1350,11 +1320,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
 }
 
 async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled: bool) -> anyhow::Result<()> {
-    if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
-        server_state.work_db.set_bedrock_usage_capture(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
     if name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
         || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
         || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
@@ -1374,7 +1339,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
         || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
-        || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
         || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
         || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
         || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
@@ -1402,11 +1366,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
     }
     if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
         server_state.work_db.set_codex_credit_aware(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
-    if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
-        server_state.work_db.set_driver_short_window_pacing(enabled)?;
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }

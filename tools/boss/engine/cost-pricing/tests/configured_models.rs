@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 
 use boss_cost_pricing::price_for_model;
-use boss_engine_driver::test_support::agy_helium_default_override;
 use boss_engine_driver::{DriverRegistry, ModelMenu, agy, codex, kiro};
 use boss_engine_utility_model::ALL_TASKS;
 use boss_protocol::{EffortLevel, ReasoningMode, ReviewModelTier};
@@ -73,14 +72,10 @@ fn menu_models(menu: &ModelMenu, ids: &mut BTreeSet<&'static str>) {
 
 fn configured_models() -> BTreeSet<&'static str> {
     let mut ids: BTreeSet<&'static str> = ALL_TASKS.iter().map(|task| task.default_model()).collect();
-    // Both states of the flags that swap a driver's menu.
-    for flag in [false, true] {
-        let _helium = agy_helium_default_override(flag);
-        let registry = DriverRegistry::default();
-        for slug in registry.slugs() {
-            let driver = registry.get(slug).expect("listed slug resolves");
-            menu_models(&driver.descriptor().model_menu, &mut ids);
-        }
+    let registry = DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.get(slug).expect("listed slug resolves");
+        menu_models(&driver.descriptor().model_menu, &mut ids);
     }
     // Ids dispatched or accepted outside the menu selectors.
     ids.insert(codex::SOL_MODEL);

@@ -9,7 +9,7 @@ mod codex_review_sol;
 mod compact_build;
 
 #[cfg(test)]
-mod agy_helium_review_flag_tests;
+mod agy_review_model_tests;
 #[cfg(test)]
 mod ci_release_tests;
 #[cfg(test)]
@@ -702,12 +702,12 @@ fn render_batch_supervisor_prompt_with_remediation(
 ///
 /// Supervisors always use the driver's Balanced review tier, regardless of the
 /// batch profile persisted in the member row. Every non-supervisor agy member
-/// re-resolves its family from the live descriptor at compose time so
-/// `agy_helium_default` can revert queued, quota-parked, recovery-moved, and
-/// retried members without a database edit. Compose is the launch, so this
-/// rewrite is independent of execution `started_at` (dispatch stamps that
-/// before compose). Other leaf reviewers keep their assigned models; the
-/// launch record carries the model that actually ran.
+/// re-resolves its family from the `agy` descriptor at compose time so stale
+/// persisted rows launch on the current Helium family without a database edit.
+/// Compose is the launch, so this rewrite is independent of execution
+/// `started_at` (dispatch stamps that before compose). Other leaf reviewers
+/// keep their assigned models; the launch record carries the model that
+/// actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
 /// persisted ordinary policy. A Claude post-merge reviewer always resolves to

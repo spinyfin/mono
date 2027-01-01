@@ -114,7 +114,7 @@ enum BedrockConcurrencyComponentScene {
             budget["spend_incomplete"] = true
             budget["state"] = "unavailable"
             budget["held"] = true
-            budget["reason"] = "Cannot establish Bedrock monthly spend: Bedrock usage capture is off (bedrock_usage_capture=false), so monthly spend cannot be established."
+            budget["reason"] = "Cannot establish Bedrock monthly spend: unpriced Bedrock model(s): unknown-bedrock-model. Failing closed until usage can be measured."
         default:
             break
         }

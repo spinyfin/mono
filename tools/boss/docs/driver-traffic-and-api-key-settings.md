@@ -140,17 +140,16 @@ review pairs.
   updates live.
 - **Scope and timing.** Changing the pair applies to two-reviewer pre-merge
   batches dispatched afterwards; batches already collecting keep the members
-  written at dispatch. With the default-on `review_current_pair_fallback`
-  flag, unavailable unstarted reviewers are re-resolved against the current
-  pair and the existing funded eligible fallback set. This includes light
-  single-reviewer batches, which initially request Claude. Configured pair
-  drivers remain eligible even at zero mainline traffic share. Parked batches
-  re-check availability without waiting for their stored quota deadline and
-  keep their member identity, attempt and target. Running reviews keep their
-  driver. Disabling the flag restores the legacy solo Claude-to-agy routing
-  controlled by `light_review_agy_fallback` and long-hold recovery controlled
-  by `review_driver_recovery`; already completed moves remain permanent.
-  Post-merge reviews always use `claude` at `large` effort.
+  written at dispatch. Unavailable unstarted reviewers are re-resolved against
+  the current pair and the existing funded eligible fallback set. Light
+  single-reviewer batches start on Claude and, if it is unavailable before
+  start, move to the configured pair and then to eligible funded fallbacks.
+  Configured pair drivers remain eligible even at zero mainline traffic share.
+  Parked batches re-check availability without waiting for their stored quota
+  deadline and keep their member identity, attempt and target. Running reviews
+  keep their driver. Post-merge reviews always use `claude` at `large` effort;
+  a long provider hold can move an unstarted post-merge reviewer onto another
+  eligible driver when `review_driver_recovery` is on.
 - **Independence from the authored PR.** Engine dispatch uses the configured
   pair as-is. The pair is independent of the reviewed row's authoring driver
   and model: there is no author-exclusion and no per-author substitution. A PR
@@ -159,9 +158,7 @@ review pairs.
   driver. That rule shipped with the persisted pair in #4003; this settings
   surface does not change it.
 - **Antigravity (`agy`) review model and effort.** `agy` review leaves use
-  `gemini-helium` (the workhorse model family when `agy_helium_default` is on,
-  or `gemini-4-neon` when disabled) at `medium` provider effort
-  (`gemini-helium-high`, or `gemini-4-neon-high` with the flag off).
+  `gemini-helium` at `medium` provider effort (`gemini-helium-high`).
 
 ## Quota exhaustion and effective routing
 
@@ -523,7 +520,6 @@ independent of `bedrock_concurrency_cap`:
   spend can overshoot by the work in flight.
 - **Fail closed.** If monthly spend cannot be established, new Bedrock launches
   stop with an explicit reason instead of assuming `$0`:
-  - `bedrock_usage_capture=false`
   - Unreadable `bedrock_monthly_budget_usd` metadata
   - Unreadable timestamps, negative token counts, or database read errors
   - A current-month Bedrock model missing from the pricing table (including
@@ -552,9 +548,9 @@ independent of `bedrock_concurrency_cap`:
   `bossctl dispatch traffic-split`, and `bossctl dispatch bedrock-budget` show
   month-to-date spend, the limit, and held state. Live conditions emit
   `bedrock_budget_near_limit` at **90%** of the limit and `bedrock_budget_held`
-  when held (at the limit or failing closed). Toggling `bedrock_usage_capture`
-  or updating the limit re-evaluates waiters and refreshes live conditions
-  immediately; a timer fires at the local month reset to release held work.
+  when held (at the limit or failing closed). Updating the limit re-evaluates
+  waiters and refreshes live conditions immediately; a timer fires at the
+  local month reset to release held work.
 
 ### 5% OpenCode route trial (`bedrock_opencode_trial_5pct`)
 
@@ -671,8 +667,7 @@ Each OpenRouter run records its tokens like any other run, plus one
 responses with no reported cost), the four token sums and `reported_cost_nanos`
 (billionths of a dollar). Responses that named no provider use an empty
 `serving_provider`. The reported cost excludes OpenRouter's 5.5% card-purchase
-fee. Recording is gated by the `openrouter_opencode_acp` flag, not by
-`bedrock_usage_capture`.
+fee. Recording is gated by the `openrouter_opencode_acp` flag.
 
 Nothing is sent to OpenRouter until a key is stored and either a task is pinned
 to `openrouter` or its [traffic share](#openrouter-traffic-share) is raised above
