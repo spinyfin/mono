@@ -1023,9 +1023,6 @@ pub(super) async fn submit_for_caller(
                 && kind == ProposalKind::ProjectPlan
                 && proposal.state == boss_protocol::ProposalState::Applied
                 && background_coordinator_enabled
-                && server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
             {
                 server_state.wake_bg_coordinator();
             }

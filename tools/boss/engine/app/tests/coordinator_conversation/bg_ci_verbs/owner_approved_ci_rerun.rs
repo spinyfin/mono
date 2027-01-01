@@ -344,7 +344,6 @@ async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_onl
                 suppress_start: false,
                 candidate_decisions: true,
                 classified_routing: true,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -573,128 +572,6 @@ async fn bg_coordinator_ci_retry_honors_unused_structured_owner_approval_once_an
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn owner_approved_ci_rerun_kill_switch_disables_card_binding_and_coordinator_override() {
-    let fx = BgCiFixture::new(
-        DETERMINISTIC_TEST_LOG,
-        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
-        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
-    );
-    set_probe_head_sha(&fx, OWNER_CI_HEAD_SHA);
-    fx.state
-        .feature_flags
-        .set(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG, false)
-        .unwrap();
-
-    // 1. Raising a bound card is refused while the kill switch is off.
-    let blocked_raise = fx
-        .send(json!({
-            "type": "resolve_gatekeeper_event",
-            "event_id": "gk_ci",
-            "outcome": placeholder_outcome("Try raising CI rerun card while kill switch is off"),
-            "resolution": {
-                "outcome": "raise_card",
-                "on_item": fx.item.id,
-                "question": {
-                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
-                    "explanation": OWNER_CI_RERUN_EXPLANATION,
-                    "answer_type": {"kind": "yes_no"}
-                },
-                "complete_item_on_yes": false,
-                "retry_ci_on_yes": {
-                    "pr_url": "mono#42",
-                    "head_sha": OWNER_CI_HEAD_SHA,
-                    "job": "buildkite/mono/mac-app-build"
-                }
-            }
-        }))
-        .await;
-    assert_eq!(blocked_raise["type"], "gatekeeper_rejected", "{blocked_raise}");
-    assert_eq!(blocked_raise["reason"], "human_only", "{blocked_raise}");
-
-    // 2. With the kill switch off, an answered human `ci_rerun_on_yes` card
-    //    does NOT let `retry_ci_job` bypass `NonInfraFailure`.
-    {
-        let conn = fx.state.work_db.connect().unwrap();
-        let q = boss_protocol::OperatorQuestion {
-            text: "Re-run the failed macOS app test on PR #42 as an unrelated flake?".into(),
-            explanation: OWNER_CI_RERUN_EXPLANATION.into(),
-            answer_type: boss_protocol::OperatorAnswerType::YesNo,
-        };
-        let spec = boss_protocol::CiRerunOnYes {
-            pr_url: fx.pr_url.clone(),
-            head_sha: OWNER_CI_HEAD_SHA.into(),
-            job: "buildkite/mono/mac-app-build".into(),
-            reason: Some("Owner-approved flake re-run".into()),
-        };
-        conn.execute(
-            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status,
-             answer_json, answered_by, answered_at, created_at, gatekeeper_event_id, complete_item_on_yes, ci_rerun_json)
-             VALUES ('oq_approved_off', ?1, NULL, NULL, ?2, 'answered', ?3, 'human', strftime('%s', 'now'),
-             strftime('%s', 'now'), 'gk_ci', 0, ?4)",
-            params![
-                fx.item.id,
-                serde_json::to_string(&q).unwrap(),
-                serde_json::to_string(&boss_protocol::OperatorAnswer::YesNo { value: true }).unwrap(),
-                serde_json::to_string(&spec).unwrap(),
-            ],
-        )
-        .unwrap();
-    }
-    let blocked_retry = fx
-        .send(json!({
-            "type": "retry_ci_job",
-            "pr": "mono#42",
-            "job": "buildkite/mono/mac-app-build",
-            "reason": "Should not bypass NonInfraFailure while kill switch is off"
-        }))
-        .await;
-    assert_eq!(blocked_retry["type"], "gatekeeper_rejected", "{blocked_retry}");
-    assert_eq!(blocked_retry["reason"], "non_infra_failure", "{blocked_retry}");
-    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
-
-    // 3. With the kill switch off, owner Yes on an already-open bound card
-    //    follows the previous resume behaviour without calling the provider.
-    let fx_resume = BgCiFixture::new(
-        DETERMINISTIC_TEST_LOG,
-        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
-        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
-    );
-    set_probe_head_sha(&fx_resume, OWNER_CI_HEAD_SHA);
-    let card_id = raise_owner_rerun_card(&fx_resume).await;
-    fx_resume
-        .state
-        .feature_flags
-        .set(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG, false)
-        .unwrap();
-    fx_resume.state.set_bg_coordinator_pid(None);
-    let execs_before = fx_resume
-        .state
-        .work_db
-        .list_executions(Some(&fx_resume.item.id))
-        .unwrap()
-        .len();
-    let resumed = fx_resume
-        .send(json!({
-            "type": "answer_operator_question",
-            "id": card_id,
-            "answer": {"kind": "yes_no", "value": true}
-        }))
-        .await;
-    assert_eq!(resumed["type"], "work_item_updated", "{resumed}");
-    assert_eq!(fx_resume.retry_calls.load(Ordering::SeqCst), 0);
-    let execs_after = fx_resume
-        .state
-        .work_db
-        .list_executions(Some(&fx_resume.item.id))
-        .unwrap()
-        .len();
-    assert!(
-        execs_after > execs_before,
-        "flag-off Yes on an existing bound card must follow previous resume behaviour"
-    );
-}
-
 async fn raise_owner_rerun_card(fx: &BgCiFixture) -> String {
     set_probe_head_sha(fx, OWNER_CI_HEAD_SHA);
     fx.state
@@ -824,7 +701,7 @@ async fn owner_approved_ci_rerun_resumes_open_card_whose_retry_already_succeeded
 }
 
 #[tokio::test]
-async fn owner_approved_ci_rerun_satisfies_already_running_check_and_ignores_infra_flag() {
+async fn owner_approved_ci_rerun_satisfies_already_running_check_and_discovers_in_flight_failure() {
     // 1. Approved check is already running in Buildkite (e.g. owner clicked Rebuild
     //    or an earlier timed-out retry actually reached the provider): Yes records
     //    the answer and returns the item to in_review without a provider call.
@@ -863,9 +740,8 @@ async fn owner_approved_ci_rerun_satisfies_already_running_check_and_ignores_inf
     assert_eq!(updated_running.status, boss_protocol::TaskStatus::InReview);
     assert_eq!(updated_running.blocked_reason, None);
 
-    // 2. With `bg_coordinator_infra_ci_rerun` OFF and sibling checks still in flight,
-    //    the owner approval path still discovers the failed check from `probe.pr_checks`
-    //    and executes the re-run.
+    // 2. With sibling checks still in flight, the owner approval path still
+    //    discovers the failed check from `probe.pr_checks` and executes the re-run.
     let fx_in_flight = BgCiFixture::with_behavior(
         DETERMINISTIC_TEST_LOG,
         vec![],
@@ -875,11 +751,6 @@ async fn owner_approved_ci_rerun_satisfies_already_running_check_and_ignores_inf
             ..Default::default()
         }),
     );
-    fx_in_flight
-        .state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG, false)
-        .unwrap();
     let in_flight_card_id = raise_owner_rerun_card(&fx_in_flight).await;
     {
         let mut map = fx_in_flight.probes.lock().unwrap();

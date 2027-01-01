@@ -73,9 +73,6 @@ pub(crate) async fn answer_operator_question(
     let escalation_decision = open_plan_escalation
         .as_ref()
         .and_then(|escalation| escalation.decision_for_answer(&answer));
-    let owner_approved_ci_rerun_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
     let mut ci_rerun_touched_work_item_ids: Vec<String> = Vec::new();
     if answered_yes_no == Some(true) {
         let open_target = match work_db.find_open_operator_question_for_answer(&target_id) {
@@ -92,8 +89,7 @@ pub(crate) async fn answer_operator_question(
                     },
                 ));
             }
-            if owner_approved_ci_rerun_enabled
-                && open_task.status == boss_protocol::TaskStatus::Blocked
+            if open_task.status == boss_protocol::TaskStatus::Blocked
                 && open_task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
             {
                 match super::ci_jobs::execute_owner_approved_ci_rerun(
@@ -134,7 +130,6 @@ pub(crate) async fn answer_operator_question(
             classified_routing: server_state
                 .feature_flags
                 .is_enabled("deferred_scope_classified_routing"),
-            owner_approved_ci_rerun: owner_approved_ci_rerun_enabled,
             post_merge_pr_metadata_followup_completion: server_state
                 .feature_flags
                 .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),

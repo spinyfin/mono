@@ -1392,25 +1392,17 @@ async fn infra_rerun_recommendation_question_triggers_rerun_records_on_card_and_
     }
     let parent_id = seed_progression_rerun_question(&fx, "gk_prog_1", "oq_prog_1", "spawn-prog-1");
 
-    // 1. Answering/dismissing the question WITHOUT performing the CI re-run is refused
-    //    and instructs the coordinator to run `bossctl ci log` + `bossctl ci retry` first.
+    // 1. Answering/dismissing the question WITHOUT performing the CI re-run is refused.
     let premature = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_prog_1",
             "outcome": placeholder_outcome("Try answering without retrying Buildkite"),
-            "resolution": {
-                "outcome": "answer",
-                "answer": {"kind": "multiple_choice", "value": "Start the checks again now"}
-            }
+            "resolution": {"outcome": "answer"}
         }))
         .await;
     assert_eq!(premature["type"], "gatekeeper_rejected", "{premature}");
-    assert_eq!(premature["reason"], "human_only", "{premature}");
-    assert!(
-        premature["message"].as_str().unwrap().contains("bossctl ci retry"),
-        "{premature}"
-    );
+    assert_eq!(premature["reason"], "invalid_resolution", "{premature}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 
     // 2. `read_ci_job_log` discovers the live failed check from `probe.pr_checks`
@@ -1807,44 +1799,6 @@ async fn non_infra_failure_and_mixed_failures_refuse_blanket_retry_and_follow_es
         *fx_mixed.retried_job_ids.lock().unwrap(),
         vec!["job-mix-infra".to_owned()]
     );
-
-    // 3. Kill switch `bg_coordinator_infra_ci_rerun` turned off restores the
-    //    single-job selector requirement and `YesNo`-only question withdrawal.
-    let fx_off = BgCiFixture::new(
-        DISK_FULL_LOG,
-        vec![bk_failure("buildkite/mono/bazel-build-test", "job-off")],
-        vec![bk_job("job-off", "bazel-build-test", "rascal", 36)],
-    );
-    fx_off
-        .state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG, false)
-        .unwrap();
-    fx_off.state.work_db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
-    seed_progression_rerun_question(&fx_off, "gk_off_1", "oq_off_1", "spawn-off-1");
-    let no_job_off = fx_off
-        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "flag off"}))
-        .await;
-    assert_eq!(no_job_off["type"], "gatekeeper_rejected", "{no_job_off}");
-    let explicit_off = fx_off
-        .send(json!({
-            "type": "retry_ci_job",
-            "pr": "mono#42",
-            "job": "bazel-build-test",
-            "reason": "explicit job with kill switch off"
-        }))
-        .await;
-    assert_eq!(explicit_off["type"], "ci_job_retried", "{explicit_off}");
-    let withdraw_off = fx_off
-        .send(json!({
-            "type": "resolve_gatekeeper_event",
-            "event_id": "gk_off_1",
-            "outcome": placeholder_outcome("Kill switch off restores human_only refusal on multiple-choice"),
-            "resolution": {"outcome": "answer"}
-        }))
-        .await;
-    assert_eq!(withdraw_off["type"], "gatekeeper_rejected", "{withdraw_off}");
-    assert_eq!(withdraw_off["reason"], "human_only", "{withdraw_off}");
 }
 
 #[tokio::test]
@@ -2114,14 +2068,15 @@ async fn non_ci_multiple_choice_resume_card_cannot_be_withdrawn_by_ci_retry() {
     assert_eq!(bare_withdraw["type"], "gatekeeper_rejected", "{bare_withdraw}");
     assert_eq!(bare_withdraw["reason"], "human_only", "{bare_withdraw}");
 
+    // Choosing the owner-only `Park it` option is still refused as `human_only`.
     let answered_withdraw = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_non_ci_1",
-            "outcome": placeholder_outcome("Attempt to answer non-CI product choice via CI retry"),
+            "outcome": placeholder_outcome("Attempt to park non-CI product choice via CI retry"),
             "resolution": {
                 "outcome": "answer",
-                "answer": {"kind": "multiple_choice", "value": "Gradual"}
+                "answer": {"kind": "multiple_choice", "value": "Park it"}
             }
         }))
         .await;

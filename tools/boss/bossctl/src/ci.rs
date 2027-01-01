@@ -22,8 +22,8 @@ pub(crate) enum CiAction {
     /// For the unattended background coordinator, retries are permitted only
     /// when the failure is infrastructure-classified, bounded to at most one
     /// automatic retry per check per head commit (falling back to once per
-    /// PR/job per hour when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun`
-    /// is off), and audited on the card and in the gatekeeper digest.
+    /// PR/job per hour when `head_sha` is unknown), and audited on the card
+    /// and in the gatekeeper digest.
     Retry {
         /// Pull request reference: `<repo#n>`, `<owner/repo#n>`, or full GitHub PR URL.
         #[arg(long)]
@@ -31,9 +31,7 @@ pub(crate) enum CiAction {
         /// Job/check name, step key, or provider job id. Omit to re-run all
         /// still-failed infrastructure-classified checks on the current PR head
         /// (skipping sibling checks that are already running or passed) or to
-        /// recover a failed build with no failed command. When
-        /// `bg_coordinator_infra_ci_rerun` is off, omit only for a failed build
-        /// with no failed command.
+        /// recover a failed build with no failed command.
         #[arg(long)]
         job: Option<String>,
         /// Short explanation of why the job is being retried (recorded in audit).

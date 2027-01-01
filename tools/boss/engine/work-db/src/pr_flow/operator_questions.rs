@@ -21,7 +21,6 @@ pub struct AnswerFlags {
     pub suppress_start: bool,
     pub candidate_decisions: bool,
     pub classified_routing: bool,
-    pub owner_approved_ci_rerun: bool,
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -445,7 +444,6 @@ impl WorkDb {
                 suppress_start,
                 candidate_decisions,
                 classified_routing,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -464,7 +462,6 @@ impl WorkDb {
             suppress_start,
             candidate_decisions,
             classified_routing,
-            owner_approved_ci_rerun,
             post_merge_pr_metadata_followup_completion,
         } = flags;
         let mut conn = self.connect()?;
@@ -582,7 +579,6 @@ impl WorkDb {
             .is_canonical(true)
             .candidate_decisions(candidate_decisions)
             .classified_routing(classified_routing)
-            .owner_approved_ci_rerun(owner_approved_ci_rerun)
             .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(

@@ -291,7 +291,7 @@ async fn forwarding_preserves_original_and_answer_bindings_and_requires_complete
     assert_eq!(stored["text"], "Continue this build?");
     let reply = request(
         &state,
-        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Resume"}})),
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Archive"}})),
     )
     .await;
     assert_eq!(reply["reason"], "event_required", "{reply}");
@@ -299,18 +299,20 @@ async fn forwarding_preserves_original_and_answer_bindings_and_requires_complete
 
 #[tokio::test]
 async fn owner_dispositions_and_file_count_approvals_remain_human_only_while_evaluating() {
-    for answer_type in [
-        json!({"kind": "create_prerequisite_task", "name": "", "brief": "", "file_count_bypass": {"files": 33, "limit": 30}}),
-        json!({"kind": "multiple_choice", "choices": ["Archive", "Resume"], "options": [{"label": "Archive", "disposition": "archive"}, {"label": "Resume", "disposition": "resume"}]}),
+    for (answer_type, answer) in [
+        (
+            json!({"kind": "create_prerequisite_task", "name": "", "brief": "", "file_count_bypass": {"files": 33, "limit": 30}}),
+            json!({"kind": "yes_no", "value": true}),
+        ),
+        (
+            json!({"kind": "multiple_choice", "choices": ["Archive", "Resume"], "options": [{"label": "Archive", "disposition": "archive"}, {"label": "Resume", "disposition": "resume"}]}),
+            json!({"kind": "multiple_choice", "value": "Archive"}),
+        ),
     ] {
         let (state, _dir, item) = fixture();
         question(&state, &item, answer_type);
         let before = snapshot(&state);
-        let reply = request(
-            &state,
-            resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
-        )
-        .await;
+        let reply = request(&state, resolution(json!({"outcome": "answer", "answer": answer}))).await;
         assert_eq!(reply["reason"], "human_only", "{reply}");
         assert_eq!(snapshot(&state), before);
     }
@@ -326,14 +328,6 @@ fn verbs_exhausted_card() -> Value {
             {"label": "Drop this review pass", "disposition": "archive"}
         ]
     })
-}
-
-fn enable_resume_answers(state: &ServerState) {
-    state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG, true)
-        .unwrap();
-    state.work_db.set_bg_coordinator_resume_answers(true).unwrap();
 }
 
 fn explanation_for(answer_type: &Value) -> String {
@@ -401,15 +395,8 @@ async fn refuse_then_forward(state: &Arc<ServerState>, item: &Task, answer_type:
 }
 
 #[tokio::test]
-async fn resume_answers_stay_forwarded_while_the_flag_is_off() {
-    let (state, _dir, item) = fixture();
-    refuse_then_forward(&state, &item, verbs_exhausted_card(), "Rebase and fix findings").await;
-}
-
-#[tokio::test]
 async fn resume_type_answer_is_accepted_and_the_work_re_dispatches() {
     let (state, _dir, item) = fixture();
-    enable_resume_answers(&state);
     question(&state, &item, verbs_exhausted_card());
     let asking = state
         .work_db
@@ -483,7 +470,6 @@ async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
         ),
     ] {
         let (state, _dir, item) = fixture();
-        enable_resume_answers(&state);
         wire_real_targets(&state, &item, &mut answer_type);
         refuse_then_forward(&state, &item, answer_type, choice).await;
     }
@@ -521,7 +507,6 @@ fn wire_real_targets(state: &ServerState, item: &Task, answer_type: &mut Value) 
 #[tokio::test]
 async fn restart_answer_clears_dispatch_failed_stamps() {
     let (state, _dir, item) = fixture();
-    enable_resume_answers(&state);
     question(
         &state,
         &item,
@@ -570,7 +555,6 @@ async fn restart_answer_clears_dispatch_failed_stamps() {
 #[tokio::test]
 async fn retry_ci_answer_resets_ci_attempts() {
     let (state, _dir, item) = fixture();
-    enable_resume_answers(&state);
     question(
         &state,
         &item,
@@ -620,7 +604,6 @@ async fn retry_ci_answer_resets_ci_attempts() {
 #[tokio::test]
 async fn resume_type_answer_on_a_failed_revision_queues_a_new_execution() {
     let (state, _dir) = test_server_state();
-    enable_resume_answers(&state);
     let product = create_test_product(&state.work_db);
     let parent = create_test_chore_manual(&state.work_db, product.id, "PR owner");
     state
@@ -2123,19 +2106,9 @@ async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity(
 }
 
 #[tokio::test]
-async fn pr_binding_kill_switch_and_combined_updates_leave_the_item_unchanged() {
+async fn pr_binding_combined_updates_leave_the_item_unchanged() {
     let (state, _dir, item) = fixture();
-    state.feature_flags.set("bg_coordinator_pr_binding", false).unwrap();
     let before = snapshot(&state);
-    let reply = request(
-        &state,
-        json!({"type":"update_work_item", "id":item.id, "patch":{"pr_url":"https://github.com/example/repo/pull/42"}}),
-    )
-    .await;
-    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
-    assert!(reply["message"].as_str().unwrap().contains("disabled"));
-    assert_eq!(snapshot(&state), before);
-    state.feature_flags.set("bg_coordinator_pr_binding", true).unwrap();
     let reply = request(&state, json!({"type":"update_work_item", "id":item.id, "patch":{"pr_url":"https://github.com/example/repo/pull/42", "description":"Replace brief"}})).await;
     assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
     assert!(reply["message"].as_str().unwrap().contains("combined"));
@@ -2189,7 +2162,7 @@ async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
     let reply = request(
         &state,
-        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Resume"}})),
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Archive"}})),
     )
     .await;
     assert_eq!(reply["reason"], "human_only", "{reply}");

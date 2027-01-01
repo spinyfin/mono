@@ -83,9 +83,6 @@ impl ServerState {
             }
             if matches!(record.origin, ProbeOrigin::ProjectPlanReview)
                 && record.is_project_plan_delivery_failure()
-                && self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
                 && let Some(server) = self._self_weak.upgrade()
             {
                 let run_id = record.run_id.clone();

@@ -1859,8 +1859,7 @@ impl WorkDb {
         }
         let now = now_string();
         let task = query_task(&tx, &event.work_item_id)?;
-        if crate::gatekeeper_resolution::over_limit_split_guard_enabled(&tx)?
-            && event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
+        if event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
             && task.as_ref().is_some_and(|t| {
                 t.status == TaskStatus::Blocked
                     && t.blocked_reason.as_deref() == Some("dependency")
