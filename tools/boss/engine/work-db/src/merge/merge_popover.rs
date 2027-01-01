@@ -1283,18 +1283,22 @@ fn resolve_with_admission_and_note(
         .and_then(|i| i.detail.as_deref())
         .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
     if queue == Some("queued") {
-        let detail = match continued_review_fix_detail {
-            Some(continued) => {
-                format!("{continued}\nThe pull request has been added to the merge queue.")
-            }
-            None => "The pull request has been added to the merge queue.".to_owned(),
+        let requeue_label = field("queue_requeue")
+            .and_then(|_| field("status_label"))
+            .filter(|label| !label.is_empty());
+        let added = "The pull request has been added to the merge queue.";
+        let detail = match (continued_review_fix_detail, requeue_label) {
+            (Some(continued), Some(label)) => format!("{continued}\n{label}"),
+            (Some(continued), None) => format!("{continued}\n{added}"),
+            (None, Some(label)) => label.to_owned(),
+            (None, None) => added.to_owned(),
         };
-        return status(
-            (Stage::InQueue, "Merge: in queue"),
-            &detail,
-            "progress",
-            MergeStep::External("the merge queue"),
-        );
+        let summary = if requeue_label.is_some() {
+            (Stage::InQueue, "Merge: requeued after failure")
+        } else {
+            (Stage::InQueue, "Merge: in queue")
+        };
+        return status(summary, &detail, "progress", MergeStep::External("the merge queue"));
     }
     if task.review_required_state.as_deref() == Some("required") {
         return status(

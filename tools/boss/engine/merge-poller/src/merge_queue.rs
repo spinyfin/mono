@@ -439,7 +439,15 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
             continue;
         }
         clear_github_merge_intent_on_observed_dequeue(work_db, publisher, candidate, &dequeue_events).await;
-        check_merge_queue_rebounce(
+        let requeue = crate::queue_ci_contract::QueueRequeueContext {
+            requeuer: queue_context.host.and_then(|host| host.queue_requeuer()),
+            current_probe: queue_context
+                .probe_results
+                .and_then(|probes| probes.get(&candidate.pr_url))
+                .and_then(|probe| probe.as_ref().ok()),
+            event_created_at: None,
+        };
+        check_merge_queue_rebounce_with_context(
             work_db,
             crate::queue_ci_contract::DetectionContext {
                 publisher,
@@ -448,6 +456,7 @@ pub(crate) async fn run_merge_queue_rebounce_pass_with_context(
             candidate,
             &dequeue_events,
             outcome,
+            requeue,
         )
         .await;
     }
@@ -704,12 +713,32 @@ pub(crate) async fn reconcile_observed_dequeue_heads_only(
 /// `ci_remediations` (with a transition-safe match against the synthetic
 /// `beforeCommit` for pre-head-key rows). Failed query chunks are logged at
 /// warning level and retried next sweep.
+#[cfg(test)]
 pub(crate) async fn check_merge_queue_rebounce(
     work_db: &WorkDb,
     context: crate::queue_ci_contract::DetectionContext<'_>,
     candidate: &PendingMergeCheck,
     dequeue_events: &HashMap<String, Vec<MergeQueueDequeueEvent>>,
     outcome: &mut SweepOutcome,
+) {
+    check_merge_queue_rebounce_with_context(
+        work_db,
+        context,
+        candidate,
+        dequeue_events,
+        outcome,
+        crate::queue_ci_contract::QueueRequeueContext::default(),
+    )
+    .await;
+}
+
+pub(crate) async fn check_merge_queue_rebounce_with_context(
+    work_db: &WorkDb,
+    context: crate::queue_ci_contract::DetectionContext<'_>,
+    candidate: &PendingMergeCheck,
+    dequeue_events: &HashMap<String, Vec<MergeQueueDequeueEvent>>,
+    outcome: &mut SweepOutcome,
+    requeue: crate::queue_ci_contract::QueueRequeueContext<'_>,
 ) {
     let Some(events) = dequeue_events.get(&candidate.pr_url) else {
         return;
@@ -855,14 +884,20 @@ pub(crate) async fn check_merge_queue_rebounce(
             failing_checks = failures.len(),
             "merge poller: fetched failing checks for merge-queue commit",
         );
-        if ci_watch::on_merge_queue_rebounce_detected(
+        if ci_watch::on_merge_queue_rebounce_detected_with_context(
             work_db,
             context,
             candidate,
-            pr_head_sha,
-            before_commit_sha,
-            event.queue_base_oid.as_deref(),
-            &failures,
+            ci_watch::MergeQueueRebounceEvent {
+                pr_head_sha,
+                queue_commit_sha: before_commit_sha,
+                queue_base_sha: event.queue_base_oid.as_deref(),
+                failures: &failures,
+                requeue: crate::queue_ci_contract::QueueRequeueContext {
+                    event_created_at: event.created_at.as_deref(),
+                    ..requeue
+                },
+            },
         )
         .await
         {
@@ -1024,12 +1059,16 @@ pub(crate) fn is_trunk_queue_product(work_db: &WorkDb, product_id: &str) -> bool
 /// read-side counterpart to [`merge_queue_detail_json`]'s write. Used only
 /// by [`renumber_merge_queue`] to re-sort and rebuild the blob for every
 /// currently queued member of a product.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub(crate) struct StoredMergeQueueDetail {
     source: Option<String>,
     state: Option<String>,
     enqueued_at: Option<String>,
     position: Option<i64>,
     queue_url: Option<String>,
+    status_label: Option<String>,
+    queue_requeue: Option<serde_json::Value>,
 }
 
 pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMergeQueueDetail {
@@ -1056,6 +1095,12 @@ pub(crate) fn parse_stored_merge_queue_detail(json: Option<&str>) -> StoredMerge
             .and_then(|v| v.get("queue_url"))
             .and_then(|v| v.as_str())
             .map(str::to_owned),
+        status_label: parsed
+            .as_ref()
+            .and_then(|v| v.get("status_label"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        queue_requeue: parsed.as_ref().and_then(|v| v.get("queue_requeue")).cloned(),
     }
 }
 
@@ -1133,15 +1178,19 @@ pub(crate) async fn renumber_merge_queue(work_db: &WorkDb, publisher: &dyn Execu
         // not merely a micro-optimisation.
         |detail, position| detail.position == Some(position),
         |detail, position| {
-            serde_json::to_string(&serde_json::json!({
+            let mut json = serde_json::json!({
                 "source": detail.source.as_deref().unwrap_or("github"),
                 "position": position,
                 "state": detail.state,
                 "enqueued_at": detail.enqueued_at,
                 "section_order": position,
                 "queue_url": detail.queue_url,
-            }))
-            .ok()
+                "status_label": detail.status_label,
+            });
+            if let Some(ref requeue) = detail.queue_requeue {
+                json["queue_requeue"] = requeue.clone();
+            }
+            serde_json::to_string(&json).ok()
         },
     )
     .await;

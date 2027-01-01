@@ -187,6 +187,15 @@ pub(crate) async fn mark_merged(
             "merge poller: card Merging lane state changed",
         );
     }
+    if let Some(head) = probe.head_ref_oid.as_deref()
+        && let Err(err) = work_db.mark_merge_queue_requeue_merged(&candidate.work_item_id, head)
+    {
+        tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            ?err,
+            "merge poller: failed to record the merged result of a merge-queue requeue",
+        );
+    }
     let Some(updated) = observation.completed_task else {
         if observation.changed {
             publisher

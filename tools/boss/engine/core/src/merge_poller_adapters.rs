@@ -837,6 +837,19 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 #[async_trait]
+impl boss_engine_merge_poller::queue_ci_contract::QueueRequeuer for CoreSweepHost {
+    async fn requeue_same_head(
+        &self,
+        work_db: &WorkDb,
+        candidate: &PendingMergeCheck,
+        pr_head_sha: &str,
+    ) -> anyhow::Result<bool> {
+        crate::merge_intent::requeue_after_queue_failure(work_db, candidate, self.merge.executor.as_ref(), pr_head_sha)
+            .await
+    }
+}
+
+#[async_trait]
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     async fn reconcile_ci_continuations(
         &self,
@@ -908,6 +921,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
             tracing::warn!(?err, "could not emit merge intent audit");
         }
+    }
+
+    fn queue_requeuer(&self) -> Option<&dyn boss_engine_merge_poller::queue_ci_contract::QueueRequeuer> {
+        Some(self)
     }
 }
 

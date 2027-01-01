@@ -225,6 +225,34 @@ pub struct DetectionContext<'a> {
     pub fetcher: &'a dyn ContractFetcher,
 }
 
+/// The engine's existing standing-merge-request submission path, used to put
+/// the same PR head back into GitHub's queue after a first failed queue
+/// construction. Implementations must reuse the merge-intent resubmit path
+/// rather than inventing a second enqueue mechanism.
+#[async_trait::async_trait]
+pub trait QueueRequeuer: Send + Sync {
+    /// Submit `pr_head_sha` for `candidate` under its active merge request.
+    /// `Ok(true)` means GitHub accepted the submission and the merge-intent
+    /// bookkeeping was updated; `Ok(false)` means nothing was submitted.
+    async fn requeue_same_head(
+        &self,
+        work_db: &boss_work_db::WorkDb,
+        candidate: &boss_work_db::PendingMergeCheck,
+        pr_head_sha: &str,
+    ) -> Result<bool>;
+}
+
+/// Per-observation inputs that can enable a single requeue. Absent inputs
+/// mean the legacy repair path is the only safe choice.
+#[derive(Clone, Copy, Default)]
+pub struct QueueRequeueContext<'a> {
+    pub requeuer: Option<&'a dyn QueueRequeuer>,
+    pub current_probe: Option<&'a boss_observation_contracts::PrLifecycleProbe>,
+    /// GitHub's timeline-event timestamp. Distinct dequeue observations of
+    /// the same queue commit remain distinct failures.
+    pub event_created_at: Option<&'a str>,
+}
+
 /// Fetcher for a product that declares no queue CI contract, so detection
 /// proceeds with the checks as the provider reported them.
 #[cfg(any(test, feature = "test-support"))]

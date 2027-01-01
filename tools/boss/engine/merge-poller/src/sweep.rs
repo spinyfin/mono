@@ -2644,6 +2644,14 @@ pub(crate) async fn update_pr_poll_state_with_generation(
         }
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
+    if !preserve_merge_queue_state && (merge_queue_state.is_some() || merge_queue_detail.is_some()) {
+        merge_queue_detail = crate::ci_watch::queue_requeue_card_detail(
+            work_db,
+            candidate,
+            probe.head_ref_oid.as_deref().unwrap_or_default(),
+            merge_queue_detail,
+        );
+    }
 
     let outcome = match work_db.update_task_pr_poll_state_with_raw_ci_and_generation(
         &candidate.work_item_id,

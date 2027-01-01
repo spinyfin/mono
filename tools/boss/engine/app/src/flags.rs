@@ -31,6 +31,7 @@ boss_feature_flags::declare_flags! {
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     FLAG_DECLARATION,
+    boss_engine_merge_poller::FLAG_DECLARATION,
     boss_experiments::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
 ];

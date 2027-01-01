@@ -257,6 +257,19 @@ impl ActiveProducts for EveryProductActive {
 /// optional passes.
 #[async_trait]
 pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + LoopPasses {
+    /// The standing-merge-request submit path, when this host has one. The
+    /// merge poller uses it to requeue a failed merge-queue construction once
+    /// before minting a repair. Hosts without a merge path return `None`,
+    /// leaving the ordinary repair behavior in place.
+    fn queue_requeuer(&self) -> Option<&dyn crate::queue_ci_contract::QueueRequeuer> {
+        None
+    }
+
+    /// Whether this PR family uses the size-based post-merge eligibility experiment.
+    fn post_merge_size_eligibility(&self, _cycle_root_id: &str) -> bool {
+        false
+    }
+
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
 
