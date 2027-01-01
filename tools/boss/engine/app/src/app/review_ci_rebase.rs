@@ -143,9 +143,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
     let merge_probe = server_state.merge_probe.clone();
     let cube_client = server_state.cube_client.clone();
     let publisher = server_state.publisher.clone();
-    let mechanical_rebase_enabled = server_state
-        .feature_flags
-        .is_enabled("conflict_ladder_mechanical_rebase");
     let carry_policy = boss_engine_runtime::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(Some(
         server_state.feature_flags.as_ref(),
     ));
@@ -284,16 +281,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     "This PR is up to date but its checks are failing; fix them before merging.",
                     &blocked_reason,
                 ),
-            );
-            return;
-        }
-        if !mechanical_rebase_enabled {
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
-                "This PR needs an update before merging, and automatic rebasing is disabled; enable automatic rebasing or push an updated branch, then request merge again.".to_owned(),
             );
             return;
         }

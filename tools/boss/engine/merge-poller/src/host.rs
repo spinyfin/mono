@@ -31,9 +31,9 @@ use boss_work_db::{CiContinuation, DraftWatch, PendingMergeCheck, PrStateChecker
 /// inline, is the host's decision; these are only the inputs the sweep owns.
 #[derive(Clone, Copy)]
 pub struct ConflictResponse<'a> {
-    /// The mechanical-rebase ladder is enabled (the `conflict_ladder_mechanical_rebase`
-    /// flag as the completion service reports it). `false` takes the worker-only
-    /// path: the conflict revision is spawned directly.
+    /// Whether this observation should run the mechanical-rebase ladder.
+    /// Fresh conflicts always enable it. Recovery re-arm uses [`Self::WORKER_ONLY`]
+    /// so a stranded parent respawns the worker without another engine rebase.
     pub ladder_enabled: bool,
     /// The cube client the sweep was given, for a host with no background
     /// remediator wired to fall back to running the ladder inline. `None` (and no

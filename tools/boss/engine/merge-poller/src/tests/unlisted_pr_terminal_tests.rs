@@ -66,9 +66,6 @@ impl CompletionRequests for AdmissionHandler {
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
         false
     }
-    fn mechanical_rebase_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }

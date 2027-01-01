@@ -417,14 +417,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the rung-1 engine-direct mechanical rebase is enabled on the
-    /// conflict-watch path. Read by the merge poller's conflict sweep to
-    /// decide whether to hand `on_conflict_detected` a live `CubeClient` for
-    /// the escalation ladder. Enabled by default; setting the flag to false disables it.
-    pub fn mechanical_rebase_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("conflict_ladder_mechanical_rebase")
-    }
-
     /// Queue the rollout-gated immutable source capture after a lifecycle
     /// seam has already verified and bound a PR to this execution. The
     /// reconciler resolves revision executions to the owning root series.
@@ -832,10 +824,6 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
         WorkerCompletionHandler::stacked_pr_auto_structuring_enabled(self)
-    }
-
-    fn mechanical_rebase_enabled(&self) -> bool {
-        WorkerCompletionHandler::mechanical_rebase_enabled(self)
     }
 
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {

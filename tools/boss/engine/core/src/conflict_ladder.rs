@@ -296,8 +296,8 @@ pub enum LadderOutcome {
 ///   resolution; no worker revision was spawned.
 /// - `"generic"` — no mechanical rung applied; a full (or small-agent,
 ///   rung 2) worker revision will be spawned.
-/// - `"skip"` — the ladder was never attempted at all (e.g. the
-///   `conflict_ladder_mechanical_rebase` feature flag was set to `false`).
+/// - `"skip"` — the ladder was never attempted at all (e.g. no cube client
+///   was available).
 pub(crate) fn log_routing_verdict(
     work_item_id: &str,
     pr: Option<u64>,

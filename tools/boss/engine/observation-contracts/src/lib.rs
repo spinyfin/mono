@@ -958,7 +958,6 @@ pub trait CompletionRequests: Send + Sync {
     }
     fn speculative_conflict_prediction_enabled(&self) -> bool;
     fn stacked_pr_auto_structuring_enabled(&self) -> bool;
-    fn mechanical_rebase_enabled(&self) -> bool;
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer;
     /// Admission-time `delta_rereview` decision for an automatic pre-merge
     /// review of `work_item_id` (whether to admit the single-reviewer
@@ -1181,10 +1180,6 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
         T::stacked_pr_auto_structuring_enabled(self.as_ref())
-    }
-
-    fn mechanical_rebase_enabled(&self) -> bool {
-        T::mechanical_rebase_enabled(self.as_ref())
     }
 
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {

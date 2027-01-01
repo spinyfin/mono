@@ -136,7 +136,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    /// The engine as it runs with `conflict_ladder_mechanical_rebase` off, so a
+    /// The engine as it runs without a cube client or background remediator, so a
     /// conflicting PR is handled by a conflict-resolution revision and nothing
     /// reaches for a cube workspace.
     pub(super) fn new() -> Self {
@@ -147,7 +147,7 @@ impl Fixture {
         Self::build(budget, None)
     }
 
-    /// The engine as it runs by default, with the mechanical rebase rung on:
+    /// The engine as it runs by default, with the mechanical rebase remediator:
     /// conflicts go to the merge poller's bounded background remediator, here
     /// `ladder`.
     pub(super) fn with_ladder(ladder: Arc<RecordingLadder>) -> Self {
@@ -196,9 +196,6 @@ impl Fixture {
         let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
             dir.path().join("feature-flags.toml"),
         ));
-        flags
-            .set("conflict_ladder_mechanical_rebase", ladder.is_some())
-            .unwrap();
         for (flag, enabled) in overrides {
             flags.set(flag, *enabled).unwrap();
         }
@@ -223,7 +220,6 @@ impl Fixture {
             .work_db(db.clone())
             .probe(probe.clone())
             .publisher(publisher)
-            .cube_client(Arc::new(NoopCubeClient))
             .completion(handler)
             .host(Arc::new(host))
             .coordinator(make_coordinator(db.clone(), 1))
