@@ -33,6 +33,8 @@ WORKER_SETTINGS_VISIBILITY = _pkg_visibility(WORKER_SETTINGS_CONSUMERS)
 CORE_RUNTIME_VISIBILITY = _pkg_visibility(CORE_RUNTIME_CONSUMERS)
 
 _PROVIDER_PACKAGES = [
+    "merge-poller",
+    "live-status-runtime",
     "live-worker-state",
     "dispatch",
     "worker-settings",
@@ -40,6 +42,7 @@ _PROVIDER_PACKAGES = [
 ]
 
 FIXTURE_BOUNDARY_SRC_TARGETS = {
+    "merge-poller": "//tools/boss/engine/merge-poller:fixture_boundary_srcs",
     "app": "//tools/boss/engine/app:srcs",
     "completion": "//tools/boss/engine/completion:fixture_boundary_srcs",
     "core": "//tools/boss/engine/core:fixture_boundary_srcs",

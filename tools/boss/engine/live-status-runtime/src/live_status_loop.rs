@@ -868,6 +868,13 @@ impl LiveStatusManager {
     /// and lets a missing slot fall through.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_slot(&self, slot_id: u8) -> bool {
+        self.__fixture_has_slot(slot_id)
+    }
+
+    /// Observe only slot membership through the test-only facade.
+    #[doc(hidden)]
+    #[doc(alias = "fixture_control")]
+    pub fn __fixture_has_slot(&self, slot_id: u8) -> bool {
         self.slots
             .lock()
             .expect("manager mutex poisoned")

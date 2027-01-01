@@ -660,6 +660,7 @@ rust_test(
         "//tools/boss/credential-store",
         "//tools/boss/engine/core:runtime",
         "//tools/boss/engine/driver",
+        "//tools/boss/engine/service-fixture-adapters",
         "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
         "//tools/boss/tmux",

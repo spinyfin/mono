@@ -294,3 +294,5 @@ async fn custom_production_cube_inherits_stub_and_trait_defaults() {
         "unlisted required methods retain their unimplemented default"
     );
 }
+
+mod app_fixture_controls;

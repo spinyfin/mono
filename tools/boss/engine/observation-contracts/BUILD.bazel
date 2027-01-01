@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-publication:__pkg__",
+        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
     deps = [
         "//tools/boss/engine/work-db",

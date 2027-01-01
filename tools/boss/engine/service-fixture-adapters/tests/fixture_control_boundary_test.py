@@ -79,13 +79,18 @@ def _find_violations(
 
 def collect_fixture_control_names(source: str) -> set[str]:
     """Names of functions whose definition carries `#[doc(alias = "fixture_control")]`."""
+    markers = list(FIXTURE_CONTROL_ATTR.finditer(source))
+    if not markers:
+        return set()
     code = _blank_lexemes(source)
     names: set[str] = set()
-    for match in ITEM.finditer(code):
-        if match["kind"] != "fn":
+    for marker in markers:
+        if code[marker.start():marker.start() + 2] != "#[":
             continue
-        attrs = source[match.start():match.start("kind")]
-        if FIXTURE_CONTROL_ATTR.search(attrs):
+        # Match only at the attribute, rather than searching every byte of
+        # every source file with ITEM's optional whitespace/attribute prefix.
+        match = ITEM.match(code, marker.start())
+        if match and match["kind"] == "fn":
             names.add(match["name"])
     return names
 
@@ -417,6 +422,25 @@ class BoundaryRegressionTests(unittest.TestCase):
         self.assertEqual(names, {"pop_pending_probe"})
         self.assertEqual(violations(source, "app/src/app/probes.rs", fixture_names=names), [6])
 
+    def test_control_markers_in_comments_and_strings_are_ignored(self):
+        self.assertEqual(collect_fixture_control_names(
+            '// #[doc(alias = "fixture_control")]\nfn ordinary() {}\n'
+            'const TEXT: &str = r##"#[doc(alias = "fixture_control")] fn fake() {}"##;'
+        ), set())
+
+    def test_service_controls_reject_shipped_callers_including_providers(self):
+        for provider, name in [
+            ("live-status-runtime/src/live_status_loop.rs", "__fixture_has_slot"),
+            ("merge-poller/src/lib.rs", "__fixture_sweep_deferred_review_admission"),
+        ]:
+            source = ('#[doc(hidden)]\n#[doc(alias = "fixture_control")]\n'
+                      f'pub fn {name}() {{}}\n'
+                      f'fn shipped() {{ {name}(); }}\n')
+            names = frozenset(collect_fixture_control_names(source))
+            self.assertEqual(violations(source, provider, fixture_names=names), [4])
+            self.assertEqual(violations(f'use provider::{name};', "app/src/app.rs",
+                                        fixture_names=names), [1])
+
     def test_marked_fixture_control_cfg_test_call_is_allowed(self):
         source = '''#[doc(alias = "fixture_control")]
         pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
@@ -449,10 +473,11 @@ fn production() {}
         self.assertEqual(list(_cfg_test_mod_matches(source, code)), [])
 
 
-def _collect_fixture_control_names_from_app(engine: Path) -> frozenset[str]:
+def _collect_fixture_control_names(engine: Path, packages: list[str]) -> frozenset[str]:
     names: set[str] = set()
-    for path in sorted((engine / "app" / "src").rglob("*.rs")):
-        names.update(collect_fixture_control_names(path.read_text()))
+    for package in packages:
+        for path in sorted((engine / package / "src").rglob("*.rs")):
+            names.update(collect_fixture_control_names(path.read_text()))
     return frozenset(names)
 
 
@@ -484,9 +509,9 @@ def main() -> int:
     root = _workspace_root()
     engine = root / "tools/boss/engine"
     cfg_test_files = _collect_cfg_test_files(engine, packages)
-    fixture_names = _collect_fixture_control_names_from_app(engine)
+    fixture_names = _collect_fixture_control_names(engine, packages)
     if not fixture_names:
-        print("ERROR: no #[doc(alias = \"fixture_control\")] markers found in app/src", file=sys.stderr)
+        print("ERROR: no #[doc(alias = \"fixture_control\")] markers found in provider sources", file=sys.stderr)
         return 1
     fixture_pattern = _fixture_name_pattern(fixture_names)
 

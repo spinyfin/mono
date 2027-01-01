@@ -1115,3 +1115,27 @@ mod coordinator_judgement_routing_tests {
         assert_eq!(HISTORY_READS.load(Ordering::SeqCst), reads);
     }
 }
+
+/// Fixture-only entry to deferred admission; shipped callers are rejected by the boundary check.
+#[doc(hidden)]
+#[doc(alias = "fixture_control")]
+pub async fn __fixture_sweep_deferred_review_admission(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    enqueuer: &dyn ReviewBatchEnqueuer,
+    route: &(dyn Fn(&WorkDb, &str) -> boss_observation_contracts::DeltaRereviewDecision + Sync),
+    batch_size: usize,
+) -> SweepOutcome {
+    let mut outcome = SweepOutcome::default();
+    deferred_review_admission::sweep_deferred_review_admission_with(
+        db,
+        publisher,
+        enqueuer,
+        route,
+        None,
+        batch_size,
+        &mut outcome,
+    )
+    .await;
+    outcome
+}

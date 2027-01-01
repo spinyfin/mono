@@ -10,6 +10,9 @@ load(
 exports_files(["Cargo.toml"])
 
 _PROD_DEPS = [
+    "//tools/boss/engine/merge-poller",
+    "//tools/boss/engine/observation-contracts",
+    "//tools/boss/engine/merge-poller-fixture-recipes",
     "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/work-db-test-support",
@@ -51,7 +54,7 @@ rust_test(
     name = "service_fixture_adapters_test",
     size = "small",
     timeout = "moderate",
-    srcs = ["tests/production_controls.rs"],
+    srcs = glob(["tests/*.rs"]),
     crate_root = "tests/production_controls.rs",
     edition = "2024",
     env = {"HOME": "/tmp"},
@@ -64,6 +67,7 @@ rust_test(
         "//tools/boss/engine/execution-fixture-recipes",
         "//tools/boss/engine/live-worker-state",
         "//tools/boss/engine/metrics",
+        "//tools/boss/engine/observation-contracts",
         "//tools/boss/engine/recovery",
         "//tools/boss/engine/rpc-session-queue",
         "//tools/boss/engine/work-db",
