@@ -1677,6 +1677,7 @@ fn deferred_scope_payload_from_args(
         OperatorQuestion,
     };
 
+    let proposed_outcome = proposed_outcome_from_args(&args)?;
     let human_setup = args
         .human_setup_file
         .map(|path| {
@@ -1712,7 +1713,6 @@ fn deferred_scope_payload_from_args(
         || !args.dispositions.is_empty()
         || raw_explanation.is_some();
 
-    let proposed_outcome = proposed_outcome_from_args(&args)?;
     if category == DeferredScopeCategory::Blocked && proposed_outcome.is_some() {
         return Err(CliError::usage(
             "--outcome and follow-up flags only apply when --category is later",
