@@ -51,6 +51,10 @@ use async_trait::async_trait;
 use tokio::sync::Notify;
 
 use boss_event_bus::Event;
+
+mod flags;
+pub use flags::{FLAG_DECLARATION, MERGE_QUEUE_REQUEUE_AFTER_FAILURE};
+
 pub use boss_github::{CiProvider, RequiredCheckFailure};
 use boss_github::{fetch_failing_checks_for_commit, parse_provider_job_id, provider_for_url};
 pub(crate) use boss_observation_contracts::{
@@ -134,6 +138,7 @@ pub mod blocking_signal;
 pub mod ci_main_red;
 pub mod ci_stall;
 pub mod ci_watch;
+mod ci_watch_requeue;
 pub mod host;
 pub mod merge_queue_renumber;
 pub mod mutation_guard;

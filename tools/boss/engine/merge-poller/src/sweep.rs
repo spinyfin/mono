@@ -526,6 +526,7 @@ pub(crate) async fn reconcile_batch_unlocked(
             host,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer: host.and_then(|host| host.queue_requeuer()),
         },
         &mut outcome,
     )
@@ -597,6 +598,7 @@ pub async fn reconcile_pr_on_demand(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     gh_scope(callers::MERGE_POLLER_REQUESTED, async {
         match tokio::time::timeout(
@@ -604,7 +606,9 @@ pub async fn reconcile_pr_on_demand(
             with_pr_apply_locks(
                 work_db,
                 std::slice::from_ref(&candidate.pr_url),
-                Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
+                Box::pin(reconcile_pr_on_demand_inner(
+                    work_db, probe, publisher, candidate, requeuer,
+                )),
             ),
         )
         .await
@@ -621,6 +625,7 @@ async fn reconcile_pr_on_demand_inner(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     let mut outcome = SweepOutcome::default();
     let urls = std::slice::from_ref(&candidate.pr_url);
@@ -774,6 +779,7 @@ async fn reconcile_pr_on_demand_inner(
             host: None,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer,
         },
         &mut outcome,
     )
@@ -2642,6 +2648,14 @@ pub(crate) async fn update_pr_poll_state_with_generation(
         }
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
+    if !preserve_merge_queue_state && (merge_queue_state.is_some() || merge_queue_detail.is_some()) {
+        merge_queue_detail = crate::ci_watch::queue_requeue_card_detail(
+            work_db,
+            candidate,
+            probe.head_ref_oid.as_deref().unwrap_or_default(),
+            merge_queue_detail,
+        );
+    }
 
     let outcome = match work_db.update_task_pr_poll_state_with_raw_ci_and_generation(
         &candidate.work_item_id,

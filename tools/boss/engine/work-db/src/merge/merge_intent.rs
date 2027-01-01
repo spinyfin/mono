@@ -1410,6 +1410,24 @@ impl WorkDb {
     /// (see [`MergeIntentRearm`]). `approved_head_sha` keeps the head the
     /// person approved; `decided_head_sha` records the head merged instead.
     pub fn record_merge_intent_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, false)
+    }
+
+    /// Record the same rearm for the one merge-queue requeue of a failed queue
+    /// construction. The failed-checks dequeue stamped this request as owed a
+    /// CI fix; the requeue answers that obligation without a `ci_remediations`
+    /// row, so the stamp is cleared in the same transaction. Remerge callers
+    /// keep their existing behaviour through [`Self::record_merge_intent_rearm`].
+    pub fn record_merge_queue_requeue_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, true)
+    }
+
+    fn record_merge_intent_rearm_inner(
+        &self,
+        intent_id: &str,
+        head_sha: &str,
+        clears_fix_owed: bool,
+    ) -> Result<MergeIntentRearm> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(intent) = query_intent(&tx, "id = ?1", [intent_id])? else {
@@ -1457,12 +1475,16 @@ impl WorkDb {
         } else {
             1
         };
+        let clear_fix_owed = if clears_fix_owed { ", fix_owed_since = NULL" } else { "" };
         tx.execute(
-            "UPDATE merge_intents
+            &format!(
+                "UPDATE merge_intents
              SET automatic_merges = ?3,
                  decided_head_sha = ?2,
                  reason = CASE WHEN reason = ?4 THEN NULL ELSE reason END
-             WHERE id = ?1",
+                 {clear_fix_owed}
+             WHERE id = ?1"
+            ),
             params![
                 intent_id,
                 head_sha,

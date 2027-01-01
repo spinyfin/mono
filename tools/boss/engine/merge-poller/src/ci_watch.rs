@@ -77,6 +77,48 @@ pub(crate) fn log_ci_failure_deferred(candidate: &PendingMergeCheck, gate: &'sta
     );
 }
 
+pub(crate) async fn report_merge_queue_requeue_failure(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    error: &str,
+) {
+    const KIND: &str = boss_engine_storage_values::attention_kinds::MERGE_QUEUE_REQUEUE_FAILED_ATTENTION_KIND;
+    let result = (|| -> Result<Option<boss_protocol::WorkAttentionItem>> {
+        if work_db
+            .reraise_open_work_item_attention(&candidate.work_item_id, KIND)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(work_db.create_attention_item(CreateAttentionItemInput {
+            execution_id: None,
+            work_item_id: Some(candidate.work_item_id.clone()),
+            kind: KIND.to_owned(),
+            status: None,
+            title: "Merge queue requeue failed".to_owned(),
+            body_markdown: format!(
+                "Boss could not put {} back into the merge queue after its first queue CI failure: {error}. The ordinary automatic CI repair path is taking over.",
+                candidate.pr_url
+            ),
+            resolved_at: None,
+        })?))
+    })();
+    match result {
+        Ok(Some(item)) => {
+            publisher
+                .publish_frontend_event_on_product(&candidate.product_id, FrontendEvent::AttentionItemCreated { item })
+                .await;
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(
+            work_item_id = %candidate.work_item_id,
+            ?err,
+            "ci_watch: could not report the merge-queue requeue failure",
+        ),
+    }
+}
+
 fn log_in_flight_ci_fix_deferred(candidate: &PendingMergeCheck, in_flight: &InFlightCiFixRevision) {
     match in_flight.remediation_attempt_id.as_deref() {
         Some(attempt_id) => tracing::info!(
@@ -1212,67 +1254,10 @@ pub(crate) mod ci_log_reader_hooks {
     }
 }
 
-/// Entry point for merge-queue rebounce detection.
-///
-/// Called from `merge_poller::sweep` when a `RemovedFromMergeQueueEvent`
-/// with `reason=FAILED_CHECKS` is detected for an `in_review` PR.
-/// Unlike [`on_ci_failure_detected`], the PR's own per-branch CI is
-/// green; the failure is on the **synthetic merge commit**
-/// (`before_commit_sha`) that GitHub assembled when the PR was in the
-/// queue. The worker must look at *that* SHA's CI logs, rebase onto
-/// current `main`, and re-enqueue after pushing.
-///
-/// Shares the same `blocked: ci_failure` / `ci_remediation` flow as
-/// per-PR CI failures but sets `failure_kind='merge_queue_rebounce'`
-/// and stores `before_commit_sha` so the worker prompt and CI-log
-/// fetch path know which SHA is failing.
-///
-/// Returns `true` when the parent transitions to `blocked: ci_failure`.
-pub async fn on_merge_queue_rebounce_detected(
-    work_db: &WorkDb,
-    context: crate::queue_ci_contract::DetectionContext<'_>,
-    candidate: &PendingMergeCheck,
-    pr_head_sha: &str,
-    before_commit_sha: &str,
-    queue_base_sha: Option<&str>,
-    failures: &[RequiredCheckFailure],
-) -> bool {
-    let publisher = context.publisher;
-    match work_db.ci_remediation_exists_for_merge_queue_episode(&candidate.work_item_id, pr_head_sha, before_commit_sha)
-    {
-        Ok(true) => {
-            end_merge_intent_if_ci_fix_declined(work_db, candidate, MergeIntentCiFixDecline::EpisodeAlreadyHandled);
-            return false;
-        }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(?err, "failed to inspect merge-queue episode; deferring detection");
-            return false;
-        }
-    }
-    let discriminator = merge_queue_rebounce_discriminator(pr_head_sha);
-    on_queue_side_failure_detected(
-        work_db,
-        publisher,
-        context.fetcher,
-        candidate,
-        None,
-        QueueSideFailureEpisode {
-            // Keep rebounces disjoint from ordinary `pr_branch_ci` rows,
-            // whose UNIQUE key also uses a raw PR head SHA. The raw head is
-            // still retained as the event's provenance for the reaper and
-            // suppression migration below.
-            discriminator: &discriminator,
-            suppression_discriminator: pr_head_sha,
-            before_commit_sha: Some(before_commit_sha),
-            queue_base_sha,
-            failure_kind: "merge_queue_rebounce",
-            labels: &[],
-        },
-        failures,
-    )
-    .await
-}
+pub(crate) use crate::ci_watch_requeue::queue_requeue_card_detail;
+pub use crate::ci_watch_requeue::{
+    MergeQueueRebounceEvent, on_merge_queue_rebounce_detected, on_merge_queue_rebounce_detected_with_context,
+};
 
 /// End a standing merge request that is waiting for a CI fix this path has
 /// declined to mint. No-ops unless the request stamped `fix_owed_since`.
@@ -1298,27 +1283,36 @@ pub(crate) fn end_merge_intent_if_ci_fix_declined(
     }
 }
 
+/// The failing checks for one queue-side episode, optionally pre-encoded.
+/// The override is used when a second merge-queue failure must carry both
+/// constructions' evidence; ordinary callers encode `failures`.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueSideFailureEvidence<'a> {
+    pub(crate) failures: &'a [RequiredCheckFailure],
+    pub(crate) encoded_override: Option<&'a str>,
+}
+
 /// The per-caller facts [`on_queue_side_failure_detected`] needs — bundled
 /// (rather than four more positional args) to keep the shared helper under
 /// the repo's `too_many_arguments` lint threshold.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-struct QueueSideFailureEpisode<'a> {
+pub(crate) struct QueueSideFailureEpisode<'a> {
     /// The dedup key stored as `ci_remediations.head_sha_at_trigger`.
-    discriminator: &'a str,
+    pub(crate) discriminator: &'a str,
     /// The key used for human CI-failure suppressions. Merge-queue
     /// discriminators are namespaced for database uniqueness, while existing
     /// suppressions are keyed by the raw PR head.
-    suppression_discriminator: &'a str,
+    pub(crate) suppression_discriminator: &'a str,
     /// The `ci_remediations.before_commit_sha` provenance column — `Some`
     /// for a merge-queue rebounce (the synthetic merge SHA), `None` for a
     /// Trunk eviction (no equivalent commit is persisted).
-    before_commit_sha: Option<&'a str>,
-    queue_base_sha: Option<&'a str>,
-    failure_kind: &'a str,
+    pub(crate) before_commit_sha: Option<&'a str>,
+    pub(crate) queue_base_sha: Option<&'a str>,
+    pub(crate) failure_kind: &'a str,
     /// PR labels, for the auto-pr-maintenance-disabled gate. Trunk evictions
     /// have none available at the call site, so callers pass `&[]`.
-    labels: &'a [String],
+    pub(crate) labels: &'a [String],
 }
 
 /// Shared implementation behind [`on_merge_queue_rebounce_detected`] and
@@ -1329,7 +1323,7 @@ struct QueueSideFailureEpisode<'a> {
 /// spawn. Only the dedup `discriminator`, the `failure_kind` literal, the
 /// `before_commit_sha` provenance column, and the `labels` gate (Trunk
 /// evictions have none) differ between callers — see [`QueueSideFailureEpisode`].
-async fn on_queue_side_failure_detected(
+pub(crate) async fn on_queue_side_failure_detected(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     fetcher: &dyn crate::queue_ci_contract::ContractFetcher,
@@ -1337,6 +1331,44 @@ async fn on_queue_side_failure_detected(
     head_ref_name: Option<&str>,
     episode: QueueSideFailureEpisode<'_>,
     failures: &[RequiredCheckFailure],
+) -> bool {
+    on_queue_side_failure_detected_inner(
+        work_db,
+        publisher,
+        fetcher,
+        candidate,
+        head_ref_name,
+        episode,
+        QueueSideFailureEvidence {
+            failures,
+            encoded_override: None,
+        },
+    )
+    .await
+}
+
+/// Same as [`on_queue_side_failure_detected`], with a pre-encoded
+/// `failed_checks` list for the second queue failure's combined evidence.
+pub(crate) async fn on_queue_side_failure_detected_with_evidence(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    fetcher: &dyn crate::queue_ci_contract::ContractFetcher,
+    candidate: &PendingMergeCheck,
+    head_ref_name: Option<&str>,
+    episode: QueueSideFailureEpisode<'_>,
+    evidence: QueueSideFailureEvidence<'_>,
+) -> bool {
+    on_queue_side_failure_detected_inner(work_db, publisher, fetcher, candidate, head_ref_name, episode, evidence).await
+}
+
+async fn on_queue_side_failure_detected_inner(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    fetcher: &dyn crate::queue_ci_contract::ContractFetcher,
+    candidate: &PendingMergeCheck,
+    head_ref_name: Option<&str>,
+    episode: QueueSideFailureEpisode<'_>,
+    evidence: QueueSideFailureEvidence<'_>,
 ) -> bool {
     let QueueSideFailureEpisode {
         discriminator,
@@ -1346,6 +1378,8 @@ async fn on_queue_side_failure_detected(
         failure_kind,
         labels,
     } = episode;
+    let failures = evidence.failures;
+    let failed_checks_override = evidence.encoded_override;
     if failures.is_empty() {
         // Confirmed queue rejection with no construction-build / check-run
         // names attached. GitHub-native rebounce hits this when evidence
@@ -1531,9 +1565,11 @@ async fn on_queue_side_failure_detected(
         }
     }
 
-    // Queue-side failures are always `fix` — the semantic conflict requires
-    // a worker to rebase and potentially resolve incompatible changes;
-    // `retrigger` would not help.
+    // A queue-side failure usually needs a worker to rebase and resolve
+    // incompatible changes, so this shared path mints `fix`. A GitHub
+    // merge-queue failure that has not yet used its one requeue is retried
+    // before reaching here; Trunk evictions have no such retry and always
+    // take this path.
     let pr_number = stored_pr_number(&candidate.pr_url).unwrap_or(0);
 
     // `discriminator` serves as `head_sha_at_trigger` so the unique key
@@ -1542,23 +1578,21 @@ async fn on_queue_side_failure_detected(
     // duplicate detection must not spend another remediation budget. Verified
     // requeue delivery archives that key by queue SHA, admitting a later failed
     // construction at the same head while preserving dedup of the old episode.
-    let failed_checks = match crate::queue_ci_contract::snapshot_with(
-        fetcher,
-        &candidate.pr_url,
-        &encode_failed_checks(failures),
-    )
-    .await
-    {
-        Ok(checks) => checks,
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "cannot resolve queue CI verification contract; surfacing attention"
-            );
-            crate::queue_ci_contract::surface_error(work_db, publisher, candidate, &err).await;
-            return false;
-        }
-    };
+    let encoded_failures = failed_checks_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| encode_failed_checks(failures));
+    let failed_checks =
+        match crate::queue_ci_contract::snapshot_with(fetcher, &candidate.pr_url, &encoded_failures).await {
+            Ok(checks) => checks,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "cannot resolve queue CI verification contract; surfacing attention"
+                );
+                crate::queue_ci_contract::surface_error(work_db, publisher, candidate, &err).await;
+                return false;
+            }
+        };
     let input = CiRemediationInsertInput {
         product_id: candidate.product_id.clone(),
         work_item_id: candidate.work_item_id.clone(),

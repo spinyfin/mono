@@ -187,6 +187,40 @@ pub(crate) async fn mark_merged(
             "merge poller: card Merging lane state changed",
         );
     }
+    if let Some(head) = probe.head_ref_oid.as_deref() {
+        let requeue = work_db
+            .merge_queue_requeue_for_head(&candidate.work_item_id, head)
+            .ok()
+            .flatten();
+        match work_db.mark_merge_queue_requeue_merged(&candidate.work_item_id, head) {
+            Ok(true) => {
+                if let Some(row) = requeue {
+                    // Fail-then-pass is the flaky-test evidence: keep the
+                    // failed checks, queue construction and head available
+                    // even though no production reader consumes the row yet.
+                    tracing::info!(
+                        work_item_id = %candidate.work_item_id,
+                        pr_url = %candidate.pr_url,
+                        pr_head_sha = head,
+                        queue_commit_sha = ?row.queue_commit_sha,
+                        queue_base_sha = ?row.queue_base_sha,
+                        failed_checks = %row.failed_checks,
+                        requeue_status = %row.status,
+                        merged_result = if row.status == "failed_again" { "merged_after_repair" } else { "merged" },
+                        "merge poller: merge-queue requeue failed then passed",
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    ?err,
+                    "merge poller: failed to record the merged result of a merge-queue requeue",
+                );
+            }
+        }
+    }
     let Some(updated) = observation.completed_task else {
         if observation.changed {
             publisher

@@ -1413,6 +1413,7 @@ pub(super) async fn handle_recheck_pr_checks(ctx: Dispatch, req: boss_protocol::
         server_state.merge_probe.as_ref(),
         server_state.publisher.as_ref(),
         &candidate,
+        Some(server_state.sweep_host.as_ref()),
     )
     .await
     {

@@ -456,6 +456,13 @@ declare_attention_kinds! {
         ClearedBy::HumanDecision,
         "A store cleanup failed at least three times. Filed once per store against a recorded execution; retries continue while archive cleanup stays protected. Inspect the host, path and error before dismissing.";
 
+    /// A merge-queue requeue submission failed before an automatic CI repair
+    /// could take over. The repair is still minted; this records why the
+    /// one-shot retry did not happen.
+    MERGE_QUEUE_REQUEUE_FAILED_ATTENTION_KIND = "merge_queue_requeue_failed",
+        ClearedBy::HumanDecision,
+        "The engine already fell back to the ordinary CI repair, so the item is not stranded. The attention records the failed retry for an operator to inspect rather than hiding a lost queue submission.";
+
     /// `work_attention_items.kind` filed when the tripwire halts a task
     /// pending explicit sign-off. Shared by the worker-driven `pr_review`
     /// path (`completion.rs`) and the escalation ladder's mechanical-rung

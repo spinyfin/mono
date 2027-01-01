@@ -1351,6 +1351,7 @@ pub async fn run_one_pass_tracked(
                                         host,
                                         probe_results: Some(&snapshot.results),
                                         merge_in_flight: merge_in_flight.as_ref(),
+                                        requeuer: host.and_then(|host| host.queue_requeuer()),
                                     },
                                     &mut outcome,
                                 )

@@ -399,6 +399,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_intent_review_runs::migrate,
         },
         Migration {
+            id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
+            apply: crate::ci::ci_queue_requeues::migrate,
+        },
+        Migration {
             id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
             apply: crate::merge_end_withdrawal::migrate,
         },
