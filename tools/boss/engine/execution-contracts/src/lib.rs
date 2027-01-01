@@ -536,20 +536,6 @@ pub trait CubeClient: Send + Sync {
         let _ = (workspace_path, pr);
         Err(anyhow!("rebase_workspace is not supported by this CubeClient"))
     }
-    /// Like [`Self::rebase_workspace`] but passes `--no-push`: run the
-    /// engine-direct structural rebase without advancing/pushing the boss
-    /// bookmark on a clean result, so the real PR branch is never mutated.
-    /// Used for the speculative/throwaway rebase the merge poller's
-    /// prediction sweep runs against in-review PRs to observe whether they
-    /// would conflict against current `main` (the conflict-against-main
-    /// result-gate layer of the merge-conflict-reduction design). Same
-    /// default-Err pattern as
-    /// `rebase_workspace` — only `CommandCubeClient` implements it for
-    /// real.
-    async fn rebase_workspace_no_push(&self, workspace_path: &Path, pr: u64) -> Result<RebaseOutcome> {
-        let _ = (workspace_path, pr);
-        Err(anyhow!("rebase_workspace_no_push is not supported by this CubeClient"))
-    }
     /// Land whatever is now resolved in `workspace_path`'s working copy
     /// onto PR `pr`'s branch: advance the branch bookmark to `@` and push,
     /// via `cube workspace push --pr <pr>`. The engine-side counterpart to

@@ -187,20 +187,11 @@ pub trait PopulationRequests: Send + Sync {
     fn enqueue_from_merge(&self, work_db: &WorkDb, request: PopulationRequest);
 }
 
-/// The optional passes that ride the loop's full-sweep cadence — speculative
-/// conflict prediction and stacked-PR auto-structuring. Each keeps its own
-/// throttle schedule, so the loop owns one runner for its lifetime.
+/// The optional stacked-PR auto-structuring pass that rides the loop's
+/// full-sweep cadence. It keeps its own throttle schedule, so the loop owns one
+/// runner for its lifetime.
 #[async_trait]
 pub trait SweepPasses: Send {
-    /// Predict conflicts for `candidates` (the caller has checked the feature flag).
-    async fn run_speculative_pass(
-        &mut self,
-        work_db: &WorkDb,
-        cube_client: &dyn CubeClient,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    );
-
     /// Whether the stacking pass's own throttle allows a pass at `now`. The loop
     /// asks before reading candidates, so throttled ticks cost no database read.
     fn stacking_pass_due(&self, now: Instant) -> bool;

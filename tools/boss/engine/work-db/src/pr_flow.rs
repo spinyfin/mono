@@ -1324,7 +1324,7 @@ impl WorkDb {
     /// The merge poller's own sweep must keep listing a parked `in_review` row
     /// because it records terminal facts (the PR merged, the PR closed) that
     /// are not upkeep. A producer that only ever *acts* on an open PR — the
-    /// speculative conflict prediction and the stacked-PR structuring pass —
+    /// stacked-PR structuring pass —
     /// has no such duty, so it lists through here and never nominates a parked
     /// row.
     pub fn list_chores_pending_upkeep_check(&self) -> Result<Vec<PendingMergeCheck>> {

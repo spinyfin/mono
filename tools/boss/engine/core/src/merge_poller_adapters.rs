@@ -32,7 +32,6 @@ use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
 use crate::metrics::Registry;
 use crate::populator;
-use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
 use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
@@ -917,27 +916,15 @@ impl LoopPasses for CoreSweepHost {
     }
 }
 
-/// The speculative conflict-prediction and stacked-PR structuring passes, each with
-/// the throttle schedule it keeps across the loop's ticks.
+/// The stacked-PR structuring pass with the throttle schedule it keeps across
+/// the loop's ticks.
 #[derive(Default)]
 struct CorePasses {
-    speculative: SpeculativeCheckSchedule,
     stacking: StackingSchedule,
 }
 
 #[async_trait]
 impl SweepPasses for CorePasses {
-    async fn run_speculative_pass(
-        &mut self,
-        work_db: &WorkDb,
-        cube_client: &dyn CubeClient,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    ) {
-        speculative_conflict::run_speculative_pass(work_db, cube_client, metrics, &mut self.speculative, candidates)
-            .await;
-    }
-
     fn stacking_pass_due(&self, now: Instant) -> bool {
         self.stacking.pass_due(now)
     }

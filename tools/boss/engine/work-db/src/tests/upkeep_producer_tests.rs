@@ -504,7 +504,7 @@ const PRODUCERS: &[Producer] = &[
     },
     // The merge poller's passes that only ever act on an open PR.
     Producer {
-        name: "speculative conflict prediction and stacked-PR offers (list_chores_pending_upkeep_check)",
+        name: "stacked-PR offers (list_chores_pending_upkeep_check)",
         stance: Stance::Excludes,
         seed: seed_in_review,
         nominated: |db| {

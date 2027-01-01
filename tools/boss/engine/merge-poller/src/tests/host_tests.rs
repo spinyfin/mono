@@ -151,8 +151,6 @@ struct NoPasses;
 
 #[async_trait]
 impl SweepPasses for NoPasses {
-    async fn run_speculative_pass(&mut self, _: &WorkDb, _: &dyn CubeClient, _: &Registry, _: &[PendingMergeCheck]) {}
-
     fn stacking_pass_due(&self, _: Instant) -> bool {
         false
     }

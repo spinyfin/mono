@@ -1,6 +1,5 @@
 //! In-memory record of PR chains the engine is rewriting in the shared jj
-//! store (the conflict ladder's rebase and push, and the speculative
-//! no-push rebase).
+//! store (the conflict ladder's rebase and push).
 //!
 //! A live worker on the chain and an engine rebase must never overlap: a
 //! worker's workspace follows rewrites of the PR branch concurrently, and
