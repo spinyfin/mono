@@ -399,7 +399,8 @@ package struct DiffLayout {
                                                                         contents.newLineCount)))
             }
         }
-        for index in expansions.keys.sorted() {
+        let filesToRebuild = Set(expansions.keys).union(contextLineCounts.keys)
+        for index in filesToRebuild.sorted() {
             layout.rebuildRows(ofFile: index)
         }
         if layout.numberDigits != previousDigits, layout.hasWrappingFile {
@@ -675,6 +676,14 @@ package struct DiffLayout {
             let complete = Self.completeLineCounts(of: computedDocument.files[0],
                                                    in: computedDocument)
             rebuiltProjection.replaceFile(at: index, with: computedDocument.files[0],
+                                          isCollapsed: collapsed.contains(index),
+                                          expansion: expansions[index],
+                                          lineCounts: complete ?? contextLineCounts[index],
+                                          inlineItems: byFile[index] ?? [])
+        }
+        for index in contextLineCounts.keys where computed[index] == nil {
+            let complete = Self.completeLineCounts(of: document.files[index], in: document)
+            rebuiltProjection.replaceFile(at: index, with: document.files[index],
                                           isCollapsed: collapsed.contains(index),
                                           expansion: expansions[index],
                                           lineCounts: complete ?? contextLineCounts[index],

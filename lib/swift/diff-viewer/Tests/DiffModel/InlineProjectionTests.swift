@@ -102,4 +102,30 @@ final class InlineProjectionTests: XCTestCase {
                                inlineItems: [DiffInlineItem(id: "c", address: address(1))])
         XCTAssertEqual(projection.inlinePosition(of: "c"), DiffRowPosition(file: 0, row: 3))
     }
+
+    func testItemInComputableUnavailableFileStaysUnknownUntilDiffArrives() {
+        let computable = DiffDocument(files: [
+            DiffFileInput(oldPath: "a.swift", newPath: "a.swift", status: .modified,
+                          source: .unavailable(message: "Pending", canCompute: true)),
+        ])
+        let fileID = computable.files[0].id
+        let item = DiffInlineItem(id: "pending",
+                                  address: DiffLineAddress(file: fileID, side: .new, lineNumber: 3))
+        let projection = DiffRowProjection(document: computable, mode: .unified, inlineItems: [item])
+        XCTAssertEqual(projection.unknownInlineIDs, ["pending"])
+        XCTAssertTrue(projection.validInlineIDs.isEmpty)
+    }
+
+    func testItemInNonComputableUnavailableFileIsAbsent() {
+        let binary = DiffDocument(files: [
+            DiffFileInput(oldPath: "b.bin", newPath: "b.bin", status: .modified,
+                          source: .unavailable(message: "Binary", canCompute: false)),
+        ])
+        let fileID = binary.files[0].id
+        let item = DiffInlineItem(id: "gone",
+                                  address: DiffLineAddress(file: fileID, side: .new, lineNumber: 1))
+        let projection = DiffRowProjection(document: binary, mode: .unified, inlineItems: [item])
+        XCTAssertTrue(projection.unknownInlineIDs.isEmpty)
+        XCTAssertTrue(projection.validInlineIDs.isEmpty)
+    }
 }

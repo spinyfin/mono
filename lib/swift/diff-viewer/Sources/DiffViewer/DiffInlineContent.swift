@@ -114,6 +114,7 @@ package final class DiffInlineContentHostView: NSView {
     private(set) var contentView: NSView
     private var hosting: DiffInlineHostingView?
     private var widthModel: DiffInlineRootModel?
+    private var swiftUIMaker: (@MainActor () -> AnyView)?
     private var naturalWidth: CGFloat = 0
     private var naturalWidthDirty = true
     private var isMeasuring = false
@@ -135,6 +136,9 @@ package final class DiffInlineContentHostView: NSView {
         self.contentView = made.view
         self.hosting = made.hosting
         self.widthModel = made.model
+        if case let .swiftUI(make) = descriptor.source {
+            self.swiftUIMaker = make
+        }
         super.init(frame: .zero)
         clipsToBounds = true
         addSubview(contentView)
@@ -174,6 +178,7 @@ package final class DiffInlineContentHostView: NSView {
         switch descriptor.source {
         case let .swiftUI(make):
             guard let hosting, let widthModel else { return }
+            swiftUIMaker = make
             let focus = captureFocus()
             hosting.rootView = DiffInlineRoot(model: widthModel, content: make())
             restoreFocus(focus)
@@ -185,6 +190,7 @@ package final class DiffInlineContentHostView: NSView {
             contentView = view
             hosting = nil
             widthModel = nil
+            swiftUIMaker = nil
             addSubview(contentView)
             contentView.postsFrameChangedNotifications = true
             NotificationCenter.default.addObserver(
@@ -197,8 +203,9 @@ package final class DiffInlineContentHostView: NSView {
         onNeedsLayout?()
     }
 
-    /// Measures at `width`. The returned width is what the content measures
-    /// there, used to decide whether AppKit content should span columns.
+    /// Measures at `width`. The returned width is the content's
+    /// width-independent minimum usable width, used to decide whether it
+    /// should span both columns in side-by-side mode.
     func measure(width: CGFloat) -> (height: CGFloat, naturalWidth: CGFloat) {
         isMeasuring = true
         hosting?.isMeasuring = true
@@ -207,13 +214,13 @@ package final class DiffInlineContentHostView: NSView {
             hosting?.isMeasuring = false
             isMeasuring = false
         }
-        let width = max(0, width)
-        if let widthModel, widthModel.width != width { widthModel.width = width }
-        if contentView.frame.width != width { contentView.frame.size.width = width }
         if naturalWidthDirty {
             naturalWidth = measuredNaturalWidth()
             naturalWidthDirty = false
         }
+        let width = max(0, width)
+        if let widthModel, widthModel.width != width { widthModel.width = width }
+        if contentView.frame.width != width { contentView.frame.size.width = width }
         layoutSubtreeIfNeeded()
         let height = max(0, currentHeight())
         lastObservedHeight = height
@@ -223,16 +230,17 @@ package final class DiffInlineContentHostView: NSView {
     }
 
     private func measuredNaturalWidth() -> CGFloat {
-        if let hosting {
-            hosting.layoutSubtreeIfNeeded()
-            let width = hosting.intrinsicContentSize.width
-            let fitting = hosting.fittingSize.width
-            return max(0, max(width.isFinite ? width : 0, fitting.isFinite ? fitting : 0))
+        if let swiftUIMaker {
+            let probe = NSHostingController(rootView: swiftUIMaker())
+            let size = probe.sizeThatFits(in: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+            return size.width.isFinite ? max(0, size.width) : 0
         }
         contentView.layoutSubtreeIfNeeded()
         let fitting = contentView.fittingSize.width
-        let width = fitting.isFinite && fitting > 0 ? fitting : contentView.frame.width
-        return max(0, width)
+        if fitting.isFinite, fitting > 0 { return fitting }
+        let intrinsic = contentView.intrinsicContentSize.width
+        if intrinsic.isFinite, intrinsic > 0 { return intrinsic }
+        return 0
     }
 
     private func currentHeight() -> CGFloat {

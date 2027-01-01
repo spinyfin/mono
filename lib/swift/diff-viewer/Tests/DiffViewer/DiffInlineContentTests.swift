@@ -58,6 +58,38 @@ private struct OldContents: DiffContentProvider {
     }
 }
 
+private final class DelayedContents: DiffContentProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<DiffFileContents, Error>?
+    private let result: DiffFileContents
+
+    init(old: Data, new: Data) {
+        self.result = DiffFileContents(old: old, new: new)
+    }
+
+    func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func release() {
+        lock.lock()
+        let next = continuation
+        continuation = nil
+        lock.unlock()
+        next?.resume(returning: result)
+    }
+
+    var isWaiting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuation != nil
+    }
+}
+
 @MainActor
 final class DiffInlineContentTests: XCTestCase {
     private let size = NSSize(width: 640, height: 400)
@@ -748,5 +780,124 @@ final class DiffInlineContentTests: XCTestCase {
             view.layoutSubtreeIfNeeded()
         }
         XCTAssertEqual(host.measureCount, count)
+    }
+
+    func testWrappingContentAndFrameSizedViewStayUnderTheirSideAcrossModeSwitchNarrowingAndUpdate() async throws {
+        let words = String(repeating: "wrapping words in a comment ", count: 20)
+        let frameSized = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 24))
+        let content: [DiffInlineContent] = [
+            DiffInlineContent(id: "wrap", address: address(2, .new)) { Text(words) },
+            DiffInlineContent(id: "plain", address: address(4, .old), appKitView: frameSized),
+            fixed("other", 2, side: .old, width: 20, height: 10),
+        ]
+        let view = try await makeView(document, mode: .unified, content: content)
+        view.widen(to: 900)
+        try await settle(view)
+        // Confirm both items were measured at the wide unified width.
+        XCTAssertGreaterThan(view.canvas.inlineContentHost("wrap")?.frame.width ?? 0, 500)
+        XCTAssertGreaterThan(view.canvas.inlineContentHost("plain")?.frame.width ?? 0, 500)
+
+        // Switch to side-by-side: neither should span both columns.
+        view.mode = .sideBySide
+        try await settle(view)
+        func assertUnderOwnSide() throws {
+            let visible = view.scrollView.documentVisibleRect
+            let wrapRow = try contentRow(view, "wrap")
+            let wrapPlacements = try XCTUnwrap(view.model?.inlinePlacements(at: wrapRow, visible: visible))
+            let wrap = try XCTUnwrap(wrapPlacements.first { $0.id == "wrap" })
+            XCTAssertGreaterThanOrEqual(wrap.frame.minX, visible.midX)
+            XCTAssertLessThan(wrap.frame.width, visible.width / 2)
+
+            let plainRow = try contentRow(view, "plain")
+            let plainPlacements = try XCTUnwrap(view.model?.inlinePlacements(at: plainRow, visible: visible))
+            let plain = try XCTUnwrap(plainPlacements.first { $0.id == "plain" })
+            XCTAssertLessThan(plain.frame.minX, visible.midX)
+            XCTAssertLessThan(plain.frame.width, visible.width / 2)
+        }
+        try assertUnderOwnSide()
+
+        // Narrow the window in side-by-side mode.
+        view.widen(to: 520)
+        try await settle(view)
+        try assertUnderOwnSide()
+
+        // Reassign inlineContent (triggers naturalWidthDirty = true).
+        view.inlineContent = content
+        try await settle(view)
+        try assertUnderOwnSide()
+    }
+
+    func testSwiftUIMinWidthWiderThanColumnSpansBoth() async throws {
+        let view = try await makeView(document, mode: .sideBySide, content: [
+            DiffInlineContent(id: "wide", address: address(2, .old)) {
+                Color.blue.frame(minWidth: 500, minHeight: 24)
+            },
+            fixed("small", 2, side: .new, width: 40, height: 15),
+        ])
+        try await settle(view)
+        let row = try contentRow(view, "wide")
+        let visible = view.scrollView.documentVisibleRect
+        let placements = try XCTUnwrap(view.model?.inlinePlacements(at: row, visible: visible))
+        let wide = try XCTUnwrap(placements.first { $0.id == "wide" })
+        XCTAssertGreaterThan(wide.frame.width, visible.width / 2)
+    }
+
+    func testComputableUnavailableFileIsNotReportedGoneBeforeDelayedDiffArrives() async throws {
+        let provider = DelayedContents(old: Data("one\ntwo\nthree\n".utf8),
+                                       new: Data("one\n2\nthree\n".utf8))
+        let computable = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.swift", newPath: "f.swift", status: .modified,
+                          source: .unavailable(message: "Pending", canCompute: true)),
+        ])
+        let fileID = computable.files[0].id
+        var reported: [[String]] = []
+        let view = try await makeView(document, content: [
+            fixed("present", file: fileID, line: 2, height: 20),
+            fixed("absent", file: fileID, line: 99, height: 20),
+        ])
+        view.onInlineContentMissing = { reported.append($0) }
+        view.contents = provider
+        view.document = computable
+        for _ in 0..<200 where !provider.isWaiting {
+            try await Task.sleep(for: .milliseconds(5))
+            pump()
+            view.layoutSubtreeIfNeeded()
+        }
+        XCTAssertTrue(provider.isWaiting)
+        XCTAssertEqual(reported, [])
+        XCTAssertEqual(view.model?.unknownInlineIDs, ["present", "absent"])
+
+        provider.release()
+        for _ in 0..<400 where reported.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+            pump()
+            view.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(reported, [["absent"]])
+        XCTAssertTrue(view.model?.validInlineIDs.contains("present") == true)
+    }
+
+    func testAbsentLineInGapFreeLoadedFileIsReportedAfterItemUpdateAndModeSwitch() async throws {
+        var reported: [String] = []
+        let view = try await makeView(document)
+        view.onInlineContentMissing = { reported = $0 }
+        view.contents = OldContents(old: Data("one\ntwo\nthree\nfour\nfive\n".utf8))
+        view.document = DiffDocument(patch: Data(patch.utf8))
+        try await settle(view)
+
+        // Add an absent-line item after the gap-free file's contents loaded.
+        view.inlineContent = [fixed("gone", 99, height: 20)]
+        for _ in 0..<100 where reported.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+            pump()
+            view.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(reported, ["gone"])
+        XCTAssertFalse(view.model?.unknownInlineIDs.contains("gone") == true)
+
+        // Switching mode rebuilds the layout and must keep the known line count.
+        view.mode = .sideBySide
+        try await settle(view)
+        XCTAssertFalse(view.model?.unknownInlineIDs.contains("gone") == true)
     }
 }

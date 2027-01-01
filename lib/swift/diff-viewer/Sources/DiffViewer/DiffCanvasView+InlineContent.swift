@@ -103,6 +103,7 @@ extension DiffCanvasView {
                 // Already created: keep its measured height current even while
                 // it is outside the overscan, so a streamed answer does not
                 // wait for the reader to scroll back before the scroll
+                // geometry is right.
                 if let update = measure(host, for: placement) { measured.append(update) }
             } else {
                 var frame = placement.frame
