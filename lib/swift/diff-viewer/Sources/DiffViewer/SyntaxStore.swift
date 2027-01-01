@@ -1,5 +1,6 @@
 import DiffModel
 import Foundation
+import os
 
 /// Gets the colour, and for a file without a patch the diff itself, for the
 /// files of one document that are near the viewport. Work on a file happens in
@@ -45,6 +46,29 @@ final class SyntaxStore {
         case failed
     }
 
+    /// A job off the main thread, whose outcome the main thread can also wait
+    /// for without yielding.
+    private final class RunningJob: Sendable {
+        let job: Job
+        private let done = DispatchSemaphore(value: 0)
+        private let result = OSAllocatedUnfairLock<Outcome?>(initialState: nil)
+
+        init(_ job: Job) { self.job = job }
+
+        var outcome: Outcome? { result.withLock { $0 } }
+
+        func complete(_ outcome: Outcome) {
+            result.withLock { $0 = outcome }
+            done.signal()
+        }
+
+        func wait(until deadline: DispatchTime) -> Bool {
+            guard done.wait(timeout: deadline) == .success else { return false }
+            done.signal()
+            return true
+        }
+    }
+
     private struct Record {
         /// A snapshot holding only this file.
         var document: DiffDocument
@@ -53,6 +77,10 @@ final class SyntaxStore {
         var job: Job?
         /// The request or job in flight.
         var task: Task<Void, Never>?
+        /// The job behind `task`, while it is a job rather than a request.
+        var running: RunningJob?
+        /// A first draw has already been held for this file.
+        var awaited = false
         /// Sides a cancelled contents fetch should ask for again if the file
         /// returns to the viewport.
         var fetchingSides: DiffSides?
@@ -215,17 +243,59 @@ final class SyntaxStore {
 
     private func startJobs() {
         for file in wanted where runningJobs < Self.jobLimit {
-            guard let record = records[file], record.task == nil, let job = record.job else { continue }
-            records[file]?.job = nil
-            runningJobs += 1
-            let document = record.document
-            let highlighter = highlighter
-            let policy = contextPolicy
-            records[file]?.task = Task { [weak self] in
-                let outcome = await Self.run(job, document: document, highlighter: highlighter, policy: policy)
-                guard !Task.isCancelled else { return }
-                self?.finished(job, with: outcome, forFile: file)
+            start(file)
+        }
+    }
+
+    private func start(_ file: Int) {
+        guard let record = records[file], record.task == nil, let job = record.job else { return }
+        records[file]?.job = nil
+        runningJobs += 1
+        let document = record.document
+        let highlighter = highlighter
+        let policy = contextPolicy
+        let running = RunningJob(job)
+        let work = Task.detached(priority: .userInitiated) {
+            running.complete(await Self.run(job, document: document, highlighter: highlighter, policy: policy))
+        }
+        records[file]?.running = running
+        records[file]?.task = Task { [weak self] in
+            await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled else { return }
+            self?.deliver(running, forFile: file)
+        }
+    }
+
+    private func deliver(_ running: RunningJob, forFile file: Int) {
+        // A waited-for job has been delivered before its task gets a turn.
+        guard records[file]?.running === running, let outcome = running.outcome else { return }
+        records[file]?.running = nil
+        finished(running.job, with: outcome, forFile: file)
+    }
+
+    /// Blocks the main thread, for `limit` at most, until the syntax context of
+    /// `files` has been published. Only files whose contents are already here
+    /// are waited for, and each only once. The job limit does not apply.
+    func waitForContext(_ files: [Int], atMost limit: Duration) {
+        guard contextPolicy != .patch, highlighter != nil else { return }
+        let local = files.filter { file in
+            guard let record = records[file], !record.awaited, !record.publishedContext,
+                  wantsContext(forFile: file) else { return false }
+            switch record.running?.job ?? record.job {
+            case .complete, .base: return true
+            default: return false
             }
+        }
+        for file in local {
+            records[file]?.awaited = true
+            start(file)
+        }
+        let parts = limit.components
+        let deadline = DispatchTime.now()
+            + .nanoseconds(Int(parts.seconds * 1_000_000_000 + parts.attoseconds / 1_000_000_000))
+        for file in local {
+            guard let running = records[file]?.running, running.wait(until: deadline) else { continue }
+            deliver(running, forFile: file)
         }
     }
 

@@ -57,6 +57,8 @@ package struct DiffLayout {
 
     /// Per-file revealed context. Missing means the file has no expand control.
     private var expansions: [Int: DiffFileExpansion] = [:]
+    /// Syntax windows that "Show code context" opens, by file.
+    private var offeredContext: [Int: DiffContextWindows] = [:]
 
     /// Overlay computed off the main thread. Applying it does not change heights
     /// unless a wrapped Markdown move label wraps onto an extra line.
@@ -195,6 +197,7 @@ package struct DiffLayout {
     package mutating func rejectContents(ofFile index: Int) {
         rejected.insert(index)
         expansions.removeValue(forKey: index)
+        offeredContext.removeValue(forKey: index)
         wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
     }
@@ -203,12 +206,17 @@ package struct DiffLayout {
     package enum HeaderNote: Equatable {
         case mismatch
         case hideExtraContext
+        case showCodeContext
         case computedFromContents
+
+        /// Drawn as a button rather than as a remark.
+        package var isContextToggle: Bool { self == .hideExtraContext || self == .showCodeContext }
 
         package var text: String {
             switch self {
             case .mismatch: return "File contents do not match the patch"
             case .hideExtraContext: return "Hide extra context"
+            case .showCodeContext: return "Show code context"
             case .computedFromContents: return "Computed from file contents"
             }
         }
@@ -220,6 +228,9 @@ package struct DiffLayout {
         }
         if expansions[index]?.isExpanded == true {
             return .hideExtraContext
+        }
+        if offeredContext[index] != nil {
+            return .showCodeContext
         }
         return computed[index]?.files[0].hunks.isEmpty == false ? .computedFromContents : nil
     }
@@ -243,8 +254,12 @@ package struct DiffLayout {
         rebuildRows(ofFile: index)
     }
 
-    package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int, windows: DiffContextWindows? = nil) {
+    /// `opening` is false for a file that has already been drawn: its windows
+    /// are kept and offered in the header, so that nothing moves unasked.
+    package mutating func setContextContents(_ contents: DiffContextContents, ofFile index: Int,
+                                             windows: DiffContextWindows? = nil, opening: Bool = true) {
         guard contents.gaps.contains(where: { $0.count > 0 }) else {
+            offeredContext.removeValue(forKey: index)
             if expansions.removeValue(forKey: index) != nil {
                 wrapCache.removeValue(forKey: index)
                 rebuildRows(ofFile: index)
@@ -254,7 +269,12 @@ package struct DiffLayout {
         let previousDigits = numberDigits
         var expansion = expansions[index] ?? DiffFileExpansion(contents: contents)
         expansion.apply(contents)
-        if let windows { expansion.open(windows) }
+        if let windows {
+            var probe = DiffFileExpansion(contents: contents)
+            probe.open(windows)
+            offeredContext[index] = probe.isExpanded ? windows : nil
+            if opening { expansion.open(windows) }
+        }
         expansions[index] = expansion
         wrapCache.removeValue(forKey: index)
         numberDigits = max(numberDigits, Self.digits(forLineCount: max(contents.oldLineCount,
@@ -267,6 +287,7 @@ package struct DiffLayout {
     }
 
     package mutating func clearContext(ofFile index: Int) {
+        offeredContext.removeValue(forKey: index)
         guard expansions.removeValue(forKey: index) != nil else { return }
         wrapCache.removeValue(forKey: index)
         rebuildRows(ofFile: index)
@@ -276,6 +297,17 @@ package struct DiffLayout {
     package mutating func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
         guard expansions[file] != nil else { return false }
         expansions[file]?.expand(amount, gap: gap)
+        rebuildRows(ofFile: file)
+        return true
+    }
+
+    @discardableResult
+    package mutating func showCodeContext(file: Int) -> Bool {
+        guard let windows = offeredContext[file], var expansion = expansions[file], !expansion.isExpanded
+        else { return false }
+        expansion.open(windows)
+        expansions[file] = expansion
+        wrapCache.removeValue(forKey: file)
         rebuildRows(ofFile: file)
         return true
     }
@@ -295,6 +327,7 @@ package struct DiffLayout {
                                 fileWrapInfo: fileWrapInfo)
         layout.holdsViewportWidth = holdsViewportWidth
         layout.rejected = rejected
+        layout.offeredContext = offeredContext
         // `setMoves` rebuilds wrapping heights so a move label that needs its own
         // visual line is counted. Assigning `moves` would leave those rows short.
         layout.setMoves(moves)

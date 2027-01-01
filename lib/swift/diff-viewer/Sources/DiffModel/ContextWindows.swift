@@ -16,8 +16,6 @@ package struct DiffContextWindows: Sendable {
         let lines = file.hunks.flatMap(\.lines)
         let deletions = lines.filter { $0.kind == .deletion }.compactMap(\.oldLineNumber)
         let additions = lines.filter { $0.kind == .addition }.compactMap(\.newLineNumber)
-        guard !deletions.contains(where: { line in old.errors.contains { $0.contains(line) } }),
-              !additions.contains(where: { line in new.errors.contains { $0.contains(line) } }) else { return nil }
         return Self(old: old.ranges(changed: deletions.map { $0..<($0 + 1) }, lineBudget: budget),
                     new: new.ranges(changed: additions.map { $0..<($0 + 1) }, lineBudget: budget))
     }

@@ -39,7 +39,7 @@ package final class DiffCanvasView: NSView {
     var onClickMoveLabel: ((DiffLineAddress) -> Void)?
     var onClickSourceFile: ((DiffFileID) -> Void)?
     var onClickContext: ((DiffContextHit) -> Void)?
-    var onResetContext: ((Int) -> Void)?
+    var onToggleContext: ((Int) -> Void)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
     /// Move labels painted in the last draw, in canvas coordinates.
@@ -50,7 +50,7 @@ package final class DiffCanvasView: NSView {
     package var sourceLabelHits: [(frame: CGRect, source: DiffFileID)] { sourceLabels }
     private var contextHits: [DiffContextHit] = []
     package var contextGapHits: [DiffContextHit] { contextHits }
-    private var resetHits: [(frame: CGRect, file: Int)] = []
+    private var contextToggleHits: [(frame: CGRect, file: Int)] = []
 
     /// Rows painted by the last draw, so tests can bound the work.
     package private(set) var paintedRows = 0
@@ -85,7 +85,7 @@ package final class DiffCanvasView: NSView {
         moveLabels.removeAll { $0.frame.intersects(dirtyRect) }
         sourceLabels.removeAll { $0.frame.intersects(dirtyRect) }
         contextHits.removeAll { $0.frame.intersects(dirtyRect) }
-        resetHits.removeAll { $0.frame.intersects(dirtyRect) }
+        contextToggleHits.removeAll { $0.frame.intersects(dirtyRect) }
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.setFillColor(theme.background.cgColor)
         context.fill(dirtyRect)
@@ -109,7 +109,7 @@ package final class DiffCanvasView: NSView {
         moveLabels.removeAll { !$0.frame.intersects(keep) }
         sourceLabels.removeAll { !$0.frame.intersects(keep) }
         contextHits.removeAll { !$0.frame.intersects(keep) }
-        resetHits.removeAll { !$0.frame.intersects(keep) }
+        contextToggleHits.removeAll { !$0.frame.intersects(keep) }
         cache.prune(keeping: (visible.minY - visible.height)...(visible.maxY + visible.height))
         if layoutModel.canvasWidth(textWidth: widest, viewport: visible.width) > bounds.width {
             onWiderContent?(widest)
@@ -125,8 +125,8 @@ package final class DiffCanvasView: NSView {
             if let hit = header.source {
                 sourceLabels.append((hit.frame, hit.source))
             }
-            if let reset = header.resetContext {
-                resetHits.append((reset, position.file))
+            if let toggle = header.contextToggle {
+                contextToggleHits.append((toggle, position.file))
             }
         case .notice:
             painter.drawNotice(DiffLayout.notice(for: layout.diffFile(at: position.file)), in: row)
@@ -230,8 +230,8 @@ package final class DiffCanvasView: NSView {
             onClickContext?(hit)
             return
         }
-        if let reset = resetHits.first(where: { $0.frame.contains(point) }) {
-            onResetContext?(reset.file)
+        if let toggle = contextToggleHits.first(where: { $0.frame.contains(point) }) {
+            onToggleContext?(toggle.file)
             return
         }
         if let file = layoutModel?.headerFile(atOffset: point.y) { onClickHeader?(file) }
@@ -247,8 +247,8 @@ package final class DiffCanvasView: NSView {
             onClickSourceFile?(source)
         } else if let hit = contextHits.first(where: { $0.frame.contains(point) }) {
             onClickContext?(hit)
-        } else if let reset = resetHits.first(where: { $0.frame.contains(point) }) {
-            onResetContext?(reset.file)
+        } else if let toggle = contextToggleHits.first(where: { $0.frame.contains(point) }) {
+            onToggleContext?(toggle.file)
         } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
         } else {
@@ -267,10 +267,10 @@ package final class StickyHeaderView: NSView {
     package var file: Int?
     var onClick: ((Int) -> Void)?
     var onClickSourceFile: ((DiffFileID) -> Void)?
-    var onResetContext: ((Int) -> Void)?
+    var onToggleContext: ((Int) -> Void)?
     weak var scrollView: NSScrollView?
     private var sourceHit: (source: DiffFileID, frame: CGRect)?
-    private var resetHit: CGRect?
+    private var contextToggleHit: CGRect?
 
     package override var isFlipped: Bool { true }
 
@@ -280,7 +280,7 @@ package final class StickyHeaderView: NSView {
         let hits = RowPainter(layout: layoutModel, theme: theme, context: context, visible: bounds)
             .drawFileHeader(file: file, in: bounds)
         sourceHit = hits.source
-        resetHit = hits.resetContext
+        contextToggleHit = hits.contextToggle
     }
 
     package override func mouseDown(with event: NSEvent) {
@@ -289,8 +289,8 @@ package final class StickyHeaderView: NSView {
             onClickSourceFile?(sourceHit.source)
             return
         }
-        if let resetHit, resetHit.contains(point), let file {
-            onResetContext?(file)
+        if let contextToggleHit, contextToggleHit.contains(point), let file {
+            onToggleContext?(file)
             return
         }
         if let file { onClick?(file) }

@@ -134,6 +134,19 @@ final class SyntaxContextParserTests: XCTestCase {
                                 change: "f30", shows: ["type Record"], hides: ["f20"])
     }
 
+    func testCallbackDoesNotStandInForTheNamedFunctionAroundIt() async throws {
+        let filler = (0..<30).map { "    step(\($0));\n" }.joined()
+        for callback in ["useEffect(() => {", "load().then(value => {", "items.map(item => {"] {
+            try await assertContext(
+                .tsx, "function Panel() {\n" + filler + "    \(callback)\n        send();\n    });\n}\n",
+                change: "send()", shows: ["function Panel", callback], hides: ["step(5)"])
+        }
+        try await assertContext(
+            .tsx, "function Panel() {\n" + filler + "    const onClick = () => {\n" + filler + "        send();\n"
+                + "    };\n}\n",
+            change: "send()", shows: ["const onClick"], hides: ["function Panel"])
+    }
+
     func testCommentLongerThanTheBudgetKeepsOnlyTheLinesNearestTheDeclaration() async throws {
         let comment = (0..<40).map { "// reason \($0);\n" }.joined()
         let body = (0..<30).map { "    step(\($0));\n" }.joined()

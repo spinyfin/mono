@@ -69,21 +69,29 @@ ce2b00e94ffdc7fcc28075e19d34716b7ff4941a --output <corpus.json>`, then
 
 ## Display and fallback contract
 
-The first frame never waits for parsing. Context can be applied before the first
-draw of a file, including files prepared through viewport prefetching. Once any
-part of a file has been drawn in the viewport, late parsing does not expand it,
-even after the reader scrolls away. Changing the host policy takes effect with a
-new document. The Boss checkbox prepares that new document explicitly.
+The first draw of a file whose contents are already here (supplied with the
+document or fetched, including when the parse is cached) waits up to 32 ms, two
+frames, for its context. The wait happens once per file and never covers a
+request to the host, so a file whose contents must be fetched draws its patch
+first. A view does not move what has been drawn on its own: context that arrives
+later for a drawn file is kept, and the file header offers **Show code context**,
+which becomes **Hide extra context** once applied. This covers the files on the
+first screen and those already shown when **Code context** is switched on.
+Context for a file not yet drawn is applied directly. Changing the host policy
+takes effect with a new document. The Boss checkbox prepares that new document
+explicitly.
 
 Missing contents, mismatched patch contents, unsupported languages, invalid UTF-8,
 files over the existing 2 MiB limit, and parse errors around changed lines retain
-the supplied patch. Range union never removes patch rows. Existing verified-gap
+the supplied patch. A parse error affects only the change that overlaps it; the
+file's other changes still get context. Range union never removes patch rows. Existing verified-gap
 machinery handles line numbers, copying, selection, manual expansion and reset.
 
 The focused Bazel test suites cover every supported code language, structured
 data and Markdown, attached comments/decorators, Unicode and CRLF, long conditions,
 merging windows, fallback statuses, preserving patch rows in both layouts, reset,
-and a held parse released only after the visible file has actually drawn.
+a held parse released only after the visible file has actually drawn, and a first
+draw that waits for local contents.
 
 ## Optimized viewer benchmark
 
@@ -130,6 +138,30 @@ that layout and `--context patch` or `--context syntax` for the new build. All 3
 invocations exited with code 0. The held-parse test separately verifies that
 first-frame display does not wait for parsing.
 
+### Context walk cost
+
+The table above measured a walk that visited every node through its own child
+array and looked up each node's line range twice. It now uses one tree cursor,
+reads each node's rows from the parser once and does not descend into leaves.
+
+Verdict: **faster** under the syntax policy: background coloring finishes 29.5
+ms (-25.5%) unified and 28.8 ms (-24.9%) side by side earlier. It is still 7.2
+to 7.4 ms (+9 to 10%) later than under the patch policy in the same build.
+
+Medians of five fresh processes per layout and variant, `-c opt`, on the same
+Apple M2 Max (macOS 27.3.1), same corpus, viewport and script as above. Before is
+commit `2d31bff3`; before and after were interleaved, with load from 9 to 23.
+
+| Layout       | Contents colored, ms | Before | After |          Change |
+| ------------ | -------------------- | -----: | ----: | --------------: |
+| Unified      | Patch policy         |  78.89 | 78.59 |   -0.30 (-0.4%) |
+| Unified      | Syntax policy        | 115.62 | 86.12 | -29.50 (-25.5%) |
+| Side by side | Patch policy         |  78.97 | 79.31 |   +0.34 (+0.4%) |
+| Side by side | Syntax policy        | 115.50 | 86.74 | -28.76 (-24.9%) |
+
+Under the syntax policy the median first frame was 6.88 before and 7.00 ms after
+unified, and 8.31 and 8.38 ms side by side.
+
 ## Visual evidence
 
 The Boss component harness rendered the real `PRDiffContent` in a headless,
@@ -138,7 +170,11 @@ prefetched below an introductory file, then scrolled into view after
 preparation. This exercises the policy for a file not yet displayed. The
 snapshot title and commit labels are fixture metadata, not a live PR.
 
-The four states cover the flag-list addition from #5800 in `engine_meta.rs`, a
+The `engine-meta-first` states put `engine_meta.rs` first in the diff, where it is
+drawn before the host returns its contents: the first shows the header's **Show
+code context** control and `engine-meta-first-shown` shows the result of using it.
+
+The other four states cover the flag-list addition from #5800 in `engine_meta.rs`, a
 one-line match arm edit inside the long `prepare_device_recreate` function added
 by #5871, a compact annotated Rust test, and the flag-list patch with missing
 base contents. Images are registered by the harness with `--attach` and are not

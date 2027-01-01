@@ -222,7 +222,7 @@ struct PRDiffContent: View {
                         #if canImport(DiffViewer)
                         Toggle("Code context", isOn: $syntaxContext)
                             .toggleStyle(.checkbox)
-                            .help("Show the enclosing code around changes. Files already on screen stay in place while context loads.")
+                            .help("Show the enclosing code around changes. Files already on screen stay in place; their header offers Show code context.")
                             .accessibilityIdentifier("pr-diff-syntax-context")
                         if DiffLineWrapping.supportsWrapping(path: selected.path) {
                             Toggle("Wrap", isOn: $wrapLines)

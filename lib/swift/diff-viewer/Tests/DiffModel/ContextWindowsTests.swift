@@ -61,9 +61,26 @@ final class ContextWindowsTests: XCTestCase {
                                                oldFile: syntax, newFile: syntax)
             XCTAssertNil(DiffContextWindows.select(file: file, highlights: rejected, policy: .syntax()))
         }
-        syntax.context = SyntaxContext(nodes: syntax.context!.nodes, errors: [50..<51])
-        let broken = DiffSyntaxHighlights(lines: [:], oldStatus: .highlighted, newStatus: .highlighted,
-                                         oldFile: syntax, newFile: syntax)
-        XCTAssertNil(DiffContextWindows.select(file: file, highlights: broken, policy: .syntax()))
+    }
+
+    func testParseErrorKeepsContextForTheOtherChanges() throws {
+        let lines = (1...100).map { "line \($0)\n" }
+        var changed = lines
+        changed[19] = "changed 20\n"
+        changed[79] = "changed 80\n"
+        let document = DiffDocument(files: [DiffFileInput(
+            oldPath: "f.rs", newPath: "f.rs", status: .modified,
+            source: .contents(old: Data(lines.joined().utf8), new: Data(changed.joined().utf8)))])
+        var syntax = FileSyntaxHighlights(spans: [], lineOffsets: Array(repeating: 0, count: 101))
+        syntax.context = SyntaxContext(nodes: [
+            SyntaxContextNode(lines: 10..<30, opening: 10..<12, declaration: true),
+            SyntaxContextNode(lines: 70..<90, opening: 70..<72, declaration: true),
+        ], errors: [20..<21])
+        let highlights = DiffSyntaxHighlights(lines: [:], oldStatus: .highlighted, newStatus: .highlighted,
+                                             oldFile: syntax, newFile: syntax)
+        let windows = try XCTUnwrap(DiffContextWindows.select(
+            file: document.files[0], highlights: highlights, policy: .syntax()))
+        XCTAssertEqual(windows.old, [70..<72])
+        XCTAssertEqual(windows.new, [70..<72])
     }
 }

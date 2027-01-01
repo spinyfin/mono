@@ -1,5 +1,6 @@
 /// Host policy for the initial unchanged lines. Original patch lines are always
-/// retained. A view freezes this choice for each file when it first draws it.
+/// retained. A view does not change a file's rows once it has drawn the file
+/// unless the reader asks it to.
 public enum DiffContextPolicy: Sendable, Equatable {
     case patch
     case syntax(lineBudget: Int = 12)
