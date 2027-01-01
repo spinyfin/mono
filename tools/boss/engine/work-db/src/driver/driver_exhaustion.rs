@@ -1110,9 +1110,9 @@ fn clear_entry_refusal(
 /// Hold OpenRouter for `candidate_model` when that model has an unexpired
 /// throttle or host-policy refusal. Returns the hold deadline when it moved
 /// OpenRouter out of `available`.
-fn apply_openrouter_model_hold<'a>(
+fn apply_openrouter_model_hold(
     conn: &Connection,
-    available: &mut Vec<&'a str>,
+    available: &mut Vec<&str>,
     exhausted: &mut Vec<String>,
     candidate_model: Option<&str>,
     now: i64,
@@ -1120,10 +1120,7 @@ fn apply_openrouter_model_hold<'a>(
     if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
         return Ok(None);
     }
-    if !available
-        .iter()
-        .any(|driver| *driver == boss_protocol::DRIVER_SLUG_OPENROUTER)
-    {
+    if !available.contains(&boss_protocol::DRIVER_SLUG_OPENROUTER) {
         return Ok(None);
     }
     let entries = load_exhaustion(conn)?;
