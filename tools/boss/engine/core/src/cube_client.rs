@@ -36,9 +36,7 @@ impl std::fmt::Debug for CommandCubeClient {
 
 /// Parse `cube workspace rebase --json`'s `payload` object
 /// (`{status, pushed, conflicted_files, ...}`) into a [`RebaseOutcome`].
-/// Shared by [`CommandCubeClient::rebase_workspace`] and
-/// [`CommandCubeClient::rebase_workspace_no_push`] — the two commands differ
-/// only by the `--no-push` flag, not by output shape. `conflicted_files`
+/// Used by [`CommandCubeClient::rebase_workspace`]. `conflicted_files`
 /// entries come from `jj resolve --list` and may carry a trailing
 /// conflict-type descriptor after the path (see
 /// [`git_utils::jj_compat::strip_jj_conflict_descriptor`]); that descriptor is stripped here so
@@ -247,23 +245,6 @@ impl CubeClient for CommandCubeClient {
         // `payload` object (`{status, pushed, conflicted_files, ...}`).
         let payload = self
             .run_json_in_dir(workspace_path, &["--json", "workspace", "rebase", "--pr", &pr_str])
-            .await?;
-        parse_rebase_payload(payload)
-    }
-
-    async fn rebase_workspace_no_push(&self, workspace_path: &Path, pr: u64) -> Result<RebaseOutcome> {
-        let pr_str = pr.to_string();
-        // Same command as `rebase_workspace` plus `--no-push`: a clean
-        // rebase never advances/pushes the boss bookmark, so the real PR
-        // branch is untouched. Used for the speculative/throwaway rebase
-        // (the conflict-against-main result-gate layer) — the caller only
-        // wants to observe whether the PR would conflict against current
-        // `main`.
-        let payload = self
-            .run_json_in_dir(
-                workspace_path,
-                &["--json", "workspace", "rebase", "--pr", &pr_str, "--no-push"],
-            )
             .await?;
         parse_rebase_payload(payload)
     }

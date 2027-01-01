@@ -203,7 +203,6 @@ pub mod sleep_assertion;
 pub mod spawn_ack_sweep;
 pub mod spawn_flow;
 pub mod spawn_health;
-pub mod speculative_conflict;
 pub mod ssh_spawn;
 pub use boss_engine_settings as settings;
 pub use boss_ssh_transport as ssh_transport;

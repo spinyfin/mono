@@ -103,9 +103,6 @@ impl CompletionRequests for RecordingCompletionHandler {
         StopOutcome::AwaitingInput
     }
     fn reconcile_review_guide_source_from_probe(&self, _: &str, _: &str, _: &str, _: &str, _: i64) {}
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        false
-    }
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
         false
     }

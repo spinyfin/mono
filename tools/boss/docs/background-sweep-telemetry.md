@@ -77,8 +77,8 @@ Full-row mapping of every recent terminal execution once a minute to read
 three columns. Fix: `list_recent_terminal_execution_refs_with_local_shell_pid`.
 
 **~7 % spawning `jj` for recovery-pointer snapshots and restores.** Removed
-outright: the conflict ladder and the speculative pass no longer snapshot or
-restore execution pointers around a rebase, so there is no pointer pass left
+outright: the conflict ladder no longer snapshots or
+restores execution pointers around a rebase, so there is no pointer pass left
 to measure.
 
 **Sweeps ran their SQLite work inline on tokio async worker threads.** The

@@ -2259,8 +2259,8 @@ impl WorkDb {
     /// right now: status `claimed`, `running` or `waiting_human`, and not
     /// a kind whose `never_writes_pr_branch()` contract forbids branch writes.
     ///
-    /// The engine's own rebases (the conflict ladder's rung 1 and rung 0 push
-    /// and the speculative no-push rebase) rewrite the PR branch's commits in
+    /// The engine's own rebases (the conflict ladder's rung 1 and rung 0 push)
+    /// rewrite the PR branch's commits in
     /// the shared jj store. A live writer's workspace shares that store and
     /// follows rewrites concurrently, so the two sides race. Callers defer
     /// the engine rebase while this returns anything; the live writer owns

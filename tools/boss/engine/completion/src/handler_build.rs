@@ -615,14 +615,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the speculative conflict-prediction sweep is enabled (Layer 4).
-    /// Read by the merge poller's periodic loop to decide whether to
-    /// run `speculative_conflict::run_speculative_pass` alongside
-    /// the normal full sweep. Default OFF (see the flag registry).
-    pub fn speculative_conflict_prediction_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("speculative_conflict_prediction")
-    }
-
     /// Whether the stacked-PR auto-structuring sweep is enabled (Layer 4).
     /// Read by the merge poller's periodic loop to decide whether to
     /// run `stacked_pr_structuring::run_stacking_pass` alongside the
@@ -824,10 +816,6 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     async fn release_ci_continuation(&self, row: &crate::work::CiContinuation) {
         WorkerCompletionHandler::release_ci_continuation(self, row).await;
-    }
-
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        WorkerCompletionHandler::speculative_conflict_prediction_enabled(self)
     }
 
     fn stacked_pr_auto_structuring_enabled(&self) -> bool {
