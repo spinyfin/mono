@@ -25,15 +25,12 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
-use std::panic::Location;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_engine_callback_registry::{
-    CallbackFn, CallbackFuture, CallbackKind, CallbackOutcome, FixtureControl, InvocationRequest, RegistrationSpec,
-    Schedule, SchedulingMode,
-};
+use boss_engine_callback_loops::{Callback, FixedTimer, LoopRunner, RegisteredLoop, spawn_adaptive, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use boss_protocol::WorkExecution;
 
 use crate::coordinator::ExecutionCoordinator;
@@ -143,53 +140,24 @@ pub(crate) trait SweepOutcome {
 /// reconciled at boot without waiting for the first interval — the
 /// behaviour every sweep relies on.
 ///
-/// The pass is registered in the engine's callback catalog before the timer
-/// starts. The timer and the deterministic fixture driver invoke the same
-/// [`FixtureControl`], so coverage sees the real callback without a second
-/// source-derived inventory.
+/// [`spawn_fixed`] registers the pass in the engine's callback catalog, under
+/// this function's call site, before the timer starts.
 #[track_caller]
-pub(crate) fn spawn_sweep_loop<O, Fut, F>(interval: Duration, pass_fn: F) -> tokio::task::JoinHandle<()>
+pub(crate) fn spawn_sweep_loop<O, Fut, F>(interval: Duration, mut pass_fn: F) -> tokio::task::JoinHandle<()>
 where
     O: SweepOutcome + Send + 'static,
     Fut: Future<Output = O> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
 {
-    spawn_sweep_loop_at(Location::caller(), interval, pass_fn)
-}
-
-#[track_caller]
-fn spawn_sweep_loop_at<O, Fut, F>(
-    caller: &'static Location<'static>,
-    interval: Duration,
-    pass_fn: F,
-) -> tokio::task::JoinHandle<()>
-where
-    O: SweepOutcome + Send + 'static,
-    Fut: Future<Output = O> + Send + 'static,
-    F: FnMut() -> Fut + Send + 'static,
-{
-    let callback = sweep_callback(pass_fn, |outcome: O| {
-        let activity = outcome.has_activity();
-        if activity {
-            outcome.log();
-        }
-        CallbackOutcome {
-            activity,
-            next_interval: None,
-            error: None,
-        }
-    });
-    let control = register_sweep_control(caller, Schedule::fixed(interval), callback);
-    if fixture_scheduling() {
-        drop(control);
-        return tokio::spawn(std::future::pending());
-    }
-    crate::work::db_diagnostics::spawn(async move {
-        loop {
-            control.invoke_with(InvocationRequest::scheduled(), None).await;
-            tokio::time::sleep(interval).await;
-        }
-    })
+    spawn_fixed(
+        DbAttributed,
+        Callback::at_call_site(),
+        FixedTimer::after_pass(interval),
+        move || {
+            let pass = pass_fn();
+            async move { report(&pass.await, None) }
+        },
+    )
 }
 
 /// Same sweep contract, with the next interval supplied by each pass.
@@ -198,105 +166,52 @@ where
 /// [`CallbackOutcome::next_interval`], so a fixture driver can invoke one real
 /// pass while the production timer keeps its adaptive cadence.
 #[track_caller]
-pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(pass_fn: F, cadence: C) -> tokio::task::JoinHandle<()>
+pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(mut pass_fn: F, cadence: C) -> tokio::task::JoinHandle<()>
 where
     O: SweepOutcome + Send + 'static,
     Fut: Future<Output = (O, Duration)> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
     C: FnMut() -> CFut + Send + 'static,
-    CFut: Future<Output = Option<Duration>> + Send,
+    CFut: Future<Output = Option<Duration>> + Send + 'static,
 {
-    let caller = Location::caller();
-    let callback = sweep_callback(pass_fn, |(outcome, interval): (O, Duration)| {
-        let activity = outcome.has_activity();
-        if activity {
-            outcome.log();
-        }
-        CallbackOutcome {
-            activity,
-            next_interval: Some(interval),
-            error: None,
-        }
-    });
-    let control = register_sweep_control(caller, Schedule::adaptive(), callback);
-    spawn_adaptive_loop(control, cadence)
+    spawn_adaptive(
+        DbAttributed,
+        Callback::at_call_site(),
+        Duration::ZERO,
+        move || {
+            let pass = pass_fn();
+            async move {
+                let (outcome, interval) = pass.await;
+                report(&outcome, Some(interval))
+            }
+        },
+        cadence,
+    )
 }
 
-fn fixture_scheduling() -> bool {
-    boss_engine_callback_registry::current_registry()
-        .is_some_and(|registry| registry.scheduling_mode() == SchedulingMode::Fixture)
-}
-
-fn sweep_callback<T, F, Fut, P>(pass_fn: F, project: P) -> Arc<CallbackFn>
-where
-    T: Send + 'static,
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = T> + Send + 'static,
-    P: Fn(T) -> CallbackOutcome + Send + Sync + 'static,
-{
-    let pass_fn = Arc::new(tokio::sync::Mutex::new(pass_fn));
-    let project = Arc::new(project);
-    Arc::new(move |_request: InvocationRequest| {
-        let pass_fn = Arc::clone(&pass_fn);
-        let project = Arc::clone(&project);
-        Box::pin(async move {
-            let mut pass_fn = pass_fn.lock().await;
-            let output = pass_fn().await;
-            project(output)
-        }) as CallbackFuture
-    })
-}
-
-fn register_sweep_control(
-    caller: &'static Location<'static>,
-    schedule: Schedule,
-    callback: Arc<CallbackFn>,
-) -> FixtureControl {
-    let spec = RegistrationSpec::for_caller(caller, CallbackKind::Sweep, schedule);
-    if let Some(registry) = boss_engine_callback_registry::current_registry() {
-        registry.register_callback(spec, callback).fixture_control()
-    } else {
-        FixtureControl::standalone(spec, callback)
+/// Log an active pass and describe it to the callback catalog.
+fn report<O: SweepOutcome>(outcome: &O, next_interval: Option<Duration>) -> CallbackOutcome {
+    let activity = outcome.has_activity();
+    if activity {
+        outcome.log();
+    }
+    CallbackOutcome {
+        activity,
+        next_interval,
+        error: None,
     }
 }
 
-#[track_caller]
-fn spawn_adaptive_loop<C, CFut>(control: FixtureControl, cadence: C) -> tokio::task::JoinHandle<()>
-where
-    C: FnMut() -> CFut + Send + 'static,
-    CFut: Future<Output = Option<Duration>> + Send,
-{
-    if fixture_scheduling() {
-        drop((control, cadence));
-        return tokio::spawn(std::future::pending());
-    }
-    let mut cadence = cadence;
-    crate::work::db_diagnostics::spawn(async move {
-        loop {
-            let completion = control.invoke_with(InvocationRequest::scheduled(), None).await;
-            let interval = completion.outcome.next_interval.unwrap_or(Duration::from_secs(1));
-            wait_for_cadence(interval, &mut cadence).await;
-        }
-    })
-}
+/// Runs a sweep's loop with the database attribution every sweep carries.
+struct DbAttributed;
 
-/// Re-read cadence at most once a minute, without running a nomination pass.
-/// Deadlines remain relative to the last pass, including after a cadence change.
-async fn wait_for_cadence<C, Fut>(mut interval: Duration, cadence: &mut C)
-where
-    C: FnMut() -> Fut,
-    Fut: Future<Output = Option<Duration>>,
-{
-    let started = tokio::time::Instant::now();
-    loop {
-        let deadline = started + interval;
-        if tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(60))).await;
-        if let Some(current) = cadence().await {
-            interval = current.max(Duration::from_secs(1));
-        }
+impl LoopRunner for DbAttributed {
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        crate::work::db_diagnostics::spawn(registered.start())
     }
 }
 
@@ -340,9 +255,8 @@ where
         + Sync
         + 'static,
 {
-    let caller = Location::caller();
     let pass_fn = Arc::new(pass_fn);
-    spawn_sweep_loop_at(caller, interval, move || {
+    spawn_sweep_loop(interval, move || {
         let work_db = Arc::clone(&work_db);
         let coordinator = Arc::clone(&coordinator);
         let dispatch_events = Arc::clone(&dispatch_events);
@@ -726,34 +640,5 @@ mod tests {
             handle.abort();
         })
         .await;
-    }
-}
-
-#[cfg(test)]
-mod cadence_tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn shorter_published_interval_advances_deadline_without_an_early_pass() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let seconds = Arc::new(AtomicU64::new(10 * 86400));
-        let current = seconds.clone();
-        let waiter = tokio::spawn(async move {
-            wait_for_cadence(Duration::from_secs(10 * 86400), &mut || {
-                let duration = Duration::from_secs(current.load(Ordering::SeqCst));
-                async move { Some(duration) }
-            })
-            .await;
-        });
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(60)).await;
-        seconds.store(300, Ordering::SeqCst);
-        tokio::time::advance(Duration::from_secs(239)).await;
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "no pass before the new deadline");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(waiter.is_finished(), "pass follows the shortened deadline");
-        waiter.await.unwrap();
     }
 }
