@@ -1,6 +1,6 @@
 //! Persistence boundary for action runners; actions cannot write CHECKED.
 use super::*;
-use crate::runbooks::{active_step, event_with_proposal, require_run};
+use crate::runbooks::{EventProposal, active_step, event_with_proposal, require_run};
 use sha2::{Digest, Sha256};
 
 pub enum RunbookActionUpdate {
@@ -124,8 +124,10 @@ impl WorkDb {
             state,
             "action",
             state,
-            event_proposal.as_deref(),
-            event_pending_proposal,
+            EventProposal {
+                sha256: event_proposal.as_deref(),
+                pending_proposal: event_pending_proposal,
+            },
         )?;
         self.finish_runbook_write(&tx, run)?;
         let mut pending = PendingEvents::new();

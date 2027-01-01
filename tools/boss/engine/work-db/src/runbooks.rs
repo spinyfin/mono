@@ -73,7 +73,25 @@ pub(crate) fn active_step(conn: &Connection, run: &str, step: &str) -> Result<Ru
 }
 
 pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor: &str, summary: &str) -> Result<()> {
-    event_with_proposal(conn, run, step, kind, actor, summary, None, None)
+    event_with_proposal(
+        conn,
+        run,
+        step,
+        kind,
+        actor,
+        summary,
+        EventProposal {
+            sha256: None,
+            pending_proposal: None,
+        },
+    )
+}
+
+/// Proposal identity captured for an audit event, including the payload that
+/// an update is about to clear from the step row.
+pub(crate) struct EventProposal<'a> {
+    pub sha256: Option<&'a str>,
+    pub pending_proposal: Option<&'a str>,
 }
 
 /// Records an audit event, optionally binding the approved proposal and
@@ -85,8 +103,7 @@ pub(crate) fn event_with_proposal(
     kind: &str,
     actor: &str,
     summary: &str,
-    proposal_sha256: Option<&str>,
-    pending_proposal: Option<&str>,
+    proposal: EventProposal<'_>,
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO runbook_step_events(id, run_id, step_id, event_kind, actor, proposal_sha256,
@@ -105,8 +122,8 @@ pub(crate) fn event_with_proposal(
             actor,
             summary,
             now_string(),
-            proposal_sha256,
-            pending_proposal
+            proposal.sha256,
+            proposal.pending_proposal
         ],
     )?;
     Ok(())
