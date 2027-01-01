@@ -6,19 +6,6 @@ from pathlib import Path
 import threading
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-DEFAULT_PROVIDER_POLICY = {
-    "zdr": True,
-    "data_collection": "deny",
-    "only": [
-        "morph/fp8",
-        "doubleword/fp8",
-        "parasail/fp8",
-        "deepinfra/fp8",
-        "cohere/fp8",
-    ],
-    "quantizations": ["fp8"],
-    "allow_fallbacks": True,
-}
 ERGO_MODEL = "amazon/ergo-1.0"
 DEFAULT_SECRET = "FAKE_OPENROUTER_SECRET"
 
@@ -212,16 +199,12 @@ class MockOpenRouter(ThreadingHTTPServer):
         self,
         *,
         model=DEFAULT_MODEL,
-        provider_policy=None,
         expected_secret=DEFAULT_SECRET,
         scenario="contract",
         state_file=None,
     ):
         super().__init__(("127.0.0.1", 0), Handler)
         self.model = model
-        self.provider_policy = (
-            DEFAULT_PROVIDER_POLICY if provider_policy is None else provider_policy
-        )
         self.expected_secret = expected_secret
         self.scenario = scenario
         self.state_file = Path(state_file) if state_file else None

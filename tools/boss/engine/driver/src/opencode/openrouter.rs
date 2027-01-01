@@ -39,7 +39,7 @@ pub enum OpenRouterHoldScope {
     Model,
 }
 
-fn plugin_error_class(text: &str) -> Option<&'static str> {
+fn plugin_error_class(text: &str) -> Option<&str> {
     // Consume only the plugin's stable marker, not incidental HTTP digits in
     // tool output. Never retain provider bodies or possible credentials.
     let marker = text.split("boss_openrouter_error=").nth(1)?;

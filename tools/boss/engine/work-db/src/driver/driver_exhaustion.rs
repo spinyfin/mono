@@ -81,6 +81,20 @@ pub struct OpenRouterModelHold {
 }
 
 impl DriverExhaustion {
+    fn has_active_model_holds(&self, now: i64) -> bool {
+        self.model_holds.values().any(|hold| hold.until_epoch_s > now)
+    }
+
+    /// True when this entry only holds individual OpenRouter models and has
+    /// no active or in-flight driver-wide hold or refusal to probe.
+    fn is_model_only(&self, now: i64) -> bool {
+        !self.model_holds.is_empty()
+            && self.until_epoch_s <= now
+            && self.probe_execution_id.is_none()
+            && self.refusal_probe_execution_id.is_none()
+            && self.refusal_until_epoch_s.is_none_or(|until| until <= now)
+    }
+
     pub(crate) fn covered_by_credits(&self) -> bool {
         self.credits_available
             && !self.refusal_on_credits
@@ -491,6 +505,12 @@ fn record_openrouter_model_hold(
         Some(entry) => {
             entry.model_holds.insert(model, hold);
             entry.last_seen_epoch_s = Some(now);
+            if entry.probe_execution_id.as_deref() == Some(execution_id) {
+                entry.probe_execution_id = None;
+            }
+            if entry.refusal_probe_execution_id.as_deref() == Some(execution_id) {
+                entry.refusal_probe_execution_id = None;
+            }
         }
         None => {
             let mut model_holds = BTreeMap::new();
@@ -687,7 +707,7 @@ pub(crate) fn reconcile_view_at(conn: &Connection, now: i64) -> Result<(BTreeMap
         }
     }
     for driver in clear {
-        entries.remove(&driver);
+        clear_driver_hold_preserving_models(&mut entries, &driver, now);
     }
     Ok((entries, changed))
 }
@@ -982,6 +1002,13 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
+    if entry.is_model_only(now) {
+        if !entry.has_active_model_holds(now) {
+            entries.remove(driver);
+            store(conn, &entries)?;
+        }
+        return Ok(false);
+    }
     credits::project_refusal_coverage(conn, driver, entry, now)?;
     let Some(refusal_until) = entry.active_refusal_until() else {
         return Ok(false);
@@ -993,7 +1020,7 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     match owner.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                clear_entry_refusal(&mut entries, driver, now);
+                clear_entry_refusal(&mut entries, driver, now, false);
             }
             _ => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
@@ -1005,7 +1032,7 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
             }
             ProbeOwnerState::Launched => {
-                clear_entry_refusal(&mut entries, driver, now);
+                clear_entry_refusal(&mut entries, driver, now, false);
             }
             ProbeOwnerState::Abandoned => {
                 entry.refusal_until_epoch_s = Some(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
@@ -1021,16 +1048,49 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     Ok(true)
 }
 
-fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) -> bool {
+/// Remove driver-wide hold and probe state while keeping any unexpired
+/// per-model OpenRouter holds. Drops the entry once nothing remains.
+fn clear_driver_hold_preserving_models(entries: &mut BTreeMap<String, DriverExhaustion>, driver: &str, now: i64) {
+    let Some(entry) = entries.get_mut(driver) else {
+        return;
+    };
+    entry.model_holds.retain(|_, hold| hold.until_epoch_s > now);
+    if entry.model_holds.is_empty() {
+        entries.remove(driver);
+        return;
+    }
+    entry.until_epoch_s = now;
+    entry.reset_reported = false;
+    entry.window_label = None;
+    entry.probe_execution_id = None;
+    entry.refusal_until_epoch_s = None;
+    entry.refusal_reset_reported = None;
+    entry.refusal_message = None;
+    entry.refusal_probe_execution_id = None;
+}
+
+fn clear_entry_refusal(
+    entries: &mut BTreeMap<String, DriverExhaustion>,
+    driver: &str,
+    now: i64,
+    clear_model_holds: bool,
+) -> bool {
     let Some(entry) = entries.get_mut(driver) else {
         return false;
     };
-    let had_model_holds = !entry.model_holds.is_empty();
+    let had_model_holds = if clear_model_holds {
+        let had = !entry.model_holds.is_empty();
+        entry.model_holds.clear();
+        had
+    } else {
+        let before = entry.model_holds.len();
+        entry.model_holds.retain(|_, hold| hold.until_epoch_s > now);
+        before != entry.model_holds.len()
+    };
     let had_refusal = entry.active_refusal_until().is_some();
     if !had_refusal && !had_model_holds {
         return false;
     }
-    entry.model_holds.clear();
     if had_refusal {
         entry.refusal_until_epoch_s = None;
         entry.refusal_message = None;
@@ -1038,8 +1098,11 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
     }
     if entry.until_epoch_s > now && entry.window_label.is_some() {
         entry.source = DriverExhaustionSource::QuotaRead;
-    } else if had_refusal || entry.until_epoch_s <= now {
+    } else if !entry.has_active_model_holds(now) && (had_refusal || entry.until_epoch_s <= now) {
         entries.remove(driver);
+    } else if had_refusal && entry.until_epoch_s <= now {
+        entry.reset_reported = false;
+        entry.probe_execution_id = None;
     }
     true
 }
@@ -1093,13 +1156,20 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
+    if entry.is_model_only(now) {
+        if !entry.has_active_model_holds(now) {
+            entries.remove(driver);
+            store(conn, &entries)?;
+        }
+        return Ok(false);
+    }
     if entry.reset_reported || entry.until_epoch_s > now {
         return Ok(false);
     }
     match entry.probe_execution_id.as_deref() {
         Some(owner) if owner == execution_id => match probe_owner_state(conn, execution_id)? {
             ProbeOwnerState::Launched => {
-                entries.remove(driver);
+                clear_driver_hold_preserving_models(&mut entries, driver, now);
             }
             _ => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
@@ -1110,7 +1180,7 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
             }
             ProbeOwnerState::Launched => {
-                entries.remove(driver);
+                clear_driver_hold_preserving_models(&mut entries, driver, now);
             }
             ProbeOwnerState::Abandoned => {
                 entry.until_epoch_s = now.saturating_add(DRIVER_PROBE_HOLD_SECS);
@@ -1132,12 +1202,12 @@ pub(crate) fn clear_own_probe(conn: &Connection, driver: &str, execution_id: &st
         .get(driver)
         .is_some_and(|e| e.probe_execution_id.as_deref() == Some(execution_id))
     {
-        entries.remove(driver);
+        clear_driver_hold_preserving_models(&mut entries, driver, now);
         store(conn, &entries)?;
     } else if entries
         .get(driver)
         .is_some_and(|e| e.refusal_probe_execution_id.as_deref() == Some(execution_id))
-        && clear_entry_refusal(&mut entries, driver, now)
+        && clear_entry_refusal(&mut entries, driver, now, false)
     {
         store(conn, &entries)?;
     }
@@ -1223,7 +1293,8 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let (mut entries, _) = reconcile_view(conn)?;
     credits::project(conn, &mut entries)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
+    let model_scoped_holds = crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)?;
+    if !model_scoped_holds {
         project_openrouter_model_holds_driver_wide(&mut entries, now);
     }
     let refusals = crate::driver_cli_admission::refusals(conn)?;
@@ -1231,6 +1302,20 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     let mut exclusions = configured.zero_share_exclusions();
     let mut available = Vec::new();
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+        if model_scoped_holds
+            && driver == boss_protocol::DRIVER_SLUG_OPENROUTER
+            && let Some(entry) = entries.get(driver)
+        {
+            for (model, hold) in &entry.model_holds {
+                if hold.until_epoch_s > now {
+                    let until = boss_engine_utils::iso8601::format_epoch_iso8601(hold.until_epoch_s);
+                    exclusions.push(format!(
+                        "OpenRouter model {model} excluded: provider hold until {until}: {}",
+                        hold.provider_message
+                    ));
+                }
+            }
+        }
         if let Some(entry) = active_hold(&entries, driver, None, now)
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
@@ -1745,7 +1830,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut entries = load_exhaustion(&tx)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        let cleared = clear_entry_refusal(&mut entries, driver, now);
+        let cleared = clear_entry_refusal(&mut entries, driver, now, true);
         let mut pending = PendingEvents::new();
         if cleared {
             store(&tx, &entries)?;
@@ -1816,12 +1901,13 @@ impl WorkDb {
         let mut entries = load_exhaustion(&tx)?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let owned = entries.get(driver).is_some_and(|entry| {
-            matches!(
-                &entry.source,
-                DriverExhaustionSource::FailedRun { execution_id: owner } if owner == execution_id
-            ) || entry.refusal_probe_execution_id.as_deref() == Some(execution_id)
+            !entry.is_model_only(now)
+                && (matches!(
+                    &entry.source,
+                    DriverExhaustionSource::FailedRun { execution_id: owner } if owner == execution_id
+                ) || entry.refusal_probe_execution_id.as_deref() == Some(execution_id))
         });
-        if owned && clear_entry_refusal(&mut entries, driver, now) {
+        if owned && clear_entry_refusal(&mut entries, driver, now, false) {
             store(&tx, &entries)?;
         }
         let mut pending = PendingEvents::new();

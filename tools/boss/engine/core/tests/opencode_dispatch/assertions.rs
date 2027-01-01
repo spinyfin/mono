@@ -67,8 +67,9 @@ pub fn assert_openrouter_request(state: &Path, home: &Path) -> Result<()> {
         .as_object()
         .context("provider object")?;
     let requests = peer["requests"].as_array().context("request bodies")?;
+    ensure!(!requests.is_empty(), "no requests sent: {peer}");
     ensure!(
-        requests.iter().any(|request| {
+        requests.iter().all(|request| {
             let Some(provider) = request.get("provider").and_then(Value::as_object) else {
                 return false;
             };
@@ -89,7 +90,7 @@ pub fn assert_openrouter_request(state: &Path, home: &Path) -> Result<()> {
                     ranked == only
                 })
         }),
-        "no request matched the driver-written policy {policy}: {peer}"
+        "request did not match the driver-written policy {policy}: {peer}"
     );
     ensure!(
         requests.iter().any(|request| request["messages"]

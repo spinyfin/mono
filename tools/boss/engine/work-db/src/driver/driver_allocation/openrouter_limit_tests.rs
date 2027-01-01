@@ -212,6 +212,14 @@ fn openrouter_throttle_and_host_refusals_hold_only_the_model_that_failed() {
             !availability.blocked.iter().any(|block| block.driver == "openrouter"),
             "{class}: a model hold must not block the OpenRouter driver"
         );
+        assert!(
+            availability
+                .exclusions
+                .iter()
+                .any(|exclusion| { exclusion.contains(ERGO_MODEL) && exclusion.contains(&signal.provider_message) }),
+            "{class}: active model hold must appear in driver_availability exclusions: {:?}",
+            availability.exclusions
+        );
         let held = &db.list_driver_exhaustion().unwrap()["openrouter"];
         assert!(held.until_epoch_s <= now, "{class}");
         let model_hold = held.model_holds.get(ERGO_MODEL).unwrap();
@@ -277,13 +285,73 @@ fn openrouter_model_holds_block_the_driver_when_the_kill_switch_is_off() {
         wait_source(&db, &next.id).as_deref(),
         Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA)
     );
-    assert!(
-        db.driver_availability()
-            .unwrap()
-            .blocked
-            .iter()
-            .any(|block| block.driver == "openrouter")
-    );
+    let held = db
+        .driver_availability()
+        .unwrap()
+        .blocked
+        .into_iter()
+        .find(|block| block.driver == "openrouter")
+        .unwrap();
+    assert_eq!(held.until_epoch_s, now + 1800);
+}
+
+#[test]
+fn openrouter_model_hold_never_enters_probe_lifecycle_and_survives_other_model_launch() {
+    use boss_engine_driver::opencode::openrouter_models::{DEEPSEEK_FLASH_MODEL, ERGO_MODEL};
+
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let live = pinned_model(&db, &product.id, "ergo", ERGO_MODEL);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', transient_failure_count=2 WHERE id=?1",
+            [&live.id],
+        )
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let signal = openrouter_signal("rate_limited", now);
+    db.requeue_provider_limit(&live.id, "openrouter", &signal, now, &signal.provider_message)
+        .unwrap();
+
+    // Claim and actually start a DeepSeek run.
+    let deepseek = pinned(&db, &product.id, "deepseek");
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&deepseek.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', started_at=?2 WHERE id=?1",
+            params![deepseek.id, (now + 1).to_string()],
+        )
+        .unwrap();
+
+    // No driver-wide probe hold should have been installed.
+    let entry = &db.list_driver_exhaustion().unwrap()["openrouter"];
+    assert!(entry.probe_execution_id.is_none());
+    assert!(entry.until_epoch_s <= now);
+    assert!(entry.model_holds.contains_key(ERGO_MODEL));
+    assert!(!entry.model_holds.contains_key(DEEPSEEK_FLASH_MODEL));
+
+    // Reconcile after DRIVER_PROBE_HOLD_SECS has elapsed; Ergo's hold must remain.
+    let later = now + crate::DRIVER_PROBE_HOLD_SECS + 10;
+    let (reconciled, _) = crate::driver::driver_exhaustion::reconcile_view_at(&db.connect().unwrap(), later).unwrap();
+    let after = &reconciled["openrouter"];
+    assert!(after.probe_execution_id.is_none());
+    assert_eq!(after.model_holds[ERGO_MODEL].until_epoch_s, now + 1800);
+
+    // Finish the first DeepSeek run and confirm another DeepSeek run is admitted.
+    finish(&db, &deepseek);
+    let second_deepseek = pinned(&db, &product.id, "deepseek second");
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&second_deepseek.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    let availability = db.driver_availability().unwrap();
+    assert!(!availability.blocked.iter().any(|block| block.driver == "openrouter"));
+    assert!(availability.exclusions.iter().any(|e| e.contains(ERGO_MODEL)));
 }
 
 #[test]
