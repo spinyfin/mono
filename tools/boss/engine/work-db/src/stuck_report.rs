@@ -320,7 +320,7 @@ fn build_filtered(
             .then(a.work_item_id.cmp(&b.work_item_id))
     });
     let questions: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM operator_questions
+        "SELECT COUNT(*) FROM operator_questions INDEXED BY operator_questions_created_epoch_idx
          WHERE CAST(created_at AS INTEGER) >= ?1 AND CAST(created_at AS INTEGER) <= ?2",
         params![question_since, now],
         |r| r.get(0),
@@ -579,7 +579,7 @@ pub(super) fn classification(conn: &Connection, task: &Task, wait: Option<&str>)
 
 pub(super) fn questions_by_kind(conn: &Connection, since: i64, now: i64) -> Result<BTreeMap<String, u64>> {
     let mut statement = conn.prepare(
-        "SELECT stuck_classification, COUNT(*) FROM operator_questions
+        "SELECT stuck_classification, COUNT(*) FROM operator_questions INDEXED BY operator_questions_created_epoch_idx
          WHERE CAST(created_at AS INTEGER) BETWEEN ?1 AND ?2 GROUP BY stuck_classification",
     )?;
     Ok(statement

@@ -24,6 +24,9 @@ sql_table_mapper! {
     }
 }
 
+pub(crate) const WORK_RECONCILIATION_LINK_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))";
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Persist one request's observations in one transaction.
@@ -68,10 +71,12 @@ impl WorkDb {
         let targets = serde_json::to_string(&targets)?;
         // A latent filing has no link yet; an open human question promotes it.
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))
+            &format!(
+                "{WORK_RECONCILIATION_LINK_EXISTS_SQL}
                 OR (EXISTS(SELECT 1 FROM operator_questions WHERE status='open' AND work_item_id IN (SELECT value FROM json_each(?1)))
                     AND EXISTS(SELECT 1 FROM coordinator_history_turns t, json_each(t.latent_work_items_json) j
-                               WHERE j.value IN (SELECT value FROM json_each(?1))))",
+                               WHERE j.value IN (SELECT value FROM json_each(?1))))"
+            ),
             [targets],
             |r| r.get(0),
         )
@@ -332,12 +337,12 @@ pub(super) fn resume_if_running(conn: &Connection, thread_id: &str) -> Result<()
 }
 
 pub(super) fn per_request_enabled(conn: &Connection) -> Result<bool> {
+    default_on_flag_enabled(conn, boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
+}
+
+pub(super) fn default_on_flag_enabled(conn: &Connection, name: &str) -> Result<bool> {
     let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key=?1",
-            [boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG],
-            |row| row.get(0),
-        )
+        .query_row("SELECT value FROM metadata WHERE key=?1", [name], |row| row.get(0))
         .optional()?;
     Ok(!matches!(value.as_deref().map(str::trim), Some("false" | "0" | "off")))
 }
@@ -348,3 +353,5 @@ mod notices;
 #[path = "coordinator_thread_agents.rs"]
 mod agents;
 pub use agents::CoordinatorThreadAgentEvidence;
+#[cfg(test)]
+pub(crate) use agents::{AGENT_ITEMS_BY_SESSION_SQL, SUBAGENT_THREAD_IDS_BY_GENERATION_SQL};

@@ -51,6 +51,7 @@ rust_library(
         "//tools/boss/engine/pr-publication:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/query-plan-guard:__pkg__",
         "//tools/boss/engine/quota-calibration:__pkg__",
         "//tools/boss/engine/review-fix-brief:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",

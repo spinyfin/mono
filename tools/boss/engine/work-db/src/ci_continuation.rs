@@ -87,12 +87,12 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// SQL predicate: the item named by `item_expr` is held for CI.
 pub(crate) fn held_sql(item_expr: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM pr_ci_continuations held
+        "(EXISTS (SELECT 1 FROM pr_ci_continuations held INDEXED BY pr_ci_continuations_by_item
                    WHERE held.work_item_id = {item_expr} AND held.state != 'released')
-          OR EXISTS (SELECT 1 FROM pr_ci_continuations held
+          OR EXISTS (SELECT 1 FROM pr_ci_continuations held INDEXED BY pr_ci_continuations_by_delivering_item
                       WHERE held.delivering_item_id = {item_expr} AND held.state != 'released')
-          OR EXISTS (SELECT 1 FROM pr_ci_continuation_revisions hr
-                      JOIN pr_ci_continuations held ON held.pr_url = hr.pr_url
+          OR EXISTS (SELECT 1 FROM pr_ci_continuation_revisions hr INDEXED BY pr_ci_continuation_revisions_by_item
+                      CROSS JOIN pr_ci_continuations held ON held.pr_url = hr.pr_url
                      WHERE hr.revision_id = {item_expr} AND held.state != 'released'))"
     )
 }
@@ -102,16 +102,15 @@ pub(crate) fn held_sql(item_expr: &str) -> String {
 pub(crate) fn delivered_revision_sql(item_expr: &str) -> String {
     format!(
         "(EXISTS (
-              SELECT 1 FROM pr_ci_continuations c
+              SELECT 1 FROM pr_ci_continuations c INDEXED BY pr_ci_continuations_by_delivering_item
                WHERE c.state != 'released'
                  AND c.work_item_id != {item_expr}
-                 AND (
-                     c.delivering_item_id = {item_expr}
-                     OR EXISTS (
-                         SELECT 1 FROM pr_ci_continuation_revisions r
-                          WHERE r.pr_url = c.pr_url AND r.revision_id = {item_expr}
-                     )
-                 )
+                 AND c.delivering_item_id = {item_expr}
+              UNION ALL
+              SELECT 1 FROM pr_ci_continuation_revisions r INDEXED BY pr_ci_continuation_revisions_by_item
+              CROSS JOIN pr_ci_continuations c ON c.pr_url = r.pr_url
+               WHERE r.revision_id = {item_expr} AND c.state != 'released'
+                 AND c.work_item_id != {item_expr}
           )
           AND NOT EXISTS (
               SELECT 1 FROM work_executions e

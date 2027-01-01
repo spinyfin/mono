@@ -1209,7 +1209,7 @@ impl WorkDb {
     /// Non-terminal executions currently attributed to `host_id`.
     pub fn live_execution_ids_for_host(&self, host_id: &str) -> Result<Vec<String>> {
         let rows = self.query_vec(
-            "SELECT id FROM work_executions
+            "SELECT id FROM work_executions INDEXED BY work_executions_ready_idx
              WHERE COALESCE(host_id, 'local') = ?1
                AND status IN ('running', 'waiting_human')
              ORDER BY started_at ASC, id ASC",
@@ -1224,16 +1224,7 @@ impl WorkDb {
     /// `execution_uncertain`) in `session_id`.
     pub fn live_execution_ids_missing_start_samples(&self, host_id: &str, session_id: &str) -> Result<Vec<String>> {
         let rows = self.query_vec(
-            "SELECT we.id FROM work_executions we
-             WHERE COALESCE(we.host_id, 'local') = ?1
-               AND we.status IN ('running', 'waiting_human')
-               AND NOT EXISTS (
-                   SELECT 1 FROM host_clock_samples s
-                    WHERE s.execution_id = we.id
-                      AND s.session_id = ?2
-                      AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
-               )
-             ORDER BY we.started_at ASC, we.id ASC",
+            LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL,
             params![host_id, session_id],
             |row| row.get(0),
         )?;
@@ -1289,6 +1280,23 @@ impl WorkDb {
     }
 }
 
+pub(crate) const LIVE_EXECUTIONS_MISSING_START_SAMPLES_SQL: &str =
+    "SELECT we.id FROM work_executions we INDEXED BY work_executions_ready_idx
+         WHERE COALESCE(we.host_id, 'local') = ?1
+           AND we.status IN ('running', 'waiting_human')
+           AND NOT EXISTS (
+               SELECT 1 FROM host_clock_samples s INDEXED BY host_clock_samples_execution_session_trigger_idx
+                WHERE s.execution_id IS NOT NULL
+                  AND s.execution_id = we.id
+                  AND s.session_id = ?2
+                  AND s.trigger IN ('execution_start', 'execution_recovery', 'execution_uncertain')
+           )
+         ORDER BY we.started_at ASC, we.id ASC";
+
 #[cfg(test)]
 #[path = "host_timing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "repeated_query_host_baseline.rs"]
+mod read_volume_baseline;
