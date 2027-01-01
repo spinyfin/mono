@@ -1753,7 +1753,7 @@ async fn agy_credit_switch_changes_dispatch_and_unset_restores_default() {
     assert!(state.work_db.driver_availability().unwrap().blocked.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     let _switch = boss_engine_driver::test_support::opencode_text_progress_batching_override(true);
     use boss_engine_driver::{AgentDriver, ProgressSessionConfig};
