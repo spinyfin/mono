@@ -96,7 +96,7 @@ The host owns:
 - Closing what it opened on `dismissed`. Its rectangle is stale: the view scrolled, or the document, mode, annotations or geometry changed, or the user pressed Escape. It is sent once, only after a target was reported, and may arrive while the view is laying out, so do not change the view in response. A hover that a dismissal ends gets no `hoverExited`.
 - Replacing `annotations` along with `document`. They are matched by address alone and are not checked against the text.
 
-With annotations set and line picking disabled, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
+With annotations set, `a` and Shift-A move to the next or previous marked name (`showNextAnnotation`, `showPreviousAnnotation`), scrolling to it and outlining it, Return activates it (`activateAnnotation`), and Escape dismisses. The actions are Objective-C, so hosts can also offer them in menus, which makes them discoverable. VoiceOver gets an "Open _name_" action on each row for each marked name in it.
 
 ### Picking lines and marks
 
@@ -136,8 +136,8 @@ The keys add:
 | --------------- | ------------------------------------------------------------------------------- |
 | `j`, `k`        | Move the current line cursor down or up (including within a non-scrolling diff) |
 | `s`             | In side-by-side view, switch the current line cursor between old and new sides  |
-| `a`             | Pick the current line on its own side                                           |
-| `A` (Shift-`a`) | Extend the picked range to the current line on the range's side                 |
+| `x`             | Pick the current line on its own side                                           |
+| `X` (Shift-`x`) | Extend the picked range to the current line on the range's side                 |
 | `m`, `M`        | Go to the next or previous mark, wrapping at the ends                           |
 | Escape          | Clear the picked range (forwarded to the host when nothing is picked)           |
 

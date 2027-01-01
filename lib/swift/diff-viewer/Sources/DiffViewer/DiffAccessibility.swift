@@ -241,7 +241,12 @@ extension DiffCanvasView {
             element.setAccessibilityRole(.staticText)
             element.setAccessibilityValue(description)
         }
-        element.setAccessibilityCustomActions(customActions(for: row, in: layout) + annotationActions(for: row))
+        let actions = customActions(for: row, in: layout) + annotationActions(for: row)
+        if let header = element as? DiffHeaderElement {
+            header.actions += actions
+        } else {
+            element.setAccessibilityCustomActions(actions)
+        }
         element.setAccessibilityParent(self)
         return element
     }

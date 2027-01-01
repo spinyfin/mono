@@ -23,8 +23,8 @@ extension DiffNSView: NSUserInterfaceValidations {
             case "j" where linePickingEnabled: return moveLineCursor(forward: true)
             case "k" where linePickingEnabled: return moveLineCursor(forward: false)
             case "s" where linePickingEnabled && model?.mode == .sideBySide: return toggleLineCursorSide()
-            case "a" where linePickingEnabled: return pickCurrentLine()
-            case "A" where linePickingEnabled: return extendPickedRange()
+            case "x" where linePickingEnabled: return pickCurrentLine()
+            case "X" where linePickingEnabled: return extendPickedRange()
             case "m" where !marks.isEmpty: return showMark(forward: true)
             case "M" where !marks.isEmpty: return showMark(forward: false)
             default: if handleAnnotationKey(characters) { return }
@@ -319,16 +319,24 @@ extension DiffNSView: NSUserInterfaceValidations {
         let clip = scrollView.contentView.bounds
         let top = clip.minY
         let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let visibleTop = top + covered
         var next = model.position(atOffset: top)
+        var spanning: DiffLineAddress?
         while let row = next {
-            guard model.offset(of: row) < clip.maxY else { return nil }
-            if model.offset(of: row) >= top + covered - 0.5,
-               let address = address(in: row, side: side) {
-                return address
+            let rowTop = model.offset(of: row)
+            guard rowTop < clip.maxY else { return spanning }
+            if let address = address(in: row, side: side) {
+                if rowTop >= visibleTop - 0.5 {
+                    return address
+                }
+                let rowBottom = rowTop + model.height(of: row)
+                if spanning == nil && rowBottom > visibleTop + 0.5 {
+                    spanning = address
+                }
             }
             next = model.position(after: row)
         }
-        return nil
+        return spanning
     }
 
     private func currentLineAddress(side: DiffSide? = nil) -> DiffLineAddress? {
@@ -347,17 +355,21 @@ extension DiffNSView: NSUserInterfaceValidations {
         let clip = scrollView.contentView.bounds
         let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
         let top = model.offset(of: row)
-        return top >= clip.minY + covered - 0.5 && top < clip.maxY
+        let bottom = top + model.height(of: row)
+        return bottom > clip.minY + covered + 0.5 && top < clip.maxY
     }
 
     private func reveal(row: DiffRowPosition) {
         guard let model else { return }
         let clip = scrollView.contentView.bounds
-        let covered = stickyHeader.isHidden ? 0 : model.metrics.fileHeaderHeight
+        let header = model.metrics.fileHeaderHeight
+        let covered = stickyHeader.isHidden ? 0 : header
         let rowTop = model.offset(of: row)
-        let rowBottom = rowTop + model.height(of: row)
-        if rowTop < clip.minY + covered {
-            scrollClip(toY: clamped(rowTop - covered))
+        let rowHeight = model.height(of: row)
+        let rowBottom = rowTop + rowHeight
+        let usable = max(0, clip.height - header)
+        if rowTop < clip.minY + covered || (rowBottom > clip.maxY && rowHeight > usable) {
+            scrollClip(toY: clamped(rowTop - header))
         } else if rowBottom > clip.maxY {
             scrollClip(toY: clamped(rowBottom - clip.height))
         }

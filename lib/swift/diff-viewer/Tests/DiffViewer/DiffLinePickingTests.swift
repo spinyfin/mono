@@ -214,12 +214,12 @@ final class DiffLinePickingTests: XCTestCase {
     func testKeyboardPicksAndExtendsTheCurrentLine() async throws {
         let document = diffDocument(addedFile("a", lines: (1...100).map { "line \($0)" }))
         let view = try await makeView(document, picking: true)
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.firstLine, 1)
         XCTAssertEqual(view.pickedRange?.lastLine, 1)
 
         view.scroll(to: address(view, "a", .new, 5))
-        try press(view, "A")
+        try press(view, "X")
         XCTAssertEqual(view.pickedRange?.firstLine, 1)
         XCTAssertEqual(view.pickedRange?.lastLine, 5)
         XCTAssertEqual(view.pickedLines(for: view.pickedRange!)?.lastText, "line 5")
@@ -369,29 +369,29 @@ final class DiffLinePickingTests: XCTestCase {
         let view = try await makeView(document, picking: true)
         XCTAssertLessThanOrEqual(view.model!.totalHeight, view.scrollView.contentView.bounds.height)
 
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .new, 1),
                                                        last: address(view, "a.swift", .new, 1)))
         // Move down to removed line (old:2) and pick it on its own side.
         try press(view, "j")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .old, 2),
                                                        last: address(view, "a.swift", .old, 2)))
-        // Move down to added line (new:2); `a` must pick new:2, NOT skip to an old line.
+        // Move down to added line (new:2); `x` must pick new:2, NOT skip to an old line.
         try press(view, "j")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .new, 2),
                                                        last: address(view, "a.swift", .new, 2)))
-        // Move to tail (new:3) and extend with `A`.
+        // Move to tail (new:3) and extend with `X`.
         try press(view, "j")
-        try press(view, "A")
+        try press(view, "X")
         XCTAssertEqual(view.pickedRange?.firstLine, 2)
         XCTAssertEqual(view.pickedRange?.lastLine, 3)
         XCTAssertEqual(view.pickedRange?.side, .new)
         // Move back up with `k` and pick.
         try press(view, "k")
         try press(view, "k")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .old, 2),
                                                        last: address(view, "a.swift", .old, 2)))
     }
@@ -408,20 +408,20 @@ final class DiffLinePickingTests: XCTestCase {
          tail
         """)
         let view = try await makeView(document, mode: .sideBySide, picking: true)
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 1))
         // Step onto the change row: old column first, then new column.
         try press(view, "j")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .old, 2))
         XCTAssertEqual(view.pickedRange?.side, .old)
         try press(view, "j")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 2))
         XCTAssertEqual(view.pickedRange?.side, .new)
         // The side key toggles back to old column on the same row.
         try press(view, "s")
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .old, 2))
     }
 
@@ -663,13 +663,13 @@ final class DiffLinePickingTests: XCTestCase {
         // Keyboard upward extension preserves anchor.
         view.pickedRange = nil
         view.scroll(to: line10)
-        try press(view, "a")
+        try press(view, "x")
         view.scroll(to: line5)
-        try press(view, "A")
+        try press(view, "X")
         XCTAssertEqual(view.pickedRange?.firstLine, 5)
         XCTAssertEqual(view.pickedRange?.lastLine, 10)
         view.scroll(to: line4)
-        try press(view, "A")
+        try press(view, "X")
         XCTAssertEqual(view.pickedRange?.firstLine, 4)
         XCTAssertEqual(view.pickedRange?.lastLine, 10)
     }
@@ -792,10 +792,10 @@ final class DiffLinePickingTests: XCTestCase {
         let document = diffDocument(addedFile("a.swift", lines: (1...100).map { "line \($0)" }))
         let view = try await makeView(document, frame: NSRect(x: 0, y: 0, width: 640, height: 180), picking: true)
         try press(view, "j")
-        try press(view, "a")
+        try press(view, "x")
         let initial = view.pickedRange
         view.scroll(by: CGPoint(x: 0, y: 600))
-        try press(view, "a")
+        try press(view, "x")
         let picked = try XCTUnwrap(view.pickedRange)
         XCTAssertNotEqual(picked, initial)
         let layout = try XCTUnwrap(view.model)
@@ -811,7 +811,7 @@ final class DiffLinePickingTests: XCTestCase {
         try press(view, "j")
         let target = address(view, "a.swift", .new, 11)
         try click(view, at: center(try addHit(view, target).frame))
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, target)
         let children = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
         let row = try XCTUnwrap(children.first {
@@ -819,7 +819,7 @@ final class DiffLinePickingTests: XCTestCase {
         })
         let action = try XCTUnwrap(row.accessibilityCustomActions()?.first { $0.name == "Pick Line" })
         XCTAssertTrue(action.handler?() == true)
-        try press(view, "a")
+        try press(view, "x")
         XCTAssertEqual(view.pickedRange?.first, address(view, "a.swift", .new, 2))
     }
 
@@ -906,6 +906,52 @@ final class DiffLinePickingTests: XCTestCase {
         let names = row.accessibilityCustomActions()?.map(\.name) ?? []
         XCTAssertTrue(names.contains("Pick Line"))
         XCTAssertTrue(names.contains { $0.hasPrefix("Open ") })
+    }
+
+    func testAnnotationsAndPickingShareKeyboardWithoutCollision() async throws {
+        let view = try await makeView(diffDocument(twoHunks), picking: true)
+        let target = address(view, "a.swift", .new, 2)
+        view.annotations = [DiffAnnotation(id: "name", address: target, range: 0..<1)]
+        var activated: [String] = []
+        view.onAnnotationEvent = { event in
+            if case let .activated(info, _) = event { activated.append(info.id) }
+        }
+        try press(view, "a")
+        XCTAssertNil(view.pickedRange)
+        try press(view, "\r")
+        XCTAssertEqual(activated, ["name"])
+
+        try press(view, "x")
+        XCTAssertEqual(view.pickedRange, DiffLineRange(first: address(view, "a.swift", .new, 1),
+                                                       last: address(view, "a.swift", .new, 1)))
+    }
+
+    func testKeyboardCursorTraversesAndPicksWrappedLineTallerThanViewport() async throws {
+        let long = String(repeating: "wrapped markdown paragraph words ", count: 60)
+        let document = diffDocument(addedFile("notes.md", lines: ["intro", long, "after"]))
+        let view = try await makeView(document, frame: NSRect(x: 0, y: 0, width: 420, height: 180), picking: true)
+        view.wrapsLines = true
+        draw(view)
+        let layout = try XCTUnwrap(view.model)
+        let tallAddress = address(view, "notes.md", .new, 2)
+        let tallRow = try XCTUnwrap(layout.position(of: tallAddress))
+        let usable = view.scrollView.contentView.bounds.height - layout.metrics.fileHeaderHeight
+        XCTAssertGreaterThan(layout.height(of: tallRow), usable)
+
+        // Start on line 1, move onto the tall wrapped line, pick it, then move past it.
+        try press(view, "x")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "notes.md", .new, 1))
+
+        try press(view, "j")
+        try press(view, "x")
+        XCTAssertEqual(view.pickedRange?.first, tallAddress)
+
+        // Pressing pick again when only the tall line spans the viewport must still pick it.
+        let clip = view.scrollView.contentView.bounds
+        XCTAssertGreaterThanOrEqual(layout.offset(of: tallRow), clip.minY + layout.metrics.fileHeaderHeight - 0.5)
+        try press(view, "j")
+        try press(view, "x")
+        XCTAssertEqual(view.pickedRange?.first, address(view, "notes.md", .new, 3))
     }
 
 }
