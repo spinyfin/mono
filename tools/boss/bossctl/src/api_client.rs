@@ -34,8 +34,9 @@ const NO_RETRY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Outcome of an operator gRPC call.
 ///
-/// `DisabledByFlag` is the **only** signal that selects a command's direct
-/// `state.db` path. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
+/// `DisabledByFlag` is the engine reporting that the operation is disabled by a
+/// feature flag. Callers print the flag name and the `bossctl flags set <flag> on`
+/// command and exit 1. Missing sockets, `UNIMPLEMENTED`, unreachable engines, and
 /// all other errors return `Err`.
 #[derive(Debug)]
 pub(crate) enum ApiCallOutcome<T> {

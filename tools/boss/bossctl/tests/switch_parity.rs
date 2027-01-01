@@ -4,6 +4,7 @@
 //! engine reports an operation disabled by a flag.
 
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use boss_engine::attachments::{AttachmentStore, IngestedImage};
 use boss_engine::driver::codex::{CodexRuntimeState, codex_homes_root};
@@ -22,16 +23,34 @@ use tokio_stream::wrappers::UnixListenerStream;
 
 mod hosts_switch_parity;
 
-struct SeededFixture {
-    db: WorkDb,
+struct SeededIds {
     with_plan: String,
     without_plan: String,
-    execution_id: String,
-    proposal_id: String,
+    execution: String,
+    proposal: String,
+}
+
+struct SeededFixture {
+    db: WorkDb,
+    ids: SeededIds,
+    names: Vec<(String, String)>,
+}
+
+impl SeededFixture {
+    fn normalize(&self, output: &str) -> String {
+        self.names
+            .iter()
+            .fold(output.to_owned(), |text, (id, name)| text.replace(id, name))
+    }
 }
 
 fn seed_fixture(dir: &Path) -> SeededFixture {
     let db = WorkDb::open(dir.join("state.db")).unwrap();
+    let mut names = Vec::new();
+    let mut named = |id: String, name: &str| {
+        names.push((id.clone(), format!("<{name}>")));
+        id
+    };
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -40,6 +59,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
                 .build(),
         )
         .unwrap();
+    let product_id = named(product.id.clone(), "product");
     let project_with_plan = db
         .fixture_project(CreateProjectInput {
             product_id: product.id.clone(),
@@ -51,12 +71,14 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
             design_reasoning_effort_xhigh: false,
         })
         .unwrap();
+    named(project_with_plan.id.clone(), "project-with-plan");
     let with_plan = db
-        .list_tasks(&product.id, Some(&project_with_plan.id), None, false)
+        .list_tasks(&product_id, Some(&project_with_plan.id), None, false)
         .unwrap()
         .into_iter()
         .find(|task| task.kind == TaskKind::Design)
         .unwrap();
+    let with_plan_id = named(with_plan.id.clone(), "with-plan");
     let project_without_plan = db
         .fixture_project(CreateProjectInput {
             product_id: product.id.clone(),
@@ -68,26 +90,29 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
             design_reasoning_effort_xhigh: false,
         })
         .unwrap();
+    named(project_without_plan.id.clone(), "project-without-plan");
     let without_plan = db
-        .list_tasks(&product.id, Some(&project_without_plan.id), None, false)
+        .list_tasks(&product_id, Some(&project_without_plan.id), None, false)
         .unwrap()
         .into_iter()
         .find(|task| task.kind == TaskKind::Design)
         .unwrap();
+    let without_plan_id = named(without_plan.id.clone(), "without-plan");
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(with_plan.id.clone())
+                .work_item_id(with_plan_id.clone())
                 .kind(ExecutionKind::ProjectDesign)
                 .status(ExecutionStatus::Running)
                 .build(),
         )
         .unwrap();
+    let execution_id = named(execution.id.clone(), "execution");
     db.connect()
         .unwrap()
         .execute(
             "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/42', pr_head_sha = 'abcdef123456' WHERE id = ?1",
-            [&with_plan.id],
+            [&with_plan_id],
         )
         .unwrap();
     let plan = ProjectPlan {
@@ -113,16 +138,16 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         notes: "Parity fixture".into(),
     };
     let payload = ProjectPlanProposalPayload {
-        design_task_id: with_plan.id.clone(),
-        submitted_execution_id: execution.id.clone(),
+        design_task_id: with_plan_id.clone(),
+        submitted_execution_id: execution_id.clone(),
         pr_url: Some("https://github.com/spinyfin/mono/pull/42".into()),
         pr_head_sha: Some("abcdef123456".into()),
         plan,
     };
     let submitted = db
         .submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &with_plan.id,
+            execution_id: &execution_id,
+            work_item_id: &with_plan_id,
             kind: ProposalKind::ProjectPlan,
             payload_json: &serde_json::to_string(&payload).unwrap(),
             idempotency_key: "parity-plan-1",
@@ -130,30 +155,34 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
         .unwrap()
         .unwrap();
     assert_eq!(submitted.proposal.state, ProposalState::Applied);
+    let proposal_id = named(submitted.proposal.id.clone(), "proposal");
     let failed_exec = db
         .create_execution(
             CreateExecutionInput::builder()
-                .work_item_id(with_plan.id.clone())
+                .work_item_id(with_plan_id.clone())
                 .kind(ExecutionKind::TaskImplementation)
                 .status(ExecutionStatus::Failed)
                 .build(),
         )
         .unwrap();
-    db.create_run(
-        CreateRunInput::builder()
-            .execution_id(failed_exec.id.clone())
-            .agent_id("worker-1")
-            .status("failed")
-            .error_text("pre-start run error")
-            .build(),
-    )
-    .unwrap();
+    named(failed_exec.id.clone(), "failed-execution");
+    let failed_run = db
+        .create_run(
+            CreateRunInput::builder()
+                .execution_id(failed_exec.id.clone())
+                .agent_id("worker-1")
+                .status("failed")
+                .error_text("pre-start run error")
+                .build(),
+        )
+        .unwrap();
+    named(failed_run.id, "failed-run");
     db.connect()
         .unwrap()
         .execute(
             "INSERT INTO task_status_audit (work_item_id, property, old_value, new_value, actor, basis, changed_at, detail)
              VALUES (?1, 'reconciliation', 'running', 'orphaned', 'engine', 'reconcile', '1700000000', 'reconciled parity row')",
-            [&with_plan.id],
+            [&with_plan_id],
         )
         .unwrap();
     db.connect()
@@ -164,15 +193,28 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
                  media_type, pixel_width, pixel_height, size_bytes, source_name,
                  created_at, reclaimed_at
              ) VALUES ('atc_parity_1', ?1, ?2, 'Parity shot', 'digest1', 'png', 800, 600, 2048, 'shot.png', '1700000010', NULL)",
-            [&execution.id, &with_plan.id],
+            [&execution_id, &with_plan_id],
         )
         .unwrap();
+    drop(named);
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "UPDATE work_executions SET created_at = '1700000100';
+             UPDATE worker_proposals SET created_at = '1700000100', decided_at = '1700000100';
+             UPDATE project_plan_proposals SET created_at = '1700000100', updated_at = '1700000100';",
+        )
+        .unwrap();
+    names.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     SeededFixture {
         db,
-        with_plan: with_plan.id,
-        without_plan: without_plan.id,
-        execution_id: execution.id,
-        proposal_id: submitted.proposal.id,
+        ids: SeededIds {
+            with_plan: with_plan_id,
+            without_plan: without_plan_id,
+            execution: execution_id,
+            proposal: proposal_id,
+        },
+        names,
     }
 }
 
@@ -195,219 +237,191 @@ async fn run_bossctl(frontend_socket: &Path, state_root: &Path, task_id: &str, j
 async fn project_plan_output_goes_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
-    let engine = Engine::start(dir.path(), fx.db).await;
-
-    for (task_id, json) in [
-        (fx.with_plan.as_str(), false),
-        (fx.with_plan.as_str(), true),
-        (fx.without_plan.as_str(), false),
-        (fx.without_plan.as_str(), true),
-    ] {
-        let reads_before = engine.reads();
-        let out = run_bossctl(&engine.frontend, dir.path(), task_id, json).await;
-        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(engine.reads(), reads_before + 1);
-        assert!(!out.stdout.is_empty());
-    }
-
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn project_plan_unresolvable_id_fails_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let fx = seed_fixture(dir.path());
-    let engine = Engine::start(dir.path(), fx.db).await;
-
-    for (id, expected) in [
-        ("T-999999", "could not resolve id T-999999"),
-        ("", "invalid design_task_id"),
-    ] {
-        for json in [false, true] {
-            let out = run_bossctl(&engine.frontend, dir.path(), id, json).await;
-            assert!(
-                !out.status.success(),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(out.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&out.stderr).contains(expected),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn executions_proposals_attachments_and_transcript_go_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let fx = seed_fixture(dir.path());
-    let engine = Engine::start(dir.path(), fx.db).await;
-    let socket = engine.frontend.to_str().unwrap();
+    let engine = Engine::start(dir.path(), fx.db.clone()).await;
+    let mut recorded = String::new();
+    let socket = engine.frontend.to_str().unwrap().to_owned();
     let root = dir.path().to_str().unwrap();
+    let normalize = |out: &str| fx.normalize(out);
 
-    let db_cases: Vec<Vec<String>> = vec![
-        vec!["work", "executions", &fx.with_plan, "--state-root", root],
-        vec!["--json", "work", "executions", &fx.with_plan, "--state-root", root],
-        vec!["work", "executions", &fx.without_plan, "--state-root", root],
-        vec!["work", "proposals", "list", "--state-root", root],
-        vec![
-            "--json",
-            "work",
-            "proposals",
-            "list",
-            "--work-item-id",
-            &fx.with_plan,
-            "--kind",
-            "project_plan",
-            "--limit",
-            "10",
-            "--state-root",
-            root,
-        ],
-        vec!["work", "proposals", "show", &fx.proposal_id, "--state-root", root],
-        vec![
-            "--json",
-            "work",
-            "proposals",
-            "show",
-            &fx.proposal_id,
-            "--state-root",
-            root,
-        ],
-        vec!["attachments", "list", "--state-root", root],
-        vec![
-            "--json",
-            "attachments",
-            "list",
-            "--work-item",
-            &fx.with_plan,
-            "--state-root",
-            root,
-        ],
-        vec![
-            "attachments",
-            "list",
-            "--work-item",
-            &fx.without_plan,
-            "--state-root",
-            root,
-        ],
-    ]
-    .into_iter()
-    .map(|args| args.into_iter().map(str::to_owned).collect())
-    .collect();
-
-    for case in &db_cases {
-        let mut full = vec!["--socket-path", socket];
-        full.extend(case.iter().map(String::as_str));
-
+    for (label, task_id, succeeds) in [
+        ("project-plan with-plan", fx.ids.with_plan.as_str(), true),
+        ("project-plan without-plan", fx.ids.without_plan.as_str(), true),
+        ("project-plan unresolvable", "T-999999", false),
+        ("project-plan empty-id", "", false),
+    ] {
         let reads_before = engine.reads();
-        let out = bossctl(&full, &[]).await;
-        assert!(
-            out.status.success(),
-            "{case:?} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let text = run_bossctl(&engine.frontend, dir.path(), task_id, false).await;
+        let json = run_bossctl(&engine.frontend, dir.path(), task_id, true).await;
+        // An empty positional id is refused by clap before the engine is reached.
+        let expected_hits = if task_id.is_empty() { 0 } else { 2 };
+        assert_eq!(
+            engine.reads(),
+            reads_before + expected_hits,
+            "{label} must hit the engine {expected_hits} times"
         );
-        assert_eq!(engine.reads(), reads_before + 1, "{case:?} must hit gRPC handler");
+        append_recorded(&mut recorded, label, &text, &json, succeeds, &normalize);
     }
 
-    let transcript_cases: Vec<Vec<&str>> = vec![
-        vec!["agents", "transcript", &fx.execution_id],
-        vec!["--json", "agents", "transcript", &fx.execution_id],
-        vec![
-            "agents",
-            "transcript",
-            &fx.execution_id,
-            "--format",
-            "markdown",
-            "--no-tools",
-        ],
-        vec![
-            "--json",
-            "agents",
-            "transcript",
-            &fx.execution_id,
-            "--format",
-            "markdown",
-            "--no-tools",
-        ],
-        vec![
-            "agents",
-            "transcript",
-            &fx.execution_id,
-            "--format",
-            "jsonl",
-            "--lines",
-            "2",
-        ],
-        vec![
-            "--json",
-            "agents",
-            "transcript",
-            &fx.execution_id,
-            "--format",
-            "jsonl",
-            "--lines",
-            "2",
-        ],
+    let db_cases: &[(&str, Vec<&str>)] = &[
+        (
+            "work executions with-plan",
+            vec!["work", "executions", &fx.ids.with_plan, "--state-root", root],
+        ),
+        (
+            "work executions without-plan",
+            vec!["work", "executions", &fx.ids.without_plan, "--state-root", root],
+        ),
+        (
+            "work proposals list",
+            vec!["work", "proposals", "list", "--state-root", root],
+        ),
+        (
+            "work proposals list filtered",
+            vec![
+                "work",
+                "proposals",
+                "list",
+                "--work-item-id",
+                &fx.ids.with_plan,
+                "--kind",
+                "project_plan",
+                "--limit",
+                "10",
+                "--state-root",
+                root,
+            ],
+        ),
+        (
+            "work proposals show",
+            vec!["work", "proposals", "show", &fx.ids.proposal, "--state-root", root],
+        ),
+        ("attachments list", vec!["attachments", "list", "--state-root", root]),
+        (
+            "attachments list with-plan",
+            vec![
+                "attachments",
+                "list",
+                "--work-item",
+                &fx.ids.with_plan,
+                "--state-root",
+                root,
+            ],
+        ),
+        (
+            "attachments list without-plan",
+            vec![
+                "attachments",
+                "list",
+                "--work-item",
+                &fx.ids.without_plan,
+                "--state-root",
+                root,
+            ],
+        ),
     ];
+    for (label, case) in db_cases {
+        let reads_before = engine.reads();
+        let mut text_args = vec!["--socket-path", socket.as_str()];
+        text_args.extend(case.iter().copied());
+        let mut json_args = vec!["--socket-path", socket.as_str(), "--json"];
+        json_args.extend(case.iter().copied());
+        let text = bossctl(&text_args, &[]).await;
+        let json = bossctl(&json_args, &[]).await;
+        assert_eq!(engine.reads(), reads_before + 2, "{label} must hit the engine twice");
+        append_recorded(&mut recorded, label, &text, &json, true, &normalize);
+    }
 
-    for case in &transcript_cases {
-        let mut full = vec!["--socket-path", socket];
-        full.extend(case.iter().copied());
-
+    let execution_id = fx.ids.execution.as_str();
+    let transcript_cases: &[(&str, &[&str])] = &[
+        ("agents transcript", &["agents", "transcript", execution_id]),
+        (
+            "agents transcript markdown",
+            &[
+                "agents",
+                "transcript",
+                execution_id,
+                "--format",
+                "markdown",
+                "--no-tools",
+            ],
+        ),
+        (
+            "agents transcript jsonl",
+            &[
+                "agents",
+                "transcript",
+                execution_id,
+                "--format",
+                "jsonl",
+                "--lines",
+                "2",
+            ],
+        ),
+    ];
+    for (label, case) in transcript_cases {
         let reads_before = engine.reads();
         let legacy_before = engine.legacy_transcripts();
-        let out = bossctl(&full, &[]).await;
-        assert!(
-            out.status.success(),
-            "{case:?} stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(engine.reads(), reads_before + 1, "{case:?} must hit gRPC handler");
+        let mut text_args = vec!["--socket-path", socket.as_str()];
+        text_args.extend(case.iter().copied());
+        let mut json_args = vec!["--socket-path", socket.as_str(), "--json"];
+        json_args.extend(case.iter().copied());
+        let text = bossctl(&text_args, &[]).await;
+        let json = bossctl(&json_args, &[]).await;
+        assert_eq!(engine.reads(), reads_before + 2, "{label} must hit the engine twice");
         assert_eq!(
             engine.legacy_transcripts(),
             legacy_before,
-            "{case:?} must not use legacy TailRunTranscript"
+            "{label} must not use TailRunTranscript"
         );
+        append_recorded(&mut recorded, label, &text, &json, true, &normalize);
     }
 
-    engine.stop().await;
-}
+    let error_cases: &[(&str, Vec<&str>)] = &[
+        (
+            "work executions typo",
+            vec!["work", "executions", "typo", "--state-root", root],
+        ),
+        (
+            "work proposals list typo",
+            vec![
+                "work",
+                "proposals",
+                "list",
+                "--work-item-id",
+                "typo",
+                "--state-root",
+                root,
+            ],
+        ),
+        (
+            "work proposals show missing",
+            vec!["work", "proposals", "show", "prp_missing", "--state-root", root],
+        ),
+        (
+            "attachments list typo",
+            vec!["attachments", "list", "--work-item", "typo", "--state-root", root],
+        ),
+        ("agents transcript missing", vec!["agents", "transcript", "run_missing"]),
+    ];
+    for (label, case) in error_cases {
+        let reads_before = engine.reads();
+        let legacy_before = engine.legacy_transcripts();
+        let mut text_args = vec!["--socket-path", socket.as_str()];
+        text_args.extend(case.iter().copied());
+        let mut json_args = vec!["--socket-path", socket.as_str(), "--json"];
+        json_args.extend(case.iter().copied());
+        let text = bossctl(&text_args, &[]).await;
+        let json = bossctl(&json_args, &[]).await;
+        assert_eq!(engine.reads(), reads_before + 2, "{label} must hit the engine twice");
+        assert_eq!(
+            engine.legacy_transcripts(),
+            legacy_before,
+            "{label} must not use TailRunTranscript"
+        );
+        append_recorded(&mut recorded, label, &text, &json, false, &normalize);
+    }
 
-#[tokio::test]
-async fn moved_read_errors_match_with_switch_on_and_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let fx = seed_fixture(dir.path());
-    let engine = Engine::start(dir.path(), fx.db).await;
-    for command in [
-        vec!["work", "executions", "typo"],
-        vec!["work", "proposals", "list", "--work-item-id", "typo"],
-        vec!["work", "proposals", "show", "prp_missing"],
-        vec!["attachments", "list", "--work-item", "typo"],
-    ] {
-        assert_parity(&engine, dir.path(), &command, false).await;
-    }
-    for json in [false, true] {
-        let command = &["agents", "transcript", "run_missing"];
-        engine.set_switch(true);
-        let before = engine.reads();
-        let on = run_cli(&engine.frontend, command, json).await;
-        assert_eq!(engine.reads(), before + 1);
-        engine.set_switch(false);
-        let before = engine.legacy_transcripts();
-        let off = run_cli(&engine.frontend, command, json).await;
-        assert_eq!(engine.legacy_transcripts(), before + 1);
-        assert!(!on.status.success());
-        assert_eq!(on.status.code(), off.status.code());
-        assert_eq!(on.stdout, off.stdout);
-        assert_eq!(on.stderr, off.stderr);
-    }
+    assert_snapshot(&recorded, include_str!("snapshots/work_records.txt"), "work-records");
     engine.stop().await;
 }
 
@@ -415,7 +429,7 @@ async fn moved_read_errors_match_with_switch_on_and_off() {
 async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
     let engine_dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(engine_dir.path());
-    let with_plan = fx.with_plan;
+    let with_plan = fx.ids.with_plan;
     let engine = Engine::start(engine_dir.path(), fx.db).await;
     // A different database, with no engine beside it and none of the plans.
     let other = tempfile::tempdir().unwrap();
@@ -485,7 +499,7 @@ async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
 async fn unknown_operation_returns_unimplemented_without_db_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
-    let with_plan = fx.with_plan;
+    let with_plan = fx.ids.with_plan;
     let frontend = dir.path().join("engine.sock");
     let grpc = dir.path().join("engine.grpc.sock");
     let frontend_task = bind_dummy_frontend(&frontend).await;
@@ -515,7 +529,7 @@ async fn unknown_operation_returns_unimplemented_without_db_fallback() {
 async fn missing_api_socket_reports_clear_error_without_db_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(dir.path());
-    let with_plan = fx.with_plan;
+    let with_plan = fx.ids.with_plan;
     let frontend = dir.path().join("engine.sock");
     let grpc: PathBuf = dir.path().join("engine.grpc.sock");
     let frontend_task = bind_dummy_frontend(&frontend).await;
@@ -542,20 +556,157 @@ async fn run_read(dir: &Path, command: &[&str], json: bool) -> std::process::Out
     bossctl(&args, &[]).await
 }
 
-/// Require the command to run against the engine API for both output forms.
-async fn assert_api_read(engine: &Engine, dir: &Path, command: &[&str], succeeds: bool) {
-    for json in [false, true] {
-        let before = engine.reads();
-        let output = run_read(dir, command, json).await;
-        assert!(engine.reads() > before, "{command:?} did not reach the engine");
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        assert_eq!(
-            output.status.success(),
-            succeeds,
-            "{command:?} json={json}: {}",
-            text(&output.stderr)
-        );
+fn push_normalized(buf: &mut String, text: &str) {
+    buf.push_str(text);
+    if !text.ends_with('\n') {
+        buf.push('\n');
     }
+}
+
+fn append_recorded(
+    buf: &mut String,
+    label: &str,
+    text: &Output,
+    json: &Output,
+    succeeds: bool,
+    normalize: &dyn Fn(&str) -> String,
+) {
+    buf.push_str("=== ");
+    buf.push_str(label);
+    buf.push('\n');
+    assert_eq!(
+        text.status.success(),
+        succeeds,
+        "{label} text: {}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(
+        json.status.success(),
+        succeeds,
+        "{label} json: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    if succeeds {
+        buf.push_str("--- text\n");
+        push_normalized(buf, &normalize(&String::from_utf8_lossy(&text.stdout)));
+        buf.push_str("--- json\n");
+        push_normalized(buf, &normalize(&String::from_utf8_lossy(&json.stdout)));
+    } else {
+        assert!(
+            text.stdout.is_empty(),
+            "{label} failing text wrote stdout: {}",
+            String::from_utf8_lossy(&text.stdout)
+        );
+        assert!(
+            json.stdout.is_empty(),
+            "{label} failing json wrote stdout: {}",
+            String::from_utf8_lossy(&json.stdout)
+        );
+        buf.push_str("--- stderr\n");
+        push_normalized(buf, &normalize(&String::from_utf8_lossy(&text.stderr)));
+        buf.push_str("--- json-stderr\n");
+        push_normalized(buf, &normalize(&String::from_utf8_lossy(&json.stderr)));
+    }
+}
+
+fn assert_snapshot(actual: &str, recorded: &str, name: &str) {
+    if actual == recorded {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("bossctl-{name}.txt"));
+    let _ = std::fs::write(&path, actual);
+    panic!(
+        "{name} differs from the recorded snapshot ({} bytes actual, {} recorded); wrote {}\n{actual}",
+        actual.len(),
+        recorded.len(),
+        path.display()
+    );
+}
+
+fn replace_json_number(text: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":");
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(&needle) {
+        out.push_str(&rest[..pos]);
+        out.push_str(&needle);
+        rest = &rest[pos + needle.len()..];
+        let trimmed = rest.trim_start();
+        out.push_str(&rest[..rest.len() - trimmed.len()]);
+        rest = trimmed;
+        let digits = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit() || *byte == b'-')
+            .count();
+        out.push_str("\"<ts>\"");
+        rest = &rest[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_ages(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j + 5 <= chars.len()
+                && matches!(chars[j], 's' | 'm' | 'h' | 'd')
+                && chars[j + 1..j + 6] == [' ', 'a', 'g', 'o', ')']
+            {
+                out.push_str("(<age>)");
+                i = j + 6;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_volatile(text: &str) -> String {
+    let mut text = replace_ages(text);
+    for key in [
+        "since_ms",
+        "until_ms",
+        "current_age_ms",
+        "since_epoch_ms",
+        "observed_span_ms",
+        "ts_ms",
+    ] {
+        text = replace_json_number(&text, key);
+    }
+    text
+}
+
+async fn record_api_read(
+    engine: &Engine,
+    dir: &Path,
+    command: &[&str],
+    succeeds: bool,
+    normalize: &dyn Fn(&str) -> String,
+) -> String {
+    let before = engine.reads();
+    let text = run_read(dir, command, false).await;
+    let json = run_read(dir, command, true).await;
+    assert!(engine.reads() > before, "{command:?} did not reach the engine");
+    let mut buf = String::new();
+    append_recorded(
+        &mut buf,
+        &normalize(&command.join(" ")),
+        &text,
+        &json,
+        succeeds,
+        normalize,
+    );
+    buf
 }
 
 async fn review_engine(dir: &Path) -> (Engine, ReviewFixture) {
@@ -610,34 +761,137 @@ async fn comments_list_keeps_its_recorded_output() {
 }
 
 #[tokio::test]
-async fn review_show_goes_through_the_api() {
+async fn attachments_list_and_review_show_accept_short_ids() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
+    let short_id: i64 = fixture
+        .db
+        .connect()
+        .unwrap()
+        .query_row("SELECT short_id FROM tasks WHERE id = ?1", [&fixture.task_id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let short = format!("T{short_id}");
     let task = fixture.task_id.as_str();
-    assert_api_read(&engine, dir.path(), &["review", "show", task], true).await;
-    for unknown in ["task_missing", "typo"] {
-        assert_api_read(&engine, dir.path(), &["review", "show", unknown], false).await;
-    }
+    let execution_id: String = fixture
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM work_executions WHERE work_item_id = ?1 LIMIT 1",
+            [task],
+            |row| row.get(0),
+        )
+        .unwrap();
+    fixture
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO work_attachments (
+                 id, execution_id, work_item_id, caption, content_digest,
+                 media_type, pixel_width, pixel_height, size_bytes, source_name,
+                 created_at, reclaimed_at
+             ) VALUES ('atc_short_id', ?1, ?2, 'Short-id shot', 'digest_short', 'png', 10, 10, 4, 'shot.png', '1700000010', NULL)",
+            [&execution_id, task],
+        )
+        .unwrap();
+
+    let normalize = |out: &str| fixture.normalize(out);
+    let body = |output: &Output| normalize(&String::from_utf8_lossy(&output.stdout));
+    let reads_before = engine.reads();
+    let attach_full = run_read(dir.path(), &["attachments", "list", "--work-item", task], false).await;
+    let attach_full_json = run_read(dir.path(), &["attachments", "list", "--work-item", task], true).await;
+    let attach_short = run_read(
+        dir.path(),
+        &["attachments", "list", "--work-item", short.as_str()],
+        false,
+    )
+    .await;
+    let attach_short_json = run_read(
+        dir.path(),
+        &["attachments", "list", "--work-item", short.as_str()],
+        true,
+    )
+    .await;
+    assert!(attach_full.status.success() && attach_full_json.status.success());
+    assert!(attach_short.status.success() && attach_short_json.status.success());
+    assert_eq!(
+        body(&attach_full),
+        body(&attach_short),
+        "attachments list short id must match the full id"
+    );
+    assert_eq!(
+        body(&attach_full_json),
+        body(&attach_short_json),
+        "attachments list --json short id must match the full id"
+    );
+    assert!(
+        body(&attach_full).contains("<task>"),
+        "attachments list must resolve to the seeded work item: {}",
+        body(&attach_full)
+    );
+
+    let review_full = run_read(dir.path(), &["review", "show", task], false).await;
+    let review_full_json = run_read(dir.path(), &["review", "show", task], true).await;
+    let review_short = run_read(dir.path(), &["review", "show", short.as_str()], false).await;
+    let review_short_json = run_read(dir.path(), &["review", "show", short.as_str()], true).await;
+    assert!(review_full.status.success() && review_full_json.status.success());
+    assert!(review_short.status.success() && review_short_json.status.success());
+    assert_eq!(
+        body(&review_full),
+        body(&review_short),
+        "review show short id must match the full id"
+    );
+    assert_eq!(
+        body(&review_full_json),
+        body(&review_short_json),
+        "review show --json short id must match the full id"
+    );
+    assert!(
+        body(&review_full).contains("<task>"),
+        "review show must resolve to the seeded work item: {}",
+        body(&review_full)
+    );
+    assert!(
+        engine.reads() >= reads_before + 8,
+        "short-id and full-id reads must both reach the engine"
+    );
     engine.stop().await;
 }
 
 #[tokio::test]
-async fn review_batches_goes_through_the_api() {
+async fn review_and_comment_variants_keep_recorded_output() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, fixture) = review_engine(dir.path()).await;
     let task = fixture.task_id.as_str();
-    assert_api_read(&engine, dir.path(), &["review", "batches", task], true).await;
-    assert_api_read(&engine, dir.path(), &["review", "batches", task, "--reports"], true).await;
-    for unknown in ["task_missing", "typo"] {
-        assert_api_read(&engine, dir.path(), &["review", "batches", unknown], false).await;
-    }
-    engine.stop().await;
-}
+    let mut recorded = String::new();
+    let normalize = |out: &str| fixture.normalize(out);
 
-#[tokio::test]
-async fn review_report_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, fixture) = review_engine(dir.path()).await;
+    recorded.push_str(&record_api_read(&engine, dir.path(), &["review", "show", task], true, &normalize).await);
+    recorded.push_str(
+        &record_api_read(
+            &engine,
+            dir.path(),
+            &["review", "show", "task_missing"],
+            false,
+            &normalize,
+        )
+        .await,
+    );
+    recorded.push_str(&record_api_read(&engine, dir.path(), &["review", "batches", task], true, &normalize).await);
+    recorded.push_str(
+        &record_api_read(
+            &engine,
+            dir.path(),
+            &["review", "batches", task, "--reports"],
+            true,
+            &normalize,
+        )
+        .await,
+    );
+    recorded.push_str(&record_api_read(&engine, dir.path(), &["review", "batches", "typo"], false, &normalize).await);
     for (id, succeeds) in [
         (fixture.reported_member_id.as_str(), true),
         (fixture.report_proposal_id.as_str(), true),
@@ -645,83 +899,56 @@ async fn review_report_goes_through_the_api() {
         (fixture.blocked_proposal_id.as_str(), false),
         ("typo", false),
     ] {
-        assert_api_read(&engine, dir.path(), &["review", "report", id], succeeds).await;
+        recorded.push_str(&record_api_read(&engine, dir.path(), &["review", "report", id], succeeds, &normalize).await);
     }
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn review_live_batches_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, _fixture) = review_engine(dir.path()).await;
-    assert_api_read(&engine, dir.path(), &["review", "live-batches"], true).await;
-    assert_api_read(&engine, dir.path(), &["review", "live-batches", "--reports"], true).await;
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn review_stats_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, _fixture) = review_engine(dir.path()).await;
+    recorded.push_str(&record_api_read(&engine, dir.path(), &["review", "live-batches"], true, &normalize).await);
+    recorded.push_str(
+        &record_api_read(
+            &engine,
+            dir.path(),
+            &["review", "live-batches", "--reports"],
+            true,
+            &normalize,
+        )
+        .await,
+    );
     for args in [
-        &[][..],
-        &["--product", "review-parity"],
-        &["--product", "no-such-product"],
-        &["--since", "1700000750", "--until", "1700000900"],
+        &["review", "stats"][..],
+        &["review", "stats", "--product", "review-parity"],
+        &["review", "stats", "--product", "no-such-product"],
+        &["review", "stats", "--since", "1700000750", "--until", "1700000900"],
     ] {
-        let command = [&["review", "stats"][..], args].concat();
-        assert_api_read(&engine, dir.path(), &command, true).await;
+        recorded.push_str(&record_api_read(&engine, dir.path(), args, true, &normalize).await);
     }
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn comments_list_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, fixture) = review_engine(dir.path()).await;
     for args in [
-        &[][..],
-        &["--include-resolved"],
-        &["--task", fixture.task_id.as_str()],
-        &["--artifact", DOC_ARTIFACT_SLUG],
-        &["--artifact", DOC_ARTIFACT_OTHER_HOST],
-        &["--intent", "question"],
-        &["--awaiting-answer"],
-        &["--awaiting-answer", "--older-than", "1h"],
+        &["comments", "list"][..],
+        &["comments", "list", "--include-resolved"],
+        &["comments", "list", "--task", task],
+        &["comments", "list", "--artifact", DOC_ARTIFACT_SLUG],
+        &["comments", "list", "--artifact", DOC_ARTIFACT_OTHER_HOST],
+        &["comments", "list", "--intent", "question"],
+        &["comments", "list", "--awaiting-answer"],
+        &["comments", "list", "--awaiting-answer", "--older-than", "1h"],
     ] {
-        let command = [&["comments", "list"][..], args].concat();
-        assert_api_read(&engine, dir.path(), &command, true).await;
+        recorded.push_str(&record_api_read(&engine, dir.path(), args, true, &normalize).await);
     }
-    engine.stop().await;
-}
-
-#[tokio::test]
-async fn comments_show_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, fixture) = review_engine(dir.path()).await;
     for (id, succeeds) in [
         (fixture.question_comment_id.as_str(), true),
         (fixture.resolved_comment_id.as_str(), true),
         ("typo", false),
     ] {
-        assert_api_read(&engine, dir.path(), &["comments", "show", id], succeeds).await;
+        recorded.push_str(&record_api_read(&engine, dir.path(), &["comments", "show", id], succeeds, &normalize).await);
+        recorded.push_str(&record_api_read(&engine, dir.path(), &["comments", "runs", id], succeeds, &normalize).await);
     }
+
+    assert_snapshot(
+        &recorded,
+        include_str!("snapshots/review_comments.txt"),
+        "review-comments",
+    );
     engine.stop().await;
 }
 
-#[tokio::test]
-async fn comments_runs_goes_through_the_api() {
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, fixture) = review_engine(dir.path()).await;
-    for (id, succeeds) in [
-        (fixture.question_comment_id.as_str(), true),
-        (fixture.resolved_comment_id.as_str(), true),
-        ("typo", false),
-    ] {
-        assert_api_read(&engine, dir.path(), &["comments", "runs", id], succeeds).await;
-    }
-    engine.stop().await;
-}
 fn seed_stored_metrics(db: &WorkDb) {
     for (name, value) in [("demo.counter", 5_i64), ("demo.other", 2)] {
         db.connect()
@@ -918,6 +1145,10 @@ async fn run_cli(frontend: &Path, args: &[&str], json: bool) -> std::process::Ou
     bossctl(&all, &[]).await
 }
 
+fn metric_value(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[tokio::test]
 async fn stored_metrics_and_usage_reads_go_through_the_api() {
     let dir = tempfile::tempdir().unwrap();
@@ -925,6 +1156,17 @@ async fn stored_metrics_and_usage_reads_go_through_the_api() {
     seed_stored_metrics(&db);
     seed_usage_and_host(&db);
     let engine = Engine::start(dir.path(), db).await;
+    let normalize = |out: &str| {
+        let mut text = normalize_volatile(out);
+        if let Some(idx) = text.find("Host load — latest sample ") {
+            let start = idx + "Host load — latest sample ".len();
+            if let Some(rel) = text[start..].find(" (") {
+                text.replace_range(start..start + rel, "<sample-time>");
+            }
+        }
+        text
+    };
+    let mut recorded = String::new();
 
     let commands: &[&[&str]] = &[
         &["metrics", "list"],
@@ -935,19 +1177,15 @@ async fn stored_metrics_and_usage_reads_go_through_the_api() {
         &["metrics", "host"],
     ];
     for command in commands {
-        for json in [false, true] {
-            let before = engine.reads();
-            let mut args = command.to_vec();
-            args.extend(["--state-root", dir.path().to_str().unwrap()]);
-            let output = run_cli(&engine.frontend, &args, json).await;
-            assert!(
-                output.status.success(),
-                "{command:?} json={json}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(engine.reads(), before + 1, "{command:?}");
-        }
+        let before = engine.reads();
+        let mut args = command.to_vec();
+        args.extend(["--state-root", dir.path().to_str().unwrap()]);
+        let text = run_cli(&engine.frontend, &args, false).await;
+        let json = run_cli(&engine.frontend, &args, true).await;
+        assert_eq!(engine.reads(), before + 2, "{command:?}");
+        append_recorded(&mut recorded, &command.join(" "), &text, &json, true, &normalize);
     }
+    assert_snapshot(&recorded, include_str!("snapshots/metrics.txt"), "metrics");
     engine.stop().await;
 }
 
@@ -958,22 +1196,88 @@ async fn live_metrics_and_reset_go_through_the_api() {
     seed_stored_metrics(&db);
     let engine = Engine::start(dir.path(), db.clone()).await;
 
-    for command in [
-        &["metrics", "show", "--live", "demo.counter"][..],
-        &["metrics", "show", "--live", "missing"][..],
-        &["metrics", "reset", "demo.counter"][..],
-        &["metrics", "reset", "--all"][..],
-    ] {
-        for json in [false, true] {
-            seed_stored_metrics(&db);
-            seed_live_metrics(&engine);
-            let output = run_cli(&engine.frontend, command, json).await;
-            assert!(
-                output.status.success(),
-                "{command:?} json={json}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    seed_live_metrics(&engine);
+    let live = run_cli(&engine.frontend, &["metrics", "show", "--live", "demo.counter"], true).await;
+    assert!(live.status.success(), "{}", String::from_utf8_lossy(&live.stderr));
+    let live_json = metric_value(&live);
+    assert_eq!(live_json["entry"]["name"], "demo.counter");
+    assert_eq!(live_json["entry"]["value"], 5);
+
+    let missing = run_cli(&engine.frontend, &["metrics", "show", "--live", "missing"], true).await;
+    assert!(missing.status.success(), "{}", String::from_utf8_lossy(&missing.stderr));
+    assert!(metric_value(&missing)["entry"].is_null());
+
+    seed_stored_metrics(&db);
+    seed_live_metrics(&engine);
+    let reset_named = run_cli(&engine.frontend, &["metrics", "reset", "demo.counter"], true).await;
+    assert!(
+        reset_named.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reset_named.stderr)
+    );
+    let reset_named_json = metric_value(&reset_named);
+    assert_eq!(reset_named_json["counters_reset"], 1);
+    let live_after =
+        metric_value(&run_cli(&engine.frontend, &["metrics", "show", "--live", "demo.counter"], true).await);
+    assert_eq!(live_after["entry"]["value"], 0);
+    let stored_after = metric_value(
+        &run_cli(
+            &engine.frontend,
+            &[
+                "metrics",
+                "show",
+                "demo.counter",
+                "--state-root",
+                dir.path().to_str().unwrap(),
+            ],
+            true,
+        )
+        .await,
+    );
+    assert_eq!(stored_after["entry"]["value"], 0);
+    let other = metric_value(
+        &run_cli(
+            &engine.frontend,
+            &[
+                "metrics",
+                "show",
+                "demo.other",
+                "--state-root",
+                dir.path().to_str().unwrap(),
+            ],
+            true,
+        )
+        .await,
+    );
+    assert_eq!(other["entry"]["value"], 2);
+
+    seed_stored_metrics(&db);
+    seed_live_metrics(&engine);
+    let reset_all = run_cli(&engine.frontend, &["metrics", "reset", "--all"], true).await;
+    assert!(
+        reset_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reset_all.stderr)
+    );
+    for name in ["demo.counter", "demo.gauge"] {
+        let live_value = metric_value(&run_cli(&engine.frontend, &["metrics", "show", "--live", name], true).await);
+        assert_eq!(live_value["entry"]["value"], 0, "{name} live after --all");
+    }
+    let other_live = metric_value(&run_cli(&engine.frontend, &["metrics", "show", "--live", "demo.other"], true).await);
+    assert!(
+        other_live["entry"].is_null(),
+        "demo.other is stored-only and has no live entry after --all: {other_live}"
+    );
+    for name in ["demo.counter", "demo.other", "demo.gauge"] {
+        let stored_value = metric_value(
+            &run_cli(
+                &engine.frontend,
+                &["metrics", "show", name, "--state-root", dir.path().to_str().unwrap()],
+                true,
+            )
+            .await,
+        );
+        assert_eq!(stored_value["entry"]["value"], 0, "{name} stored after --all");
     }
     engine.stop().await;
 }
@@ -1012,6 +1316,10 @@ async fn prune_and_sweeps_go_through_the_api() {
     seed_old_execution(&db, "prune");
     let _codex_home = seed_sweepable_data(&db, dir.path());
     let engine = Engine::start(dir.path(), db).await;
+    let root = dir.path().to_str().unwrap();
+    let home = _codex_home.path().to_str().unwrap();
+    let normalize = |out: &str| out.replace(root, "<state-root>").replace(home, "<codex-home>");
+    let mut recorded = String::new();
 
     let commands: &[&[&str]] = &[
         &["executions", "prune", "--keep-per-work-item", "0", "--dry-run"],
@@ -1021,34 +1329,28 @@ async fn prune_and_sweeps_go_through_the_api() {
         &["agy-homes", "sweep", "--dry-run"],
     ];
     for command in commands {
-        for json in [false, true] {
-            let before = engine.retention_calls.lock().unwrap().len();
-            let mut args = command.to_vec();
-            args.extend(["--state-root", dir.path().to_str().unwrap()]);
-            let on = run_cli(&engine.frontend, &args, json).await;
+        let before = engine.retention_calls.lock().unwrap().len();
+        let mut args = command.to_vec();
+        args.extend(["--state-root", dir.path().to_str().unwrap()]);
+        let text = run_cli(&engine.frontend, &args, false).await;
+        let json = run_cli(&engine.frontend, &args, true).await;
+        assert_eq!(engine.retention_calls.lock().unwrap().len(), before + 2);
+        append_recorded(&mut recorded, &command.join(" "), &text, &json, true, &normalize);
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let nonzero: &[&str] = match command[0] {
+            "executions" => &["deleted"],
+            "attachments" => &["scanned", "reclaimed_rows", "reclaimed_bytes"],
+            "codex-homes" => &["scanned", "deleted", "deleted_bytes"],
+            _ => &[],
+        };
+        for field in nonzero {
             assert!(
-                on.status.success(),
-                "{command:?} json={json}: {}",
-                String::from_utf8_lossy(&on.stderr)
+                report[field].as_u64().is_some_and(|count| count > 0),
+                "{command:?}: {field} must count the seeded data: {report}"
             );
-            assert_eq!(engine.retention_calls.lock().unwrap().len(), before + 1);
-            if json {
-                let report: serde_json::Value = serde_json::from_slice(&on.stdout).unwrap();
-                let nonzero: &[&str] = match command[0] {
-                    "executions" => &["deleted"],
-                    "attachments" => &["scanned", "reclaimed_rows", "reclaimed_bytes"],
-                    "codex-homes" => &["scanned", "deleted", "deleted_bytes"],
-                    _ => &[],
-                };
-                for field in nonzero {
-                    assert!(
-                        report[field].as_u64().is_some_and(|count| count > 0),
-                        "{command:?}: {field} must count the seeded data: {report}"
-                    );
-                }
-            }
         }
     }
+    assert_snapshot(&recorded, include_str!("snapshots/retention.txt"), "retention");
     engine.stop().await;
 }
 

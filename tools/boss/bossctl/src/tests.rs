@@ -985,19 +985,11 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
         .collect();
     assert!(!marked.is_empty(), "expected WORK_ITEM_ID surfaces on bossctl");
 
-    const HANDLER_MODULES: &[(&str, &str, &[&str])] = &[
-        ("lib.rs", include_str!("lib.rs"), &["ListAttachments"]),
-        (
-            "agents.rs",
-            include_str!("agents.rs"),
-            &["resolve_work_item_ref", "GetWorkItem"],
-        ),
-        (
-            "review.rs",
-            include_str!("review.rs"),
-            &["fetch_summary", "fetch_batches"],
-        ),
-    ];
+    const HANDLER_MODULES: &[(&str, &str, &[&str])] = &[(
+        "agents.rs",
+        include_str!("agents.rs"),
+        &["resolve_work_item_ref", "GetWorkItem"],
+    )];
     for (name, src, symbols) in HANDLER_MODULES {
         let reachable = symbols.iter().any(|sym| src.contains(sym));
         assert!(

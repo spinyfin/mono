@@ -382,7 +382,7 @@ fn req<T>(body: T, token: Option<&str>) -> Request<T> {
 }
 
 #[tokio::test]
-async fn runs_and_attachments_round_trip_and_respect_kill_switch_and_callers() {
+async fn runs_and_attachments_round_trip_and_respect_callers() {
     let (fx, mut clients) = Fixture::start(LocalPeerClass::Operator).await;
     let (task_id, exec_id, run_id, proposal_id, proposal_state) = fx.seed();
     let token = fx.paired_token();

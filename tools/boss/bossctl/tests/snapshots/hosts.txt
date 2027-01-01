@@ -1,0 +1,107 @@
+=== list
+--- text
+sample  enabled  pool=3  caps=2  target=user@sample
+local  enabled  pool=1  caps=0  target=(local)
+--- json
+{"hosts":[{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}]},{"id":"local","ssh_target":null,"pool_size":1,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"<created_at>","capabilities":[]}]}
+=== list --enabled
+--- text
+sample  enabled  pool=3  caps=2  target=user@sample
+local  enabled  pool=1  caps=0  target=(local)
+--- json
+{"hosts":[{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}]},{"id":"local","ssh_target":null,"pool_size":1,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"<created_at>","capabilities":[]}]}
+=== show sample
+--- text
+host sample
+  status:      enabled
+  pool_size:   3
+  ssh_target:  user@sample
+  created_at:  1234567890
+  capabilities:
+    os=linux [auto]
+    rack=west [user]
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}]}
+=== show missing
+--- text
+host not found: missing
+--- json
+{"host":null,"id":"missing"}
+=== add new --ssh-target user@new --tag rack=north --skip-wrapper-push
+--- text
+registered host new
+host new
+  status:      enabled
+  pool_size:   1
+  ssh_target:  user@new
+  created_at:  <registration time>
+  capabilities:
+    rack=north [user]
+--- json
+{"id":"new","ssh_target":"user@new","pool_size":1,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"<registration time>","capabilities":[{"capability":"rack=north","source":"user"}]}
+=== add new --ssh-target user@new
+--- text
+registered host new
+host new
+  status:      enabled
+  pool_size:   1
+  ssh_target:  user@new
+  created_at:  <registration time>
+  capabilities: (none)
+wrapper push: skipped (HOME unset; cannot determine control-socket dir)
+--- json
+{"id":"new","ssh_target":"user@new","pool_size":1,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"<registration time>","capabilities":[],"wrapper_push":{"status":"skipped","reason":"HOME unset; cannot determine control-socket dir"}}
+=== probe sample
+--- text
+probe skipped: HOME unset; cannot determine control-socket dir
+host sample
+  status:      enabled
+  pool_size:   3
+  ssh_target:  user@sample
+  created_at:  1234567890
+  capabilities:
+    os=linux [auto]
+    rack=west [user]
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}],"wrapper_push":{"status":"skipped","reason":"HOME unset; cannot determine control-socket dir"}}
+=== tag add sample rack=east
+--- text
+added 1 tag(s) to host sample
+host sample
+  status:      enabled
+  pool_size:   3
+  ssh_target:  user@sample
+  created_at:  1234567890
+  capabilities:
+    os=linux [auto]
+    rack=east [user]
+    rack=west [user]
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=east","source":"user"},{"capability":"rack=west","source":"user"}]}
+=== tag remove sample rack=west
+--- text
+removed 1 tag(s) from host sample
+host sample
+  status:      enabled
+  pool_size:   3
+  ssh_target:  user@sample
+  created_at:  1234567890
+  capabilities:
+    os=linux [auto]
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"}]}
+=== enable sample
+--- text
+enabled host sample
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":true,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}]}
+=== disable sample
+--- text
+disabled host sample
+--- json
+{"id":"sample","ssh_target":"user@sample","pool_size":3,"enabled":false,"last_seen_at":null,"last_error_text":null,"consecutive_failures":0,"created_at":"1234567890","capabilities":[{"capability":"os=linux","source":"auto"},{"capability":"rack=west","source":"user"}]}
+=== remove sample
+--- text
+removed host sample
+--- json
+{"status":"removed","id":"sample"}
