@@ -584,10 +584,13 @@ private struct CoordinatorChatFrozenMarkdownLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
         let fallbackWidth = CGFloat(expectedHalfWidth) / 2.0
-        guard let proposedWidth = proposal.width, proposedWidth > 1 else {
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 1 else {
             return CGSize(width: fallbackWidth, height: frozenHeight)
         }
         let actualHalfWidth = CoordinatorChatMarkdownSizeCache.halfPointWidth(proposedWidth)
+        guard actualHalfWidth > 2 else {
+            return CGSize(width: fallbackWidth, height: frozenHeight)
+        }
         if actualHalfWidth == expectedHalfWidth {
             return CGSize(width: proposedWidth, height: frozenHeight)
         }
@@ -625,7 +628,7 @@ private struct CoordinatorChatMeasuredMarkdownLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
         guard let subview = subviews.first else { return .zero }
         let size = subview.sizeThatFits(proposal)
-        if let cache, let width = proposal.width, width > 1 {
+        if let cache, let width = proposal.width, width.isFinite, width > 1 {
             cache.recordSegment(
                 height: size.height,
                 segmentSource: segmentSource,
@@ -662,6 +665,7 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
     private static let segmentSpacing: CGFloat = 8
 
     @Environment(\.bossMarkdownViewportActive) private var viewportActive
+    @Environment(\.coordinatorChatAllowOffscreenFreeze) private var allowOffscreenFreeze
     @Environment(\.coordinatorChatOffscreenFreezeRevision) private var offscreenFreezeRevision
     @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -679,6 +683,7 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
         let definitions = segments.count > 1 ? CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown) : ""
         let sources = segments.map { Self.segmentSource($0, definitions: definitions) }
         if !viewportActive,
+           allowOffscreenFreeze,
            let sizeCache = tailFollowControl?.markdownSizeCache,
            let frozen = sizeCache.frozenBlockSize(
                markdown: markdown,
@@ -686,7 +691,9 @@ struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
                dynamicTypeSize: dynamicTypeSize,
                segmentSources: sources,
                spacing: Self.segmentSpacing
-           )
+           ),
+           frozen.halfPointWidth > 2,
+           frozen.height.isFinite
         {
             CoordinatorChatFrozenMarkdownLayout(
                 cache: sizeCache,

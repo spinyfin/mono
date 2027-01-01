@@ -199,30 +199,20 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             catchUpAtMeasuredEdge = false
         }
         follow.scheduleCatchUpIfNeeded {
+            renderProbe?.scrollCommands += 1
             if let messageTarget = pendingMessageTarget {
                 // Realize an initial or completed reply before following the
                 // marker outside its lazy run. Measured anchors stabilize the
                 // run's height, but a marker-only initial scroll can still leave
                 // lazy markdown unselectable during scrollback.
                 pendingMessageTarget = nil
-                if !pendingEdgeCatchUp,
-                   follow.reconcileSettledFollow?() == true
-                {
-                    return
-                }
-                renderProbe?.scrollCommands += 1
                 follow.pendingTailRealizationID = messageTarget
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=message:\(messageTarget)")
                 position.scrollTo(id: messageTarget, anchor: .bottom)
             } else if followsMeasuredEdge {
-                renderProbe?.scrollCommands += 1
                 follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=edge")
                 position.scrollTo(edge: .bottom)
             } else {
-                if !pendingEdgeCatchUp, follow.reconcileSettledFollow?() == true {
-                    return
-                }
-                renderProbe?.scrollCommands += 1
                 // ScrollPosition dedups equal targets; alternate the anchor so
                 // every catch-up request is a distinct value and is not lost.
                 alternateBottomAnchor.toggle()

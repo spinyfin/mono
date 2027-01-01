@@ -35,6 +35,7 @@ struct CoordinatorChatReadingAnchor: Equatable, Sendable {
 @Observable
 final class CoordinatorChatRowVisibilityBox {
     var isVisible: Bool
+    var hasActiveSelection = false
     var offscreenFreezeRevision: UInt64 = 0
 
     init(isVisible: Bool) {
@@ -72,7 +73,8 @@ final class CoordinatorChatMarkdownSizeCache: Sendable {
     private let storage = OSAllocatedUnfairLock(initialState: Storage())
 
     static func halfPointWidth(_ width: CGFloat) -> Int {
-        Int((width * 2).rounded())
+        guard width.isFinite, width > 1, width < 1_000_000 else { return 0 }
+        return Int((width * 2).rounded())
     }
 
     func setOnOffscreenMeasurementRecorded(_ handler: (@MainActor @Sendable () -> Void)?) {
@@ -80,8 +82,8 @@ final class CoordinatorChatMarkdownSizeCache: Sendable {
     }
 
     func updateDocumentWidth(_ width: CGFloat) {
-        guard width > 1 else { return }
         let next = Self.halfPointWidth(width)
+        guard next > 2 else { return }
         let shouldRetire = storage.withLock { state -> Bool in
             guard state.documentHalfPointWidth != next else { return false }
             let hadPrevious = state.documentHalfPointWidth > 0
@@ -107,11 +109,12 @@ final class CoordinatorChatMarkdownSizeCache: Sendable {
         isOffscreen: Bool,
         mayContainTable: Bool
     ) {
-        guard proposedWidth > 1 else { return }
+        guard height.isFinite, height >= 0 else { return }
+        let halfWidth = Self.halfPointWidth(proposedWidth)
+        guard halfWidth > 2 else { return }
         let isBlank = segmentSource.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard height > 1 || isBlank else { return }
 
-        let halfWidth = Self.halfPointWidth(proposedWidth)
         let blockID = BlockIdentity(
             blockMarkdown: blockMarkdown,
             allowCodeBlockCopy: allowCodeBlockCopy
@@ -127,13 +130,14 @@ final class CoordinatorChatMarkdownSizeCache: Sendable {
             if state.documentHalfPointWidth > 0 {
                 state.widthsByDocHalfWidth[state.documentHalfPointWidth, default: [:]][blockID] = halfWidth
             }
-            if !isOffscreen && mayContainTable {
+            if mayContainTable || (isOffscreen && state.segmentHeights[segKey] == nil) {
                 if let pending = state.pendingTableHeights[segKey], abs(pending - height) < 0.5 {
-                    state.segmentHeights[segKey] = height
+                    let previous = state.segmentHeights.updateValue(height, forKey: segKey)
+                    return isOffscreen && (previous == nil || abs((previous ?? 0) - height) >= 0.5)
                 } else {
                     state.pendingTableHeights[segKey] = height
+                    return false
                 }
-                return false
             }
             let previous = state.segmentHeights.updateValue(height, forKey: segKey)
             state.pendingTableHeights[segKey] = height
@@ -529,8 +533,26 @@ final class CoordinatorChatFollowState {
         }
     }
 
+    private func activeSelectionEntryIDs() -> Set<String> {
+        guard let document = nativeDocumentView else { return [] }
+        let selectedHosts = CoordinatorChatSelectionQuoteView
+            .descendants(of: document, as: (any TextualSelectionHost).self)
+            .filter { $0.selectedPlainText?.isEmpty == false }
+        guard !selectedHosts.isEmpty else { return [] }
+        let frames = rowFrames
+        var result: Set<String> = []
+        for host in selectedHosts {
+            let hostRect = host.convert(host.bounds, to: document)
+            let midY = hostRect.midY
+            for (id, frame) in frames where frame.height > 0 && midY >= frame.minY && midY <= frame.maxY {
+                result.insert(id)
+            }
+        }
+        return result
+    }
+
     func bumpOffscreenFreezeRevision() {
-        for (_, box) in rowVisibilityBoxes where !box.isVisible {
+        for (_, box) in rowVisibilityBoxes where !box.isVisible && !box.hasActiveSelection {
             box.offscreenFreezeRevision &+= 1
         }
     }
@@ -569,6 +591,13 @@ final class CoordinatorChatFollowState {
         var nextTracking = enteringTracking
         for id in textTrackingEntryIDs where stayingTracking.contains(id) {
             nextTracking.insert(id)
+        }
+        let selectedRowIDs = activeSelectionEntryIDs()
+        for (id, box) in rowVisibilityBoxes {
+            let selected = selectedRowIDs.contains(id)
+            if box.hasActiveSelection != selected {
+                box.hasActiveSelection = selected
+            }
         }
         if !hasSyncedViewportVisibility {
             hasSyncedViewportVisibility = true
@@ -1034,10 +1063,19 @@ private struct CoordinatorChatOffscreenFreezeRevisionKey: EnvironmentKey {
     static let defaultValue: UInt64 = 0
 }
 
+private struct CoordinatorChatAllowOffscreenFreezeKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 extension EnvironmentValues {
     var coordinatorChatOffscreenFreezeRevision: UInt64 {
         get { self[CoordinatorChatOffscreenFreezeRevisionKey.self] }
         set { self[CoordinatorChatOffscreenFreezeRevisionKey.self] = newValue }
+    }
+
+    var coordinatorChatAllowOffscreenFreeze: Bool {
+        get { self[CoordinatorChatAllowOffscreenFreezeKey.self] }
+        set { self[CoordinatorChatAllowOffscreenFreezeKey.self] = newValue }
     }
 }
 
@@ -1056,10 +1094,12 @@ struct CoordinatorChatRowTextTracking: ViewModifier {
     func body(content: Content) -> some View {
         let box = control?.rowVisibilityBox(for: entryID)
         let isVisible = box?.isVisible ?? true
+        let hasActiveSelection = box?.hasActiveSelection ?? false
         let freezeRevision = box?.offscreenFreezeRevision ?? 0
         content
             .textual.textSelectionTracksLayout(isVisible)
-            .environment(\.bossMarkdownViewportActive, isVisible)
+            .environment(\.bossMarkdownViewportActive, isVisible || hasActiveSelection)
+            .environment(\.coordinatorChatAllowOffscreenFreeze, !hasActiveSelection)
             .environment(\.coordinatorChatOffscreenFreezeRevision, freezeRevision)
             .onChange(of: isVisible, initial: true) { _, visible in
                 renderProbe?.rowTextVisibility[entryID, default: []].append("visible=\(visible)")
