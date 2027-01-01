@@ -70,7 +70,6 @@ fn ci_fix_prompt_with(attempt: &CiRemediation, compose: fn(ExecutionPromptParams
             // A main-red resume is a CI fix that still rebases first.
             .main_red_resume(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
 }
@@ -101,7 +100,6 @@ fn revision_prompt_with(
         .workspace_path(dir.path())
         .bazel_workspace(true)
         .pr_template_set(&templates)
-        .run_done_proposals_seam_enabled(true)
         .ci_as_checkleft(ci_as_checkleft);
     compose(if is_conflict {
         builder.conflict_attempt(&conflict).build()
@@ -229,7 +227,7 @@ fn native_policy_preserves_claudes_background_completion_mechanism() {
 
 #[test]
 fn bazel_prepush_gate_drops_its_waiting_sentences() {
-    let prompt = super::super::bazel_prepush_gate_text(true);
+    let prompt = super::super::bazel_prepush_gate_text();
     let rendered = assert_native_wait("Bazel pre-push gate", &prompt);
     assert!(!rendered.contains("FOREGROUND"), "{rendered}");
     assert!(
@@ -279,7 +277,7 @@ fn every_driver_is_told_to_follow_ci_with_the_shared_command() {
             "CI as build and checkleft",
             revision_prompt_with(&review, true, true, brief),
         ),
-        ("CI as checkleft", super::super::ci_as_checkleft::gate_text(true)),
+        ("CI as checkleft", super::super::ci_as_checkleft::gate_text()),
         ("CI re-run", ci_fix_prompt_with(&sample_ci_attempt(), brief)),
         ("merge-queue repair", ci_fix_prompt_with(&queue, brief)),
     ];

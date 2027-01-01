@@ -1160,7 +1160,7 @@ pub(super) async fn submit_for_caller(
             // here. A `no-changes-needed` declaration still waits for the
             // driver's Stop boundary (`run_done_declaration_accepted`).
             let finalize_run_done_declaration =
-                run_done_declaration_accepted(server_state, kind, proposal.state, &proposal.payload_json);
+                run_done_declaration_accepted(kind, proposal.state, &proposal.payload_json);
             // Mirror completion.rs's legacy marker-detector paths
             // (`file_worker_signal_attention` / `record_deferred_scope_item`):
             // both publish `AttentionItemCreated` on the work item's product
@@ -1325,15 +1325,11 @@ fn reporting_member_accepted(kind: ProposalKind, state: boss_protocol::ProposalS
 }
 
 fn run_done_declaration_accepted(
-    server_state: &ServerState,
     kind: ProposalKind,
     state: boss_protocol::ProposalState,
     canonical_json: &str,
 ) -> bool {
-    if kind != ProposalKind::RunDone
-        || state != boss_protocol::ProposalState::Applied
-        || !server_state.feature_flags.worker_terminal_policy().run_done
-    {
+    if kind != ProposalKind::RunDone || state != boss_protocol::ProposalState::Applied {
         return false;
     }
     // A small-overage acknowledgement is applied so the worker receives the
@@ -1388,7 +1384,7 @@ impl Accepted {
         let finalize_guide = guide_accepted(proposal.kind, proposal.state);
         let finalize_reporting_member = reporting_member_accepted(proposal.kind, proposal.state);
         let finalize_run_done_declaration =
-            run_done_declaration_accepted(server_state, proposal.kind, proposal.state, &proposal.payload_json);
+            run_done_declaration_accepted(proposal.kind, proposal.state, &proposal.payload_json);
         let finalize_effort_escalation =
             effort_escalation_run_release_owed(proposal.kind, proposal.state, proposal.applied_ref.as_deref());
         if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration || finalize_effort_escalation)

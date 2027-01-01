@@ -168,77 +168,72 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
         } else {
             chore_without_pr()
         };
-        for seam in [false, true] {
-            let prompt = compose_execution_prompt(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&work_item)
-                    .workspace_path(ws.path())
-                    .maybe_conflict_attempt((kind == ExecutionKind::RevisionImplementation).then_some(&conflict))
-                    .maybe_ci_attempt((kind == ExecutionKind::CiRemediation).then_some(&ci))
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .run_done_proposals_seam_enabled(seam)
-                    .build(),
-            );
-            assert_eq!(
-                prompt.matches("## If the work is bigger than estimated").count(),
-                1,
-                "prompt for {kind:?} (seam={seam},) must teach effort proposals exactly once:\n{prompt}",
-            );
-            assert!(
-                !prompt.contains("[effort-escalation]"),
-                "prompt for {kind:?} (seam={seam},) must not contain retired [effort-escalation] marker:\n{prompt}",
-            );
-            assert!(
-                !prompt.contains("effort-escalation marker"),
-                "prompt for {kind:?} (seam={seam},) must not reference retired effort-escalation marker:\n{prompt}",
-            );
-            assert!(
-                prompt.contains(
-                    "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason"
-                ),
-                "prompt for {kind:?} (seam={seam},) must teach `$BOSS_BIN propose effort-escalation --level … --reason`:\n{prompt}",
-            );
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&work_item)
+                .workspace_path(ws.path())
+                .maybe_conflict_attempt((kind == ExecutionKind::RevisionImplementation).then_some(&conflict))
+                .maybe_ci_attempt((kind == ExecutionKind::CiRemediation).then_some(&ci))
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert_eq!(
+            prompt.matches("## If the work is bigger than estimated").count(),
+            1,
+            "prompt for {kind:?} must teach effort proposals exactly once:\n{prompt}",
+        );
+        assert!(
+            !prompt.contains("[effort-escalation]"),
+            "prompt for {kind:?} must not contain retired [effort-escalation] marker:\n{prompt}",
+        );
+        assert!(
+            !prompt.contains("effort-escalation marker"),
+            "prompt for {kind:?} must not reference retired effort-escalation marker:\n{prompt}",
+        );
+        assert!(
+            prompt
+                .contains("\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason"),
+            "prompt for {kind:?} must teach `$BOSS_BIN propose effort-escalation --level … --reason`:\n{prompt}",
+        );
 
-            for slug in registry.slugs() {
-                let driver = registry.require(slug).unwrap();
-                let setup = crate::worker_setup::WorkerSetupInput::builder()
-                    .run_id(execution.id.clone())
-                    .lease_id("lease-1")
-                    .workspace_path(ws.path().to_path_buf())
-                    .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
-                    .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
-                    .execution_kind(kind.as_str())
-                    .worker_kind(crate::worker_setup::worker_kind_for_execution(&kind))
-                    .run_done_proposals_seam_enabled(seam)
-                    .build();
-                let boss = crate::worker_setup::worker_boss_invocation(slug, &setup.worker_kind);
-                let rules = crate::worker_setup::render_claude_md_with_invocation(
-                    &setup,
-                    &driver.agent_rules_preamble(true),
-                    driver.descriptor().config_dir,
-                    boss,
-                );
-                assert!(
-                    rules.contains(&format!(
-                        "{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason"
-                    )),
-                    "worker rules for {kind:?} on driver {slug} (seam={seam}) must teach effort proposals:\n{rules}",
-                );
-                assert!(
-                    rules.contains("the response states whether effort was applied or attention was filed")
-                        && rules
-                            .contains("Attention-only outcome: Submission does not change effort or release the run")
-                        && rules.contains("Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work")
-                        && rules.contains("Follow that response for what to do next"),
-                    "worker rules must defer to the submission outcome:\n{rules}",
-                );
-                assert!(
-                    !rules.contains("[effort-escalation]"),
-                    "worker rules for {kind:?} on driver {slug} (seam={seam}) must not contain retired [effort-escalation] marker:\n{rules}",
-                );
-            }
+        for slug in registry.slugs() {
+            let driver = registry.require(slug).unwrap();
+            let setup = crate::worker_setup::WorkerSetupInput::builder()
+                .run_id(execution.id.clone())
+                .lease_id("lease-1")
+                .workspace_path(ws.path().to_path_buf())
+                .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
+                .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
+                .execution_kind(kind.as_str())
+                .worker_kind(crate::worker_setup::worker_kind_for_execution(&kind))
+                .build();
+            let boss = crate::worker_setup::worker_boss_invocation(slug, &setup.worker_kind);
+            let rules = crate::worker_setup::render_claude_md_with_invocation(
+                &setup,
+                &driver.agent_rules_preamble(true),
+                driver.descriptor().config_dir,
+                boss,
+            );
+            assert!(
+                rules.contains(&format!(
+                    "{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason"
+                )),
+                "worker rules for {kind:?} on driver {slug} must teach effort proposals:\n{rules}",
+            );
+            assert!(
+                rules.contains("the response states whether effort was applied or attention was filed")
+                    && rules
+                        .contains("Attention-only outcome: Submission does not change effort or release the run")
+                    && rules.contains("Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work")
+                    && rules.contains("Follow that response for what to do next"),
+                "worker rules must defer to the submission outcome:\n{rules}",
+            );
+            assert!(
+                !rules.contains("[effort-escalation]"),
+                "worker rules for {kind:?} on driver {slug} must not contain retired [effort-escalation] marker:\n{rules}",
+            );
         }
     }
 }

@@ -10,12 +10,14 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
 };
 
 /// One snapshot for completion teaching, PR consumption and terminal acceptance.
-/// The protocol switch overrides stale legacy seam settings without rewriting them.
+///
+/// The proposal consumers and the terminal-declaration requirement are
+/// permanent; only `normal_instructions` and the two gates layered on it
+/// remain live switches. `worker_terminal_protocol` rolls back worker
+/// instruction wording alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerTerminalPolicy {
     pub normal_instructions: bool,
-    pub pr_created: bool,
-    pub run_done: bool,
     pub proposal_only_pr_reports: bool,
     /// PR discovery may finish a run only through explicit recovery.
     pub inference_recovery_only: bool,
@@ -35,8 +37,6 @@ impl FeatureFlagsStore {
         WorkerTerminalPolicy {
             normal_instructions,
             proposal_only_pr_reports: normal_instructions && enabled("proposal_only_pr_reports"),
-            pr_created: true,
-            run_done: true,
             inference_recovery_only: normal_instructions && enabled("pr_inference_recovery_only"),
         }
     }
@@ -57,8 +57,6 @@ mod tests {
             WorkerTerminalPolicy {
                 normal_instructions: true,
                 proposal_only_pr_reports: true,
-                pr_created: true,
-                run_done: true,
                 inference_recovery_only: true,
             }
         );
@@ -71,8 +69,6 @@ mod tests {
                 WorkerTerminalPolicy {
                     normal_instructions: normal,
                     proposal_only_pr_reports: normal,
-                    pr_created: true,
-                    run_done: true,
                     inference_recovery_only: normal,
                 }
             );
@@ -91,7 +87,7 @@ mod tests {
             restored.load().unwrap();
             let policy = restored.worker_terminal_policy();
             assert_eq!(policy.proposal_only_pr_reports, enabled);
-            assert!(policy.pr_created && policy.run_done && policy.normal_instructions);
+            assert!(policy.normal_instructions);
         }
         store.set("worker_terminal_protocol", false).unwrap();
         assert!(!store.worker_terminal_policy().proposal_only_pr_reports);

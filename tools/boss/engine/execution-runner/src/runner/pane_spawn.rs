@@ -1169,7 +1169,6 @@ impl ExecutionRunner for PaneSpawnRunner {
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         };
-        let run_done_proposals_seam_enabled = terminal_policy.normal_instructions;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch
@@ -1195,7 +1194,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .editorial_enabled(editorial_enabled)
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())
@@ -1748,7 +1746,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .driver(driver.clone())
                     .tmux_host(tmux_host.clone())
                     .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                    .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .is_review_supervisor(is_review_supervisor)
                     .is_post_merge_reviewer(is_post_merge_reviewer)

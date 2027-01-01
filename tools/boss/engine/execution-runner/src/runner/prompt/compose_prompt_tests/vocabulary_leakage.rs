@@ -232,35 +232,28 @@ fn record_hits(label: &str, prompt: &str, failures: &mut Vec<String>) {
 }
 
 fn scan_composed_case(case: &Case, workspace: &std::path::Path, rules: &EditorialRules, failures: &mut Vec<String>) {
-    for seams in [false, true] {
-        for editorial in [false, true] {
-            let prompt = compose_execution_prompt(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&case.execution)
-                    .work_item(&case.work_item)
-                    .workspace_path(workspace)
-                    .maybe_conflict_attempt(case.conflict.as_ref())
-                    .maybe_ci_attempt(case.ci.as_ref())
-                    .editorial_rules(rules)
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .editorial_enabled(editorial)
-                    .run_done_proposals_seam_enabled(seams)
-                    .build(),
-            );
-            // The shared writing rule rides along with every kind exactly once.
-            assert_eq!(
-                prompt.matches("**Write in project terms.**").count(),
-                1,
-                "[{} seams={seams} editorial={editorial}] shared writing rule missing or duplicated",
-                case.label,
-            );
-            record_hits(
-                &format!("{} seams={seams} editorial={editorial}", case.label),
-                &prompt,
-                failures,
-            );
-        }
+    for editorial in [false, true] {
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&case.execution)
+                .work_item(&case.work_item)
+                .workspace_path(workspace)
+                .maybe_conflict_attempt(case.conflict.as_ref())
+                .maybe_ci_attempt(case.ci.as_ref())
+                .editorial_rules(rules)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .editorial_enabled(editorial)
+                .build(),
+        );
+        // The shared writing rule rides along with every kind exactly once.
+        assert_eq!(
+            prompt.matches("**Write in project terms.**").count(),
+            1,
+            "[{} editorial={editorial}] shared writing rule missing or duplicated",
+            case.label,
+        );
+        record_hits(&format!("{} editorial={editorial}", case.label), &prompt, failures);
     }
 }
 

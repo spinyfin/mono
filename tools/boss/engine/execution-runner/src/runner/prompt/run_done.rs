@@ -9,7 +9,6 @@ use boss_protocol::ExecutionKind;
 
 #[derive(bon::Builder)]
 pub(super) struct RunDoneParams<'a> {
-    pub seam_enabled: bool,
     pub conflict_resolution: bool,
     pub standard_worker: bool,
     pub execution_kind: &'a ExecutionKind,
@@ -19,9 +18,6 @@ pub(super) struct RunDoneParams<'a> {
 
 /// Standard workers use kind-gated declarations; specialized workers retain their completion text.
 pub(super) fn render(params: RunDoneParams<'_>) -> String {
-    if !params.seam_enabled {
-        return String::new();
-    }
     if params.standard_worker {
         run_done_directive_slim(&params)
     } else {
@@ -193,12 +189,9 @@ fn run_done_gate_exception_slim(conflict_resolution: bool, bazel_workspace: Opti
     }
 }
 
-/// Control terminal run-done declaration directive — the worker-facing half of the
-/// `run_done_proposals_seam` migration. `seam_enabled` mirrors the flag the
-/// engine's read path checks; with it off this contributes nothing, keeping
-/// the prompt at today's baseline.
+/// Control terminal run-done declaration directive.
 ///
-/// Emitted for **every** execution kind, unlike every other seam directive,
+/// Emitted for **every** execution kind, unlike every other directive,
 /// because revisions, CI fixes, conflict resolutions and reviewer passes all
 /// terminate without creating anything the engine can point at — precisely
 /// the runs whose ending was previously guessed at.
@@ -228,9 +221,6 @@ fn run_done_gate_exception_slim(conflict_resolution: bool, bazel_workspace: Opti
 /// generic composer (a PrReview without a PR URL, an AutomationTriage
 /// without an automation row) still get `propose done`.
 fn run_done_directive(params: &RunDoneParams<'_>) -> String {
-    if !params.seam_enabled {
-        return String::new();
-    }
     let conflict_resolution = params.conflict_resolution;
     let bazel_workspace = params.bazel_workspace;
     let supports_prerequisite_wait = execution_kind_supports_prerequisite_wait(params.execution_kind);

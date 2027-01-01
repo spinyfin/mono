@@ -198,9 +198,8 @@ async fn stop_hook_through_the_events_socket(
 /// must reach a terminal state, release its cube lease, free its worker
 /// slot, and leave a durable failure when mergeability is unverifiable — driven
 /// through the real events socket and the real production fan-out, not
-/// through a direct call to `WorkerCompletionHandler::on_stop`. The
-/// `run_done_proposals_seam` flag is left off: the no-op declaration is read
-/// from its durable stamp regardless of it.
+/// through a direct call to `WorkerCompletionHandler::on_stop`. The no-op
+/// declaration is read from its durable stamp.
 #[tokio::test]
 async fn revision_no_op_declaration_fails_closed_through_the_real_dispatch_path() {
     let (server_state, _dir) = test_server_state_with_fakes_and_branch_verifier(Arc::new(UnreachableBranchVerifier));

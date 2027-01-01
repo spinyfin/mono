@@ -55,13 +55,11 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
                             prompt.contains("Final-response PR URL: https://github.com/org/repo/pull/42"),
                             "{slug}"
                         );
-                        assert!(
-                            prompt.contains(
-                                "The driver-resolved boundary after that response is the completion handshake."
-                            ),
-                            "{slug}"
-                        );
                     }
+                    assert!(
+                        prompt.contains("then declare") && prompt.contains("propose done"),
+                        "{slug} protocol={protocol:?} must keep the mandatory done declaration"
+                    );
                 }
                 for text in [&rules, &prompt] {
                     if protocol == WorkerTerminalProtocol::Normal {

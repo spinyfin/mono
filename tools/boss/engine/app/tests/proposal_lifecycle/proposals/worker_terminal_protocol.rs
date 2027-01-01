@@ -392,7 +392,6 @@ async fn protocol_rollback_still_consumes_terminal_declarations() {
         peer_pid,
     } = fx;
     state.feature_flags.set("worker_terminal_protocol", false).unwrap();
-    assert!(state.feature_flags.worker_terminal_policy().run_done);
     super::super::tmux_stub::install_teardown(&state, &execution_id, 4_194_303);
     let socket = dir.path().join("engine.sock");
     let server = listen(state.clone(), &socket);
@@ -432,7 +431,6 @@ async fn protocol_rollback_still_consumes_terminal_declarations() {
         test_credentials(),
     )
     .unwrap();
-    assert!(state.feature_flags.worker_terminal_policy().run_done);
     state.worker_registry.register(peer_pid, execution_id.clone());
     let _server = listen(state.clone(), &socket);
     let replay = accepted(&cli(&socket, &execution_id, &args).await);

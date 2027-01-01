@@ -44,7 +44,6 @@ fn compose(execution: &WorkExecution, work_item: &WorkItem, workspace_path: &Pat
         .work_item(work_item)
         .workspace_path(workspace_path)
         .bazel_workspace(true)
-        .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
         .ci_as_checkleft(ci_as_checkleft);
     compose_prompt_with_rules(if is_conflict {

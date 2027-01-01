@@ -1089,7 +1089,10 @@ mod tests {
         use crate::driver::{AgentDriver, ClaudeDriver};
         use crate::worker_setup::{WorkerSetupInput, render_claude_md};
         for kind in ["chore_implementation", "revision_implementation"] {
-            for seam in [false, true] {
+            for protocol in [
+                crate::worker_setup::WorkerTerminalProtocol::Legacy,
+                crate::worker_setup::WorkerTerminalProtocol::Normal,
+            ] {
                 let exec = FakeExec::new(0, "");
                 let input = WorkerSetupInput::builder()
                     .run_id("run-remote-rules")
@@ -1098,7 +1101,7 @@ mod tests {
                     .events_socket_path(std::path::PathBuf::from("/tmp/remote-events.sock"))
                     .boss_event_path(std::path::PathBuf::from("/remote/bin/boss-event"))
                     .execution_kind(kind)
-                    .run_done_proposals_seam_enabled(seam)
+                    .worker_terminal_protocol(protocol)
                     .build();
                 crate::host_adapter::stage_remote_agent_rules(&exec, &input, &ClaudeDriver)
                     .await
@@ -1123,7 +1126,14 @@ mod tests {
                 }
                 assert!(!expected.contains("When you are next prompted"));
                 assert!(!expected.contains("propose wait --reason"));
-                assert_eq!(expected.contains("Write questions for someone arriving cold"), seam);
+                assert!(
+                    expected.contains("Write questions for someone arriving cold"),
+                    "written worker rules must keep question guidance for {kind} with {protocol:?}"
+                );
+                assert!(
+                    expected.contains("propose done --outcome blocked"),
+                    "written worker rules must keep the done declaration for {kind} with {protocol:?}"
+                );
             }
         }
     }

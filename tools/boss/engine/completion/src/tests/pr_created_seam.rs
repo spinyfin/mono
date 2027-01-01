@@ -373,16 +373,13 @@ async fn pr_created_proposal_for_revision_rejects_a_url_other_than_the_bound_cha
     // `FeatureFlagsStore` of its own; the flag's live value is always
     // supplied by the caller that resolved it.
     let submitted = db
-        .submit_worker_proposal_with_flags(
-            crate::work::SubmitWorkerProposalInput {
-                execution_id: &execution_id,
-                work_item_id: &revision_id,
-                kind: ProposalKind::PrCreated,
-                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/999"}"#,
-                idempotency_key: "key-1",
-            },
-            true,
-        )
+        .submit_worker_proposal_with_flags(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: ProposalKind::PrCreated,
+            payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/999"}"#,
+            idempotency_key: "key-1",
+        })
         .unwrap()
         .unwrap();
     assert_eq!(submitted.proposal.state, ProposalState::Applied);
@@ -618,16 +615,13 @@ async fn pr_created_proposal_uses_an_earlier_applied_row_after_a_rejected_redecl
         .unwrap();
     assert_eq!(first.proposal.state, ProposalState::Applied);
     let second = db
-        .submit_worker_proposal_with_flags(
-            crate::work::SubmitWorkerProposalInput {
-                execution_id: &execution_id,
-                work_item_id: &chore_id,
-                kind: ProposalKind::PrCreated,
-                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/501"}"#,
-                idempotency_key: "key-2",
-            },
-            true,
-        )
+        .submit_worker_proposal_with_flags(crate::work::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &chore_id,
+            kind: ProposalKind::PrCreated,
+            payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/501"}"#,
+            idempotency_key: "key-2",
+        })
         .unwrap()
         .unwrap();
     assert_eq!(second.proposal.state, ProposalState::Rejected);
@@ -711,16 +705,13 @@ async fn pr_created_proposal_for_revision_matching_bound_pr_finalizes_on_stop() 
         bound_pr_url,
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
-    db.submit_worker_proposal_with_flags(
-        crate::work::SubmitWorkerProposalInput {
-            execution_id: &execution_id,
-            work_item_id: &revision_id,
-            kind: ProposalKind::PrCreated,
-            payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/500"}"#,
-            idempotency_key: "key-1",
-        },
-        true,
-    )
+    db.submit_worker_proposal_with_flags(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &revision_id,
+        kind: ProposalKind::PrCreated,
+        payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/500"}"#,
+        idempotency_key: "key-1",
+    })
     .unwrap()
     .unwrap();
 
@@ -779,16 +770,13 @@ async fn pr_created_proposal_for_revision_falls_through_when_the_contribution_ga
     let head_before = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let (_dir, db, _product_id, revision_id, execution_id) =
         revision_fixture(workspace.path(), bound_pr_url, head_before);
-    db.submit_worker_proposal_with_flags(
-        crate::work::SubmitWorkerProposalInput {
-            execution_id: &execution_id,
-            work_item_id: &revision_id,
-            kind: ProposalKind::PrCreated,
-            payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/500"}"#,
-            idempotency_key: "key-1",
-        },
-        true,
-    )
+    db.submit_worker_proposal_with_flags(crate::work::SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &revision_id,
+        kind: ProposalKind::PrCreated,
+        payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/500"}"#,
+        idempotency_key: "key-1",
+    })
     .unwrap()
     .unwrap();
 

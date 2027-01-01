@@ -356,11 +356,8 @@ impl WorkerCompletionHandler {
             StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. } | StopOutcome::ReviewerEnqueued { .. }
         );
         let terminal_policy = self.feature_flags.worker_terminal_policy();
-        if terminal_policy.pr_created
-            // Legacy revision prompts do not teach PR reporting.
-            && (terminal_policy.normal_instructions
-                || execution.kind != ExecutionKind::RevisionImplementation)
-            && finalized
+        // Legacy revision prompts do not teach PR reporting.
+        if (terminal_policy.normal_instructions || execution.kind != ExecutionKind::RevisionImplementation) && finalized
         {
             self.record_pr_created_fallback_hit(execution, source, row_existed);
         }
@@ -646,10 +643,9 @@ impl WorkerCompletionHandler {
     /// The only channel is the typed declaration: a `run_done` proposal
     /// carrying [`boss_protocol::RunDoneOutcome::NoChangesNeeded`]
     /// (`boss propose done --outcome no-changes-needed`), read from the
-    /// durable stamp `apply_run_done` writes unconditionally — so this does
-    /// not depend on the `run_done_proposals_seam` flag. That flag only
-    /// governs whether the early Stop-boundary branch accepts the
-    /// declaration; revisions take their own gated path.
+    /// durable stamp `apply_run_done` writes. The early Stop-boundary branch
+    /// accepts the declaration for non-revision runs; revisions take their
+    /// own gated path.
     ///
     /// The worker's prose is never consulted: a run that stops
     /// without declaring is "gave up / not done" and falls through to the

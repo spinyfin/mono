@@ -50,7 +50,6 @@ fn compose(
         .workspace_path(workspace_path)
         .bazel_workspace(workspace_path.join("MODULE.bazel").exists())
         .remote_workspace(remote_workspace)
-        .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
         .ci_as_checkleft(ci_as_checkleft);
     compose_prompt_with_rules(if is_conflict {
@@ -216,24 +215,21 @@ fn revision_footprint_override_coexists_with_standard_rules_for_both_build_syste
         } else {
             std::fs::remove_file(&marker).unwrap();
         }
-        for seam in [false, true] {
-            for treated in [false, true] {
-                let prompt = super::compose_prompt_with_rules(
-                    ExecutionPromptParams::builder()
-                        .review_signal_checks(|_| &[])
-                        .execution(&execution)
-                        .work_item(&item)
-                        .workspace_path(ws.path())
-                        .bazel_workspace(bazel)
-                        .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
-                        .run_done_proposals_seam_enabled(seam)
-                        .pr_template_set(&templates)
-                        .ci_as_checkleft(treated)
-                        .build(),
-                );
-                assert_eq!(prompt.contains(TREATED_FOOTPRINT_RECHECK), treated);
-                assert!(prompt.contains(CONTROL_FOOTPRINT_RECHECK));
-            }
+        for treated in [false, true] {
+            let prompt = super::compose_prompt_with_rules(
+                ExecutionPromptParams::builder()
+                    .review_signal_checks(|_| &[])
+                    .execution(&execution)
+                    .work_item(&item)
+                    .workspace_path(ws.path())
+                    .bazel_workspace(bazel)
+                    .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
+                    .pr_template_set(&templates)
+                    .ci_as_checkleft(treated)
+                    .build(),
+            );
+            assert_eq!(prompt.contains(TREATED_FOOTPRINT_RECHECK), treated);
+            assert!(prompt.contains(CONTROL_FOOTPRINT_RECHECK));
         }
     }
 }

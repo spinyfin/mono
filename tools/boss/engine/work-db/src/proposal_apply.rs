@@ -2533,16 +2533,13 @@ mod tests {
         })
         .to_string();
         let outcome = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution.id,
-                    work_item_id: &revision.id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: &payload,
-                    idempotency_key: "revision-pr-chain-root-branch",
-                },
-                true,
-            )
+            .submit_worker_proposal_with_flags(SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::PrCreated,
+                payload_json: &payload,
+                idempotency_key: "revision-pr-chain-root-branch",
+            })
             .unwrap()
             .unwrap();
         assert_eq!(

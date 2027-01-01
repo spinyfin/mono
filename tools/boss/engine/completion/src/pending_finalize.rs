@@ -202,47 +202,45 @@ impl WorkerCompletionHandler {
     /// the per-execution boundary lock and is idempotent.
     pub async fn sweep_pending_finalizes(&self, declared_at_or_before: i64) -> PendingFinalizeSweepOutcome {
         let mut outcome = PendingFinalizeSweepOutcome::default();
-        if self.feature_flags.worker_terminal_policy().run_done {
-            match self
-                .work_db
-                .live_executions_with_pending_run_done(declared_at_or_before)
-            {
-                Ok(pending) => {
-                    self.pr_base_refusal_next_check
+        match self
+            .work_db
+            .live_executions_with_pending_run_done(declared_at_or_before)
+        {
+            Ok(pending) => {
+                self.pr_base_refusal_next_check
+                    .lock()
+                    .expect("pr-base-refusal park map poisoned")
+                    .retain(|id, _| pending.iter().any(|(pending_id, _)| pending_id == id));
+                for (execution_id, declared) in pending {
+                    // The retained-input path below owns this attempt in
+                    // this process. Durable recovery covers lost handlers.
+                    if self
+                        .pending_no_op_completions
                         .lock()
-                        .expect("pr-base-refusal park map poisoned")
-                        .retain(|id, _| pending.iter().any(|(pending_id, _)| pending_id == id));
-                    for (execution_id, declared) in pending {
-                        // The retained-input path below owns this attempt in
-                        // this process. Durable recovery covers lost handlers.
-                        if self
-                            .pending_no_op_completions
-                            .lock()
-                            .expect("pending no-op poisoned")
-                            .contains_key(&execution_id)
-                        {
-                            continue;
-                        }
-                        if self.pr_base_refusal_is_parked(&execution_id) {
-                            outcome.still_pending += 1;
-                            continue;
-                        }
-                        let result = self.finalize_declared_run_done(&execution_id, declared).await;
-                        if let StopOutcome::PrBaseRefused { pr_url, detail } = &result {
-                            self.park_pr_base_refusal(&execution_id, pr_url, detail);
-                            outcome.still_pending += 1;
-                        } else if finalize_resolved(&result) {
-                            outcome.finalized += 1;
-                            tracing::info!(%execution_id, ?result, "run_done finalize sweep: recovered a stamped declaration");
-                        } else {
-                            RUN_DONE_FINALIZE_RETRY.inc(&self.metrics);
-                            outcome.still_pending += 1;
-                        }
+                        .expect("pending no-op poisoned")
+                        .contains_key(&execution_id)
+                    {
+                        continue;
+                    }
+                    if self.pr_base_refusal_is_parked(&execution_id) {
+                        outcome.still_pending += 1;
+                        continue;
+                    }
+                    let result = self.finalize_declared_run_done(&execution_id, declared).await;
+                    if let StopOutcome::PrBaseRefused { pr_url, detail } = &result {
+                        self.park_pr_base_refusal(&execution_id, pr_url, detail);
+                        outcome.still_pending += 1;
+                    } else if finalize_resolved(&result) {
+                        outcome.finalized += 1;
+                        tracing::info!(%execution_id, ?result, "run_done finalize sweep: recovered a stamped declaration");
+                    } else {
+                        RUN_DONE_FINALIZE_RETRY.inc(&self.metrics);
+                        outcome.still_pending += 1;
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(?err, "run_done finalize sweep: pending-declaration query failed")
-                }
+            }
+            Err(err) => {
+                tracing::warn!(?err, "run_done finalize sweep: pending-declaration query failed")
             }
         }
         let (finalized, pending) = self.retry_pending_no_op_completions().await;

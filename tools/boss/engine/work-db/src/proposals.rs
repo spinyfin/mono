@@ -297,16 +297,12 @@ impl WorkDb {
         input: SubmitWorkerProposalInput<'_>,
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
-        pr_created_proposals_seam_enabled: bool,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
         self.submit_worker_proposal_with_guide_liveness_and_flags(
             input,
             guide,
             pid_is_alive,
-            ProposalApplyFlags {
-                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                ..ProposalApplyFlags::default()
-            },
+            ProposalApplyFlags::default(),
         )
     }
 
@@ -1218,26 +1214,16 @@ mod test_support {
             &self,
             input: SubmitWorkerProposalInput<'_>,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_flags(input, false)
+            self.submit_worker_proposal_with_flags(input)
         }
 
         #[doc(hidden)]
-        /// See [`Self::submit_worker_proposal`]. `pr_created_proposals_seam_enabled`
-        /// is kept on the apply-flags struct so existing callers compile;
-        /// [`proposal_apply::apply_pr_created`] always takes the conflict-reject
-        /// path, and every other proposal kind ignores it.
+        /// See [`Self::submit_worker_proposal`].
         pub fn submit_worker_proposal_with_flags(
             &self,
             input: SubmitWorkerProposalInput<'_>,
-            pr_created_proposals_seam_enabled: bool,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_apply_flags(
-                input,
-                ProposalApplyFlags {
-                    pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                    ..ProposalApplyFlags::default()
-                },
-            )
+            self.submit_worker_proposal_with_apply_flags(input, ProposalApplyFlags::default())
         }
 
         #[doc(hidden)]
@@ -2560,16 +2546,13 @@ mod tests {
             .unwrap();
 
         let outcome = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution_id,
-                    work_item_id: &chore_id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
-                    idempotency_key: "key-1",
-                },
-                true,
-            )
+            .submit_worker_proposal_with_flags(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &chore_id,
+                kind: ProposalKind::PrCreated,
+                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
+                idempotency_key: "key-1",
+            })
             .unwrap()
             .unwrap();
         assert_eq!(outcome.proposal.state, ProposalState::Rejected);

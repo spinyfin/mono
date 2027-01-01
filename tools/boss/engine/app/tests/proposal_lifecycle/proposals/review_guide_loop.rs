@@ -398,7 +398,6 @@ async fn review_guide_submission_publishes_for_its_attributed_codex_execution() 
             payload_json: &validated.canonical_json,
             idempotency_key: &key,
         },
-        false,
     )
     .unwrap()
     .unwrap();

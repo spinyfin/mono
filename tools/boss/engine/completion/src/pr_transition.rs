@@ -2197,16 +2197,16 @@ impl WorkerCompletionHandler {
                         proposal_id = %latest.id,
                         state = %latest.state,
                         reason = latest.decision_reason.as_deref().unwrap_or("no reason recorded"),
-                        "pr_created_proposals_seam: newest pr_created proposal was rejected at submission \
-                         and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest was rejected at submission and no Applied \
+                         row remains; no usable PR report",
                     );
                 } else {
                     tracing::warn!(
                         execution_id,
                         proposal_id = %latest.id,
                         state = %latest.state,
-                        "pr_created_proposals_seam: newest pr_created proposal is unexpectedly not \
-                         Applied/Rejected and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest is unexpectedly not Applied/Rejected and \
+                         no Applied row remains; no usable PR report",
                     );
                 }
             }
@@ -2220,8 +2220,8 @@ impl WorkerCompletionHandler {
                     execution_id,
                     proposal_id = %applied.id,
                     ?err,
-                    "pr_created_proposals_seam: Applied pr_created proposal payload_json did not \
-                     deserialize; no usable PR report",
+                    "pr_created proposal: Applied payload_json did not deserialize; no usable \
+                     PR report",
                 );
                 Ok((None, true))
             }

@@ -74,12 +74,7 @@ impl WorkerCompletionHandler {
         // own Stop loses a hook-captured URL entirely, while the
         // `pr_created` proposal row is durable and still readable on the
         // next sweep.
-        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
-        let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
-            self.pr_created_from_proposal(&execution).await
-        } else {
-            (None, false)
-        };
+        let (proposed_pr_url, pr_created_proposal_row_existed) = self.pr_created_from_proposal(&execution).await;
         // A stamped delivery must use the same verified report requirement
         // at submission, Stop, and poller recovery, including revisions.
         // Recheck holds no lock of its own: go through the locked declaration

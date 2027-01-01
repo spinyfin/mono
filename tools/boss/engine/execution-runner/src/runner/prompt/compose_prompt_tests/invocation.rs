@@ -10,53 +10,49 @@ use super::{
 use boss_protocol::ExecutionKind;
 
 #[test]
-fn design_workers_receive_ci_classification_once_with_either_completion_channel() {
+fn design_workers_receive_ci_classification_once() {
     use crate::driver::{AgentDriver, ClaudeDriver};
     use crate::worker_setup::{WorkerSetupInput, render_claude_md, worker_kind_for_execution};
     for postmortem in [false, true] {
-        for seam in [false, true] {
-            let mut execution = base_execution();
-            execution.kind = ExecutionKind::ProjectDesign;
-            let mut item = design_task();
-            if postmortem {
-                let crate::work::WorkItem::Task(task) = &mut item else {
-                    panic!("expected design task")
-                };
-                task.kind = boss_protocol::TaskKind::DesignPostmortem;
-            }
-            let input = WorkerSetupInput::builder()
-                .run_id(execution.id.clone())
-                .lease_id("lease-design")
-                .workspace_path(std::path::PathBuf::from("/tmp/workspace"))
-                .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
-                .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
-                .execution_kind(execution.kind.as_str())
-                .worker_kind(worker_kind_for_execution(&execution.kind))
-                .run_done_proposals_seam_enabled(seam)
-                .build();
-            let rules = render_claude_md(&input, &ClaudeDriver.agent_rules_preamble(true), ".claude");
-            let prompt = compose_execution_prompt(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&item)
-                    .workspace_path(&input.workspace_path)
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .run_done_proposals_seam_enabled(seam)
-                    .build(),
-            );
-            let assembled = format!("{rules}\n{prompt}");
-            for instruction in [
-                "Classify a CI failure by cause, then act",
-                "Caused by your change: fix it",
-                "Unrelated to your change AND trivial",
-                "Unrelated AND not trivial",
-                "which category you judged the failure into",
-            ] {
-                assert_eq!(assembled.matches(instruction).count(), 1, "{instruction}");
-            }
-            assert!(!assembled.contains("task prompt’s CI-failure rules"));
+        let mut execution = base_execution();
+        execution.kind = ExecutionKind::ProjectDesign;
+        let mut item = design_task();
+        if postmortem {
+            let crate::work::WorkItem::Task(task) = &mut item else {
+                panic!("expected design task")
+            };
+            task.kind = boss_protocol::TaskKind::DesignPostmortem;
         }
+        let input = WorkerSetupInput::builder()
+            .run_id(execution.id.clone())
+            .lease_id("lease-design")
+            .workspace_path(std::path::PathBuf::from("/tmp/workspace"))
+            .events_socket_path(std::path::PathBuf::from("/tmp/events.sock"))
+            .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
+            .execution_kind(execution.kind.as_str())
+            .worker_kind(worker_kind_for_execution(&execution.kind))
+            .build();
+        let rules = render_claude_md(&input, &ClaudeDriver.agent_rules_preamble(true), ".claude");
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&item)
+                .workspace_path(&input.workspace_path)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        let assembled = format!("{rules}\n{prompt}");
+        for instruction in [
+            "Classify a CI failure by cause, then act",
+            "Caused by your change: fix it",
+            "Unrelated to your change AND trivial",
+            "Unrelated AND not trivial",
+            "which category you judged the failure into",
+        ] {
+            assert_eq!(assembled.matches(instruction).count(), 1, "{instruction}");
+        }
+        assert!(!assembled.contains("task prompt’s CI-failure rules"));
     }
 }
 
@@ -112,7 +108,6 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let design_prompt = compose_execution_prompt(
@@ -123,7 +118,6 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
             .parent_project(&parent_project)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let existing_pr_prompt = compose_execution_prompt(
@@ -133,7 +127,6 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
             .work_item(&existing_pr)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let conflict_prompt = compose_execution_prompt(
@@ -144,7 +137,6 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
             .conflict_attempt(&conflict_attempt)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
 
@@ -187,7 +179,7 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
 
 /// Legacy read-path flags must not restore marker teaching.
 #[test]
-fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
+fn terminal_declarations_teach_summary_and_blocked_verb() {
     let ws = bazel_workspace();
     let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
@@ -196,20 +188,19 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
             .work_item(&chore_without_pr())
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("## Declaring your run finished"),
-        "run_done seam on: must still teach the terminal declaration:\n{prompt}",
+        "terminal declaration: must still teach the terminal declaration:\n{prompt}",
     );
     assert!(
         prompt.contains("`\"$BOSS_BIN\" propose done"),
-        "run_done seam on: must teach the propose done verb:\n{prompt}",
+        "terminal declaration: must teach the propose done verb:\n{prompt}",
     );
     assert!(
         prompt.contains("propose blocked"),
-        "worker_signal seam off: run_done directive must still teach propose blocked:\n{prompt}",
+        "worker signal: run_done directive must still teach propose blocked:\n{prompt}",
     );
     assert!(
         !prompt.contains("a `[blocked] reason=\"...\"` marker alone records"),
@@ -295,11 +286,11 @@ fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
     );
     assert!(
         !prompt.contains("[blocked]"),
-        "worker_signal seam off: must not teach the legacy marker:\n{prompt}",
+        "worker signal: must not teach the legacy marker:\n{prompt}",
     );
     assert!(
         prompt.contains("`\"$BOSS_BIN\" propose blocked --reason \"...\"` alone records"),
-        "worker_signal seam off: while-continuing must teach the CLI:\n{prompt}",
+        "worker signal: while-continuing must teach the CLI:\n{prompt}",
     );
 }
 
@@ -320,7 +311,6 @@ fn run_done_directive_omits_question_contract_for_non_standard_kinds() {
                 .work_item(&chore_without_pr())
                 .workspace_path(std::path::Path::new("/tmp/workspace"))
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
                 .build(),
         );
         assert!(
@@ -363,7 +353,6 @@ fn run_done_directive_gates_waiting_prerequisites_by_execution_kind() {
                 .work_item(&chore_without_pr())
                 .workspace_path(std::path::Path::new("/tmp/workspace"))
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
                 .build(),
         );
         assert_eq!(
@@ -385,7 +374,7 @@ fn run_done_directive_gates_waiting_prerequisites_by_execution_kind() {
 }
 
 #[test]
-fn run_done_seam_on_teaches_propose_blocked() {
+fn run_done_teaches_propose_blocked() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -393,21 +382,20 @@ fn run_done_seam_on_teaches_propose_blocked() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains("`\"$BOSS_BIN\" propose blocked --reason \"...\"` alone records"),
-        "both seams on: run_done directive must teach propose blocked for the while-continuing case:\n{prompt}",
+        "typed questions: run_done directive must teach propose blocked for the while-continuing case:\n{prompt}",
     );
     assert!(
         !prompt.contains("a `[blocked] reason=\"...\"` marker alone records"),
-        "both seams on: run_done directive must not fall back to the marker as the primary channel:\n{prompt}",
+        "typed questions: run_done directive must not fall back to the marker as the primary channel:\n{prompt}",
     );
 }
 
 #[test]
-fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
+fn typed_questions_forbid_companion_propose_blocked() {
     let prompt = compose_prompt_with_rules(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -415,7 +403,6 @@ fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
             .work_item(&chore_without_pr())
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -431,12 +418,12 @@ fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
     );
 }
 
-/// When `run_done_proposals_seam` is on, the Bazel pre-push gate itself must
-/// override its absolute "do not push red code" stop with the evidence-gated
-/// unattributable-failure exception — not leave that exception only in the
-/// later run-done section about which terminal outcome to declare.
+/// The Bazel pre-push gate itself must override its absolute "do not push red
+/// code" stop with the evidence-gated unattributable-failure exception — not
+/// leave that exception only in the later run-done section about which
+/// terminal outcome to declare.
 #[test]
-fn bazel_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on() {
+fn bazel_prepush_gate_allows_evidenced_unattributable_push() {
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -445,7 +432,6 @@ fn bazel_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on
             .work_item(&chore_without_pr())
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let gate = prompt
@@ -458,19 +444,19 @@ fn bazel_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on
     );
     assert!(
         gate.contains("evidence-backed exception allowing a still-red target to be pushed"),
-        "run_done seam on: the gate must reference the canonical exception:\n{gate}",
+        "terminal declaration: the gate must reference the canonical exception:\n{gate}",
     );
     assert!(
         gate.contains("unless a still-red target is evidence-backed as pre-existing or environmental"),
-        "run_done seam on: the clean-finish bullet must name the exception, not stay absolute:\n{gate}",
+        "terminal declaration: the clean-finish bullet must name the exception, not stay absolute:\n{gate}",
     );
     assert!(
         !gate.contains("do NOT push red code and do NOT idle waiting on them"),
-        "run_done seam on: the gate must not keep the absolute do-not-push-red-code stop:\n{gate}",
+        "terminal declaration: the gate must not keep the absolute do-not-push-red-code stop:\n{gate}",
     );
     assert!(
         gate.contains("If the failure is attributable to your change and you cannot fix it, do NOT push red code"),
-        "run_done seam on: attributable failures must still forbid the push:\n{gate}",
+        "terminal declaration: attributable failures must still forbid the push:\n{gate}",
     );
     assert!(
         prompt.contains("You MAY push despite a still-red target, and declare `delivered`"),
@@ -478,46 +464,15 @@ fn bazel_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on
     );
     assert!(
         gate.contains("\"Long-running build and test commands\" section in the worker rules"),
-        "run_done seam on: the gate must forbid wrapping Bazel/checkleft in a shell timeout:\n{gate}",
+        "terminal declaration: the gate must forbid wrapping Bazel/checkleft in a shell timeout:\n{gate}",
     );
     assert!(
         !gate.contains("timeout 1800"),
-        "run_done seam on: the gate must not teach a 30-minute Bazel shell timeout:\n{gate}",
+        "terminal declaration: the gate must not teach a 30-minute Bazel shell timeout:\n{gate}",
     );
 }
-
 #[test]
-fn bazel_prepush_gate_keeps_absolute_stop_when_run_done_seam_off() {
-    let ws = bazel_workspace();
-    let prompt = compose_execution_prompt(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&base_execution())
-            .work_item(&chore_without_pr())
-            .workspace_path(ws.path())
-            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .build(),
-    );
-    assert!(
-        prompt.contains("do NOT push red code and do NOT idle waiting on them"),
-        "run_done seam off: the gate must keep the absolute do-not-push-red-code stop:\n{prompt}",
-    );
-    assert!(
-        !prompt.contains("You MAY push with a still-red, evidence-backed-unattributable target"),
-        "run_done seam off: the gate must not teach the unattributable-push exception:\n{prompt}",
-    );
-    assert!(
-        prompt.contains("\"Long-running build and test commands\" section in the worker rules"),
-        "run_done seam off: the gate must forbid wrapping Bazel/checkleft in a shell timeout:\n{prompt}",
-    );
-    assert!(
-        !prompt.contains("timeout 1800"),
-        "run_done seam off: the gate must not teach a 30-minute Bazel shell timeout:\n{prompt}",
-    );
-}
-
-#[test]
-fn revision_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam_on() {
+fn revision_prepush_gate_allows_evidenced_unattributable_push() {
     let ws = bazel_workspace();
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
@@ -527,7 +482,6 @@ fn revision_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam
             .work_item(&work_item)
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let gate = prompt
@@ -536,21 +490,21 @@ fn revision_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam
         .expect("run_done section must follow the revision gate");
     assert!(
         gate.contains("evidence-backed exception allowing a still-red target to be pushed"),
-        "run_done seam on: the revision gate must reference the canonical exception:\n{gate}",
+        "terminal declaration: the revision gate must reference the canonical exception:\n{gate}",
     );
     assert!(
         prompt.contains("propose blocked"),
-        "worker_signal seam off: revision run_done text must still teach propose blocked:\n{prompt}",
+        "worker signal: revision run_done text must still teach propose blocked:\n{prompt}",
     );
 }
 
 /// Conflict-resolution revisions use `bazel_conflict_resolution_gate_text`,
 /// which never receives the unattributable-failure exception. With the
-/// run_done seam on, that gate's absolute compile-or-do-not-push wording
+/// the terminal declaration is unconditional, that gate's absolute compile-or-do-not-push wording
 /// must survive verbatim, and `run_done_directive` must not append the
 /// generic MAY-push exception that would read as overriding it.
 #[test]
-fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
+fn conflict_revision_keeps_absolute_compile_stop() {
     let ws = bazel_workspace();
     let work_item = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
     let attempt = sample_conflict_attempt();
@@ -562,7 +516,6 @@ fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
             .workspace_path(ws.path())
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let gate = prompt
@@ -571,11 +524,11 @@ fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
         .expect("run_done section must follow the conflict gate");
     assert!(
         gate.contains("## Pre-push gate for conflict resolution (Bazel workspace)"),
-        "conflict revision must still get the merge-correctness gate with run_done seam on:\n{gate}",
+        "conflict revision must still get the merge-correctness gate with the terminal declaration:\n{gate}",
     );
     assert!(
         gate.contains("The merged code MUST COMPILE"),
-        "run_done seam on: conflict gate must still require a clean build verbatim:\n{gate}",
+        "terminal declaration: conflict gate must still require a clean build verbatim:\n{gate}",
     );
     assert!(
         gate.contains("\"Long-running build and test commands\" section in the worker rules"),
@@ -589,27 +542,27 @@ fn conflict_revision_keeps_absolute_compile_stop_when_run_done_seam_on() {
         gate.contains(
             "If `bazel build` or the affected-test run fails or times out, do NOT push. A successful build and a passing affected-test run are required before delivery."
         ),
-        "run_done seam on: conflict gate's absolute do-NOT-push wording must be preserved verbatim:\n{gate}",
+        "terminal declaration: conflict gate's absolute do-NOT-push wording must be preserved verbatim:\n{gate}",
     );
     assert!(
         !gate.contains("evidence-backed exception allowing a still-red target to be pushed"),
-        "run_done seam on: the conflict gate itself must not grow the unattributable-push exception:\n{gate}",
+        "terminal declaration: the conflict gate itself must not grow the unattributable-push exception:\n{gate}",
     );
     assert!(
         !prompt.contains("You MAY push despite a still-red target"),
-        "run_done seam on: conflict run_done text must not authorize pushing a still-red compile:\n{prompt}",
+        "terminal declaration: conflict run_done text must not authorize pushing a still-red compile:\n{prompt}",
     );
     assert!(
         !prompt.contains("including the pre-push Bazel gate"),
-        "run_done seam on: conflict run_done text must not refer generically to the pre-push Bazel gate:\n{prompt}",
+        "terminal declaration: conflict run_done text must not refer generically to the pre-push Bazel gate:\n{prompt}",
     );
     assert!(
         prompt.contains("The merge-correctness pre-push gate has no unattributable-failure exception."),
-        "run_done seam on: conflict run_done text must explicitly except the merge-correctness gate:\n{prompt}",
+        "terminal declaration: conflict run_done text must explicitly except the merge-correctness gate:\n{prompt}",
     );
     assert!(
         prompt.contains("the merged code MUST COMPILE"),
-        "run_done seam on: conflict run_done text must restate MUST COMPILE:\n{prompt}",
+        "terminal declaration: conflict run_done text must restate MUST COMPILE:\n{prompt}",
     );
     let run_done = prompt.split("## Declaring your run finished").nth(1).unwrap();
     assert!(
@@ -643,7 +596,6 @@ fn implementation_brief_and_validation_exception_are_rendered_once() {
                 .work_item(&chore_without_pr())
                 .workspace_path(ws.path())
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
                 .build(),
         );
         assert_eq!(prompt.matches("Description here.").count(), 1);
@@ -674,23 +626,20 @@ fn every_block_boundary_kind_emits_check_prohibition_once() {
         ExecutionKind::RevisionImplementation,
         ExecutionKind::ConflictResolution,
     ] {
-        for enabled in [false, true] {
-            let mut execution = base_execution();
-            execution.kind = kind.clone();
-            execution.pr_url = Some("https://github.com/org/repo/pull/42".into());
-            let prompt = compose_prompt_with_rules(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&chore_without_pr())
-                    .workspace_path(std::path::Path::new("/tmp/workspace"))
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .run_done_proposals_seam_enabled(enabled)
-                    .build(),
-            );
-            assert_eq!(prompt.matches("**Hard constraint").count(), 1, "{kind:?}");
-            assert!(prompt.contains("exclusions/allowlists"));
-        }
+        let mut execution = base_execution();
+        execution.kind = kind.clone();
+        execution.pr_url = Some("https://github.com/org/repo/pull/42".into());
+        let prompt = compose_prompt_with_rules(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&chore_without_pr())
+                .workspace_path(std::path::Path::new("/tmp/workspace"))
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert_eq!(prompt.matches("**Hard constraint").count(), 1, "{kind:?}");
+        assert!(prompt.contains("exclusions/allowlists"));
     }
 }
 
@@ -700,24 +649,8 @@ fn revision_attempts_emit_check_prohibition_once() {
     let fix = super::sample_ci_attempt();
     let mut queue = fix.clone();
     queue.failure_kind = Some("trunk_queue_eviction".into());
-    for enabled in [false, true] {
-        for (conflict, ci) in [(Some(&conflict), None), (None, Some(&fix)), (None, Some(&queue))] {
-            let execution = revision_execution("https://github.com/org/repo/pull/77");
-            let prompt = compose_prompt_with_rules(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&chore_without_pr())
-                    .workspace_path(std::path::Path::new("/tmp/workspace"))
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .maybe_conflict_attempt(conflict)
-                    .maybe_ci_attempt(ci)
-                    .run_done_proposals_seam_enabled(enabled)
-                    .build(),
-            );
-            assert_eq!(prompt.matches("**Hard constraint").count(), 1);
-        }
-        let execution = super::ci_remediation_execution("https://github.com/org/repo/pull/77");
+    for (conflict, ci) in [(Some(&conflict), None), (None, Some(&fix)), (None, Some(&queue))] {
+        let execution = revision_execution("https://github.com/org/repo/pull/77");
         let prompt = compose_prompt_with_rules(
             ExecutionPromptParams::builder()
                 .review_signal_checks(|_| &[])
@@ -725,12 +658,24 @@ fn revision_attempts_emit_check_prohibition_once() {
                 .work_item(&chore_without_pr())
                 .workspace_path(std::path::Path::new("/tmp/workspace"))
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .ci_attempt(&queue)
-                .run_done_proposals_seam_enabled(enabled)
+                .maybe_conflict_attempt(conflict)
+                .maybe_ci_attempt(ci)
                 .build(),
         );
         assert_eq!(prompt.matches("**Hard constraint").count(), 1);
     }
+    let execution = super::ci_remediation_execution("https://github.com/org/repo/pull/77");
+    let prompt = compose_prompt_with_rules(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&execution)
+            .work_item(&chore_without_pr())
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .ci_attempt(&queue)
+            .build(),
+    );
+    assert_eq!(prompt.matches("**Hard constraint").count(), 1);
 }
 
 #[test]

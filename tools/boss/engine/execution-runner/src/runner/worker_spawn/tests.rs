@@ -49,10 +49,7 @@ async fn first_prompt_sizes_by_driver_and_kind() {
                 &WorkItem::Chore(task),
                 workspace.path(),
                 None,
-                WorkerSpawnOpts::builder()
-                    .review_signal_checks(|_| &[])
-                    .run_done_proposals_seam_enabled(true)
-                    .build(),
+                WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
             )
             .await
             .unwrap();
@@ -67,7 +64,6 @@ async fn first_prompt_sizes_by_driver_and_kind() {
                 .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
                 .execution_kind(kind.as_str())
                 .worker_kind(worker_kind_for_execution(&kind))
-                .run_done_proposals_seam_enabled(true)
                 .build();
             let preamble = driver.agent_rules_preamble(true);
             let rules = render_claude_md(&input, &preamble, driver.descriptor().config_dir);
@@ -129,7 +125,6 @@ async fn compose_worker_spawn_uses_native_command_waiting() {
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
             .bazel_workspace(true)
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
     .await
@@ -922,7 +917,6 @@ mod compose_worker_spawn_tests {
             workspace.path(),
             None,
             WorkerSpawnOpts {
-                run_done_proposals_seam_enabled: true,
                 ..WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build()
             },
         )
@@ -961,7 +955,6 @@ mod compose_worker_spawn_tests {
             .events_socket_path(workspace.path().join("events.sock"))
             .boss_event_path(workspace.path().join("boss-event"))
             .worker_kind(crate::worker_setup::worker_kind_for_execution(&execution.kind))
-            .run_done_proposals_seam_enabled(true)
             .build();
         let rules = crate::worker_setup::render_claude_md(&input, "", ".claude");
         assert!(!rules.contains("## Write questions for someone arriving cold"));
@@ -991,7 +984,6 @@ mod compose_worker_spawn_tests {
             workspace.path(),
             None,
             WorkerSpawnOpts {
-                run_done_proposals_seam_enabled: true,
                 ..WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build()
             },
         )
@@ -1018,7 +1010,6 @@ mod compose_worker_spawn_tests {
             .events_socket_path(workspace.path().join("events.sock"))
             .boss_event_path(workspace.path().join("boss-event"))
             .worker_kind(crate::worker_setup::worker_kind_for_execution(&execution.kind))
-            .run_done_proposals_seam_enabled(true)
             .build();
         let rules = crate::worker_setup::render_claude_md(&input, "", ".claude");
         assert!(!rules.contains("## Write questions for someone arriving cold"));

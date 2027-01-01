@@ -3,8 +3,6 @@
 #[builder(on(String, into))]
 pub struct ProposalApplyFlags {
     #[builder(default)]
-    pub pr_created_proposals_seam: bool,
-    #[builder(default)]
     pub background_coordinator: bool,
     #[builder(default)]
     pub bg_coordinator_followup_triage: bool,
@@ -46,12 +44,6 @@ impl Default for ProposalApplyFlags {
 }
 
 impl ProposalApplyFlags {
-    #[must_use]
-    pub fn with_pr_created_proposals_seam(mut self, enabled: bool) -> Self {
-        self.pr_created_proposals_seam = enabled;
-        self
-    }
-
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;

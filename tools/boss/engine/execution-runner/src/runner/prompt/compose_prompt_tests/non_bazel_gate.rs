@@ -24,7 +24,6 @@ fn conflict_prompt(ws: &std::path::Path) -> String {
             .workspace_path(ws)
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
 }
@@ -37,7 +36,6 @@ fn chore_prompt(ws: &std::path::Path) -> String {
             .work_item(&chore_without_pr())
             .workspace_path(ws)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
 }
@@ -50,7 +48,6 @@ fn revision_prompt(ws: &std::path::Path) -> String {
             .work_item(&revision_task_with_created_via(None, "operator"))
             .workspace_path(ws)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
 }
@@ -68,7 +65,6 @@ fn ci_fix_prompt(ws: &std::path::Path, failure_kind: &str, failed_checks: &str) 
             .workspace_path(ws)
             .ci_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     )
 }
@@ -173,7 +169,7 @@ fn no_marker_non_conflict_revision_reports_missing_command() {
 }
 
 #[test]
-fn worker_signal_seam_off_uses_blocked_proposal_wording() {
+fn worker_signal_uses_blocked_proposal_wording() {
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -182,7 +178,6 @@ fn worker_signal_seam_off_uses_blocked_proposal_wording() {
             .work_item(&revision_task_with_created_via(None, "operator"))
             .workspace_path(ws.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -226,7 +221,6 @@ fn bazel_override_on_missing_local_path_gets_bazel_gate_not_non_bazel() {
             .workspace_path(missing)
             .bazel_workspace(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(prompt.contains("## Pre-push build gate (Bazel workspace)"), "{prompt}");
@@ -245,7 +239,6 @@ fn bazel_override_on_missing_local_path_gets_bazel_gate_not_non_bazel() {
             .workspace_path(missing)
             .bazel_workspace(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -322,7 +315,6 @@ fn missing_local_path_without_override_is_not_treated_as_non_bazel() {
                 .work_item(&work)
                 .workspace_path(missing_path())
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
                 .build(),
         );
         assert_unresolved_gate_neutral(&prompt);
@@ -467,7 +459,6 @@ fn bazel_override_ci_fix_keeps_bazel_test_step3() {
             .bazel_workspace(true)
             .ci_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     let section = queue_ci_section(&prompt);
@@ -511,7 +502,6 @@ fn unresolved_remote_probe_ignores_existing_local_namesakes() {
                 .remote_workspace(true)
                 .maybe_bazel_workspace(None)
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(true)
                 .build(),
         );
         assert_unresolved_gate_neutral(&prompt);

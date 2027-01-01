@@ -258,7 +258,6 @@ async fn accepted_review_guide_finalizes_before_proposal_recovery() {
             payload_json: &validated.canonical_json,
             idempotency_key: &key,
         },
-        false,
     )
     .unwrap()
     .unwrap();
