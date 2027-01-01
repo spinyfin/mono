@@ -560,6 +560,7 @@ mod tests {
                             no_simpler_approach: None,
                         }),
                     }),
+                    series: Some(1),
                 }],
             })
             .created_at("2026-12-28T08:00:00Z")

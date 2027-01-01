@@ -390,6 +390,9 @@ pub(crate) fn finalize_merge_approved_design_plan_in_tx(
             .reviewed_by(LAST_STATUS_ACTOR_HUMAN)
             .proposal_id(proposal_id)
             .escalated(false)
+            .maybe_series(Some(super::review_rounds::review_series_of_history(
+                &stored.review.history,
+            )))
             .build(),
     );
     let history_json = serde_json::to_string(&history)?;

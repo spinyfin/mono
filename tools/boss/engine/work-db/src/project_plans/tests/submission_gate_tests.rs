@@ -123,12 +123,28 @@ fn a_changed_plan_or_document_head_counts_as_a_new_round() {
     assert_eq!(stored(&db, &design).review.round, 2);
     request_changes(&db, &design, &["Split the transport."]);
 
-    // The head in the submission is the live one; the task column still says head-1.
+    // A moved document head with the same entries is a new review round: the
+    // reviewer must read the updated design doc. The series does not reset.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1",
+            params![design, "head-2"],
+        )
+        .unwrap();
     let pushed_doc = submit_flagged(&db, &design, &execution, &plan("B"), "head-2", gated());
     assert_eq!(pushed_doc.state, ProposalState::Applied);
     let record = stored(&db, &design);
     assert_eq!(record.review.round, 3);
+    assert_eq!(record.review.status, ProjectPlanReviewStatus::Pending);
     assert_eq!(record.pr_head_sha.as_deref(), Some("head-2"));
+    let event = db
+        .get_active_gatekeeper_event_for_item(&design)
+        .unwrap()
+        .expect("a document-head change must queue editorial review");
+    let payload: serde_json::Value = serde_json::from_str(&event.original_payload_json).unwrap();
+    assert_eq!(payload["pr_head_sha"], "head-2");
+    assert_eq!(payload["review_round"], 3);
 }
 
 #[test]
@@ -141,9 +157,19 @@ fn switching_the_gate_off_restores_review_of_both_submissions() {
     assert_eq!(no_pr.state, ProposalState::Applied);
     request_changes(&db, &design, &["Link the doc PR."]);
 
-    let unchanged = submit_flagged(&db, &design, &execution, &plan("A"), "head-1", off);
-    assert_eq!(unchanged.state, ProposalState::Applied);
-    assert_eq!(stored(&db, &design).review.round, 2);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, pr_head_sha = ?3 WHERE id = ?1",
+            params![design, PR_URL, "head-2"],
+        )
+        .unwrap();
+    let pushed_doc = submit_flagged(&db, &design, &execution, &plan("A"), "head-2", off);
+    assert_eq!(pushed_doc.state, ProposalState::Applied);
+    let record = stored(&db, &design);
+    assert_eq!(record.review.round, 2);
+    assert_eq!(record.review.status, ProjectPlanReviewStatus::Pending);
+    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
 }
 
 /// Quoting internal ids, section headings and line breaks must not stop the

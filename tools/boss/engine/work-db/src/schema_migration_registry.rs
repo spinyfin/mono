@@ -451,6 +451,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: project_plans::migrate_merge_signoff,
         },
         Migration {
+            id: project_plans::REVIEW_SERIES_WORK_ITEM_MIGRATION_ID.into(),
+            apply: project_plans::migrate_review_series_work_item,
+        },
+        Migration {
             id: crate::schema_provider_never_reached::MIGRATION_ID.into(),
             apply: crate::schema_provider_never_reached::migrate,
         },

@@ -17,6 +17,7 @@ pub(super) fn round_to_proto(round: &ProjectPlanReviewRound) -> proto::ProjectPl
         escalated: round.escalated,
         plan_size: round.plan_size.as_ref().map(size_to_proto),
         convergence: round.convergence.as_ref().map(convergence_to_proto),
+        series: round.series,
     }
 }
 
@@ -33,6 +34,7 @@ pub(super) fn round_from_proto(round: proto::ProjectPlanReviewRound) -> Result<P
         escalated: round.escalated,
         plan_size: round.plan_size.map(size_from_proto).transpose()?,
         convergence: round.convergence.map(convergence_from_proto),
+        series: round.series,
     })
 }
 

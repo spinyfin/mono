@@ -135,7 +135,10 @@ fn design_revision_that_changes_an_entry_is_reviewed_normally() {
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(stored.plan, changed);
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(stored.review.round, 2);
+    assert_eq!(
+        stored.review.round, 1,
+        "a person-requested design revision starts a new editorial-review series"
+    );
     let active = db
         .get_active_gatekeeper_event_for_item(&design)
         .unwrap()
@@ -187,7 +190,11 @@ fn kill_switch_off_restores_re_review_of_an_identical_plan_on_a_new_head() {
 
     let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
     assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(stored.review.round, 2);
+    assert_eq!(
+        stored.review.round, 1,
+        "keep-approved off still re-reviews an identical plan on a new head, \
+         and the moved head starts a new series for this person-requested revision"
+    );
     assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
 }
 

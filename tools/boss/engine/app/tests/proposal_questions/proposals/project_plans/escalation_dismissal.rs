@@ -195,8 +195,11 @@ async fn escalation_dismissal(flag_off: bool, retry_old_card: bool) {
     assert!(!task.autostart);
 
     if retry_old_card {
-        // A later explicit start and resubmission can raise a new card.
-        submitted(submit(&fx, ProposalKind::ProjectPlan, project_plan_payload()).await);
+        // A later explicit start and changed-plan submission can raise a new card.
+        // The same entries rebind the stored review and do not queue another round.
+        let mut changed = project_plan_payload();
+        changed["entries"][0]["title"] = json!("Storage split");
+        submitted(submit(&fx, ProposalKind::ProjectPlan, changed).await);
         let ev = fx
             .server_state
             .work_db
