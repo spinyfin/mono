@@ -68,7 +68,6 @@ fn triage_fixture_with_placement(
             },
             ProposalApplyFlags {
                 background_coordinator: true,
-                bg_coordinator_followup_triage: true,
                 ..Default::default()
             },
         )

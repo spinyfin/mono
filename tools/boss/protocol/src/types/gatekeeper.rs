@@ -637,8 +637,8 @@ pub const DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS: i64 = 900;
 /// Maximum number of `followup_proposals` gatekeeper events (`queued` plus
 /// `evaluating`) the backlog sweep keeps active at once.
 ///
-/// When many follow-up groups become eligible together (the triage flag turning
-/// on, an engine restart, a backlog sweep), the sweep tops the active set up to
+/// When many follow-up groups become eligible together (the background
+/// coordinator turning on, an engine restart, a backlog sweep), the sweep tops the active set up to
 /// this size, oldest group first, each pass instead of enqueuing everything.
 /// `4` keeps the last queued event within a few coordinator turns of pickup.
 pub const DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS: usize = 4;

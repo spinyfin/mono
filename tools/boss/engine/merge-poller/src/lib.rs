@@ -374,9 +374,6 @@ pub(crate) async fn resume_reserved_coordinator_attempts(
     publisher: &dyn ExecutionPublisher,
     pr_checker: &dyn PrStateChecker,
 ) -> usize {
-    if !publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG) {
-        return 0;
-    }
     let grants = match work_db.list_reserved_coordinator_extra_attempts() {
         Ok(grants) => grants,
         Err(err) => {
@@ -703,9 +700,6 @@ mod coordinator_judgement_routing_tests {
         async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
         async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
         async fn publish_frontend_event_on_product(&self, _: &str, _: FrontendEvent) {}
-        fn feature_flag_enabled(&self, flag: &str) -> bool {
-            flag == boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG
-        }
     }
 
     static HISTORY_READS: AtomicUsize = AtomicUsize::new(0);

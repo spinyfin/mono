@@ -635,7 +635,6 @@ impl WorkDb {
                 record_supersede_close_authorization(&tx, &id, input.execution_id, &payload_json)?;
             }
             if flags.background_coordinator
-                && flags.bg_coordinator_followup_triage
                 && let Some((_, ref group)) = staged_followup
             {
                 let _ = crate::gatekeeper::ingress_followup_proposals_in_tx(&tx, &group.id, Some(input.execution_id))?;

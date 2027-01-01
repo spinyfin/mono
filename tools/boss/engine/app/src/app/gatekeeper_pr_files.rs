@@ -1,9 +1,6 @@
 //! Complete pull request reads for the background coordinator, and the rule
 //! that depends on them: a project plan is approved only once the whole design
 //! document it was checked against has been handed to the reviewing turn.
-//!
-//! Both sit behind `bg_coordinator_pr_file_read`. The verb itself is refused
-//! in `background_confinement` while that switch is off.
 
 use super::*;
 use boss_engine_pr_diff::{PrFileReadSession, ReadCoverage};
@@ -77,12 +74,7 @@ pub(super) async fn verify_design_doc_read_before_approval(
             ..
         } | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
     );
-    if !approving
-        || !ctx
-            .server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG)
-    {
+    if !approving {
         return Ok(());
     }
     let (item, pr_url) = event_task_and_pr(ctx, binding)?;

@@ -238,6 +238,8 @@ async fn red_ci_enters_remediation_with_the_attempt_budget_reset() {
 #[tokio::test]
 async fn an_item_parked_with_its_ci_budget_exhausted_is_re_armed_and_remediated() {
     let f = Fixture::new();
+    // Coordinator closed: the deterministic CI fallback is under test.
+    f.db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/7206";
     let chore = f.chore_in_review("exhausted", pr);
     f.db.connect()

@@ -752,6 +752,8 @@ async fn rebased_head_still_red_returns_to_ci_failure_handling_with_reason_and_n
         cube.clone(),
         probe.clone(),
     );
+    // Coordinator closed: the deterministic CI fallback is under test.
+    state.work_db.set_bg_coordinator_available(false).unwrap();
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-still-red", pr_url, true, false);
     let sink = make_session_sink();
 
@@ -1123,6 +1125,8 @@ async fn rebased_head_still_red_on_trunk_cancels_the_queue_entry() {
         cube.clone(),
         probe.clone(),
     );
+    // Coordinator closed: the deterministic CI fallback is under test.
+    state.work_db.set_bg_coordinator_available(false).unwrap();
     let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-still-red-trunk", pr_url, true, true);
     let sink = make_session_sink();
 

@@ -8,8 +8,7 @@
 //! - Trigger (`ci_exhausted_budget`): granting at most one extra attempt per
 //!   PR with a seeded coordinator diagnosis focus line, staying exhausted once
 //!   that extra attempt is spent, while preserving manual `RetryCiRemediation`.
-//! - Unavailable and timeout fallbacks (always deterministic, never `"pass"`),
-//!   plus feature-flag default-off and runtime toggle-off behaviour.
+//! - Unavailable and timeout fallbacks (always deterministic, never `"pass"`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,8 +47,6 @@ use tokio::sync::Notify;
 
 mod common;
 use common::{TestEngine, TestEngineOptions};
-
-const CI_JUDGEMENT_FLAG: &str = "ci_bg_coordinator_judgement";
 
 /// Reparented socket peer classified as `PeerClass::Other` (human/interactive)
 /// while the test process itself holds `bg_coordinator_pid`.
@@ -541,27 +538,14 @@ impl CiTestRig {
         format!("{web_url}#{job_id}")
     }
 
-    async fn set_ci_flag(&self, human: &mut HumanPeer, enabled: bool) -> Result<()> {
-        match human
-            .send_request(&FrontendRequest::SetFeatureFlag {
-                name: CI_JUDGEMENT_FLAG.to_owned(),
-                enabled,
-                source: Some("ci-bg-coordinator-e2e".into()),
-            })
-            .await?
-        {
-            FrontendEvent::FeatureFlagSet { enabled: actual, .. } => assert_eq!(actual, enabled),
-            other => return Err(anyhow!("unexpected SetFeatureFlag: {other:?}")),
-        }
-        if enabled {
-            let db = self.db()?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while db.get_metadata("bg_coordinator.available")?.as_deref() != Some("true") {
-                if Instant::now() >= deadline {
-                    return Err(anyhow!("background coordinator never became available"));
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+    async fn wait_until_coordinator_available(&self) -> Result<()> {
+        let db = self.db()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while db.get_metadata("bg_coordinator.available")?.as_deref() != Some("true") {
+            if Instant::now() >= deadline {
+                return Err(anyhow!("background coordinator never became available"));
             }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
         Ok(())
     }
@@ -658,109 +642,10 @@ async fn create_product(human: &mut HumanPeer) -> Result<String> {
 }
 
 #[tokio::test]
-async fn flag_off_and_runtime_toggle_off_fall_back_to_deterministic_behaviour() -> Result<()> {
-    let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
-    let mut human = connect_paused_human(&rig.engine).await?;
-    let db = rig.db()?;
-
-    // 1. Verify feature flag is registered in `ListFeatureFlags`, off by default.
-    match human.send_request(&FrontendRequest::ListFeatureFlags).await? {
-        FrontendEvent::FeatureFlagsList { flags, .. } => {
-            let flag = flags
-                .iter()
-                .find(|f| f.name == CI_JUDGEMENT_FLAG)
-                .expect("ci_bg_coordinator_judgement must be registered");
-            assert!(!flag.default_enabled);
-            assert!(!flag.enabled);
-        }
-        other => return Err(anyhow!("unexpected ListFeatureFlags: {other:?}")),
-    }
-
-    let product_id = create_product(&mut human).await?;
-
-    // 2. With flag off, an ambiguous CI failure immediately dispatches a normal CI-fix revision
-    //    without creating any gatekeeper event.
-    let pr1 = "https://github.com/spinyfin/mono/pull/701";
-    let job1_url = rig.seed_buildkite_job(
-        701,
-        "job-off-1",
-        "rascal",
-        1,
-        "error sending request for url (https://static.crates.io/crates/foo): connection closed before message completed\nFAILED: Build did NOT complete successfully",
-    );
-    rig.probe
-        .set_failing(pr1, "sha-off-1", "bazel-build-test", &job1_url, "job-off-1");
-    let chore1 = seed_in_review_chore(&mut human, &db, &product_id, "Flag-off CI item", pr1, "sha-off-1").await?;
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if db.get_ci_attempts_used(&chore1.id)? == 1 {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(anyhow!("flag-off PR never spawned normal CI-fix attempt"));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        db.list_gatekeeper_events_for_item(&chore1.id)?.is_empty(),
-        "flag-off path must not enqueue coordinator CI judgement events"
-    );
-
-    // 3. Enable flag at runtime, wait for an active CI judgement turn, then toggle the flag OFF at
-    //    runtime and confirm the active event fails open (`passthrough_unavailable`) and falls back
-    //    to normal CI-fix dispatch.
-    rig.set_ci_flag(&mut human, true).await?;
-    let pr2 = "https://github.com/spinyfin/mono/pull/702";
-    let job2_url = rig.seed_buildkite_job(
-        702,
-        "job-toggle-2",
-        "rascal",
-        137,
-        "FATAL: bazel crashed due to an internal error",
-    );
-    rig.probe
-        .set_failing(pr2, "sha-toggle-2", "bazel-build-test", &job2_url, "job-toggle-2");
-    let chore2 = seed_in_review_chore(
-        &mut human,
-        &db,
-        &product_id,
-        "Runtime toggle-off item",
-        pr2,
-        "sha-toggle-2",
-    )
-    .await?;
-
-    let (host, req_id, event_id, _prompt) = rig.wait_for_turn(1).await?;
-    assert_eq!(db.get_ci_attempts_used(&chore2.id)?, 0);
-
-    // Toggle flag OFF mid-evaluation.
-    rig.set_ci_flag(&mut human, false).await?;
-    host.finish_prompt(req_id);
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let ev = db.get_gatekeeper_event(&event_id)?.expect("event exists");
-        if ev.disposition == Some(GatekeeperDisposition::PassthroughUnavailable)
-            && db.get_ci_attempts_used(&chore2.id)? == 1
-        {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "runtime toggle-off did not promote event to passthrough_unavailable and fall back to CI-fix"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single_action_confinement() -> Result<()> {
     let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
     let mut human = connect_paused_human(&rig.engine).await?;
-    rig.set_ci_flag(&mut human, true).await?;
+    rig.wait_until_coordinator_available().await?;
     let db = rig.db()?;
     let product_id = create_product(&mut human).await?;
 
@@ -947,7 +832,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
 async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() -> Result<()> {
     let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
     let mut human = connect_paused_human(&rig.engine).await?;
-    rig.set_ci_flag(&mut human, true).await?;
+    rig.wait_until_coordinator_available().await?;
     let db = rig.db()?;
     let product_id = create_product(&mut human).await?;
 
@@ -1145,7 +1030,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
 async fn ambiguous_classification_code_spawns_normal_fix_without_fair_test_question() -> Result<()> {
     let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
     let mut human = connect_paused_human(&rig.engine).await?;
-    rig.set_ci_flag(&mut human, true).await?;
+    rig.wait_until_coordinator_available().await?;
     let db = rig.db()?;
     let product_id = create_product(&mut human).await?;
 
@@ -1195,7 +1080,7 @@ async fn ambiguous_classification_code_spawns_normal_fix_without_fair_test_quest
 async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_preserves_manual_try_again() -> Result<()> {
     let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), true).await?;
     let mut human = connect_paused_human(&rig.engine).await?;
-    rig.set_ci_flag(&mut human, true).await?;
+    rig.wait_until_coordinator_available().await?;
     let db = rig.db()?;
     let product_id = create_product(&mut human).await?;
 
@@ -1415,17 +1300,6 @@ async fn unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass
     {
         let rig = CiTestRig::spawn(BgCoordinatorOverrides::default(), false).await?;
         let mut human = connect_paused_human(&rig.engine).await?;
-        match human
-            .send_request(&FrontendRequest::SetFeatureFlag {
-                name: CI_JUDGEMENT_FLAG.to_owned(),
-                enabled: true,
-                source: Some("unavailable-e2e".into()),
-            })
-            .await?
-        {
-            FrontendEvent::FeatureFlagSet { enabled: true, .. } => {}
-            other => return Err(anyhow!("unexpected SetFeatureFlag: {other:?}")),
-        }
         let db = rig.db()?;
         let product_id = create_product(&mut human).await?;
         let pr_url = "https://github.com/spinyfin/mono/pull/740";
@@ -1489,7 +1363,7 @@ async fn unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass
         )
         .await?;
         let mut human = connect_paused_human(&rig.engine).await?;
-        rig.set_ci_flag(&mut human, true).await?;
+        rig.wait_until_coordinator_available().await?;
         let db = rig.db()?;
         let product_id = create_product(&mut human).await?;
         let pr_url = "https://github.com/spinyfin/mono/pull/741";

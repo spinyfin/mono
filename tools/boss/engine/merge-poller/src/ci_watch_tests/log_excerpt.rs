@@ -247,13 +247,15 @@ struct HangingLog;
 
 #[async_trait::async_trait]
 impl CiLogReader for HangingLog {
-    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+    /// Hangs on the excerpt read only. Pre-dispatch triage reads the longer
+    /// tail first, and that read fails so the attempt still gets created.
+    async fn read_log_tail(&self, _: &str, n_lines: usize) -> anyhow::Result<String> {
+        if n_lines == crate::ci_log_reader::transient::LOG_TAIL_LINES {
+            anyhow::bail!("no log for triage");
+        }
         std::future::pending().await
     }
     async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
-        std::future::pending().await
-    }
-    async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
         std::future::pending().await
     }
     async fn retrigger(&self, _: &str) -> anyhow::Result<String> {

@@ -63,18 +63,11 @@ pub struct Supervisor {
 }
 
 /// Dropping/sending shutdown detaches the service but leaves tmux alive for
-/// the next engine. Disabling the feature instead revokes and kills it.
+/// the next engine.
 pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let (shutdown, mut stop) = watch::channel(false);
     let handle = tokio::spawn(async move {
-        let any_bg_coordinator_flag_enabled = |flags: &FeatureFlagsStore| {
-            flags.is_enabled("background_coordinator")
-                || flags.is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG)
-                || flags.is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
-        };
-        let available = Arc::new(AtomicBool::new(any_bg_coordinator_flag_enabled(
-            &supervisor.feature_flags,
-        )));
+        let available = Arc::new(AtomicBool::new(true));
         let probe = available.clone();
         let (cancel_tx, mut cancels) = mpsc::unbounded_channel();
         let sweep = Arc::new(
@@ -100,13 +93,12 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             .design_docs(supervisor.design_docs.clone())
             .feature_flags(supervisor.feature_flags.clone())
             .build();
-        let mut session = None;
+        let mut session: Option<Session> = None;
         let mut consecutive_failures: u32 = 0;
         let mut retry_at = Instant::now();
         let mut last_active = Instant::now();
         let mut started = false;
         let mut demand = false;
-        let mut was_enabled = false;
         let mut flag_generation = None;
         let mut stop_retrying = false;
         let mut cancelled_at: Option<Instant> = None;
@@ -118,16 +110,11 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
         let timeout_task =
             crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep.clone(), supervisor.sweep_interval);
         loop {
-            let (background, background_generation) =
-                supervisor.feature_flags.value_and_generation("background_coordinator");
-            let (ci_judgement, ci_judgement_generation) = supervisor
-                .feature_flags
-                .value_and_generation(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG);
+            let (_, background_generation) = supervisor.feature_flags.value_and_generation("background_coordinator");
             let (fleet_review, fleet_generation) = supervisor
                 .feature_flags
                 .value_and_generation(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG);
-            let enabled = background || ci_judgement || fleet_review;
-            let generation = (background_generation, ci_judgement_generation, fleet_generation);
+            let generation = (background_generation, fleet_generation);
             if flag_generation != Some(generation)
                 && let Err(error) = supervisor.host.db.set_fleet_episode_review(fleet_review)
             {
@@ -140,7 +127,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             {
                 tracing::error!(?error, "failed to close disabled CI episodes");
             }
-            if enabled && (!was_enabled || flag_generation != Some(generation)) {
+            if flag_generation != Some(generation) {
                 // A disable/enable toggle retries immediately, so corrected
                 // configuration takes effect after a permanent error.
                 retry_at = Instant::now();
@@ -150,23 +137,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 }
                 consecutive_failures = 0;
             }
-            if !enabled {
-                available.store(false, Ordering::Release);
-                let _ = supervisor.host.db.set_bg_coordinator_available(false);
-                if was_enabled || session.is_some() || !started {
-                    if let Err(error) = supervisor.host.retire(session.take()).await {
-                        supervisor.host.observer.health(Some(format!("Worker questions pass directly to you. Tearing down the background coordinator failed: {error:#}")));
-                        started = false;
-                    } else {
-                        supervisor.host.observer.health(None);
-                        started = true;
-                    }
-                }
-                consecutive_failures = 0;
-                stop_retrying = false;
-                demand = false;
-                sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
-            } else if !stop_retrying && Instant::now() >= retry_at {
+            if !stop_retrying && Instant::now() >= retry_at {
                 let cancel_stalled = if let (Some(since), Some(live)) = (cancelled_at, &session) {
                     if live.service.is_idle().await.unwrap_or(false) {
                         cancelled_at = None;
@@ -276,7 +247,6 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                     }
                 }
             }
-            was_enabled = enabled;
             flag_generation = Some(generation);
             tokio::select! {
                 _ = stop.changed() => break,

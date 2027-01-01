@@ -6,8 +6,6 @@ pub struct ProposalApplyFlags {
     pub pr_created_proposals_seam: bool,
     #[builder(default)]
     pub background_coordinator: bool,
-    #[builder(default)]
-    pub bg_coordinator_followup_triage: bool,
     /// Automatic worker effort application stops at `large`. A request for
     /// `max` is recorded and the run continues. Defaults on to match the
     /// registry; off restores honouring worker `max`.
@@ -55,12 +53,6 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_bg_coordinator_followup_triage(mut self, enabled: bool) -> Self {
-        self.bg_coordinator_followup_triage = enabled;
         self
     }
 

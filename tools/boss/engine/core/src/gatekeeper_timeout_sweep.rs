@@ -28,10 +28,10 @@
 //!
 //! # Backlog pacing
 //!
-//! When `bg_coordinator_followup_triage` is on, pending follow-up groups are
-//! enqueued oldest first, topping the active `followup_proposals` set up to
-//! `followup_backlog_max_active` each pass rather than all at once. Live events
-//! are never paced and the dispatcher claims them ahead of follow-up events
+//! Pending follow-up groups are enqueued oldest first, topping the active
+//! `followup_proposals` set up to `followup_backlog_max_active` each pass
+//! rather than all at once. Live events are never paced and the dispatcher
+//! claims them ahead of follow-up events
 //! (see `WorkDb::active_bg_coordinator_events`). Batch progress is logged at
 //! `info` so a flush is visible in the engine log.
 //!
@@ -215,9 +215,7 @@ impl GatekeeperTimeoutSweep {
                         .is_enabled(&boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS)
             }
             GatekeeperTriggerKind::CandidateReview => false,
-            other if other.is_ci_judgement() => self
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG),
+            other if other.is_ci_judgement() => true,
             _ => self.feature_flags.is_enabled("background_coordinator"),
         }
     }
@@ -291,23 +289,7 @@ impl GatekeeperTimeoutSweep {
                 };
             }
         };
-        if !self.is_followup_triage_active() {
-            if let Ok(followup_promoted) = self.work_db.promote_active_followup_gatekeeper_events_unavailable()
-                && !followup_promoted.is_empty()
-            {
-                let promoted_ids: std::collections::HashSet<&str> =
-                    followup_promoted.iter().map(|s| s.event_id.as_str()).collect();
-                reconciliation
-                    .surviving_queued
-                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
-                reconciliation
-                    .surviving_evaluating
-                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
-                reconciliation.promoted.extend(followup_promoted);
-            }
-        } else {
-            self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
-        }
+        self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         if self.is_deferral_candidate_review_active() {
             if let Ok(candidate_promoted) = self.work_db.fail_open_ordinary_candidate_review_events()
                 && !candidate_promoted.is_empty()
@@ -417,21 +399,9 @@ impl GatekeeperTimeoutSweep {
                     }
                 }
             }
-            if !self.is_followup_triage_active() {
-                match self.work_db.promote_active_followup_gatekeeper_events_unavailable() {
-                    Ok(followup_promoted) => promoted.extend(followup_promoted),
-                    Err(err) => {
-                        tracing::error!(
-                            ?err,
-                            "gatekeeper timeout sweep: followup-triage disabled promotion failed"
-                        );
-                    }
-                }
-            } else {
-                // After the overdue promotion above, so events that just failed
-                // open free their slots for the next batch.
-                self.enqueue_followup_backlog(now_epoch, &promoted);
-            }
+            // After the overdue promotion above, so events that just failed
+            // open free their slots for the next batch.
+            self.enqueue_followup_backlog(now_epoch, &promoted);
             if self.is_deferral_candidate_review_active() {
                 match self.work_db.fail_open_ordinary_candidate_review_events() {
                     Ok(candidate_promoted) => promoted.extend(candidate_promoted),
@@ -550,19 +520,12 @@ impl GatekeeperTimeoutSweep {
 
     fn is_any_gatekeeper_active(&self) -> bool {
         (self.is_available)()
-            && (self.feature_flags.is_enabled("background_coordinator")
-                || self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG))
     }
 
     fn promote_disabled_feature_events(&self) -> Vec<GatekeeperPromotionSummary> {
         let mut promoted = Vec::new();
         if !self.feature_flags.is_enabled("background_coordinator") {
-            match self
-                .work_db
-                .promote_active_gatekeeper_events_unavailable_matching(false)
-            {
+            match self.work_db.promote_active_non_ci_gatekeeper_events_unavailable() {
                 Ok(mut items) => promoted.append(&mut items),
                 Err(err) => tracing::error!(
                     ?err,
@@ -570,21 +533,7 @@ impl GatekeeperTimeoutSweep {
                 ),
             }
         }
-        if !self
-            .feature_flags
-            .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
-        {
-            match self.work_db.promote_active_gatekeeper_events_unavailable_matching(true) {
-                Ok(mut items) => promoted.append(&mut items),
-                Err(err) => tracing::error!(?err, "gatekeeper timeout sweep: ci-event unavailable promotion failed"),
-            }
-        }
         promoted
-    }
-
-    fn is_followup_triage_active(&self) -> bool {
-        self.feature_flags
-            .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
     }
 
     pub(crate) fn fleet_evaluation_overdue(&self, event: &GatekeeperEvent) -> bool {
@@ -1076,83 +1025,6 @@ mod tests {
         assert_eq!(
             db.get_gatekeeper_event(&event_id).unwrap().unwrap().disposition,
             Some(GatekeeperDisposition::PassthroughUnavailable)
-        );
-    }
-
-    #[tokio::test]
-    async fn disabling_followup_triage_flag_fails_open_active_followup_events_only() {
-        let (dir, db) = open_db();
-        let db = Arc::new(db);
-        let flags = flags_with_gatekeeper(&dir);
-        flags
-            .set(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG, true)
-            .unwrap();
-
-        let (q_chore, _q_exec, q_event) = seed_pending_question(&db);
-        let product = load_task(&db, &q_chore).product_id;
-        let fu_chore = create_active_chore(&db, &product, "Followup origin");
-        let fu_exec = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(fu_chore.clone())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(boss_protocol::ExecutionStatus::Ready)
-                    .repo_remote_url("git@github.com:spinyfin/mono.git")
-                    .build(),
-            )
-            .unwrap();
-        db.start_execution_run(&fu_exec.id, "w", "s", "lease", "ws", "/tmp/ws")
-            .unwrap();
-        let fu_payload = serde_json::json!({
-            "proposed_name": "Follow-on cleanup",
-            "proposed_description": "Clean up leftover code.",
-            "rationale": "Out of scope"
-        })
-        .to_string();
-        let outcome = db
-            .submit_worker_proposal_with_apply_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &fu_exec.id,
-                    work_item_id: &fu_chore,
-                    kind: ProposalKind::FollowupTask,
-                    payload_json: &fu_payload,
-                    idempotency_key: "fu-kill-switch-1",
-                },
-                ProposalApplyFlags {
-                    background_coordinator: true,
-                    bg_coordinator_followup_triage: true,
-                    ..ProposalApplyFlags::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
-        let group_id = outcome.staged_followup.unwrap().1.id;
-        let fu_event = db.get_active_gatekeeper_event_for_item(&fu_chore).unwrap().unwrap().id;
-
-        // Flip ONLY `bg_coordinator_followup_triage` off while `background_coordinator` stays on.
-        flags
-            .set(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG, false)
-            .unwrap();
-        let sweep = GatekeeperTimeoutSweep::builder()
-            .work_db(db.clone())
-            .feature_flags(flags)
-            .is_available(Arc::new(|| true))
-            .build();
-        assert_eq!(sweep.run_pass(0).await, 1);
-
-        // Follow-up event failed open; attention group stays open for human review.
-        let fu_after = db.get_gatekeeper_event(&fu_event).unwrap().unwrap();
-        assert_eq!(fu_after.state, GatekeeperEventState::Passthrough);
-        assert_eq!(
-            fu_after.disposition,
-            Some(GatekeeperDisposition::PassthroughUnavailable)
-        );
-        assert_eq!(db.get_attention_group(&group_id).unwrap().state, "open");
-
-        // Unrelated operator_question event stays queued because background_coordinator is still on.
-        assert_eq!(
-            db.get_gatekeeper_event(&q_event).unwrap().unwrap().state,
-            GatekeeperEventState::Queued
         );
     }
 

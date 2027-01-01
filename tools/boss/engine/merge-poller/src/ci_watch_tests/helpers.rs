@@ -14,7 +14,10 @@ pub(super) use crate::{
     CiProvider, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState,
 };
 
+/// Also closes the background coordinator, so ambiguous CI failures take the
+/// deterministic fallback instead of waiting for a judgement.
 pub(super) fn make_in_review(db: &WorkDb, name: &str, pr_url: &str) -> (String, String) {
+    db.set_bg_coordinator_available(false).unwrap();
     let product = create_test_product_with_repo(db, &format!("Product-{name}"), Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), name);
     db.update_work_item(

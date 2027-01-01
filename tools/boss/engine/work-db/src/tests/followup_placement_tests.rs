@@ -99,7 +99,6 @@ fn stage_bg_followup(
             },
             ProposalApplyFlags {
                 background_coordinator: true,
-                bg_coordinator_followup_triage: true,
                 ..Default::default()
             },
         )

@@ -728,7 +728,7 @@ pub async fn on_ci_failure_detected(
     let budget = work_db.effective_ci_budget(&candidate.work_item_id).unwrap_or(3);
     let mut coordinator_extra_grant = None;
     if used >= budget {
-        if budget > 0 && publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG) {
+        if budget > 0 {
             match evaluate_exhausted_budget_with_coordinator(work_db, candidate, head_sha, failures, used, budget).await
             {
                 ExhaustedBudgetStep::Deferred => {
@@ -1490,10 +1490,7 @@ async fn on_queue_side_failure_detected_inner(
     let used = work_db.get_ci_attempts_used(&candidate.work_item_id).unwrap_or(0);
     let budget = work_db.effective_ci_budget(&candidate.work_item_id).unwrap_or(3);
     let mut coordinator_extra_grant = None;
-    if used >= budget
-        && budget > 0
-        && publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
-    {
+    if used >= budget && budget > 0 {
         match evaluate_exhausted_budget_with_coordinator(work_db, candidate, discriminator, failures, used, budget)
             .await
         {
@@ -2767,8 +2764,12 @@ mod retirement_post_commit_tests {
     };
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, ProposalKind};
 
+    /// Coordinator closed, so ambiguous CI failures take the deterministic
+    /// fallback instead of waiting for a judgement.
     fn open_db() -> WorkDb {
-        boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap()
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
+        db.set_bg_coordinator_available(false).unwrap();
+        db
     }
 
     fn bind_pr(db: &WorkDb, item: &str, pr: &str) {

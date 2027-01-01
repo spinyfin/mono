@@ -269,23 +269,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                 Err(error) => Err(error),
             }
         }
-        FrontendRequest::RemoveDependency { .. }
-            if !ctx
-                .server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::BG_COORDINATOR_DEPENDENCY_REMOVAL_FLAG) =>
-        {
-            send_response(
-                &ctx.sink,
-                &ctx.request_id,
-                rejection(
-                    Some(binding.event_id),
-                    GatekeeperRefusal::HumanOnly,
-                    "Background dependency removal is disabled (`bg_coordinator_dependency_removal` is off).",
-                ),
-            );
-            return;
-        }
         FrontendRequest::AddGatekeeperHumanGate { .. }
             if !ctx
                 .server_state
@@ -372,22 +355,6 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             )
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
         FrontendRequest::TriageFollowupProposal { member_id, action, .. } => {
-            if !ctx
-                .server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
-            {
-                send_response(
-                    &ctx.sink,
-                    &ctx.request_id,
-                    rejection(
-                        Some(binding.event_id),
-                        GatekeeperRefusal::HumanOnly,
-                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off).",
-                    ),
-                );
-                return;
-            }
             match ctx.work_db.triage_followup_proposal(&binding, &member_id, action) {
                 Ok(outcome) => {
                     let group_event = if outcome.group.state == "actioned" {

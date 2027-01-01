@@ -129,7 +129,7 @@ async fn interactive_coordinator_can_change_flags_and_allocation_but_workers_sta
             state
                 .coordinator_denial(&PeerClass::Coordinator, Some(pid()), &parsed)
                 .is_none(),
-            "interactive coordinator must be allowed while the permission switch is on: {parsed:?}"
+            "interactive coordinator must be allowed: {parsed:?}"
         );
     }
     assert!(
@@ -206,18 +206,6 @@ async fn pull_request_file_reads_need_a_bound_event_and_obey_their_kill_switch()
     let replies = child_requests(state.clone(), std::slice::from_ref(&read)).await;
     assert_eq!(replies[0]["payload"]["type"], "gatekeeper_rejected", "{}", replies[0]);
     assert_eq!(replies[0]["payload"]["reason"], "event_required", "{}", replies[0]);
-
-    state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG, false)
-        .unwrap();
-    let replies = child_requests(state.clone(), &[read]).await;
-    assert_eq!(replies[0]["payload"]["type"], "worker_tier_denied", "{}", replies[0]);
-    let message = replies[0]["payload"]["denial"]["message"].as_str().unwrap();
-    assert!(
-        message.contains(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG),
-        "{message}"
-    );
 }
 
 #[tokio::test]
@@ -463,25 +451,6 @@ async fn coordinator_conversation_redacts_fences_and_confines_to_background_coor
         assert_eq!(reply[0]["payload"]["type"], "worker_tier_denied", "{reply:?}");
     }
 
-    // Kill-switch feature flag disables access immediately.
-    state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_CONVERSATION_READ_FLAG, false)
-        .unwrap();
-    let reply = child_requests(state.clone(), std::slice::from_ref(&read_req)).await;
-    assert_eq!(reply[0]["payload"]["type"], "work_error", "{reply:?}");
-    assert!(
-        reply[0]["payload"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("bg_coordinator_conversation_read"),
-        "{reply:?}"
-    );
-    state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_CONVERSATION_READ_FLAG, true)
-        .unwrap();
-
     // Fail-closed: if the redactor returns an error, the RPC returns an error with no unredacted text.
     state.set_conversation_redactor(Arc::new(AlwaysFailRedactor));
     let reply = child_requests(state.clone(), &[read_req]).await;
@@ -495,7 +464,7 @@ async fn coordinator_conversation_redacts_fences_and_confines_to_background_coor
 }
 
 #[tokio::test]
-async fn interactive_coordinator_may_change_runtime_config_behind_permission_switch() {
+async fn interactive_coordinator_may_change_runtime_config() {
     let (state, _dir) = test_server_state();
     state.set_boss_pid(pid());
 
@@ -523,40 +492,6 @@ async fn interactive_coordinator_may_change_runtime_config_behind_permission_swi
     ]) {
         assert_eq!(reply["payload"]["type"], expected, "{reply}");
     }
-
-    // Refused: the permission switch itself is human-only, set or unset.
-    for request in [
-        json!({"type": "set_feature_flag", "name": boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, "enabled": false, "source": "bossctl"}),
-        json!({"type": "unset_feature_flag", "name": boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, "source": "bossctl"}),
-    ] {
-        for reply in child_requests(state.clone(), std::slice::from_ref(&request)).await {
-            assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
-            assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
-            let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
-            assert!(msg.contains("permission switch"), "{msg}");
-            assert!(
-                msg.contains(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG),
-                "{msg}"
-            );
-        }
-    }
-
-    // Refused on all four verbs when the permission switch is off, naming the
-    // switched-off permission.
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, false)
-        .unwrap();
-    for reply in child_requests(state.clone(), &allowed).await {
-        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
-        assert_eq!(reply["payload"]["denial"]["reason"], "human_only", "{reply}");
-        let msg = reply["payload"]["denial"]["message"].as_str().unwrap();
-        assert!(msg.contains("switched off"), "{msg}");
-    }
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, true)
-        .unwrap();
 
     // Background coordinator remains denied on all four verbs, and the
     // refusal names the background coordinator.
@@ -600,16 +535,6 @@ async fn client_api_admission_confines_each_caller_by_access_class() {
     state.set_boss_pid(pid());
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::Coordinator);
     assert_eq!(allowed(), [true, true, false, true], "interactive coordinator");
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, false)
-        .unwrap();
-    assert_eq!(allowed(), [true, true, false, false], "config writes switched off");
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG, true)
-        .unwrap();
-
     state.set_bg_coordinator_pid(Some(pid()));
     assert_eq!(state.classify_peer(Some(pid())), PeerClass::BackgroundCoordinator);
     assert_eq!(allowed(), [true, false, false, false], "background coordinator");

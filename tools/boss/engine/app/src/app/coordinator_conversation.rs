@@ -4,7 +4,6 @@
 //! Enforces:
 //! - Background-coordinator-only peer confinement (workers, progression,
 //!   interactive coordinator, human CLI, and unidentified peers are denied).
-//! - Kill-switch feature flag `bg_coordinator_conversation_read`.
 //! - Fail-closed redaction (handoff authorization/reset markers, known session
 //!   credentials, credential-shaped strings, user-marked pasted blocks, and
 //!   system/hook tags) before grep filtering or truncation.
@@ -65,18 +64,6 @@ pub(super) async fn handle_get_coordinator_conversation(
                     use_instead: None,
                 },
             },
-        );
-        return;
-    }
-
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_CONVERSATION_READ_FLAG)
-    {
-        send_work_error(
-            &sink,
-            &request_id,
-            "interactive coordinator conversation access is disabled by feature flag `bg_coordinator_conversation_read`",
         );
         return;
     }

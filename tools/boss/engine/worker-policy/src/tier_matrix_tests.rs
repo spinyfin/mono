@@ -462,8 +462,8 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
 
 /// Verbs that require the human even for coordinator sessions (`RpcTier::Coordinator`).
 /// Flag and allocation setters are `InteractiveConditional` instead: the
-/// engine's connection gate decides them from the peer class and permission
-/// switch, so the pure coordinator policy allows them.
+/// engine's connection gate decides them from the peer class, so the pure
+/// coordinator policy allows them.
 fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
     vec![
         req(json!({"type": "accept_candidate", "id": "cand_1"})),

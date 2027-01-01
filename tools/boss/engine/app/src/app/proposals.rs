@@ -1095,11 +1095,7 @@ pub(super) async fn submit_for_caller(
                         FrontendEvent::AttentionCreated { attention, group },
                     )
                     .await;
-                if background_coordinator_enabled
-                    && server_state
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
-                {
+                if background_coordinator_enabled {
                     server_state.wake_bg_coordinator();
                 }
             }

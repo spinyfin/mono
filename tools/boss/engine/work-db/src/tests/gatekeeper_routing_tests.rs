@@ -2407,49 +2407,6 @@ fn requeued_event_uses_evaluation_deadline_not_queued_deadline() {
 }
 
 #[test]
-fn followup_proposals_flag_off_preserves_existing_attention_group_behaviour() {
-    let (_dir, db) = open_db();
-    let product = create_test_product(&db);
-    let chore = create_test_chore(&db, product.id.clone(), "Origin chore");
-    let exec_id = start_chore_execution(&db, &chore.id);
-
-    let payload = serde_json::json!({
-        "proposed_name": "Add retry jitter to client",
-        "proposed_description": "Add bounded exponential backoff with jitter.",
-        "proposed_effort": "small",
-        "proposed_work_kind": "chore",
-        "rationale": "Observed transient 5xx responses"
-    })
-    .to_string();
-    let outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &exec_id,
-                work_item_id: &chore.id,
-                kind: ProposalKind::FollowupTask,
-                payload_json: &payload,
-                idempotency_key: "fu-flag-off-1",
-            },
-            ProposalApplyFlags {
-                background_coordinator: true,
-                bg_coordinator_followup_triage: false,
-                ..ProposalApplyFlags::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(outcome.proposal.state, boss_protocol::ProposalState::Proposed);
-    let (attention, group) = outcome.staged_followup.expect("must still stage into followup group");
-    assert_eq!(group.kind, "followup");
-    assert_eq!(attention.answer_state, "open");
-    assert!(
-        db.list_gatekeeper_events_for_item(&chore.id).unwrap().is_empty(),
-        "flag off must not enqueue any gatekeeper event"
-    );
-}
-
-#[test]
 fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
@@ -2479,7 +2436,6 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
 
     let flags = ProposalApplyFlags {
         background_coordinator: true,
-        bg_coordinator_followup_triage: true,
         ..ProposalApplyFlags::default()
     };
     let submit = |key: &str, name: &str, desc: &str, kind: &str| {
@@ -2762,7 +2718,7 @@ fn enqueue_pending_followup_batches_picks_up_existing_open_groups_and_does_not_r
     let origin = create_test_chore(&db, product.id.clone(), "Backfill origin");
     let exec_id = start_chore_execution(&db, &origin.id);
 
-    // Stage a proposal with triage flag OFF (no gatekeeper event yet).
+    // Stage a proposal with the background coordinator off (no gatekeeper event yet).
     let payload = serde_json::json!({
         "proposed_name": "Clean up dead helper",
         "proposed_description": "Remove unused helper function.",

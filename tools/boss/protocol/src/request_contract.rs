@@ -195,10 +195,9 @@ pub enum CoordinatorAccess {
     /// Allowed for interactive coordinator callers (background coordinator
     /// still enforces its own read/event-mutation confinement).
     Allow,
-    /// Allowed for interactive coordinator callers while the coordinator
-    /// permission switch is on. The switch itself stays human-only; the
-    /// background coordinator, workers, and progression sessions do not
-    /// inherit the interactive exception.
+    /// Runtime configuration writes, allowed for interactive coordinator
+    /// callers. The background coordinator, workers, and progression sessions
+    /// do not inherit the interactive exception.
     InteractiveConditional,
     /// Human-only: interactive and background coordinator callers are denied.
     HumanOnly,

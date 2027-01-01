@@ -85,9 +85,6 @@ fn flags(dir: &tempfile::TempDir, pickup_deadlines: bool) -> Arc<FeatureFlagsSto
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
     flags.set("background_coordinator", true).unwrap();
-    flags
-        .set(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG, true)
-        .unwrap();
     flags.set(GATEKEEPER_PICKUP_DEADLINES_FLAG, pickup_deadlines).unwrap();
     flags
 }

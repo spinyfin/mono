@@ -687,7 +687,6 @@ mod followup_prompt_tests {
             },
             ProposalApplyFlags {
                 background_coordinator: true,
-                bg_coordinator_followup_triage: true,
                 ..ProposalApplyFlags::default()
             },
         )

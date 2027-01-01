@@ -1320,7 +1320,7 @@ pub(crate) fn followup_batch_payload_json(group: &AttentionGroup, origin: &Task,
 
 /// Route a pending batch of open follow-up proposals on `group_id` into
 /// `gatekeeper_events` (`trigger_kind = 'followup_proposals'`) when
-/// `background_coordinator` and `bg_coordinator_followup_triage` are enabled.
+/// `background_coordinator` is enabled.
 ///
 /// Uses one event per originating work item's pending batch:
 /// - If a `queued` `followup_proposals` event already exists for the
@@ -2131,44 +2131,32 @@ impl WorkDb {
     /// disabled or the background coordinator session is unhealthy / at its
     /// failure ceiling).
     pub fn promote_all_active_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
-        self.promote_active_gatekeeper_events_unavailable_filtered(None)
+        self.promote_active_gatekeeper_events_unavailable_filtered(false)
     }
 
-    /// Atomically promote active `gatekeeper_events` rows matching
-    /// `ci_judgement` (`true` = CI judgement triggers only; `false` = worker
-    /// question/blocker triggers only) to `passthrough_unavailable`.
-    pub fn promote_active_gatekeeper_events_unavailable_matching(
-        &self,
-        ci_judgement: bool,
-    ) -> Result<Vec<GatekeeperPromotionSummary>> {
-        self.promote_active_gatekeeper_events_unavailable_filtered(Some(ci_judgement))
+    /// Atomically promote active `gatekeeper_events` rows other than CI
+    /// judgement triggers (worker questions, blockers and reviews) to
+    /// `passthrough_unavailable`.
+    pub fn promote_active_non_ci_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable_filtered(true)
     }
 
     fn promote_active_gatekeeper_events_unavailable_filtered(
         &self,
-        ci_judgement: Option<bool>,
+        exclude_ci_judgement: bool,
     ) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_ids: Vec<String> = {
-            let sql = match ci_judgement {
-                None => {
-                    "SELECT id FROM gatekeeper_events
-                     WHERE state IN ('queued', 'evaluating')
-                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
-                }
-                Some(true) => {
-                    "SELECT id FROM gatekeeper_events
-                     WHERE state IN ('queued', 'evaluating')
-                       AND trigger_kind IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
-                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
-                }
-                Some(false) => {
-                    "SELECT id FROM gatekeeper_events
-                     WHERE state IN ('queued', 'evaluating')
-                       AND trigger_kind NOT IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
-                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
-                }
+            let sql = if exclude_ci_judgement {
+                "SELECT id FROM gatekeeper_events
+                 WHERE state IN ('queued', 'evaluating')
+                   AND trigger_kind NOT IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+            } else {
+                "SELECT id FROM gatekeeper_events
+                 WHERE state IN ('queued', 'evaluating')
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
             };
             let mut stmt = tx.prepare(sql)?;
             collect_rows(stmt.query_map([], |row| row.get(0))?)?
@@ -2198,7 +2186,7 @@ impl WorkDb {
     /// Enqueue `followup_proposals` gatekeeper events for any open `followup`
     /// attention groups that still have untriaged `open` members not yet
     /// covered by a non-superseded `followup_proposals` event (for example,
-    /// batches staged before `bg_coordinator_followup_triage` was enabled,
+    /// batches staged while `background_coordinator` was off,
     /// batches from `reconcile_task_followups`, or proposals submitted while
     /// another gatekeeper event occupied the originating item).
     ///
@@ -2318,16 +2306,6 @@ impl WorkDb {
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
-    }
-
-    /// Atomically promote every active `followup_proposals` event to
-    /// `passthrough_unavailable` (used when `bg_coordinator_followup_triage`
-    /// is disabled at runtime while `background_coordinator` stays on).
-    pub fn promote_active_followup_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
-        self.promote_active_gatekeeper_events_unavailable_for_trigger(
-            GatekeeperTriggerKind::FollowupProposals,
-            "bg_coordinator_followup_triage disabled",
-        )
     }
 
     /// Atomically promote every active `candidate_review` event to

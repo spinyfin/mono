@@ -86,7 +86,6 @@ fn followup_event_for(w: &World, item: &Task, name: &str) -> (GatekeeperBinding,
             },
             ProposalApplyFlags {
                 background_coordinator: true,
-                bg_coordinator_followup_triage: true,
                 ..Default::default()
             },
         )
