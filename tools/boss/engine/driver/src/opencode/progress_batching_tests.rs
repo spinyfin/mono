@@ -132,6 +132,7 @@ fn tools_errors_and_turn_end_bypass_text_throttling_in_order() {
     assert_eq!(progress.normalize_at(&text, now, false).unwrap().len(), 1);
 }
 
+
 #[test]
 fn scoped_batching_switches_are_isolated_and_restore_nested_values() {
     let _outer = crate::test_support::opencode_text_progress_batching_override(true);
@@ -151,3 +152,27 @@ fn scoped_batching_switches_are_isolated_and_restore_nested_values() {
     }
     assert!(super::text_progress_batching_enabled());
 }
+
+#[test]
+fn live_batching_override_is_isolated_and_restored() {
+    let _enabled = crate::test_support::opencode_text_progress_batching_override(true);
+    assert!(super::text_progress_batching_enabled());
+    {
+        let _disabled = crate::test_support::opencode_text_progress_batching_override(false);
+        std::thread::spawn(|| {
+            let _other = crate::test_support::opencode_text_progress_batching_override(true);
+            super::set_text_progress_batching_enabled(false);
+            assert!(!super::text_progress_batching_enabled());
+            super::set_text_progress_batching_enabled(true);
+            assert!(super::text_progress_batching_enabled());
+        })
+        .join()
+        .unwrap();
+        assert!(!super::text_progress_batching_enabled());
+        super::set_text_progress_batching_enabled(true);
+        assert!(super::text_progress_batching_enabled());
+        super::set_text_progress_batching_enabled(false);
+    }
+    assert!(super::text_progress_batching_enabled());
+}
+
