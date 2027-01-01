@@ -432,8 +432,26 @@ struct ActivityFeedState {
             return
         }
         let unseen = unseenCount(in: page)
-        guard unseen > 0 else { return }
+        guard unseen > 0 else {
+            applyUpdatedPayloads(page)
+            return
+        }
         applyNewHead(page)
+    }
+
+    /// Same-id pages can change actor payloads without a new ledger id.
+    /// Keep order, pagination and the scroll pin; only replace the rows.
+    private mutating func applyUpdatedPayloads(_ page: ActivityFeedPage) {
+        let incoming = Dictionary(uniqueKeysWithValues: page.events.map { ($0.id, $0) })
+        var changed = false
+        let updated = events.map { event -> ActivityFeedEvent in
+            guard let next = incoming[event.id], next != event else { return event }
+            changed = true
+            return next
+        }
+        guard changed else { return }
+        events = updated
+        sections = Self.sections(updated)
     }
 
     /// Insert a newer first page. Contiguous pages prepend without recreating

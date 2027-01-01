@@ -189,7 +189,7 @@ enum ActivityFeedComponentScene {
         defaultSize: defaultSize,
         states: [
             "busy-day", "single", "empty", "error", "filtered", "all-products", "new-events", "disabled",
-            "question-decisions",
+            "question-decisions", "expanded", "expanded-plain",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -208,7 +208,8 @@ enum ActivityFeedComponentScene {
         model.selectWorkProduct(ActivityFeedFixtures.boss.id)
         model.isConnected = true
         model.activityFeed = feedState(state)
-        return ActivityFeedWindow(loadsOnAppear: false)
+        let expandedID = ["expanded", "expanded-plain"].contains(state) ? model.activityFeed.events.first?.id : nil
+        return ActivityFeedWindow(loadsOnAppear: false, initiallyExpandedEventID: expandedID)
             .environmentObject(model)
             .frame(width: size.width, height: size.height)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -246,6 +247,12 @@ enum ActivityFeedComponentScene {
             return loaded
         case "question-decisions":
             return ActivityFeedFixtures.loaded(ActivityFeedFixtures.questionDecisions())
+        case "expanded":
+            return ActivityFeedFixtures.loaded([busy[3]])
+        case "expanded-plain":
+            var plain = busy[3]
+            plain.actors = []
+            return ActivityFeedFixtures.loaded([plain])
         case "disabled":
             var off = ActivityFeedState()
             let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)

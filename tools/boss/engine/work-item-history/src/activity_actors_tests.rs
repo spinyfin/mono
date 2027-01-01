@@ -1,6 +1,6 @@
 use boss_engine_storage_values::work_item_history::{
     ActivityActorFacts, ActivityCoordinatorCreation, ActivityFeedSnapshot, ActivityPrRun, ActivityReviewRun,
-    ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
+    ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS, UNATTRIBUTED_WRITE,
 };
 use boss_protocol::{
     ActivityActor, ActivityActorRun, ActivityEvent, ActivityFeed, ActivityImportance, ActivityProduct,
@@ -27,6 +27,10 @@ fn row(property: &str, new_value: &str, actor: &str, basis: &str) -> HistoryAudi
 }
 
 fn run(persona: &str, created_at: i64) -> ActivityRunRecord {
+    run_id(persona, created_at, &format!("run-{persona}"))
+}
+
+fn run_id(persona: &str, created_at: i64, run_id: &str) -> ActivityRunRecord {
     ActivityRunRecord {
         persona: persona.to_owned(),
         agent_type: Some("claude".to_owned()),
@@ -34,7 +38,7 @@ fn run(persona: &str, created_at: i64) -> ActivityRunRecord {
         source: ActivityActorRun {
             work_item_id: "item".into(),
             execution_id: format!("exec-{persona}"),
-            run_id: format!("run-{persona}"),
+            run_id: run_id.to_owned(),
         },
     }
 }
@@ -168,6 +172,31 @@ fn the_coordinator_is_shown_only_on_what_it_is_recorded_as_doing() {
         assert_eq!(names(&shown), ["Picard"]);
         assert_eq!(shown[0].role, role);
     }
-    assert!(archived("boss", "unattributed_write").is_empty());
+    assert!(archived("boss", UNATTRIBUTED_WRITE).is_empty());
     assert!(archived("human", "test").is_empty());
+}
+
+#[test]
+fn a_started_review_shows_the_attempt_that_was_running_then() {
+    let member = |persona: &str, role: &str, reported, at, run| ActivityReviewRun {
+        batch_id: "batch".into(),
+        role: role.into(),
+        reported,
+        run: run_id(persona, at, run),
+    };
+    let facts = ActivityActorFacts {
+        review_runs: vec![
+            member("Phlox", "claude_reviewer", false, AT + 100, "retry"),
+            member("Phlox", "claude_reviewer", true, AT, "first"),
+            member("Seven", "supervisor", false, AT, "sup"),
+        ],
+        ..Default::default()
+    };
+    let started = actors(
+        Kind::ReviewStarted,
+        row("review_batch", "started", "engine", "test"),
+        &facts,
+    );
+    assert_eq!(names(&started), ["Phlox"]);
+    assert_eq!(started[0].run.as_ref().map(|run| run.run_id.as_str()), Some("first"));
 }

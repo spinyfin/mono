@@ -3,10 +3,11 @@
 //! A character is shown only when it is recorded for that particular run, or
 //! follows from one: an entry with nothing recorded gets none.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use boss_engine_storage_values::work_item_history::{
     ActivityActorFacts, ActivityFeedSnapshot, ActivityRunRecord, HistoryAuditRow, START_EXECUTION_RUN_BASIS,
+    UNATTRIBUTED_WRITE,
 };
 use boss_protocol::{ActivityActor, ActivityEvent, ActivityFeed, StatusActor, WorkItemHistoryEventKind};
 use serde_json::Value;
@@ -15,9 +16,6 @@ use WorkItemHistoryEventKind as Kind;
 
 /// The coordinator's character.
 const COORDINATOR_PERSONA: &str = "Picard";
-/// Basis of a ledger row whose actor is only the row's last one, so it does
-/// not say who made this write.
-const UNATTRIBUTED_BASIS: &str = "unattributed_write";
 /// A run and the status row it caused are stamped in one transaction, by two
 /// clock reads.
 const START_SKEW_SECS: i64 = 2;
@@ -80,7 +78,7 @@ fn coordinator_verb(kind: Kind) -> Option<&'static str> {
 /// Whether a coordinator made the write behind `row`, and if so whether it
 /// was the background one.
 fn coordinator_on(row: &HistoryAuditRow) -> Option<bool> {
-    if row.basis == UNATTRIBUTED_BASIS {
+    if row.basis == UNATTRIBUTED_WRITE {
         return None;
     }
     if row.actor == StatusActor::BgCoordinator.as_str() {
@@ -168,11 +166,22 @@ fn review(kind: Kind, row: &HistoryAuditRow, facts: &ActivityActorFacts) -> Vec<
     if completed && row.new_value.as_deref() != Some("completed") {
         return Vec::new();
     }
-    let members = facts
+    let Ok(changed_at) = row.changed_at.parse::<i64>() else {
+        return Vec::new();
+    };
+    let mut seen_roles = HashSet::new();
+    let members: Vec<_> = facts
         .review_runs
         .iter()
-        .filter(|member| member.batch_id == batch_id && (!completed || member.reported));
-    let (supervisors, reviewers): (Vec<_>, Vec<_>) = members.partition(|member| member.role == SUPERVISOR_ROLE);
+        .filter(|member| {
+            member.batch_id == batch_id
+                && member.run.created_at <= changed_at
+                && (!completed || member.reported)
+                && seen_roles.insert(member.role.as_str())
+        })
+        .collect();
+    let (supervisors, reviewers): (Vec<_>, Vec<_>) =
+        members.into_iter().partition(|member| member.role == SUPERVISOR_ROLE);
     let verb = if completed { "reviewed" } else { "reviewing" };
     let mut actors: Vec<ActivityActor> = reviewers.iter().map(|member| agent(&member.run, verb)).collect();
     if completed {

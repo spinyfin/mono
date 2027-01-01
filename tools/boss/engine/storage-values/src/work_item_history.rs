@@ -15,6 +15,11 @@ pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
 /// Audit basis of the status write made when a run starts.
 pub const START_EXECUTION_RUN_BASIS: &str = "start_execution_run_on_host_with_tmux_hosting";
 
+/// Recorded in `reason_code` and `basis` for a write that reached the ledger
+/// without going through a status-audit helper. Schema triggers write this
+/// literal; Activity must not treat it as the coordinator acting.
+pub const UNATTRIBUTED_WRITE: &str = "unattributed_write";
+
 pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
 
 pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";

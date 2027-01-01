@@ -18,7 +18,7 @@ pub const RECONCILIATION_PROPERTY: &str = "reconciliation";
 /// without going through a helper in this module. The schema's triggers write
 /// this literal; the tests name it through this constant.
 #[cfg(test)]
-pub(crate) const UNATTRIBUTED_WRITE: &str = "unattributed_write";
+pub(crate) const UNATTRIBUTED_WRITE: &str = boss_engine_storage_values::work_item_history::UNATTRIBUTED_WRITE;
 
 /// Basis (and therefore `reason_code`) of the ledger rows written when a
 /// run start consumes the item's autostart. Shared with the card-notice

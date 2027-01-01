@@ -131,6 +131,23 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(state.newAboveCount, 0)
     }
 
+    func testRefreshAppliesUpdatedActorsWithoutNewIds() {
+        let busy = ActivityFeedFixtures.busyDay()
+        var state = ActivityFeedFixtures.loaded(busy)
+        let order = state.events.map(\.id)
+        let cursor = state.nextCursor
+        let revision = state.headRevision
+        var updated = busy
+        updated[5].actors = [ActivityActor(name: "Kira", role: "reviewing", agentType: "codex")]
+        state.begin(requestID: "r", purpose: .refresh, key: state.key!)
+        state.receive(ActivityFeedPage(events: updated), requestID: "r")
+        XCTAssertEqual(state.events.map(\.id), order)
+        XCTAssertEqual(state.nextCursor, cursor)
+        XCTAssertEqual(state.headRevision, revision)
+        XCTAssertEqual(state.newAboveCount, 0)
+        XCTAssertEqual(state.events[5].actors.map(\.name), ["Kira"])
+    }
+
     func testMoreNewEventsThanOnePageReplacesTheFeed() {
         let many = ActivityFeedFixtures.many(120)
         var state = ActivityFeedFixtures.loaded(Array(many.suffix(50)))
@@ -1327,6 +1344,9 @@ final class ActivityActorPortraitsTests: XCTestCase {
 
     func testDescriptionNamesTheAgentTypeOnlyWhenKnown() {
         XCTAssertEqual(ActivityActorPortraits.describe(actor("Phlox")), "Phlox, reviewed")
+        XCTAssertEqual(
+            ActivityActorPortraits.describe(ActivityActor(name: "Phlox", role: "reviewed", agentType: "claude")),
+            "Phlox, reviewed (Claude)")
     }
 
     func testAnEntryDecodesWithAndWithoutActors() throws {

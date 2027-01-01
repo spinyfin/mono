@@ -47,12 +47,10 @@ pub async fn handle_get_activity_feed(ctx: Dispatch, req: rpc::GetActivityFeed) 
         limit: limit.unwrap_or(50) as usize,
     };
     let mut feed = boss_work_item_history::build_activity_feed(&snapshot, &query);
-    if services
-        .feature_flags()
-        .is_enabled(boss_feature_flags::ACTIVITY_ACTOR_PICTURES_FLAG)
-    {
+    if services.feature_flags().is_enabled(&crate::ACTIVITY_ACTOR_PICTURES) {
         // The pictures are decoration: a failed read must not fail the feed.
-        match work_db.activity_actor_facts(&snapshot) {
+        let ledger_ids: Vec<i64> = feed.events.iter().map(|event| event.ledger_id).collect();
+        match work_db.activity_actor_facts(&snapshot, &ledger_ids) {
             Ok(facts) => boss_work_item_history::attach_activity_actors(&mut feed, &snapshot, &facts),
             Err(error) => tracing::warn!(?error, "activity feed: actor pictures omitted"),
         }
@@ -238,5 +236,52 @@ mod tests {
             FrontendEvent::WorkError { message } => assert!(message.contains("activity_feed")),
             other => panic!("expected WorkError when kill switch is off, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn actor_pictures_follow_the_kill_switch() {
+        let (state, _dir) = test_services();
+        let product = boss_work_db_test_support::create_test_product(&state.work_db);
+        let chore = boss_work_db_test_support::create_test_chore(&state.work_db, &product.id, "Actors");
+        let execution = boss_work_db_test_support::create_ready_chore_execution(&state.work_db, chore.id.clone());
+        state
+            .work_db
+            .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        let request = || FrontendRequest::GetActivityFeed {
+            product: Some(product.slug.clone()),
+            kinds: Vec::new(),
+            categories: Vec::new(),
+            importance: None,
+            limit: None,
+            cursor: None,
+        };
+        let FrontendEvent::ActivityFeed { feed } = run_activity_request(&state, request()).await else {
+            panic!("expected ActivityFeed");
+        };
+        let started = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == boss_protocol::WorkItemHistoryEventKind::WorkItemStarted)
+            .expect("started work");
+        assert!(
+            !started.actors.is_empty(),
+            "pictures on when the kill switch is on, got {:?}",
+            started.actors
+        );
+
+        state
+            .feature_flags()
+            .set(crate::ACTIVITY_ACTOR_PICTURES.name, false)
+            .unwrap();
+        let FrontendEvent::ActivityFeed { feed } = run_activity_request(&state, request()).await else {
+            panic!("expected ActivityFeed");
+        };
+        let started = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == boss_protocol::WorkItemHistoryEventKind::WorkItemStarted)
+            .expect("started work");
+        assert!(started.actors.is_empty(), "pictures off when the kill switch is off");
     }
 }
