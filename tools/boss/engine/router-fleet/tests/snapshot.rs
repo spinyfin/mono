@@ -670,16 +670,31 @@ mod regressions;
 #[test]
 fn route_driver_switches_control_the_fleet_state() {
     let db = open_db();
-    db.set_router_flags_with_explicit([("route_driver_kiro", false)], ["route_driver_kiro"])
-        .unwrap();
+    db.set_router_flags([("route_driver_kiro", false)]).unwrap();
     let fleet = load_fleet_snapshot(&db, now()).unwrap();
     assert!(!fleet.drivers[DRIVER_SLUG_KIRO].enabled);
     assert!(fleet.drivers[DRIVER_SLUG_CLAUDE].enabled);
 
     // An unset switch is derived from the split on every read.
-    db.set_router_flags_with_explicit([], []).unwrap();
+    db.set_router_flags([]).unwrap();
     let fleet = load_fleet_snapshot(&db, now()).unwrap();
     assert!(fleet.drivers[DRIVER_SLUG_KIRO].enabled);
+
+    sql(
+        &db,
+        "INSERT INTO metadata(key,value) VALUES ('bedrock_traffic_allocation','false') \
+         ON CONFLICT(key) DO UPDATE SET value='false'",
+    );
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(!fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
+}
+
+#[test]
+fn bedrock_allocation_off_disables_an_explicitly_on_switch() {
+    let db = open_db();
+    db.set_router_flags([("route_driver_bedrock", true)]).unwrap();
+    let fleet = load_fleet_snapshot(&db, now()).unwrap();
+    assert!(fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
 
     sql(
         &db,
@@ -704,7 +719,7 @@ fn unset_switches_track_split_edits_in_the_adapter() {
         openrouter: 0,
     })
     .unwrap();
-    db.set_router_flags_with_explicit([], []).unwrap();
+    db.set_router_flags([]).unwrap();
     let fleet = load_fleet_snapshot(&db, now()).unwrap();
     assert!(fleet.drivers[DRIVER_SLUG_KIRO].enabled);
     assert!(fleet.drivers[DRIVER_SLUG_BEDROCK].enabled);
@@ -728,8 +743,7 @@ fn unset_switches_track_split_edits_in_the_adapter() {
 #[test]
 fn a_switched_off_candidate_is_rejected_with_the_switch_reason() {
     let db = open_db();
-    db.set_router_flags_with_explicit([("route_driver_kiro", false)], ["route_driver_kiro"])
-        .unwrap();
+    db.set_router_flags([("route_driver_kiro", false)]).unwrap();
     let fleet = load_fleet_snapshot(&db, now()).unwrap();
     let request = boss_engine_router::RouteRequest::builder()
         .work_item_id("switch-off")

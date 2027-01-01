@@ -1,4 +1,4 @@
-use boss_protocol::{DRIVER_SLUG_AGY_3P, DriverTrafficSplit};
+use boss_protocol::DriverTrafficSplit;
 
 use super::*;
 
@@ -20,40 +20,30 @@ fn split(claude: u8, kiro: u8, bedrock: u8, agy_3p: u8) -> DriverTrafficSplit {
     }
 }
 
-fn push_derived(db: &WorkDb, explicit: &[(&str, bool)]) {
-    let switches = db.route_driver_switches().unwrap();
-    let derived = switches.iter().map(|(name, enabled)| (name.as_str(), *enabled));
-    db.set_router_flags_with_explicit(
-        derived.chain(explicit.iter().copied()),
-        explicit.iter().map(|(name, _)| *name),
-    )
-    .unwrap();
-}
-
 #[test]
 fn derivation_uses_the_current_split_shape() {
     let current = split(40, 20, 10, 0);
-    let switches = propose_route_driver_switches(&current, true, |_| None);
+    let switches = effective_route_driver_switches(&current, true, &BTreeMap::new());
     assert!(switches["route_driver_claude"]);
     assert!(switches["route_driver_kiro"]);
     assert!(switches["route_driver_bedrock"]);
     assert!(!switches["route_driver_agy_3p"], "zero share stays off");
     assert!(!switches["route_driver_grok"]);
 
-    let without_bedrock = propose_route_driver_switches(&current, false, |_| None);
+    let without_bedrock = effective_route_driver_switches(&current, false, &BTreeMap::new());
     assert!(
         !without_bedrock["route_driver_bedrock"],
         "bedrock_traffic_allocation off stays off"
     );
 
-    let explicit_off =
-        propose_route_driver_switches(&current, true, |flag| (flag == "route_driver_kiro").then_some(false));
+    let kiro_off = BTreeMap::from([("route_driver_kiro".to_owned(), false)]);
+    let explicit_off = effective_route_driver_switches(&current, true, &kiro_off);
     assert!(!explicit_off["route_driver_kiro"]);
     assert!(explicit_off["route_driver_claude"]);
 
-    let explicit_on =
-        propose_route_driver_switches(&current, false, |flag| (flag == "route_driver_bedrock").then_some(true));
-    assert!(explicit_on["route_driver_bedrock"], "explicit settings win");
+    let bedrock_on = BTreeMap::from([("route_driver_bedrock".to_owned(), true)]);
+    let gated = effective_route_driver_switches(&current, false, &bedrock_on);
+    assert!(!gated["route_driver_bedrock"], "allocation off excludes an explicit on");
 }
 
 #[test]
@@ -73,7 +63,7 @@ fn fresh_installations_derive_from_the_shipped_default_split() {
 fn unset_switches_follow_later_split_edits_without_flag_persistence() {
     let db = WorkDb::open_in_memory().unwrap();
     db.set_driver_traffic_split(split(60, 20, 10, 0)).unwrap();
-    push_derived(&db, &[]);
+    db.set_router_flags([]).unwrap();
     assert!(db.route_driver_switches().unwrap()["route_driver_kiro"]);
 
     db.set_driver_traffic_split(split(100, 0, 0, 0)).unwrap();
@@ -92,7 +82,7 @@ fn explicit_off_survives_restart_and_a_positive_share() {
     {
         let db = WorkDb::open(path.clone()).unwrap();
         db.set_driver_traffic_split(split(60, 20, 10, 0)).unwrap();
-        push_derived(&db, &[("route_driver_kiro", false)]);
+        db.set_router_flags([("route_driver_kiro", false)]).unwrap();
         assert!(!db.route_driver_switches().unwrap()["route_driver_kiro"]);
         // A later split edit does not resurrect an explicitly off switch.
         db.set_driver_traffic_split(split(40, 50, 10, 0)).unwrap();
@@ -104,7 +94,7 @@ fn explicit_off_survives_restart_and_a_positive_share() {
 }
 
 #[test]
-fn direct_snapshot_writes_are_explicit_settings() {
+fn snapshot_entries_are_explicit_settings() {
     let db = WorkDb::open_in_memory().unwrap();
     db.set_driver_traffic_split(split(60, 20, 10, 0)).unwrap();
     db.set_router_flags([("route_driver_kiro", false)]).unwrap();
@@ -116,32 +106,42 @@ fn direct_snapshot_writes_are_explicit_settings() {
 fn reading_router_state_does_not_persist_derived_switches() {
     let db = WorkDb::open_in_memory().unwrap();
     db.set_driver_traffic_split(split(60, 20, 10, 0)).unwrap();
-    push_derived(&db, &[]);
+    db.set_router_flags([]).unwrap();
     let flags_before = db.get_metadata(ROUTER_FLAGS_METADATA_KEY).unwrap();
-    let explicit_before = db.get_metadata(ROUTER_FLAGS_EXPLICIT_METADATA_KEY).unwrap();
 
     db.load_router_fleet_inputs(1_700_000_000).unwrap();
 
     assert_eq!(db.get_metadata(ROUTER_FLAGS_METADATA_KEY).unwrap(), flags_before);
-    assert_eq!(
-        db.get_metadata(ROUTER_FLAGS_EXPLICIT_METADATA_KEY).unwrap(),
-        explicit_before
-    );
 }
 
 #[test]
-fn flag_names_cover_the_seven_routed_drivers() {
-    assert_eq!(ROUTE_DRIVER_SWITCH_DRIVERS.len(), 7);
-    for driver in ROUTE_DRIVER_SWITCH_DRIVERS {
-        let flag = route_driver_flag_name(driver).unwrap();
+fn a_failed_publish_leaves_the_previous_switches_in_force() {
+    let db = WorkDb::open_in_memory().unwrap();
+    db.set_driver_traffic_split(split(60, 20, 10, 0)).unwrap();
+    db.set_router_flags([("route_driver_kiro", false)]).unwrap();
+    let flags_before = db.get_metadata(ROUTER_FLAGS_METADATA_KEY).unwrap();
+    let switches_before = db.route_driver_switches().unwrap();
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_publish BEFORE UPDATE ON metadata WHEN NEW.key = 'router_flags' \
+             BEGIN SELECT RAISE(ABORT, 'forced publish failure'); END",
+        )
+        .unwrap();
+
+    db.set_router_flags([("route_driver_claude", false)]).unwrap_err();
+
+    assert_eq!(db.get_metadata(ROUTER_FLAGS_METADATA_KEY).unwrap(), flags_before);
+    assert_eq!(db.route_driver_switches().unwrap(), switches_before);
+}
+
+#[test]
+fn flag_names_round_trip_for_every_routed_driver() {
+    for &(driver, flag) in ROUTE_DRIVER_SWITCHES {
+        assert_eq!(route_driver_flag_name(driver), Some(flag));
         assert!(is_route_driver_flag(flag), "{flag}");
-        assert_eq!(route_driver_flag_driver(flag), Some(driver));
         assert!(is_router_flag(flag), "{flag} reaches the adapter");
     }
-    assert_eq!(
-        route_driver_flag_driver("route_driver_agy_3p"),
-        Some(DRIVER_SLUG_AGY_3P)
-    );
     assert_eq!(route_driver_flag_name("openrouter"), None);
-    assert_eq!(route_driver_flag_driver("route_driver_unknown"), None);
+    assert!(!is_route_driver_flag("route_driver_unknown"));
 }

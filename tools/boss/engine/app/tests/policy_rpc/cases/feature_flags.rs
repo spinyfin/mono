@@ -37,17 +37,14 @@ async fn router_shadow_state_reaches_storage_at_startup_and_on_each_change() {
 async fn route_driver_switches_are_derived_from_the_split_and_keep_explicit_settings() {
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
-    let stored = || -> serde_json::Value {
-        let raw = state.work_db.get_metadata("router_flags").unwrap().unwrap();
-        serde_json::from_str::<serde_json::Value>(&raw).unwrap()
-    };
+    let switch = |name: &str| state.work_db.route_driver_switches().unwrap()[name];
     let kiro = boss_feature_flags::ROUTE_DRIVER_KIRO_FLAG;
     let claude = boss_feature_flags::ROUTE_DRIVER_CLAUDE_FLAG;
     let agy_3p = boss_feature_flags::ROUTE_DRIVER_AGY_3P_FLAG;
 
-    assert_eq!(stored()[claude], true, "fresh install uses the shipped split");
-    assert_eq!(stored()[kiro], false);
-    assert_eq!(stored()[agy_3p], false);
+    assert!(switch(claude), "fresh install uses the shipped split");
+    assert!(!switch(kiro));
+    assert!(!switch(agy_3p));
 
     let split = boss_protocol::DriverTrafficSplit {
         claude: 60,
@@ -65,11 +62,15 @@ async fn route_driver_switches_are_derived_from_the_split_and_keep_explicit_sett
     )
     .await;
     let _ = next_event(&sink, "split").await;
-    assert_eq!(stored()[kiro], true, "positive share becomes on");
-    assert_eq!(stored()[agy_3p], false, "zero share stays off");
+    assert!(switch(kiro), "positive share becomes on");
+    assert!(!switch(agy_3p), "zero share stays off");
+
+    let flags = list(&state, &sink, "list-derived").await;
+    let listed = find(&flags, kiro);
+    assert!(listed.enabled && !listed.overridden, "a derived-on switch lists as on");
 
     set(&state, &sink, "kiro-off", kiro, false, Some("bossctl")).await;
-    assert_eq!(stored()[kiro], false, "explicit off beats a positive share");
+    assert!(!switch(kiro), "explicit off beats a positive share");
 
     engine_meta::handle_unset_feature_flag(
         dispatch(&state, &sink, "kiro-unset"),
@@ -79,8 +80,12 @@ async fn route_driver_switches_are_derived_from_the_split_and_keep_explicit_sett
         },
     )
     .await;
-    let _ = next_event(&sink, "kiro-unset").await;
-    assert_eq!(stored()[kiro], true, "unset returns to the derived value");
+    let reply = next_event(&sink, "kiro-unset").await;
+    assert!(
+        matches!(reply, FrontendEvent::FeatureFlagSet { enabled: true, .. }),
+        "unset replies with the derived value: {reply:?}"
+    );
+    assert!(switch(kiro), "unset returns to the derived value");
 }
 
 #[tokio::test]

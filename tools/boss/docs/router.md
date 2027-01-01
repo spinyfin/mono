@@ -64,10 +64,12 @@ these switches affect shadow decisions only; legacy allocation continues to
 use the traffic split.
 
 A switch the owner has not set is derived from the stored split at read time:
-a positive share is on and a zero share is off. Bedrock also honours
-`bedrock_traffic_allocation`, so a positive Bedrock share stays off while
-that allocation flag is off. Explicit settings always win and are never
-rewritten. Unset switches are not persisted as owner settings, so later
+a positive share is on and a zero share is off. An explicit setting wins over
+the split and is never rewritten, with one exception to its effect:
+`bedrock_traffic_allocation` gates Bedrock, so while that flag is off Bedrock
+is excluded even with a positive share or an explicit on. The saved setting is
+kept, and an owner pin still reaches Bedrock. The flag listing shows the value
+in force. Unset switches are not persisted as owner settings, so later
 traffic-split edits during calibration remain visible; first enable commits
 them. No periodic health or quota update writes a switch.
 
