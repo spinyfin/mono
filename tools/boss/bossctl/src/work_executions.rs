@@ -93,7 +93,7 @@ pub(crate) async fn work_executions(
         let client = client.clone();
         async move {
             let outcome = api
-                .call_outcome(LIST_EXECUTIONS_PATH, || {
+                .call_domain_outcome(LIST_EXECUTIONS_PATH, || {
                     let mut client = client.clone();
                     let body = ListExecutionsRequest {
                         work_item_id: work_item_id.to_owned(),

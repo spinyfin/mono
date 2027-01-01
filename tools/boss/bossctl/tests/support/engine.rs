@@ -31,6 +31,11 @@ pub const TRANSCRIPT_LINES: &[&str] = &[
 
 pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
     let (all, driver) = match run_id.as_str() {
+        "run_missing" => {
+            return FrontendEvent::Error {
+                message: "unknown run: run_missing".into(),
+            };
+        }
         "run_large_5mb" => {
             let line = format!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,

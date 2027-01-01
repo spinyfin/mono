@@ -727,6 +727,7 @@ dependencies = [
  "boss-merge-request",
  "boss-protocol",
  "boss-protocol-client",
+ "boss-protocol-client-convert",
  "boss-work-db",
  "futures",
  "hyper-util",

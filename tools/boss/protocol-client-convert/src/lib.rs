@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+mod attachments;
+pub use attachments::*;
 mod hosts;
 mod plan_review;
 pub use hosts::*;

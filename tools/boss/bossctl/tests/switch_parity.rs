@@ -464,6 +464,37 @@ async fn executions_proposals_attachments_and_transcript_match_with_switch_on_an
 }
 
 #[tokio::test]
+async fn moved_read_errors_match_with_switch_on_and_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = seed_fixture(dir.path());
+    let engine = Engine::start(dir.path(), fx.db).await;
+    for command in [
+        vec!["work", "executions", "typo"],
+        vec!["work", "proposals", "list", "--work-item-id", "typo"],
+        vec!["work", "proposals", "show", "prp_missing"],
+        vec!["attachments", "list", "--work-item", "typo"],
+    ] {
+        assert_parity(&engine, dir.path(), &command, false).await;
+    }
+    for json in [false, true] {
+        let command = &["agents", "transcript", "run_missing"];
+        engine.set_switch(true);
+        let before = engine.reads();
+        let on = run_cli(&engine.frontend, command, json).await;
+        assert_eq!(engine.reads(), before + 1);
+        engine.set_switch(false);
+        let before = engine.legacy_transcripts();
+        let off = run_cli(&engine.frontend, command, json).await;
+        assert_eq!(engine.legacy_transcripts(), before + 1);
+        assert!(!on.status.success());
+        assert_eq!(on.status.code(), off.status.code());
+        assert_eq!(on.stdout, off.stdout);
+        assert_eq!(on.stderr, off.stderr);
+    }
+    engine.stop().await;
+}
+
+#[tokio::test]
 async fn socket_and_state_overrides_select_one_engine_or_are_refused() {
     let engine_dir = tempfile::tempdir().unwrap();
     let fx = seed_fixture(engine_dir.path());

@@ -2058,7 +2058,7 @@ async fn attachments_list(
     let mut attachments: Vec<boss_protocol::WorkAttachment> = Vec::new();
     loop {
         let outcome = api
-            .call_outcome(LIST_ATTACHMENTS_PATH, || {
+            .call_domain_outcome(LIST_ATTACHMENTS_PATH, || {
                 let mut client = client.clone();
                 let body = boss_protocol_client::v1::ListAttachmentsRequest {
                     work_item_id: work_item.clone(),
@@ -2075,8 +2075,8 @@ async fn attachments_list(
                 let page: Vec<boss_protocol::WorkAttachment> = response
                     .attachments
                     .into_iter()
-                    .map(attachment_from_proto)
-                    .collect::<Result<_>>()?;
+                    .map(boss_protocol_client_convert::attachment_from_proto)
+                    .collect::<Result<_, _>>()?;
                 attachments.extend(page);
                 match next_offset {
                     Some(next) if next > offset => offset = next,
@@ -2096,31 +2096,6 @@ async fn attachments_list(
             }
         }
     }
-}
-
-fn attachment_from_proto(attachment: boss_protocol_client::v1::Attachment) -> Result<boss_protocol::WorkAttachment> {
-    use boss_protocol_client::v1::AttachmentMediaType as ProtoMedia;
-    let media_type = match ProtoMedia::try_from(attachment.media_type) {
-        Ok(ProtoMedia::Png) => boss_protocol::AttachmentMediaType::Png,
-        Ok(ProtoMedia::Jpeg) => boss_protocol::AttachmentMediaType::Jpeg,
-        Ok(ProtoMedia::Unspecified) | Err(_) => {
-            bail!("unknown attachment media type value {}", attachment.media_type)
-        }
-    };
-    Ok(boss_protocol::WorkAttachment {
-        id: attachment.id,
-        execution_id: attachment.execution_id,
-        work_item_id: attachment.work_item_id,
-        caption: attachment.caption,
-        content_digest: attachment.content_digest,
-        created_at: attachment.created_at,
-        media_type,
-        pixel_height: attachment.pixel_height,
-        pixel_width: attachment.pixel_width,
-        size_bytes: attachment.size_bytes,
-        source_name: attachment.source_name,
-        reclaimed_at: attachment.reclaimed_at,
-    })
 }
 
 /// Direct `state.db` read for `attachments list`, kept only while the
