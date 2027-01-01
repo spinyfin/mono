@@ -406,6 +406,7 @@ extension ChatViewModel {
                 return
             }
             if settleProductListError(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if settleStartAIReviewWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
@@ -454,6 +455,7 @@ extension ChatViewModel {
             // A refused comment reclassification carries its request id too:
             // the picker that sent it reverts and shows the reason inline.
             if commentBridge.settleIntentRefusal(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             abandonBackgroundWorkRequest(requestId: requestId)
             // Legacy list_executions/list_attachments guards do not retain
             // request IDs, so they cannot match the error's envelope ID.
@@ -586,6 +588,7 @@ extension ChatViewModel {
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
             if settleProductListError(message: message, requestId: requestId) { return }
+            if commentBridge.settleReviseDocError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
@@ -1138,8 +1141,8 @@ extension ChatViewModel {
             commentBridge.handleCommentResult(comment, requestId: requestId)
         case .commentsBannerState(let artifactKind, let artifactId, let state):
             commentBridge.handleCommentsBannerState(artifactKind: artifactKind, artifactId: artifactId, state: state)
-        case .commentsReviseDocResult(let outcome):
-            commentBridge.handleCommentsReviseDocResult(outcome)
+        case .commentsReviseDocResult(let outcome, let requestId):
+            commentBridge.handleCommentsReviseDocResult(outcome, requestId: requestId)
         // MARK: Gatekeeper Digest
         case .gatekeeperDigest(let digest, let requestId):
             applyGatekeeperDigest(digest, requestId: requestId)

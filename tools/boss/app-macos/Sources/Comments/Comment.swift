@@ -19,6 +19,13 @@ enum CommentIntent: String, CaseIterable, Equatable {
         }
     }
 
+    var menuTitle: String {
+        switch self {
+        case .revision: return "Request revision"
+        case .question: return "Question"
+        }
+    }
+
     var symbolName: String {
         switch self {
         case .revision: return "arrow.right.circle"
@@ -122,6 +129,8 @@ struct Comment: Identifiable, Equatable {
     /// `true` once the operator has manually reclassified this comment via the
     /// badge's override control, mirroring the engine's `intent_overridden_by`.
     var intentOverriddenByUser: Bool = false
+    /// Terminal classifier failure reason when `intent` could not be inferred.
+    var intentClassificationError: String? = nil
 
     /// Mirrors `work_comments.status`. Defaults to `active`.
     var status: CommentStatus = .active
@@ -134,6 +143,13 @@ struct Comment: Identifiable, Equatable {
     /// `[Revise]` banner. Drives the `Reopened` chip — see
     /// `revisionChipState`.
     var reopenedAt: String? = nil
+    /// Mirrors `work_comments.revise_failed_at`.
+    var reviseFailedAt: String? = nil
+    /// Mirrors `work_comments.revise_error`: why a revision could not be created.
+    var reviseError: String? = nil
+    /// Mirrors `work_comments.revise_needs_attention`: pre-existing stuck
+    /// revision comment surfaced without auto-starting an old revision.
+    var reviseNeedsAttention: Bool = false
     /// How this comment's anchor last resolved on load (drives the ⚠/anchor-lost
     /// sidebar glyphs). `nil` until a `comments_resolve` round-trip lands.
     var lastResolvedWith: ResolvedWith? = nil
@@ -187,10 +203,10 @@ struct Comment: Identifiable, Equatable {
     /// The `[Revise]`-track chip state, derived from `status` /
     /// `reviseTaskId` / `reopenedAt` — mirrors the engine's comment state
     /// machine (design § "Comment/thread state machine"). `nil` when the
-    /// comment isn't on the revision track at all, including a
-    /// `revision`-classified comment that has never been claimed: the intent
-    /// badge already says "Revision" and the `[Revise]` button is already
-    /// visible, so there's nothing left for a chip to add.
+    /// comment isn't on the revision track at all, or when an unclaimed
+    /// `revision`-classified comment is rendered by `IntentBadge`'s own
+    /// status label (`"Waiting for Revise"`, `"Needs attention"`,
+    /// `"Revision failed"`, `"Queued for Revise PR"`, or `"Starting revision…"`).
     var revisionChipState: RevisionChipState? {
         switch status {
         case .inRevision:
@@ -199,11 +215,25 @@ struct Comment: Identifiable, Equatable {
         case .resolved:
             guard let taskId = reviseTaskId else { return nil }
             return .resolved(taskId: taskId)
-        case .active:
+        case .active, .orphaned:
             return reopenedAt != nil ? .reopened : nil
-        case .answering, .answered, .answerFailed, .awaitingFollowup, .orphaned, .dismissed:
+        case .answering, .answered, .answerFailed, .awaitingFollowup, .dismissed:
             return nil
         }
+    }
+
+    /// Non-nil explanation when this comment asked for a revision and none was
+    /// created (either a creation failure or a pre-existing stuck comment).
+    var revisionFailureReason: String? {
+        guard intent == .revision, reviseTaskId == nil,
+              status != .resolved, status != .dismissed else { return nil }
+        if let reviseError, !reviseError.isEmpty {
+            return reviseError
+        }
+        if reviseNeedsAttention {
+            return "No revision was created for this comment. Retry to start one."
+        }
+        return nil
     }
 }
 
@@ -228,10 +258,14 @@ extension Comment {
         )
         c.intent = wc.intent.flatMap(CommentIntent.init(rawValue:))
         c.intentOverriddenByUser = wc.intentOverriddenBy != nil
+        c.intentClassificationError = wc.intentClassificationError
         c.status = CommentStatus(rawValue: wc.status) ?? .active
         c.reviseTaskId = wc.reviseTaskId
         c.statusActor = wc.statusActor
         c.reopenedAt = wc.reopenedAt
+        c.reviseFailedAt = wc.reviseFailedAt
+        c.reviseError = wc.reviseError
+        c.reviseNeedsAttention = wc.reviseNeedsAttention
         // Prefer the fresh resolution kind when present, else the persisted
         // `last_resolved_with` the engine echoes on the row.
         c.lastResolvedWith =
@@ -295,19 +329,28 @@ struct CommentsBannerState: Codable, Equatable {
     let unresolvedCount: Int
     let inRevisionCount: Int
     let prClosed: Bool
+    let autoReviseEnabled: Bool
 
     enum CodingKeys: String, CodingKey {
         case revisable
         case unresolvedCount = "unresolved_count"
         case inRevisionCount = "in_revision_count"
         case prClosed = "pr_closed"
+        case autoReviseEnabled = "auto_revise_enabled"
     }
 
-    init(revisable: Bool, unresolvedCount: Int, inRevisionCount: Int, prClosed: Bool = false) {
+    init(
+        revisable: Bool,
+        unresolvedCount: Int,
+        inRevisionCount: Int,
+        prClosed: Bool = false,
+        autoReviseEnabled: Bool = true
+    ) {
         self.revisable = revisable
         self.unresolvedCount = unresolvedCount
         self.inRevisionCount = inRevisionCount
         self.prClosed = prClosed
+        self.autoReviseEnabled = autoReviseEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -316,5 +359,6 @@ struct CommentsBannerState: Codable, Equatable {
         unresolvedCount = try c.decode(Int.self, forKey: .unresolvedCount)
         inRevisionCount = try c.decode(Int.self, forKey: .inRevisionCount)
         prClosed = try c.decodeIfPresent(Bool.self, forKey: .prClosed) ?? false
+        autoReviseEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoReviseEnabled) ?? true
     }
 }

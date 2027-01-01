@@ -125,7 +125,8 @@ pub(crate) fn map_project(row: &Row<'_>) -> rusqlite::Result<Project> {
 ///  status, status_actor, last_resolved_with, plain_text_projection_version,
 ///  created_at, updated_at, dismissed_at, intent, intent_confidence,
 ///  intent_classified_at, intent_overridden_by, revise_task_id,
-///  intent_classification_failed_at, intent_classification_error, reopened_at`.
+///  intent_classification_failed_at, intent_classification_error, reopened_at,
+///  guide_context_json, revise_failed_at, revise_error, revise_needs_attention`.
 /// A corrupt `anchor_json` degrades to an empty anchor (the comment still
 /// lists; it simply orphans on the next resolve) rather than failing the
 /// whole list query.
@@ -164,6 +165,9 @@ pub(crate) fn map_comment(row: &Row<'_>) -> rusqlite::Result<WorkComment> {
         intent_classification_failed_at: row.get::<_, Option<String>>(19)?.filter(|s| !s.is_empty()),
         intent_classification_error: row.get::<_, Option<String>>(20)?.filter(|s| !s.is_empty()),
         reopened_at: row.get::<_, Option<String>>(21)?.filter(|s| !s.is_empty()),
+        revise_failed_at: row.get::<_, Option<String>>(23)?.filter(|s| !s.is_empty()),
+        revise_error: row.get::<_, Option<String>>(24)?.filter(|s| !s.is_empty()),
+        revise_needs_attention: row.get::<_, Option<i64>>(25)?.unwrap_or(0) != 0,
     })
 }
 

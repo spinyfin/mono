@@ -318,7 +318,8 @@ pub struct DocOwner {
 /// so a client can render the banner without loading every comment. Design:
 /// `tools/boss/docs/designs/comment-triggered-document-revisions.md`
 /// §"2d. Banner state on the comment read path".
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CommentsBannerState {
     /// True iff a feedback target is eligible and `unresolved_count > 0`.
     /// Document targets require a design/investigation owner; guide
@@ -337,7 +338,18 @@ pub struct CommentsBannerState {
     /// is merged, closed, or missing — **Revise PR** is refused and the
     /// sidebar explains that this PR can no longer be revised.
     #[serde(default)]
+    #[builder(default)]
     pub pr_closed: bool,
+    /// Mirrors the engine's `auto_comment_revision` feature flag so the client
+    /// distinguishes "waiting for Revise" from "Starting revision…" when
+    /// automatic dispatch is turned off.
+    #[serde(default = "default_auto_revise_enabled")]
+    #[builder(default = true)]
+    pub auto_revise_enabled: bool,
+}
+
+fn default_auto_revise_enabled() -> bool {
+    true
 }
 
 /// A coarse, DB-only summary of a doc-owning task's PR lifecycle — derived

@@ -10,6 +10,12 @@
 use super::*;
 use boss_comment_anchor::{AnchorResolution, CommentFuzzyConfig, OrphanReason, resolve_anchor};
 
+pub(crate) mod revision_failures;
+pub(crate) use revision_failures::{
+    COMMENT_REVISION_FAILURES_MIGRATION_ID, migrate_comment_revision_failures,
+    reconcile_comment_revision_attention_for_artifact_on,
+};
+
 /// Default prefix/suffix length (chars) when (re-)extracting an anchor from
 /// plain text. 64 each per design § "Anchoring model" (prefix/suffix length).
 const ANCHOR_CONTEXT_CHARS: usize = 64;
@@ -78,34 +84,38 @@ const COMMENT_COLUMNS: &str = "id, artifact_kind, artifact_id, doc_version, anch
      author, status, status_actor, last_resolved_with, plain_text_projection_version, \
      created_at, updated_at, dismissed_at, intent, intent_confidence, intent_classified_at, \
      intent_overridden_by, revise_task_id, intent_classification_failed_at, \
-     intent_classification_error, reopened_at, guide_context_json";
+     intent_classification_error, reopened_at, guide_context_json, revise_failed_at, \
+     revise_error, revise_needs_attention";
 
-/// The one definition of "this comment is a `[Revise]` candidate": `active`
-/// status **and** a `revision` intent. A SQL fragment rather than a Rust
-/// predicate because all three consumers are queries:
+/// The one definition of "this comment is a `[Revise]` candidate": `active` or
+/// `orphaned` status **and** a `revision` intent. A SQL fragment rather than a
+/// Rust predicate because all three consumers are queries:
 /// [`WorkDb::comments_banner_state`]'s `unresolved_count`,
 /// [`query_revisable_comments`] (the batch's candidate read), and the guarded
 /// claim UPDATE in [`super::revise_doc`]. All three consumers must use this
 /// one definition; a divergence shows up as the banner counting a comment
 /// `[Revise]` then silently drops.
 ///
-/// `intent` is deliberately not the only term. A comment badged `revision`
-/// whose `status` is `answering`/`in_revision`/`orphaned` genuinely is not
-/// ready for a batch; the fix for the reclassification bug is to re-home
-/// `status` on override (see [`WorkDb::override_comment_intent`]), never to
-/// loosen this predicate.
+/// `orphaned` comments are included so a comment asking for a revision still
+/// produces one even when its anchor can no longer be found in the current
+/// document — [`super::revise_doc::push_comment_directive_block`] passes along
+/// the comment and originally selected text with an explicit note that the
+/// exact place could not be found.
 pub fn revisable_comment_predicate() -> String {
-    format!("status = '{COMMENT_STATUS_ACTIVE}' AND intent = '{INTENT_REVISION}'")
+    format!(
+        "status IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_ORPHANED}') \
+         AND intent = '{INTENT_REVISION}'"
+    )
 }
 
 /// The complement of [`revisable_comment_predicate`] over the same intent:
 /// comments the sidebar badges `revision` whose `status` disqualifies them
-/// from a batch. Drives `ReviseDocOutcome::Created`'s `excluded_comment_ids`
-/// so the operator is told what the batch left behind instead of seeing an
-/// unqualified success.
+/// from a batch (for example `in_revision` or `answering`). Drives
+/// `ReviseDocOutcome::Created`'s `excluded_comment_ids` so the reviewer is
+/// told what the batch left behind instead of seeing an unqualified success.
 pub(crate) fn excluded_revisable_comment_predicate() -> String {
     format!(
-        "status NOT IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_RESOLVED}', '{COMMENT_STATUS_DISMISSED}') \
+        "status NOT IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_ORPHANED}', '{COMMENT_STATUS_RESOLVED}', '{COMMENT_STATUS_DISMISSED}') \
          AND intent = '{INTENT_REVISION}'"
     )
 }
@@ -313,6 +323,7 @@ impl WorkDb {
             in_revision_count,
             doc_kind,
             pr_closed,
+            auto_revise_enabled: true,
         })
     }
 
@@ -324,22 +335,48 @@ impl WorkDb {
             COMMENT_STATUS_ACTIVE | COMMENT_STATUS_RESOLVED | COMMENT_STATUS_ORPHANED | COMMENT_STATUS_DISMISSED => {}
             other => bail!("invalid comment status: {other}"),
         }
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        let n = conn.execute(
+        let n = tx.execute(
             "UPDATE work_comments
              SET status = ?2,
                  status_actor = ?3,
                  updated_at = ?4,
                  dismissed_at = CASE WHEN ?2 IN ('resolved', 'dismissed') THEN ?4 ELSE NULL END,
-                 reopened_at = CASE WHEN ?2 = 'active' THEN NULL ELSE reopened_at END
+                 reopened_at = CASE WHEN ?2 = 'active' THEN NULL ELSE reopened_at END,
+                 revise_failed_at = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN NULL
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide' AND revise_error IS NULL
+                     THEN ?4
+                     ELSE revise_failed_at
+                 END,
+                 revise_error = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN NULL
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide' AND revise_error IS NULL
+                     THEN 'No revision was created for this comment. Retry to start one.'
+                     ELSE revise_error
+                 END,
+                 revise_needs_attention = CASE
+                     WHEN ?2 IN ('resolved', 'dismissed') THEN 0
+                     WHEN ?2 = 'active' AND intent = 'revision' AND revise_task_id IS NULL
+                          AND artifact_kind != 'pr_review_guide'
+                     THEN 1
+                     ELSE revise_needs_attention
+                 END
              WHERE id = ?1",
             params![comment_id, status, actor, now],
         )?;
         if n == 0 {
             bail!("unknown comment: {comment_id}");
         }
-        query_comment(&conn, comment_id)?.with_context(|| format!("missing comment after status update: {comment_id}"))
+        let comment = query_comment(&tx, comment_id)?
+            .with_context(|| format!("missing comment after status update: {comment_id}"))?;
+        reconcile_comment_revision_attention_for_artifact_on(&tx, &comment.artifact_kind, &comment.artifact_id)?;
+        tx.commit()?;
+        Ok(comment)
     }
 
     /// Soft-dismiss: transition a comment to `resolved`. Recoverable via
@@ -599,20 +636,25 @@ impl WorkDb {
             INTENT_REVISION | INTENT_QUESTION => {}
             other => bail!("invalid comment intent: {other}"),
         }
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        let n = conn.execute(
+        let n = tx.execute(
             "UPDATE work_comments
              SET intent = ?2, intent_confidence = ?3, intent_classified_at = ?4, intent_overridden_by = NULL,
-                 intent_classification_failed_at = NULL, intent_classification_error = NULL
+                 intent_classification_failed_at = NULL, intent_classification_error = NULL,
+                 revise_failed_at = NULL, revise_error = NULL, revise_needs_attention = 0
              WHERE id = ?1",
             params![comment_id, intent, confidence, now],
         )?;
         if n == 0 {
             bail!("unknown comment: {comment_id}");
         }
-        query_comment(&conn, comment_id)?
-            .with_context(|| format!("missing comment after intent reclassification: {comment_id}"))
+        let comment = query_comment(&tx, comment_id)?
+            .with_context(|| format!("missing comment after intent reclassification: {comment_id}"))?;
+        reconcile_comment_revision_attention_for_artifact_on(&tx, &comment.artifact_kind, &comment.artifact_id)?;
+        tx.commit()?;
+        Ok(comment)
     }
 
     /// Persist the async classifier's output onto a comment's intent
@@ -720,12 +762,14 @@ impl WorkDb {
             INTENT_REVISION | INTENT_QUESTION => {}
             other => bail!("invalid comment intent: {other}"),
         }
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
-        let n = conn.execute(
+        let n = tx.execute(
             "UPDATE work_comments
              SET intent = ?2, intent_confidence = NULL, intent_classified_at = ?3, intent_overridden_by = 'user',
                  intent_classification_failed_at = NULL, intent_classification_error = NULL,
+                 revise_failed_at = NULL, revise_error = NULL, revise_needs_attention = 0,
                  status = CASE WHEN status IN (?4, ?5, ?8, ?9) AND ?2 = ?6 THEN ?7 ELSE status END,
                  status_actor = CASE WHEN status IN (?4, ?5, ?8, ?9) AND ?2 = ?6 THEN 'user' ELSE status_actor END,
                  updated_at = CASE WHEN status IN (?4, ?5, ?8, ?9) AND ?2 = ?6 THEN ?3 ELSE updated_at END,
@@ -746,8 +790,11 @@ impl WorkDb {
         if n == 0 {
             bail!("unknown comment: {comment_id}");
         }
-        query_comment(&conn, comment_id)?
-            .with_context(|| format!("missing comment after intent override: {comment_id}"))
+        let comment = query_comment(&tx, comment_id)?
+            .with_context(|| format!("missing comment after intent override: {comment_id}"))?;
+        reconcile_comment_revision_attention_for_artifact_on(&tx, &comment.artifact_kind, &comment.artifact_id)?;
+        tx.commit()?;
+        Ok(comment)
     }
 
     /// Every comment currently sitting `answering`, oldest first — the
@@ -837,6 +884,34 @@ impl WorkDb {
         let now = now_string();
         let mut out = Vec::with_capacity(comments.len());
         for mut comment in comments {
+            if comment.status == COMMENT_STATUS_IN_REVISION {
+                // Keep `status = 'in_revision'` and the claimed anchor intact,
+                // while still updating `last_resolved_with` so the viewer can
+                // paint either the highlight or the `anchor lost` badge for an
+                // already-claimed comment.
+                let resolution = resolve_anchor(plain_text, &comment.anchor, config);
+                let resolved_kind = match &resolution {
+                    AnchorResolution::Exact { .. } => RESOLVED_WITH_EXACT,
+                    AnchorResolution::Fuzzy { .. } => RESOLVED_WITH_FUZZY,
+                    AnchorResolution::Orphan(_) => RESOLVED_WITH_ORPHAN,
+                };
+                if comment.last_resolved_with.as_deref() != Some(resolved_kind) {
+                    tx.execute(
+                        "UPDATE work_comments
+                         SET last_resolved_with = ?2, updated_at = ?3
+                         WHERE id = ?1",
+                        params![comment.id, resolved_kind, now],
+                    )?;
+                    comment.last_resolved_with = Some(resolved_kind.to_owned());
+                    comment.updated_at = now.clone();
+                }
+                let wire = wire_resolution(resolution);
+                out.push(ResolvedComment {
+                    comment,
+                    resolution: wire,
+                });
+                continue;
+            }
             if comment.status != COMMENT_STATUS_ACTIVE && comment.status != COMMENT_STATUS_ORPHANED {
                 continue;
             }
@@ -1851,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn excluded_revisable_query_reports_claimed_and_orphaned_comments_only() {
+    fn excluded_revisable_query_reports_claimed_and_answering_comments_but_not_orphaned() {
         let db = mem_db();
         let artifact_id = "pr_doc:git@github.com:o/r.git:main:x.md";
         let make = |exact: &str| {
@@ -1882,10 +1957,19 @@ mod tests {
         db.set_comment_status(&resolved.id, "resolved", Some("user")).unwrap();
 
         let conn = db.connect().unwrap();
+        let revisable = super::query_revisable_comments(&conn, "pr_doc", artifact_id, None).unwrap();
+        assert!(
+            revisable.iter().any(|c| c.id == orphaned.id),
+            "orphaned revision comments must remain revisable using their original quote"
+        );
         let excluded = super::query_excluded_revisable_comment_ids(&conn, "pr_doc", artifact_id).unwrap();
         assert!(
             !excluded.contains(&active.id),
             "an addressable comment is not an exclusion"
+        );
+        assert!(
+            !excluded.contains(&orphaned.id),
+            "an orphaned comment is addressable and must not be excluded"
         );
         assert!(!excluded.contains(&question.id), "a question is not badged revisable");
         assert!(
@@ -1893,7 +1977,6 @@ mod tests {
             "a resolved comment is already hidden from the sidebar",
         );
         assert!(excluded.contains(&claimed.id));
-        assert!(excluded.contains(&orphaned.id));
         assert!(excluded.contains(&answering.id));
     }
 

@@ -225,6 +225,8 @@ struct Inputs {
     #[builder(default)]
     cycle_decisions: HashSet<String>,
     #[builder(default)]
+    uncreated_comment_revisions: HashMap<String, i64>,
+    #[builder(default)]
     live: HashMap<String, Vec<LiveExecution>>,
     /// Open typed question and follow-up groups by the task they are
     /// associated with: `(group id, kind, state, created_at)`.
@@ -349,6 +351,10 @@ fn read_inputs(
          SELECT work_item_id, id, 'cycle_decision', 'open', created_at FROM work_attention_items
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND kind = 'pr_review_cycle_bound' AND status = 'open'
+         UNION ALL
+         SELECT work_item_id, id, 'comment_revision_uncreated', 'open', created_at FROM work_attention_items
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'comment_revision_uncreated' AND status = 'open'
          ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map([&questions_for], |row| {
@@ -364,6 +370,13 @@ fn read_inputs(
         let (task_id, id, kind, state, created_at) = row?;
         if kind == "cycle_decision" {
             inputs.cycle_decisions.insert(task_id);
+            continue;
+        }
+        if kind == "comment_revision_uncreated" {
+            inputs
+                .uncreated_comment_revisions
+                .entry(task_id)
+                .or_insert_with(|| epoch(&created_at));
             continue;
         }
         let state = if state == "open" {
@@ -742,6 +755,14 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
             kind: nav::HumanAction::Intervention,
             state: nav::AttentionState::Open,
             actionable_since: epoch(&task.updated_at),
+        });
+    }
+    if let Some(&created_at) = inputs.uncreated_comment_revisions.get(&task.id) {
+        attentions.push(nav::Attention {
+            id: format!("intervention:{}:comment_revision_uncreated", task.id),
+            kind: nav::HumanAction::Intervention,
+            state: nav::AttentionState::Open,
+            actionable_since: created_at,
         });
     }
     attentions
@@ -1225,11 +1246,17 @@ fn question_reason_label(
         boss_protocol::NavigatorReason::Human {
             action: boss_protocol::NavigatorHumanAction::Intervention
         }
-    ) && actions.iter().any(|action| {
-        matches!(action,
-        nav::Action::Attention { attention_id, .. } if attention_id.ends_with(":human_review"))
-    }) {
-        return Some("Review decision".into());
+    ) {
+        for action in actions {
+            if let nav::Action::Attention { attention_id, .. } = action {
+                if attention_id.ends_with(":human_review") {
+                    return Some("Review decision".into());
+                }
+                if attention_id.ends_with(":comment_revision_uncreated") {
+                    return Some("Comment revision needed".into());
+                }
+            }
+        }
     }
     if !matches!(
         reason,

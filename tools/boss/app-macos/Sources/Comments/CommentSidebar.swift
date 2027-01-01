@@ -377,17 +377,13 @@ private struct FollowupClassifyingIndicator: View {
     }
 }
 
-/// Classification badge for a single comment: shows "classifying…" while
-/// `comment.intent` is nil, or the classified intent's icon + label once set.
-/// Always clickable — opens a menu the operator uses to manually (re)classify
-/// the comment, mirroring the engine's `CommentsSetIntent` override RPC.
+/// Classification and revision-status badge for a single comment.
 ///
-/// The picker renders the engine's answer, never a local guess: a pick shows
-/// as the requested kind with a trailing ellipsis until the engine's
-/// `comment_result` echo settles it (`CommentLayer.pendingIntent(for:)`), and
-/// a refusal snaps it back to the kind the engine still holds — the reason
-/// is rendered by the row underneath (`IntentRefusalNotice`), inline, never
-/// as a modal.
+/// Never renders `"Revision"` as though a revision had been accepted when none
+/// exists: comments on the revision track show `"In revision"` / `"Resolved"`
+/// once claimed, `"Needs attention"` / `"Revision failed"` / `"Revision reopened"`
+/// when no revision exists, `"Queued for Revise PR"` on review guides, or
+/// `"Starting revision…"` while dispatch is in flight.
 private struct IntentBadge: View {
     @Environment(\.commentsReadOnly) private var readOnly
     let comment: Comment
@@ -400,9 +396,9 @@ private struct IntentBadge: View {
                     layer.setIntent(intent, for: comment)
                 } label: {
                     if comment.intent == intent {
-                        Label(intent.displayName, systemImage: "checkmark")
+                        Label(intent.menuTitle, systemImage: "checkmark")
                     } else {
-                        Text(intent.displayName)
+                        Text(intent.menuTitle)
                     }
                 }
             }
@@ -413,25 +409,166 @@ private struct IntentBadge: View {
         .fixedSize()
         .disabled(readOnly)
         .accessibilityIdentifier("comment-intent")
-        .help(comment.intentOverriddenByUser
-            ? "Manually classified as \(comment.intent?.displayName ?? "?") — click to reclassify"
-            : "Click to classify this comment")
+        .help(helpText)
     }
 
     @ViewBuilder
     private var badgeLabel: some View {
         if let pending = layer.pendingIntent(for: comment) {
-            Label("\(pending.displayName)…", systemImage: pending.symbolName)
+            switch pending {
+            case .revision:
+                Label("Starting revision…", systemImage: "ellipsis.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            case .question:
+                Label("Question…", systemImage: "questionmark.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        } else if layer.isRetryingRevision(for: comment) {
+            Label("Retrying revision…", systemImage: "arrow.clockwise")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         } else if let intent = comment.intent {
-            Label(intent.displayName, systemImage: intent.symbolName)
+            switch intent {
+            case .revision:
+                revisionStateLabel
+            case .question:
+                Label(intent.displayName, systemImage: intent.symbolName)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } else if comment.intentClassificationError != nil {
+            Label("Classification failed", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.orange)
         } else {
             Label("classifying…", systemImage: "ellipsis.circle")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
+        }
+    }
+
+    @ViewBuilder
+    private var revisionStateLabel: some View {
+        if comment.status == .inRevision, comment.reviseTaskId != nil {
+            Label("In revision", systemImage: "arrow.triangle.2.circlepath")
+                .font(.caption2)
+                .foregroundStyle(.blue)
+        } else if comment.status == .resolved, comment.reviseTaskId != nil {
+            Label("Resolved", systemImage: "checkmark.circle")
+                .font(.caption2)
+                .foregroundStyle(.green)
+        } else if comment.reviseNeedsAttention {
+            Label("Needs attention", systemImage: "exclamationmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+        } else if comment.reviseError != nil {
+            Label("Revision failed", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+        } else if comment.reopenedAt != nil {
+            Label("Revision reopened", systemImage: "arrow.uturn.backward.circle")
+                .font(.caption2)
+                .foregroundStyle(.red)
+        } else if comment.artifactKind == WireArtifactKind.reviewGuide {
+            Label("Queued for Revise PR", systemImage: "clock")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if !layer.isEngineBacked {
+            Label("Revision pending", systemImage: "clock")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if !layer.bannerState.autoReviseEnabled {
+            Label("Waiting for Revise", systemImage: "clock")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else {
+            Label("Starting revision…", systemImage: "ellipsis.circle")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var helpText: String {
+        if comment.status == .inRevision, let taskId = comment.reviseTaskId {
+            return "Addressed by \(taskId) — click to reclassify"
+        }
+        if comment.status == .resolved, let taskId = comment.reviseTaskId {
+            return "Resolved by \(taskId)"
+        }
+        if let reason = comment.revisionFailureReason {
+            return reason
+        }
+        if comment.intentOverriddenByUser {
+            return "Manually classified as \(comment.intent?.displayName ?? "?") — click to reclassify"
+        }
+        return "Click to classify this comment"
+    }
+}
+
+/// Inline notice rendered on any comment whose revision could not be created
+/// (or was reopened, found stuck needing attention, or failed classification),
+/// showing the concrete reason and a Retry control.
+private struct RevisionFailureNotice: View {
+    @Environment(\.commentsReadOnly) private var readOnly
+    let comment: Comment
+    @ObservedObject var layer: CommentLayer
+
+    private var presentation: (reason: String, buttonTitle: String)? {
+        if comment.intent == .revision,
+           comment.reviseTaskId == nil,
+           comment.status != .resolved,
+           comment.status != .dismissed
+        {
+            if let reason = comment.revisionFailureReason {
+                return (reason, "Retry")
+            }
+            if comment.reopenedAt != nil {
+                return ("The revision addressing this comment closed without merging.", "Retry")
+            }
+        }
+        if comment.intent == nil,
+           comment.status != .resolved,
+           comment.status != .dismissed,
+           let classifyError = comment.intentClassificationError,
+           !classifyError.isEmpty
+        {
+            return ("Could not classify comment: \(classifyError)", "Retry as revision")
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let presentation {
+            let retrying = layer.isRetryingRevision(for: comment) || layer.pendingIntent(for: comment) != nil
+            VStack(alignment: .leading, spacing: 6) {
+                EngineText(presentation.reason)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("comment-revision-failure-reason")
+                HStack {
+                    Button(presentation.buttonTitle) {
+                        layer.retryRevision(for: comment)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .disabled(readOnly || retrying)
+                    .accessibilityIdentifier("comment-retry-revision")
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.orange.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.orange.opacity(0.35), lineWidth: 0.75)
+            )
         }
     }
 }
@@ -516,13 +653,17 @@ private struct CommentRow: View {
     @ObservedObject var layer: CommentLayer
 
     var body: some View {
-        // Entire row is tappable to jump to the comment's anchored span.
-        Button {
-            layer.jumpTo(comment)
-        } label: {
-            rowContent
-        }
-        .buttonStyle(.plain)
+        // Entire row is tappable to jump to the comment's anchored span,
+        // without wrapping child buttons (IntentBadge, Retry, Dismiss) inside
+        // an outer Button that would swallow clicks and collapse accessibility.
+        rowContent
+            .contentShape(Rectangle())
+            .onTapGesture {
+                layer.jumpTo(comment)
+            }
+            .accessibilityAction(named: Text("Show in document")) {
+                layer.jumpTo(comment)
+            }
     }
 
     /// The bucket-2 thread-level indicators (design § "Comment/thread state
@@ -626,6 +767,7 @@ private struct CommentRow: View {
                             RoundedRectangle(cornerRadius: 4)
                                 .stroke(Color.accentColor.opacity(0.25), lineWidth: 0.5)
                         )
+                        .padding(.trailing, 42)
                 }
 
                 StructuredText(markdown: comment.body)
@@ -648,12 +790,13 @@ private struct CommentRow: View {
                     // routes a guide comment to Revise PR or to the answer
                     // agent, so it must be settable there as well.
                     IntentBadge(comment: comment, layer: layer)
-                    if let chipState = comment.revisionChipState {
+                    if comment.intent != .revision, let chipState = comment.revisionChipState {
                         RevisionChip(state: chipState)
                     }
                     AnchorStatusBadge(comment: comment)
                     CommentAgeChip(comment: comment, isLiveAnswering: isLiveAnswering)
                 }
+                RevisionFailureNotice(comment: comment, layer: layer)
                 if let reason = layer.intentRefusal(for: comment) {
                     IntentRefusalNotice(reason: reason)
                 }
@@ -661,8 +804,20 @@ private struct CommentRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
 
-            // Action buttons: dismiss, stacked at top-right.
-            VStack(spacing: 4) {
+            // Action buttons: show in document + dismiss, side-by-side at top-right.
+            HStack(spacing: 6) {
+                Button {
+                    layer.jumpTo(comment)
+                } label: {
+                    Label("Show in document", systemImage: "text.magnifyingglass")
+                        .labelStyle(.iconOnly)
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Show in document")
+                .accessibilityLabel("Show in document")
+                .accessibilityIdentifier("comment-show-in-document")
                 Button {
                     layer.dismiss(comment)
                 } label: {
@@ -676,8 +831,8 @@ private struct CommentRow: View {
                 .help("Dismiss comment")
                 .accessibilityIdentifier("comment-dismiss")
             }
-            .padding(.top, 8)
-            .padding(.trailing, 8)
+            .padding(.top, 12)
+            .padding(.trailing, 10)
         }
     }
 }

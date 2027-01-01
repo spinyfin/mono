@@ -466,6 +466,7 @@ rust_test(
         "//tools/boss/engine/capture:test_support": "boss_engine_capture",
     },
     compile_data = [
+        "//tools/boss/comment_anchor:testdata/selection_revision_fixture.json",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
     ],
@@ -611,6 +612,7 @@ rust_test(
     srcs = glob(["tests/probe_progress/**/*.rs"]),
     aliases = app_fixture_aliases(_PROBE_PROGRESS_DEPS),
     compile_data = [
+        "//tools/boss/comment_anchor:testdata/selection_revision_fixture.json",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
     ],

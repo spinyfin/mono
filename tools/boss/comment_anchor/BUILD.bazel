@@ -3,6 +3,14 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+exports_files(
+    ["testdata/selection_revision_fixture.json"],
+    visibility = [
+        "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
+    ],
+)
+
 rust_library(
     name = "comment_anchor",
     srcs = glob(["src/**/*.rs"]),

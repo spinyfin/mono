@@ -7,6 +7,8 @@
 
 use super::*;
 
+pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_interrupted_comment_revisions_on_startup;
+
 use boss_protocol::{
     AnswerAgentRun, COMMENT_STATUS_ACTIVE, COMMENT_STATUS_ANSWERING, COMMENT_STATUS_DISMISSED,
     COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry, INTENT_REVISION,
@@ -170,10 +172,25 @@ fn spawn_comment_classifier(
                     .await;
 
                     // Bucket 2 (P3b): a `question`-classified comment spawns the
-                    // read-only answer agent. Buckets 1&3 (`revision`) are a
-                    // later phase — the comment just stays `active` for now.
-                    if classified.intent.as_deref() == Some(INTENT_QUESTION) {
-                        spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified).await;
+                    // read-only answer agent. Buckets 1&3 (`revision`) on a
+                    // document immediately create its revision (or record why
+                    // it could not be created on the comment row).
+                    match classified.intent.as_deref() {
+                        Some(INTENT_QUESTION) => {
+                            spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified).await;
+                        }
+                        Some(INTENT_REVISION) => {
+                            revision_dispatch::dispatch_auto_comment_revision(
+                                &server_state,
+                                &work_db,
+                                &session_id,
+                                &request_id,
+                                &classified,
+                                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                            )
+                            .await;
+                        }
+                        _ => {}
                     }
                 }
                 Err(err) => {
@@ -866,14 +883,17 @@ fn spawn_followup_classifier(
                 // comment's thread/latest run directly — no extra column
                 // needed here (design §"Bridging a bucket-2 answer into a
                 // revision").
-                if let Err(err) = work_db.transition_comment_awaiting_followup_to_active(&comment.id) {
-                    tracing::warn!(
-                        comment_id = %comment.id,
-                        err = %err,
-                        "follow-up classifier: failed to bridge 'awaiting_followup' into 'active'",
-                    );
-                    return;
-                }
+                let bridged = match work_db.transition_comment_awaiting_followup_to_active(&comment.id) {
+                    Ok(bridged) => bridged,
+                    Err(err) => {
+                        tracing::warn!(
+                            comment_id = %comment.id,
+                            err = %err,
+                            "follow-up classifier: failed to bridge 'awaiting_followup' into 'active'",
+                        );
+                        return;
+                    }
+                };
                 publish_comment_invalidation(
                     &server_state,
                     &session_id,
@@ -881,6 +901,15 @@ fn spawn_followup_classifier(
                     &comment.artifact_kind,
                     &comment.artifact_id,
                     "comment_followup_bridged",
+                )
+                .await;
+                revision_dispatch::dispatch_auto_comment_revision(
+                    &server_state,
+                    &work_db,
+                    &session_id,
+                    &request_id,
+                    &bridged,
+                    boss_protocol::LAST_STATUS_ACTOR_ENGINE,
                 )
                 .await;
             }
@@ -1026,16 +1055,21 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::Commen
         artifact_id,
     } = req;
     match work_db.comments_banner_state(&artifact_kind, &artifact_id) {
-        Ok(state) => send_response_with_revision(
-            &sink,
-            &request_id,
-            server_state.current_work_revision(),
-            FrontendEvent::CommentsBannerState {
-                artifact_kind,
-                artifact_id,
-                state,
-            },
-        ),
+        Ok(mut state) => {
+            state.auto_revise_enabled = server_state
+                .feature_flags
+                .is_enabled(&crate::flags::AUTO_COMMENT_REVISION);
+            send_response_with_revision(
+                &sink,
+                &request_id,
+                server_state.current_work_revision(),
+                FrontendEvent::CommentsBannerState {
+                    artifact_kind,
+                    artifact_id,
+                    state,
+                },
+            );
+        }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }
@@ -1079,90 +1113,6 @@ pub(super) async fn handle_comments_resolve(ctx: Dispatch, req: rpc::CommentsRes
                     comments,
                 },
             ),
-            Err(err) => send_work_error(&sink, &request_id, &err),
-        }
-    }
-}
-
-/// Batch-address every unaddressed `revision` comment on a
-/// design/investigation-owned `pr_doc` artifact or a `pr_review_guide`
-/// series: creates a revision (open PR) or, for documents only, a chore
-/// (merged/closed/no-PR) — the `[Revise]` / **Revise PR** banner action.
-/// App-or-Boss tier — replaces the retired magic-wand dispatch path.
-/// Design: `tools/boss/docs/designs/comment-triggered-document-revisions.md`
-/// §"Buckets 1 & 3" and `automatic-pr-review-guides.md`
-/// §"Comments target the implementation".
-pub(super) async fn handle_comments_revise_doc(ctx: Dispatch, req: rpc::CommentsReviseDoc) {
-    let Dispatch {
-        server_state,
-        work_db,
-        sink,
-        session_id,
-        request_id,
-        peer_pid,
-        ..
-    } = ctx;
-    let rpc::CommentsReviseDoc { input } = req;
-    {
-        if !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
-            tracing::warn!(
-                peer_pid = ?peer_pid,
-                artifact_id = %input.artifact_id,
-                "comments_revise_doc rejected: caller not in app/Boss subtree",
-            );
-            send_response(
-                &sink,
-                &request_id,
-                FrontendEvent::Error {
-                    message: "comments_revise_doc requires app or Boss authority".to_owned(),
-                },
-            );
-            return;
-        }
-
-        let artifact_kind = input.artifact_kind.clone();
-        let artifact_id = input.artifact_id.clone();
-        let actor = super::process_signals::resolve_status_actor(&server_state, peer_pid);
-        match work_db.revise_doc_as_actor(input, server_state.pr_state_checker.as_ref(), actor) {
-            Ok(outcome) => {
-                let revision = if let ReviseDocOutcome::Created { ref task_id, .. } = outcome {
-                    let product_id = work_db
-                        .get_work_item(task_id)
-                        .ok()
-                        .map(|item| item.product_id().to_string());
-                    let work_revision = publish_work_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        product_id
-                            .as_deref()
-                            .map(|id| vec![work_product_topic(id)])
-                            .unwrap_or_default(),
-                        "doc_comment_revise_created",
-                        product_id.clone(),
-                        vec![task_id.clone()],
-                    )
-                    .await;
-                    let comment_revision = publish_comment_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        &artifact_kind,
-                        &artifact_id,
-                        "comment_revise_doc",
-                    )
-                    .await;
-                    comment_revision.max(work_revision)
-                } else {
-                    server_state.current_work_revision()
-                };
-                send_response_with_revision(
-                    &sink,
-                    &request_id,
-                    revision,
-                    FrontendEvent::CommentsReviseDocResult { outcome },
-                );
-            }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
     }
@@ -1287,6 +1237,7 @@ pub(super) async fn handle_comments_set_intent(ctx: Dispatch, req: rpc::Comments
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let rpc::CommentsSetIntent { comment_id, intent } = req;
@@ -1340,7 +1291,8 @@ pub(super) async fn handle_comments_set_intent(ctx: Dispatch, req: rpc::Comments
         }
     };
 
-    rehome_reclassified_comment(&server_state, &work_db, &session_id, &request_id, &overridden).await;
+    let actor = super::process_signals::resolve_status_actor(&server_state, peer_pid);
+    rehome_reclassified_comment(&server_state, &work_db, &session_id, &request_id, &overridden, actor).await;
 
     // Re-read: the routing side effects above may have moved `status` again
     // (a `question` override spawns the answer agent → `answering`), and the
@@ -1389,8 +1341,8 @@ fn refuse_comment_reclassification(comment: &WorkComment, intent: &str) -> Optio
         }),
         COMMENT_STATUS_RESOLVED => Some("This comment is resolved. Reopen it before changing its kind.".to_owned()),
         COMMENT_STATUS_DISMISSED => Some("This comment was dismissed; its kind can no longer be changed.".to_owned()),
-        COMMENT_STATUS_ORPHANED => Some(
-            "This comment's anchor was lost in the current document. It can't be routed until it re-anchors."
+        COMMENT_STATUS_ORPHANED if intent == INTENT_QUESTION => Some(
+            "This comment's anchor was lost in the current document. A question can't be answered until it re-anchors."
                 .to_owned(),
         ),
         _ => None,
@@ -1398,16 +1350,17 @@ fn refuse_comment_reclassification(comment: &WorkComment, intent: &str) -> Optio
 }
 
 /// Run the routing side effects for a manual reclassification that don't have
-/// to precede the override write. `status_before` is the comment's status
-/// prior to [`WorkDb::override_comment_intent`]'s write; `comment` is the row
-/// as that write left it. The `answering`-run stand-down runs earlier, in
-/// `handle_comments_set_intent`, before the override write itself.
+/// to precede the override write. `comment` is the row as
+/// [`WorkDb::override_comment_intent`]'s write left it. The `answering`-run
+/// stand-down runs earlier, in `handle_comments_set_intent`, before the
+/// override write itself.
 async fn rehome_reclassified_comment(
     server_state: &Arc<ServerState>,
     work_db: &Arc<WorkDb>,
     session_id: &str,
     request_id: &str,
     comment: &WorkComment,
+    actor: &str,
 ) {
     match comment.intent.as_deref() {
         // The `active` guard is load-bearing: `transition_comment_to_answering`
@@ -1416,6 +1369,17 @@ async fn rehome_reclassified_comment(
         // claimed `in_revision`) must not start a second run.
         Some(INTENT_QUESTION) if comment.status == COMMENT_STATUS_ACTIVE => {
             spawn_answer_agent(server_state, work_db, session_id, request_id, comment).await;
+        }
+        Some(INTENT_REVISION) if matches!(comment.status.as_str(), COMMENT_STATUS_ACTIVE | COMMENT_STATUS_ORPHANED) => {
+            revision_dispatch::dispatch_auto_comment_revision(
+                server_state,
+                work_db,
+                session_id,
+                request_id,
+                comment,
+                actor,
+            )
+            .await;
         }
         _ => {}
     }
@@ -1628,10 +1592,12 @@ pub(super) async fn handle_comments_post_answer(ctx: Dispatch, req: rpc::Comment
 }
 
 mod proposed_edit;
+mod revision_dispatch;
 
 #[cfg(test)]
 mod proposed_edit_tests;
 pub(super) use proposed_edit::{handle_comments_approve_edit, handle_comments_dismiss_edit};
+pub(super) use revision_dispatch::handle_comments_revise_doc;
 
 pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: rpc::CommentsUpdateAnchor) {
     let Dispatch {
@@ -1668,6 +1634,7 @@ pub(super) async fn handle_comments_update_anchor(ctx: Dispatch, req: rpc::Comme
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use boss_protocol::{ANSWER_AGENT_RUN_STATUS_SUPERSEDED, COMMENT_STATUS_IN_REVISION, THREAD_ENTRY_KIND_ANSWER};
     use boss_work_db::WorkDbTestCreators;
 
@@ -2353,7 +2320,8 @@ mod tests {
         let (comment_id, _) = seed_answering_comment(&work_db);
         set_intent(&server_state, &work_db, &sink, &comment_id, INTENT_REVISION).await;
         let comment = work_db.get_comment(&comment_id).unwrap().unwrap();
-        assert_eq!(comment.status, COMMENT_STATUS_ACTIVE);
+        assert_eq!(comment.status, COMMENT_STATUS_IN_REVISION);
+        assert!(comment.revise_task_id.is_some());
         assert_eq!(comment.intent.as_deref(), Some(INTENT_REVISION));
         assert_eq!(
             work_db
@@ -2393,17 +2361,18 @@ mod tests {
         set_intent(&server_state, &work_db, &sink, &comment_id, INTENT_REVISION).await;
 
         // 1. The comment re-homes IMMEDIATELY — not deferred to the run's
-        //    termination, which is the operator-visible bug.
+        //    termination — and creates its document revision right away.
         let comment = work_db.get_comment(&comment_id).unwrap().unwrap();
-        assert_eq!(comment.status, COMMENT_STATUS_ACTIVE);
+        assert_eq!(comment.status, COMMENT_STATUS_IN_REVISION);
+        assert!(comment.revise_task_id.is_some());
         assert_eq!(comment.intent.as_deref(), Some(INTENT_REVISION));
 
-        // 2. It counts as unresolved and is a `[Revise]` candidate right now.
+        // 2. The banner reflects the newly created revision right now.
         assert_eq!(
             work_db
                 .comments_banner_state("pr_doc", &artifact_id)
                 .unwrap()
-                .unresolved_count,
+                .in_revision_count,
             1,
         );
 
@@ -2587,7 +2556,10 @@ mod tests {
             envelope.payload,
         );
         let comment = work_db.get_comment(&comment_id).unwrap().unwrap();
-        assert_eq!(comment.status, COMMENT_STATUS_ACTIVE, "the reply must not drag it back");
+        assert_eq!(
+            comment.status, COMMENT_STATUS_IN_REVISION,
+            "the reply must not drag it back"
+        );
         assert!(
             work_db
                 .list_comment_thread_entries(&comment_id)

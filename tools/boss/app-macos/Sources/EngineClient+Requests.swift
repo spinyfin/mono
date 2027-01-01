@@ -1527,15 +1527,20 @@ extension EngineClient {
         sendLine(["type": "comments_dismiss_edit", "entry_id": entryID])
     }
 
-    /// The `[Revise]`-banner action: batch-address every unaddressed
-    /// `revision` comment on the artifact. Engine replies
-    /// `comments_revise_doc_result`.
-    func sendCommentsReviseDoc(artifactKind: String, artifactId: String) {
-        sendLine([
+    /// The `[Revise]`-banner or per-comment Retry action: address unaddressed
+    /// `revision` comments (or `commentIds` when specified) on the artifact.
+    /// Engine replies `comments_revise_doc_result`.
+    @discardableResult
+    func sendCommentsReviseDoc(artifactKind: String, artifactId: String, commentIds: [String]? = nil) -> String? {
+        var payload: [String: Any] = [
             "type": "comments_revise_doc",
             "artifact_kind": artifactKind,
             "artifact_id": artifactId,
-        ])
+        ]
+        if let commentIds {
+            payload["comment_ids"] = commentIds
+        }
+        return sendLine(payload)
     }
 
     /// Resolve a project's design-doc pointer. Engine replies with

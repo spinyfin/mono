@@ -477,6 +477,12 @@ fn print_comment_detail(c: &WorkComment) {
     if let Some(revise_task_id) = &c.revise_task_id {
         println!("  revise_task_id:  {revise_task_id}");
     }
+    if c.revise_needs_attention {
+        println!("  needs_attention: true");
+    }
+    if let Some(revise_error) = &c.revise_error {
+        println!("  revise_error:    {revise_error}");
+    }
 }
 
 fn answer_agent_workspace(db: &boss_engine::work::WorkDb, run: &AnswerAgentRun) -> Option<String> {

@@ -2418,10 +2418,10 @@ final class EngineClient: @unchecked Sendable {
             guard let outcomePayload = payload["outcome"] as? [String: Any],
                   let outcome = decodeWire(ReviseDocOutcome.self, from: outcomePayload)
             else {
-                emit(.error(message: "received invalid comments_revise_doc_result payload"))
+                emit(.error(message: "received invalid comments_revise_doc_result payload", requestId: envelopeRequestId))
                 break
             }
-            emit(.commentsReviseDocResult(outcome: outcome))
+            emit(.commentsReviseDocResult(outcome: outcome, requestId: envelopeRequestId))
         case "coordinator_chat_result":
             guard let outcomePayload = payload["outcome"] as? [String: Any],
                   let outcome = parseCoordinatorChatOutcome(outcomePayload)

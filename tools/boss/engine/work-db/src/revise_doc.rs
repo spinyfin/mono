@@ -46,12 +46,15 @@ impl WorkDb {
             return self.revise_guide_pr(input, pr_checker, actor);
         }
         let Some(owner) = self.resolve_doc_owner(&input.artifact_kind, &input.artifact_id)? else {
-            return Ok(ReviseDocOutcome::NotApplicable {
-                reason: format!(
+            let reason = if input.artifact_kind == "work_item" {
+                "Revisions are not available for task description comments. You can dismiss this comment.".to_owned()
+            } else {
+                format!(
                     "{}:{} is not a design/investigation-owned document",
                     input.artifact_kind, input.artifact_id
-                ),
-            });
+                )
+            };
+            return Ok(ReviseDocOutcome::NotApplicable { reason });
         };
 
         let conn = self.connect()?;
@@ -207,13 +210,15 @@ impl WorkDb {
         )
     }
 
-    /// The guarded batch UPDATE: claim exactly the still-`active`,
-    /// still-revisable comments among `candidates` for `task_id`. Design
-    /// §"Concurrency/idempotency" — "a racing second call finds nothing
-    /// left and returns `AlreadyInFlight{task_id}`".
+    /// The guarded batch UPDATE: claim exactly the still-revisable comments
+    /// among `candidates` for `task_id`. Design §"Concurrency/idempotency" —
+    /// "a racing second call finds nothing left and returns `AlreadyInFlight{task_id}`".
     fn claim_revisable_comments(&self, candidates: &[WorkComment], task_id: &str) -> Result<ClaimOutcome> {
-        let conn = self.connect()?;
-        claim_revisable_comments_in_tx(&conn, candidates, task_id)
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = claim_revisable_comments_in_tx(&tx, candidates, task_id)?;
+        tx.commit()?;
+        Ok(outcome)
     }
 }
 
@@ -223,6 +228,9 @@ pub(super) fn claim_revisable_comments_in_tx(
     candidates: &[WorkComment],
     task_id: &str,
 ) -> Result<ClaimOutcome> {
+    if candidates.is_empty() {
+        return Ok(ClaimOutcome::NoneLeft);
+    }
     let now = now_string();
     let candidate_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
     let placeholders = std::iter::repeat_n("?", candidate_ids.len())
@@ -233,7 +241,8 @@ pub(super) fn claim_revisable_comments_in_tx(
     let update_sql = format!(
         "UPDATE work_comments
          SET status = '{COMMENT_STATUS_IN_REVISION}', revise_task_id = ?, status_actor = 'engine',
-             updated_at = ?, reopened_at = NULL
+             updated_at = ?, reopened_at = NULL,
+             revise_failed_at = NULL, revise_error = NULL, revise_needs_attention = 0
          WHERE id IN ({placeholders}) AND {revisable}"
     );
     let mut update_params: Vec<&dyn rusqlite::ToSql> = vec![&task_id, &now];
@@ -271,6 +280,11 @@ pub(super) fn claim_revisable_comments_in_tx(
     select_params.push(&task_id);
     let mut stmt = conn.prepare(&select_sql)?;
     let addressed: Vec<String> = collect_rows(stmt.query_map(select_params.as_slice(), |row| row.get(0))?)?;
+    comments::reconcile_comment_revision_attention_for_artifact_on(
+        conn,
+        &candidates[0].artifact_kind,
+        &candidates[0].artifact_id,
+    )?;
     Ok(ClaimOutcome::Claimed(addressed))
 }
 
@@ -305,8 +319,21 @@ fn compose_doc_comment_directive(conn: &Connection, artifact_id: &str, comments:
 /// connection so guide revisions can compose inside their claim transaction
 /// without attempting to acquire the single pooled connection again.
 pub fn push_comment_directive_block(conn: &Connection, out: &mut String, comment: &WorkComment) {
-    out.push_str("Quoted section:\n> ");
+    let anchor_lost = comment.status == COMMENT_STATUS_ORPHANED
+        || comment.last_resolved_with.as_deref() == Some(RESOLVED_WITH_ORPHAN);
+    if anchor_lost {
+        out.push_str("Originally selected text (exact place could not be found in the current document):\n> ");
+    } else {
+        out.push_str("Quoted section:\n> ");
+    }
     out.push_str(&comment.anchor.exact);
+    if anchor_lost {
+        out.push_str(
+            "\n\nNote: This comment's anchor was lost — the exact place of the originally selected text \
+             could not be found in the current document. Use the original quote and comment below to locate \
+             the relevant section and apply the requested change.",
+        );
+    }
     out.push_str("\n\nComment:\n> ");
     out.push_str(&comment.body);
     out.push('\n');
@@ -1441,13 +1468,13 @@ pub(crate) mod tests {
 
         let addressable = make_comment(&db, &artifact_id, "alpha");
         db.set_comment_intent(&addressable.id, "revision", 0.9).unwrap();
-        // Badged `revision` in the sidebar, but its anchor is gone — so
-        // the batch cannot address it. An orphaned comment is still badged
-        // `revision` in the sidebar, so dropping it silently is
-        // indistinguishable from addressing it.
-        let orphaned = make_comment(&db, &artifact_id, "beta");
-        db.set_comment_intent(&orphaned.id, "revision", 0.9).unwrap();
-        db.set_comment_status(&orphaned.id, "orphaned", Some("engine")).unwrap();
+        // Badged `revision` in the sidebar, but still `answering` from an
+        // in-flight run after a mid-flight label write — so the batch cannot
+        // claim it yet and must report it in `excluded_comment_ids`.
+        let answering = make_comment(&db, &artifact_id, "beta");
+        db.set_comment_intent(&answering.id, "question", 0.9).unwrap();
+        db.transition_comment_to_answering(&answering.id).unwrap();
+        db.reclassify_comment_intent(&answering.id, "revision", 0.9).unwrap();
 
         let outcome = db
             .revise_doc(
@@ -1469,8 +1496,100 @@ pub(crate) mod tests {
         assert_eq!(addressed_comment_ids, vec![addressable.id]);
         assert_eq!(
             excluded_comment_ids,
-            vec![orphaned.id],
-            "a comment the operator sees badged revisable must be reported when it's dropped",
+            vec![answering.id],
+            "a comment badged revisable whose status disqualifies it must be reported when dropped",
+        );
+    }
+
+    #[test]
+    fn orphaned_comment_whose_text_was_removed_still_creates_revision_with_original_quote_and_note() {
+        let db = mem_db();
+        let artifact_id = seed_open_pr_design_artifact(&db);
+
+        let removed_quote = "ship local Unix-socket daemon placement first";
+        let comment = db
+            .create_comment(CreateCommentInput {
+                artifact_kind: "pr_doc".to_owned(),
+                artifact_id: artifact_id.clone(),
+                doc_version: "v0".to_owned(),
+                anchor: CommentAnchor {
+                    exact: removed_quote.to_owned(),
+                    prefix: "Decision S2 (".to_owned(),
+                    suffix: ", proven alongside remote spoke execution)".to_owned(),
+                },
+                body: "Split local socket lifecycle from remote spoke transport.".to_owned(),
+                author: "user:reviewer".to_owned(),
+                plain_text_projection_version: 1,
+            })
+            .unwrap();
+        db.set_comment_intent(&comment.id, "revision", 0.85).unwrap();
+
+        // The quoted sentence is removed from the document before revision
+        // creation runs, flipping the comment to `orphaned`.
+        let resolved = db
+            .resolve_comments(
+                "pr_doc",
+                &artifact_id,
+                "Completely rewritten rollout section without the earlier sentence.",
+                1,
+                &boss_comment_anchor::CommentFuzzyConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(resolved[0].resolution.kind, "orphan");
+        assert_eq!(db.get_comment(&comment.id).unwrap().unwrap().status, "orphaned");
+
+        // Banner still counts the orphaned revision comment as unresolved.
+        let banner = db.comments_banner_state("pr_doc", &artifact_id).unwrap();
+        assert!(banner.revisable);
+        assert_eq!(banner.unresolved_count, 1);
+
+        let outcome = db
+            .revise_doc(
+                ReviseDocInput::builder()
+                    .artifact_kind("pr_doc")
+                    .artifact_id(artifact_id)
+                    .comment_ids(vec![comment.id.clone()])
+                    .build(),
+                &open_checker(),
+            )
+            .unwrap();
+        let ReviseDocOutcome::Created {
+            task_id,
+            addressed_comment_ids,
+            excluded_comment_ids,
+            ..
+        } = outcome
+        else {
+            panic!("expected Created for orphaned comment, got {outcome:?}");
+        };
+        assert_eq!(addressed_comment_ids, vec![comment.id.clone()]);
+        assert!(excluded_comment_ids.is_empty());
+
+        let claimed = db.get_comment(&comment.id).unwrap().unwrap();
+        assert_eq!(claimed.status, "in_revision");
+        assert_eq!(claimed.last_resolved_with.as_deref(), Some("orphan"));
+        assert_eq!(claimed.revise_task_id.as_deref(), Some(task_id.as_str()));
+
+        let task = match db.get_work_item(&task_id).unwrap() {
+            WorkItem::Task(t) | WorkItem::Chore(t) => t,
+            other => panic!("expected task/chore, got {other:?}"),
+        };
+        assert!(
+            task.description.contains(removed_quote),
+            "directive must carry the originally selected quote: {}",
+            task.description
+        );
+        assert!(
+            task.description
+                .contains("Split local socket lifecycle from remote spoke transport."),
+            "directive must carry the comment body: {}",
+            task.description
+        );
+        assert!(
+            task.description
+                .contains("exact place could not be found in the current document"),
+            "directive must explain that the exact place could not be found: {}",
+            task.description
         );
     }
 
