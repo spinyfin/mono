@@ -75,20 +75,6 @@ pub(crate) fn file_candidate_in_tx(
         return Ok(());
     }
     let parts = candidate_parts(tx, &candidate)?;
-    let mut requires_split = false;
-    for part in &parts {
-        if !part.fits_one_pr && part_duplicate(tx, &candidate, part)?.is_none() {
-            requires_split = true;
-            break;
-        }
-    }
-    if requires_split && awaiting_split(tx, candidate_id)? {
-        tx.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?1, ?2)",
-            params![approval_key(candidate_id), actor],
-        )?;
-        return Ok(());
-    }
     let original_placement = placement_for_candidate_in_tx(tx, &candidate, Default::default())?;
     let mut predecessors = Vec::new();
     let mut filed: Option<Task> = None;
@@ -187,9 +173,8 @@ pub(crate) fn file_candidate_in_tx(
     Ok(())
 }
 
-/// Apply persisted owner approvals only after the coordinator verdict has committed.
-/// Review itself remains unable to create work. Each approval and its tasks are
-/// consumed atomically; the merge check also calls this to recover a restart.
+/// Recover approvals persisted by older versions. New answers file immediately.
+/// One unavailable product or failed filing must not roll back unrelated work.
 pub(crate) fn file_ready_in_tx(conn: &Connection, pending: &mut PendingEvents) -> Result<()> {
     if !crate::left_out_work::enabled(conn)? {
         return Ok(());
@@ -200,31 +185,59 @@ pub(crate) fn file_ready_in_tx(conn: &Connection, pending: &mut PendingEvents) -
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (key, actor) in approvals {
         let id = key.trim_start_matches(APPROVAL_PREFIX);
-        let Some(candidate) = get_candidate_in_tx(conn, id)? else {
-            cancel_approval(conn, id)?;
-            continue;
-        };
-        if !matches!(candidate.state.as_str(), "unreviewed" | "kept")
-            || candidate.closure_reason.is_some()
-            || candidate.accepted_task_id.is_some()
-        {
-            cancel_approval(conn, id)?;
-            continue;
+        conn.execute_batch("SAVEPOINT legacy_filing_approval")?;
+        let mut approval_events = PendingEvents::new();
+        match apply_legacy_approval(conn, &mut approval_events, id, &actor) {
+            Ok(()) => {
+                conn.execute_batch("RELEASE legacy_filing_approval")?;
+                pending.append(approval_events);
+            }
+            Err(error) => {
+                conn.execute_batch("ROLLBACK TO legacy_filing_approval; RELEASE legacy_filing_approval")?;
+                tracing::warn!(
+                    candidate_id = id,
+                    ?error,
+                    "could not apply stored filing approval; keeping it for retry"
+                );
+            }
         }
-        let ready = candidate.state == "kept" || (candidate.state == "unreviewed" && !awaiting_split(conn, id)?);
-        if !ready {
-            continue;
-        }
-        if !matches!(
-            crate::left_out_work::stored_outcome(conn, id)?,
-            Some(boss_protocol::ProposedOutcome::File { .. })
-        ) {
-            cancel_approval(conn, id)?;
-            continue;
-        }
-        file_candidate_in_tx(pending, conn, id, &actor)?;
-        cancel_approval(conn, id)?;
     }
+    Ok(())
+}
+
+fn apply_legacy_approval(conn: &Connection, pending: &mut PendingEvents, id: &str, actor: &str) -> Result<()> {
+    let Some(candidate) = get_candidate_in_tx(conn, id)? else {
+        cancel_approval(conn, id)?;
+        return Ok(());
+    };
+    if !matches!(candidate.state.as_str(), "unreviewed" | "kept")
+        || candidate.closure_reason.is_some()
+        || candidate.accepted_task_id.is_some()
+    {
+        cancel_approval(conn, id)?;
+        return Ok(());
+    }
+    let active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM products WHERE id = ?1 AND status = 'active')",
+        [&candidate.product_id],
+        |row| row.get(0),
+    )?;
+    if !active {
+        return Ok(());
+    }
+    let ready = candidate.state == "kept" || (candidate.state == "unreviewed" && !awaiting_split(conn, id)?);
+    if !ready {
+        return Ok(());
+    }
+    if !matches!(
+        crate::left_out_work::stored_outcome(conn, id)?,
+        Some(boss_protocol::ProposedOutcome::File { .. })
+    ) {
+        cancel_approval(conn, id)?;
+        return Ok(());
+    }
+    file_candidate_in_tx(pending, conn, id, actor)?;
+    cancel_approval(conn, id)?;
     Ok(())
 }
 

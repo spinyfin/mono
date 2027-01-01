@@ -1535,19 +1535,6 @@ fn split_parts_skip_only_covered_work_and_keep_the_covering_predecessor() {
         .unwrap()
         .remove(0)
         .question;
-    let mut before_wire = serde_json::to_value(&question).unwrap();
-    let before_item = before_wire["answer_type"]["items"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|item| item["id"] == fixture.split)
-        .unwrap();
-    before_item["scope_deferral"]["choice_effects"][0] = "Files 2 follow-ups now: \"Move the report readers\", then \"Move the export readers\". The first waits for this PR to merge; each later one waits for the one before it.".into();
-    println!("CAPTURE covered-part-before {}", before_wire);
-    println!(
-        "CAPTURE covered-part-after {}",
-        serde_json::to_string(&question).unwrap()
-    );
     let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
         panic!("expected choices");
     };
@@ -1663,7 +1650,7 @@ fn dropping_shared_work_records_a_final_decision_for_every_origin() {
 }
 
 #[test]
-fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
+fn oversized_work_immediately_becomes_a_design_seed_even_with_pending_review() {
     for review_available in [true, false] {
         let fixture = leftovers();
         // Delivery retires the run's queued reviews. Raise this review after
@@ -1703,24 +1690,19 @@ fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
             .unwrap()
             .remove(0)
             .question;
-        let mut before_wire = serde_json::to_value(&question).unwrap();
-        let item = before_wire["answer_type"]["items"]
-            .as_array_mut()
+        let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+            panic!("expected per-item choices");
+        };
+        let effect = &items
+            .iter()
+            .find(|item| item.id == fixture.split)
             .unwrap()
-            .iter_mut()
-            .find(|item| item["id"] == fixture.split)
-            .unwrap();
-        item["scope_deferral"]["choice_effects"][0] = "Files \"Move all remaining readers\" now. It waits for this PR to merge, then starts on its own. It may need more than one PR.".into();
-        println!(
-            "CAPTURE oversized-{}-before {}",
-            if review_available { "queued" } else { "unavailable" },
-            before_wire
-        );
-        println!(
-            "CAPTURE oversized-{}-after {}",
-            if review_available { "queued" } else { "unavailable" },
-            serde_json::to_string(&question).unwrap()
-        );
+            .scope_deferral
+            .as_ref()
+            .unwrap()
+            .choice_effects[0];
+        assert!(effect.contains("now"));
+        assert!(effect.contains("project design seeds"));
         let answer = per_item(&[
             (&fixture.split, LEFT_OUT_FILE),
             (&fixture.dropped, LEFT_OUT_DROP),
@@ -1732,28 +1714,12 @@ fn oversized_work_waits_for_review_or_becomes_a_design_seed() {
             .answer_operator_question_with(&question.id, answer, &open)
             .unwrap();
         let tasks = created_via(&fixture.db, "candidate:%");
-        if review_available {
-            assert!(tasks.is_empty(), "filing must wait for the queued split");
-            let state = fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap();
-            assert_eq!(state, LeftOutMergeState::AwaitingSplit);
-            let message = state.refusal_message().unwrap();
-            assert!(
-                message.contains("waiting to be split"),
-                "expected waiting-to-split message, got: {message}"
-            );
-            assert_eq!(
-                fixture.db.list_operator_questions(&fixture.origin).unwrap().len(),
-                1,
-                "do not ask again while the approved split is pending"
-            );
-            assert!(crate::left_out_filing::awaiting_split(&fixture.db.connect().unwrap(), &fixture.split).unwrap());
-        } else {
-            assert_eq!(tasks.len(), 1);
-            assert_eq!(tasks[0].kind, TaskKind::Design);
-            assert_eq!(tasks[0].status, TaskStatus::Blocked);
-            assert!(tasks[0].autostart);
-            assert!(blockers(&fixture.db, &tasks[0].id).contains(&fixture.origin));
-        }
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].kind, TaskKind::Design);
+        assert_eq!(tasks[0].status, TaskStatus::Blocked);
+        assert!(tasks[0].autostart);
+        assert!(blockers(&fixture.db, &tasks[0].id).contains(&fixture.origin));
+        assert!(!crate::left_out_filing::has_approval(&fixture.db.connect().unwrap(), &fixture.split).unwrap());
     }
 }
 
@@ -1873,27 +1839,12 @@ fn coordinator_cannot_drop_or_raise_work_after_owner_approved_filing() {
         .unwrap()
         .is_some()
     );
-    drop(conn);
-    assert_eq!(
-        fixture.db.check_left_out_work_before_merge(&fixture.origin).unwrap(),
-        LeftOutMergeState::NeedsDecision
-    );
-    let question = fixture
-        .db
-        .list_operator_questions(&fixture.origin)
-        .unwrap()
-        .remove(0)
-        .question;
-    let answer = per_item(&[
-        (&fixture.split, LEFT_OUT_FILE),
-        (&fixture.dropped, LEFT_OUT_DROP),
-        (&fixture.plain, LEFT_OUT_DROP),
-    ]);
-    let open = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
-    fixture
-        .db
-        .answer_operator_question_with(&question.id, answer, &open)
-        .unwrap();
+    // Recover an approval persisted by a version that waited for review.
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&fixture.split)],
+    )
+    .unwrap();
     let conn = fixture.db.connect().unwrap();
     assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
 
@@ -1965,4 +1916,100 @@ fn coordinator_cannot_drop_or_raise_work_after_owner_approved_filing() {
         Some(split_parts)
     );
     assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
+}
+
+#[test]
+fn paused_product_approval_does_not_block_unrelated_delivery_or_merge() {
+    let fixture = leftovers();
+    let conn = fixture.db.connect().unwrap();
+    conn.execute(
+        "UPDATE candidate_tasks SET state = 'kept' WHERE id = ?1",
+        [&fixture.split],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&fixture.split)],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE products SET status = 'paused' WHERE id = (SELECT product_id FROM tasks WHERE id = ?1)",
+        [&fixture.origin],
+    )
+    .unwrap();
+    drop(conn);
+    let product = crate::test_support::create_product(&fixture.db);
+    let other = crate::test_support::create_active_chore(&fixture.db, &product, "Unrelated delivery");
+    let execution = crate::test_support::create_execution_started_now(&fixture.db, &other);
+    fixture
+        .db
+        .record_worker_pr_completion(
+            &execution,
+            LEFT_OUT_PR,
+            None,
+            None,
+            WorkerPrCompletionTarget::InReview,
+            None,
+        )
+        .unwrap();
+    let observed = fixture.db.observe_chore_pr_merged(&other, LEFT_OUT_PR).unwrap();
+    assert!(observed.completed_task.is_some());
+    let conn = fixture.db.connect().unwrap();
+    assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
+    assert!(created_via(&fixture.db, "candidate:%").is_empty());
+}
+
+#[test]
+fn failed_legacy_approval_rolls_back_its_tasks_and_keeps_other_approvals() {
+    let fixture = leftovers();
+    let conn = fixture.db.connect().unwrap();
+    for id in [&fixture.split, &fixture.plain] {
+        conn.execute("UPDATE candidate_tasks SET state = 'kept' WHERE id = ?1", [id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+            [crate::left_out_filing::approval_key(id)],
+        )
+        .unwrap();
+    }
+    crate::left_out_work::store_outcome(
+        &conn,
+        &fixture.plain,
+        &ProposedOutcome::File {
+            parts: vec![FollowupPart {
+                title: "Cover the empty case".into(),
+                brief: "Test an empty report".into(),
+                fits_one_pr: true,
+            }],
+        },
+    )
+    .unwrap();
+    // Fail the second insert after the first part has been staged.
+    conn.execute_batch("CREATE TEMP TRIGGER reject_export BEFORE INSERT ON tasks WHEN NEW.name = 'Move the export readers' BEGIN SELECT RAISE(ABORT, 'injected filing failure'); END;").unwrap();
+    crate::left_out_filing::cancel_approval(&conn, &fixture.plain).unwrap();
+    let mut failed_events = PendingEvents::new();
+    crate::left_out_filing::file_ready_in_tx(&conn, &mut failed_events).unwrap();
+    assert!(failed_events.is_empty(), "rolled-back tasks must publish no events");
+    assert!(created_via(&fixture.db, "candidate:%").is_empty());
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&fixture.plain)],
+    )
+    .unwrap();
+    let mut pending = PendingEvents::new();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    crate::left_out_filing::file_ready_in_tx(&conn, &mut pending).unwrap();
+    conn.execute_batch("COMMIT").unwrap();
+    assert!(crate::left_out_filing::has_approval(&conn, &fixture.split).unwrap());
+    assert!(!crate::left_out_filing::has_approval(&conn, &fixture.plain).unwrap());
+    let tasks = created_via(&fixture.db, "candidate:%");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].name, "Cover the empty case");
+    assert!(
+        crate::candidate_tasks::get_candidate_in_tx(&conn, &fixture.split)
+            .unwrap()
+            .unwrap()
+            .accepted_task_id
+            .is_none()
+    );
 }

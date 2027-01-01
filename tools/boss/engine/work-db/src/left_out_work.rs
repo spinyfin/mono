@@ -1071,13 +1071,6 @@ fn file_effect(
         }
     };
     if parts.iter().any(|part| !part.fits_one_pr) {
-        let mut pending_split = false;
-        for candidate in &backing.open {
-            pending_split |= crate::left_out_filing::awaiting_split(conn, &candidate.id)?;
-        }
-        if pending_split {
-            return Ok("Approves filing after the pending review splits this work into parts that each fit one PR; no implementation task is filed while the split is pending.".to_owned());
-        }
         effect.push_str(" Oversized parts are filed as project design seeds that must split the work into single-PR tasks before implementation.");
     }
     if !covered.is_empty() {
