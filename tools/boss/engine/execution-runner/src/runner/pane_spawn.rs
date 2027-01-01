@@ -1658,7 +1658,7 @@ impl ExecutionRunner for PaneSpawnRunner {
 
         let recorded_launch_options = boss_protocol::LaunchOptionsSummary {
             lean_environment: false,
-            codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
+            codex_background_terminal_timeout_ms: None,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };
         let experiment_directives = launch_experiment_directives(driver.as_ref(), &applications);

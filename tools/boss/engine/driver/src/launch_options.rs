@@ -2,12 +2,6 @@
 /// launch uses this value. Compact instructions in the worker rules match it.
 pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 
-/// Historical Codex background-terminal timeout, in milliseconds, from the
-/// dropped `blocking_waits` experiment. Stored launch records still carry
-/// [`LaunchOptions::codex_background_terminal_timeout_ms`]; new launches
-/// leave it unset.
-pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
-
 /// Plain launch knobs the runner builds from a launch's experiment arms
 /// and hands to the driver. Drivers never see an experiment key: they
 /// apply these options. Defaults include Claude's unattended-launch protection
@@ -18,11 +12,6 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 pub struct LaunchOptions {
     /// Runtime native admission switches used when spawning or resuming a worker.
     pub boundary_control: Option<crate::BoundaryControlOptions>,
-    /// Codex `background_terminal_max_timeout` in milliseconds: the longest
-    /// an empty `write_stdin` poll may wait for a running command. `None`
-    /// keeps Codex's own default (300000). The native waiting guidance leaves
-    /// the tool arguments to Codex.
-    pub codex_background_terminal_timeout_ms: Option<u64>,
     /// Skip the local pre-push checkleft gate (`ci_as_checkleft` experiment):
     /// omit the PreToolUse checkleft push guard, update the generated agent
     /// rules preamble so it does not require pre-push `checkleft run`, and

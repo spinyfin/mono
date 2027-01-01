@@ -461,7 +461,7 @@ Post-merge review tokens per merged family were about 7% lower in treatment; no 
 
 - **Lane:** none. It no longer occupies `worker_prompt`.
 - **What it is:** longer blocking waits on Codex and background waits on Claude; see [`token-experiments.md`](token-experiments.md#blocking_waits).
-- **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment blocking_waits` still reads the arms recorded while it ran. Stored launch records still carry `codex_background_terminal_timeout_ms` when they recorded it.
+- **Status:** retired. The treated path, the flags and the registry entry are gone. `boss cost experiment blocking_waits` still reads the arms recorded while it ran. Stored launch records still carry `codex_background_terminal_timeout_ms` when they recorded it.
 - **Outcome at the decision** (2026-12-14 ~23:57 CST): 21 treatment / 20 control families; `filed_work` +5.2M tokens per merged family, median time to merge +2h 34m, merge rate −9.5 pp.
 - **Decision:** **Dropped (`off`)**, 2026-12-30, by the repo owner. The trial had been paused on 2026-12-03 without an outcome. Claude traffic was too sparse while Claude was ramped down in the driver split, and the last readout pointed the wrong way. The flags and treated path have since been retired.
 
@@ -619,7 +619,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `ci_as_checkleft`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `ci_fix_detailed_brief`, so it is held while any of them is splitting). The default CI build workflow does not hold the lane.
+- **Lane:** `worker_prompt` (registered after `ci_fix_detailed_brief`, so it is held while that is splitting). The default CI build workflow does not hold the lane.
 - **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
 - **Outcome so far:** none.
@@ -690,7 +690,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `review_fix_evidence_v1`
 
-- **Lane:** `worker_prompt` (priority 190, registered after `blocking_waits`, `ci_fix_detailed_brief`, `ci_as_checkleft` and `containing_project_slim_v2`).
+- **Lane:** `worker_prompt` (priority 190, registered after `ci_fix_detailed_brief`, `ci_as_checkleft` and `containing_project_slim_v2`).
 - **What it is:** injects a SHA-pinned `## Pinned review-fix evidence` packet into pre-merge review-finding revision prompts from local artifacts only (reviewed commit SHA and comparison merge-base, one-line-per-finding anchor index, validated unified diff hunks at the reviewed commit, and recorded CI/check outcomes pinned to that SHA), with explicit stale/unavailable handling and control fallback on missing core provenance. See [`token-experiments.md`](token-experiments.md#review_fix_evidence_v1).
 - **Status:** registered, not started (`off`; ships inert). The repo owner switches `review_fix_evidence_v1` on (with `review_fix_evidence_v1_ab_split` default on and `token_experiments` on) to start the split.
 - **Outcome so far:** none.

@@ -281,7 +281,7 @@ pub fn prompt_cache_ci_wait_secs(requested: u64, retention: Option<Duration>) ->
 /// a driver whose base spawn command bakes in a default flag never ends up
 /// with that default duplicated alongside the worker policy's own value.
 /// Codex's spawn command emits no baked-in `--sandbox` (see
-/// `codex::build_codex_command_with_options`), so today this strip-and-reinsert only
+/// `codex::build_codex_command`), so today this strip-and-reinsert only
 /// matters for a future driver or flag that does bake one in; it is a no-op
 /// otherwise.
 ///
@@ -1823,9 +1823,7 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
 }
 
 mod launch_options;
-pub use launch_options::{
-    CLAUDE_WORKER_AUTO_COMPACT_WINDOW, CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS, LaunchOptions,
-};
+pub use launch_options::{CLAUDE_WORKER_AUTO_COMPACT_WINDOW, LaunchOptions};
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
 /// field is a concept that holds across backends: the resolved model/effort,
@@ -2422,7 +2420,6 @@ pub trait AgentDriver: Send + Sync {
     /// [`Self::agent_rules_preamble`] with the launch knobs the runner
     /// resolved from the arm set. The default ignores `options`, so a driver
     /// whose rules do not depend on a launch knob stays on today's text.
-    /// Codex applies [`LaunchOptions::codex_background_terminal_timeout_ms`].
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
         let _ = options;
         self.agent_rules_preamble(checkleft_pinned)

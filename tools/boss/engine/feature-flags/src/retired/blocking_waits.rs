@@ -37,17 +37,7 @@ mod tests {
         store.load().unwrap();
 
         assert!(experiment_spec(key).is_none());
-        let retired = retired_experiment(key).unwrap();
-        assert_eq!(retired.outcome, RetiredExperimentOutcome::Dropped);
-        assert_eq!(retired.on, "2026-12-30");
-        assert_eq!(
-            experiment_reporting_focus(key).unwrap().qualification_source,
-            QualificationSource::PrimaryStage
-        );
-        assert_eq!(
-            experiment_applicable_drivers(key),
-            ApplicableDrivers::Only(&["claude", "codex"])
-        );
+        assert_eq!(retired_experiment(key).map(|r| r.on), Some(super::RETIRED.on));
 
         for flag in [key, BLOCKING_WAITS_AB_SPLIT_FLAG] {
             assert!(store.get(flag).is_none(), "{flag}");

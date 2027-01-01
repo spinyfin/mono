@@ -61,9 +61,8 @@ fn launch_options_do_not_read_retired_lean_or_autocompact_arms() {
 }
 
 #[test]
-fn dropped_blocking_waits_arms_do_not_set_the_background_terminal_timeout() {
+fn dropped_blocking_waits_arms_do_not_change_launch_options() {
     let empty = worker_launch_options("codex", true, &ExperimentArmSet::new());
-    assert_eq!(empty.codex_background_terminal_timeout_ms, None);
     for arm in [
         ExperimentArm::Treatment,
         ExperimentArm::Control,

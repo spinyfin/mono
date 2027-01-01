@@ -1710,7 +1710,7 @@ async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_rep
 }
 
 #[tokio::test]
-async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experiments() {
+async fn ci_as_checkleft_ships_off_and_holds_a_later_worker_prompt_experiment() {
     use crate::feature_flags::{CONTAINING_PROJECT_SLIM_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
