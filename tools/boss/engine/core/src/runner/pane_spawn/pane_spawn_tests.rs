@@ -1011,12 +1011,11 @@ async fn initial_input_types_a_short_fixed_line_sourcing_the_workspace_script() 
     // construction site.
     assert!(
         script.starts_with(&format!(
-            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; unset {}; export CUBE_FETCH_COALESCING_FLAGS='{}'; {}python3 -I .claude/initial-prompt.py claude",
+            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; unset {}; {}python3 -I .claude/initial-prompt.py claude",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
-            crate::feature_flags::CUBE_FETCH_COALESCING_ENV,
-            workspace.path().join("feature-flags.toml").display(),
+            crate::driver::CUBE_FETCH_COALESCING_ENV,
             boss_engine_worker_bin::environment::shell_environment_clause(
                 &crate::worker_setup::worker_settings_dir()
                     .join("bin")
@@ -1196,12 +1195,11 @@ async fn untagged_row_spawn_matches_engine_default() {
     assert_eq!(
         script,
         format!(
-            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; unset {}; export CUBE_FETCH_COALESCING_FLAGS='{}'; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --settings '{}' --autocompact 200k\n",
+            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; unset {}; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --settings '{}' --autocompact 200k\n",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
-            crate::feature_flags::CUBE_FETCH_COALESCING_ENV,
-            workspace.path().join("feature-flags.toml").display(),
+            crate::driver::CUBE_FETCH_COALESCING_ENV,
             boss_engine_worker_bin::environment::shell_environment_clause(
                 &crate::worker_setup::worker_settings_dir()
                     .join("bin")
@@ -1692,52 +1690,15 @@ async fn spawn_env_carries_sanitized_path_and_engine_keys() {
 }
 
 #[tokio::test]
-async fn spawn_env_sets_checkleft_show_progress_when_flag_enabled_and_omits_when_disabled() {
-    use boss_feature_flags::flags::checkleft_no_progress_ui::{
-        CHECKLEFT_NO_PROGRESS_UI_FLAG, CHECKLEFT_SHOW_PROGRESS_ENV,
-    };
-
-    // A spawner holds the process-wide `HomesPin` for as long as it lives, so
-    // the first one must drop before the second spawn environment is built.
-    {
-        let workspace_on = TempDir::new().unwrap();
-        let spawner_on = run_once(&workspace_on, None).await.unwrap();
-        let env_on = spawner_on.spawn_input().env;
-        assert_eq!(
-            env_on
-                .iter()
-                .find(|EnvVar { key, .. }| key == CHECKLEFT_SHOW_PROGRESS_ENV)
-                .map(|EnvVar { value, .. }| value.as_str()),
-            Some("false"),
-            "default-ON checkleft_no_progress_ui flag must reach local worker spawn env",
-        );
-    }
-
-    let workspace_off = TempDir::new().unwrap();
-    let (spawner_off, weak, cfg, work_db) = spawn_test_env(&workspace_off);
-    let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        workspace_off.path().join("feature-flags.toml"),
-    ));
-    flags.set(CHECKLEFT_NO_PROGRESS_UI_FLAG, false).unwrap();
-    let runner = PaneSpawnRunner::new(cfg, work_db, flags);
-    bind_runner(&runner, weak, &spawner_off);
-    runner
-        .run_execution(
-            "worker-1",
-            &sample_execution(workspace_off.path()),
-            &sample_chore(),
-            workspace_off.path(),
-            Some("change-1"),
-        )
-        .await
-        .unwrap();
-
-    let env_off = spawner_off.spawn_input().env;
-    assert!(
-        !env_off
-            .iter()
-            .any(|EnvVar { key, .. }| key == CHECKLEFT_SHOW_PROGRESS_ENV),
-        "disabling checkleft_no_progress_ui must omit CHECKLEFT_SHOW_PROGRESS from local worker spawn env",
+async fn spawn_env_hides_checkleft_progress() {
+    let workspace = TempDir::new().unwrap();
+    let spawner = run_once(&workspace, None).await.unwrap();
+    let env = spawner.spawn_input().env;
+    assert_eq!(
+        env.iter()
+            .find(|EnvVar { key, .. }| key == crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV)
+            .map(|EnvVar { value, .. }| value.as_str()),
+        Some("false"),
     );
 }
 

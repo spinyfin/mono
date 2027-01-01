@@ -18,14 +18,7 @@ fn independent_fetch_caller() {
     let mut fetch = RealCommandRunner::invocation(Path::new(string("workspace")), string("binary"), &["git", "fetch"]);
     // Configuration is inherited, just as it is in independent Cube processes.
     fetch.env.clear();
-    let enabled = || {
-        if plan["runtime"].as_bool().unwrap_or(false) {
-            crate::app::fetch_coalesce::coalescing_enabled()
-        } else {
-            plan["enabled"].as_bool().unwrap()
-        }
-    };
-    coalesced_fetch_with(enabled(), None, &fetch, None, || {
+    coalesced_fetch_with(plan["enabled"].as_bool().unwrap(), None, &fetch, None, || {
         let result = run_jj_network(&runner, None, &fetch);
         if let Some(marker) = plan["marker"].as_str() {
             std::fs::write(marker, "").unwrap();
@@ -34,9 +27,6 @@ fn independent_fetch_caller() {
         result
     })
     .expect("child fetch");
-    if plan["runtime"].as_bool().unwrap_or(false) {
-        coalesced_fetch_with(enabled(), None, &fetch, None, || run_jj_network(&runner, None, &fetch)).unwrap();
-    }
     let revision = plan["revision"].as_str().unwrap_or("main@origin");
     let head = runner
         .run(&RealCommandRunner::invocation(
@@ -66,10 +56,10 @@ pub(super) fn spawn_fetch(
         .unwrap(),
     )
     .unwrap();
-    spawn_plan(&plan, &store.config, None)
+    spawn_plan(&plan, &store.config)
 }
 
-fn spawn_plan(plan: &Path, config: &Path, flags: Option<&Path>) -> std::process::Child {
+fn spawn_plan(plan: &Path, config: &Path) -> std::process::Child {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -79,9 +69,6 @@ fn spawn_plan(plan: &Path, config: &Path, flags: Option<&Path>) -> std::process:
         ])
         .env("CUBE_FETCH_TEST_PLAN", plan)
         .env("JJ_CONFIG", config);
-    if let Some(flags) = flags {
-        command.env("CUBE_FETCH_COALESCING_FLAGS", flags);
-    }
     command.process_group(0).spawn().unwrap()
 }
 
@@ -145,7 +132,7 @@ fn inherited_configurations_fetch_each_requested_remote() {
         .unwrap(),
     )
     .unwrap();
-    let mut second = spawn_plan(&plan, &config, None);
+    let mut second = spawn_plan(&plan, &config);
     assert!(
         second.wait().unwrap().success(),
         "distinct config must fetch without waiting for origin"
@@ -156,39 +143,6 @@ fn inherited_configurations_fetch_each_requested_remote() {
     assert!(first.wait().unwrap().success());
     assert!(origin.wait().unwrap().success());
     assert_eq!(store.remote_main(1), head);
-}
-
-#[test]
-fn running_worker_observes_runtime_switch_between_cube_calls() {
-    let store = Store::new(1);
-    let flags = store.marker("flags.toml");
-    std::fs::write(&flags, "cube_fetch_coalescing = true").unwrap();
-    let (fetched, gate) = (store.marker("fetched"), store.marker("gate"));
-    let plan = store.marker("runtime-plan.json");
-    std::fs::write(
-        &plan,
-        serde_json::to_vec(&serde_json::json!({
-            "workspace": store.workspaces[0], "binary": store.binary, "config": store.config,
-            "trace": store.trace_dir().join("runtime"), "runtime": true,
-            "head": store.marker("runtime-head"), "marker": fetched, "gate": gate
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let mut worker = spawn_plan(&plan, &store.config, Some(&flags));
-    wait_for("first Cube fetch", || fetched.exists());
-    assert_eq!(requested_fetches(&store.fetch_invocation(0)), 1);
-    let replacement = store.marker("flags.tmp");
-    std::fs::write(&replacement, "cube_fetch_coalescing = false").unwrap();
-    std::fs::rename(replacement, &flags).unwrap();
-    std::fs::write(gate, "").unwrap();
-    assert!(worker.wait().unwrap().success());
-    assert_eq!(
-        requested_fetches(&store.fetch_invocation(0)),
-        1,
-        "second call bypassed coordination"
-    );
-    assert_eq!(work_in(&store.trace_dir()).git_fetches, 2);
 }
 
 #[test]

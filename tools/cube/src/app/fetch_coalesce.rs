@@ -12,8 +12,7 @@
 //! sharing of failures, bounded waits.
 //!
 //! The coordination files live in `cube-fetch-coalesce/` beside the store's
-//! other cube locks. Set `CUBE_FETCH_COALESCING=0` to fetch exactly as before;
-//! the Boss engine sets it from its `cube_fetch_coalescing` feature flag.
+//! other cube locks. Set `CUBE_FETCH_COALESCING=0` to fetch without sharing.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -37,25 +36,7 @@ const COORDINATION_DIR: &str = "cube-fetch-coalesce";
 const WAIT_SLACK: Duration = Duration::from_secs(30);
 
 pub(super) fn coalescing_enabled() -> bool {
-    if let Some(path) = std::env::var_os("CUBE_FETCH_COALESCING_FLAGS") {
-        // The engine atomically replaces this file on every runtime change.
-        // An unreadable control file conservatively restores independent fetches.
-        return enabled_from_flags(Path::new(&path));
-    }
     enabled_by(std::env::var(COALESCING_ENV).ok().as_deref())
-}
-
-pub(super) fn enabled_from_flags(path: &Path) -> bool {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    toml::from_str::<toml::Table>(&text).ok().is_some_and(|flags| {
-        flags
-            .get("cube_fetch_coalescing")
-            .is_none_or(|value| value.as_bool() == Some(true))
-    })
 }
 
 /// The kill switch's reading of its variable: anything but an explicit "off"

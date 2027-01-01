@@ -467,11 +467,8 @@ succeeded, then reads the refs that run wrote. So:
 
 The coordination files live under `<store>/cube-fetch-coalesce/`. Set
 `CUBE_FETCH_COALESCING=0` (or `false`, `off`, `no`) to turn coalescing off.
-The Boss engine sets it from its `cube_fetch_coalescing` flag (default on)
-for the cube commands it runs. Local worker panes receive the path to the
-engine's atomically updated flag file, which Cube rereads on each fetch, so
-changing the flag also affects subsequent commands in running panes. An
-unreadable or malformed flag file conservatively disables sharing.
+The Boss engine sets it to `1` for the cube commands it runs and unsets it in
+worker environments.
 
 ## Workspace Lifecycle
 

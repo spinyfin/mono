@@ -1608,17 +1608,14 @@ async fn extra_env_allowlist_keeps_checkleft_show_progress() {
     let spawner = ok_spawner_capturing();
 
     let mut input = sample_input(&workspace, spawner.tmux_runner.clone());
-    input.extra_env = vec![(
-        boss_feature_flags::flags::checkleft_no_progress_ui::CHECKLEFT_SHOW_PROGRESS_ENV.into(),
-        "false".into(),
-    )];
+    input.extra_env = vec![(crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.into(), "false".into())];
 
     start_worker(&spawner, input, StdDuration::from_secs(1)).await.unwrap();
 
     let env = spawner.last_spawn_env();
     assert_eq!(
         env.iter()
-            .find(|(k, _)| k == boss_feature_flags::flags::checkleft_no_progress_ui::CHECKLEFT_SHOW_PROGRESS_ENV)
+            .find(|(k, _)| k == crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV)
             .map(|(_, v)| v.as_str()),
         Some("false"),
     );

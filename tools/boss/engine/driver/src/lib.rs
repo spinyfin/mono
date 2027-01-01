@@ -2827,6 +2827,19 @@ pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKL
 /// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
 pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
 
+/// Environment variable checkleft reads as the counterpart of `--show-progress`.
+/// Worker spawns set it to [`CHECKLEFT_SHOW_PROGRESS_VALUE`] so checkleft does
+/// not draw its progress spinner into agent transcripts.
+pub const CHECKLEFT_SHOW_PROGRESS_ENV: &str = "CHECKLEFT_SHOW_PROGRESS";
+
+/// The value worker spawns set under [`CHECKLEFT_SHOW_PROGRESS_ENV`].
+pub const CHECKLEFT_SHOW_PROGRESS_VALUE: &str = "false";
+
+/// Cube's fetch-coalescing override. The engine sets `1` on the cube commands
+/// it runs and unsets the variable in worker environments, so an ambient value
+/// never turns coalescing off.
+pub const CUBE_FETCH_COALESCING_ENV: &str = "CUBE_FETCH_COALESCING";
+
 /// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
 pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
 

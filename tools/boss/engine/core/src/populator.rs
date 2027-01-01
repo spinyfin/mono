@@ -78,18 +78,6 @@ pub trait PopulatorSteps: Send + Sync {
     fn background_coordinator_enabled(&self) -> bool {
         false
     }
-
-    /// Whether `stored_plan_merge_validation` is enabled for this populate
-    /// pass. Defaults to `true`, matching the flag's default state.
-    fn stored_plan_merge_validation_enabled(&self) -> bool {
-        true
-    }
-
-    /// Whether `planner_mechanical_refactor_file_count_bypass` is enabled.
-    /// Defaults to `true`, matching the flag's default state.
-    fn mechanical_refactor_file_count_bypass_enabled(&self) -> bool {
-        true
-    }
 }
 
 /// Production runtime policy, read from live feature flags for each pass.
@@ -97,10 +85,6 @@ pub struct LivePopulatorSteps {
     pub project_plan_worker_recovery_enabled: bool,
     /// Live value of the `background_coordinator` feature flag.
     pub background_coordinator_enabled: bool,
-    /// Live value of the `stored_plan_merge_validation` feature flag.
-    pub stored_plan_merge_validation_enabled: bool,
-    /// Live value of the `planner_mechanical_refactor_file_count_bypass` flag.
-    pub mechanical_refactor_file_count_bypass_enabled: bool,
 }
 
 impl PopulatorSteps for LivePopulatorSteps {
@@ -110,14 +94,6 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn background_coordinator_enabled(&self) -> bool {
         self.background_coordinator_enabled
-    }
-
-    fn stored_plan_merge_validation_enabled(&self) -> bool {
-        self.stored_plan_merge_validation_enabled
-    }
-
-    fn mechanical_refactor_file_count_bypass_enabled(&self) -> bool {
-        self.mechanical_refactor_file_count_bypass_enabled
     }
 }
 
@@ -560,14 +536,7 @@ impl Populator {
                 edges = record.plan.edges.len(),
                 "populator: consuming stored project plan deterministically",
             );
-            return Self::attempt_stored_project_plan(
-                db,
-                &params,
-                &record,
-                steps.background_coordinator_enabled(),
-                steps.stored_plan_merge_validation_enabled(),
-                steps.mechanical_refactor_file_count_bypass_enabled(),
-            );
+            return Self::attempt_stored_project_plan(db, &params, &record, steps.background_coordinator_enabled());
         }
 
         let message = missing_plan_message(steps.project_plan_worker_recovery_enabled());
@@ -592,8 +561,6 @@ impl Populator {
         params: &AttemptPlanParams<'_>,
         stored: &boss_protocol::ProjectPlanRecord,
         background_coordinator_enabled: bool,
-        stored_plan_merge_validation_enabled: bool,
-        mechanical_refactor_file_count_bypass_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
         if db.project_plan_requires_editorial_approval(stored, background_coordinator_enabled)? {
@@ -648,13 +615,7 @@ impl Populator {
             });
         }
 
-        stored_plan::attempt_stored_project_plan(
-            db,
-            params,
-            stored,
-            stored_plan_merge_validation_enabled,
-            mechanical_refactor_file_count_bypass_enabled,
-        )
+        stored_plan::attempt_stored_project_plan(db, params, stored)
     }
 
     async fn apply_and_stage(
@@ -922,12 +883,6 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
     let steps = LivePopulatorSteps {
         project_plan_worker_recovery_enabled: config.feature_flags.is_enabled("project_plan_worker_recovery"),
         background_coordinator_enabled: config.feature_flags.is_enabled("background_coordinator"),
-        stored_plan_merge_validation_enabled: config
-            .feature_flags
-            .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
-        mechanical_refactor_file_count_bypass_enabled: config
-            .feature_flags
-            .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();

@@ -25,11 +25,6 @@ pub struct ProposalApplyFlags {
     /// Defaults on to match the registry; off restores legacy gated follow-ups.
     #[builder(default = true)]
     pub deferred_scope_classified_routing: bool,
-    /// Accept a recorded mechanical-refactor file-count bypass on project-plan
-    /// entries. Defaults on to match the registry; off restores over-limit
-    /// rejection and ignores bypass text.
-    #[builder(default = true)]
-    pub planner_mechanical_refactor_file_count_bypass: bool,
     /// Description-only post-merge follow-ups may declare done without a
     /// remediation-commit outcome set. Off restores `require_complete`.
     #[builder(default = true)]
