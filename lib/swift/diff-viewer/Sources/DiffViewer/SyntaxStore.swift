@@ -334,7 +334,7 @@ final class SyntaxStore {
             }
             let highlights = try await highlighter.highlights(
                 document: document, file: file.id, oldContents: old, newContents: new,
-                language: language(of: file.id))
+                language: language(of: file.id), includingContext: policy != .patch)
             return .colors(highlights, parse: parse, windows: DiffContextWindows.select(
                 file: file, highlights: highlights, policy: policy))
         } catch {

@@ -75,9 +75,9 @@ extension DiffNSView: NSUserInterfaceValidations {
             chosen = .all
         } else {
             let offers = model.expansion(ofFile: target.file)?.offers(gap: target.gap)
-            if offers?.fromBelow == true, case let .hunkHeader(hunk) = model[row], target.gap == hunk {
+            if offers?.fromBelow == true, case let .hunkHeader(hunk) = model[row], model.contextGap(target.gap, inFile: target.file)?.index == hunk {
                 chosen = .fromBelow
-            } else if offers?.fromBelow == true, case let .lines(hunk, _, _) = model[row], target.gap == hunk {
+            } else if offers?.fromBelow == true, case let .lines(hunk, _, _) = model[row], model.contextGap(target.gap, inFile: target.file)?.index == hunk {
                 chosen = .fromBelow
             } else if offers?.fromAbove == true {
                 chosen = .fromAbove

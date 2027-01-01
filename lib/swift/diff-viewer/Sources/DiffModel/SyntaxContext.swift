@@ -11,11 +11,15 @@ public struct SyntaxContextNode: Sendable, Equatable {
     public let lines: Range<Int>
     public let opening: Range<Int>
     public let declaration: Bool
+    /// The line on which the node itself starts. Lines of `lines` above it are
+    /// the comments and attributes attached to it.
+    public let codeStart: Int
 
-    public init(lines: Range<Int>, opening: Range<Int>, declaration: Bool) {
+    public init(lines: Range<Int>, opening: Range<Int>, declaration: Bool, codeStart: Int? = nil) {
         self.lines = lines
         self.opening = opening
         self.declaration = declaration
+        self.codeStart = codeStart ?? lines.lowerBound
     }
 }
 
@@ -34,24 +38,38 @@ public struct SyntaxContext: Sendable, Equatable {
             + errors.capacity * MemoryLayout<Range<Int>>.stride
     }
 
+    /// The smallest node that contains a run of changed lines and also has code
+    /// on a line outside it. A node confined to the changed lines, such as a
+    /// call on one of them, says nothing about what surrounds the change.
+    public func piece(containing change: Range<Int>) -> SyntaxContextNode? {
+        enclosing(change).first { $0.codeStart < change.lowerBound || $0.lines.upperBound > change.upperBound }
+    }
+
     /// Select the smallest complete piece containing each run of changed lines.
-    /// Long pieces contribute their opening instead. The closest declaration
-    /// contributes its opening too, or its entirety when short enough.
+    /// Long pieces contribute their opening instead, with at most `lineBudget`
+    /// of the attached lines above it. The closest declaration contributes its
+    /// opening too, or its entirety when short enough.
     public func ranges(changed: [Range<Int>], lineBudget: Int) -> [Range<Int>] {
         let budget = max(1, lineBudget)
+        func excerpt(_ node: SyntaxContextNode) -> Range<Int> {
+            if node.lines.count <= budget { return node.lines }
+            return max(node.opening.lowerBound, node.codeStart - budget)..<node.opening.upperBound
+        }
         var result: [Range<Int>] = []
         for change in Self.merge(changed) {
             guard !errors.contains(where: { $0.overlaps(change) }) else { continue }
-            let enclosing = nodes.filter {
-                $0.lines.lowerBound <= change.lowerBound && $0.lines.upperBound >= change.upperBound
-            }.sorted { $0.lines.count < $1.lines.count }
-            guard let piece = enclosing.first else { continue }
-            result.append(piece.lines.count <= budget ? piece.lines : piece.opening)
-            if let declaration = enclosing.first(where: \.declaration) {
-                result.append(declaration.lines.count <= budget ? declaration.lines : declaration.opening)
+            if let piece = piece(containing: change) { result.append(excerpt(piece)) }
+            let declaration = enclosing(change).first {
+                $0.declaration && ($0.lines.lowerBound < change.lowerBound || $0.lines.upperBound > change.upperBound)
             }
+            if let declaration { result.append(excerpt(declaration)) }
         }
         return Self.merge(result)
+    }
+
+    private func enclosing(_ change: Range<Int>) -> [SyntaxContextNode] {
+        nodes.filter { $0.lines.lowerBound <= change.lowerBound && $0.lines.upperBound >= change.upperBound }
+            .sorted { $0.lines.count < $1.lines.count }
     }
 
     public static func merge(_ ranges: [Range<Int>]) -> [Range<Int>] {

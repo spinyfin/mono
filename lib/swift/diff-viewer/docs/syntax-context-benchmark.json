@@ -1,7 +1,7 @@
 {
-  "after-side-1": {
+  "after-patch-side-by-side-1": {
     "environment": {
-      "loadAverage": 17.73,
+      "loadAverage": 8.78,
       "optimised": true,
       "processor": "Apple M2 Max",
       "system": "Version 27.3.1 (Build 26C91)"
@@ -10,95 +10,23 @@
       "count": 18,
       "maxLinesLaidOut": 74,
       "maxRowsDrawn": 53,
-      "p95MS": 8.55,
-      "worstMS": 8.55
+      "p95MS": 5.76,
+      "worstMS": 5.76
     },
     "memory": {
-      "addedMB": 23.44,
-      "addedWithLayersMB": 72.39,
-      "baselineMB": 37.86,
-      "openedMB": 7.63,
-      "peakAddedMB": 44.8
+      "addedMB": 22.64,
+      "addedWithLayersMB": 57.06,
+      "baselineMB": 37.94,
+      "openedMB": 8.05,
+      "peakAddedMB": 43.98
     },
     "open": {
-      "contentsColouredMS": 120.09,
-      "firstFrameMS": 9.77,
+      "contentsColouredMS": 79.93,
+      "firstFrameMS": 9.26,
       "linesLaidOut": 70,
-      "longestMainThreadBlockMS": 8.82,
-      "moveDetectionMS": 0.4,
-      "overlayApplyMS": 0.06,
-      "parseMS": 0.62,
-      "rowsDrawn": 52,
-      "showsMoves": true
-    },
-    "patch": {
-      "bytes": 34209,
-      "files": 18,
-      "name": "benchmark.patch"
-    },
-    "scrollStep": {
-      "count": 346,
-      "maxLinesLaidOut": 18,
-      "maxRowsDrawn": 8,
-      "p95MS": 1.74,
-      "worstMS": 3.69
-    },
-    "syntaxPhasesMS": {
-      "attributes.layout": 1.35,
-      "attributes.ranges": 0.15,
-      "full.compact": 0.37,
-      "full.paint": 0.62,
-      "full.parse": 13.08,
-      "full.prepare": 0.47,
-      "full.query": 48.63,
-      "full.sort": 0.42,
-      "full.source": 0.14,
-      "grammar": 13.23,
-      "hunk.compact": 0.04,
-      "hunk.paint": 0.07,
-      "hunk.parse": 2.38,
-      "hunk.prepare": 0.05,
-      "hunk.query": 4.16,
-      "hunk.sort": 0.04,
-      "offsets": 0.45
-    },
-    "syntaxSpanBytes": 805888,
-    "viewport": {
-      "height": 1000,
-      "highlight": true,
-      "mode": "side-by-side",
-      "scale": 2,
-      "width": 1400
-    }
-  },
-  "after-side-2": {
-    "environment": {
-      "loadAverage": 15.92,
-      "optimised": true,
-      "processor": "Apple M2 Max",
-      "system": "Version 27.3.1 (Build 26C91)"
-    },
-    "jump": {
-      "count": 18,
-      "maxLinesLaidOut": 74,
-      "maxRowsDrawn": 53,
-      "p95MS": 6.17,
-      "worstMS": 6.17
-    },
-    "memory": {
-      "addedMB": 22.59,
-      "addedWithLayersMB": 71.61,
-      "baselineMB": 37.77,
-      "openedMB": 8.55,
-      "peakAddedMB": 43.95
-    },
-    "open": {
-      "contentsColouredMS": 112.95,
-      "firstFrameMS": 9.64,
-      "linesLaidOut": 70,
-      "longestMainThreadBlockMS": 8.47,
-      "moveDetectionMS": 0.47,
-      "overlayApplyMS": 0.07,
+      "longestMainThreadBlockMS": 8.16,
+      "moveDetectionMS": 0.43,
+      "overlayApplyMS": 0.05,
       "parseMS": 0.67,
       "rowsDrawn": 52,
       "showsMoves": true
@@ -109,32 +37,33 @@
       "name": "benchmark.patch"
     },
     "scrollStep": {
-      "count": 346,
-      "maxLinesLaidOut": 18,
+      "count": 338,
+      "maxLinesLaidOut": 14,
       "maxRowsDrawn": 8,
-      "p95MS": 2.13,
-      "worstMS": 3.5
+      "p95MS": 1.56,
+      "worstMS": 3.33
     },
     "syntaxPhasesMS": {
-      "attributes.layout": 1.2,
-      "attributes.ranges": 0.14,
-      "full.compact": 0.37,
-      "full.paint": 0.61,
-      "full.parse": 12.93,
-      "full.prepare": 0.58,
-      "full.query": 42.97,
-      "full.sort": 0.45,
-      "full.source": 0.14,
-      "grammar": 12.94,
+      "attributes.layout": 1.29,
+      "attributes.ranges": 0.13,
+      "full.compact": 0.35,
+      "full.paint": 0.58,
+      "full.parse": 12.47,
+      "full.prepare": 0.44,
+      "full.query": 40.56,
+      "full.sort": 0.44,
+      "full.source": 0.13,
+      "full.wrap": 6.21,
+      "grammar": 12.9,
       "hunk.compact": 0.04,
-      "hunk.paint": 0.08,
-      "hunk.parse": 2.4,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.15,
       "hunk.prepare": 0.05,
-      "hunk.query": 4.12,
+      "hunk.query": 3.65,
       "hunk.sort": 0.03,
-      "offsets": 0.44
+      "offsets": 0.4
     },
-    "syntaxSpanBytes": 805888,
+    "syntaxSpanBytes": 459200,
     "viewport": {
       "height": 1000,
       "highlight": true,
@@ -143,9 +72,301 @@
       "width": 1400
     }
   },
-  "after-unified-1": {
+  "after-patch-side-by-side-2": {
     "environment": {
-      "loadAverage": 20.77,
+      "loadAverage": 8.19,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.56,
+      "worstMS": 5.56
+    },
+    "memory": {
+      "addedMB": 22.63,
+      "addedWithLayersMB": 67.7,
+      "baselineMB": 37.8,
+      "openedMB": 8.2,
+      "peakAddedMB": 43.98
+    },
+    "open": {
+      "contentsColouredMS": 82,
+      "firstFrameMS": 22.98,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 19.83,
+      "moveDetectionMS": 0.57,
+      "overlayApplyMS": 0.1,
+      "parseMS": 1.74,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.57,
+      "worstMS": 3.74
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.63,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.35,
+      "full.paint": 0.56,
+      "full.parse": 13.08,
+      "full.prepare": 0.48,
+      "full.query": 42.02,
+      "full.sort": 0.41,
+      "full.source": 0.12,
+      "full.wrap": 6.38,
+      "grammar": 17.85,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.5,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.2,
+      "hunk.sort": 0.04,
+      "offsets": 0.45
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-side-by-side-3": {
+    "environment": {
+      "loadAverage": 7.87,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 6.31,
+      "worstMS": 6.31
+    },
+    "memory": {
+      "addedMB": 22.13,
+      "addedWithLayersMB": 70.69,
+      "baselineMB": 38,
+      "openedMB": 8.69,
+      "peakAddedMB": 43.48
+    },
+    "open": {
+      "contentsColouredMS": 186.17,
+      "firstFrameMS": 20.44,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 20.83,
+      "moveDetectionMS": 1.77,
+      "overlayApplyMS": 0.2,
+      "parseMS": 1.35,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 2.27,
+      "worstMS": 5.81
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 3.96,
+      "attributes.ranges": 0.29,
+      "full.compact": 0.81,
+      "full.paint": 1.2,
+      "full.parse": 30.83,
+      "full.prepare": 1.88,
+      "full.query": 92.17,
+      "full.sort": 1.18,
+      "full.source": 0.36,
+      "full.wrap": 12.28,
+      "grammar": 28.75,
+      "hunk.compact": 0.06,
+      "hunk.paint": 0.1,
+      "hunk.parse": 6.42,
+      "hunk.prepare": 0.09,
+      "hunk.query": 8.13,
+      "hunk.sort": 0.07,
+      "offsets": 0.8
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-side-by-side-4": {
+    "environment": {
+      "loadAverage": 6.18,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.67,
+      "worstMS": 5.67
+    },
+    "memory": {
+      "addedMB": 22.48,
+      "addedWithLayersMB": 65.31,
+      "baselineMB": 38.2,
+      "openedMB": 7.39,
+      "peakAddedMB": 43.84
+    },
+    "open": {
+      "contentsColouredMS": 82.01,
+      "firstFrameMS": 9.08,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 8.33,
+      "moveDetectionMS": 0.47,
+      "overlayApplyMS": 0.06,
+      "parseMS": 0.61,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.51,
+      "worstMS": 3.6
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.17,
+      "attributes.ranges": 0.13,
+      "full.compact": 0.34,
+      "full.paint": 0.56,
+      "full.parse": 13.23,
+      "full.prepare": 0.45,
+      "full.query": 40.74,
+      "full.sort": 0.43,
+      "full.source": 0.15,
+      "full.wrap": 6.36,
+      "grammar": 12.44,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.38,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.18,
+      "hunk.sort": 0.04,
+      "offsets": 0.47
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-side-by-side-5": {
+    "environment": {
+      "loadAverage": 5.74,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.66,
+      "worstMS": 5.66
+    },
+    "memory": {
+      "addedMB": 20.42,
+      "addedWithLayersMB": 59.36,
+      "baselineMB": 38.05,
+      "openedMB": 8.25,
+      "peakAddedMB": 41.78
+    },
+    "open": {
+      "contentsColouredMS": 82.07,
+      "firstFrameMS": 17.93,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 16.44,
+      "moveDetectionMS": 0.87,
+      "overlayApplyMS": 0.1,
+      "parseMS": 1.24,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.46,
+      "worstMS": 3.4
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.51,
+      "attributes.ranges": 0.18,
+      "full.compact": 0.37,
+      "full.paint": 0.57,
+      "full.parse": 12.94,
+      "full.prepare": 0.53,
+      "full.query": 41.32,
+      "full.sort": 0.59,
+      "full.source": 0.13,
+      "full.wrap": 6.31,
+      "grammar": 17.04,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.38,
+      "hunk.prepare": 0.07,
+      "hunk.query": 3.9,
+      "hunk.sort": 0.07,
+      "offsets": 0.41
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-unified-1": {
+    "environment": {
+      "loadAverage": 10.56,
       "optimised": true,
       "processor": "Apple M2 Max",
       "system": "Version 27.3.1 (Build 26C91)"
@@ -154,23 +375,388 @@
       "count": 18,
       "maxLinesLaidOut": 48,
       "maxRowsDrawn": 53,
-      "p95MS": 4.37,
-      "worstMS": 4.37
+      "p95MS": 3.86,
+      "worstMS": 3.86
     },
     "memory": {
-      "addedMB": 21.48,
-      "addedWithLayersMB": 70.28,
-      "baselineMB": 37.55,
-      "openedMB": 7.41,
-      "peakAddedMB": 42.86
+      "addedMB": 21,
+      "addedWithLayersMB": 66.81,
+      "baselineMB": 37.88,
+      "openedMB": 9.14,
+      "peakAddedMB": 42.38
     },
     "open": {
-      "contentsColouredMS": 111.75,
-      "firstFrameMS": 11.63,
+      "contentsColouredMS": 80.15,
+      "firstFrameMS": 18.85,
       "linesLaidOut": 46,
-      "longestMainThreadBlockMS": 7.28,
-      "moveDetectionMS": 0.8,
-      "overlayApplyMS": 0.06,
+      "longestMainThreadBlockMS": 17.25,
+      "moveDetectionMS": 1.85,
+      "overlayApplyMS": 0.12,
+      "parseMS": 1.36,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.34,
+      "worstMS": 3.07
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.4,
+      "attributes.ranges": 0.13,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 12.8,
+      "full.prepare": 0.46,
+      "full.query": 41.09,
+      "full.sort": 0.41,
+      "full.source": 0.15,
+      "full.wrap": 6.13,
+      "grammar": 15.54,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.33,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.91,
+      "hunk.sort": 0.04,
+      "offsets": 0.45
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-unified-2": {
+    "environment": {
+      "loadAverage": 9.77,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.78,
+      "worstMS": 3.78
+    },
+    "memory": {
+      "addedMB": 20.56,
+      "addedWithLayersMB": 63.88,
+      "baselineMB": 38,
+      "openedMB": 7.7,
+      "peakAddedMB": 41.94
+    },
+    "open": {
+      "contentsColouredMS": 78.55,
+      "firstFrameMS": 7.43,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 6.87,
+      "moveDetectionMS": 0.52,
+      "overlayApplyMS": 0.07,
+      "parseMS": 0.63,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.47,
+      "worstMS": 4.04
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.86,
+      "attributes.ranges": 0.1,
+      "full.compact": 0.37,
+      "full.paint": 0.58,
+      "full.parse": 12.33,
+      "full.prepare": 0.41,
+      "full.query": 40.57,
+      "full.sort": 0.42,
+      "full.source": 0.13,
+      "full.wrap": 6,
+      "grammar": 12.74,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.35,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.92,
+      "hunk.sort": 0.04,
+      "offsets": 0.42
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-unified-3": {
+    "environment": {
+      "loadAverage": 6.95,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.83,
+      "worstMS": 3.83
+    },
+    "memory": {
+      "addedMB": 20.28,
+      "addedWithLayersMB": 69.08,
+      "baselineMB": 38.02,
+      "openedMB": 7.58,
+      "peakAddedMB": 41.64
+    },
+    "open": {
+      "contentsColouredMS": 80.12,
+      "firstFrameMS": 11.98,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 9.03,
+      "moveDetectionMS": 0.47,
+      "overlayApplyMS": 0.05,
+      "parseMS": 1.34,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.31,
+      "worstMS": 2.7
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.05,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.35,
+      "full.paint": 0.58,
+      "full.parse": 12.39,
+      "full.prepare": 0.45,
+      "full.query": 41.19,
+      "full.sort": 0.41,
+      "full.source": 0.13,
+      "full.wrap": 6.21,
+      "grammar": 12.42,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.19,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.94,
+      "hunk.sort": 0.04,
+      "offsets": 0.44
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-unified-4": {
+    "environment": {
+      "loadAverage": 7.07,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.86,
+      "worstMS": 3.86
+    },
+    "memory": {
+      "addedMB": 22.22,
+      "addedWithLayersMB": 68.13,
+      "baselineMB": 38.03,
+      "openedMB": 8.58,
+      "peakAddedMB": 43.58
+    },
+    "open": {
+      "contentsColouredMS": 80.22,
+      "firstFrameMS": 12.22,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 11.06,
+      "moveDetectionMS": 0.54,
+      "overlayApplyMS": 0.08,
+      "parseMS": 0.9,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.24,
+      "worstMS": 2.79
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.96,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.35,
+      "full.paint": 0.54,
+      "full.parse": 12.98,
+      "full.prepare": 0.46,
+      "full.query": 40.86,
+      "full.sort": 0.42,
+      "full.source": 0.13,
+      "full.wrap": 6.33,
+      "grammar": 14.19,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.46,
+      "hunk.prepare": 0.05,
+      "hunk.query": 4.04,
+      "hunk.sort": 0.05,
+      "offsets": 0.5
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-patch-unified-5": {
+    "environment": {
+      "loadAverage": 5.4,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.71,
+      "worstMS": 3.71
+    },
+    "memory": {
+      "addedMB": 20.03,
+      "addedWithLayersMB": 63.55,
+      "baselineMB": 38.06,
+      "openedMB": 8.3,
+      "peakAddedMB": 41.41
+    },
+    "open": {
+      "contentsColouredMS": 83.25,
+      "firstFrameMS": 15.1,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 13.51,
+      "moveDetectionMS": 1.35,
+      "overlayApplyMS": 0.15,
+      "parseMS": 1.32,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.21,
+      "worstMS": 2.43
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.11,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.38,
+      "full.paint": 0.62,
+      "full.parse": 13.24,
+      "full.prepare": 0.49,
+      "full.query": 41.91,
+      "full.sort": 0.44,
+      "full.source": 0.14,
+      "full.wrap": 6.2,
+      "grammar": 16.33,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.57,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.49,
+      "hunk.sort": 0.05,
+      "offsets": 0.44
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-side-by-side-1": {
+    "environment": {
+      "loadAverage": 8.23,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 12.37,
+      "worstMS": 12.37
+    },
+    "memory": {
+      "addedMB": 22.41,
+      "addedWithLayersMB": 67.19,
+      "baselineMB": 37.91,
+      "openedMB": 8.13,
+      "peakAddedMB": 43.78
+    },
+    "open": {
+      "contentsColouredMS": 120.24,
+      "firstFrameMS": 9.57,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 9.37,
+      "moveDetectionMS": 0.43,
+      "overlayApplyMS": 0.05,
       "parseMS": 0.66,
       "rowsDrawn": 52,
       "showsMoves": true
@@ -182,68 +768,69 @@
     },
     "scrollStep": {
       "count": 350,
-      "maxLinesLaidOut": 8,
+      "maxLinesLaidOut": 15,
       "maxRowsDrawn": 8,
-      "p95MS": 1.42,
-      "worstMS": 2.97
+      "p95MS": 17.13,
+      "worstMS": 47.33
     },
     "syntaxPhasesMS": {
-      "attributes.layout": 0.88,
-      "attributes.ranges": 0.1,
-      "full.compact": 0.36,
-      "full.paint": 0.59,
-      "full.parse": 13.1,
-      "full.prepare": 0.61,
-      "full.query": 42.83,
+      "attributes.layout": 1.24,
+      "attributes.ranges": 0.14,
+      "full.compact": 0.38,
+      "full.paint": 0.6,
+      "full.parse": 12.68,
+      "full.prepare": 0.52,
+      "full.query": 42.1,
       "full.sort": 0.44,
-      "full.source": 0.16,
-      "grammar": 13.45,
+      "full.source": 0.14,
+      "full.wrap": 6.29,
+      "grammar": 12.93,
       "hunk.compact": 0.04,
       "hunk.paint": 0.07,
-      "hunk.parse": 2.35,
-      "hunk.prepare": 0.05,
-      "hunk.query": 4.07,
+      "hunk.parse": 2.36,
+      "hunk.prepare": 0.08,
+      "hunk.query": 4.13,
       "hunk.sort": 0.04,
-      "offsets": 0.44
+      "offsets": 0.45
     },
-    "syntaxSpanBytes": 805888,
+    "syntaxSpanBytes": 944768,
     "viewport": {
       "height": 1000,
       "highlight": true,
-      "mode": "unified",
+      "mode": "side-by-side",
       "scale": 2,
       "width": 1400
     }
   },
-  "after-unified-2": {
+  "after-syntax-side-by-side-2": {
     "environment": {
-      "loadAverage": 20.43,
+      "loadAverage": 7.46,
       "optimised": true,
       "processor": "Apple M2 Max",
       "system": "Version 27.3.1 (Build 26C91)"
     },
     "jump": {
       "count": 18,
-      "maxLinesLaidOut": 48,
+      "maxLinesLaidOut": 74,
       "maxRowsDrawn": 53,
-      "p95MS": 4.12,
-      "worstMS": 4.12
+      "p95MS": 6.28,
+      "worstMS": 6.28
     },
     "memory": {
-      "addedMB": 23.45,
-      "addedWithLayersMB": 72.2,
-      "baselineMB": 37.77,
-      "openedMB": 8.14,
-      "peakAddedMB": 44.81
+      "addedMB": 22.42,
+      "addedWithLayersMB": 58.5,
+      "baselineMB": 37.91,
+      "openedMB": 8.64,
+      "peakAddedMB": 43.8
     },
     "open": {
-      "contentsColouredMS": 109.78,
-      "firstFrameMS": 7.73,
-      "linesLaidOut": 46,
-      "longestMainThreadBlockMS": 7.41,
-      "moveDetectionMS": 0.53,
-      "overlayApplyMS": 0.07,
-      "parseMS": 0.68,
+      "contentsColouredMS": 118.64,
+      "firstFrameMS": 15.23,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 13.72,
+      "moveDetectionMS": 0.78,
+      "overlayApplyMS": 0.1,
+      "parseMS": 1.28,
       "rowsDrawn": 52,
       "showsMoves": true
     },
@@ -254,42 +841,43 @@
     },
     "scrollStep": {
       "count": 350,
-      "maxLinesLaidOut": 8,
+      "maxLinesLaidOut": 15,
       "maxRowsDrawn": 8,
-      "p95MS": 1.46,
-      "worstMS": 3.31
+      "p95MS": 1.7,
+      "worstMS": 3.76
     },
     "syntaxPhasesMS": {
-      "attributes.layout": 0.95,
-      "attributes.ranges": 0.11,
-      "full.compact": 0.38,
-      "full.paint": 0.59,
-      "full.parse": 12.96,
-      "full.prepare": 0.55,
-      "full.query": 42.42,
-      "full.sort": 0.46,
-      "full.source": 0.15,
-      "grammar": 13.2,
-      "hunk.compact": 0.04,
-      "hunk.paint": 0.07,
-      "hunk.parse": 2.3,
-      "hunk.prepare": 0.05,
-      "hunk.query": 3.95,
+      "attributes.layout": 1.66,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.39,
+      "full.paint": 0.58,
+      "full.parse": 12.99,
+      "full.prepare": 0.43,
+      "full.query": 40.6,
+      "full.sort": 0.47,
+      "full.source": 0.14,
+      "full.wrap": 5.96,
+      "grammar": 17.21,
+      "hunk.compact": 0.06,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.7,
+      "hunk.prepare": 0.07,
+      "hunk.query": 4.41,
       "hunk.sort": 0.04,
-      "offsets": 0.42
+      "offsets": 0.44
     },
-    "syntaxSpanBytes": 805888,
+    "syntaxSpanBytes": 944768,
     "viewport": {
       "height": 1000,
       "highlight": true,
-      "mode": "unified",
+      "mode": "side-by-side",
       "scale": 2,
       "width": 1400
     }
   },
-  "before-side-1": {
+  "after-syntax-side-by-side-3": {
     "environment": {
-      "loadAverage": 11.67,
+      "loadAverage": 7.6,
       "optimised": true,
       "processor": "Apple M2 Max",
       "system": "Version 27.3.1 (Build 26C91)"
@@ -302,163 +890,19 @@
       "worstMS": 7.06
     },
     "memory": {
-      "addedMB": 22.72,
-      "addedWithLayersMB": 71.84,
-      "baselineMB": 38.02,
-      "openedMB": 7.97,
-      "peakAddedMB": 44.11
+      "addedMB": 22.09,
+      "addedWithLayersMB": 63.47,
+      "baselineMB": 38.22,
+      "openedMB": 7.11,
+      "peakAddedMB": 43.48
     },
     "open": {
-      "contentsColouredMS": 74.58,
-      "firstFrameMS": 10.49,
+      "contentsColouredMS": 119.51,
+      "firstFrameMS": 9.71,
       "linesLaidOut": 70,
-      "longestMainThreadBlockMS": 8.68,
-      "moveDetectionMS": 0.49,
+      "longestMainThreadBlockMS": 8.65,
+      "moveDetectionMS": 0.34,
       "overlayApplyMS": 0.06,
-      "parseMS": 0.66,
-      "rowsDrawn": 52,
-      "showsMoves": true
-    },
-    "patch": {
-      "bytes": 34209,
-      "files": 18,
-      "name": "benchmark.patch"
-    },
-    "scrollStep": {
-      "count": 334,
-      "maxLinesLaidOut": 14,
-      "maxRowsDrawn": 8,
-      "p95MS": 2.99,
-      "worstMS": 20.71
-    },
-    "syntaxPhasesMS": {
-      "attributes.layout": 1.31,
-      "attributes.ranges": 0.14,
-      "full.compact": 0.36,
-      "full.paint": 0.57,
-      "full.parse": 12.84,
-      "full.prepare": 0.52,
-      "full.query": 42.18,
-      "full.sort": 0.46,
-      "full.source": 0.15,
-      "grammar": 13.34,
-      "hunk.compact": 0.05,
-      "hunk.paint": 0.08,
-      "hunk.parse": 2.32,
-      "hunk.prepare": 0.05,
-      "hunk.query": 3.9,
-      "hunk.sort": 0.04,
-      "offsets": 0.43
-    },
-    "syntaxSpanBytes": 431808,
-    "viewport": {
-      "height": 1000,
-      "highlight": true,
-      "mode": "side-by-side",
-      "scale": 2,
-      "width": 1400
-    }
-  },
-  "before-side-2": {
-    "environment": {
-      "loadAverage": 13.93,
-      "optimised": true,
-      "processor": "Apple M2 Max",
-      "system": "Version 27.3.1 (Build 26C91)"
-    },
-    "jump": {
-      "count": 18,
-      "maxLinesLaidOut": 74,
-      "maxRowsDrawn": 53,
-      "p95MS": 6.46,
-      "worstMS": 6.46
-    },
-    "memory": {
-      "addedMB": 23.95,
-      "addedWithLayersMB": 72.97,
-      "baselineMB": 37.52,
-      "openedMB": 8.19,
-      "peakAddedMB": 45.34
-    },
-    "open": {
-      "contentsColouredMS": 74.38,
-      "firstFrameMS": 9.41,
-      "linesLaidOut": 70,
-      "longestMainThreadBlockMS": 8.61,
-      "moveDetectionMS": 0.52,
-      "overlayApplyMS": 0.05,
-      "parseMS": 0.64,
-      "rowsDrawn": 52,
-      "showsMoves": true
-    },
-    "patch": {
-      "bytes": 34209,
-      "files": 18,
-      "name": "benchmark.patch"
-    },
-    "scrollStep": {
-      "count": 334,
-      "maxLinesLaidOut": 14,
-      "maxRowsDrawn": 8,
-      "p95MS": 3.1,
-      "worstMS": 8.43
-    },
-    "syntaxPhasesMS": {
-      "attributes.layout": 1.34,
-      "attributes.ranges": 0.14,
-      "full.compact": 0.35,
-      "full.paint": 0.57,
-      "full.parse": 12.77,
-      "full.prepare": 0.47,
-      "full.query": 41.68,
-      "full.sort": 0.44,
-      "full.source": 0.13,
-      "grammar": 13.31,
-      "hunk.compact": 0.04,
-      "hunk.paint": 0.07,
-      "hunk.parse": 2.32,
-      "hunk.prepare": 0.04,
-      "hunk.query": 3.98,
-      "hunk.sort": 0.04,
-      "offsets": 0.42
-    },
-    "syntaxSpanBytes": 431808,
-    "viewport": {
-      "height": 1000,
-      "highlight": true,
-      "mode": "side-by-side",
-      "scale": 2,
-      "width": 1400
-    }
-  },
-  "before-unified-1": {
-    "environment": {
-      "loadAverage": 11.38,
-      "optimised": true,
-      "processor": "Apple M2 Max",
-      "system": "Version 27.3.1 (Build 26C91)"
-    },
-    "jump": {
-      "count": 18,
-      "maxLinesLaidOut": 48,
-      "maxRowsDrawn": 53,
-      "p95MS": 3.73,
-      "worstMS": 3.73
-    },
-    "memory": {
-      "addedMB": 20.03,
-      "addedWithLayersMB": 68.81,
-      "baselineMB": 37.89,
-      "openedMB": 7.48,
-      "peakAddedMB": 41.39
-    },
-    "open": {
-      "contentsColouredMS": 73.15,
-      "firstFrameMS": 8.57,
-      "linesLaidOut": 46,
-      "longestMainThreadBlockMS": 7.4,
-      "moveDetectionMS": 0.66,
-      "overlayApplyMS": 0.07,
       "parseMS": 0.71,
       "rowsDrawn": 52,
       "showsMoves": true
@@ -469,43 +913,190 @@
       "name": "benchmark.patch"
     },
     "scrollStep": {
-      "count": 340,
-      "maxLinesLaidOut": 11,
+      "count": 350,
+      "maxLinesLaidOut": 15,
       "maxRowsDrawn": 8,
-      "p95MS": 1.21,
-      "worstMS": 2.97
+      "p95MS": 1.59,
+      "worstMS": 3.91
     },
     "syntaxPhasesMS": {
-      "attributes.layout": 0.86,
-      "attributes.ranges": 0.11,
-      "full.compact": 0.35,
-      "full.paint": 0.59,
-      "full.parse": 12.78,
-      "full.prepare": 0.51,
-      "full.query": 42.46,
+      "attributes.layout": 1.27,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.36,
+      "full.paint": 0.57,
+      "full.parse": 13.23,
+      "full.prepare": 0.45,
+      "full.query": 41.42,
       "full.sort": 0.41,
-      "full.source": 0.13,
-      "grammar": 15.75,
-      "hunk.compact": 0.05,
+      "full.source": 0.15,
+      "full.wrap": 6.22,
+      "grammar": 12.88,
+      "hunk.compact": 0.04,
       "hunk.paint": 0.08,
-      "hunk.parse": 2.48,
+      "hunk.parse": 2.49,
       "hunk.prepare": 0.05,
-      "hunk.query": 4.08,
-      "hunk.sort": 0.05,
-      "offsets": 0.44
+      "hunk.query": 3.99,
+      "hunk.sort": 0.04,
+      "offsets": 0.45
     },
-    "syntaxSpanBytes": 431808,
+    "syntaxSpanBytes": 944768,
     "viewport": {
       "height": 1000,
       "highlight": true,
-      "mode": "unified",
+      "mode": "side-by-side",
       "scale": 2,
       "width": 1400
     }
   },
-  "before-unified-2": {
+  "after-syntax-side-by-side-4": {
     "environment": {
-      "loadAverage": 10.77,
+      "loadAverage": 5.93,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 6.65,
+      "worstMS": 6.65
+    },
+    "memory": {
+      "addedMB": 23.34,
+      "addedWithLayersMB": 71.22,
+      "baselineMB": 38.14,
+      "openedMB": 7.97,
+      "peakAddedMB": 44.7
+    },
+    "open": {
+      "contentsColouredMS": 117.22,
+      "firstFrameMS": 9.55,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 9.78,
+      "moveDetectionMS": 0.65,
+      "overlayApplyMS": 0.07,
+      "parseMS": 0.6,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 350,
+      "maxLinesLaidOut": 15,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.74,
+      "worstMS": 5.11
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.35,
+      "attributes.ranges": 0.14,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 12.38,
+      "full.prepare": 0.39,
+      "full.query": 40.26,
+      "full.sort": 0.4,
+      "full.source": 0.13,
+      "full.wrap": 6.04,
+      "grammar": 12.62,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.38,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.88,
+      "hunk.sort": 0.03,
+      "offsets": 0.43
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-side-by-side-5": {
+    "environment": {
+      "loadAverage": 5.17,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.89,
+      "worstMS": 5.89
+    },
+    "memory": {
+      "addedMB": 16.55,
+      "addedWithLayersMB": 58.86,
+      "baselineMB": 38.05,
+      "openedMB": 8.81,
+      "peakAddedMB": 37.92
+    },
+    "open": {
+      "contentsColouredMS": 116.56,
+      "firstFrameMS": 11.41,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 9.79,
+      "moveDetectionMS": 0.51,
+      "overlayApplyMS": 0.06,
+      "parseMS": 1.37,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 350,
+      "maxLinesLaidOut": 15,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.47,
+      "worstMS": 3.41
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.18,
+      "attributes.ranges": 0.12,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 12.66,
+      "full.prepare": 0.43,
+      "full.query": 40.9,
+      "full.sort": 0.43,
+      "full.source": 0.15,
+      "full.wrap": 6.19,
+      "grammar": 13.4,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.3,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.9,
+      "hunk.sort": 0.03,
+      "offsets": 0.45
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-unified-1": {
+    "environment": {
+      "loadAverage": 9.56,
       "optimised": true,
       "processor": "Apple M2 Max",
       "system": "Version 27.3.1 (Build 26C91)"
@@ -514,24 +1105,754 @@
       "count": 18,
       "maxLinesLaidOut": 48,
       "maxRowsDrawn": 53,
-      "p95MS": 3.92,
-      "worstMS": 3.92
+      "p95MS": 4.46,
+      "worstMS": 4.46
     },
     "memory": {
-      "addedMB": 22.13,
-      "addedWithLayersMB": 70.88,
-      "baselineMB": 37.34,
-      "openedMB": 7.33,
-      "peakAddedMB": 43.5
+      "addedMB": 23.73,
+      "addedWithLayersMB": 68.33,
+      "baselineMB": 37.88,
+      "openedMB": 8.09,
+      "peakAddedMB": 45.13
     },
     "open": {
-      "contentsColouredMS": 72.45,
-      "firstFrameMS": 7.85,
+      "contentsColouredMS": 116.9,
+      "firstFrameMS": 16.17,
       "linesLaidOut": 46,
-      "longestMainThreadBlockMS": 6.65,
+      "longestMainThreadBlockMS": 12.91,
+      "moveDetectionMS": 0.79,
+      "overlayApplyMS": 0.09,
+      "parseMS": 1.47,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 351,
+      "maxLinesLaidOut": 8,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.27,
+      "worstMS": 3.38
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.1,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.37,
+      "full.paint": 0.58,
+      "full.parse": 13.09,
+      "full.prepare": 0.45,
+      "full.query": 40.56,
+      "full.sort": 0.41,
+      "full.source": 0.15,
+      "full.wrap": 6.36,
+      "grammar": 18.92,
+      "hunk.compact": 0.07,
+      "hunk.paint": 0.09,
+      "hunk.parse": 2.85,
+      "hunk.prepare": 0.09,
+      "hunk.query": 5.07,
+      "hunk.sort": 0.04,
+      "offsets": 0.5
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-unified-2": {
+    "environment": {
+      "loadAverage": 8.99,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 4.06,
+      "worstMS": 4.06
+    },
+    "memory": {
+      "addedMB": 21.69,
+      "addedWithLayersMB": 57.03,
+      "baselineMB": 38.24,
+      "openedMB": 7.75,
+      "peakAddedMB": 43.08
+    },
+    "open": {
+      "contentsColouredMS": 114.02,
+      "firstFrameMS": 10.48,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 9.22,
+      "moveDetectionMS": 0.48,
+      "overlayApplyMS": 0.08,
+      "parseMS": 0.74,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 351,
+      "maxLinesLaidOut": 8,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.23,
+      "worstMS": 3.29
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.85,
+      "attributes.ranges": 0.09,
+      "full.compact": 0.36,
+      "full.paint": 0.55,
+      "full.parse": 12.42,
+      "full.prepare": 0.45,
+      "full.query": 40.45,
+      "full.sort": 0.45,
+      "full.source": 0.14,
+      "full.wrap": 6.26,
+      "grammar": 13.12,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.44,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.05,
+      "hunk.sort": 0.04,
+      "offsets": 0.45
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-unified-3": {
+    "environment": {
+      "loadAverage": 6.87,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.99,
+      "worstMS": 3.99
+    },
+    "memory": {
+      "addedMB": 22.83,
+      "addedWithLayersMB": 66.91,
+      "baselineMB": 37.83,
+      "openedMB": 8.7,
+      "peakAddedMB": 44.2
+    },
+    "open": {
+      "contentsColouredMS": 115.87,
+      "firstFrameMS": 8.62,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 7.36,
+      "moveDetectionMS": 0.58,
+      "overlayApplyMS": 0.07,
+      "parseMS": 0.64,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 351,
+      "maxLinesLaidOut": 8,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.27,
+      "worstMS": 3.61
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.85,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 12.57,
+      "full.prepare": 0.44,
+      "full.query": 40.98,
+      "full.sort": 0.44,
+      "full.source": 0.14,
+      "full.wrap": 6.18,
+      "grammar": 12.46,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.32,
+      "hunk.prepare": 0.06,
+      "hunk.query": 3.88,
+      "hunk.sort": 0.03,
+      "offsets": 0.44
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-unified-4": {
+    "environment": {
+      "loadAverage": 6.81,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 4.68,
+      "worstMS": 4.68
+    },
+    "memory": {
+      "addedMB": 20.72,
+      "addedWithLayersMB": 66.97,
+      "baselineMB": 37.95,
+      "openedMB": 7.73,
+      "peakAddedMB": 42.09
+    },
+    "open": {
+      "contentsColouredMS": 115.95,
+      "firstFrameMS": 7.61,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 6.45,
+      "moveDetectionMS": 0.51,
+      "overlayApplyMS": 0.08,
+      "parseMS": 0.6,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 351,
+      "maxLinesLaidOut": 8,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.33,
+      "worstMS": 3.46
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.84,
+      "attributes.ranges": 0.1,
+      "full.compact": 0.39,
+      "full.paint": 0.57,
+      "full.parse": 12.82,
+      "full.prepare": 0.42,
+      "full.query": 41.23,
+      "full.sort": 0.43,
+      "full.source": 0.14,
+      "full.wrap": 6.3,
+      "grammar": 12.6,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.45,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.96,
+      "hunk.sort": 0.04,
+      "offsets": 0.41
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "after-syntax-unified-5": {
+    "environment": {
+      "loadAverage": 5.51,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 4.24,
+      "worstMS": 4.24
+    },
+    "memory": {
+      "addedMB": 23.33,
+      "addedWithLayersMB": 65.61,
+      "baselineMB": 38.02,
+      "openedMB": 8.17,
+      "peakAddedMB": 44.72
+    },
+    "open": {
+      "contentsColouredMS": 121.39,
+      "firstFrameMS": 7.53,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 6.8,
+      "moveDetectionMS": 0.45,
+      "overlayApplyMS": 0.06,
+      "parseMS": 0.71,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 351,
+      "maxLinesLaidOut": 8,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.67,
+      "worstMS": 14.19
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 0.87,
+      "attributes.ranges": 0.1,
+      "full.compact": 0.37,
+      "full.paint": 0.64,
+      "full.parse": 12.62,
+      "full.prepare": 0.5,
+      "full.query": 41.83,
+      "full.sort": 0.45,
+      "full.source": 0.13,
+      "full.wrap": 6.2,
+      "grammar": 12.54,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.07,
+      "hunk.parse": 2.22,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.94,
+      "hunk.sort": 0.04,
+      "offsets": 0.41
+    },
+    "syntaxSpanBytes": 944768,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-side-by-side-1": {
+    "environment": {
+      "loadAverage": 9.2,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.77,
+      "worstMS": 5.77
+    },
+    "memory": {
+      "addedMB": 20.3,
+      "addedWithLayersMB": 56.17,
+      "baselineMB": 38,
+      "openedMB": 7.16,
+      "peakAddedMB": 41.67
+    },
+    "open": {
+      "contentsColouredMS": 82.1,
+      "firstFrameMS": 16.48,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 13.71,
+      "moveDetectionMS": 0.65,
+      "overlayApplyMS": 0.1,
+      "parseMS": 1.06,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.45,
+      "worstMS": 3.43
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.43,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.37,
+      "full.paint": 0.59,
+      "full.parse": 12.53,
+      "full.prepare": 0.5,
+      "full.query": 41.72,
+      "full.sort": 0.44,
+      "full.source": 0.13,
+      "full.wrap": 6.44,
+      "grammar": 16.6,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.74,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.45,
+      "hunk.sort": 0.05,
+      "offsets": 0.46
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-side-by-side-2": {
+    "environment": {
+      "loadAverage": 8.38,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 6.3,
+      "worstMS": 6.3
+    },
+    "memory": {
+      "addedMB": 22.5,
+      "addedWithLayersMB": 67.39,
+      "baselineMB": 37.74,
+      "openedMB": 8.09,
+      "peakAddedMB": 43.86
+    },
+    "open": {
+      "contentsColouredMS": 81.01,
+      "firstFrameMS": 14.37,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 11.12,
       "moveDetectionMS": 0.56,
       "overlayApplyMS": 0.06,
-      "parseMS": 0.66,
+      "parseMS": 1.92,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.71,
+      "worstMS": 4.65
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.36,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.34,
+      "full.paint": 0.55,
+      "full.parse": 12.41,
+      "full.prepare": 0.43,
+      "full.query": 41.18,
+      "full.sort": 0.44,
+      "full.source": 0.13,
+      "full.wrap": 5.95,
+      "grammar": 15.83,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.31,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.91,
+      "hunk.sort": 0.04,
+      "offsets": 0.43
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-side-by-side-3": {
+    "environment": {
+      "loadAverage": 8.46,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.5,
+      "worstMS": 5.5
+    },
+    "memory": {
+      "addedMB": 20.64,
+      "addedWithLayersMB": 63.89,
+      "baselineMB": 38.09,
+      "openedMB": 7.66,
+      "peakAddedMB": 42.02
+    },
+    "open": {
+      "contentsColouredMS": 84.58,
+      "firstFrameMS": 15.07,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 13.53,
+      "moveDetectionMS": 1.02,
+      "overlayApplyMS": 0.12,
+      "parseMS": 1.36,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.45,
+      "worstMS": 3.42
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.7,
+      "attributes.ranges": 0.16,
+      "full.compact": 0.4,
+      "full.paint": 0.59,
+      "full.parse": 13.55,
+      "full.prepare": 0.4,
+      "full.query": 42.3,
+      "full.sort": 0.43,
+      "full.source": 0.13,
+      "full.wrap": 6.53,
+      "grammar": 22.26,
+      "hunk.compact": 0.06,
+      "hunk.paint": 0.09,
+      "hunk.parse": 2.92,
+      "hunk.prepare": 0.06,
+      "hunk.query": 4.96,
+      "hunk.sort": 0.05,
+      "offsets": 0.49
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-side-by-side-4": {
+    "environment": {
+      "loadAverage": 6.51,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.57,
+      "worstMS": 5.57
+    },
+    "memory": {
+      "addedMB": 21.16,
+      "addedWithLayersMB": 69.86,
+      "baselineMB": 37.77,
+      "openedMB": 7.89,
+      "peakAddedMB": 42.52
+    },
+    "open": {
+      "contentsColouredMS": 86.31,
+      "firstFrameMS": 9.33,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 10.02,
+      "moveDetectionMS": 0.42,
+      "overlayApplyMS": 0.06,
+      "parseMS": 0.69,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.6,
+      "worstMS": 4.05
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.39,
+      "attributes.ranges": 0.16,
+      "full.compact": 0.37,
+      "full.paint": 0.58,
+      "full.parse": 13.14,
+      "full.prepare": 0.57,
+      "full.query": 43.36,
+      "full.sort": 0.44,
+      "full.source": 0.13,
+      "full.wrap": 6.22,
+      "grammar": 12.78,
+      "hunk.compact": 0.04,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.32,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.98,
+      "hunk.sort": 0.04,
+      "offsets": 0.46
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-side-by-side-5": {
+    "environment": {
+      "loadAverage": 6.07,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 74,
+      "maxRowsDrawn": 53,
+      "p95MS": 5.47,
+      "worstMS": 5.47
+    },
+    "memory": {
+      "addedMB": 21.36,
+      "addedWithLayersMB": 59.31,
+      "baselineMB": 38.03,
+      "openedMB": 7.52,
+      "peakAddedMB": 42.72
+    },
+    "open": {
+      "contentsColouredMS": 83.74,
+      "firstFrameMS": 20.71,
+      "linesLaidOut": 70,
+      "longestMainThreadBlockMS": 17.61,
+      "moveDetectionMS": 2.74,
+      "overlayApplyMS": 0.09,
+      "parseMS": 1.83,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 338,
+      "maxLinesLaidOut": 14,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.48,
+      "worstMS": 3.39
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.59,
+      "attributes.ranges": 0.16,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 13.1,
+      "full.prepare": 0.66,
+      "full.query": 41.78,
+      "full.sort": 0.45,
+      "full.source": 0.15,
+      "full.wrap": 6.28,
+      "grammar": 24.03,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.09,
+      "hunk.parse": 2.68,
+      "hunk.prepare": 0.1,
+      "hunk.query": 4.46,
+      "hunk.sort": 0.06,
+      "offsets": 0.47
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "side-by-side",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-unified-1": {
+    "environment": {
+      "loadAverage": 10.96,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.84,
+      "worstMS": 3.84
+    },
+    "memory": {
+      "addedMB": 19.77,
+      "addedWithLayersMB": 56.09,
+      "baselineMB": 37.8,
+      "openedMB": 8.23,
+      "peakAddedMB": 41.13
+    },
+    "open": {
+      "contentsColouredMS": 79.37,
+      "firstFrameMS": 7.91,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 7.53,
+      "moveDetectionMS": 0.49,
+      "overlayApplyMS": 0.07,
+      "parseMS": 0.63,
       "rowsDrawn": 52,
       "showsMoves": true
     },
@@ -542,31 +1863,324 @@
     },
     "scrollStep": {
       "count": 340,
-      "maxLinesLaidOut": 11,
+      "maxLinesLaidOut": 13,
       "maxRowsDrawn": 8,
-      "p95MS": 1.22,
-      "worstMS": 2.4
+      "p95MS": 1.28,
+      "worstMS": 2.55
     },
     "syntaxPhasesMS": {
-      "attributes.layout": 0.87,
-      "attributes.ranges": 0.13,
+      "attributes.layout": 0.92,
+      "attributes.ranges": 0.11,
       "full.compact": 0.35,
-      "full.paint": 0.56,
-      "full.parse": 13.19,
-      "full.prepare": 0.39,
-      "full.query": 42.06,
-      "full.sort": 0.39,
-      "full.source": 0.14,
-      "grammar": 12.71,
+      "full.paint": 0.58,
+      "full.parse": 12.52,
+      "full.prepare": 0.48,
+      "full.query": 40.74,
+      "full.sort": 0.45,
+      "full.source": 0.13,
+      "full.wrap": 6.1,
+      "grammar": 13.51,
       "hunk.compact": 0.04,
       "hunk.paint": 0.08,
-      "hunk.parse": 2.35,
-      "hunk.prepare": 0.04,
-      "hunk.query": 3.98,
+      "hunk.parse": 2.32,
+      "hunk.prepare": 0.05,
+      "hunk.query": 3.92,
       "hunk.sort": 0.04,
-      "offsets": 0.48
+      "offsets": 0.41
     },
-    "syntaxSpanBytes": 431808,
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-unified-2": {
+    "environment": {
+      "loadAverage": 10.66,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.77,
+      "worstMS": 3.77
+    },
+    "memory": {
+      "addedMB": 20.73,
+      "addedWithLayersMB": 56.02,
+      "baselineMB": 37.94,
+      "openedMB": 7.86,
+      "peakAddedMB": 42.11
+    },
+    "open": {
+      "contentsColouredMS": 82.04,
+      "firstFrameMS": 30,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 26.89,
+      "moveDetectionMS": 0.61,
+      "overlayApplyMS": 0.07,
+      "parseMS": 1.69,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.26,
+      "worstMS": 2.56
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.28,
+      "attributes.ranges": 0.15,
+      "full.compact": 0.36,
+      "full.paint": 0.58,
+      "full.parse": 13.19,
+      "full.prepare": 0.43,
+      "full.query": 42.27,
+      "full.sort": 0.46,
+      "full.source": 0.15,
+      "full.wrap": 6.43,
+      "grammar": 23.97,
+      "hunk.compact": 0.06,
+      "hunk.paint": 0.1,
+      "hunk.parse": 3.04,
+      "hunk.prepare": 0.07,
+      "hunk.query": 4.87,
+      "hunk.sort": 0.05,
+      "offsets": 0.45
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-unified-3": {
+    "environment": {
+      "loadAverage": 7.75,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.8,
+      "worstMS": 3.8
+    },
+    "memory": {
+      "addedMB": 22.58,
+      "addedWithLayersMB": 65.39,
+      "baselineMB": 37.84,
+      "openedMB": 8.23,
+      "peakAddedMB": 43.95
+    },
+    "open": {
+      "contentsColouredMS": 80.37,
+      "firstFrameMS": 12.43,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 10.95,
+      "moveDetectionMS": 0.98,
+      "overlayApplyMS": 0.09,
+      "parseMS": 1.28,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.17,
+      "worstMS": 2.63
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.03,
+      "attributes.ranges": 0.12,
+      "full.compact": 0.36,
+      "full.paint": 0.56,
+      "full.parse": 12.5,
+      "full.prepare": 0.45,
+      "full.query": 41.26,
+      "full.sort": 0.41,
+      "full.source": 0.15,
+      "full.wrap": 6.22,
+      "grammar": 18.19,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.09,
+      "hunk.parse": 2.69,
+      "hunk.prepare": 0.07,
+      "hunk.query": 4.48,
+      "hunk.sort": 0.05,
+      "offsets": 0.52
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-unified-4": {
+    "environment": {
+      "loadAverage": 7.42,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.8,
+      "worstMS": 3.8
+    },
+    "memory": {
+      "addedMB": 21.36,
+      "addedWithLayersMB": 66.36,
+      "baselineMB": 37.94,
+      "openedMB": 8.2,
+      "peakAddedMB": 42.72
+    },
+    "open": {
+      "contentsColouredMS": 78.55,
+      "firstFrameMS": 13.79,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 10.93,
+      "moveDetectionMS": 0.54,
+      "overlayApplyMS": 0.06,
+      "parseMS": 1.37,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.24,
+      "worstMS": 2.74
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.08,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.35,
+      "full.paint": 0.55,
+      "full.parse": 12.36,
+      "full.prepare": 0.41,
+      "full.query": 41.09,
+      "full.sort": 0.42,
+      "full.source": 0.14,
+      "full.wrap": 6.03,
+      "grammar": 13.8,
+      "hunk.compact": 0.05,
+      "hunk.paint": 0.09,
+      "hunk.parse": 2.82,
+      "hunk.prepare": 0.1,
+      "hunk.query": 4.15,
+      "hunk.sort": 0.06,
+      "offsets": 0.44
+    },
+    "syntaxSpanBytes": 459200,
+    "viewport": {
+      "height": 1000,
+      "highlight": true,
+      "mode": "unified",
+      "scale": 2,
+      "width": 1400
+    }
+  },
+  "before-unified-5": {
+    "environment": {
+      "loadAverage": 5.7,
+      "optimised": true,
+      "processor": "Apple M2 Max",
+      "system": "Version 27.3.1 (Build 26C91)"
+    },
+    "jump": {
+      "count": 18,
+      "maxLinesLaidOut": 48,
+      "maxRowsDrawn": 53,
+      "p95MS": 3.87,
+      "worstMS": 3.87
+    },
+    "memory": {
+      "addedMB": 20.48,
+      "addedWithLayersMB": 56.08,
+      "baselineMB": 37.97,
+      "openedMB": 7.47,
+      "peakAddedMB": 41.86
+    },
+    "open": {
+      "contentsColouredMS": 77.91,
+      "firstFrameMS": 18.11,
+      "linesLaidOut": 46,
+      "longestMainThreadBlockMS": 15.22,
+      "moveDetectionMS": 1.28,
+      "overlayApplyMS": 0.12,
+      "parseMS": 2.16,
+      "rowsDrawn": 52,
+      "showsMoves": true
+    },
+    "patch": {
+      "bytes": 34209,
+      "files": 18,
+      "name": "benchmark.patch"
+    },
+    "scrollStep": {
+      "count": 340,
+      "maxLinesLaidOut": 13,
+      "maxRowsDrawn": 8,
+      "p95MS": 1.19,
+      "worstMS": 3.15
+    },
+    "syntaxPhasesMS": {
+      "attributes.layout": 1.2,
+      "attributes.ranges": 0.11,
+      "full.compact": 0.36,
+      "full.paint": 0.56,
+      "full.parse": 12.98,
+      "full.prepare": 0.52,
+      "full.query": 40.29,
+      "full.sort": 0.45,
+      "full.source": 0.14,
+      "full.wrap": 6.26,
+      "grammar": 36.56,
+      "hunk.compact": 0.06,
+      "hunk.paint": 0.08,
+      "hunk.parse": 2.7,
+      "hunk.prepare": 0.05,
+      "hunk.query": 4.25,
+      "hunk.sort": 0.05,
+      "offsets": 0.47
+    },
+    "syntaxSpanBytes": 459200,
     "viewport": {
       "height": 1000,
       "highlight": true,

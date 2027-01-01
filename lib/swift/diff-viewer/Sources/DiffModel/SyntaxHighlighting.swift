@@ -99,4 +99,17 @@ public struct DiffSyntaxHighlights: Sendable {
 public protocol SyntaxHighlighting: Sendable {
     func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?,
                     newContents: Data?, language: String) async throws -> DiffSyntaxHighlights
+
+    /// As above, but a caller that will not choose context from syntax passes
+    /// `includingContext: false` so the highlighter can skip collecting it.
+    func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?, newContents: Data?,
+                    language: String, includingContext: Bool) async throws -> DiffSyntaxHighlights
+}
+
+extension SyntaxHighlighting {
+    public func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?, newContents: Data?,
+                           language: String, includingContext: Bool) async throws -> DiffSyntaxHighlights {
+        try await highlights(document: document, file: file, oldContents: oldContents,
+                             newContents: newContents, language: language)
+    }
 }

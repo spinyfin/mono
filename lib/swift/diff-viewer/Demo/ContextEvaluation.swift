@@ -113,9 +113,7 @@ enum ContextEvaluation {
         var complete = 0
         for change in changed {
             guard let context, !context.errors.contains(where: { $0.overlaps(change) }),
-                  let piece = context.nodes.filter({
-                      $0.lines.lowerBound <= change.lowerBound && $0.lines.upperBound >= change.upperBound
-                  }).min(by: { $0.lines.count < $1.lines.count }) else { continue }
+                  let piece = context.piece(containing: change) else { continue }
             total += 1
             if piece.lines.allSatisfy(visible.contains) { complete += 1 }
         }

@@ -7,9 +7,14 @@ it by default with a **Code context** checkbox to turn it off.
 
 Long statements and declarations show up to three opening lines, plus their
 attached comments or attributes, extending through the declaration's name when
-needed, and keep the original patch around the change.
-The omitted middle remains manually expandable. The budget decides whether a
-piece is shown completely; it never caps or hides original patch lines.
+needed, and keep the original patch around the change. The comment and attribute
+part of an opening is bounded by the budget: the lines nearest the declaration
+are kept and the rest sit behind a gap. Swift computed properties count as
+declarations; stored properties do not. A comment that trails a statement is not
+attached to the one after it. The omitted middle remains manually expandable. The budget decides whether a
+piece is shown completely; it never caps or hides original patch lines. Context
+is collected only under the syntax policy, so a host using the patch policy pays
+for highlighting alone.
 
 ## Budget evidence
 
@@ -28,31 +33,34 @@ The existing patch contains 495 source rows across the selected hunks.
 
 | Budget           | Added lines | Mean / hunk | Median / hunk | Complete containing pieces | Hunks with all found pieces complete |
 | ---------------- | ----------: | ----------: | ------------: | -------------------------: | -----------------------------------: |
-| Three-line patch |           0 |           0 |             0 |            31 / 48 (64.6%) |                              15 / 29 |
-| 12               |          52 |        1.63 |           1.5 |            34 / 48 (70.8%) |                              18 / 29 |
-| 20               |          52 |        1.63 |           1.5 |            34 / 48 (70.8%) |                              18 / 29 |
-| 30               |         112 |        3.50 |           2.0 |            37 / 48 (77.1%) |                              20 / 29 |
+| Three-line patch |           0 |           0 |             0 |            15 / 46 (32.6%) |                               5 / 27 |
+| 12               |          64 |        2.00 |           2.0 |            24 / 46 (52.2%) |                              11 / 27 |
+| 20               |          64 |        2.00 |           2.0 |            24 / 46 (52.2%) |                              11 / 27 |
+| 30               |         122 |        3.81 |           2.0 |            29 / 46 (63.0%) |                              14 / 27 |
 
-A containing piece is the smallest registered syntax node covering a consecutive
-run of changed lines on one file side. Old and new sides are measured separately.
-Three hunks have no such piece, so they retain patch context and are excluded from
-the last column. Other original hunks in the same file remain visible during
-evaluation. Windows from either side reveal the corresponding unchanged rows on
-both sides, as they do in the viewer.
+A containing piece is the smallest registered syntax node that covers a
+consecutive run of changed lines on one file side and also has code outside that
+run, so a call or argument list that starts and ends within the changed lines does
+not count. Old and new sides are measured separately. Five hunks have no such
+piece, so they retain patch context and are excluded from the last column. Other
+original hunks in the same file remain visible during evaluation. Windows from
+either side reveal the corresponding unchanged rows on both sides, as they do in
+the viewer.
 
 | Language (8 hunks each) | Baseline rows | Added at 12 | Complete pieces, before → after |
 | ----------------------- | ------------: | ----------: | ------------------------------: |
-| Rust                    |           218 |           7 |                      8 → 8 / 11 |
-| Swift                   |            83 |          17 |                      7 → 7 / 10 |
-| Python                  |           120 |           4 |                    12 → 12 / 16 |
-| Starlark                |            74 |          24 |                      4 → 7 / 11 |
+| Rust                    |           218 |          16 |                      2 → 8 / 11 |
+| Swift                   |            83 |          20 |                      0 → 0 / 10 |
+| Python                  |           120 |           4 |                    11 → 11 / 15 |
+| Starlark                |            74 |          24 |                      2 → 5 / 10 |
 
 Twelve and twenty are tied in this sample. Twelve is the smaller bound with that
-coverage; thirty adds another 60 rows for three additional complete pieces.
-At twelve the increase is 52 / 495 = **10.5%**, with at most seven added rows for
-any sampled hunk. Openings can still identify long enclosing functions without
-making those functions complete, which the completeness metric deliberately
-does not count as a complete piece.
+coverage; thirty adds another 58 rows for five additional complete pieces, with
+up to 24 added rows in one hunk. At twelve the increase is 64 / 495 =
+**12.9%**, with at most seven added rows for any sampled hunk. None of the sampled
+Swift pieces fits within twelve lines, so Swift gains openings rather than
+complete pieces. Openings identify long enclosing pieces without making them
+complete, which the completeness metric deliberately does not count.
 
 Reproduce with `Demo/context_corpus.py --root <checkout> --revision
 ce2b00e94ffdc7fcc28075e19d34716b7ff4941a --output <corpus.json>`, then
@@ -79,65 +87,65 @@ and a held parse released only after the visible file has actually drawn.
 
 ## Optimized viewer benchmark
 
-Verdict: **unproven** — this is a context feature, not a measured speedup. On the
-same host, mean first-frame time changed by +1.47 ms (+17.9%) in unified mode
-and -0.25 ms (-2.5%) side by side. Background coloring completion increased
-by 37.97 ms (+52.1%) and 42.04 ms (+56.4%). Host load differed between phases,
-so these observations do not isolate the cost of the implementation.
+Verdict: **slower** under the syntax policy — background coloring finishes 36.6
+ms (+46.1%) unified and 34.9 ms (+41.7%) side by side later, because context is
+collected then. Under the patch policy, which skips collection, there is no
+clear change. First-frame times are too noisy to show a difference in either
+policy.
 
-[All eight raw reports](syntax-context-benchmark.json) come from two fresh
-processes per layout per revision, on an Apple M2 Max running macOS 27.3.1
-(26C91), with `optimised: true`. Before used the viewer and demo sources from
-`ce2b00e94ffdc7fcc28075e19d34716b7ff4941a`; after enabled `.syntax()` with the
-12-line budget. Both used the same 34,209-byte, 18-file corpus patch and base
+[All 30 raw reports](syntax-context-benchmark.json) come from five fresh
+processes per layout and variant, on an Apple M2 Max running macOS 27.3.1
+(26C91), with `optimised: true`. Before is the viewer and demo built from
+`46c384b012c64009a5649f9577b2ed1f00737de4`, the commit this change sits on; the
+two after variants are one build of the change run with `--context patch` and
+`--context syntax`. The variants were interleaved (before, after patch, after
+syntax; unified then side by side), so they share the same load, which ranged
+from 5.17 to 10.96. All use the same 34,209-byte, 18-file corpus patch and base
 contents, a 1400×1000-point viewport at scale 2, highlighting and moves enabled,
 and the existing scroll/jump script. Each process began with empty in-memory
-highlight caches. Bazel caches were retained throughout. Load averages were
-10.77–13.93 before and 15.92–20.77 after.
+highlight caches.
 
-The values below are means of the two runs, including the mean of each run's
-95th-percentile timing. Memory is the benchmark's added process footprint after
-scrolling and jumping. The script's end-of-document step count can change when
-syntax context reveals additional rows.
+The values below are medians of five runs. Changes are relative to before.
+Memory is the benchmark's added process footprint after scrolling and jumping.
 
-| Layout       | Measurement          | Before |  After | Absolute change | Relative change |
-| ------------ | -------------------- | -----: | -----: | --------------: | --------------: |
-| Unified      | First frame, ms      |   8.21 |   9.68 |           +1.47 |          +17.9% |
-| Unified      | Contents colored, ms |  72.80 | 110.77 |          +37.97 |          +52.1% |
-| Unified      | Scroll p95, ms       |   1.22 |   1.44 |           +0.23 |          +18.5% |
-| Unified      | Jump p95, ms         |   3.83 |   4.25 |           +0.42 |          +11.0% |
-| Unified      | Added memory, MB     |  21.08 |  22.47 |           +1.39 |           +6.6% |
-| Side by side | First frame, ms      |   9.95 |   9.71 |           -0.25 |           -2.5% |
-| Side by side | Contents colored, ms |  74.48 | 116.52 |          +42.04 |          +56.4% |
-| Side by side | Scroll p95, ms       |   3.05 |   1.94 |           -1.11 |          -36.5% |
-| Side by side | Jump p95, ms         |   6.76 |   7.36 |           +0.60 |           +8.9% |
-| Side by side | Added memory, MB     |  23.34 |  23.02 |           -0.32 |           -1.4% |
+| Layout       | Measurement          | Before | After, patch |  Change, patch | After, syntax |  Change, syntax |
+| ------------ | -------------------- | -----: | -----------: | -------------: | ------------: | --------------: |
+| Unified      | First frame, ms      |  13.79 |        12.22 | -1.57 (-11.4%) |          8.62 |  -5.17 (-37.5%) |
+| Unified      | Contents colored, ms |  79.37 |        80.15 |  +0.78 (+1.0%) |        115.95 | +36.58 (+46.1%) |
+| Unified      | Scroll p95, ms       |   1.24 |         1.31 |  +0.07 (+5.6%) |          1.27 |   +0.03 (+2.4%) |
+| Unified      | Jump p95, ms         |   3.80 |         3.83 |  +0.03 (+0.8%) |          4.24 |  +0.44 (+11.6%) |
+| Unified      | Added memory, MB     |  20.73 |        20.56 |  -0.17 (-0.8%) |         22.83 |  +2.10 (+10.1%) |
+| Side by side | First frame, ms      |  15.07 |        17.93 | +2.86 (+19.0%) |          9.71 |  -5.36 (-35.6%) |
+| Side by side | Contents colored, ms |  83.74 |        82.01 |  -1.73 (-2.1%) |        118.64 | +34.90 (+41.7%) |
+| Side by side | Scroll p95, ms       |   1.48 |         1.56 |  +0.08 (+5.4%) |          1.70 |  +0.22 (+14.9%) |
+| Side by side | Jump p95, ms         |   5.57 |         5.67 |  +0.10 (+1.8%) |          6.65 |  +1.08 (+19.4%) |
+| Side by side | Added memory, MB     |  21.16 |        22.48 |  +1.32 (+6.2%) |         22.41 |   +1.25 (+5.9%) |
 
 Generate the benchmark inputs with the collector's `--benchmark-dir <dir>`
-option. Run `bazel run -c opt --remote_download_outputs=toplevel
-//lib/swift/diff-viewer/Demo:diff_viewer_demo -- bench <dir>/benchmark.patch
+option. Build each revision with `bazel build -c opt
+--remote_download_outputs=toplevel //lib/swift/diff-viewer/Demo:diff_viewer_demo`,
+keep a copy of each binary, and alternate `<binary> bench <dir>/benchmark.patch
 --base-dir <dir>/base --output <report.json>`, adding `--mode side-by-side` for
-that layout and `--context syntax` for the new policy. All eight invocations
-completed with exit code 0. Background coloring completed later in every after
-run; the held-parse test separately verifies that first-frame display does not
-wait for it.
+that layout and `--context patch` or `--context syntax` for the new build. All 30
+invocations exited with code 0. The held-parse test separately verifies that
+first-frame display does not wait for parsing.
 
 ## Visual evidence
 
 The Boss component harness rendered the real `PRDiffContent` in a headless,
-never-presented window, before and after, in both light and dark appearances.
-The target file was prefetched below an introductory file, then scrolled into
-view after preparation. This exercises the policy for a file not yet displayed.
-The snapshot title and commit labels are fixture metadata, not a live PR.
+never-presented window, in both light and dark appearances. The target file was
+prefetched below an introductory file, then scrolled into view after
+preparation. This exercises the policy for a file not yet displayed. The
+snapshot title and commit labels are fixture metadata, not a live PR.
 
-The four paired states cover the flag-list addition from #5800 in
-`engine_meta.rs`, an isolated match-arm edit inside the long
-`prepare_device_recreate` function from #5871, a compact annotated Rust test,
-and the flag-list patch with missing base contents. Two further images show
-Code context disabled. All 18 images were registered by the harness with
-`--attach`; images are not checked into the repository.
+The four states cover the flag-list addition from #5800 in `engine_meta.rs`, a
+one-line match arm edit inside the long `prepare_device_recreate` function added
+by #5871, a compact annotated Rust test, and the flag-list patch with missing
+base contents. Images are registered by the harness with `--attach` and are not
+checked into the repository.
 
-The inspected images show the flag-list's `matches!` condition and enclosing
-function, a 31-line expandable gap between the long function's opening and its
-change, and the complete test with its comment and attribute. Missing contents
-and the disabled setting both retain the original patch context.
+The long-function state shows the function's opening, a 61-line expandable gap,
+and then the opening of the enclosing `match`. The other states show the
+flag-list's `matches!` condition and enclosing function, the complete test with
+its comment and attribute, and the original patch context when base contents are
+missing.

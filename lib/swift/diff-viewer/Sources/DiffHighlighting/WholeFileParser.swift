@@ -7,7 +7,8 @@ import SwiftTreeSitter
 actor WholeFileParser {
     private var configurations: [HighlightLanguage: LanguageConfiguration] = [:]
 
-    func highlight(_ contents: Data, language: HighlightLanguage) throws -> FileSyntaxHighlights {
+    func highlight(_ contents: Data, language: HighlightLanguage,
+                   includingContext: Bool) throws -> FileSyntaxHighlights {
         try Task.checkCancellation()
         guard contents.count <= FullFileHighlighter.maximumContentBytes else { throw HighlightError.tooLarge }
         let source = try SyntaxProfile.measure("full.source") { try SourceText(contents) }
@@ -17,7 +18,8 @@ actor WholeFileParser {
         var colors = [SyntaxColor](repeating: .plain, count: source.bytes.count)
         var wrapOffsets: [Int32] = []
         let context = try paint(source: source, utf16: utf16, offsets: offsets, language: language,
-                                range: nil, allowFences: true, colors: &colors, wrapOffsets: &wrapOffsets)
+                                range: nil, allowFences: true, extractContext: includingContext,
+                                colors: &colors, wrapOffsets: &wrapOffsets)
         try Task.checkCancellation()
         var result = try SyntaxProfile.measure("full.compact") { try source.compact(colors, wrapOffsets: wrapOffsets) }
         result.context = context
@@ -165,8 +167,8 @@ actor WholeFileParser {
     }
 
     private func paint(source: SourceText, utf16: Data, offsets: [Int], language: HighlightLanguage,
-                       range: TSRange?, allowFences: Bool, colors: inout [SyntaxColor],
-                       wrapOffsets: inout [Int32]) throws -> SyntaxContext? {
+                       range: TSRange?, allowFences: Bool, extractContext: Bool,
+                       colors: inout [SyntaxColor], wrapOffsets: inout [Int32]) throws -> SyntaxContext? {
         try Task.checkCancellation()
         let config = try configuration(language)
         guard let (tree, root) = try SyntaxProfile.measure("full.parse", { try parseTree(utf16: utf16, language: language, range: range) }) else {
@@ -180,7 +182,7 @@ actor WholeFileParser {
         let context = try Self.paintCaptures(
             source: source, offsets: offsets, config: config, tree: tree, root: root, phase: "full", colors: &colors
         )
-        let structure = range == nil ? try SyntaxContextParser.extract(root: root, text: source.text, language: language) : nil
+        let structure = extractContext ? try SyntaxContextParser.extract(root: root, text: source.text, language: language) : nil
         guard let query = config.queries[.injections] else { return structure }
         for match in query.execute(node: root, in: tree).resolve(with: context) {
             try Task.checkCancellation()
@@ -193,7 +195,8 @@ actor WholeFileParser {
             // Protocol Buffers applies to `.proto` files only, not to fences.
             var unusedWrap: [Int32] = []
             _ = try paint(source: source, utf16: utf16, offsets: offsets, language: nested,
-                          range: injection.tsRange, allowFences: false, colors: &colors, wrapOffsets: &unusedWrap)
+                          range: injection.tsRange, allowFences: false, extractContext: false,
+                          colors: &colors, wrapOffsets: &unusedWrap)
         }
         return structure
     }

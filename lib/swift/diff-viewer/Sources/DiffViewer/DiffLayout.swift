@@ -634,12 +634,11 @@ package struct DiffLayout {
                 .min { abs($0 - gap) < abs($1 - gap) }
                 .map { (row.file, $0) }
         case let .hunkHeader(hunk), let .lines(hunk, _, _):
-            for boundary in [hunk, hunk + 1] {
-                if let gap = expansion.gaps.indices.first(where: { expansion.gaps[$0].index == boundary && remaining($0) }) {
-                    return (row.file, gap)
-                }
-            }
-            return nil
+            // A boundary can hold several pieces, ordered top to bottom: the
+            // nearest one above the hunk is the last, below it the first.
+            let above = expansion.gaps.indices.last { expansion.gaps[$0].index == hunk && remaining($0) }
+            let below = expansion.gaps.indices.first { expansion.gaps[$0].index == hunk + 1 && remaining($0) }
+            return (above ?? below).map { (row.file, $0) }
         case .fileHeader, .notice:
             return expansion.gaps.indices.first { remaining($0) }.map { (row.file, $0) }
         }

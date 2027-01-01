@@ -75,4 +75,112 @@ final class SyntaxContextParserTests: XCTestCase {
         let highlights = try await FullFileHighlighter().highlight(contents: Data(source.utf8), language: .rust)
         XCTAssertEqual(highlights.context?.ranges(changed: [3..<4], lineBudget: 20), [1..<6])
     }
+
+    func testOneLineCallsDoNotStandInForTheStructureAroundThem() async throws {
+        let filler = (0..<30).map { "    step(\($0))\n" }.joined()
+        let rustFiller = (0..<30).map { "    step(\($0));\n" }.joined()
+        try await assertContext(
+            .starlark, "deps = [\n    \"a\",\n    requirement(\"x\"),\n    \"b\",\n]\n",
+            change: "requirement", shows: ["deps = [", "\"b\"", "]"])
+        try await assertContext(
+            .swift, "func make() {\n" + filler + "    let items = [\n        item(\"a\"),\n        item(\"b\"),\n    ]\n}\n",
+            change: "item(\"a\")", shows: ["let items", "item(\"b\")", "    ]"])
+        try await assertContext(
+            .rust, "fn build(value: u8) -> Item {\n" + rustFiller
+                + "    Item {\n        name: value.to_string(),\n        count: 1,\n    }\n}\n",
+            change: "to_string", shows: ["Item {", "count: 1", "    }"])
+        try await assertContext(
+            .rust, "fn act(&self) {\n" + rustFiller
+                + "    if self.is_enabled()\n        && self.is_ready()\n        && self.is_idle() {\n        run();\n    }\n}\n",
+            change: "is_ready", shows: ["if self.is_enabled()", "is_idle", "run();"])
+    }
+
+    func testChangedLoopHeaderInALongFunctionShowsTheLoop() async throws {
+        let swift = (0..<30).map { "    step(\($0))\n" }.joined()
+        let script = (0..<30).map { "    step(\($0));\n" }.joined()
+        let body = (0..<30).map { "        use(\($0))\n" }.joined()
+        let examples: [(HighlightLanguage, String, String)] = [
+            (.swift, "func run() {\n" + swift + "    for item in items {\n" + body + "    }\n}\n", "for item"),
+            (.swift, "func run() {\n" + swift + "    while ready {\n" + body + "    }\n}\n", "while ready"),
+            (.swift, "func run() {\n" + swift + "    do {\n" + body + "    } catch {}\n}\n", "do {"),
+            (.python, "def run():\n" + swift + "    with lock:\n" + body, "with lock"),
+            (.python, "def run():\n" + swift + "    try:\n" + body + "    finally:\n        pass\n", "try:"),
+            (.typeScript, "function run() {\n" + script + "    for (const item of items) {\n" + body + "    }\n}\n", "for (const"),
+            (.typeScript, "function run() {\n" + script + "    while (ready) {\n" + body + "    }\n}\n", "while (ready"),
+        ]
+        for (language, source, header) in examples {
+            try await assertContext(language, source, change: header, shows: [header, "use(0)"], hides: ["use(20)"])
+        }
+    }
+
+    func testLongComputedPropertyIsADeclarationButAStoredPropertyIsNot() async throws {
+        let rows = (0..<40).map { "            Text(\"\($0)\")\n" }.joined()
+        try await assertContext(
+            .swift, "struct Screen: View {\n    let title: String\n\n    var body: some View {\n        VStack {\n"
+                + rows + "        }\n    }\n}\n",
+            change: "Text(\"30\")", shows: ["var body", "VStack"], hides: ["Text(\"20\")"])
+        let values = (0..<40).map { "        \"v\($0)\",\n" }.joined()
+        try await assertContext(
+            .swift, "struct Store {\n    let title: String\n\n\n\n    let items = [\n" + values + "    ]\n}\n",
+            change: "v30", shows: ["struct Store", "let items"], hides: ["v20"])
+    }
+
+    func testTypeScriptAliasAndEnumAreDeclarations() async throws {
+        let members = (0..<40).map { "    V\($0),\n" }.joined()
+        try await assertContext(.typeScript, "enum Kind {\n" + members + "}\n",
+                                change: "V30", shows: ["enum Kind"], hides: ["V20"])
+        let fields = (0..<40).map { "    f\($0): string;\n" }.joined()
+        try await assertContext(.typeScript, "type Record = {\n" + fields + "};\n",
+                                change: "f30", shows: ["type Record"], hides: ["f20"])
+    }
+
+    func testCommentLongerThanTheBudgetKeepsOnlyTheLinesNearestTheDeclaration() async throws {
+        let comment = (0..<40).map { "// reason \($0);\n" }.joined()
+        let body = (0..<30).map { "    step(\($0));\n" }.joined()
+        try await assertContext(.rust, comment + "#[inline]\nfn run() {\n" + body + "}\n",
+                                change: "step(20)", shows: ["reason 39;", "#[inline]", "fn run"],
+                                hides: ["reason 0;", "reason 20;"])
+    }
+
+    func testTrailingCommentDoesNotAttachToTheNextStatement() async throws {
+        let source = "fn run() {\n    let x = 1; // note\n    let y =\n        2;\n}\n"
+        let highlights = try await FullFileHighlighter().highlight(contents: Data(source.utf8), language: .rust)
+        XCTAssertEqual(highlights.context?.piece(containing: 4..<5)?.lines, 3..<5)
+    }
+
+    func testContextIsCollectedOnlyWhenRequestedAndSurvivesLaterPlainRequests() async throws {
+        let highlighter = FullFileHighlighter()
+        let source = Data("fn run() {\n    send();\n}\n".utf8)
+        let plain = try await highlighter.highlight(contents: source, language: .rust, includingContext: false)
+        XCTAssertNil(plain.context)
+        let full = try await highlighter.highlight(contents: source, language: .rust)
+        XCTAssertNotNil(full.context)
+        let later = try await highlighter.highlight(contents: source, language: .rust, includingContext: false)
+        XCTAssertEqual(later.context, full.context)
+    }
+
+    /// Selects context for the line containing `change` and checks which of the
+    /// source lines, named by a fragment of their text, it includes.
+    private func assertContext(_ language: HighlightLanguage, _ source: String, change: String,
+                               shows: [String], hides: [String] = [],
+                               file: StaticString = #filePath, line: UInt = #line) async throws {
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
+        func number(_ fragment: String) throws -> Int {
+            try XCTUnwrap(lines.firstIndex { $0.contains(fragment) }, fragment, file: file, line: line) + 1
+        }
+        let highlights = try await FullFileHighlighter().highlight(contents: Data(source.utf8), language: language)
+        let context = try XCTUnwrap(highlights.context, file: file, line: line)
+        let changed = try number(change)
+        let ranges = context.ranges(changed: [changed..<(changed + 1)], lineBudget: 12)
+        for fragment in shows {
+            let shown = try number(fragment)
+            XCTAssertTrue(ranges.contains { $0.contains(shown) },
+                          "\(language) should show \(fragment): \(ranges)", file: file, line: line)
+        }
+        for fragment in hides {
+            let hidden = try number(fragment)
+            XCTAssertFalse(ranges.contains { $0.contains(hidden) },
+                           "\(language) should hide \(fragment): \(ranges)", file: file, line: line)
+        }
+    }
 }

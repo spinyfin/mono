@@ -15,17 +15,17 @@ private struct ContextKinds {
     static func forLanguage(_ language: HighlightLanguage) -> Self {
         switch language {
         case .rust:
-            Self("let_declaration expression_statement if_expression match_expression match_arm arguments array_expression struct_expression macro_invocation",
+            Self("let_declaration expression_statement if_expression match_expression match_arm for_expression while_expression loop_expression arguments array_expression struct_expression macro_invocation",
                  "function_item impl_item struct_item enum_item trait_item mod_item")
         case .swift:
-            Self("property_declaration assignment if_statement guard_statement switch_statement switch_entry call_expression array_literal dictionary_literal",
+            Self("property_declaration assignment if_statement guard_statement switch_statement switch_entry for_statement while_statement repeat_while_statement do_statement call_expression array_literal dictionary_literal",
                  "function_declaration class_declaration protocol_declaration init_declaration")
         case .python, .starlark:
-            Self("expression_statement assignment if_statement elif_clause for_statement while_statement return_statement call list dictionary tuple argument_list",
+            Self("expression_statement assignment if_statement elif_clause for_statement while_statement with_statement try_statement return_statement call list dictionary tuple argument_list",
                  "function_definition class_definition decorated_definition")
         case .typeScript, .tsx:
-            Self("expression_statement lexical_declaration return_statement if_statement switch_case arguments array object jsx_element",
-                 "function_declaration method_definition class_declaration interface_declaration arrow_function")
+            Self("expression_statement lexical_declaration return_statement if_statement switch_case for_statement for_in_statement while_statement try_statement arguments array object jsx_element",
+                 "function_declaration method_definition class_declaration interface_declaration type_alias_declaration enum_declaration arrow_function")
         case .yaml:
             Self("block_mapping_pair block_sequence_item flow_mapping flow_sequence", "block_mapping block_sequence")
         case .markdown:
@@ -77,12 +77,17 @@ enum SyntaxContextParser {
                 let openingEnd = body.map { line($0.range.location) + 1 } ?? (range.lowerBound + 3)
                 let nameEnd = node.child(byFieldName: "name").map { lines($0).upperBound } ?? range.lowerBound + 1
                 let cappedEnd = min(openingEnd, range.lowerBound + 3)
+                // Swift uses one kind for stored and computed properties.
+                let computed = kind == "property_declaration"
+                    && children.contains { $0.nodeType == "computed_property" }
                 nodes.append(SyntaxContextNode(lines: start..<range.upperBound,
                                                opening: start..<min(range.upperBound, max(cappedEnd, nameEnd)),
-                                               declaration: kinds.declarations.contains(kind)))
+                                               declaration: computed || kinds.declarations.contains(kind),
+                                               codeStart: range.lowerBound))
             }
             var leading = prefix
             var previousEnd: Int?
+            var codeEnd: Int?
             for child in children {
                 let childKind = child.nodeType ?? ""
                 let childLines = lines(child)
@@ -91,9 +96,13 @@ enum SyntaxContextParser {
                 if let end = previousEnd, childLines.lowerBound > end + 1 { leading = nil }
                 pending.append((child, leading))
                 if attachment {
-                    if leading == nil { leading = childLines.lowerBound }
+                    // A comment after code on the same line describes that code,
+                    // not the sibling that follows.
+                    let trailing = childKind.contains("comment") && childLines.lowerBound == codeEnd
+                    if leading == nil, !trailing { leading = childLines.lowerBound }
                 } else {
                     leading = nil
+                    codeEnd = childLines.upperBound - 1
                 }
                 previousEnd = childLines.upperBound - 1
             }

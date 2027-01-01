@@ -30,12 +30,19 @@ struct PRDiffPlainProtoHighlighter: SyntaxHighlighting {
 
     func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?,
                     newContents: Data?, language: String) async throws -> DiffSyntaxHighlights {
+        try await highlights(document: document, file: file, oldContents: oldContents,
+                             newContents: newContents, language: language, includingContext: true)
+    }
+
+    func highlights(document: DiffDocument, file: DiffFileID, oldContents: Data?, newContents: Data?,
+                    language: String, includingContext: Bool) async throws -> DiffSyntaxHighlights {
         guard HighlightLanguage(name: language) != .proto else {
             return DiffSyntaxHighlights(lines: [:], oldStatus: .unsupportedLanguage,
                                         newStatus: .unsupportedLanguage)
         }
         return try await base.highlights(document: document, file: file, oldContents: oldContents,
-                                         newContents: newContents, language: language)
+                                         newContents: newContents, language: language,
+                                         includingContext: includingContext)
     }
 }
 

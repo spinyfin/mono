@@ -47,7 +47,7 @@ enum SyntaxContextComponentScene {
             #if canImport(DiffViewer)
             let fixture = try load(context)
             BossDefaults.store.set("unified", forKey: PRDiffLayout.preferenceKey)
-            BossDefaults.store.set(!context.arguments.contains("--no-code-context"), forKey: "prDiff.syntaxContext")
+            BossDefaults.store.set(!context.arguments.contains("--no-code-context"), forKey: PRDiffLayout.syntaxContextPreferenceKey)
             let padding = (1...45).map { "+Review introduction line \($0)\n" }.joined()
             func neighbour(_ path: String) -> PRDiffFile {
                 PRDiffFile(path: path, additions: 45, deletions: 0, status: "added", omissionReason: nil,
