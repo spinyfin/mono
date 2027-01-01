@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>iPhone command step</title>
+    <link rel="stylesheet" href="runbook-ui.css" />
+  </head>
+  <body>
+    <div class="phone-wrap">
+      <div class="phone">
+        <div class="phone-bar">Runbook</div>
+        <div class="phone-body">
+          <div class="progress-line">Release Boss iOS to TestFlight · 4 / 8 checked</div>
+          <div class="box">
+            <div class="kicker">Step 5 of 8</div>
+            <h2>
+              <span class="code">S5</span> Store four new Buildkite cluster secrets
+              <span class="badge amber">Your turn</span>
+            </h2>
+            <div class="actor">You · after S3</div>
+          </div>
+          <div class="box">
+            <div class="prose">
+              Upload the iOS signing secrets and grant pipeline access on the shared secrets.
+            </div>
+            <div class="cmd" style="flex-direction: column">
+              <div>
+                base64 -i <span class="ph">&lt;path-to-exported-cert.p12&gt;</span> | tr -d '\n' |
+                pbcopy
+              </div>
+              <div class="cmd-actions" style="align-self: flex-end; margin-top: 8px">
+                <button class="btn">Copy</button>
+              </div>
+            </div>
+            <div class="hint">
+              Run this in the terminal on your Mac. There is no Put in terminal and no view of the
+              Mac terminal on the phone.
+            </div>
+            <div class="actions">
+              <button class="btn">Check</button>
+              <button class="btn">Ask Coordinator about step…</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="phone-caption">
+      Phase 2 iPhone command step: highlighted fill-in values, Copy, and “Run this in the terminal
+      on your Mac”. No terminal, no Put in terminal. The step still ticks itself when the Mac-side
+      check passes.
+    </p>
+  </body>
+</html>
