@@ -1105,6 +1105,54 @@ fn unchanged_resubmission_on_same_head_after_round_three_approval_does_not_open_
 }
 
 #[test]
+fn changed_plan_after_approval_preserves_review_round_cap() {
+    let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_convergence_review(false).unwrap();
+
+    for round in 1..DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS {
+        submit_with_bg(
+            &db,
+            &design,
+            &execution,
+            &plan(&format!("Draft {round}")),
+            &format!("cap-r{round}"),
+        );
+        let binding = claim_review_event(&db, &design);
+        db.resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Revise."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::RequestChanges,
+                findings: vec![format!("Fix round {round}")],
+                question: None,
+            },
+        )
+        .unwrap();
+    }
+    submit_with_bg(&db, &design, &execution, &plan("Approved at round 3"), "cap-r3");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Approved round 3."),
+        GatekeeperResolution::ProjectPlanReview {
+            verdict: ProjectPlanReviewVerdict::Approve,
+            findings: vec![],
+            question: None,
+        },
+    )
+    .unwrap();
+    let approved = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(approved.review.status, ProjectPlanReviewStatus::Approved);
+    assert_eq!(approved.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
+
+    submit_with_bg(&db, &design, &execution, &plan("Changed entry"), "cap-changed");
+    let pending = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(pending.review.status, ProjectPlanReviewStatus::Pending);
+    assert_eq!(pending.review.round, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
+    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
+}
+
+#[test]
 fn design_revision_worker_proposals_list_surfaces_parent_design_plan_verdict() {
     let (_dir, db, design, execution) = fixture();
     let plan_proposal = submit_with_bg(&db, &design, &execution, &plan("Parent design plan"), "parent-p1");

@@ -1641,22 +1641,7 @@ impl WorkDb {
                         || record.ci_rerun_on_yes.is_some()
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || disposition_requires_human {
-                        let wants_retry_ci = match &answer {
-                            OperatorAnswer::MultipleChoice { value } => answer_type
-                                .choice_disposition(value)
-                                .is_some_and(|d| d == ChoiceDisposition::RetryCi),
-                            _ => false,
-                        };
-                        let message = if disposition_requires_human && wants_retry_ci {
-                            "Bypasses and owner dispositions require the human. If this card recommends re-running \
-                             infrastructure-failed CI checks on the PR, inspect the failing checks with `bossctl ci log` \
-                             and trigger the re-run first with `bossctl ci retry --pr <pr> --reason \"...\"`, then resolve \
-                             with `--outcome answer` (forward only when the failure is non-infrastructure or the per-head \
-                             retry limit is exhausted)."
-                        } else {
-                            "Bypasses and owner dispositions require the human."
-                        };
-                        return Err(refuse(Refusal::HumanOnly, message));
+                        return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
                     if has_bound_proposal_answer_actions(tx, event)? {
                         return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));

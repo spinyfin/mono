@@ -134,15 +134,6 @@ struct DiscoveredPrCi {
 }
 
 async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_url: &str) -> Result<DiscoveredPrCi> {
-    discover_pr_failures_with_options(server_state, work_db, pr_url, true).await
-}
-
-async fn discover_pr_failures_with_options(
-    server_state: &ServerState,
-    work_db: &WorkDb,
-    pr_url: &str,
-    include_in_flight_failures: bool,
-) -> Result<DiscoveredPrCi> {
     let probe = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, server_state.merge_probe.probe(pr_url))
         .await
         .map_err(|_| anyhow!("timed out probing PR `{pr_url}`"))?
@@ -155,8 +146,7 @@ async fn discover_pr_failures_with_options(
     let mut failures = match &probe.state {
         boss_engine_merge_poller::PrLifecycleState::Open(open) => match &open.ci {
             boss_engine_merge_poller::OpenPrCiStatus::Failing { failures } => failures.clone(),
-            _ if include_in_flight_failures => live_failed_required_checks_from_probe(&probe),
-            _ => Vec::new(),
+            _ => live_failed_required_checks_from_probe(&probe),
         },
         _ => Vec::new(),
     };
@@ -164,7 +154,7 @@ async fn discover_pr_failures_with_options(
         currently_failing = true;
     }
     if failures.is_empty() {
-        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref(), include_in_flight_failures);
+        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref());
     }
     Ok(DiscoveredPrCi::builder()
         .pr_url(pr_url)
@@ -204,12 +194,7 @@ fn live_failed_required_checks_from_probe(
     out
 }
 
-fn fallback_stored_failures(
-    work_db: &WorkDb,
-    pr_url: &str,
-    head_sha: Option<&str>,
-    include_classifications: bool,
-) -> Vec<RequiredCheckFailure> {
+fn fallback_stored_failures(work_db: &WorkDb, pr_url: &str, head_sha: Option<&str>) -> Vec<RequiredCheckFailure> {
     let Some(pr_number) = pr_url::pr_number_from_url(pr_url) else {
         return Vec::new();
     };
@@ -262,9 +247,7 @@ fn fallback_stored_failures(
                 }
             }
         }
-        if include_classifications
-            && let Ok(stored) = work_db.stored_classification_failures_for_head(&item.owner.id, head_sha)
-        {
+        if let Ok(stored) = work_db.stored_classification_failures_for_head(&item.owner.id, head_sha) {
             for (check_name, job_id, url) in stored {
                 if out.iter().any(|existing| existing.name == check_name) {
                     continue;
@@ -1592,7 +1575,7 @@ pub(super) async fn execute_owner_approved_ci_rerun(
         None => {}
     }
 
-    let ci = discover_pr_failures_with_options(server_state, work_db, &spec.pr_url, true)
+    let ci = discover_pr_failures(server_state, work_db, &spec.pr_url)
         .await
         .map_err(OwnerCiRerunError::Provider)?;
     let expected_head = spec.head_sha.trim();

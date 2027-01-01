@@ -442,7 +442,7 @@ async fn resume_type_answer_is_accepted_and_the_work_re_dispatches() {
 }
 
 #[tokio::test]
-async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
+async fn park_archive_and_discard_answers_stay_human_only() {
     for (mut answer_type, choice) in [
         (verbs_exhausted_card(), "Hold this work"),
         (verbs_exhausted_card(), "Drop this review pass"),

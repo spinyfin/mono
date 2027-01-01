@@ -515,10 +515,9 @@ options is the right next step, resolve with `--outcome re-brief` or
 `--outcome push-back` instead of answering a choice nobody selected or
 forwarding. The engine withdraws the question and starts one new run with the
 repaired brief or the feedback. Park, archive, retry-CI, prerequisite,
-file-count bypass, and other bound options still require the owner. If a
-   card's recommended `retry_ci`
-option is to restart or re-run failed CI checks on a PR, do not stop at a
-`human_only` answer refusal and forward: run `bossctl ci log` and
+file-count bypass, and other bound options still require the owner. If a card's
+recommended `retry_ci` option is to restart or re-run failed CI checks on a PR,
+do not stop at a `human_only` answer refusal and forward: run `bossctl ci log` and
 `bossctl ci retry` first as instructed above, then resolve with `--outcome
 answer` (only forward if the failure is non-infrastructure, ambiguous, or past
 the per-head retry bound). For other cards, if an answer is refused as

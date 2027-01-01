@@ -1531,7 +1531,7 @@ async fn repeat_infra_failure_after_per_head_bound_escalates_to_owner_and_new_he
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
 
     // Passing `--answer "Start the checks again now"` after an audited `retry_ci_job`
-    // also withdraws the card cleanly without `bg_coordinator_resume_answers`.
+    // also withdraws the card cleanly.
     let first_resolve = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",

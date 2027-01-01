@@ -6,9 +6,6 @@
 //! after the review rules changed; resubmitting the unchanged entries must not
 //! reopen review, spend a review round, or raise an owner card. Any change to
 //! the entries, edges or merge-order hints is reviewed as usual.
-//!
-//! Any change to
-//! the entries, edges or merge-order hints is reviewed as usual.
 
 use rusqlite::{Transaction, params};
 

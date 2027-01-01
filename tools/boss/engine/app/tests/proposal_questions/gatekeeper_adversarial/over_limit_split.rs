@@ -555,7 +555,7 @@ async fn pre_existing_open_and_pending_questions_are_retired_with_a_note_when_au
 }
 
 #[tokio::test]
-async fn unwired_answer_effects_fail_loudly_in_triage_and_kill_switch_toggles_live() {
+async fn unwired_answer_effects_fail_loudly_in_triage() {
     let (state, _dir, item) = fixture();
     question(&state, &item, json!({"kind": "yes_no"}));
 
