@@ -430,10 +430,7 @@ fn collect_cte_names(toks: &[Tok<'_>], names: &mut HashSet<String>) {
         {
             i += 1;
         }
-        loop {
-            let Some(Tok::Word(name)) = toks.get(i) else {
-                break;
-            };
+        while let Some(Tok::Word(name)) = toks.get(i) {
             i += 1;
             // Optional column list: cte(a, b, c)
             if matches!(toks.get(i), Some(Tok::LParen)) {
