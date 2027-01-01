@@ -71,12 +71,23 @@ extension DiffNSView {
 
     /// Applies prose wrap offsets for `file` while keeping the line under the
     /// sticky header pinned in place (and leaves off-screen files wrapped
-    /// before they are shown).
+    /// before they are shown). Only arrivals for files below the viewport
+    /// avoid dismissing annotations and resetting every accessibility element;
+    /// files in or above the visible area still affect it. Wrapping-off
+    /// storage also leaves annotations and accessibility elements untouched.
     private func applyWrapInfo(_ info: DiffLayout.FileWrapInfo?, forFile file: Int) {
+        guard let model else { return }
+        if !model.wrapsLines {
+            storeWrapInfoWithoutLayoutChange(info, ofFile: file)
+            repaint(file: file)
+            return
+        }
         var changed = false
-        mutateLayoutKeepingPlace { changed = $0.setWrapInfo(info, ofFile: file) }
-        if changed, let model {
-            measure(model, shrink: true)
+        mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+            changed = $0.setWrapInfo(info, ofFile: file)
+        }
+        if changed, let current = self.model {
+            measure(current, shrink: true)
         } else {
             repaint(file: file)
         }

@@ -13,7 +13,8 @@ enum PRDiffComponentScene {
         defaultSize: CGSize(width: 960, height: 760),
         states: ["files", "single", "empty", "error", "loading", "omitted", "oversized", "computed",
                  "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize", "code-resize", "mixed-resize",
-                 "proto-full", "proto-hunk"],
+                 "proto-full", "proto-hunk",
+                 "wrap-docstring", "wrap-raw-string", "wrap-shell"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             if context.arguments.contains("--legacy")
@@ -105,6 +106,8 @@ enum PRDiffComponentScene {
         switch state {
         case "computed": ComputedFixtureContents()
         case "proto-full": ProtoFixtureContents()
+        case "wrap-docstring", "wrap-raw-string", "wrap-shell":
+            ProseWrapFixture.contents(for: state ?? "")
         default: nil
         }
     }
@@ -139,6 +142,14 @@ enum PRDiffComponentScene {
     #endif
 
     static func snapshot(state: String, longPath: Bool = false) -> PRDiffSnapshot {
+        if let file = ProseWrapFixture.file(for: state) {
+            return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
+                                  baseSha: "1234567890", headSha: "abcdef1234",
+                                  fetchedAt: "2026-12-17T15:00:00Z",
+                                  files: [PRDiffFile(path: file.path, additions: UInt64(file.lines.count),
+                                                     deletions: 0, status: "added", omissionReason: nil,
+                                                     patch: file.patch, previousPath: nil)])
+        }
         if ["markdown-anchor", "markdown-resize", "code-resize", "mixed-resize"].contains(state) {
             let lines = [String(repeating: "Reader anchor paragraph with wrapped words. ", count: state == "mixed-resize" ? 2 : 40)]
                 + (0..<(state == "mixed-resize" ? 2 : 80)).map { "Following source line \($0)" }
@@ -312,3 +323,60 @@ private struct ComputedFixtureContents: DiffContentProvider {
     }
 }
 #endif
+
+private enum ProseWrapFixture {
+    struct File {
+        let path: String
+        let lines: [String]
+
+        var source: String { lines.joined(separator: "\n") + "\n" }
+        var patch: String {
+            "@@ -0,0 +1,\(lines.count) @@\n" + lines.map { "+\($0)\n" }.joined()
+        }
+    }
+
+    static func file(for state: String) -> File? {
+        switch state {
+        case "wrap-docstring":
+            return File(path: "scripts/report.py", lines: [
+                "def build_report(name):",
+                "    \"\"\"Long summary sentence explaining how the recovery procedure preserves every original source line for later review.",
+                "    A second paragraph continues the explanation for reviewers who have not seen the surrounding code or its history.",
+                "    Closing sentence that finishes the summary on the same line as the delimiter.\"\"\"",
+                "    return name",
+            ])
+        case "wrap-raw-string":
+            return File(path: "Sources/Prompt.swift", lines: [
+                "let prompt = #\"\"\"",
+                "    This paragraph inside a Swift raw multi-line string explains the whole recovery procedure in plain English sentences for reviewers.",
+                "    Value is \\#(currentValue) and this interpolated line should never wrap even though it reads like prose in the source.",
+                "    \"\"\"#",
+            ])
+        case "wrap-shell":
+            return File(path: "deploy/release.yaml", lines: [
+                "run: |",
+                "  #!/bin/bash",
+                "  set -euo pipefail",
+                "  echo \"Building the release bundle for all supported targets now\"",
+                "  echo \"Packaging the artifacts into the output directory for upload\"",
+            ])
+        default:
+            return nil
+        }
+    }
+
+    #if canImport(DiffViewer)
+    static func contents(for state: String) -> (any DiffContentProvider)? {
+        guard let file = file(for: state) else { return nil }
+        return ProseWrapContents(file: file)
+    }
+
+    private struct ProseWrapContents: DiffContentProvider {
+        let file: File
+
+        func contents(for _: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
+            DiffFileContents(old: nil, new: Data(file.source.utf8))
+        }
+    }
+    #endif
+}

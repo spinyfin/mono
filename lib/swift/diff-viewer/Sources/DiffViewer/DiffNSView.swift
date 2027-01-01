@@ -866,6 +866,17 @@ public final class DiffNSView: NSView {
         stickyHeader.needsDisplay = true
     }
 
+    /// Records wrap offsets for `file` without rebuilding heights, dropping
+    /// other files' caches, resetting accessibility, or dismissing annotations.
+    /// Colour arrival then repaints that file only.
+    func storeWrapInfoWithoutLayoutChange(_ info: DiffLayout.FileWrapInfo?, ofFile file: Int) {
+        guard var model else { return }
+        _ = model.setWrapInfo(info, ofFile: file)
+        suppressAnnotationDismissal = true
+        self.model = model
+        suppressAnnotationDismissal = false
+    }
+
     @discardableResult
     package func expandContext(_ amount: DiffContextExpand, file: Int, gap: Int) -> Bool {
         guard model?.expansion(ofFile: file) != nil else { return false }

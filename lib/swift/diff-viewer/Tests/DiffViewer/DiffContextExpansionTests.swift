@@ -938,25 +938,6 @@ private actor RecordingProvider: DiffContentProvider {
     }
 }
 
-private actor AsyncGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    var hasWaiter: Bool { !waiters.isEmpty }
-
-    func wait() async {
-        guard !isOpen else { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func open() {
-        isOpen = true
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending { waiter.resume() }
-    }
-}
-
 private actor GatedProvider: DiffContentProvider {
     private let contents: DiffFileContents
     private let gatedFile: DiffFileID
