@@ -429,14 +429,15 @@ async fn followup_backlog_waits_for_background_coordinator_flag() {
         db.active_bg_coordinator_events().unwrap().is_empty(),
         "follow-up groups must not be queued while background_coordinator is off"
     );
-    let conn = db.connect().unwrap();
-    let count: i64 = conn
-        .query_row(
+    let count: i64 = {
+        let conn = db.connect().unwrap();
+        conn.query_row(
             "SELECT COUNT(*) FROM gatekeeper_events WHERE trigger_kind = 'followup_proposals'",
             [],
             |row| row.get(0),
         )
-        .unwrap();
+        .unwrap()
+    };
     assert_eq!(
         count, 0,
         "no followup_proposals event should be created while the coordinator is off"
