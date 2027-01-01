@@ -1,0 +1,28 @@
+load("@mono_crates_rs//boss-runbook-format:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "runbook_format",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_runbook_format",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "runbook_format_test",
+    size = "small",
+    srcs = glob(["tests/**/*.rs"]),
+    compile_data = [
+        "//tools/boss/docs:runbook_format_examples",
+        "//tools/remote-execution/runbooks:format_example",
+    ],
+    crate_root = "tests/existing_runbooks_parse.rs",
+    edition = "2024",
+    deps = [":runbook_format"],
+)
