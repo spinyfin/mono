@@ -6,19 +6,24 @@ pub mod attention_service;
 pub mod host_lifecycle;
 pub mod merge_review_service;
 mod read;
+pub mod runs_service;
 pub mod settings_app_update;
 pub mod settings_hosts;
 pub mod settings_metrics;
 pub mod settings_retention;
+pub mod transcript;
 pub mod work_catalog_service;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use boss_client_grpc::{ExtraServices, MethodPolicy};
-use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendRequest, MetricLiveEntry, WrapperPushOutcome};
+use boss_protocol::{
+    EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, MetricLiveEntry, WrapperPushOutcome,
+};
 use boss_protocol_client_operator::v1::attention_service_server::AttentionServiceServer;
 use boss_protocol_client_operator::v1::merge_review_service_server::MergeReviewServiceServer;
+use boss_protocol_client_operator::v1::runs_service_server::RunsServiceServer;
 use boss_protocol_client_operator::v1::settings_service_server::SettingsServiceServer;
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogServiceServer;
 use boss_work_db::WorkDb;
@@ -26,9 +31,17 @@ use tonic::Status;
 
 pub use attention_service::AttentionServiceImpl;
 pub use merge_review_service::MergeReviewServiceImpl;
+pub use runs_service::RunsServiceImpl;
 
 pub use boss_engine_storage_values::retention_pass::{RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 pub use work_catalog_service::WorkCatalogServiceImpl;
+
+/// Resolve a canonical or friendly work-item reference strictly, mapping
+/// missing items to `NOT_FOUND` and malformed/ambiguous references to
+/// `INVALID_ARGUMENT`.
+pub fn resolve_work_item_strict(db: &WorkDb, work_item_id: &str) -> Result<String, Box<Status>> {
+    read::resolve_work_item(db, work_item_id)
+}
 
 /// Process-local engine surface used by operator gRPC handlers (implemented by
 /// `engine/app` and by test doubles). `client-operator` never depends on
@@ -38,7 +51,6 @@ pub trait OperatorRuntime: Send + Sync {
     /// Open a read connection for database-backed queries that do not queue
     /// behind the ordered request lane.
     fn read_db(&self) -> Result<WorkDb, Box<Status>>;
-
     /// Apply the legacy frontend socket's admission decision for an operator
     /// RPC carrying an internal [`FrontendRequest`].
     fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>>;
@@ -62,7 +74,6 @@ pub trait OperatorRuntime: Send + Sync {
     /// app-update status replies so `bossctl update` can confirm the new
     /// engine came up, not only that the app relaunched.
     fn engine_version(&self) -> String;
-
     /// Live in-memory metric entries (metrics RPCs only).
     fn live_metrics(&self) -> Vec<MetricLiveEntry> {
         Vec::new()
@@ -90,6 +101,19 @@ pub trait OperatorRuntime: Send + Sync {
             "retention passes are not supported by this runtime",
         )))
     }
+
+    /// Admit and dispatch an internal [`FrontendRequest`] through the engine's
+    /// existing handler, returning its single reply event.
+    async fn dispatch_local_request(
+        &self,
+        peer_pid: Option<i32>,
+        request: FrontendRequest,
+    ) -> Result<FrontendEvent, Box<Status>> {
+        let _ = (peer_pid, request);
+        Err(Box::new(Status::unimplemented(
+            "local request dispatch is not configured",
+        )))
+    }
 }
 
 /// Operator services and their composed caller policies.
@@ -112,6 +136,7 @@ impl OperatorServices {
         policies.extend_from_slice(settings_app_update::POLICIES);
         policies.extend_from_slice(settings_metrics::POLICIES);
         policies.extend_from_slice(settings_retention::POLICIES);
+        policies.extend_from_slice(runs_service::POLICIES);
         policies
     }
 }
@@ -145,5 +170,6 @@ impl ExtraServices for OperatorServices {
         add!(SettingsServiceServer::new(settings_hosts::SettingsServiceImpl::new(
             self.runtime.clone()
         )));
+        add!(RunsServiceServer::new(RunsServiceImpl::new(self.runtime.clone())));
     }
 }

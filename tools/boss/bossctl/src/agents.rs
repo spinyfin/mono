@@ -1766,6 +1766,8 @@ fn parse_transcript_tail_events(
     }
 }
 
+const GET_EXECUTION_TRANSCRIPT_PATH: &str = "/boss.client.v1.RunsService/GetExecutionTranscript";
+
 pub(crate) async fn agents_transcript(
     socket_path: &Option<String>,
     json: bool,
@@ -1804,6 +1806,143 @@ pub(crate) async fn agents_transcript(
         }
     };
 
+    use boss_protocol_client_operator::v1::{GetExecutionTranscriptRequest, TranscriptFormat as ProtoTranscriptFormat};
+    let proto_format = match format {
+        TranscriptFormat::Text => ProtoTranscriptFormat::Text,
+        TranscriptFormat::Jsonl => ProtoTranscriptFormat::Jsonl,
+        TranscriptFormat::Markdown => ProtoTranscriptFormat::Markdown,
+    };
+    let api = crate::api_client::ApiClient::connect(socket_path, crate::api_client::PermissionHint::CoordinatorAllowed)
+        .await?;
+    let runs_client = api.runs_client();
+    let mut chunk_offset = 0u64;
+    let mut assembled: Option<boss_protocol_client_operator::v1::GetExecutionTranscriptResponse> = None;
+    loop {
+        let outcome = api
+            .call_outcome(GET_EXECUTION_TRANSCRIPT_PATH, || {
+                let mut runs_client = runs_client.clone();
+                let body = GetExecutionTranscriptRequest {
+                    run_id: run_id.clone(),
+                    lines: lines as u64,
+                    format: proto_format as i32,
+                    no_tools,
+                    chunk_offset,
+                    max_response_bytes: 0,
+                };
+                async move {
+                    runs_client
+                        .get_execution_transcript(crate::api_client::request(body))
+                        .await
+                }
+            })
+            .await?;
+        match outcome {
+            crate::api_client::ApiCallOutcome::Ok(response) => {
+                let page = response.into_inner();
+                let next = page.next_chunk_offset;
+                match assembled.as_mut() {
+                    None => assembled = Some(page),
+                    Some(acc) => {
+                        acc.lines.extend(page.lines);
+                        acc.events.extend(page.events);
+                        if let Some(rendered_chunk) = page.rendered {
+                            acc.rendered.get_or_insert_with(String::new).push_str(&rendered_chunk);
+                        }
+                        acc.next_chunk_offset = None;
+                    }
+                }
+                match next {
+                    Some(next_offset) if next_offset > chunk_offset => chunk_offset = next_offset,
+                    Some(_) => {
+                        anyhow::bail!("server returned non-advancing next_chunk_offset for GetExecutionTranscript")
+                    }
+                    None => {
+                        return render_transcript_api_response(json, format, assembled.expect("assembled response"));
+                    }
+                }
+            }
+            crate::api_client::ApiCallOutcome::DisabledByFlag { flag, message } => {
+                if assembled.is_some() {
+                    anyhow::bail!(
+                        "engine disabled `{GET_EXECUTION_TRANSCRIPT_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
+                    );
+                }
+                return agents_transcript_legacy(&mut client, json, run_id, lines, format, no_tools).await;
+            }
+        }
+    }
+}
+
+fn render_transcript_api_response(
+    json: bool,
+    format: TranscriptFormat,
+    response: boss_protocol_client_operator::v1::GetExecutionTranscriptResponse,
+) -> Result<()> {
+    let transcript_path = response.transcript_path;
+    let truncated = response.truncated;
+    if format == TranscriptFormat::Text || format == TranscriptFormat::Markdown {
+        let rendered = response
+            .rendered
+            .ok_or_else(|| anyhow::anyhow!("missing rendered transcript in GetExecutionTranscript response"))?;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "run_id": response.run_id,
+                    "transcript_path": transcript_path,
+                    "rendered": rendered,
+                    "truncated": truncated,
+                })
+            );
+        } else {
+            if truncated {
+                println!(
+                    "transcript {transcript_path} (showing last {} lines; older content omitted)",
+                    response.line_count
+                );
+            } else {
+                println!("transcript {transcript_path} ({} lines)", response.line_count);
+            }
+            print!("{rendered}");
+        }
+        return Ok(());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "run_id": response.run_id,
+                "transcript_path": transcript_path,
+                "lines": response.lines,
+                "truncated": truncated,
+            })
+        );
+    } else {
+        if truncated {
+            println!(
+                "transcript {transcript_path} (showing last {} lines; older content omitted)",
+                response.lines.len()
+            );
+        } else {
+            println!("transcript {transcript_path} ({} lines)", response.lines.len());
+        }
+        for line in response.lines {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// Previous legacy-socket + client-side transcript parsing path, kept only
+/// while the `client_operator_api` kill switch is off.
+async fn agents_transcript_legacy(
+    client: &mut BossClient,
+    json: bool,
+    run_id: String,
+    lines: usize,
+    format: TranscriptFormat,
+    no_tools: bool,
+) -> Result<()> {
     let response = client
         .send_request(&FrontendRequest::TailRunTranscript {
             run_id: run_id.clone(),

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_client_operator::{OperatorRuntime, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
-    AppUpdatePhase, AppUpdateResult, EngineToAppRequest, EngineToAppResponse, FrontendRequest, MetricLiveEntry,
+    AppUpdatePhase, AppUpdateResult, EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest,
+    MetricLiveEntry,
 };
 use boss_work_db::WorkDb;
 use tonic::Status;
@@ -26,6 +27,15 @@ pub trait RuntimeExtension: Send + Sync {
         policy: Option<RetentionPassPolicy>,
         dry_run: bool,
     ) -> Result<RetentionPassReport, Box<Status>>;
+    async fn dispatch_local_request(
+        &self,
+        _peer_pid: Option<i32>,
+        _request: FrontendRequest,
+    ) -> Result<FrontendEvent, Box<Status>> {
+        Err(Box::new(Status::unimplemented(
+            "local request dispatch is not configured",
+        )))
+    }
 }
 
 /// An [`OperatorRuntime`] over one database.
@@ -147,6 +157,19 @@ impl OperatorRuntime for TestRuntime {
             Some(extension) => extension.run_retention_pass(target, policy, dry_run).await,
             None => Err(Box::new(Status::unimplemented(
                 "retention passes are not supported by this runtime",
+            ))),
+        }
+    }
+
+    async fn dispatch_local_request(
+        &self,
+        peer_pid: Option<i32>,
+        request: FrontendRequest,
+    ) -> Result<FrontendEvent, Box<Status>> {
+        match &self.extension {
+            Some(extension) => extension.dispatch_local_request(peer_pid, request).await,
+            None => Err(Box::new(Status::unimplemented(
+                "local request dispatch is not configured",
             ))),
         }
     }

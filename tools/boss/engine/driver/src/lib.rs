@@ -47,6 +47,7 @@ pub mod path_guard;
 mod runtime_location;
 pub mod scoped_home;
 pub mod transcript_store;
+pub use transcript_store::normalized_transcript_values;
 pub mod work_type_policy;
 
 pub use hook_settings::{

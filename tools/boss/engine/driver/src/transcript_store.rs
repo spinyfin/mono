@@ -12,6 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use serde_json::Value;
+
+use crate::AgentDriver;
 
 // Default leaf names of the per-run homes roots, reused directly so a rename
 // of either original cannot silently desync this rewrite from where the homes
@@ -23,6 +26,36 @@ use crate::agy::{
 use crate::codex::CODEX_HOMES_DIR_NAME as CODEX_HOMES_DIR_MARKER;
 use crate::grok::GROK_HOMES_DIR_NAME as GROK_HOMES_DIR_MARKER;
 use crate::kiro::KIRO_HOMES_DIR_NAME as KIRO_HOMES_DIR_MARKER;
+
+/// Stream the JSONL lines of `content` through `driver`'s transcript
+/// normalizer, yielding one canonical-shape [`Value`] per parseable line.
+///
+/// A stateful session is used where the driver has one (Codex correlates a
+/// tool call with its output across two records), the stateless entry point
+/// otherwise. `driver` is `None` only when the run's driver could not be
+/// resolved; the entries are then yielded as written.
+///
+/// Streams rather than materialising a whole-transcript `Vec<Value>`: a
+/// multi-turn rollout can be large, and the only consumer of the intermediate
+/// form is whatever parse step follows.
+pub fn normalized_transcript_values<'a>(
+    driver: Option<&'a dyn AgentDriver>,
+    content: &'a str,
+) -> impl Iterator<Item = Value> + 'a {
+    let mut session = driver.and_then(|driver| driver.transcript_session());
+    content.lines().filter_map(move |line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw = serde_json::from_str::<Value>(trimmed).ok()?;
+        Some(match (session.as_mut(), driver) {
+            (Some(session), _) => session.normalize_transcript_entry(raw),
+            (None, Some(driver)) => driver.normalize_transcript_entry(raw),
+            (None, None) => raw,
+        })
+    })
+}
 
 /// Test/operator override for the Boss-owned worker transcript-store root.
 pub const WORKER_TRANSCRIPTS_ROOT_ENV: &str = "BOSS_WORKER_TRANSCRIPTS_ROOT";

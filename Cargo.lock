@@ -758,12 +758,14 @@ dependencies = [
  "bon",
  "boss-client-auth",
  "boss-client-grpc",
+ "boss-engine-driver",
  "boss-engine-host-load",
  "boss-engine-storage-values",
  "boss-feature-flags",
  "boss-protocol",
  "boss-protocol-client",
  "boss-protocol-client-convert",
+ "boss-transcript-markdown",
  "boss-work-db",
  "boss-work-db-fixtures",
  "hyper-util",
@@ -2882,6 +2884,7 @@ dependencies = [
  "boss-engine-host-load",
  "boss-protocol",
  "boss-protocol-client",
+ "serde_json",
 ]
 
 [[package]]

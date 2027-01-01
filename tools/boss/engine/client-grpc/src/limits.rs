@@ -14,12 +14,7 @@ use boss_feature_flags::{CLIENT_API_LIMITS_FLAG, FeatureFlagsStore};
 /// Exposed for documentation and kill-switch tests.
 pub const TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
-/// Maximum inbound/outbound gRPC message size (`M_frame`): 32 MiB.
-///
-/// Covers `SendMessageRequest` at the engine's 15 MB raw multi-image limit
-/// (`15,016,717` B encoded, 2.23× headroom) and extreme 500-item
-/// `ConversationSnapshot` frames (`1,897,799` B encoded, 17.7× headroom).
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub use boss_protocol_client::MAX_FRAME_BYTES;
 
 /// Per-stream outbound `mpsc` queue capacity (`B_stream`): 1,024 frames.
 ///

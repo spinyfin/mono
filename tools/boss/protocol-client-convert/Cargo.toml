@@ -8,3 +8,4 @@ workspace = "../../.."
 boss-engine-host-load = { path = "../engine/host-load" }
 boss-protocol = { path = "../protocol" }
 boss-protocol-client = { path = "../protocol-client" }
+serde_json = { workspace = true }

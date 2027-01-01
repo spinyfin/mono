@@ -8,12 +8,12 @@ use boss_client_grpc::{LocalOperationAdmission, Status};
 use boss_client_operator::{OperatorRuntime, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_execution_contracts::SendToAppError;
 use boss_protocol::{
-    CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendRequest, WorkerTierDenial,
+    CoordinatorAccess, EngineToAppRequest, EngineToAppResponse, FrontendEvent, FrontendRequest, WorkerTierDenial,
     WorkerTierDenialReason,
 };
 use boss_work_db::WorkDb;
 
-use super::ServerState;
+use super::{Dispatch, ServerState, SessionSink};
 
 /// Engine-side implementation of [`OperatorRuntime`] and
 /// [`LocalOperationAdmission`].
@@ -81,7 +81,6 @@ impl OperatorRuntime for AppOperatorRuntime {
             Box::new(Status::internal("work database is unavailable"))
         })
     }
-
     fn admit_local_request(&self, peer_pid: Option<i32>, request: &FrontendRequest) -> Result<(), Box<Status>> {
         let peer_class = self.state.classify_peer(peer_pid);
         match self.state.admit_local_request(&peer_class, peer_pid, request) {
@@ -119,7 +118,6 @@ impl OperatorRuntime for AppOperatorRuntime {
     fn engine_version(&self) -> String {
         boss_engine_runtime::build_info::version().to_owned()
     }
-
     fn live_metrics(&self) -> Vec<boss_protocol::MetricLiveEntry> {
         super::metrics::live_metric_entries(&self.state.metrics)
     }
@@ -149,5 +147,112 @@ impl OperatorRuntime for AppOperatorRuntime {
         )
         .await
         .map_err(|error| Box::new(Status::internal(format!("{error:#}"))))
+    }
+
+    async fn dispatch_local_request(
+        &self,
+        peer_pid: Option<i32>,
+        request: FrontendRequest,
+    ) -> Result<FrontendEvent, Box<Status>> {
+        self.admit_local_request(peer_pid, &request)?;
+        let (closed_tx, _closed_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(closed_tx, self.state.metrics.clone()));
+        let session_id = self.state.allocate_session_id();
+        let request_id = format!("grpc-{session_id}");
+        let ctx = Dispatch::builder()
+            .server_state(self.state.clone())
+            .work_db(self.state.work_db.clone())
+            .sink(sink.clone())
+            .session_id(session_id)
+            .request_id(request_id)
+            .maybe_peer_pid(peer_pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, false)).await;
+        sink.close();
+        sink.next_laned()
+            .await
+            .map(|(_, envelope)| envelope.payload)
+            .ok_or_else(|| Box::new(Status::internal("engine handler returned no response")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_server_state;
+
+    #[tokio::test]
+    async fn dispatch_local_request_tails_stored_transcript_and_errors_on_unknown_run() {
+        let (state, dir) = test_server_state();
+        let product_id = boss_work_db::test_support::create_product(&state.work_db);
+        let task = boss_work_db::test_support::create_test_chore(&state.work_db, &product_id, "Transcript test");
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_work_db::CreateExecutionInput::builder()
+                    .work_item_id(task.id)
+                    .kind(boss_protocol::ExecutionKind::TaskImplementation)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let transcript_path = dir.path().join("stored-transcript.jsonl");
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"from stored transcript"}]}}"#;
+        std::fs::write(&transcript_path, format!("{line}\n")).unwrap();
+        let run = state
+            .work_db
+            .create_run(
+                boss_work_db::CreateRunInput::builder()
+                    .execution_id(execution.id)
+                    .agent_id("worker-1")
+                    .status("running")
+                    .transcript_path(transcript_path.to_str().unwrap())
+                    .build(),
+            )
+            .unwrap();
+
+        let runtime = AppOperatorRuntime { state };
+        let event = runtime
+            .dispatch_local_request(
+                None,
+                FrontendRequest::TailRunTranscript {
+                    run_id: run.id.clone(),
+                    lines: 0,
+                },
+            )
+            .await
+            .unwrap();
+        match event {
+            FrontendEvent::RunTranscriptTail {
+                run_id,
+                transcript_path: got_path,
+                lines,
+                truncated,
+                ..
+            } => {
+                assert_eq!(run_id, run.id);
+                assert_eq!(got_path, transcript_path.to_str().unwrap());
+                assert_eq!(lines, vec![line.to_owned()]);
+                assert!(!truncated);
+            }
+            other => panic!("expected RunTranscriptTail, got {other:?}"),
+        }
+
+        let missing = runtime
+            .dispatch_local_request(
+                None,
+                FrontendRequest::TailRunTranscript {
+                    run_id: "run_does_not_exist".to_owned(),
+                    lines: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(missing, FrontendEvent::WorkError { .. } | FrontendEvent::Error { .. }),
+            "expected error event for unknown run, got {missing:?}"
+        );
     }
 }
