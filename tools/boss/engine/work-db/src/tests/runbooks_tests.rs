@@ -591,14 +591,21 @@ fn in_progress_preserves_verified_truth_and_active_action_states() {
         assert_eq!(awaiting.state, StepState::AwaitingApproval);
         assert!(awaiting.pending_proposal_json.is_some());
 
-        db.record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Running)
+        let attempt_id = db
+            .record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
             .unwrap();
         db.record_runbook_check(&run, "release", &progress).unwrap();
         assert_eq!(state(&db, &id, "release").state, StepState::AgentRunning);
-        db.record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Finished)
+        db.record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Finished { attempt_id })
             .unwrap();
         db.record_runbook_check(&run, "release", &progress).unwrap();
-        assert_eq!(state(&db, &id, "release").state, StepState::Ready);
+        let expected = if reason == CheckReason::Passive {
+            StepState::Checking
+        } else {
+            StepState::Ready
+        };
+        assert_eq!(state(&db, &id, "release").state, expected);
 
         db.record_runbook_check(&run, "release", &result(&db, &id, "release", CheckOutcome::Pass))
             .unwrap();
