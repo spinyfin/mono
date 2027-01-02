@@ -2,7 +2,9 @@
 //!
 //! Unlike Bedrock's limit this does not adapt. It bounds pinned and
 //! automatically allocated runs alike, and lowering it stops nothing: running
-//! workers finish and new ones wait until occupancy is under the new maximum.
+//! workers finish, unpinned work over the maximum overflows onto remaining
+//! eligible drivers, and pinned work (or unpinned work with no eligible
+//! alternative) waits until occupancy is under the new maximum.
 
 use crate::event_publish::{PendingEvents, commit_and_publish};
 use crate::{DriverAllocationWait, Result, WorkDb};

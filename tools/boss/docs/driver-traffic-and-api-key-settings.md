@@ -773,9 +773,12 @@ restart and are audit-logged as `openrouter_max_workers_changed`.
 The ceiling of 8 matches Bedrock's and is **not measured** for OpenRouter: only
 two OpenRouter runs existed when it was chosen, and they did not overlap.
 
-Work over the maximum waits with reason `openrouter_concurrency` and is retried;
-it neither fails nor moves to another driver. Lowering the maximum stops no
-running worker.
+Unpinned work over the maximum overflows onto remaining eligible drivers with
+reason `allocation_overflow` (recording `overflow_from: "openrouter"`), using
+the same path as Kiro and Bedrock. Explicit pins and unpinned work with no
+eligible alternative wait with reason `openrouter_concurrency` and are retried
+until occupancy drops below the maximum. Lowering the maximum stops no running
+worker.
 
 ## Kiro setup and zero-allocation rollout
 

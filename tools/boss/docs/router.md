@@ -37,7 +37,7 @@ Each row in the `route_decisions` table of the engine database has the router's 
 `snapshot_json` holds two objects:
 
 - `decision`: the router's full decision, including every candidate and why it was rejected.
-- `legacy`: the legacy `driver`, its `reason` (for example `trial`, `allocation_overflow` for Kiro or Bedrock concurrency, or `capability`) and `split_at_decision`, the split in force, whose `exclusions` name host-capability skips and whose `trial_key` and `trial_arm` name any trial.
+- `legacy`: the legacy `driver`, its `reason` (for example `trial`, `allocation_overflow` for Kiro, Bedrock or OpenRouter concurrency, or `capability`) and `split_at_decision`, the split in force, whose `exclusions` name host-capability skips and whose `trial_key` and `trial_arm` name any trial.
 
 `legacy.driver` is null when the legacy path is waiting or refused. An execution the legacy path records nothing for, such as an answer agent, reports reason `default` and the driver it launches on: for an answer agent, the default driver of the product that owns the document, else the engine default. The router gets that product and its defaults too.
 

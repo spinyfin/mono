@@ -196,8 +196,9 @@ pub const REASON_DEFAULT: &str = "default";
 pub const REASON_ALLOCATION_FAILED: &str = "allocation_failed";
 /// Availability hold, distinct from an invalid allocation configuration.
 pub const REASON_ALLOCATION_WAIT: &str = "allocation_wait";
-/// The split picked a concurrency-capped driver (Kiro or Bedrock) while its
-/// cap was full, so the row was placed among the remaining eligible drivers.
+/// The split picked a concurrency-capped driver (Kiro, Bedrock or OpenRouter)
+/// while its cap was full, so the row was placed among the remaining eligible
+/// drivers.
 pub const REASON_ALLOCATION_OVERFLOW: &str = "allocation_overflow";
 /// `execution_driver_decisions.reason`: a running route trial sent this
 /// eligible treatment family to its candidate driver, independently of the
@@ -1641,10 +1642,9 @@ fn allocate_from_task_kind(
 }
 
 /// When allocation (or a pin) chose a concurrency-capped driver (Kiro,
-/// Bedrock or OpenRouter) and its cap is full, overflow unpinned Kiro and
-/// Bedrock launches onto remaining eligible uncapped drivers, else hold.
-/// Explicit pins and sole-capability choices cannot overflow. OpenRouter work
-/// over its maximum always waits, so its configured share is what runs there.
+/// Bedrock or OpenRouter) and its cap is full, overflow unpinned launches
+/// onto remaining eligible uncapped drivers, else hold. Explicit pins and
+/// sole-capability choices cannot overflow.
 fn enforce_concurrency_limit(
     conn: &Connection,
     work_item_id: &str,
@@ -1666,8 +1666,7 @@ fn enforce_concurrency_limit(
     if !crate::kiro_concurrency::at_limit_for_driver(conn, capped_driver, probe, now)? {
         return Ok(routing);
     }
-    let may_overflow = capped_driver != DRIVER_SLUG_OPENROUTER
-        && (routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL);
+    let may_overflow = routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL;
     if may_overflow {
         let mut remaining = Vec::with_capacity(overflow_eligible.len());
         for &candidate in overflow_eligible {
