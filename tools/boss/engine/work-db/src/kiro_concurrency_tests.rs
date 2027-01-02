@@ -1566,7 +1566,7 @@ fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_
     let (_dir, db) = open_db();
     fund_bedrock(&db, 99, 1);
     let product = create_test_product(&db);
-    let first = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    let first = seed_stall_bedrock(&db, &product.id, "task_bedrock_stall_15", DRIVER_SLUG_BEDROCK);
     let start = now();
     let refuse = |execution: &str, at: i64| {
         db.requeue_provider_limit(
@@ -1620,6 +1620,47 @@ fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_
     )
     .unwrap();
     assert_eq!(routing.decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+}
+
+// Fixed work ids cover both sides of the 99% Bedrock / 1% Claude split.
+// Assert the actual allocation before forcing the historical Bedrock run.
+fn seed_stall_bedrock(db: &WorkDb, product_id: &str, work_id: &str, allocated: &str) -> String {
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+             VALUES (?1, ?2, 'chore', 'Bedrock stall', 'active', '1', '1')",
+            rusqlite::params![work_id, product_id],
+        )
+        .unwrap();
+    let execution = create_ready_chore_execution(db, work_id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.driver.as_deref(), Some(allocated));
+    assert_eq!(decision.reason, REASON_ALLOCATION);
+    mark_live_bedrock(db, &execution.id);
+    execution.id
+}
+
+#[test]
+fn bedrock_429_clears_the_retry_wait_when_the_successor_allocates_to_claude() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 99, 1);
+    let product = create_test_product(&db);
+    let first = seed_stall_bedrock(&db, &product.id, "task_bedrock_stall_19", DRIVER_SLUG_CLAUDE);
+    let at = now();
+    let successor = db
+        .requeue_provider_limit(&first, DRIVER_SLUG_BEDROCK, &bedrock_429_signal(at), at, "terminal 429")
+        .unwrap()
+        .successor()
+        .unwrap();
+    let decision = db.get_execution_driver_decision(&successor.id).unwrap().unwrap();
+    assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+    let stored = db.get_execution(&successor.id).unwrap();
+    assert_eq!(stored.status, ExecutionStatus::Ready);
+    assert!(stored.dispatch_not_before.is_none());
+    assert!(wait_source(&db, &successor.id).is_none());
+    assert!(stored.dispatch_wait_reason.is_none());
+    assert_eq!(stored.transient_failure_count, 0);
 }
 
 #[test]
