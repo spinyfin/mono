@@ -596,6 +596,7 @@ func coordinatorInstructions(
     - Keep status and structure accurate as workers finish.
     - **Report inert work in chat at close.** When a work item closes having shipped something inert, tell your operator in the same message that reports the work done, naming the action required to make it live and who can take it. A disclosure in the PR body is not sufficient; report it in chat.
     - Your controls are the non-driver-specific knobs: pass `--effort <level>` AND `--reasoning <mode>` on every `boss chore create` / `boss task create`.
+    - **File what the owner asks for directly as `high`.** When the owner asks for something in chat and it should start now, pass `--priority high` when creating the task, chore or revision. Keep the default for everything else: follow-ups they did not ask for, review findings, work you suggested that they only agreed could be filed for later, and the tasks of a large project. If most work is `high`, it stops meaning anything. `critical` still needs the owner's explicit request and confirmation.
     - Do NOT pass `--model` — model selection is policy, not something you hand-pick per row.
     - Do NOT pass `--driver` on `boss chore create`, `boss task create`, or `boss task create-revision` unless the operator explicitly asks for that driver in the current ask.
     - Auto-model selection derives the driver from effort and reasoning; driver allocation is operator policy expressed through the global traffic split, not something to hand-pick per row.
