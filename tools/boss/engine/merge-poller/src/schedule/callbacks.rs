@@ -47,16 +47,22 @@ impl<C: CompletionRequests> PollCallbacks<C> {
             active_products,
             detection_stall,
             trunk_queue_api,
+            rate_limit_budget,
+            pr_state_checker,
             ..
         } = &self.services;
         match request {
             PollRequest::Full => {
-                gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, refresh_rate_limit_budget()).await;
+                gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, rate_limit_budget.refresh()).await;
                 pass_state.set_active_products(active_products.active_product_ids().await);
                 // Ahead of the pass so its stranded-attempt rescue never hands a
                 // granted attempt to a worker without the coordinator's focus.
-                crate::resume_reserved_coordinator_attempts(work_db.as_ref(), publisher.as_ref(), &GhPrStateChecker)
-                    .await;
+                crate::resume_reserved_coordinator_attempts(
+                    work_db.as_ref(),
+                    publisher.as_ref(),
+                    pr_state_checker.as_ref(),
+                )
+                .await;
                 // Scoped so every GitHub call this pass makes — including the
                 // ones inside helpers the adaptive path also uses — is
                 // attributed to the batched full sweep rather than blended
@@ -161,6 +167,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                     .completion_handler(completion_handler.as_ref())
                     .host(host.as_ref())
                     .due(due)
+                    .pass_state(pass_state)
                     .build();
                 let observations = Box::pin(handle_pr_reconcile_request(event, &mut closed, services, metrics)).await;
                 PollResult::Requested(closed, observations)

@@ -1858,6 +1858,7 @@ dependencies = [
  "boss-backoff",
  "boss-ci-log-reader",
  "boss-engine-callback-loops",
+ "boss-engine-callback-registry",
  "boss-engine-gh-invocation",
  "boss-engine-recovery",
  "boss-engine-storage-values",

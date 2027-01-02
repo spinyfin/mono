@@ -17,6 +17,7 @@ test-support = [
 
 [dependencies]
 boss-engine-callback-loops = { path = "../callback-loops" }
+boss-engine-callback-registry = { path = "../callback-registry" }
 boss-merge-poller-fixture-recipes = { path = "../merge-poller-fixture-recipes", optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

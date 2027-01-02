@@ -390,3 +390,161 @@ async fn requested_reconcile_still_probes_while_sweep_is_off() {
     .await;
     assert_eq!(*probe.calls.lock().unwrap(), [pr.to_owned()]);
 }
+
+/// Full, Adaptive and keyed passes are catalogued for fixture drivers and
+/// the full pass attributes real work-db statements with injected fakes.
+#[tokio::test]
+async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
+    use std::time::Duration;
+
+    use crate::trunk_queue_poller::TrunkQueueApi;
+    use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+    use boss_event_bus::{EventBus, EventKind, TopicFilter};
+    use boss_observation_contracts::{CompletionRequests, ReviewBatchEnqueuer, StopOutcome};
+    use boss_protocol::WorkExecution;
+    use boss_trunk_client::{
+        GetQueueRequest, ListPullRequestsRequest, ListPullRequestsResponse, SubmitPullRequestRequest, TrunkError,
+        TrunkPrLookup, TrunkPullRequest, TrunkQueue,
+    };
+
+    struct NoopCompletion;
+    struct NoopEnqueuer;
+    struct NoopTrunk;
+
+    #[async_trait]
+    impl ReviewBatchEnqueuer for NoopEnqueuer {
+        async fn enqueue(
+            &self,
+            _work_db: &WorkDb,
+            _work_item_id: &str,
+            _repo_remote_url: &str,
+            _pr_url: &str,
+            _review_pool_size: usize,
+        ) -> anyhow::Result<boss_work_db::ReviewBatchDispatch> {
+            unreachable!("review batch admission is not exercised in this fixture")
+        }
+    }
+
+    #[async_trait]
+    impl CompletionRequests for NoopCompletion {
+        fn pending_background_nudge_execution_ids(&self) -> Vec<String> {
+            Vec::new()
+        }
+        async fn recheck_background_nudge(&self, _execution_id: &str) -> Option<StopOutcome> {
+            None
+        }
+        fn review_pool_size(&self) -> usize {
+            0
+        }
+        async fn force_release(&self, _execution_id: &str) {}
+        async fn record_parent_pr_merge_cancellation(
+            &self,
+            _execution: &WorkExecution,
+            _prior_status: ExecutionStatus,
+            _chain_root_id: &str,
+        ) {
+        }
+        async fn force_stop_execution(&self, _execution_id: &str) {}
+        async fn recheck_for_pr(&self, _execution_id: &str) -> StopOutcome {
+            StopOutcome::AwaitingInput
+        }
+        async fn recheck_for_pr_late(&self, _candidate: &crate::work::LatePrCandidate) -> StopOutcome {
+            StopOutcome::AwaitingInput
+        }
+        fn reconcile_review_guide_source_from_probe(
+            &self,
+            _root_task_id: &str,
+            _pr_url: &str,
+            _base_sha: &str,
+            _head_sha: &str,
+            _observation_sequence: i64,
+        ) {
+        }
+        fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
+            &NoopEnqueuer
+        }
+    }
+
+    #[async_trait]
+    impl TrunkQueueApi for NoopTrunk {
+        async fn get_queue(&self, _: &GetQueueRequest) -> std::result::Result<TrunkQueue, TrunkError> {
+            Err(TrunkError::NotFound("noop".into()))
+        }
+        async fn get_submitted_pull_request(
+            &self,
+            _: &TrunkPrLookup,
+        ) -> std::result::Result<TrunkPullRequest, TrunkError> {
+            Err(TrunkError::NotFound("noop".into()))
+        }
+        async fn list_pull_requests(
+            &self,
+            _: &ListPullRequestsRequest,
+        ) -> std::result::Result<ListPullRequestsResponse, TrunkError> {
+            Err(TrunkError::NotFound("noop".into()))
+        }
+        async fn submit_pull_request(&self, _: &SubmitPullRequestRequest) -> std::result::Result<(), TrunkError> {
+            Ok(())
+        }
+        async fn cancel_pull_request(&self, _: &TrunkPrLookup) -> std::result::Result<(), TrunkError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    make_chore_in_review(&db, "fixture full pass", "https://github.com/spinyfin/mono/pull/1");
+    let metrics = Registry::new();
+    crate::init(&metrics);
+    let kick = Arc::new(tokio::sync::Notify::new());
+    let bus = EventBus::new();
+    let sub = bus.subscribe(TopicFilter::kind(EventKind::PrReconcileRequested));
+    let registry = CallbackRegistry::for_fixtures();
+    let handle = registry.sync_scope(|| {
+        spawn_loop(
+            db.clone(),
+            Arc::new(boss_observation_contracts::NoopMergeProbe),
+            Arc::new(RecordingPublisher::default()),
+            LoopServices::builder()
+                .cube_client(Arc::new(NoopCubeClient))
+                .completion_handler(Arc::new(NoopCompletion))
+                .trunk_queue_api(Arc::new(NoopTrunk))
+                .host(Arc::new(NoopSweepHost::default()))
+                .active_products(Arc::new(EveryProductActive))
+                .detection_stall(detection_stall_signal())
+                .rate_limit_budget(Arc::new(NoopRateLimitBudget))
+                .pr_state_checker(Arc::new(crate::work::StaticPrStateChecker(
+                    crate::work::PrOpenState::Open,
+                )))
+                .build(),
+            Duration::from_secs(60),
+            Arc::new(metrics),
+            (kick, sub),
+        )
+    });
+    for name in [
+        "merge_poller",
+        "merge_poller_full",
+        "merge_poller_adaptive",
+        "merge_poller_requested",
+    ] {
+        assert!(
+            !registry.find_by_name(name).is_empty(),
+            "fixture catalog must list {name}"
+        );
+    }
+    let coverage = Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+    let full = registry
+        .find_by_name("merge_poller_full")
+        .pop()
+        .expect("full pass registration");
+    let completion = driver.invoke(full.id()).await.unwrap();
+    assert!(completion.outcome.error.is_none());
+    assert!(
+        coverage.statement_count(full.id()) > 0,
+        "full pass must attribute work-db statements"
+    );
+    handle.abort();
+    let _ = handle.await;
+    drop(bus);
+}

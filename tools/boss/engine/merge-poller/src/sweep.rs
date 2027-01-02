@@ -549,6 +549,9 @@ pub(crate) async fn reconcile_batch_unlocked(
 
     let reviewer_stale_secs: u64 = 10 * 60;
     let skip_unbatched_review_holds = completion_handler.is_some();
+    let checker: &dyn PrStateChecker = pass_state
+        .map(crate::PassState::pr_state_checker)
+        .unwrap_or(&GhPrStateChecker);
     match work_db.list_tasks_with_stalled_reviewer(reviewer_stale_secs) {
         Ok(stalled) => {
             for (task_id, product_id, stalled_pr_url, review_result_written) in
@@ -564,7 +567,7 @@ pub(crate) async fn reconcile_batch_unlocked(
                         review_result_written: *review_result_written,
                         skip_unbatched_review_holds,
                     },
-                    &GhPrStateChecker,
+                    checker,
                     &mut outcome,
                 )
                 .await;

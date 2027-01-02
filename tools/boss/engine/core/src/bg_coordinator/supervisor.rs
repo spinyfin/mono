@@ -130,6 +130,15 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
     let wake = supervisor.wake.clone();
     let scheduler_sweep = sweep.clone();
     let sweep_interval = supervisor.sweep_interval;
+    // Fixture mode parks spawn_custom before make_loop, so the timeout sweep
+    // that production starts after Startup never registers. Register it
+    // independently here; production still starts it after Startup below.
+    if boss_engine_callback_loops::fixture_scheduling() {
+        let sweep = scheduler_sweep.clone();
+        boss_engine_callback_registry::with_registration_name("gatekeeper_timeout_sweep", || {
+            crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep, sweep_interval)
+        });
+    }
     let mut scheduler = Some((stop, cancels));
     let handle = callbacks::spawn_custom(
         callbacks::Tokio,
@@ -599,8 +608,9 @@ mod retry_tests {
         let (dir, db) = crate::test_support::open_db_arc();
         let observer = Arc::new(HealthObserver::default());
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.set("background_coordinator", true).unwrap();
         let host = Host::builder()
-            .db(db)
+            .db(db.clone())
             .tmux(
                 boss_tmux::Tmux::with_runner_and_socket(
                     "/fake/tmux",
@@ -635,10 +645,33 @@ mod retry_tests {
         let coverage = Arc::new(StatementCoverage::new());
         let driver = FixtureDriver::new(registry.clone(), coverage.clone());
         let start = Instant::now();
+        let timeout = registry
+            .find_by_name("gatekeeper_timeout_sweep")
+            .pop()
+            .expect("timeout sweep must register independently of the parked scheduler");
         for registration in registry.registrations() {
             driver.invoke(registration.id()).await.unwrap();
             assert!(coverage.statement_count(registration.id()) > 0);
         }
+        let product = crate::test_support::create_product(&db);
+        let chore = crate::test_support::create_active_chore(&db, &product, "Overdue");
+        let exec = crate::test_support::create_execution_started_now(&db, &chore);
+        db.enqueue_gatekeeper_live_signal(&exec, boss_protocol::GatekeeperTriggerKind::LiveBlocked, "{}")
+            .unwrap();
+        let overdue = boss_engine_utils::epoch_time::now_epoch_secs() - 10_000;
+        db.connect()
+            .unwrap()
+            .execute("UPDATE gatekeeper_events SET created_at = ?1", [overdue.to_string()])
+            .unwrap();
+        driver.invoke(timeout.id()).await.unwrap();
+        let events = db.list_gatekeeper_events_for_item(&chore).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.state == boss_protocol::GatekeeperEventState::Passthrough),
+            "timeout sweep must fail-open the overdue event: {events:?}"
+        );
+        assert!(coverage.statement_count(timeout.id()) > 0);
         assert_eq!(Instant::now(), start);
         assert!(
             observer

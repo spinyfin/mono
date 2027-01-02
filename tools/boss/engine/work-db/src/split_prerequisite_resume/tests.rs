@@ -935,3 +935,52 @@ fn stale_declared_edge_is_captured_before_graph_repair() {
     assert!(revision.description.contains(REMAINDER));
     assert_eq!(latest(&db, &revision.id).status, ExecutionStatus::Ready);
 }
+
+#[tokio::test]
+async fn fixture_resumer_applies_stored_request_with_injected_checker() {
+    use std::sync::Arc;
+
+    use boss_engine_callback_registry::{CallbackObserver, CallbackRegistry, InvocationRequest, StatementCoverage};
+
+    let (_dir, db) = open_db();
+    let db = Arc::new(db);
+    let (task, prerequisite) = split(&db, Some(PR));
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&prerequisite])
+            .unwrap();
+        crate::dep_helpers::cascade_dependents_after_prereq_status_change(
+            &mut PendingEvents::new(),
+            &tx,
+            &prerequisite,
+            "done",
+            &now_string(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let registry = CallbackRegistry::for_fixtures();
+    let handle = registry.sync_scope(|| {
+        db.spawn_split_prerequisite_resumer_with_checker(Arc::new(FakePrStateChecker::always(PrOpenState::Open)))
+    });
+    let coverage = Arc::new(StatementCoverage::new());
+    let registration = registry
+        .find_by_name("split_prerequisite_resumer")
+        .pop()
+        .expect("split resumer registration");
+    registration
+        .fixture_control()
+        .invoke_with(
+            InvocationRequest::event(Arc::new(Some(task.clone()))),
+            Some(Arc::clone(&coverage) as Arc<dyn CallbackObserver>),
+        )
+        .await;
+    let description = query_task(&db.connect().unwrap(), &task).unwrap().unwrap().description;
+    assert!(
+        description.contains(RESUMED_HEADING),
+        "registered resume must write the continuation: {description}"
+    );
+    assert!(coverage.statement_count(registration.id()) > 0);
+    handle.abort();
+}

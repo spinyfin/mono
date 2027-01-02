@@ -125,7 +125,8 @@ where
     tokio::task::spawn_blocking(move || context.sync_scope(work))
 }
 
-fn fixture_scheduling() -> bool {
+/// True when the current callback registry parks timers and schedulers.
+pub fn fixture_scheduling() -> bool {
     boss_engine_callback_registry::current_registry()
         .is_some_and(|registry| registry.scheduling_mode() == SchedulingMode::Fixture)
 }

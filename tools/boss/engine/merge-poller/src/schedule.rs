@@ -4,6 +4,9 @@ use callbacks::{PollCallbacks, PollRequest, PollResult};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::work::{GhPrStateChecker, PrStateChecker};
+use async_trait::async_trait;
+
 /// Runtime switch for the periodic full sweep and adaptive polling, mirrored
 /// from the engine's `merge_poller_sweep` feature flag. Read on every loop
 /// iteration so flipping the flag takes effect without a restart.
@@ -650,6 +653,38 @@ pub(crate) fn kick_clears_quiesce(last_run_at: Instant, now: Instant, window: Du
     now.saturating_duration_since(last_run_at) >= window
 }
 
+/// GitHub GraphQL rate-limit budget refresh used at the start of a full pass.
+#[async_trait]
+pub trait RateLimitBudget: Send + Sync {
+    async fn refresh(&self);
+}
+
+/// Production budget refresh: one free `rateLimit` GraphQL query.
+pub struct GithubRateLimitBudget;
+
+#[async_trait]
+impl RateLimitBudget for GithubRateLimitBudget {
+    async fn refresh(&self) {
+        refresh_rate_limit_budget().await;
+    }
+}
+
+/// Test double that never talks to GitHub.
+pub struct NoopRateLimitBudget;
+
+#[async_trait]
+impl RateLimitBudget for NoopRateLimitBudget {
+    async fn refresh(&self) {}
+}
+
+fn default_rate_limit_budget() -> Arc<dyn RateLimitBudget> {
+    Arc::new(GithubRateLimitBudget)
+}
+
+fn default_pr_state_checker() -> Arc<dyn PrStateChecker> {
+    Arc::new(GhPrStateChecker)
+}
+
 /// What a poller loop runs against: the services it calls on every pass.
 #[derive(bon::Builder)]
 pub struct LoopServices<C> {
@@ -674,6 +709,12 @@ pub struct LoopServices<C> {
     pub ci_log_reader_factory: Option<crate::ci_watch::SharedCiLogReaderFactory>,
     /// Optional per-loop PR diff summary fetcher override for isolated-engine tests.
     pub pr_diff_fetcher: Option<crate::ci_watch::PrDiffSummaryFetcher>,
+    /// Rate-limit budget refresh. Production talks to GitHub; tests inject a no-op.
+    #[builder(default = default_rate_limit_budget())]
+    pub rate_limit_budget: Arc<dyn RateLimitBudget>,
+    /// PR-lifecycle collaborator. Production talks to GitHub; tests inject a fake.
+    #[builder(default = default_pr_state_checker())]
+    pub pr_state_checker: Arc<dyn PrStateChecker>,
 }
 
 /// Services for the keyed request path, also used by event-driven regressions.
@@ -687,6 +728,7 @@ pub struct PrReconcileServices<'a> {
     host: Option<&'a dyn SweepHost>,
     #[builder(default)]
     due: Vec<String>,
+    pass_state: Option<&'a PassState>,
 }
 
 /// Reconcile a keyed readiness event independently of broad-sweep quiescence.
@@ -715,13 +757,17 @@ pub async fn handle_pr_reconcile_request(
         metrics,
         gh_scope(
             callers::MERGE_POLLER_REQUESTED,
-            reconcile_batch(
+            crate::sweep::reconcile_batch_with_state(
                 services.work_db,
                 services.probe,
                 services.publisher,
-                services.cube_client,
-                services.completion_handler,
-                services.host,
+                SweepHandlers {
+                    cube_client: services.cube_client,
+                    completion_handler: services.completion_handler,
+                    host: services.host,
+                    parked_ids: None,
+                },
+                services.pass_state,
                 &requested,
             ),
         ),
@@ -738,6 +784,66 @@ pub async fn handle_pr_reconcile_request(
         );
     }
     Some(observations)
+}
+
+/// Dummy PR URL baked into fixture Adaptive/Requested events so those
+/// passes query the candidate lists instead of returning before any SQL.
+const FIXTURE_RECONCILE_PR: &str = "https://github.com/spinyfin/mono/pull/1";
+
+/// Extra catalog entries so a fixture driver can invoke Full, Adaptive and
+/// keyed reconcile without starting the production select loop. Production
+/// scheduling is unchanged: only the `merge_poller` spawn_custom task runs.
+fn register_fixture_pass_invokers<C: CompletionRequests + 'static>(interval: Duration, passes: Arc<PollCallbacks<C>>) {
+    if !boss_engine_callback_loops::fixture_scheduling() {
+        return;
+    }
+    let full = passes.clone();
+    let adaptive = passes.clone();
+    let requested = passes;
+    register_one_fixture_pass("merge_poller_full", interval, PollRequest::Full, full);
+    register_one_fixture_pass(
+        "merge_poller_adaptive",
+        interval,
+        PollRequest::Adaptive(vec![FIXTURE_RECONCILE_PR.to_owned()]),
+        adaptive,
+    );
+    register_one_fixture_pass(
+        "merge_poller_requested",
+        interval,
+        PollRequest::Requested(
+            Some(Event::PrReconcileRequested {
+                pr_url: FIXTURE_RECONCILE_PR.to_owned(),
+            }),
+            Vec::new(),
+        ),
+        requested,
+    );
+}
+
+fn register_one_fixture_pass<C: CompletionRequests + 'static>(
+    name: &'static str,
+    interval: Duration,
+    fixture_event: PollRequest,
+    passes: Arc<PollCallbacks<C>>,
+) {
+    let _ = boss_engine_callback_loops::spawn_custom(
+        boss_engine_callback_loops::TaskScope,
+        boss_engine_callback_loops::RegistrationSpec::new(
+            name,
+            boss_engine_callback_loops::CallbackKind::Sweep,
+            boss_engine_callback_loops::Schedule::fixed(interval),
+        ),
+        fixture_event,
+        move |request| {
+            let passes = passes.clone();
+            crate::ci_watch::with_poller_ci_overrides(
+                passes.services.ci_log_reader_factory.clone(),
+                passes.services.pr_diff_fetcher.clone(),
+                async move { passes.run(request).await },
+            )
+        },
+        |_| std::future::pending(),
+    );
 }
 
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`.
@@ -811,7 +917,10 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
             .publisher(publisher)
             .interval(interval)
             .metrics(metrics.clone())
-            .pass_state(PassState::with_ci_stall_signal(services.ci_stall.clone()))
+            .pass_state(
+                PassState::with_ci_stall_signal(services.ci_stall.clone())
+                    .with_pr_state_checker(services.pr_state_checker.clone()),
+            )
             .trunk_probe(tokio::sync::Mutex::new(
                 crate::trunk_queue_poller::TrunkQueueProbe::new()
                     .with_conflict_lane(host.clone() as Arc<dyn crate::host::ConflictHandling>),
@@ -820,6 +929,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
             .build(),
     );
     let handler = passes.clone();
+    register_fixture_pass_invokers(interval, handler.clone());
     let (kick, pr_reconcile_requests) = kicks;
     let mut pr_reconcile_requests = Some(pr_reconcile_requests);
     registered::spawn_custom(

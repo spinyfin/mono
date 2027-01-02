@@ -30,30 +30,25 @@ use crate::github_oauth::GitHubAuthState;
 ///
 /// `rx` should be a receiver obtained *after* any boot-time
 /// `restore_from_store`, so the first iteration sees the restored state.
-/// `probe` requests a probe for the stored token through the shared worker;
-/// `broadcast` is handed each DTO that differs from the previous one.
-pub async fn run_auth_forwarder<P, PF, B, BF>(
-    mut rx: tokio::sync::watch::Receiver<GitHubAuthState>,
-    probe: P,
-    broadcast: B,
-) where
-    P: Fn(String) -> PF,
-    PF: Future<Output = ()>,
-    B: Fn(GitHubAuthStateDto) -> BF,
-    BF: Future<Output = ()>,
+/// `on_state` is the finite per-state pass: the engine registers that pass
+/// and invokes it from this loop; tests call [`AuthForwarderState::observe`]
+/// from the same callback.
+pub async fn run_auth_forwarder<F, Fut>(mut rx: tokio::sync::watch::Receiver<GitHubAuthState>, mut on_state: F)
+where
+    F: FnMut(GitHubAuthState) -> Fut,
+    Fut: Future<Output = ()>,
 {
-    let mut forwarder = AuthForwarderState::default();
     loop {
         let state = rx.borrow_and_update().clone();
-        forwarder.observe(state, &probe, &broadcast).await;
+        on_state(state).await;
         if rx.changed().await.is_err() {
             break;
         }
     }
 }
 
-/// Deduplication state for one forwarder lifetime. Both the watch loop and
-/// registered engine callback use this finite pass.
+/// Deduplication state for one forwarder lifetime. [`observe`] is the finite
+/// per-state pass the watch loop and the registered engine callback share.
 #[derive(Default)]
 pub struct AuthForwarderState {
     last_broadcast: Option<GitHubAuthStateDto>,

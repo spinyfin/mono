@@ -591,14 +591,14 @@ pub(super) fn spawn_github_auth_forwarder(server_state: Arc<ServerState>) -> tok
             let controller = controller.clone();
             async move {
                 controller.restore_from_store();
-                let mut rx = controller.subscribe();
-                loop {
-                    let state = rx.borrow_and_update().clone();
-                    callback.invoke(state).await;
-                    if rx.changed().await.is_err() {
-                        break;
+                let rx = controller.subscribe();
+                boss_engine_runtime::external_tracker::auth_forwarder::run_auth_forwarder(rx, |state| {
+                    let callback = callback.clone();
+                    async move {
+                        callback.invoke(state).await;
                     }
-                }
+                })
+                .await;
             }
         },
     )

@@ -1430,7 +1430,7 @@ pub async fn run_one_pass_tracked(
                                         review_result_written: *review_result_written,
                                         skip_unbatched_review_holds,
                                     },
-                                    &GhPrStateChecker,
+                                    state.pr_state_checker(),
                                     &mut outcome,
                                 )
                                 .await;

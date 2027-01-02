@@ -783,3 +783,51 @@ async fn paired_device_ticks_checklist_item_and_respects_kill_switch() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unimplemented);
 }
+
+#[tokio::test]
+async fn fixture_forwarder_refreshes_status_with_attributed_product_list() {
+    use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+    let (state, _dir) = test_server_state();
+    let product_id = boss_work_db::test_support::create_product(&state.work_db);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (_watchers_tx, watchers_rx) = tokio::sync::watch::channel(0usize);
+    let (status_tx, status_rx) = tokio::sync::watch::channel(snapshot(&state).await);
+    let (changes_tx, _) = tokio::sync::broadcast::channel(BOARD_CHANGE_CHANNEL_CAPACITY);
+    let (_watch_tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = ForwarderSession::register(&state).await;
+    let registry = CallbackRegistry::for_fixtures();
+    let handle = registry.sync_scope(|| {
+        spawn_client_event_forwarder(
+            ClientEventForwarder::builder()
+                .state(state.clone())
+                .session(session)
+                .shutdown(shutdown_rx)
+                .status(StatusChannels {
+                    watchers: watchers_rx,
+                    tx: status_tx,
+                })
+                .board(BoardChannels { changes_tx, watch_rx })
+                .build(),
+        )
+    });
+    let coverage = Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+    let registration = registry
+        .find_by_name("client_event_forwarder")
+        .pop()
+        .expect("client event forwarder registration");
+    let completion = driver.invoke(registration.id()).await.unwrap();
+    assert!(completion.outcome.error.is_none());
+    assert!(
+        coverage.statement_count(registration.id()) > 0,
+        "status refresh must attribute list_products"
+    );
+    let status = status_rx.borrow().clone();
+    assert!(
+        status.products.iter().any(|product| product.product_id == product_id),
+        "published snapshot must include the seeded product"
+    );
+    let _ = shutdown_tx.send(true);
+    handle.abort();
+}
