@@ -36,46 +36,11 @@ struct OpenRouterWeeklyBudgetStatus: Equatable, Sendable {
     /// The part of `spentMicrousd` set aside for finished runs with no data.
     var reservedMicrousd: Int?
     var spendIncomplete: Bool = false
+    var tokenUsage: DriverTokenUsage? = nil
     var state: OpenRouterBudgetState
     var reason: String? = nil
     var resetsAtEpochS: Int
     var unmeasuredRuns: Int = 0
-
-    var spendLine: String {
-        let spend: String
-        if let spentMicrousd {
-            let amount = BedrockMonthlyBudgetStatus.formatMicrousd(spentMicrousd)
-            spend = spendIncomplete ? "at least \(amount)" : amount
-        } else {
-            spend = "unavailable"
-        }
-        let limit = limitUsd.map { "$\($0).00" } ?? "unreadable"
-        let suffix: String
-        switch state {
-        case .ok: suffix = ""
-        case .nearLimit: suffix = " — near limit"
-        case .limitReached: suffix = " — held (limit reached)"
-        case .unavailable: suffix = " — held (spend unavailable)"
-        }
-        return "Spent this week: \(spend) of \(limit)\(suffix)"
-    }
-
-    /// How much of the spend figure is not OpenRouter's own report. Empty
-    /// while spend is unavailable.
-    var estimateLines: [String] {
-        guard spentMicrousd != nil else { return [] }
-        var lines: [String] = []
-        if let estimatedMicrousd, estimatedMicrousd > 0 {
-            lines.append(
-                "Includes \(BedrockMonthlyBudgetStatus.formatMicrousd(estimatedMicrousd)) estimated for missing cost.")
-        }
-        if let reservedMicrousd, reservedMicrousd > 0 {
-            let runs = unmeasuredRuns == 1 ? "1 finished run" : "\(unmeasuredRuns) finished runs"
-            lines.append(
-                "Includes \(BedrockMonthlyBudgetStatus.formatMicrousd(reservedMicrousd)) reserved for \(runs) with no reported data.")
-        }
-        return lines.isEmpty ? ["None of it is estimated."] : lines
-    }
 
     static func decode(_ raw: [String: Any]) -> OpenRouterWeeklyBudgetStatus? {
         guard let stateRaw = raw["state"] as? String,
@@ -89,6 +54,7 @@ struct OpenRouterWeeklyBudgetStatus: Equatable, Sendable {
             estimatedMicrousd: (raw["estimated_microusd"] as? NSNumber)?.intValue,
             reservedMicrousd: (raw["reserved_microusd"] as? NSNumber)?.intValue,
             spendIncomplete: (raw["spend_incomplete"] as? NSNumber)?.boolValue ?? false,
+            tokenUsage: (raw["token_usage"] as? [String: Any]).flatMap(DriverTokenUsage.decode),
             state: state,
             reason: raw["reason"] as? String,
             resetsAtEpochS: resetsAtEpochS,

@@ -26,6 +26,7 @@ enum BedrockConcurrencyComponentScene {
         "levels",
         "budget-near-limit",
         "budget-limit-reached",
+        "budget-zero-limit",
         "budget-unavailable",
     ]
 
@@ -59,9 +60,29 @@ enum BedrockConcurrencyComponentScene {
             "limit_usd": 200,
             "spent_microusd": 42_150_000,
             "spend_incomplete": false,
+            "token_usage": [
+                "total_tokens": 48_200_000,
+                "cached_tokens": 45_900_000,
+                "runs_without_tokens": 2,
+            ],
             "state": "ok",
             "held": false,
             "resets_at_epoch_s": now + 86_400 * 8,
+        ]
+        let openRouterBudget: [String: Any] = [
+            "week_key": "2026-12-28",
+            "limit_usd": 50,
+            "spent_microusd": 5_060_000,
+            "estimated_microusd": 0,
+            "reserved_microusd": 0,
+            "token_usage": [
+                "total_tokens": 52_800_000,
+                "cached_tokens": 50_100_000,
+                "runs_without_tokens": 0,
+            ],
+            "state": "ok",
+            "held": false,
+            "resets_at_epoch_s": now + 86_400 * 3,
         ]
         switch state {
         case "partial", "paused":
@@ -95,6 +116,7 @@ enum BedrockConcurrencyComponentScene {
             maximum["cap_enabled"] = false
             payload["bedrock_max_workers"] = maximum
             payload["bedrock_budget"] = budget
+            payload["openrouter_budget"] = openRouterBudget
             return payload
         case "older-engine":
             limit["max_limit"] = 1
@@ -109,6 +131,12 @@ enum BedrockConcurrencyComponentScene {
             budget["state"] = "limit_reached"
             budget["held"] = true
             budget["reason"] = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
+        case "budget-zero-limit":
+            budget["limit_usd"] = 0
+            budget["spent_microusd"] = 0
+            budget["state"] = "limit_reached"
+            budget["held"] = true
+            budget["reason"] = "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; $0.00 estimated at list price, not the AWS bill, this month; resets 2026-12-31T23:00:00Z)."
         case "budget-unavailable":
             budget["spent_microusd"] = NSNull()
             budget["spend_incomplete"] = true
@@ -124,6 +152,7 @@ enum BedrockConcurrencyComponentScene {
         payload["bedrock_concurrency"] = limit
         payload["bedrock_max_workers"] = maximum
         payload["bedrock_budget"] = budget
+        payload["openrouter_budget"] = openRouterBudget
         return payload
     }
 

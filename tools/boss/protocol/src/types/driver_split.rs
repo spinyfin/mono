@@ -155,6 +155,25 @@ impl BedrockBudgetState {
     }
 }
 
+/// Token totals for the same period as a driver's dollar limit.
+///
+/// The engine already reads these rows to price spend, so the totals add no
+/// extra scan. `total_tokens` sums all four token classes on the net input
+/// convention, so cached reads count once; `cached_tokens` is the cache-read
+/// subset. `runs_without_tokens` counts runs in the period that recorded no
+/// token data at all, so the UI can say the total is incomplete rather than
+/// presenting it as a complete figure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverTokenUsage {
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub runs_without_tokens: u32,
+}
+
 /// Live monthly Bedrock dollar limit and estimated spend snapshot.
 ///
 /// Spend is an **estimate at API list price**, never the AWS bill. Integer
@@ -178,6 +197,9 @@ pub struct BedrockMonthlyBudgetStatus {
     #[serde(default)]
     #[builder(default)]
     pub spend_incomplete: bool,
+    /// Token totals for the current month, when the usage ledger could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<DriverTokenUsage>,
     pub state: BedrockBudgetState,
     /// True when new Bedrock launches are currently blocked (`limit_reached` or `unavailable`).
     pub held: bool,
@@ -281,6 +303,9 @@ pub struct OpenRouterWeeklyBudgetStatus {
     #[serde(default)]
     #[builder(default)]
     pub spend_incomplete: bool,
+    /// Token totals for the current week, when the usage rows could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<DriverTokenUsage>,
     pub state: OpenRouterBudgetState,
     pub held: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -85,3 +85,43 @@ struct WholeDollarLimitField: View {
         onSave(value)
     }
 }
+
+/// The Driver Traffic limit control shared by Bedrock and OpenRouter: a
+/// driver label, the whole-dollar field with Save, and a footer for
+/// control-local problems. Spend belongs to Driver Quota, not here.
+struct DriverDollarLimitControl<Footer: View>: View {
+    let tint: Color
+    let title: String
+    let fieldLabel: String
+    let placeholder: String
+    let accessibilityLabel: String
+    let limitUsd: Int?
+    let help: String
+    let onSave: @MainActor (Int) -> Void
+    var onSync: (@MainActor () -> Void)?
+    var onInvalid: (@MainActor () -> Void)?
+    @ViewBuilder var footer: () -> Footer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                Text(title)
+                    .font(.body.weight(.medium))
+            }
+            WholeDollarLimitField(
+                label: fieldLabel,
+                placeholder: placeholder,
+                accessibilityLabel: accessibilityLabel,
+                limitUsd: limitUsd,
+                onSave: onSave,
+                onSync: onSync,
+                onInvalid: onInvalid
+            )
+            .help(help)
+            footer()
+        }
+    }
+}

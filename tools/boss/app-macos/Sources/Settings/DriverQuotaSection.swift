@@ -151,7 +151,7 @@ extension DriverQuotaOutcome {
         case .unavailable(let kind, _):
             return kind.shortLabel
         case .notTracked:
-            return "Not tracked"
+            return "No spend data"
         case .pending:
             return checking ? "Checking…" : "Not checked yet"
         }
@@ -161,6 +161,198 @@ extension DriverQuotaOutcome {
     var showsWarning: Bool {
         if case .unavailable = self { return true }
         return false
+    }
+}
+
+/// The state of a driver's local dollar limit, mirroring the engine's
+/// budget states. The 90%/100% thresholds and the orange/red colours are the
+/// ones the engine uses for its budget conditions.
+enum DriverSpendState: Equatable, Sendable {
+    case ok
+    case nearLimit
+    case limitReached
+    case unavailable
+
+    var label: String {
+        switch self {
+        case .ok: return "OK"
+        case .nearLimit: return "Near limit"
+        case .limitReached: return "Limit reached"
+        case .unavailable: return "Spend unavailable"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .ok: return .secondary
+        case .nearLimit: return .orange
+        case .limitReached, .unavailable: return .red
+        }
+    }
+
+    var barColor: Color {
+        switch self {
+        case .ok: return .accentColor
+        case .nearLimit: return .orange
+        case .limitReached, .unavailable: return .red
+        }
+    }
+}
+
+/// A driver whose quota is a local dollar limit rather than a provider
+/// percentage: Bedrock monthly, OpenRouter weekly. One shape for both so the
+/// card can render the same line, bar and token count.
+struct DriverSpendLimit: Equatable, Sendable {
+    enum Period: Equatable, Sendable {
+        case monthly
+        case weekly
+
+        var title: String {
+            switch self {
+            case .monthly: return "Monthly"
+            case .weekly: return "Weekly"
+            }
+        }
+
+        var tokenPeriod: String {
+            switch self {
+            case .monthly: return "this month"
+            case .weekly: return "this week"
+            }
+        }
+    }
+
+    var period: Period
+    var limitUsd: Int?
+    var spentMicrousd: Int?
+    var spendIncomplete: Bool
+    var state: DriverSpendState
+    var reason: String?
+    var resetsAtEpochS: Int
+    var isEstimated: Bool
+    var tokenUsage: DriverTokenUsage?
+
+    init(bedrock budget: BedrockMonthlyBudgetStatus) {
+        period = .monthly
+        limitUsd = budget.limitUsd
+        spentMicrousd = budget.spentMicrousd
+        spendIncomplete = budget.spendIncomplete
+        state = switch budget.state {
+        case .ok: .ok
+        case .nearLimit: .nearLimit
+        case .limitReached: .limitReached
+        case .unavailable: .unavailable
+        }
+        reason = budget.reason
+        resetsAtEpochS = budget.resetsAtEpochS
+        // Bedrock spend is always a list-price estimate, never the AWS bill.
+        isEstimated = true
+        tokenUsage = budget.tokenUsage
+    }
+
+    init(openrouter budget: OpenRouterWeeklyBudgetStatus) {
+        period = .weekly
+        limitUsd = budget.limitUsd
+        spentMicrousd = budget.spentMicrousd
+        spendIncomplete = budget.spendIncomplete
+        state = switch budget.state {
+        case .ok: .ok
+        case .nearLimit: .nearLimit
+        case .limitReached: .limitReached
+        case .unavailable: .unavailable
+        }
+        reason = budget.reason
+        resetsAtEpochS = budget.resetsAtEpochS
+        isEstimated = budget.spentMicrousd != nil
+            && ((budget.estimatedMicrousd ?? 0) > 0
+                || (budget.reservedMicrousd ?? 0) > 0
+                || budget.spendIncomplete)
+        tokenUsage = budget.tokenUsage
+    }
+
+    var amountText: String? {
+        guard let spentMicrousd else { return nil }
+        let amount = BedrockMonthlyBudgetStatus.formatMicrousd(spentMicrousd)
+        return spendIncomplete ? "at least \(amount)" : amount
+    }
+
+    var limitText: String? {
+        limitUsd.map { "$\($0)" }
+    }
+
+    var percent: Double? {
+        guard let limitUsd, limitUsd > 0, let spentMicrousd else { return nil }
+        return Double(spentMicrousd) / 1_000_000 / Double(limitUsd) * 100
+    }
+
+    /// Whole percent, truncated so a just-below-limit figure never reads
+    /// "100%" while the engine still calls it near limit.
+    var percentText: String? {
+        percent.map { "\(Int($0))%" }
+    }
+
+    var barPercent: Double {
+        min(max(percent ?? 0, 0), 100)
+    }
+
+    /// A bar needs a real spend and a positive limit. An unreadable spend or a
+    /// zero limit never draws an empty track that could read as "$0 used".
+    var showsBar: Bool {
+        state != .unavailable && spentMicrousd != nil && (limitUsd ?? 0) > 0
+    }
+
+    var tokenLine: String? {
+        guard let tokenUsage else { return nil }
+        let unit = tokenUsage.totalTokens == 1 ? "token" : "tokens"
+        return "\(Self.compactTokens(tokenUsage.totalTokens)) \(unit) \(period.tokenPeriod)"
+    }
+
+    var cachedDetail: String? {
+        guard let tokenUsage else { return nil }
+        let cached = Self.compactTokens(tokenUsage.cachedTokens)
+        guard tokenUsage.totalTokens > 0 else {
+            return "Cached reads: \(cached)"
+        }
+        let share = Int((Double(tokenUsage.cachedTokens) / Double(tokenUsage.totalTokens) * 100).rounded())
+        return "Cached reads: \(cached) (\(share)% of tokens)"
+    }
+
+    var missingTokenDataNote: String? {
+        guard let tokenUsage, tokenUsage.runsWithoutTokens > 0 else { return nil }
+        let count = tokenUsage.runsWithoutTokens
+        let runs = count == 1 ? "1 run" : "\(count) runs"
+        return "\(runs) \(count == 1 ? "has" : "have") no token data yet."
+    }
+
+    func resetText(now: Date) -> String? {
+        switch period {
+        case .monthly:
+            return FriendlyDate.dateOnly(epochSeconds: resetsAtEpochS, now: now)
+        case .weekly:
+            return FriendlyDate.format(epochSeconds: resetsAtEpochS, now: now)
+        }
+    }
+
+    /// `Monthly: $22.05 est. of $200 (11%), resets Feb 1`
+    func line(now: Date) -> String {
+        let reset = resetText(now: now).map { ", resets \($0)" } ?? ""
+        guard let amountText else {
+            return "\(period.title): spend unavailable\(reset)"
+        }
+        guard let limitText else {
+            return "\(period.title): \(amountText), limit unreadable\(reset)"
+        }
+        var line = "\(period.title): \(amountText)\(isEstimated ? " est." : "") of \(limitText)"
+        if limitUsd == 0 {
+            line += " (stopped)"
+        } else if let percentText {
+            line += " (\(percentText))"
+        }
+        return line + reset
+    }
+
+    static func compactTokens(_ count: Int) -> String {
+        UsageSeriesNumber.compact(Double(max(count, 0)))
     }
 }
 
@@ -523,6 +715,8 @@ private struct DriverQuotaSectionBody: View {
                     dispatch: chatModel.driverQuota.dispatch.first(where: { $0.driver == entry.driver }),
                     bedrockConcurrency: entry.driver == DriverSlug.bedrock.rawValue
                         ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil,
+                    bedrockBudget: entry.driver == DriverSlug.bedrock.rawValue
+                        ? chatModel.driverEffectiveRouting.bedrockBudget : nil,
                     openrouterBudget: entry.driver == DriverSlug.openrouter.rawValue
                         ? chatModel.driverEffectiveRouting.openrouterBudget : nil
                 )
@@ -552,11 +746,6 @@ private struct DriverQuotaSectionBody: View {
             .padding(.top, 2)
         } header: {
             Text("Driver Quota")
-        } footer: {
-            Text("Worker caps help quota last until reset. Extra work waits or uses another eligible driver.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .background {
             if source.windowIsVisible {
@@ -604,7 +793,8 @@ private struct DriverQuotaSectionBody: View {
             .sorted()
             .map { slug in
                 if slug == DriverSlug.bedrock.rawValue || slug == DriverSlug.openrouter.rawValue {
-                    return DriverQuotaEntry(driver: slug, observedAtEpochS: 0, outcome: .notTracked)
+                    return known[slug]
+                        ?? DriverQuotaEntry(driver: slug, observedAtEpochS: 0, outcome: .notTracked)
                 }
                 if let known = known[slug] {
                     return known
@@ -688,12 +878,23 @@ struct DriverQuotaRow: View {
     /// Set on the Bedrock row only: the one live figure it has, as AWS
     /// publishes no quota to probe.
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
+    /// Set on the Bedrock row only: its local monthly dollar limit.
+    var bedrockBudget: BedrockMonthlyBudgetStatus? = nil
     /// Set on the OpenRouter row only. The engine does not send a dispatch
     /// status for OpenRouter, so the weekly-limit hold is read from here.
     var openrouterBudget: OpenRouterWeeklyBudgetStatus? = nil
 
+    var spendLimit: DriverSpendLimit? {
+        if let bedrockBudget { return DriverSpendLimit(bedrock: bedrockBudget) }
+        if let openrouterBudget { return DriverSpendLimit(openrouter: openrouterBudget) }
+        return nil
+    }
+
     /// "Workers unknown" would contradict a row that reports live occupancy.
-    var showsWorkersText: Bool { pacing != nil || bedrockConcurrency == nil }
+    var showsWorkersText: Bool {
+        if spendLimit != nil { return pacing != nil }
+        return pacing != nil || bedrockConcurrency == nil
+    }
 
     /// Weekly-limit hold the engine reports on OpenRouter. `ok` and
     /// `nearLimit` are not holds; dispatch still takes precedence when present.
@@ -751,6 +952,9 @@ struct DriverQuotaRow: View {
     }
 
     var statusText: String {
+        if let spendLimit {
+            return spendLimit.state.label
+        }
         if let dispatch, dispatch.state.holdsDispatch {
             return dispatchStatusText(dispatch)
         }
@@ -769,6 +973,11 @@ struct DriverQuotaRow: View {
             if case .pending = entry.outcome { return "—" }
             return "OK"
         }
+    }
+
+    var statusColor: Color {
+        if let spendLimit { return spendLimit.state.color }
+        return statusIsHold ? .orange : .secondary
     }
 
     private func dispatchStatusText(_ dispatch: DriverDispatchStatus) -> String {
@@ -829,7 +1038,7 @@ struct DriverQuotaRow: View {
                 Text(entry.displayName).font(.body.weight(.medium))
                 Text(statusText)
                     .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? statusText)
-                    .foregroundStyle(statusIsHold ? .orange : .secondary)
+                    .foregroundStyle(statusColor)
                 Spacer(minLength: 4)
                 if checking {
                     ProgressView().controlSize(.small)
@@ -873,24 +1082,24 @@ struct DriverQuotaRow: View {
                     .font(.caption).foregroundStyle(.orange)
                     .help(FriendlyDate.absolute(epochSeconds: entry.observedAtEpochS) ?? "")
             }
+            if let spendLimit {
+                spendLimitView(spendLimit)
+            }
             if let bedrockConcurrency {
                 Text(bedrockConcurrency.summary)
                     .font(.caption).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if case .notTracked = entry.outcome {
-                Text(entry.driver == DriverSlug.openrouter.rawValue
-                    ? "No provider quota probe is available; Boss enforces a local weekly dollar limit on OpenRouter's reported usage."
-                    : "No provider quota probe is available; Boss enforces a local monthly dollar limit (estimate at list price, not the AWS bill).")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let reason = openrouterBudgetHold?.reason, !reason.isEmpty {
-                    EngineText(reason)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
             DisclosureGroup("Details") {
                 VStack(alignment: .leading, spacing: 6) {
+                    if let spendLimit {
+                        if let cached = spendLimit.cachedDetail {
+                            Text(cached)
+                        }
+                        if let note = spendLimit.missingTokenDataNote {
+                            Text(note)
+                        }
+                    }
                     if let note = bedrockConcurrency?.limitNote {
                         Text(note)
                     }
@@ -898,7 +1107,7 @@ struct DriverQuotaRow: View {
                         Text(line)
                             .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
                     }
-                    if dispatch != nil || pacing != nil || openrouterBudgetHold != nil {
+                    if spendLimit == nil && (dispatch != nil || pacing != nil || openrouterBudgetHold != nil) {
                         let prose = explanationProse
                         Text(prose.text)
                             .help(DriverQuotaReading.absoluteResetInstant(pauseUntil)
@@ -958,6 +1167,29 @@ struct DriverQuotaRow: View {
         }.padding(.vertical, 2)
     }
 
+    private func spendLimitView(_ spend: DriverSpendLimit) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(spend.line(now: now))
+                .font(.caption).foregroundStyle(.secondary)
+                .help(DriverQuotaReading.absoluteResetInstant(spend.resetsAtEpochS) ?? "")
+            if spend.showsBar {
+                DriverQuotaBar(usedPercent: spend.barPercent, tint: spend.state.barColor)
+            }
+            if let tokens = spend.tokenLine {
+                Text(tokens)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if spend.state == .limitReached || spend.state == .unavailable,
+               let reason = spend.reason, !reason.isEmpty {
+                EngineText(reason)
+                    .font(.caption)
+                    .foregroundStyle(spend.state == .unavailable ? .red : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
     @ViewBuilder private var overrideMenu: some View {
         if let pacing, let onSelectOverride {
             Menu(pacing.overrideMode.menuButtonLabel) {
@@ -1015,10 +1247,11 @@ struct DriverQuotaRow: View {
     }
 
     var creditSummary: String? {
-        guard case .reading(let reading) = entry.outcome else { return nil }
-        if entry.driver == "claude", reading.credits?.claude != nil { return reading.credits?.summary }
-        if entry.driver == "codex", reading.credits?.codex != nil { return reading.credits?.summary }
-        if ["agy", "agy-3p"].contains(entry.driver) { return (reading.credits ?? DriverCreditState()).summary }
+        guard case .reading(let reading) = entry.outcome, let credits = reading.credits,
+              credits.hasUsefulInformation else { return nil }
+        if entry.driver == "claude", credits.claude != nil { return credits.summary }
+        if entry.driver == "codex", credits.codex != nil { return credits.summary }
+        if ["agy", "agy-3p"].contains(entry.driver) { return credits.summary }
         return nil
     }
 
@@ -1038,6 +1271,17 @@ struct DriverQuotaRow: View {
                 let details = [concurrency.limitNote, concurrency.lastSignalLine(now: now)].compactMap { $0 }
                 return "; " + ([concurrency.summary] + details).joined(separator: "; ")
             } ?? ""
+            if let spend = spendLimit {
+                var parts = ["\(spend.state.label): \(spend.line(now: now))"]
+                if let tokens = spend.tokenLine { parts.append(tokens) }
+                if let cached = spend.cachedDetail { parts.append(cached) }
+                if let note = spend.missingTokenDataNote { parts.append(note) }
+                if spend.state == .limitReached || spend.state == .unavailable,
+                   let reason = spend.reason, !reason.isEmpty {
+                    parts.append(FriendlyDateProse.engine(reason, now: now).text)
+                }
+                return parts.joined(separator: "; ") + concurrencyClause + pacingClause
+            }
             let blocked = openrouterBudgetHold == nil ? "" : "\(statusText); \(explanationProse.text) "
             return "\(blocked)\(entry.outcome.headline(checking: checking))\(concurrencyClause)\(pacingClause)"
         }
@@ -1081,6 +1325,7 @@ extension ChatViewModel {
 /// this view.
 private struct DriverQuotaBar: View {
     let usedPercent: Double
+    var tint: Color = .accentColor
 
     var body: some View {
         GeometryReader { geo in
@@ -1088,7 +1333,7 @@ private struct DriverQuotaBar: View {
                 RoundedRectangle(cornerRadius: 3)
                     .fill(Color.secondary.opacity(0.2))
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.accentColor)
+                    .fill(tint)
                     .frame(width: geo.size.width * CGFloat(min(max(usedPercent, 0), 100)) / 100)
             }
         }

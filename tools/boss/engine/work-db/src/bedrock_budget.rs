@@ -33,7 +33,7 @@ use boss_cost_pricing::RateTableUsdEstimator;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
 use boss_protocol::{
     BEDROCK_BUDGET_NEAR_LIMIT_PERCENT, BedrockBudgetState, BedrockMonthlyBudgetStatus,
-    DEFAULT_BEDROCK_MONTHLY_BUDGET_USD, DRIVER_SLUG_BEDROCK, MICROUSD_PER_USD, MIXED_MODEL_SENTINEL,
+    DEFAULT_BEDROCK_MONTHLY_BUDGET_USD, DRIVER_SLUG_BEDROCK, DriverTokenUsage, MICROUSD_PER_USD, MIXED_MODEL_SENTINEL,
 };
 use boss_usage_report::{PricedTokens, RunTokens, UsdEstimator, normalise_run_tokens};
 #[cfg(test)]
@@ -211,6 +211,28 @@ impl TokenCounts {
     fn is_zero(self) -> bool {
         self.input == 0 && self.output == 0 && self.cache_creation == 0 && self.cache_read == 0
     }
+}
+
+/// Add one Bedrock token row to the month's display totals. The stored input
+/// figure includes cache reads for this driver, so normalise before summing;
+/// the four classes then count every token once.
+fn add_token_usage(usage: &mut DriverTokenUsage, tokens: TokenCounts) {
+    let normalised = normalise_run_tokens(
+        Some(DRIVER_SLUG_BEDROCK),
+        RunTokens {
+            input: Some(tokens.input),
+            output: Some(tokens.output),
+            cache_creation: Some(tokens.cache_creation),
+            cache_read: Some(tokens.cache_read),
+        },
+    );
+    let as_u64 = |value: Option<i64>| u64::try_from(value.unwrap_or(0).max(0)).unwrap_or(u64::MAX);
+    let total = as_u64(normalised.input)
+        .saturating_add(as_u64(normalised.output))
+        .saturating_add(as_u64(normalised.cache_creation))
+        .saturating_add(as_u64(normalised.cache_read));
+    usage.total_tokens = usage.total_tokens.saturating_add(total);
+    usage.cached_tokens = usage.cached_tokens.saturating_add(as_u64(normalised.cache_read));
 }
 
 #[derive(Debug)]
@@ -868,10 +890,12 @@ fn evaluate_inner_with_queries(
     let mut partial_run_ids: Vec<String> = Vec::new();
     let mut unavailable_run_ids: Vec<String> = Vec::new();
     let mut legacy_attributed_runs: u32 = 0;
+    let mut token_usage = DriverTokenUsage::default();
 
     let monthly_rows = query_monthly_usage_rows(conn, queries.monthly, &window.month_key)?;
 
     for row in monthly_rows {
+        add_token_usage(&mut token_usage, row.tokens);
         let resolved_model = non_empty(row.model.as_deref())
             .or_else(|| non_empty(row.exec_model.as_deref()))
             .unwrap_or("");
@@ -952,6 +976,9 @@ fn evaluate_inner_with_queries(
         if !touches_current_month {
             continue;
         }
+        if !has_any_tokens && !row.has_curr_month_row {
+            token_usage.runs_without_tokens = token_usage.runs_without_tokens.saturating_add(1);
+        }
         if explicit_unavailable {
             unavailable_run_ids.push(row.id.clone());
         } else if all_tokens.is_none() {
@@ -985,6 +1012,7 @@ fn evaluate_inner_with_queries(
             };
             if in_window(Some(activity_ts)) {
                 legacy_attributed_runs = legacy_attributed_runs.saturating_add(1);
+                add_token_usage(&mut token_usage, tokens);
                 let resolved_model = non_empty(row.model.as_deref())
                     .or_else(|| non_empty(row.exec_model.as_deref()))
                     .unwrap_or("");
@@ -1056,6 +1084,7 @@ fn evaluate_inner_with_queries(
             .unmeasured_runs(unmeasured_runs)
             .unpriced_models(unpriced_list)
             .legacy_attributed_runs(legacy_attributed_runs)
+            .token_usage(token_usage)
             .build());
     }
 
@@ -1091,6 +1120,7 @@ fn evaluate_inner_with_queries(
             .reason(reason)
             .resets_at_epoch_s(window.resets_at_epoch_s)
             .legacy_attributed_runs(legacy_attributed_runs)
+            .token_usage(token_usage)
             .build());
     }
     if limit_usd > 0
@@ -1109,6 +1139,7 @@ fn evaluate_inner_with_queries(
             ))
             .resets_at_epoch_s(window.resets_at_epoch_s)
             .legacy_attributed_runs(legacy_attributed_runs)
+            .token_usage(token_usage)
             .build());
     }
     Ok(BedrockMonthlyBudgetStatus::builder()
@@ -1119,6 +1150,7 @@ fn evaluate_inner_with_queries(
         .held(false)
         .resets_at_epoch_s(window.resets_at_epoch_s)
         .legacy_attributed_runs(legacy_attributed_runs)
+        .token_usage(token_usage)
         .build())
 }
 
@@ -1404,6 +1436,7 @@ mod tests {
         assert_eq!(initial.state, BedrockBudgetState::Ok);
         assert!(!initial.held);
         assert!(initial.summary().contains("estimate at list price, not the AWS bill"));
+        assert_eq!(initial.token_usage.unwrap().total_tokens, 0);
 
         // Below 90% ($179 / $200) -> ok, not held.
         record_bedrock_spend_usd(&db, &product.id, 179, now);
@@ -1411,6 +1444,7 @@ mod tests {
         assert_eq!(ok.state, BedrockBudgetState::Ok);
         assert!(!ok.held);
         assert_eq!(ok.spent_microusd, Some(179_000_000));
+        assert_eq!(ok.token_usage.unwrap().total_tokens, 179_000_000);
 
         // At 90% ($180 / $200) -> near_limit, still allowed.
         record_bedrock_spend_usd(&db, &product.id, 1, now);
@@ -1479,6 +1513,47 @@ mod tests {
         assert_eq!(zero.state, BedrockBudgetState::LimitReached);
         assert!(zero.held);
         assert!(zero.reason.as_deref().unwrap().contains("$0.00"));
+    }
+
+    #[test]
+    fn token_totals_normalise_gross_input_and_count_cached_reads() {
+        let (_dir, db) = test_support::open_db();
+        let product = test_support::create_test_product(&db);
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let chore = test_support::create_test_chore_manual(&db, &product.id, "token classes");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET driver='bedrock' WHERE id=?1", [&chore.id])
+            .unwrap();
+        let exec = test_support::create_ready_chore_execution(&db, &chore.id);
+        let (_, run) = db
+            .start_execution_run(&exec.id, "agent-bedrock", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET created_at = ?2, started_at = ?2 WHERE id = ?1",
+                params![run.id, now.to_string()],
+            )
+            .unwrap();
+        db.set_run_cost_snapshot(
+            &exec.id,
+            boss_engine_storage_values::RunCostSnapshot::builder()
+                .model(ERGO_GLOBAL)
+                .input_tokens(10_000_000)
+                .output_tokens(500_000)
+                .cache_creation_tokens(100_000)
+                .cache_read_tokens(9_000_000)
+                .build(),
+        )
+        .unwrap();
+
+        let usage = db.bedrock_monthly_budget_status().unwrap().token_usage.unwrap();
+        // Stored input includes the 9M cache reads; the four net classes sum
+        // to 1M fresh input + 0.5M output + 0.1M cache writes + 9M cache reads.
+        assert_eq!(usage.total_tokens, 10_600_000);
+        assert_eq!(usage.cached_tokens, 9_000_000);
+        assert_eq!(usage.runs_without_tokens, 0);
     }
 
     #[test]
@@ -1859,6 +1934,9 @@ mod tests {
             assert_eq!(status.spent_microusd, Some(0));
             assert_eq!(status.unmeasured_runs, 0);
             assert!(!status.held);
+            let tokens = status.token_usage.unwrap();
+            assert_eq!(tokens.total_tokens, 0);
+            assert_eq!(tokens.runs_without_tokens, 0);
         }
 
         // 2. Launched run with no recorded tokens is charged the reservation (never
@@ -1892,6 +1970,7 @@ mod tests {
             assert!(!status.held, "{status:?}");
             assert_eq!(status.unmeasured_runs, 0);
             assert_eq!(status.spent_microusd, Some(BEDROCK_UNMEASURED_RUN_RESERVATION_MICROUSD));
+            assert_eq!(status.token_usage.unwrap().runs_without_tokens, 1);
 
             // A different execution is still admitted while the first run is pending.
             let other_chore = test_support::create_test_chore_manual(&db, &product.id, "second bedrock");

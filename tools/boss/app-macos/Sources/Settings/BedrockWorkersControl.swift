@@ -24,7 +24,6 @@ struct BedrockWorkersState: Equatable, Sendable {
                 notes.append("The current limit is \(concurrency.limit), below the maximum of \(setting.maxWorkers).")
             }
             if let progress = concurrency.progressLine { notes.append(progress) }
-            notes.append(concurrency.ruleNote)
         }
         if concurrency.occupancy > concurrency.limit {
             notes.append("Running workers are not stopped; new ones wait until the active count is below the limit.")

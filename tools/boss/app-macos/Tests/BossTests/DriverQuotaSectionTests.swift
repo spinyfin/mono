@@ -356,8 +356,8 @@ final class DriverQuotaSectionTests: XCTestCase {
         for entry in roster {
             if ["bedrock", "openrouter"].contains(entry.driver) {
                 XCTAssertEqual(entry.outcome, .notTracked)
-                XCTAssertEqual(entry.outcome.headline(checking: false), "Not tracked")
-                XCTAssertEqual(entry.outcome.headline(checking: true), "Not tracked")
+                XCTAssertEqual(entry.outcome.headline(checking: false), "No spend data")
+                XCTAssertEqual(entry.outcome.headline(checking: true), "No spend data")
                 XCTAssertFalse(entry.outcome.showsWarning)
                 continue
             }
@@ -489,6 +489,117 @@ final class DriverQuotaSectionTests: XCTestCase {
             "Dec 17, 2026 at 2:05:37 PM GMT-06:00")
         XCTAssertNil(DriverQuotaReading.absoluteResetInstant(0, calendar: calendar))
         XCTAssertNil(DriverQuotaReading.absoluteResetInstant(nil, calendar: calendar))
+    }
+
+    func testDollarLimitLineShowsSpendPercentAndEstimatedMarker() {
+        let now = Date(timeIntervalSince1970: 1_798_100_000)
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 22_050_000,
+            tokenUsage: DriverTokenUsage(totalTokens: 48_200_000, cachedTokens: 45_900_000, runsWithoutTokens: 2),
+            state: .ok, held: false, resetsAtEpochS: 1_798_761_600)
+        let spend = DriverSpendLimit(bedrock: budget)
+        XCTAssertTrue(spend.line(now: now).contains("$22.05 est. of $200 (11%)"), spend.line(now: now))
+        XCTAssertEqual(spend.percentText, "11%")
+        XCTAssertTrue(spend.showsBar)
+        XCTAssertEqual(spend.tokenLine, "48.2M tokens this month")
+        XCTAssertEqual(spend.cachedDetail, "Cached reads: 45.9M (95% of tokens)")
+        XCTAssertEqual(spend.missingTokenDataNote, "2 runs have no token data yet.")
+        XCTAssertEqual(spend.state.label, "OK")
+
+        let one = DriverSpendLimit(bedrock: BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 0,
+            tokenUsage: DriverTokenUsage(totalTokens: 0, cachedTokens: 0, runsWithoutTokens: 1),
+            state: .ok, held: false, resetsAtEpochS: 1_798_761_600))
+        XCTAssertEqual(one.missingTokenDataNote, "1 run has no token data yet.")
+
+        let calendar = Calendar.current
+        let nowDate = calendar.date(from: DateComponents(year: 2027, month: 1, day: 20, hour: 9))!
+        let resetDate = calendar.date(from: DateComponents(year: 2027, month: 2, day: 1))!
+        let exact = DriverSpendLimit(bedrock: BedrockMonthlyBudgetStatus(
+            monthKey: "2027-01", limitUsd: 200, spentMicrousd: 22_050_000,
+            state: .ok, held: false, resetsAtEpochS: Int(resetDate.timeIntervalSince1970)))
+        XCTAssertEqual(exact.line(now: nowDate), "Monthly: $22.05 est. of $200 (11%), resets Feb 1")
+    }
+
+    func testDollarLimitZeroIsStoppedNotZeroPercent() {
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 0, spentMicrousd: 0,
+            state: .limitReached, held: true, resetsAtEpochS: 1_798_761_600)
+        let spend = DriverSpendLimit(bedrock: budget)
+        XCTAssertTrue(spend.line(now: Date()).contains("of $0 (stopped)"), spend.line(now: Date()))
+        XCTAssertFalse(spend.line(now: Date()).contains("0%)"))
+        XCTAssertFalse(spend.showsBar)
+        XCTAssertEqual(spend.state.label, "Limit reached")
+    }
+
+    func testDollarLimitOverLimitShowsRealAmountAndFullBar() {
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 204_250_000,
+            state: .limitReached, held: true, resetsAtEpochS: 1_798_761_600)
+        let spend = DriverSpendLimit(bedrock: budget)
+        XCTAssertEqual(spend.percentText, "102%")
+        XCTAssertEqual(spend.barPercent, 100)
+        XCTAssertTrue(spend.line(now: Date()).contains("$204.25 est. of $200 (102%)"))
+    }
+
+    func testUnreadableSpendSaysSoAndDrawsNoBar() {
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: nil,
+            spendIncomplete: true,
+            state: .unavailable, held: true, resetsAtEpochS: 1_798_761_600)
+        let spend = DriverSpendLimit(bedrock: budget)
+        XCTAssertTrue(spend.line(now: Date()).contains("Monthly: spend unavailable"), spend.line(now: Date()))
+        XCTAssertFalse(spend.showsBar)
+        XCTAssertEqual(spend.state.label, "Spend unavailable")
+
+        let partial = DriverSpendLimit(bedrock: BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 5_000_000,
+            spendIncomplete: true,
+            state: .unavailable, held: true, resetsAtEpochS: 1_798_761_600))
+        XCTAssertFalse(partial.showsBar)
+        XCTAssertTrue(partial.line(now: Date()).contains("at least $5.00 est."), partial.line(now: Date()))
+    }
+
+    func testOpenRouterEstimateMarkerOnlyWhenPartIsEstimated() {
+        var budget = OpenRouterWeeklyBudgetStatus(
+            limitUsd: 50, spentMicrousd: 5_060_000, state: .ok, resetsAtEpochS: 1_799_020_800)
+        XCTAssertFalse(DriverSpendLimit(openrouter: budget).isEstimated)
+        XCTAssertFalse(DriverSpendLimit(openrouter: budget).line(now: Date()).contains("est."))
+
+        budget.estimatedMicrousd = 1
+        XCTAssertTrue(DriverSpendLimit(openrouter: budget).isEstimated)
+        XCTAssertTrue(DriverSpendLimit(openrouter: budget).line(now: Date()).contains("est."))
+    }
+
+    func testDollarLimitAccessibilityKeepsStatusTokensAndConcurrency() {
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 22_050_000,
+            tokenUsage: DriverTokenUsage(totalTokens: 48_200_000, cachedTokens: 45_900_000, runsWithoutTokens: 2),
+            state: .ok, held: false, resetsAtEpochS: 1_798_761_600)
+        let entry = DriverQuotaEntry(driver: "bedrock", observedAtEpochS: 1_000, outcome: .notTracked)
+        let row = DriverQuotaRow(
+            entry: entry,
+            now: Date(timeIntervalSince1970: 1_000),
+            checking: false,
+            bedrockConcurrency: BedrockConcurrencyLimit(
+                limit: 1, maxLimit: 1, occupancy: 1, adaptiveEnabled: true),
+            bedrockBudget: budget)
+        let value = row.accessibilityValue
+        XCTAssertTrue(value.contains("OK"))
+        XCTAssertTrue(value.contains("$22.05 est. of $200 (11%)"))
+        XCTAssertTrue(value.contains("48.2M tokens this month"))
+        XCTAssertTrue(value.contains("Cached reads: 45.9M (95% of tokens)"))
+        XCTAssertTrue(value.contains("1 / 1 active"))
+    }
+
+    func testUnreadableCreditHeadroomIsNotShownAsAQuotaFigure() {
+        let reading = DriverQuotaReading(
+            usedPercent: 20, window: .weekly, source: "fixture",
+            credits: DriverCreditState(claude: .init()))
+        let entry = DriverQuotaEntry(driver: "claude", observedAtEpochS: 1_000, outcome: .reading(reading))
+        let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1_000), checking: false)
+        XCTAssertNil(row.creditSummary)
+        XCTAssertFalse(row.accessibilityValue.contains("monthly headroom unknown"))
     }
 
     private func dateFrom(_ iso: String) -> Date {
@@ -640,18 +751,18 @@ final class DriverQuotaSectionTests: XCTestCase {
             openrouterBudget: budget(
                 .limitReached,
                 reason: "OpenRouter weekly dollar limit reached; resets 2027-01-04T00:00:00Z."))
-        XCTAssertEqual(held.statusText, "Paused by weekly limit")
+        XCTAssertEqual(held.statusText, "Limit reached")
         XCTAssertTrue(held.statusIsHold)
         XCTAssertEqual(held.pauseUntil, reset)
         XCTAssertFalse(held.explanationProse.text.contains("2027-01-04T00:00:00Z"), held.explanationProse.text)
-        XCTAssertTrue(held.accessibilityValue.contains("Paused by weekly limit"))
+        XCTAssertTrue(held.accessibilityValue.contains("Limit reached"))
 
         let limitZero = DriverQuotaRow(
             entry: entry, now: now, checking: false,
             openrouterBudget: OpenRouterWeeklyBudgetStatus(
                 limitUsd: 0, spentMicrousd: 0, state: .limitReached,
                 reason: "OpenRouter weekly dollar limit is $0.00.", resetsAtEpochS: reset))
-        XCTAssertEqual(limitZero.statusText, "Paused by weekly limit")
+        XCTAssertEqual(limitZero.statusText, "Limit reached")
         XCTAssertTrue(limitZero.statusIsHold)
         XCTAssertNil(limitZero.pauseUntil)
 
@@ -660,7 +771,7 @@ final class DriverQuotaSectionTests: XCTestCase {
             openrouterBudget: budget(
                 .unavailable,
                 reason: "Cannot establish OpenRouter weekly spend. Failing closed."))
-        XCTAssertEqual(unavailable.statusText, "Paused")
+        XCTAssertEqual(unavailable.statusText, "Spend unavailable")
         XCTAssertTrue(unavailable.statusIsHold)
         XCTAssertNil(unavailable.pauseUntil)
         XCTAssertEqual(unavailable.explanation, "Cannot establish OpenRouter weekly spend. Failing closed.")
@@ -668,7 +779,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         let idle = DriverQuotaRow(
             entry: entry, now: now, checking: false,
             openrouterBudget: budget(.ok, reason: nil))
-        XCTAssertEqual(idle.statusText, "Not tracked")
+        XCTAssertEqual(idle.statusText, "OK")
         XCTAssertFalse(idle.statusIsHold)
         XCTAssertEqual(idle.explanation, "No worker cap is currently applied. Provider limits and routing rules still apply.")
     }
@@ -688,7 +799,7 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertFalse(row.showsWorkersText)
         XCTAssertEqual(
             row.accessibilityValue,
-            "Not tracked; 1 / 1 active — overflow routed to eligible drivers"
+            "No spend data; 1 / 1 active — overflow routed to eligible drivers"
         )
         XCTAssertTrue(DriverQuotaRow(entry: entry, now: Date(), checking: false).showsWorkersText)
     }

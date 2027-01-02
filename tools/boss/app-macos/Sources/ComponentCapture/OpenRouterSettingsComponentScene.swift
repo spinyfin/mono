@@ -34,6 +34,11 @@ enum OpenRouterSettingsComponentScene {
             "reserved_microusd": reserved,
             "unmeasured_runs": unmeasured,
             "spend_incomplete": state == "unavailable",
+            "token_usage": [
+                "total_tokens": 52_800_000,
+                "cached_tokens": 50_100_000,
+                "runs_without_tokens": unmeasured,
+            ],
             "state": state,
             "held": state == "limit_reached" || state == "unavailable",
             // Monday 2027-01-04, 00:00 UTC.
@@ -193,9 +198,22 @@ enum OpenRouterSettingsComponentScene {
     }
 
     private static func quotaColumns() -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            quotaColumn(okay)
-            quotaColumn(limitVariants[2])
+        let variants = [
+            okay,
+            limitVariants[1],
+            limitVariants[2],
+            limitVariants[3],
+            otherVariants[0],
+            otherVariants[1],
+        ]
+        return VStack(spacing: 0) {
+            ForEach([0, 2, 4], id: \.self) { start in
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(variants[start..<start + 2], id: \.title) { variant in
+                        quotaColumn(variant)
+                    }
+                }
+            }
         }
     }
 

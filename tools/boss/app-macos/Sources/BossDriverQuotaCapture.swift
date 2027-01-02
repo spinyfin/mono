@@ -11,6 +11,37 @@ enum BossDriverQuotaCapture {
         let model = ChatViewModel(paths: BossEnginePaths.production())
         let now = Int(Date().timeIntervalSince1970)
         model.driverQuota = creditSnapshot(now: now) ?? snapshot(now: now)
+        model.driverEffectiveRouting = DriverEffectiveRouting.decode(from: [
+            "bedrock_budget": [
+                "month_key": "2026-12",
+                "limit_usd": 200,
+                "spent_microusd": 22_050_000,
+                "spend_incomplete": false,
+                "token_usage": [
+                    "total_tokens": 48_200_000,
+                    "cached_tokens": 45_900_000,
+                    "runs_without_tokens": 2,
+                ],
+                "state": "ok",
+                "held": false,
+                "resets_at_epoch_s": now + 86_400 * 8,
+            ],
+            "openrouter_budget": [
+                "week_key": "2026-12-28",
+                "limit_usd": 50,
+                "spent_microusd": 5_060_000,
+                "estimated_microusd": 0,
+                "reserved_microusd": 0,
+                "token_usage": [
+                    "total_tokens": 52_800_000,
+                    "cached_tokens": 50_100_000,
+                    "runs_without_tokens": 0,
+                ],
+                "state": "ok",
+                "held": false,
+                "resets_at_epoch_s": now + 86_400 * 3,
+            ],
+        ])
         if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-agy-credits=") }) {
             let state = String(arg.split(separator: "=").last ?? "available")
             if state != "available" {

@@ -422,11 +422,32 @@ enum BedrockBudgetState: String, Equatable, Sendable {
     case unavailable
 }
 
+/// Token totals over the same period as a dollar limit, computed by the engine.
+struct DriverTokenUsage: Equatable, Sendable {
+    var totalTokens: Int
+    var cachedTokens: Int
+    var runsWithoutTokens: Int
+
+    static func decode(_ raw: [String: Any]) -> DriverTokenUsage? {
+        guard let total = (raw["total_tokens"] as? NSNumber)?.intValue,
+              let cached = (raw["cached_tokens"] as? NSNumber)?.intValue,
+              let runs = (raw["runs_without_tokens"] as? NSNumber)?.intValue else {
+            return nil
+        }
+        return DriverTokenUsage(
+            totalTokens: total,
+            cachedTokens: cached,
+            runsWithoutTokens: runs
+        )
+    }
+}
+
 struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
     var monthKey: String
     var limitUsd: Int?
     var spentMicrousd: Int?
     var spendIncomplete: Bool = false
+    var tokenUsage: DriverTokenUsage? = nil
     var state: BedrockBudgetState
     var held: Bool
     var reason: String? = nil
@@ -477,6 +498,7 @@ struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
             limitUsd: (raw["limit_usd"] as? NSNumber)?.intValue,
             spentMicrousd: (raw["spent_microusd"] as? NSNumber)?.intValue,
             spendIncomplete: (raw["spend_incomplete"] as? NSNumber)?.boolValue ?? false,
+            tokenUsage: (raw["token_usage"] as? [String: Any]).flatMap(DriverTokenUsage.decode),
             state: state,
             held: held,
             reason: raw["reason"] as? String,

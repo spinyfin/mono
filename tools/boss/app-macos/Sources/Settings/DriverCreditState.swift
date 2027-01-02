@@ -24,6 +24,18 @@ struct DriverCreditState: Equatable, Sendable {
         return (balance ?? 0) > 0
     }
 
+    /// Whether the summary says anything beyond "unknown" or "unavailable".
+    /// Lines that only report missing data are omitted from Driver Quota.
+    var hasUsefulInformation: Bool {
+        if let codex {
+            return codex.unlimited || codex.payable || balance != nil
+        }
+        if let claude {
+            return enabled != nil || claude.remainingUSDCents != nil || claude.payable == true
+        }
+        return enabled != nil || balance != nil
+    }
+
     var summary: String {
         if let codex {
             let remaining = codex.unlimited ? "unlimited" : balance.map { "\($0.formatted()) remaining" } ?? "balance unknown"
