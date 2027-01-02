@@ -1174,9 +1174,14 @@ ReportSelectedProduct {
 },
 #[rpc(reply = CriticalPriorityRequested, contract = ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny), background = false)]
 /// Coordinator proposal only; confirmation requires the pinned app process.
+/// Exactly one of `ask` (the human's words) and `reason` (the breakage the
+/// coordinator suggests critical for) is set.
 RequestCriticalPriority {
     ids: Vec<String>,
-    ask: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 },
 #[rpc(reply = [ExecutionRequested, ExecutionCreated, ExecutionResult], contract = ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
 RequestExecution {

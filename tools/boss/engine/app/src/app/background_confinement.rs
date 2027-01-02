@@ -61,7 +61,24 @@ impl ServerState {
                                     .expect("background event mutex poisoned")
                                     .is_some()
                                 && !critical_write(request)
-                                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause))));
+                                && !matches!(request, R::RequestExecution { input } if input.force || input.bypass_dispatch_pause))
+                            // Asking is not setting: only the app confirms.
+                            || (matches!(
+                                request,
+                                R::RequestCriticalPriority {
+                                    ask: None,
+                                    reason: Some(_),
+                                    ..
+                                }
+                            ) && self
+                                .feature_flags
+                                .is_enabled(&crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS)
+                                && self
+                                    .background
+                                    .bg_coordinator_event
+                                    .lock()
+                                    .expect("background event mutex poisoned")
+                                    .is_some())));
             }
             _ => {}
         }

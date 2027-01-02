@@ -235,6 +235,8 @@ with tempfile.TemporaryDirectory() as directory:
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
     assert bash('boss task bind-pr task_1 https://github.com/a/b/pull/9')
+    assert bash('boss task request-critical task_1 --reason "main is failing"')
+    assert bash('boss chore request-critical task_1 --reason "main is failing"')
     assert bash('boss chore bind-pr task_1 https://github.com/a/b/pull/9')
     assert not bash('boss task bind-pr task_1 https://github.com/a/b/pull/9 --socket /tmp/other.sock')
     assert not bash('boss chore bind-pr task_1 https://github.com/a/b/pull/9 --socket /tmp/other.sock')

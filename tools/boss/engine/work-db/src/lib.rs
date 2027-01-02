@@ -1066,6 +1066,7 @@ pub use critical_priority::{
     PRIORITY_CRITICAL, authorize_priority_write, critical_refusal, inherited_priority, is_critical,
     refuse_worker_critical_raise,
 };
+pub use critical_requests::CriticalJustification;
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
 pub use dispatch::*;

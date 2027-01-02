@@ -57,7 +57,7 @@ pub fn critical_refusal(caller_tier: &str) -> anyhow::Error {
          Only a human running `boss task update <id> --priority critical` (or `boss chore update`, \
          or the Boss app's priority picker) from their own session may set it; `high` is the \
          highest level an automated caller may set directly, and lowering from `critical` is always allowed. \
-         The coordinator can use `boss task request-critical <ids...> --ask <verbatim-human-ask>` \
+         The coordinator can use `boss task request-critical <ids...> (--ask <verbatim-human-ask> | --reason <breakage>)` \
          for a single confirmation in the Boss app; submitting it does not change priority."
     )
 }

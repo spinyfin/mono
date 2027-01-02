@@ -1,14 +1,29 @@
 import SwiftUI
 
 struct CriticalPriorityRequest: Identifiable, Equatable {
+    /// Whose words justify the request.
+    enum Justification: Equatable {
+        /// The owner's own request, quoted.
+        case ownerAsk(String)
+        /// The coordinator suggests it unprompted, for this reason.
+        case coordinatorSuggestion(String)
+    }
+
     let id: String
-    let ask: String
+    let justification: Justification
     let items: [String]
     let expiresAt: Date
 
     init?(_ raw: [String: Any]) {
+        let justification: Justification
+        if let reason = raw["reason"] as? String {
+            justification = .coordinatorSuggestion(reason)
+        } else if let ask = raw["ask"] as? String {
+            justification = .ownerAsk(ask)
+        } else {
+            return nil
+        }
         guard let id = raw["id"] as? String,
-              let ask = raw["ask"] as? String,
               let items = raw["items"] as? [[String: Any]],
               let expires = raw["expires_at"] as? TimeInterval else { return nil }
         let labels = items.compactMap { item -> String? in
@@ -17,7 +32,7 @@ struct CriticalPriorityRequest: Identifiable, Equatable {
         }
         guard !labels.isEmpty, labels.count == items.count else { return nil }
         self.id = id
-        self.ask = ask
+        self.justification = justification
         self.items = labels
         self.expiresAt = Date(timeIntervalSince1970: expires)
     }
@@ -41,7 +56,13 @@ struct CriticalPriorityBanner: View {
                     Text("Critical work runs ahead of other work and bypasses dispatch pause and concurrency limits.")
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(request.ask).textSelection(.enabled)
+                            switch request.justification {
+                            case .ownerAsk(let ask):
+                                Text(ask).textSelection(.enabled)
+                            case .coordinatorSuggestion(let reason):
+                                Text("The coordinator is suggesting this. You have not asked for it. Why:").bold()
+                                Text(reason).textSelection(.enabled)
+                            }
                             Text(request.items.joined(separator: "\n")).textSelection(.enabled)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(maxHeight: 140)

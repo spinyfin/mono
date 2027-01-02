@@ -1,6 +1,7 @@
 //! Exact app identity is required to confirm: ancestry is insufficient because
 //! the coordinator and workers can also be descendants of the app.
 use super::*;
+use boss_work_db::CriticalJustification;
 
 fn allowed(agent: bool, coordinator: bool, app_pid: Option<i32>, peer_pid: Option<i32>, request: bool) -> bool {
     !agent
@@ -9,6 +10,21 @@ fn allowed(agent: bool, coordinator: bool, app_pid: Option<i32>, peer_pid: Optio
         } else {
             !coordinator && app_pid.is_some() && app_pid == peer_pid
         }
+}
+
+fn justification<'a>(
+    ask: Option<&'a str>,
+    reason: Option<&'a str>,
+    suggestions: bool,
+) -> anyhow::Result<CriticalJustification<'a>> {
+    match (ask, reason) {
+        (Some(ask), None) => Ok(CriticalJustification::HumanAsk(ask)),
+        (None, Some(reason)) if suggestions => Ok(CriticalJustification::CoordinatorReason(reason)),
+        (None, Some(_)) => anyhow::bail!(
+            "coordinator suggestions are off (`coordinator_critical_suggestions`); provide the human's verbatim ask"
+        ),
+        _ => anyhow::bail!("provide exactly one of the human's verbatim ask or a reason"),
+    }
 }
 
 pub(super) async fn handle_request(ctx: Dispatch, req: rpc::RequestCriticalPriority) {
@@ -33,9 +49,14 @@ enum CriticalOp {
 async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
     let state = &ctx.server_state;
     let request = matches!(op, CriticalOp::Request(_));
+    let actor = resolve_status_actor(state, ctx.peer_pid);
+    // The background coordinator has no human words to quote: it may only
+    // suggest, and only with a reason of its own.
+    let suggests = matches!(&op, CriticalOp::Request(req) if req.ask.is_none() && req.reason.is_some());
+    let background = actor == boss_protocol::StatusActor::BgCoordinator.as_str();
     if !allowed(
         state.classify_peer(ctx.peer_pid).is_agent(),
-        resolve_status_actor(state, ctx.peer_pid) == boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        actor == boss_protocol::LAST_STATUS_ACTOR_BOSS || (background && suggests),
         state.current_app_pid(),
         ctx.peer_pid,
         request,
@@ -50,7 +71,17 @@ async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
         return;
     }
     let result = match op {
-        CriticalOp::Request(rpc::RequestCriticalPriority { ids, ask }) => {
+        CriticalOp::Request(rpc::RequestCriticalPriority { ids, ask, reason }) => {
+            let suggestions = state
+                .feature_flags
+                .is_enabled(&crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS);
+            let why = match justification(ask.as_deref(), reason.as_deref(), suggestions) {
+                Ok(why) => why,
+                Err(err) => {
+                    send_work_error(&ctx.sink, &ctx.request_id, &err);
+                    return;
+                }
+            };
             let mut resolved = Vec::new();
             for id in ids {
                 match state.resolve_work_item_id(&id).await {
@@ -62,7 +93,7 @@ async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
                 }
             }
             ctx.work_db
-                .request_critical(&resolved, &ask)
+                .request_critical(&resolved, why)
                 .map(|id| FrontendEvent::CriticalPriorityRequested { id })
         }
         CriticalOp::List => ctx
@@ -101,7 +132,22 @@ async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{CriticalJustification, allowed, justification};
+
+    #[test]
+    fn exactly_one_justification_and_the_switch_gates_only_reasons() {
+        assert!(matches!(
+            justification(Some("please"), None, false),
+            Ok(CriticalJustification::HumanAsk("please"))
+        ));
+        assert!(matches!(
+            justification(None, Some("main is failing"), true),
+            Ok(CriticalJustification::CoordinatorReason("main is failing"))
+        ));
+        assert!(justification(None, Some("main is failing"), false).is_err());
+        assert!(justification(Some("please"), Some("main is failing"), true).is_err());
+        assert!(justification(None, None, true).is_err());
+    }
 
     #[test]
     fn only_coordinator_can_request_and_only_exact_app_can_confirm() {

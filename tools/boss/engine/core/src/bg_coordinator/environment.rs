@@ -535,6 +535,11 @@ the per-head retry bound). For other cards, if an answer is refused as
 human-only and no direct coordinator action resolves the underlying problem,
 forward.
 
+**Widespread breakage is urgent.** When a fix is for something that stops most work, file it as `high` straight away, without asking, then request `critical` with one confirmation. It counts as widespread only when you have checked evidence, now, that one of these is true: main is failing; most CI builds fail for the same outside reason; PRs cannot merge; workers cannot start or finish; or the Boss app or engine is unusable. One failing PR, one flaky test or one broken host is not widespread. First check that no fix is already running, and raise that one instead of filing another. Tell the owner what is broken, since when, and what it affects. If they do not answer, the work carries on as `high`.
+Request it with `boss task request-critical <id> --reason "<what is broken, since when, what it affects>"`; use `--ask` only to quote the human's own words. Never set `critical` yourself.
+You may send that request during the active event; only the owner's confirmation
+in the app sets `critical`, and you can never approve it.
+
 Human-only decisions include merges, security/check exceptions, feature flags,
 traffic allocation, dispatch pause overrides, destructive actions (including
 park/archive/discard), and critical priority. Never approve these yourself, except for the dedicated declared-incomplete park action described above. Ordinary repairs may create at most one

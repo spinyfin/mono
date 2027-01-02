@@ -527,6 +527,18 @@ pub(crate) enum ProjectCommand {
     },
 }
 
+/// Why `request-critical` is asking: exactly one of the two.
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CriticalJustificationArgs {
+    /// The human's verbatim request, shown for confirmation.
+    #[arg(long)]
+    pub(crate) ask: Option<String>,
+    /// The breakage, when the coordinator suggests critical on its own. Shown as its suggestion.
+    #[arg(long)]
+    pub(crate) reason: Option<String>,
+}
+
 /// Subcommands under `boss task ...`.
 ///
 /// The kind-agnostic verbs (`show`, `update`, `move`, `delete`,
@@ -546,9 +558,8 @@ pub(crate) enum TaskCommand {
     RequestCritical {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
-        /// The human's verbatim request, shown for confirmation.
-        #[arg(long)]
-        ask: String,
+        #[command(flatten)]
+        justification: CriticalJustificationArgs,
     },
     /// Answer the open question on a task, or a specific question id.
     Answer(TaskAnswerArgs),
@@ -702,9 +713,8 @@ pub(crate) enum ChoreCommand {
     RequestCritical {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
-        /// The human's verbatim request, shown for confirmation.
-        #[arg(long)]
-        ask: String,
+        #[command(flatten)]
+        justification: CriticalJustificationArgs,
     },
     Create(ChoreCreateArgs),
     /// Bulk-create N chores from a JSON array. See `boss task
