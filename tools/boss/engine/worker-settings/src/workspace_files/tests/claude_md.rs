@@ -893,3 +893,23 @@ fn implementation_worker_rules_forbid_deliberate_host_overload() {
         }
     }
 }
+
+#[test]
+fn claude_md_steers_blocked_revision_to_terminal_evidence_declaration() {
+    let mut input = sample_input();
+    input.execution_kind = "revision_implementation".into();
+    let rendered = claude_md_for(&input);
+    assert!(
+        rendered.contains("propose done --outcome blocked --summary \"<blocker>\"")
+            && rendered.contains("--blocked-command-evidence-file"),
+        "worker rules, both seams on: must steer a run-ending block to propose done; got:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("do not also file `propose blocked` for it"),
+        "worker rules: a terminal declaration must not also create a live blocker; got:\n{rendered}",
+    );
+    assert!(
+        !rendered.contains("[blocked] reason=\"<specific question>\""),
+        "worker rules, both seams on: must not teach the marker as the primary channel; got:\n{rendered}",
+    );
+}

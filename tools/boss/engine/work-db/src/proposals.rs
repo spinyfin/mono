@@ -116,6 +116,7 @@ pub struct AppliedEffortEscalation {
     pub max_notice_id: Option<String>,
 }
 
+mod blocked;
 mod flags;
 mod run_done_declarations;
 pub use flags::ProposalApplyFlags;

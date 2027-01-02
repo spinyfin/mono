@@ -325,7 +325,7 @@ pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
 /// The revision-rules sentence about what to do when blocked.
 pub(crate) fn revision_blocked_sentence(boss: &str) -> String {
     let exit = format!(
-        "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, adding the question flags when a decision is needed (do not also file `propose blocked` for it)"
+        "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, with the question or prerequisite flags when a decision is needed, or `--blocked-command-evidence-file` for a failed command (do not also file `propose blocked` for it)"
     );
     format!(
         "If a guard, policy, or decision blocks progress, {exit}. Never substitute a text marker after a refused proposal."
