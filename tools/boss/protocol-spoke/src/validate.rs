@@ -400,15 +400,6 @@ impl Validate for v1::Spawn {
                 reason: "unknown permission mode",
             });
         }
-        if let Some(window) = &self.auto_compact_window
-            && window != "200k"
-            && window != "400k"
-        {
-            return Err(ValidationError::Invalid {
-                field: "spawn.auto_compact_window",
-                reason: "must be 200k or 400k",
-            });
-        }
         if (self.permission_mode.is_some() || self.agent_rules.is_some())
             && !self
                 .required_features
@@ -870,20 +861,6 @@ mod tests {
             valid.effort = Some(effort.into());
             valid.validate().expect("effort token");
         }
-        for window in ["200k", "400k"] {
-            let mut valid = spawn();
-            valid.auto_compact_window = Some(window.into());
-            valid.validate().expect("auto-compact window");
-        }
-        let mut bad = spawn();
-        bad.auto_compact_window = Some("1M".into());
-        assert!(matches!(
-            bad.validate(),
-            Err(ValidationError::Invalid {
-                field: "spawn.auto_compact_window",
-                ..
-            })
-        ));
         let mut bad = spawn();
         bad.effort = Some("high; injected".into());
         assert!(matches!(

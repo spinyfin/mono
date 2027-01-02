@@ -118,28 +118,16 @@ fn only_a_treated_claude_standard_worker_gets_the_exploration_subagent() {
 }
 
 #[test]
-fn claude_design_launch_carries_400k_and_implementation_revision_and_review_keep_200k() {
-    use crate::driver::SpawnRequest;
+fn claude_design_launch_omits_autocompact_and_implementation_revision_and_review_keep_200k() {
+    use crate::driver::{AutoCompactWindow, SpawnRequest};
 
     let driver = crate::driver::DriverRegistry::shared().require("claude").unwrap();
     let empty = ExperimentArmSet::new();
     let cases = [
-        (
-            ExecutionKind::ProjectDesign,
-            crate::driver::CLAUDE_DESIGN_WORKER_AUTO_COMPACT_WINDOW,
-        ),
-        (
-            ExecutionKind::TaskImplementation,
-            crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW,
-        ),
-        (
-            ExecutionKind::RevisionImplementation,
-            crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW,
-        ),
-        (
-            ExecutionKind::PrReview,
-            crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW,
-        ),
+        (ExecutionKind::ProjectDesign, AutoCompactWindow::ClaudeDefault),
+        (ExecutionKind::TaskImplementation, AutoCompactWindow::Limit200k),
+        (ExecutionKind::RevisionImplementation, AutoCompactWindow::Limit200k),
+        (ExecutionKind::PrReview, AutoCompactWindow::Limit200k),
     ];
     for (kind, window) in cases {
         let options = worker_launch_options_in(driver.as_ref(), true, &empty, &kind);
@@ -157,10 +145,16 @@ fn claude_design_launch_carries_400k_and_implementation_revision_and_review_keep
                 &options,
             )
             .command;
-        assert!(
-            cmd.contains(&format!("--autocompact {window}")),
-            "{kind} launch must pass --autocompact {window}; got: {cmd}"
-        );
+        match window.as_arg() {
+            Some(arg) => assert!(
+                cmd.contains(&format!("--autocompact {arg}")),
+                "{kind} launch must pass --autocompact {arg}; got: {cmd}"
+            ),
+            None => assert!(
+                !cmd.contains("--autocompact"),
+                "{kind} launch must omit --autocompact; got: {cmd}"
+            ),
+        }
     }
 }
 

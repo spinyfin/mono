@@ -287,7 +287,8 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
         agent_rules: Some(remote_rules),
-        auto_compact_window: Some(launch_options.auto_compact_window.to_owned()),
+        claude_default_auto_compact: launch_options.auto_compact_window
+            == crate::driver::AutoCompactWindow::ClaudeDefault,
         ..Default::default()
     };
     require_launch_inputs(&mut spawn);
@@ -1026,10 +1027,7 @@ mod tests {
         assert_eq!(spawn.lease_id, "lease-1");
         assert_eq!(spawn.workspace_id, "ws-1");
         assert_eq!(spawn.driver_id, "claude");
-        assert_eq!(
-            spawn.auto_compact_window.as_deref(),
-            Some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW)
-        );
+        assert!(!spawn.claude_default_auto_compact);
         assert_eq!(spawn.effort.as_deref(), Some("medium"));
         assert_eq!(spawn.structured_output_kind.as_deref(), Some("followups"));
         assert!(spawn.pr_url_output);
@@ -1419,5 +1417,66 @@ mod tests {
             Some("false"),
             "spoke spawns must set CHECKLEFT_SHOW_PROGRESS=false",
         );
+    }
+
+    #[test]
+    fn prepare_remote_launch_omits_autocompact_for_project_design_and_keeps_200k_otherwise() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, mut execution, item) = chore_fixture(workspace.path());
+        let opts = opts(Some(true));
+        let boss_event_path = Path::new("/remote/bin/boss-event");
+        let events_socket = Path::new("/remote/run/events.sock");
+        let request = crate::driver::SpawnRequest {
+            model: "sonnet",
+            effort: None,
+            settings_path: None,
+            non_opus_auto_mode: false,
+            permission_mode_override: None,
+            run_id: Some("run-remote-autocompact"),
+        };
+
+        for (kind, expected) in [
+            (
+                ExecutionKind::ProjectDesign,
+                crate::driver::AutoCompactWindow::ClaudeDefault,
+            ),
+            (
+                ExecutionKind::TaskImplementation,
+                crate::driver::AutoCompactWindow::Limit200k,
+            ),
+        ] {
+            execution.kind = kind.clone();
+            let launch = prepare_remote_launch(RemoteLaunchInput {
+                db: &db,
+                execution: &execution,
+                item: &item,
+                driver_slug: "claude",
+                lease_id: "lease-1",
+                host: "ssh-host",
+                workspace_path: workspace.path(),
+                events_socket_path: events_socket,
+                boss_event_path,
+                opts: &opts,
+                prompt_text: "design or implement".into(),
+                embedded_output_path: None,
+                driver_registry: None,
+            })
+            .unwrap();
+            assert_eq!(launch.launch_options.auto_compact_window, expected, "{kind:?}");
+            let cmd = launch
+                .driver
+                .spawn_invocation_with_options(request, &launch.launch_options)
+                .command;
+            match expected.as_arg() {
+                Some(arg) => assert!(
+                    cmd.contains(&format!("--autocompact {arg}")),
+                    "{kind:?} remote launch must pass --autocompact {arg}; got: {cmd}"
+                ),
+                None => assert!(
+                    !cmd.contains("--autocompact"),
+                    "{kind:?} remote launch must omit --autocompact; got: {cmd}"
+                ),
+            }
+        }
     }
 }

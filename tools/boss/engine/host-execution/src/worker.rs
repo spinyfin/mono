@@ -93,11 +93,11 @@ pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> 
 
 fn launch_options_from_spawn(spawn: &Spawn) -> boss_engine_driver::LaunchOptions {
     boss_engine_driver::LaunchOptions {
-        auto_compact_window: spawn
-            .auto_compact_window
-            .as_deref()
-            .map(boss_engine_driver::claude_auto_compact_window_from_value)
-            .unwrap_or(boss_engine_driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW),
+        auto_compact_window: if spawn.claude_default_auto_compact {
+            boss_engine_driver::AutoCompactWindow::ClaudeDefault
+        } else {
+            boss_engine_driver::AutoCompactWindow::Limit200k
+        },
         ..boss_engine_driver::LaunchOptions::default()
     }
 }

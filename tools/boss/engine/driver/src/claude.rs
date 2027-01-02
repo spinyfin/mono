@@ -841,14 +841,17 @@ fn spawn_env() -> Vec<EnvDirective> {
 /// Shared between [`ClaudeDriver::spawn_invocation_with_options`] and the
 /// conformance CLI flag-acceptance check so the exact production arguments are
 /// validated against the installed Claude binary without drifting. Uses the
-/// 200k window; production launches that need another window go through
+/// 200k window; production launches that need a different choice go through
 /// [`claude_spawn_args_with_window`].
 pub fn claude_spawn_args(request: SpawnRequest<'_>) -> Vec<String> {
-    claude_spawn_args_with_window(request, crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW)
+    claude_spawn_args_with_window(request, crate::AutoCompactWindow::Limit200k)
 }
 
-/// [`claude_spawn_args`] with an explicit `--autocompact` window.
-pub fn claude_spawn_args_with_window(request: SpawnRequest<'_>, auto_compact_window: &str) -> Vec<String> {
+/// [`claude_spawn_args`] with an explicit [`crate::AutoCompactWindow`].
+pub fn claude_spawn_args_with_window(
+    request: SpawnRequest<'_>,
+    auto_compact_window: crate::AutoCompactWindow,
+) -> Vec<String> {
     let SpawnRequest {
         model,
         effort,
@@ -896,8 +899,10 @@ pub fn claude_spawn_args_with_window(request: SpawnRequest<'_>, auto_compact_win
         args.push("--settings".to_owned());
         args.push(settings.display().to_string());
     }
-    args.push("--autocompact".to_owned());
-    args.push(auto_compact_window.to_owned());
+    if let Some(window) = auto_compact_window.as_arg() {
+        args.push("--autocompact".to_owned());
+        args.push(window.to_owned());
+    }
     args
 }
 

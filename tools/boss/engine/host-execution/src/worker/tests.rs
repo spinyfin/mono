@@ -2094,23 +2094,23 @@ fn brief_not_delivered_is_distinct_from_a_generic_exit() {
 #[test]
 fn spoke_spawn_auto_compact_window_reaches_launch_options() {
     let design = Spawn {
-        auto_compact_window: Some("400k".into()),
+        claude_default_auto_compact: true,
         ..Default::default()
     };
     assert_eq!(
         launch_options_from_spawn(&design).auto_compact_window,
-        boss_engine_driver::CLAUDE_DESIGN_WORKER_AUTO_COMPACT_WINDOW
+        boss_engine_driver::AutoCompactWindow::ClaudeDefault
     );
     let implementation = Spawn {
-        auto_compact_window: Some("200k".into()),
+        claude_default_auto_compact: false,
         ..Default::default()
     };
     assert_eq!(
         launch_options_from_spawn(&implementation).auto_compact_window,
-        boss_engine_driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW
+        boss_engine_driver::AutoCompactWindow::Limit200k
     );
     assert_eq!(
         launch_options_from_spawn(&Spawn::default()).auto_compact_window,
-        boss_engine_driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW
+        boss_engine_driver::AutoCompactWindow::Limit200k
     );
 }

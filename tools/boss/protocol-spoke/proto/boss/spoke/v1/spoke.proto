@@ -262,9 +262,9 @@ message Spawn {
   optional string agent_rules = 19;
   reserved 20;
   reserved "disable_claude_noninteractive";
-  // Claude `--autocompact` window for this launch (`200k` or `400k`).
-  // Absent means the host uses the 200k default.
-  optional string auto_compact_window = 21;
+  // Omit `--autocompact` so Claude Code uses its own default threshold.
+  // False or absent means the host passes `--autocompact 200k`.
+  bool claude_default_auto_compact = 21;
 }
 message Env {
   string name = 1;
