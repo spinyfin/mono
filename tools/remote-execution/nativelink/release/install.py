@@ -139,13 +139,11 @@ class Installation:
         self.signature(binary)
         if digest(binary) != digest(release_dir / "nativelink"):
             raise RuntimeError("Installed binary checksum does not match committed release")
-        files = release_dir / "hosts" / self.host["name"]
-        for candidate in sorted(files.iterdir()):
-            installed = self.installed_path(candidate.name)
-            if not installed.is_file() or installed.is_symlink() or digest(installed) != digest(candidate):
-                raise RuntimeError(
-                    f"Installed file does not match committed release: {candidate.name}"
-                )
+        mismatched = config_release.differing_files(self, release_dir)
+        if mismatched:
+            raise RuntimeError(
+                f"Installed file does not match committed release: {mismatched[0]}"
+            )
 
     def _verify_bootstrap_rollback_files(self, binary):
         rollback_record = self.state.get("bootstrap_rollback")
@@ -527,7 +525,11 @@ class Installation:
         expected = set(record["files"])
         allowed = {"nativelink", *self.managed}
         absent = set(record.get("absent_files", []))
-        if (not {"nativelink", "service"} <= expected or not expected <= allowed
+        required = {"nativelink", "service", self.config}
+        if self.mac:
+            required.add("action-env.sh")
+        required = (required - absent) | {"nativelink", "service"}
+        if (not required <= expected or not expected <= allowed
                 or not absent <= allowed - expected
                 or {p.name for p in directory.iterdir()} != expected):
             raise RuntimeError("Incomplete or unexpected rollback snapshot files")
@@ -541,7 +543,8 @@ class Installation:
             self.signature(directory / "nativelink")
         return directory
 
-    def write_installation(self, directory, verify_signature=True, preserve_binary=False):
+    def write_installation(self, directory, verify_signature=True, preserve_binary=False,
+                           absent_files=None):
         if verify_signature:
             self.signature(directory / "nativelink")
         if self.mac and log_service.uses_logger((directory / "service").read_bytes()):
@@ -551,6 +554,10 @@ class Installation:
         # Publish the worker service only after all of its dependencies exist.
         files = {"nativelink": (self.root / "nativelink", 0o755), **self.managed}
         files["service"] = files.pop("service")
+        remove = None if absent_files is None else set(absent_files)
+        if remove is not None and self.mac and not log_service.uses_logger(
+                (directory / "service").read_bytes()):
+            remove |= log_service.FILES
         for name, (destination, mode) in files.items():
             if name == "nativelink" and preserve_binary:
                 if digest(self.root / name) != digest(directory / name):
@@ -563,7 +570,7 @@ class Installation:
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
             elif name in {"nativelink", "service"}:
                 raise RuntimeError(f"Missing managed file: {name}")
-            else:
+            elif remove is None or name in remove:
                 destination.unlink(missing_ok=True)
         if self.mac:
             if not log_service.uses_logger((directory / "service").read_bytes()):
@@ -635,7 +642,11 @@ class Installation:
         except (RuntimeError, OSError) as error:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
-        self.write_installation(directory, verify_signature=not is_bootstrap)
+        self.write_installation(
+            directory,
+            verify_signature=not is_bootstrap,
+            absent_files=snapshot.get("absent_files", ()),
+        )
         self.start()
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,
@@ -645,13 +656,9 @@ class Installation:
         manifest = self.preflight()
         if self.state.get("pending"):
             raise RuntimeError("Interrupted transaction; run rollback before deploying")
-        files = self.release / "hosts" / self.host["name"]
-        installed = {name: self.installed_path(name)
-                     for name in (p.name for p in files.iterdir())}
         if ((self.state.get("version") == manifest["version"] or manifest.get("mode") == "config")
                 and digest(self.root / "nativelink") == digest(self.release / "nativelink")
-                and all(path.exists() and digest(path) == digest(files / name)
-                        for name, path in installed.items())):
+                and config_release.matches(self)):
             self._ensure_logger_started()
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return

@@ -69,11 +69,11 @@ class Transport:
         return capacity(host, b"" if mac else result.stdout,
                         result.stdout if mac else b"")[0]
 
-    def installed_version(self, host):
+    def _installed_state_version(self, host, field="version"):
         root = str(Path(host["home"]) / "nativelink")
         code = (
             "import json, os, stat, sys\n"
-            "root = sys.argv[1]\n"
+            "root, field = sys.argv[1], sys.argv[2]\n"
             "if os.path.islink(root) or not os.path.isdir(root):\n"
             "    raise RuntimeError(f'missing nativelink directory: {root}')\n"
             "path = os.path.join(root, 'release-state.json')\n"
@@ -90,7 +90,9 @@ class Transport:
             "if not isinstance(state, dict):\n"
             "    raise ValueError('release-state.json must be a JSON object')\n"
             "version, release = state.get('version'), state.get('release')\n"
-            "if not version and not release:\n"
+            "if field == 'binary_version' and isinstance(state.get(field), str) and state.get(field):\n"
+            "    print(state[field])\n"
+            "elif not version and not release:\n"
             "    print('imported')\n"
             "elif isinstance(version, str) and version:\n"
             "    print(version)\n"
@@ -99,12 +101,18 @@ class Transport:
         )
         result = subprocess.run(
             ["ssh", *self.options, self.address(host),
-             shlex.join(["python3", "-c", code, root])],
+             shlex.join(["python3", "-c", code, root, field])],
             check=True, stdout=subprocess.PIPE, text=True)
         version = result.stdout.strip()
         from worker_policy import build_number
         build_number(version)
         return version
+
+    def installed_version(self, host):
+        return self._installed_state_version(host, "version")
+
+    def installed_binary_version(self, host):
+        return self._installed_state_version(host, "binary_version")
 
     def grant_command(self, host, release, team):
         # The controller's temporary secret files do not exist on the owner's
@@ -275,6 +283,13 @@ def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_h
                 targets.append(host)
             else:
                 print(f"--- Skipping {host['name']}: rendered config unchanged", flush=True)
+        if not targets:
+            from worker_policy import SKIPPED
+            reason = "rendered config is unchanged on every worker"
+            print(f"Nothing was deployed: {reason}", flush=True)
+            if marker := os.environ.get("NATIVELINK_WORKER_SKIP_FILE"):
+                Path(marker).write_text(reason)
+            sys.exit(SKIPPED)
     failures = []
     for host in targets:
         release = releases[host["name"]]
@@ -677,6 +692,13 @@ def main(argv=None):
                 if platform == "linux-x86_64" and (root / "hub/nativelink").is_file():
                     hub_bin_ver = _binary_version_best_effort(root / "hub/nativelink")
                     hub_bin_sha = digest(root / "hub/nativelink")
+            if args.mode == "config":
+                from selection import require_no_unshipped_binary
+                repo = Path(__file__).resolve().parents[4]
+                installed_binaries = {
+                    h["name"]: transport.installed_binary_version(h) for h in fleet["hosts"]
+                }
+                require_no_unshipped_binary(repo, version, installed_binaries)
             hosts = copy.deepcopy(fleet["hosts"])
             ephemeral_hosts = copy.deepcopy(fleet.get("ephemeral_hosts", []))
             hub_cfg = _load_hub_cfg(fleet=fleet)
