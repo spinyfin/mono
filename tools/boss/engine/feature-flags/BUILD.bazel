@@ -133,6 +133,7 @@ rust_library(
         "//tools/boss/engine/activity-ledger:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-fixtures:__pkg__",
+        "//tools/boss/engine/ci-log-reader:__pkg__",
         "//tools/boss/engine/client-grpc:__pkg__",
         "//tools/boss/engine/client-operator:__pkg__",
         "//tools/boss/engine/completion:__pkg__",

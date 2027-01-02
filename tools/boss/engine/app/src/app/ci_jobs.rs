@@ -13,7 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::classifier_window::classifier_log;
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
-use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
+use boss_ci_log_reader::transient::{
+    ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
+    is_ci_env_remote_executor_connect_failure_evidence,
+};
 use boss_ci_log_reader::{
     BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
 };
@@ -699,15 +702,14 @@ fn classifier_input(server_state: &ServerState, raw_log: &str) -> String {
 }
 
 fn classify_resolved_job(
+    server_state: &ServerState,
     work_db: &WorkDb,
     pr_url: &str,
     head_sha: Option<&str>,
-    job_id: &str,
-    job_record: Option<&BuildkiteJob>,
+    resolved: &ResolvedCiJob,
     cleaned_tail: Option<&str>,
-    build: Option<&BuildkiteBuild>,
 ) -> CiJobFailureClassification {
-    if let Some(evidence) = build.and_then(incomplete_build::evidence) {
+    if let Some(evidence) = resolved.incomplete_build.as_ref().and_then(incomplete_build::evidence) {
         return CiJobFailureClassification::builder()
             .verdict("infra")
             .source("live")
@@ -716,8 +718,19 @@ fn classify_resolved_job(
             .evidence(evidence)
             .build();
     }
-    if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, job_id)
+    let options = ClassifyOptions {
+        ci_env_remote_executor_connect_failure: server_state
+            .feature_flags
+            .is_enabled(&boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE),
+    };
+    if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, &resolved.job_id)
         && stored.verdict == "infra"
+        && (options.ci_env_remote_executor_connect_failure
+            || !(stored.matched_signature.as_deref() == Some("remote_execution_unavailable")
+                && stored
+                    .log_excerpt
+                    .as_deref()
+                    .is_some_and(is_ci_env_remote_executor_connect_failure_evidence)))
     {
         return CiJobFailureClassification::builder()
             .verdict("infra")
@@ -728,6 +741,7 @@ fn classify_resolved_job(
             .build();
     }
 
+    let job_record = resolved.job_record.as_ref();
     let evidence = JobEvidence {
         state: job_record
             .map(|j| j.outcome.state.clone())
@@ -736,7 +750,7 @@ fn classify_resolved_job(
         signal_reason: job_record.and_then(|j| j.outcome.signal_reason.clone()),
         log_tail: cleaned_tail.map(str::to_owned),
     };
-    match classify_job(&evidence) {
+    match classify_job_with_options(&evidence, options) {
         Verdict::Transient {
             signal,
             summary,
@@ -867,13 +881,12 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: rpc::ReadCiJobLog
 
     let cleaned_tail = classifier_input(&server_state, &raw_log);
     let classification = classify_resolved_job(
+        &server_state,
         &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         (!cleaned_tail.is_empty()).then_some(cleaned_tail.as_str()),
-        resolved.incomplete_build.as_ref(),
     );
 
     let classification =
@@ -969,13 +982,12 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
     let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&server_state, raw));
     let classification = classify_resolved_job(
+        &server_state,
         &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-        resolved.incomplete_build.as_ref(),
     );
 
     let provider_output = match resolved.retry().await {
@@ -1678,13 +1690,12 @@ pub(super) async fn execute_owner_approved_ci_rerun(
     let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(server_state, raw));
     let classification = classify_resolved_job(
+        server_state,
         work_db,
         &spec.pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-        resolved.incomplete_build.as_ref(),
     );
     let evidence = classification
         .evidence
@@ -1973,13 +1984,12 @@ pub(super) async fn handle_bg_retry_ci_job(
         let raw_log = resolved.read_log().await.ok();
         let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
         let classification = classify_resolved_job(
+            &ctx.server_state,
             &ctx.work_db,
             &pr_url,
             ci.head_sha.as_deref(),
-            &resolved.job_id,
-            resolved.job_record.as_ref(),
+            &resolved,
             cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-            resolved.incomplete_build.as_ref(),
         );
         if classification.verdict != "infra" && owner_approval.is_none() {
             let label = classification
