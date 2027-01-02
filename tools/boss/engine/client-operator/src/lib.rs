@@ -7,6 +7,7 @@ pub mod host_lifecycle;
 pub mod merge_review_actions;
 pub mod merge_review_service;
 mod read;
+mod runs_control;
 mod runs_inspection;
 pub mod runs_service;
 pub mod settings_app_update;

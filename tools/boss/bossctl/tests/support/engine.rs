@@ -88,6 +88,9 @@ pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
 }
 
 pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEvent> {
+    if let Some(reply) = boss_client_operator_test_support::control::reply(request) {
+        return Some(reply);
+    }
     let live_state = || {
         let mut state = LiveWorkerState::new_spawning(1, "exec_parity_1", "claude-opus-4-7", 4321, None);
         state.name = "Data".to_owned();

@@ -26,6 +26,7 @@ mod bedrock_concurrency;
 mod ci;
 mod command_types;
 mod comments;
+mod control_api;
 mod devices;
 mod dispatch_concurrency;
 mod duration_fmt;

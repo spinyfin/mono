@@ -4,6 +4,11 @@ package boss.client.v1;
 // Operator work-catalog operations (local Unix socket only; excluded from the
 // iOS Swift proto bundle until a mobile client needs them).
 service WorkCatalogService {
+  rpc RevealWorkItem(RevealWorkItemRequest) returns (RevealWorkItemResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc OpenDocument(OpenDocumentRequest) returns (OpenDocumentResponse) {}
+
   // Latest validated project plan stored for a design task. Accepts canonical
   // or friendly work-item references; returns the resolved `design_task_id`.
   rpc GetProjectPlan(GetProjectPlanRequest) returns (GetProjectPlanResponse) {
@@ -231,3 +236,31 @@ message SelectedProductState {
 message GetSelectedProductResponse {
   SelectedProductState state = 1;
 }
+
+message RevealWorkItemRequest {
+  string id = 1;
+}
+
+message OpenDocumentRequest {
+  string path = 1;
+}
+
+message WorkItemRevealChoice {
+  string id = 1;
+  string name = 2;
+  string product_name = 3;
+  string product_slug = 4;
+  string status = 5;
+}
+message WorkItemRevealAmbiguity {
+  string selector = 1;
+  string message = 2;
+  repeated WorkItemRevealChoice candidates = 3;
+}
+message RevealWorkItemResponse {
+  oneof result {
+    string id = 1;
+    WorkItemRevealAmbiguity ambiguous = 2;
+  }
+}
+message OpenDocumentResponse { string path = 1; }

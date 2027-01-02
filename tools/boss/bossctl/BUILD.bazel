@@ -13,6 +13,7 @@ rust_library(
         "src/ci.rs",
         "src/command_types.rs",
         "src/comments.rs",
+        "src/control_api.rs",
         "src/devices.rs",
         "src/devices_tests.rs",
         "src/dispatch_concurrency.rs",
@@ -149,6 +150,7 @@ rust_test(
     name = "switch_parity_test",
     size = "small",
     srcs = [
+        "tests/control_switch_parity.rs",
         "tests/flags_traffic_review_parity.rs",
         "tests/hosts_switch_parity.rs",
         "tests/switch_parity.rs",
@@ -221,7 +223,10 @@ rust_test(
     data = [":bossctl"],
     edition = "2024",
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
-    deps = ["//tools/boss/protocol"] + all_crate_deps(
+    deps = [
+        "//tools/boss/protocol",
+        "//tools/boss/protocol-client",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

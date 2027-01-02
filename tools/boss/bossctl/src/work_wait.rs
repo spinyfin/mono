@@ -212,7 +212,7 @@ pub(crate) fn outcome_json(outcome: &WaitOutcome) -> serde_json::Value {
 }
 
 async fn fetch_by_ref(
-    client: &mut BossClient,
+    client: &mut crate::runs_api::InspectionClient,
     reference: &str,
     work_item_id: &Option<String>,
 ) -> Result<WorkExecution> {
@@ -231,16 +231,10 @@ async fn fetch_by_ref(
         return latest_execution(reply.executions, resolved)
             .ok_or_else(|| anyhow::anyhow!("no executions for {reference}"));
     }
-    let reply = typed_rpc_reply(
-        client
-            .call(rpc::GetExecution {
-                id: reference.to_owned(),
-            })
-            .await,
-        "sending GetExecution",
-        &format!("execution lookup for {reference}"),
-    )?;
-    Ok(reply.execution)
+    client
+        .get_execution(reference)
+        .await
+        .map_err(|err| err.into_anyhow("sending GetExecution", &format!("execution lookup for {reference}")))
 }
 
 /// `bossctl work wait <execution|work item>`. Exits the process with a
@@ -295,7 +289,7 @@ async fn work_wait_inner(
         || async {
             let mut client = client.lock().await;
             if client.is_none() {
-                *client = Some(connect(socket_path).await?);
+                *client = Some(crate::runs_api::InspectionClient::connect(socket_path).await?);
             }
             fetch_by_ref(client.as_mut().unwrap(), &reference, &work_item_id).await
         },

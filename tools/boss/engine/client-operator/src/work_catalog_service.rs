@@ -16,6 +16,8 @@ use crate::read::{caller_peer_pid, operator_read, read, read_policy, resolve_wor
 
 /// Per-operation caller policies for `WorkCatalogService`.
 pub const POLICIES: &[MethodPolicy] = &[
+    crate::read::operator_request("/boss.client.v1.WorkCatalogService/RevealWorkItem"),
+    crate::read::operator_request("/boss.client.v1.WorkCatalogService/OpenDocument"),
     read_policy("/boss.client.v1.WorkCatalogService/GetProjectPlan"),
     operator_read("/boss.client.v1.WorkCatalogService/GetSelectedProduct"),
 ];
@@ -33,6 +35,39 @@ impl WorkCatalogServiceImpl {
 
 #[tonic::async_trait]
 impl WorkCatalogService for WorkCatalogServiceImpl {
+    async fn reveal_work_item(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::RevealWorkItemRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::RevealWorkItemResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::reveal_work_item_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::reveal_work_item_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn open_document(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::OpenDocumentRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::OpenDocumentResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::open_document_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::open_document_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+
     async fn get_project_plan(
         &self,
         request: Request<GetProjectPlanRequest>,

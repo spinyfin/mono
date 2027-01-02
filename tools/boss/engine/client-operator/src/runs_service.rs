@@ -58,6 +58,19 @@ const fn gated_local_read_policy(path: &'static str) -> MethodPolicy {
 
 /// Per-operation caller policies for `RunsService`.
 pub const POLICIES: &[MethodPolicy] = &[
+    crate::read::operator_request("/boss.client.v1.RunsService/ListWorkExecutions"),
+    crate::read::operator_request("/boss.client.v1.RunsService/RequestExecution"),
+    crate::read::operator_request("/boss.client.v1.RunsService/CancelExecution"),
+    crate::read::operator_request("/boss.client.v1.RunsService/ClearPredecessor"),
+    crate::read::operator_request("/boss.client.v1.RunsService/StopRun"),
+    crate::read::operator_request("/boss.client.v1.RunsService/HoldRun"),
+    crate::read::operator_request("/boss.client.v1.RunsService/ReleaseHoldRun"),
+    crate::read::operator_request("/boss.client.v1.RunsService/ReapRun"),
+    crate::read::operator_request("/boss.client.v1.RunsService/ProbeRun"),
+    crate::read::operator_request("/boss.client.v1.RunsService/FocusWorkerPane"),
+    crate::read::operator_request("/boss.client.v1.RunsService/SendWorkerInput"),
+    crate::read::operator_request("/boss.client.v1.RunsService/InterruptWorker"),
+    crate::read::operator_request("/boss.client.v1.RunsService/RetirePane"),
     local_read_policy("/boss.client.v1.RunsService/ListExecutions"),
     local_read_policy("/boss.client.v1.RunsService/ListWorkerProposals"),
     local_read_policy("/boss.client.v1.RunsService/GetWorkerProposal"),
@@ -94,6 +107,216 @@ pub(crate) fn validate_required_id(value: &str, field: &str) -> Result<(), Box<S
 
 #[tonic::async_trait]
 impl RunsService for RunsServiceImpl {
+    async fn list_work_executions(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::ListWorkExecutionsRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::ListWorkExecutionsResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::list_work_executions_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        boss_protocol_client_convert::list_work_executions_reply_to_proto(event)
+            .map(Response::new)
+            .map_err(|e| *crate::runs_control::reply_error(e))
+    }
+
+    async fn request_execution(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::RequestExecutionRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::WorkExecutionResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::request_execution_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::request_execution_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn cancel_execution(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::CancelExecutionRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::WorkExecutionResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::cancel_execution_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::cancel_execution_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn clear_predecessor(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::ClearPredecessorRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::ClearPredecessorResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::clear_predecessor_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::clear_predecessor_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn stop_run(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::StopRunRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::RunControlResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::stop_run_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::stop_run_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn hold_run(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::HoldRunRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::HoldRunResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::hold_run_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::hold_run_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn release_hold_run(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::ReleaseHoldRunRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::RunControlResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::release_hold_run_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::release_hold_run_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn reap_run(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::ReapRunRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::ReapRunResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::reap_run_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::reap_run_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn probe_run(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::ProbeRunRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::ProbeRunResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::probe_run_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::probe_run_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn focus_worker_pane(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::FocusWorkerPaneRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::WorkerPaneControlResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::focus_worker_pane_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::focus_worker_pane_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn send_worker_input(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::SendWorkerInputRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::SendWorkerInputResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::send_worker_input_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::send_worker_input_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn interrupt_worker(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::InterruptWorkerRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::WorkerPaneControlResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::interrupt_worker_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::interrupt_worker_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+    async fn retire_pane(
+        &self,
+        request: Request<boss_protocol_client_operator::v1::RetirePaneRequest>,
+    ) -> Result<Response<boss_protocol_client_operator::v1::RetirePaneResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let body = boss_protocol_client_convert::retire_pane_from_proto(request.into_inner())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, body.into())
+            .await
+            .map_err(|e| *e)?;
+        crate::runs_control::retire_pane_response(event)
+            .map(Response::new)
+            .map_err(|e| *e)
+    }
+
     async fn list_executions(
         &self,
         request: Request<ListExecutionsRequest>,

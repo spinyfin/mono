@@ -230,21 +230,23 @@ async fn resolve_tnnn_to_live_worker<'a>(
 /// has no raw-passthrough escape hatch of its own (`stop`/`reap` layer
 /// their own on top — see [`agents_stop`]/[`agents_reap`]).
 async fn resolve_agent_ref_or_work_item(
-    client: &mut BossClient,
+    client: &mut InspectionClient,
     reference: &str,
     states: &[LiveWorkerState],
 ) -> Result<String> {
     if let Ok(state) = resolve_agent_ref(reference, states) {
         return Ok(state.run_id.clone());
     }
-    let hosted = fetch_hosted_pane_statuses(client).await?;
+    let hosted = client.list_hosted_panes().await?;
     if let Some(pane) = resolve_hosted_pane_ref(reference, &hosted)? {
         return Ok(pane.run_id.clone());
     }
     if !work_item_fallback_eligible(reference) {
         return Err(no_worker_matches_error(reference, states, &hosted));
     }
-    if let Some(state) = resolve_tnnn_to_live_worker(client, reference, states).await? {
+    if let Some(id) = client.resolve_control_work_item(reference).await?
+        && let Some(state) = states.iter().find(|s| s.work_item_id.as_deref() == Some(id.as_str()))
+    {
         return Ok(state.run_id.clone());
     }
     Err(no_worker_matches_error(reference, states, &hosted))
@@ -866,15 +868,15 @@ struct AttachTarget {
 /// name or run id, which are never bare numbers, always goes through
 /// resolution against the live registry and then the durable/hosted-pane
 /// roster — the fix this verb exists for.
-async fn resolve_retire_pane_slot(client: &mut BossClient, agent: &str) -> Result<u8> {
+async fn resolve_retire_pane_slot(client: &mut InspectionClient, agent: &str) -> Result<u8> {
     if let Ok(slot) = agent.parse::<u8>() {
         return Ok(slot);
     }
-    let states = fetch_live_states(client).await?;
+    let states = client.list_live_workers().await?;
     if let Ok(state) = resolve_agent_ref(agent, &states) {
         return Ok(state.slot_id);
     }
-    let hosted = fetch_hosted_pane_statuses(client).await?;
+    let hosted = client.list_hosted_panes().await?;
     if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
         return Ok(pane.slot_id);
     }
@@ -882,7 +884,7 @@ async fn resolve_retire_pane_slot(client: &mut BossClient, agent: &str) -> Resul
 }
 
 pub(crate) async fn agents_retire_pane(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let slot_id = resolve_retire_pane_slot(&mut client, &agent).await?;
     let reply = typed_rpc_reply(
         client.call(rpc::RetirePane { slot_id }).await,
@@ -936,8 +938,8 @@ fn looks_like_execution_id(reference: &str) -> bool {
 /// with the candidate list — a typo'd name must not be posted to the
 /// engine as a run id.
 pub(crate) async fn agents_stop(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = match resolve_agent_ref_or_work_item(&mut client, &agent, &states).await {
         Ok(run_id) => run_id,
         Err(_) if looks_like_execution_id(&agent) => {
@@ -979,8 +981,8 @@ pub(crate) async fn agents_hold(
     agent: String,
     reason: Option<String>,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
     let reply = typed_rpc_reply(
         client
@@ -1014,8 +1016,8 @@ pub(crate) async fn agents_hold(
 /// Release a hold previously placed by `agents hold` on the worker
 /// referenced by `agent`.
 pub(crate) async fn agents_release_hold(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
     let returned = typed_rpc_reply(
         client.call(rpc::ReleaseHoldRun { run_id: run_id.clone() }).await,
@@ -1038,8 +1040,8 @@ pub(crate) async fn agents_release_hold(socket_path: &Option<String>, json: bool
 }
 
 pub(crate) async fn agents_focus(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
     let reply = typed_rpc_reply(
         client.call(rpc::FocusWorkerPane { run_id: run_id.clone() }).await,
@@ -1064,7 +1066,7 @@ pub(crate) async fn agents_focus(socket_path: &Option<String>, json: bool, agent
 }
 
 pub(crate) async fn reveal_work_item(socket_path: &Option<String>, json: bool, id: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let reply = match client.call(rpc::RevealWorkItem { id: id.clone() }).await {
         Ok(reply) => reply,
         Err(RpcCallError::Transport(error)) => return Err(error).context("sending RevealWorkItem"),
@@ -1165,7 +1167,7 @@ pub(crate) fn resolve_document_path(cwd: &Path, path: &str) -> String {
 pub(crate) async fn open_document(socket_path: &Option<String>, json: bool, path: String) -> Result<()> {
     let cwd = std::env::current_dir().context("resolving current directory for a relative path")?;
     let resolved = resolve_document_path(&cwd, &path);
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let path = typed_rpc_reply(
         client.call(rpc::OpenDocument { path: resolved.clone() }).await,
         "sending OpenDocument",
@@ -1190,8 +1192,8 @@ pub(crate) async fn open_document(socket_path: &Option<String>, json: bool, path
 /// workers are interrupted before submission; parked workers receive the
 /// text directly. The engine owns the submit keystroke.
 pub(crate) async fn agents_send(socket_path: &Option<String>, json: bool, agent: String, text: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
     let reply = typed_rpc_reply(
         client
@@ -1240,8 +1242,8 @@ fn worker_input_sent_lines(run_id: &str, slot_id: u8, probe_id: Option<&str>) ->
 /// human pressing Esc inside that worker's pane. Cancels the
 /// in-flight turn without killing the run.
 pub(crate) async fn agents_interrupt(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
     let reply = typed_rpc_reply(
         client.call(rpc::InterruptWorkerPane { run_id: run_id.clone() }).await,
@@ -1337,10 +1339,10 @@ pub(crate) async fn agents_launch(
 ) -> Result<()> {
     let deadline = wait_for_slot.flatten().map(|t| tokio::time::Instant::now() + t);
     let client = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline, connect(socket_path))
+        Some(deadline) => tokio::time::timeout_at(deadline, InspectionClient::connect(socket_path))
             .await
             .context("timed out connecting before requesting execution")??,
-        None => connect(socket_path).await?,
+        None => InspectionClient::connect(socket_path).await?,
     };
     let client = tokio::sync::Mutex::new(client);
     let request = rpc::RequestExecution {
@@ -1394,7 +1396,7 @@ pub(crate) async fn work_start(
     host: Option<String>,
     force: bool,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let input = RequestExecutionInput::builder()
         .work_item_id(work_item_id.clone())
         .maybe_priority(priority)
@@ -1496,33 +1498,21 @@ async fn executions_cancel_for_work_item(
     work_item_id: String,
     reason: Option<String>,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    // Resolve typed friendly short ids to the canonical task id —
-    // `ListExecutions` filters on the primary key and does not do this
-    // itself. Mirrors `GetWorkItem`'s resolving contract.
-    let resolved_work_item_id = {
-        let reply = typed_rpc_reply(
-            client
-                .call(rpc::GetWorkItem {
-                    id: work_item_id.clone(),
-                })
-                .await,
-            "sending GetWorkItem",
-            &format!("work-item lookup for {work_item_id}"),
-        )?;
-        reply.item.primary_id().to_owned()
-    };
-    let executions = typed_rpc_reply(
+    let mut client = InspectionClient::connect(socket_path).await?;
+    // The engine resolves friendly selectors and returns the canonical id
+    // with the execution snapshot.
+    let reply = typed_rpc_reply(
         client
             .call(rpc::ListExecutions {
-                work_item_id: Some(resolved_work_item_id.clone()),
+                work_item_id: Some(work_item_id.clone()),
                 include_revision_chain: false,
             })
             .await,
         "sending ListExecutions",
         "list executions",
-    )?
-    .executions;
+    )?;
+    let resolved_work_item_id = reply.work_item_id.unwrap_or(work_item_id);
+    let executions = reply.executions;
     // Prefer the operator-supplied label in user-facing output, but use
     // the resolved id for RPC filters above.
     let work_item_id = resolved_work_item_id;
@@ -1594,7 +1584,7 @@ async fn cancel_execution_rpc(
     queued_only: bool,
     verb_label: &str,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let execution = typed_rpc_reply(
         client
             .call(rpc::CancelExecution {
@@ -1801,8 +1791,8 @@ fn render_transcript_api_response(
 /// `agents stop`) — a pane already torn down everywhere but its own DB
 /// row has no name or slot left to resolve by.
 pub(crate) async fn agents_reap(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = match resolve_agent_ref_or_work_item(&mut client, &agent, &states).await {
         Ok(run_id) => run_id,
         Err(_) if looks_like_execution_id(&agent) => agent.clone(),
@@ -2269,7 +2259,7 @@ pub(crate) async fn clear_predecessor(
     work_item_id: String,
     discard_predecessor_work: bool,
 ) -> Result<()> {
-    let reply = match connect(socket_path)
+    let reply = match InspectionClient::connect(socket_path)
         .await?
         .call(rpc::ClearPredecessor {
             work_item_id,
