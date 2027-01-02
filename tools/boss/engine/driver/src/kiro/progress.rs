@@ -98,10 +98,21 @@ struct ProgressState {
     baseline: usize,
 }
 
+/// The `modelId` Kiro wrote to the `session.json` beside `messages`, if readable.
+fn recorded_model(messages: &Path) -> Option<String> {
+    let path = messages.with_file_name("session.json");
+    home::check_private_entry(&path).ok()?;
+    let data: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let model = data["modelId"].as_str()?.trim();
+    (!model.is_empty()).then(|| model.to_owned())
+}
+
 pub(super) struct KiroProgress {
     config: ProgressSessionConfig,
     state: ProgressState,
     bound: Option<integrity::BoundSessionRecord>,
+    /// The bound parent's `messages.jsonl`, refreshed with `bound`.
+    messages: Option<PathBuf>,
     manifest: Option<integrity::KiroIntegrityManifest>,
 }
 
@@ -110,6 +121,7 @@ impl KiroProgress {
         Self {
             config: config.clone(),
             bound: None,
+            messages: None,
             manifest: None,
             state: ProgressState {
                 run_id: config.run_id.clone().unwrap_or_default(),
@@ -151,6 +163,7 @@ impl KiroProgress {
                 "Kiro progress file is not the parent"
             );
             self.bound = Some(bound);
+            self.messages = Some(canonical);
         }
         let bound = self.bound.as_ref().context("Kiro parent binding unavailable")?;
         if !is_parent_record(raw, &bound.session_id) {
@@ -223,7 +236,8 @@ impl KiroProgress {
                         } else {
                             SessionStartSource::Startup
                         },
-                        model: Some(manifest.expected_model.clone()),
+                        // What Kiro recorded, never the launch request.
+                        model: self.messages.as_deref().and_then(recorded_model),
                     });
                     self.state.started = true;
                 }

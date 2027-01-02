@@ -264,6 +264,44 @@ fn set_config_option_request_value_confirms_when_result_omits_config_options() {
 }
 
 #[test]
+fn rejected_set_config_option_leaves_the_observed_model_unchanged() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    start(&mut session);
+    let request = |id: u64, value: &str| {
+        record(
+            Direction::ToAgent,
+            json!({
+                "id": id,
+                "method": "session/set_config_option",
+                "params": {"sessionId": "root", "configId": "model", "value": value}
+            }),
+        )
+    };
+    let success = |id: u64| record(Direction::FromAgent, json!({"id": id, "result": {}}));
+    session
+        .normalize_progress_events(&request(9, "amazon/ergo-1.0"))
+        .unwrap();
+    assert_eq!(session.normalize_progress_events(&success(9)).unwrap().len(), 1);
+
+    session
+        .normalize_progress_events(&request(10, "rejected-model"))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({"id": 10, "error": {"code": -32602, "message": "unknown model"}}),
+        ))
+        .unwrap();
+    assert!(events.is_empty(), "{events:?}");
+
+    // The confirmed model is still the earlier one, so confirming it again is not news.
+    session
+        .normalize_progress_events(&request(11, "amazon/ergo-1.0"))
+        .unwrap();
+    assert!(session.normalize_progress_events(&success(11)).unwrap().is_empty());
+}
+
+#[test]
 fn session_new_drains_sibling_usage_jsonl() {
     let dir = tempfile::TempDir::new().unwrap();
     let journal = dir.path().join("acp-journal.jsonl");
