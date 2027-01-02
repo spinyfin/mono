@@ -20,6 +20,7 @@ use std::time::Duration;
 use boss_feature_flags::{BEDROCK_ADAPTIVE_CONCURRENCY_FLAG, BEDROCK_THROTTLE_TELEMETRY_FLAG};
 
 use super::*;
+use boss_engine_callback_loops as callbacks;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -61,7 +62,7 @@ impl ServerState {
         };
         let monitor = Arc::clone(&self.bedrock_throttle);
         let work_db = self.work_db.clone();
-        let (retries, storming, limit_changed) = tokio::task::spawn_blocking(move || {
+        let (retries, storming, limit_changed) = callbacks::spawn_blocking(move || {
             if !enabled {
                 if let Some(discarded) = monitor.reset(now_ms) {
                     log_discarded_progress(&discarded);
@@ -173,20 +174,36 @@ impl ServerState {
 
     pub fn spawn_bedrock_throttle_sweep(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_bedrock_throttle_sweep", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let mut was_storming = false;
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_bedrock_throttle_sweep"),
+            callbacks::RegistrationSpec::new(
+                "engine_bedrock_throttle_sweep",
+                callbacks::CallbackKind::Sweep,
+                callbacks::Schedule::fixed(SWEEP_INTERVAL),
+            ),
+            Arc::new(tokio::sync::Mutex::new(false)),
+            move |pass_state: Arc<tokio::sync::Mutex<bool>>| {
+                let weak_state = weak_state.clone();
+                async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return false;
+                    };
+                    let mut pass_state = pass_state.lock().await;
+                    state.sweep_bedrock_throttle(&mut pass_state).await;
+                    true
+                }
+            },
+            move |callback| async move {
+                let pass_state = Arc::new(tokio::sync::Mutex::new(false));
                 let mut interval = tokio::time::interval(SWEEP_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
-                    let Some(state) = weak_state.upgrade() else {
+                    if !callback.invoke(pass_state.clone()).await {
                         return;
-                    };
-                    state.sweep_bedrock_throttle(&mut was_storming).await;
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 }

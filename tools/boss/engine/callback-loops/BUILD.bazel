@@ -10,10 +10,15 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/dispatch-reader:__pkg__",
         "//tools/boss/engine/host-load:__pkg__",
+        "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/metrics:__pkg__",
+        "//tools/boss/engine/timer-wheel:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [

@@ -88,52 +88,88 @@ impl WorkDb {
     /// Subscribe before replaying unfinished requests at startup. Each failed
     /// request retries its own event; there is no periodic candidate sweep.
     pub fn spawn_split_prerequisite_resumer(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.spawn_split_prerequisite_resumer_with_checker(Arc::new(GhPrStateChecker))
+    }
+
+    /// Use the same event/retry path with an injected PR-state collaborator.
+    pub fn spawn_split_prerequisite_resumer_with_checker(
+        self: &Arc<Self>,
+        checker: Arc<dyn PrStateChecker>,
+    ) -> tokio::task::JoinHandle<()> {
+        use boss_engine_callback_loops as callbacks;
         let db = Arc::clone(self);
-        let mut events = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        let mut events = Some(db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
             boss_event_bus::EventKind::DependencyPrereqsSatisfied,
-        ));
-        tokio::spawn(async move {
-            let replay = db.query_vec(
-                "SELECT key FROM metadata WHERE key GLOB ?1",
-                [format!("{PREFIX}*")],
-                |row| row.get::<_, String>(0),
-            );
-            match replay {
-                Ok(keys) => {
-                    for key in keys {
-                        db.event_bus()
-                            .publish(boss_event_bus::Event::DependencyPrereqsSatisfied {
-                                task_id: key[PREFIX.len()..].to_owned(),
-                            });
+        )));
+        callbacks::spawn_custom(
+            callbacks::Tokio,
+            callbacks::RegistrationSpec::new(
+                "split_prerequisite_resumer",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: std::time::Duration::ZERO,
+                },
+            ),
+            Some("fixture-split-prerequisite".to_owned()),
+            move |task_id: Option<String>| {
+                let db = db.clone();
+                let checker = checker.clone();
+                async move {
+                    if let Some(task_id) = task_id {
+                        return callbacks::spawn_blocking(move || {
+                            db.resume_split_prerequisite(&task_id, checker.as_ref())
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)?;
                     }
-                }
-                Err(error) => tracing::error!(?error, "failed to replay split continuations"),
-            }
-            let mut active = std::collections::HashSet::new();
-            let mut workers = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    Some(boss_event_bus::Event::DependencyPrereqsSatisfied { task_id }) = events.recv() => {
-                        if !active.insert(task_id.clone()) { continue; }
-                        let db = Arc::clone(&db);
-                        workers.spawn(async move {
-                            loop {
-                                let db = Arc::clone(&db);
-                                let id = task_id.clone();
-                                match tokio::task::spawn_blocking(move || db.resume_split_prerequisite(&id, &GhPrStateChecker)).await {
-                                    Ok(Ok(())) => return task_id,
-                                    result => tracing::warn!(?result, %task_id, "split continuation event will retry"),
-                                }
-                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let replay = db.query_vec(
+                        "SELECT key FROM metadata WHERE key GLOB ?1",
+                        [format!("{PREFIX}*")],
+                        |row| row.get::<_, String>(0),
+                    );
+                    match replay {
+                        Ok(keys) => {
+                            for key in keys {
+                                db.event_bus()
+                                    .publish(boss_event_bus::Event::DependencyPrereqsSatisfied {
+                                        task_id: key[PREFIX.len()..].to_owned(),
+                                    });
                             }
-                        });
+                        }
+                        Err(error) => tracing::error!(?error, "failed to replay split continuations"),
                     }
-                    Some(result) = workers.join_next() => {
-                        if let Ok(id) = result { active.remove(&id); }
-                    }
-                    else => break,
+                    Ok(())
                 }
-            }
-        })
+            },
+            move |callback| {
+                let mut events = events.take().expect("split resumer runs once");
+                async move {
+                    let _ = callback.invoke(None).await;
+                    let mut active = std::collections::HashSet::new();
+                    let mut workers = tokio::task::JoinSet::new();
+                    loop {
+                        tokio::select! {
+                            Some(boss_event_bus::Event::DependencyPrereqsSatisfied { task_id }) = events.recv() => {
+                                if !active.insert(task_id.clone()) { continue; }
+                                let callback = callback.clone();
+                                workers.spawn(async move {
+                                    loop {
+                                        match callback.invoke(Some(task_id.clone())).await {
+                                            Ok(()) => return task_id,
+                                            result => tracing::warn!(?result, %task_id, "split continuation event will retry"),
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                    }
+                                });
+                            }
+                            Some(result) = workers.join_next() => {
+                                if let Ok(id) = result { active.remove(&id); }
+                            }
+                            else => break,
+                        }
+                    }
+                }
+            },
+        )
     }
 }

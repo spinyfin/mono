@@ -606,6 +606,152 @@ mod callback_registration_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    struct ListedCoordinatorTmux;
+
+    #[async_trait::async_trait]
+    impl boss_tmux::CommandRunner for ListedCoordinatorTmux {
+        async fn run(
+            &self,
+            _: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _: Option<&std::path::Path>,
+        ) -> std::io::Result<boss_tmux::CommandOutput> {
+            assert_eq!(args[2], "list-sessions");
+            Ok(boss_tmux::CommandOutput {
+                success: true,
+                code: Some(0),
+                stdout: "boss-coordinator\tfixture-token\n".to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_supervisor_fixture_attributes_database_reads_without_starting_a_session() {
+        let tmux = boss_tmux::Tmux::with_runner_and_socket(
+            "/fixture/tmux",
+            Arc::new(ListedCoordinatorTmux),
+            boss_tmux::TEST_SOCKET_PATH,
+        )
+        .unwrap();
+        let (state, _dir) = crate::app::tests::test_server_state_with_overrides(
+            crate::app::ServerStateOverrides::builder()
+                .coordinator_tmux(tmux)
+                .build(),
+        );
+        *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown {
+            program: "/fixture/tmux".into(),
+        };
+        let registry = CallbackRegistry::for_fixtures();
+        registry.sync_scope(|| super::super::spawn_coordinator_supervisor(state.clone()));
+        let registration = registry
+            .registrations()
+            .into_iter()
+            .next()
+            .expect("supervisor registration");
+        let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+        let start = tokio::time::Instant::now();
+        let completion = driver.invoke(registration.id()).await.unwrap();
+        assert!(completion.outcome.is_success());
+        assert!(completion.statement_count > 0);
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(state.work_db.coordinator_tmux_record().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parent_watchdog_fixture_checks_liveness_without_waiting_for_a_tick() {
+        let registry = CallbackRegistry::for_fixtures();
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let handle = registry
+            .sync_scope(|| super::super::spawn_parent_watchdog(std::process::id() as libc::pid_t, trigger.clone()));
+        let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+        let start = tokio::time::Instant::now();
+        driver.invoke_all().await;
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(tokio::time::timeout(Duration::ZERO, trigger.notified()).await.is_err());
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn registered_app_callbacks_attribute_real_database_reads() {
+        let (state, _dir) = crate::app::tests::test_server_state_with_fakes();
+        let registry = CallbackRegistry::for_fixtures();
+        state
+            .feature_flags
+            .set(boss_feature_flags::DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG, false)
+            .unwrap();
+        state
+            .feature_flags
+            .set(boss_feature_flags::BEDROCK_THROTTLE_TELEMETRY_FLAG, true)
+            .unwrap();
+        let handles = registry.sync_scope(|| {
+            vec![
+                state.spawn_bedrock_throttle_sweep(),
+                crate::app::engine_meta::start_driver_quota_history(&state),
+                state.spawn_pause_state_health_broadcaster(),
+                state.spawn_spawn_streak_health_broadcaster(),
+                state.spawn_merge_detection_stall_health_broadcaster(),
+                state.spawn_ci_stall_health_broadcaster(),
+                state.spawn_progression_backoff_health_broadcaster(),
+                state.spawn_driver_availability_broadcaster(),
+                crate::app::finding_decision::spawn(state.clone()),
+                state.work_db.spawn_split_prerequisite_resumer(),
+                state
+                    .execution_coordinator
+                    .spawn_scheduler_heartbeat(Duration::from_secs(15)),
+                crate::app::park_wake::spawn(
+                    state.clone(),
+                    Arc::new(boss_timer_wheel::TimerWheel::spawn(state.event_bus.clone())),
+                ),
+                boss_engine_completion::review_guide_capture::spawn_cancelled_review_guide_worker_stopper(
+                    state.work_db.clone(),
+                    state.event_bus.clone(),
+                    Arc::new(|_| Box::pin(async {})),
+                ),
+            ]
+        });
+        registry.sync_scope(|| state.start_attention_submission_monitor());
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        assert!(!registry.registrations().is_empty());
+        for registration in registry.registrations() {
+            let completion = driver.invoke(registration.id()).await.unwrap();
+            assert!(completion.outcome.error.is_none(), "{:?}", registration.metadata());
+            assert!(
+                coverage.statement_count(registration.id()) > 0,
+                "callback must attribute real database work: {:?}",
+                registration.metadata()
+            );
+        }
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_app_notifications_and_monitors_run_without_their_timers() {
+        let (state, _dir) = crate::app::tests::test_server_state_with_fakes();
+        let registry = CallbackRegistry::for_fixtures();
+        let handles = registry.sync_scope(|| {
+            super::super::spawn_coordinator_supervisor(state.clone());
+            let mut handles = vec![
+                state.spawn_secondary_coordinator_idle_reaper(),
+                state.spawn_token_usage_push(),
+                super::super::spawn_github_auth_forwarder(state.clone()),
+            ];
+            handles.extend(state.execution_coordinator.spawn_dispatch_ready_subscriber());
+            handles
+        });
+        registry.clone().scope(state.start_tmux_health_monitor()).await;
+        let driver = FixtureDriver::new(registry.clone(), Arc::new(StatementCoverage::new()));
+        for registration in registry.registrations() {
+            assert!(driver.invoke(registration.id()).await.unwrap().outcome.error.is_none());
+        }
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
     #[tokio::test]
     async fn production_sweeps_register_invokable_callbacks_at_the_serve_boundary() {
         let temp = tempfile::tempdir().unwrap();
@@ -697,14 +843,32 @@ mod callback_registration_tests {
             .expect("dispatch detector callback");
         assert_eq!(stalled.metadata().schedule.interval(), Some(Duration::from_secs(15)));
 
+        let poller = registry
+            .find_by_name("merge_poller")
+            .pop()
+            .expect("merge poller wiring");
+        let merge_flow = registry
+            .find_by_name("merge_flow_event")
+            .pop()
+            .expect("merge flow wiring");
+
         let coverage = Arc::new(StatementCoverage::new());
         let driver = FixtureDriver::new(registry.clone(), coverage.clone());
-        for registration in [&registration, &event_registration, &flush, &stuck, &host] {
+        for registration in [
+            &registration,
+            &event_registration,
+            &flush,
+            &stuck,
+            &host,
+            &poller,
+            &merge_flow,
+        ] {
             let completion = driver.invoke(registration.id()).await.unwrap();
             assert_eq!(completion.registration_id, *registration.id());
             assert!(
                 coverage.statement_count(registration.id()) > 0,
-                "the real production callback must execute its work-db query",
+                "the real production callback must execute its work-db query: {:?}",
+                registration.metadata(),
             );
         }
 

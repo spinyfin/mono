@@ -1459,41 +1459,47 @@ pub(super) fn start_driver_quota_history(server_state: &Arc<ServerState>) -> tok
 /// grow without bound. Each tick also refits the quota weight calibration
 /// when the stored fit has gone stale.
 pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL,
-            boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL,
-        );
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = None;
-        loop {
-            interval.tick().await;
-            let registry = server_state.metrics.as_ref();
-            boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.record_tick(registry, &mut previous);
-            let pass = boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.begin();
-            let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let cutoff = now.saturating_sub(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
-            if let Err(err) = server_state.work_db.driver_quota_prune(cutoff) {
-                tracing::warn!(?err, "driver_quota: prune failed");
+    use boss_engine_callback_loops as callbacks;
+    let previous = Arc::new(tokio::sync::Mutex::new(None));
+    callbacks::spawn_fixed(
+        callbacks::TaskScope,
+        callbacks::Callback::named("driver_quota_sampler"),
+        callbacks::FixedTimer::ticks(boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL)
+            .initial_delay(boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL)
+            .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
+            let server_state = server_state.clone();
+            let previous = previous.clone();
+            async move {
+                let mut previous = previous.lock().await;
+                let registry = server_state.metrics.as_ref();
+                boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.record_tick(registry, &mut previous);
+                let pass = boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.begin();
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let cutoff = now.saturating_sub(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));
+                if let Err(err) = server_state.work_db.driver_quota_prune(cutoff) {
+                    tracing::warn!(?err, "driver_quota: prune failed");
+                }
+                if let Err(err) = server_state.work_db.clear_expired_route_decision_snapshots(now) {
+                    tracing::warn!(?err, "route_decisions: snapshot clearing failed");
+                }
+                let items = if server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG)
+                {
+                    sample_driver_quota(&server_state, &server_state.driver_quota).await
+                } else {
+                    0
+                };
+                pass.finish(registry, items);
+                // After the sample, so a refit reads the reading just stored, and
+                // outside the pass so the sample's timing stays the sample's. Not
+                // gated on the flag: readings the app requests are fitted too.
+                super::quota_calibration::refresh_if_due(&server_state, now).await;
+                callbacks::CallbackOutcome::completed()
             }
-            if let Err(err) = server_state.work_db.clear_expired_route_decision_snapshots(now) {
-                tracing::warn!(?err, "route_decisions: snapshot clearing failed");
-            }
-            let items = if server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG)
-            {
-                sample_driver_quota(&server_state, &server_state.driver_quota).await
-            } else {
-                0
-            };
-            pass.finish(registry, items);
-            // After the sample, so a refit reads the reading just stored, and
-            // outside the pass so the sample's timing stays the sample's. Not
-            // gated on the flag: readings the app requests are fitted too.
-            super::quota_calibration::refresh_if_due(&server_state, now).await;
-        }
-    })
+        },
+    )
 }
 
 pub(super) async fn handle_sol_comparison_report(ctx: Dispatch, req: rpc::GetSolComparisonReport) {
@@ -2222,6 +2228,27 @@ mod credit_sampler_tests {
     use super::*;
     use boss_engine_driver_quota::{DriverQuotaProbe, QuotaCache};
     use boss_protocol::{DriverCreditState, DriverQuotaOutcome, DriverQuotaReading};
+
+    #[tokio::test]
+    async fn registered_quota_sampler_runs_retention_and_calibration_with_injected_probes() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+        let (state, _dir) = crate::app::tests::test_server_state_with_overrides(ServerStateOverrides {
+            driver_quota: Some(Arc::new(QuotaCache::new(Vec::new()))),
+            ..Default::default()
+        });
+        let registry = CallbackRegistry::for_fixtures();
+        let handle = registry.sync_scope(|| start_driver_quota_history(&state));
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let registration = registry
+            .registrations()
+            .into_iter()
+            .next()
+            .expect("quota sampler registration");
+        driver.invoke(registration.id()).await.unwrap();
+        assert!(coverage.statement_count(registration.id()) > 0);
+        handle.abort();
+    }
 
     struct CreditProbe;
     #[async_trait::async_trait]

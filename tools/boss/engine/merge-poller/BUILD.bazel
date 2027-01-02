@@ -10,6 +10,7 @@ exports_files(["Cargo.toml"])
 POLLER_DEPS = [
     "//tools/boss/backoff",
     "//tools/boss/engine/ci-log-reader",
+    "//tools/boss/engine/callback-loops",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",
@@ -130,6 +131,7 @@ rust_test(
     experimental_enable_sharding = True,
     shard_count = 4,
     deps = [d for d in POLLER_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + [
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/github-graphql-schema",
     ] + all_crate_deps(
         cargo_only = True,

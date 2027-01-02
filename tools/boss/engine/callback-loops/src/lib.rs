@@ -1,7 +1,7 @@
 //! Production timers and event subscribers that register themselves in the
 //! callback catalog.
 //!
-//! [`spawn_fixed`], [`spawn_adaptive`] and [`spawn_subscriber`] each create the
+//! [`spawn_fixed`], [`spawn_adaptive`], [`spawn_subscriber`] and [`spawn_custom`] create the
 //! loop's registration before starting it, and the loop drives that registered
 //! callback. None of them accepts a loop without one, so these rules hold for
 //! every consumer:
@@ -11,13 +11,14 @@
 //! - When the registry uses fixture scheduling, the registration stays
 //!   invokable and the timer, boot pass and receive loop stay parked.
 //!
-//! A runner is handed a [`RegisteredLoop`], which only those three functions
+//! A runner is handed a [`RegisteredLoop`], which only those spawn functions
 //! construct, so a runner cannot be used to start an unregistered loop.
 //!
 //! A [`LoopRunner`] chooses where the loop runs: once on the engine's task
 //! scope ([`TaskScope`]), restarted after a panic ([`Supervised`]), or on a
 //! consumer's own spawner.
 
+mod custom;
 mod subscriber;
 mod timer;
 
@@ -26,6 +27,8 @@ use std::future::Future;
 use boss_engine_callback_registry::{CallbackContext, SchedulingMode};
 use tokio::task::JoinHandle;
 
+pub use boss_engine_callback_registry::{CallbackKind, CallbackOutcome, RegistrationSpec, Schedule};
+pub use custom::{CustomCallback, spawn_custom};
 pub use subscriber::{Subscriber, spawn_subscriber};
 pub use timer::{Cadence, Callback, FixedTimer, spawn_adaptive, spawn_fixed};
 
@@ -65,6 +68,20 @@ pub trait LoopRunner {
 /// Run once on the engine's task scope. A panic ends the loop.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TaskScope;
+
+/// Run directly on Tokio when the existing owner manages cancellation itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tokio;
+
+impl LoopRunner for Tokio {
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> JoinHandle<()>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(CallbackContext::capture_registration().scope(registered.start()))
+    }
+}
 
 impl LoopRunner for TaskScope {
     fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> JoinHandle<()>
@@ -108,7 +125,8 @@ where
     tokio::task::spawn_blocking(move || context.sync_scope(work))
 }
 
-fn fixture_scheduling() -> bool {
+/// True when the current callback registry parks timers and schedulers.
+pub fn fixture_scheduling() -> bool {
     boss_engine_callback_registry::current_registry()
         .is_some_and(|registry| registry.scheduling_mode() == SchedulingMode::Fixture)
 }

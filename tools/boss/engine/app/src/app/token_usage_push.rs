@@ -2,6 +2,7 @@
 //! Usage window re-reads it then and not on a timer.
 
 use super::*;
+use boss_engine_callback_loops as callbacks;
 use boss_protocol::TOPIC_TOKEN_USAGE;
 
 /// How often the change counter is read. Reading it costs one atomic load.
@@ -17,22 +18,37 @@ pub(super) struct SeenUsage {
 impl ServerState {
     pub(super) fn spawn_token_usage_push(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_token_usage_push", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                // From zero, so a restarted task repeats a push rather than
-                // losing the change it died holding.
-                let mut seen = SeenUsage::default();
-                let mut tick = tokio::time::interval(POLL);
-                loop {
-                    tick.tick().await;
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_token_usage_push"),
+            callbacks::RegistrationSpec::new(
+                "engine_token_usage_push",
+                callbacks::CallbackKind::Sweep,
+                callbacks::Schedule::fixed(POLL),
+            ),
+            Arc::new(tokio::sync::Mutex::new(SeenUsage::default())),
+            move |pass_state: Arc<tokio::sync::Mutex<SeenUsage>>| {
+                let weak_state = weak_state.clone();
+                async move {
                     let Some(state) = weak_state.upgrade() else {
-                        return;
+                        return false;
                     };
-                    state.publish_token_usage_change(&mut seen).await;
+                    let mut pass_state = pass_state.lock().await;
+                    state.publish_token_usage_change(&mut pass_state).await;
+                    true
                 }
-            }
-        })
+            },
+            move |callback| async move {
+                let pass_state = Arc::new(tokio::sync::Mutex::new(SeenUsage::default()));
+                let mut interval = tokio::time::interval(POLL);
+
+                loop {
+                    interval.tick().await;
+                    if !callback.invoke(pass_state.clone()).await {
+                        return;
+                    }
+                }
+            },
+        )
     }
 
     pub(super) async fn publish_token_usage_change(&self, seen: &mut SeenUsage) {

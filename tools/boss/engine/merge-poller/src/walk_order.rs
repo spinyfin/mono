@@ -12,11 +12,29 @@
 //! not reach is what the next pass starts with.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::ci_stall::{CiStallDetector, CiStallSignal, CiStallTransition, ci_stall_signal};
 use crate::pass_trace::PassTrace;
+use crate::work::{GhPrStateChecker, PrStateChecker};
+
+/// Debug wrapper so [`PassState`] can carry an injected PR-state checker.
+#[derive(Clone)]
+struct InjectedPrChecker(Arc<dyn PrStateChecker>);
+
+impl fmt::Debug for InjectedPrChecker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InjectedPrChecker").finish_non_exhaustive()
+    }
+}
+
+impl Default for InjectedPrChecker {
+    fn default() -> Self {
+        Self(Arc::new(GhPrStateChecker))
+    }
+}
 
 /// Least-recently-attended ordering over one family of candidates, keyed by
 /// a stable id (a work item id, an execution id).
@@ -110,6 +128,9 @@ pub struct PassState {
     /// Live watch channel publishing the active CI stall condition.
     #[builder(default = ci_stall_signal())]
     ci_stall_signal: Arc<CiStallSignal>,
+    /// PR-lifecycle collaborator used by stalled-reviewer upkeep.
+    #[builder(skip)]
+    pr_state_checker: InjectedPrChecker,
 }
 
 impl Default for PassState {
@@ -144,6 +165,17 @@ impl PassState {
     /// Live watch channel for the CI-not-moving condition.
     pub fn ci_stall_signal(&self) -> &Arc<CiStallSignal> {
         &self.ci_stall_signal
+    }
+
+    /// Use `checker` for GitHub PR-lifecycle reads this pass makes.
+    pub fn with_pr_state_checker(mut self, checker: Arc<dyn PrStateChecker>) -> Self {
+        self.pr_state_checker = InjectedPrChecker(checker);
+        self
+    }
+
+    /// Injected PR-lifecycle collaborator. Production defaults to GitHub.
+    pub(crate) fn pr_state_checker(&self) -> &dyn PrStateChecker {
+        self.pr_state_checker.0.as_ref()
     }
 
     /// Evaluate the CI-not-moving detector against this pass's probe results,

@@ -8,6 +8,7 @@
 //! Split out of `app.rs`; pure structural move — no behavioural change.
 
 use super::*;
+use boss_engine_callback_loops as callbacks;
 use boss_engine_storage_values::attention_kinds::HUNG_WORKER_ATTENTION_KIND;
 
 pub(super) type HungWorkerSnapshot = std::collections::HashMap<String, (String, Option<String>)>;
@@ -26,7 +27,7 @@ impl ServerState {
     ) -> Result<bool, tokio::task::JoinError> {
         self.resume_expired_waits(now_epoch_secs).await;
         let server = Arc::clone(self);
-        let hung_result = tokio::task::spawn_blocking(move || {
+        let hung_result = callbacks::spawn_blocking(move || {
             let mut previous = match server.hung_workers.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -435,7 +436,7 @@ impl ServerState {
 
     pub(super) async fn read_post_start_streaks(&self) -> anyhow::Result<Vec<boss_protocol::SpawnFailureStreak>> {
         let db = Arc::clone(&self.work_db);
-        tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
+        callbacks::spawn_blocking(move || db.active_post_start_failure_streaks()).await?
     }
 
     async fn broadcast_engine_health_with_post_start(
@@ -487,42 +488,65 @@ impl ServerState {
     /// attempt was between panic and restart.
     pub fn spawn_pause_state_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_pause_state_health", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut pause_changes = state.execution_coordinator.subscribe_pause_state();
-                state.broadcast_engine_health().await;
-                drop(state);
-                while pause_changes.changed().await.is_ok() {
-                    // Re-read authoritative state through a fresh upgrade so
-                    // this task never keeps the `ServerState` alive past
-                    // engine shutdown.
+        let callback_state = weak_state.clone();
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_pause_state_health"),
+            callbacks::RegistrationSpec::new(
+                "engine_pause_state_health",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            true,
+            move |changed| {
+                let weak_state = callback_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        state.broadcast_engine_health().await;
+                        if changed {
+                            state.republish_queued_dispatch_if_changed().await;
+                        }
+                    }
+                }
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
-                    tracing::debug!(
-                        dispatch_paused = state.execution_coordinator.is_dispatch_paused(),
-                        automation_paused = state.execution_coordinator.is_automation_paused(),
-                        "pause state changed — broadcasting engine health to subscribed frontends",
-                    );
-                    state.broadcast_engine_health().await;
-                    state.republish_queued_dispatch_if_changed().await;
-                }
-                // The sender lives inside the coordinator, which lives
-                // inside `ServerState`; `changed()` therefore only errors
-                // once the engine is tearing down. Log it rather than
-                // exiting silently so a future refactor that drops the
-                // coordinator early is observable instead of quietly
-                // ending pause pushes.
-                tracing::warn!(
-                    "pause-state broadcaster: notifier closed, subscription ended; \
+                    let mut pause_changes = state.execution_coordinator.subscribe_pause_state();
+                    callback.invoke(false).await;
+                    drop(state);
+                    while pause_changes.changed().await.is_ok() {
+                        // Re-read authoritative state through a fresh upgrade so
+                        // this task never keeps the `ServerState` alive past
+                        // engine shutdown.
+                        let Some(state) = weak_state.upgrade() else {
+                            return;
+                        };
+                        tracing::debug!(
+                            dispatch_paused = state.execution_coordinator.is_dispatch_paused(),
+                            automation_paused = state.execution_coordinator.is_automation_paused(),
+                            "pause state changed — broadcasting engine health to subscribed frontends",
+                        );
+                        callback.invoke(true).await;
+                        drop(state);
+                    }
+                    // The sender lives inside the coordinator, which lives
+                    // inside `ServerState`; `changed()` therefore only errors
+                    // once the engine is tearing down. Log it rather than
+                    // exiting silently so a future refactor that drops the
+                    // coordinator early is observable instead of quietly
+                    // ending pause pushes.
+                    tracing::warn!(
+                        "pause-state broadcaster: notifier closed, subscription ended; \
                      pause transitions will no longer push engine health",
-                );
-            }
-        })
+                    );
+                }
+            },
+        )
     }
 
     /// Push a fresh engine-health snapshot whenever a pre-start or post-start
@@ -542,85 +566,88 @@ impl ServerState {
     /// change that landed across a panic/restart is still delivered.
     pub fn spawn_spawn_streak_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_spawn_streak_health", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut alert_changes = state.execution_coordinator.pre_start_streaks().subscribe();
-                let mut terminal_events = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
-                    boss_event_bus::EventKind::ExecutionTerminal,
-                ));
-                let mut last_post_start = loop {
-                    match state.read_post_start_streaks().await {
-                        Ok(snapshot) => break snapshot,
+        let handler_state = weak_state.clone();
+        let last_post_start = Arc::new(tokio::sync::Mutex::new(None));
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_spawn_streak_health"),
+            callbacks::RegistrationSpec::new(
+                "engine_spawn_streak_health",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            Some(false),
+            move |pre_start: Option<bool>| {
+                let weak_state = handler_state.clone();
+                let last_post_start = last_post_start.clone();
+                async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return false;
+                    };
+                    if pre_start == Some(true) {
+                        let reconcile = state.clone();
+                        let _ =
+                            callbacks::spawn_blocking(move || reconcile.withdraw_disabled_traffic_pre_start_streaks())
+                                .await;
+                        tracing::debug!(
+                            active_alerts = state.execution_coordinator.pre_start_streaks().active_alerts().len(),
+                            "pre-start spawn failure streak changed — broadcasting engine health to subscribed frontends"
+                        );
+                        state.broadcast_engine_health().await;
+                        return true;
+                    }
+                    let current = match state.read_post_start_streaks().await {
+                        Ok(snapshot) => snapshot,
                         Err(error) => {
-                            tracing::warn!(?error, "failed to initialize post-start streak broadcaster; retrying");
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            tracing::warn!(?error, "spawn-streak broadcaster: failed to read post-start streaks");
+                            return false;
                         }
+                    };
+                    let mut last = last_post_start.lock().await;
+                    if pre_start.is_none() || last.as_ref() != Some(&current) {
+                        state.broadcast_engine_health_with_post_start(&current).await;
+                        *last = Some(current);
                     }
-                };
-                state.broadcast_engine_health_with_post_start(&last_post_start).await;
-                drop(state);
-                loop {
-                    tokio::select! {
-                        changed = alert_changes.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                            let Some(state) = weak_state.upgrade() else {
-                                return;
-                            };
-                            let state_for_reconcile = Arc::clone(&state);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                state_for_reconcile.withdraw_disabled_traffic_pre_start_streaks()
-                            })
-                            .await;
-                            tracing::debug!(
-                                active_alerts = state.execution_coordinator.pre_start_streaks().active_alerts().len(),
-                                "pre-start spawn failure streak changed — broadcasting engine health to \
-                                 subscribed frontends",
-                            );
-                            state.broadcast_engine_health().await;
-                        }
-                        event = terminal_events.recv() => {
-                            if event.is_none() {
-                                break;
-                            }
-                            let Some(state) = weak_state.upgrade() else {
-                                return;
-                            };
-                            let db = Arc::clone(&state.work_db);
-                            let current = match tokio::task::spawn_blocking(move || db.active_post_start_failure_streaks()).await {
-                                Ok(Ok(alerts)) => alerts,
-                                Ok(Err(error)) => {
-                                    tracing::warn!(?error, "spawn-streak broadcaster: failed to read post-start streaks");
-                                    continue;
-                                }
-                                Err(error) => {
-                                    tracing::warn!(?error, "spawn-streak broadcaster: post-start streak task failed");
-                                    continue;
-                                }
-                            };
-                            if current != last_post_start {
-                                tracing::debug!(
-                                    active_post_start_alerts = current.len(),
-                                    "post-start failure streak changed — broadcasting engine health to \
-                                     subscribed frontends",
-                                );
-                                state.broadcast_engine_health_with_post_start(&current).await;
-                                last_post_start = current;
-                            }
-                        }
-                    }
+                    true
                 }
-                tracing::warn!(
-                    "spawn-streak broadcaster: notifier closed, subscription ended; streak alert \
-                     changes will no longer push engine health",
-                );
-            }
-        })
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let mut alert_changes = state.execution_coordinator.pre_start_streaks().subscribe();
+                    let mut terminal_events = state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+                        boss_event_bus::EventKind::ExecutionTerminal,
+                    ));
+                    while !callback.invoke(None).await {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    drop(state);
+                    loop {
+                        let pre_start = tokio::select! {
+                            changed = alert_changes.changed() => {
+                                if changed.is_err() { break; }
+                                true
+                            }
+                            event = terminal_events.recv() => {
+                                if event.is_none() { break; }
+                                false
+                            }
+                        };
+                        if weak_state.upgrade().is_none() {
+                            return;
+                        }
+                        callback.invoke(Some(pre_start)).await;
+                    }
+                    tracing::warn!(
+                        "spawn-streak broadcaster: notifier closed, subscription ended; streak alert changes will no longer push engine health"
+                    );
+                }
+            },
+        )
     }
 
     /// Push a fresh engine-health snapshot whenever the merge poller raises,
@@ -630,31 +657,52 @@ impl ServerState {
     /// explained on the banner while it is happening.
     pub fn spawn_merge_detection_stall_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_merge_detection_stall_health", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut stall_changes = state.merge_detection_stall.subscribe();
-                state.broadcast_engine_health().await;
-                drop(state);
-                while stall_changes.changed().await.is_ok() {
+        let callback_state = weak_state.clone();
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_merge_detection_stall_health"),
+            callbacks::RegistrationSpec::new(
+                "engine_merge_detection_stall_health",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            true,
+            move |_changed| {
+                let weak_state = callback_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        state.broadcast_engine_health().await;
+                    }
+                }
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
-                    tracing::debug!(
-                        stalled = stall_changes.borrow().is_some(),
-                        "merge detection stall changed — broadcasting engine health to subscribed frontends",
-                    );
-                    state.broadcast_engine_health().await;
-                }
-                tracing::warn!(
-                    "merge-detection-stall broadcaster: notifier closed, subscription ended; \
+                    let mut stall_changes = state.merge_detection_stall.subscribe();
+                    callback.invoke(false).await;
+                    drop(state);
+                    while stall_changes.changed().await.is_ok() {
+                        let Some(state) = weak_state.upgrade() else {
+                            return;
+                        };
+                        tracing::debug!(
+                            stalled = stall_changes.borrow().is_some(),
+                            "merge detection stall changed — broadcasting engine health to subscribed frontends",
+                        );
+                        callback.invoke(true).await;
+                        drop(state);
+                    }
+                    tracing::warn!(
+                        "merge-detection-stall broadcaster: notifier closed, subscription ended; \
                      abandoned detection passes will no longer push engine health",
-                );
-            }
-        })
+                    );
+                }
+            },
+        )
     }
 
     /// Push a fresh engine-health snapshot whenever the merge poller opens,
@@ -663,24 +711,33 @@ impl ServerState {
     /// spam frontends.
     pub fn spawn_ci_stall_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_ci_stall_health", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut stall_changes = state.ci_stall.subscribe();
-                let mut last_material = stall_changes.borrow().as_ref().map(|s| {
-                    (
-                        s.waiting_prs,
-                        s.since_epoch_s,
-                        s.waiting_pr_urls.clone(),
-                        s.auto_retried_prs,
-                    )
-                });
-                drop(state);
-                while stall_changes.changed().await.is_ok() {
-                    let current_material = stall_changes.borrow().as_ref().map(|s| {
+        let callback_state = weak_state.clone();
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_ci_stall_health"),
+            callbacks::RegistrationSpec::new(
+                "engine_ci_stall_health",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            true,
+            move |_changed| {
+                let weak_state = callback_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        state.broadcast_engine_health().await;
+                    }
+                }
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let mut stall_changes = state.ci_stall.subscribe();
+                    let mut last_material = stall_changes.borrow().as_ref().map(|s| {
                         (
                             s.waiting_prs,
                             s.since_epoch_s,
@@ -688,25 +745,37 @@ impl ServerState {
                             s.auto_retried_prs,
                         )
                     });
-                    if current_material == last_material {
-                        continue;
+                    drop(state);
+                    while stall_changes.changed().await.is_ok() {
+                        let current_material = stall_changes.borrow().as_ref().map(|s| {
+                            (
+                                s.waiting_prs,
+                                s.since_epoch_s,
+                                s.waiting_pr_urls.clone(),
+                                s.auto_retried_prs,
+                            )
+                        });
+                        if current_material == last_material {
+                            continue;
+                        }
+                        last_material = current_material;
+                        let Some(state) = weak_state.upgrade() else {
+                            return;
+                        };
+                        tracing::debug!(
+                            stalled = last_material.is_some(),
+                            "CI stall condition changed — broadcasting engine health to subscribed frontends",
+                        );
+                        callback.invoke(true).await;
+                        drop(state);
                     }
-                    last_material = current_material;
-                    let Some(state) = weak_state.upgrade() else {
-                        return;
-                    };
-                    tracing::debug!(
-                        stalled = last_material.is_some(),
-                        "CI stall condition changed — broadcasting engine health to subscribed frontends",
-                    );
-                    state.broadcast_engine_health().await;
-                }
-                tracing::warn!(
-                    "ci-stall broadcaster: notifier closed, subscription ended; \
+                    tracing::warn!(
+                        "ci-stall broadcaster: notifier closed, subscription ended; \
                      CI stall transitions will no longer push engine health",
-                );
-            }
-        })
+                    );
+                }
+            },
+        )
     }
 
     /// Push a fresh engine-health snapshot whenever the progression sweep
@@ -716,30 +785,51 @@ impl ServerState {
     /// the notice is worth nothing if it only reaches the banner on a poll.
     pub fn spawn_progression_backoff_health_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_progression_backoff_health", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut backoff_changes = state.progression_launch_backoff.subscribe();
-                state.broadcast_engine_health().await;
-                drop(state);
-                while boss_engine_runtime::progression_sweep::wait_for_backoff_health_refresh(&mut backoff_changes)
-                    .await
-                    .is_ok()
-                {
+        let callback_state = weak_state.clone();
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_progression_backoff_health"),
+            callbacks::RegistrationSpec::new(
+                "engine_progression_backoff_health",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            true,
+            move |_changed| {
+                let weak_state = callback_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        state.broadcast_engine_health().await;
+                    }
+                }
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
-                    tracing::debug!(
-                        backing_off = backoff_changes.borrow().is_some(),
-                        "refreshing progression launch backoff health for subscribed frontends",
-                    );
-                    state.broadcast_engine_health().await;
+                    let mut backoff_changes = state.progression_launch_backoff.subscribe();
+                    callback.invoke(false).await;
+                    drop(state);
+                    while boss_engine_runtime::progression_sweep::wait_for_backoff_health_refresh(&mut backoff_changes)
+                        .await
+                        .is_ok()
+                    {
+                        let Some(state) = weak_state.upgrade() else {
+                            return;
+                        };
+                        tracing::debug!(
+                            backing_off = backoff_changes.borrow().is_some(),
+                            "refreshing progression launch backoff health for subscribed frontends",
+                        );
+                        callback.invoke(true).await;
+                        drop(state);
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 }
 

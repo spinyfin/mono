@@ -27,7 +27,7 @@
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use std::sync::Arc;
 
-use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, spawn_supervised};
+use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_observation_contracts::CompletionRequests;
 use boss_work_db::{PendingMergeCheck, TaskStatus, WorkDb, WorkItem};
@@ -67,28 +67,54 @@ pub fn merge_flow_topic_filter() -> TopicFilter {
 
 /// Spawn the supervised merge-flow event subscriber.
 ///
-/// Follows the [`spawn_supervised`] crash-recovery contract: each attempt
+/// Follows the [`boss_event_bus::spawn_supervised`] crash-recovery contract: each attempt
 /// subscribes to the bus before reconciling active merge intents so no event
 /// published during startup or post-panic recovery is missed.
 pub fn spawn_merge_flow_subscriber(services: MergeFlowSubscriberServices) -> tokio::task::JoinHandle<()> {
     let services = Arc::new(services);
-    spawn_supervised("merge_flow_event", move || {
-        let services = Arc::clone(&services);
-        crate::ci_watch::with_poller_ci_overrides(
-            services.ci_log_reader_factory.clone(),
-            services.pr_diff_fetcher.clone(),
+    use boss_engine_callback_loops as callbacks;
+    let handler_services = services.clone();
+    callbacks::spawn_custom(
+        callbacks::Supervised("merge_flow_event"),
+        callbacks::RegistrationSpec::new(
+            "merge_flow_event",
+            callbacks::CallbackKind::EventSubscriber,
+            callbacks::Schedule::EventDriven {
+                initial_delay: std::time::Duration::ZERO,
+            },
+        ),
+        Some(Event::MergeIntentReadyToSettle {
+            work_item_id: "task_fixture_merge_item".into(),
+            pr_url: "https://github.com/example/repo/pull/1".into(),
+            head_sha: None,
+        }),
+        move |event| {
+            let services = handler_services.clone();
+            crate::ci_watch::with_poller_ci_overrides(
+                services.ci_log_reader_factory.clone(),
+                services.pr_diff_fetcher.clone(),
+                async move {
+                    match event {
+                        Some(event) => handle_merge_flow_event(&services, event).await,
+                        None => reconcile_active_merge_intents(&services).await,
+                    }
+                },
+            )
+        },
+        move |callback| {
+            let services = services.clone();
             async move {
                 let mut subscription = services.event_bus.subscribe(merge_flow_topic_filter());
-                reconcile_active_merge_intents(&services).await;
+                callback.invoke(None).await;
                 if let Some(ready) = &services.ready {
                     ready.notify_one();
                 }
                 while let Some(event) = subscription.recv().await {
-                    handle_merge_flow_event(&services, event).await;
+                    callback.invoke(Some(event)).await;
                 }
-            },
-        )
-    })
+            }
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -412,7 +438,10 @@ async fn reconcile_item_unlocked(
             host: Some(services.host.as_ref()),
             parked_ids: None,
         },
-        Some(&services.pass_state),
+        crate::schedule::ReconcileContext {
+            pass_state: Some(&services.pass_state),
+            checker: services.pass_state.pr_state_checker(),
+        },
         &urls,
         boss_work_db::MERGE_FLOW_EVENT_CALLER,
     )

@@ -51,7 +51,9 @@ LEXEMES = re.compile(
     re.DOTALL,
 )
 ITEM = re.compile(
-    r'(?P<attrs>(?:\s*\#\[[^\]]*\])*)\s*'
+    # Start at a token: retrying from each byte of blanked comments or literals
+    # makes an unanchored leading whitespace repetition quadratic.
+    r'(?P<attrs>(?:\#\[[^\]]*\]\s*)*)'
     r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?'
     r'(?P<kind>fn|struct|impl|mod|use|type)\s+(?P<name>\w+)'
 )
@@ -314,6 +316,14 @@ def _workspace_root() -> Path:
 
 
 class BoundaryRegressionTests(unittest.TestCase):
+    def test_items_start_at_tokens_after_blanked_literals(self):
+        source = ('const TEXT: &str = "' + ' ' * 10000 + '";\n'
+                  '#[cfg(test)]\nfn helper() { capture.__fixture_control(); }\n'
+                  'fn ordinary() { capture.__fixture_control(); }\n')
+        code = _blank_lexemes(source)
+        self.assertTrue(all(not code[m.start()].isspace() for m in ITEM.finditer(code)))
+        self.assertEqual(violations(source, "core/src/other.rs"), [4])
+
     def test_provider_ordinary_function_is_checked(self):
         source = '''#[doc(hidden)]
         pub fn __fixture_control(&self) -> RunCostFixtureControl<'_> {

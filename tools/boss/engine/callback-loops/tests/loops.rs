@@ -16,6 +16,112 @@ use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, MissedTickBehavior};
 
+#[tokio::test]
+async fn custom_fixture_invokes_the_real_pass_without_starting_its_scheduler() {
+    use boss_engine_callback_loops::{RegistrationSpec, Schedule, spawn_custom};
+    let registry = CallbackRegistry::for_fixtures();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let output = observed.clone();
+    let handle = registry.sync_scope(|| {
+        spawn_custom(
+            TaskScope,
+            RegistrationSpec::new(
+                "custom_receive",
+                CallbackKind::EventSubscriber,
+                Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            "fixture".to_owned(),
+            move |event| {
+                let output = output.clone();
+                async move {
+                    assert!(current_registration_id().is_some());
+                    output.lock().unwrap().push(event);
+                }
+            },
+            |_callback| async {
+                panic!("fixture scheduling must never start the receive loop");
+            },
+        )
+    });
+    let driver = FixtureDriver::new(registry.clone(), Arc::new(StatementCoverage::new()));
+    for registration in registry.registrations() {
+        driver.invoke(registration.id()).await.unwrap();
+    }
+    assert_eq!(*observed.lock().unwrap(), ["fixture"]);
+    for registration in registry.registrations() {
+        registration
+            .fixture_control()
+            .invoke_with(
+                boss_engine_callback_registry::InvocationRequest::event(Arc::new("explicit".to_owned())),
+                None,
+            )
+            .await;
+    }
+    assert_eq!(*observed.lock().unwrap(), ["fixture", "explicit"]);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn custom_callbacks_preserve_concurrent_passes_and_typed_results() {
+    use boss_engine_callback_loops::{RegistrationSpec, Schedule, spawn_custom};
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let handle = spawn_custom(
+        TaskScope,
+        RegistrationSpec::new(
+            "concurrent_receive",
+            CallbackKind::EventSubscriber,
+            Schedule::EventDriven {
+                initial_delay: Duration::ZERO,
+            },
+        ),
+        0usize,
+        move |event| {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                event * 2
+            }
+        },
+        |callback| async move {
+            let (first, second) = tokio::join!(callback.invoke(2), callback.invoke(3));
+            assert_eq!((first, second), (4, 6));
+        },
+    );
+    tokio::time::timeout(secs(5), handle).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tokio_scheduler_keeps_the_catalog_for_nested_registrations() {
+    use boss_engine_callback_loops::{RegistrationSpec, Schedule, Tokio, spawn_custom};
+    let registry = CallbackRegistry::new();
+    let handle = registry.sync_scope(|| {
+        spawn_custom(
+            Tokio,
+            RegistrationSpec::new("parent", CallbackKind::BackgroundTask, Schedule::Manual),
+            (),
+            |()| async {},
+            |_| async {
+                let child = spawn_fixed(
+                    Tokio,
+                    Callback::named("nested_timer"),
+                    FixedTimer::after_pass(secs(10)),
+                    || async { CallbackOutcome::completed() },
+                );
+                child.abort();
+            },
+        )
+    });
+    handle.await.unwrap();
+    let nested = registry
+        .find_by_name("nested_timer")
+        .pop()
+        .expect("nested registration");
+    let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+    assert!(driver.invoke(nested.id()).await.unwrap().outcome.is_success());
+}
+
 /// Seconds since the test started, one entry per pass.
 #[derive(Clone)]
 struct Passes {

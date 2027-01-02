@@ -107,25 +107,52 @@ impl Harness {
         let completed = Arc::clone(&probe_completed);
         let sent = Arc::clone(&broadcasts);
         tokio::spawn(async move {
-            run_auth_forwarder(
-                forwarder_rx,
-                |token| {
-                    probe_count.fetch_add(1, Ordering::SeqCst);
-                    let sink = Arc::clone(&sink);
-                    let flow = Arc::clone(&flow);
-                    let completed = Arc::clone(&completed);
-                    let controller = forwarder_controller.clone();
-                    async move {
-                        let resolved = probe_and_record_org_state(sink.as_ref(), flow.as_ref(), &token).await;
-                        controller.update_org_state(&token, resolved);
-                        completed.notify_one();
-                    }
-                },
-                |dto| {
-                    sent.lock().unwrap().push(dto);
-                    async {}
-                },
-            )
+            let forwarder = Arc::new(tokio::sync::Mutex::new(super::AuthForwarderState::default()));
+            run_auth_forwarder(forwarder_rx, |state| {
+                let forwarder = Arc::clone(&forwarder);
+                let probe_count = Arc::clone(&probe_count);
+                let sink = Arc::clone(&sink);
+                let flow = Arc::clone(&flow);
+                let completed = Arc::clone(&completed);
+                let controller = forwarder_controller.clone();
+                let sent = Arc::clone(&sent);
+                async move {
+                    forwarder
+                        .lock()
+                        .await
+                        .observe(
+                            state,
+                            {
+                                let probe_count = Arc::clone(&probe_count);
+                                let sink = Arc::clone(&sink);
+                                let flow = Arc::clone(&flow);
+                                let completed = Arc::clone(&completed);
+                                let controller = controller.clone();
+                                move |token| {
+                                    probe_count.fetch_add(1, Ordering::SeqCst);
+                                    let sink = Arc::clone(&sink);
+                                    let flow = Arc::clone(&flow);
+                                    let completed = Arc::clone(&completed);
+                                    let controller = controller.clone();
+                                    async move {
+                                        let resolved =
+                                            probe_and_record_org_state(sink.as_ref(), flow.as_ref(), &token).await;
+                                        controller.update_org_state(&token, resolved);
+                                        completed.notify_one();
+                                    }
+                                }
+                            },
+                            {
+                                let sent = Arc::clone(&sent);
+                                move |dto| {
+                                    sent.lock().unwrap().push(dto);
+                                    async {}
+                                }
+                            },
+                        )
+                        .await;
+                }
+            })
             .await;
         });
 

@@ -510,123 +510,163 @@ struct ClientEventForwarder {
     board: BoardChannels,
 }
 
+#[derive(Clone)]
+enum ForwarderAction {
+    RefreshStatus,
+}
+
 fn spawn_client_event_forwarder(forwarder: ClientEventForwarder) -> tokio::task::JoinHandle<()> {
+    use boss_engine_callback_loops as callbacks;
     let ClientEventForwarder {
         state,
-        mut session,
-        mut shutdown,
+        session,
+        shutdown,
         status: StatusChannels {
-            mut watchers,
+            watchers,
             tx: status_tx,
         },
-        board:
-            BoardChannels {
-                changes_tx: board_changes_tx,
-                watch_rx: mut board_watch_rx,
-            },
+        board: BoardChannels {
+            changes_tx: board_changes_tx,
+            watch_rx: board_watch_rx,
+        },
     } = forwarder;
     let topics = [TOPIC_ENGINE_HEALTH.to_owned(), TOPIC_WORK_PRODUCTS.to_owned()];
-    boss_task_scope::spawn(async move {
-        let mut subscribed_status = false;
-        let mut watched_products = std::collections::BTreeSet::<String>::new();
-        let mut session_lost = false;
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            // The broker can close the session underneath us (for example as a
-            // slow consumer). Open streams outlive it, so replace it.
-            if session_lost {
-                tracing::warn!(session_id = %session.id, "client event forwarder session closed; registering a new one");
-                state.topic_broker.remove_session(&session.id).await;
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep(FORWARDER_REREGISTER_DELAY) => {}
+    let handler_state = state.clone();
+    let handler_tx = status_tx.clone();
+    let mut loop_state = Some((
+        state,
+        session,
+        shutdown,
+        watchers,
+        board_changes_tx,
+        board_watch_rx,
+        topics,
+    ));
+    callbacks::spawn_custom(
+        callbacks::TaskScope,
+        callbacks::RegistrationSpec::new(
+            "client_event_forwarder",
+            callbacks::CallbackKind::EventSubscriber,
+            callbacks::Schedule::EventDriven {
+                initial_delay: Duration::ZERO,
+            },
+        ),
+        ForwarderAction::RefreshStatus,
+        move |action| {
+            let state = handler_state.clone();
+            let status_tx = handler_tx.clone();
+            async move {
+                match action {
+                    ForwarderAction::RefreshStatus => publish_snapshot(&state, &status_tx).await,
                 }
-                session = ForwarderSession::register(&state).await;
-                session_lost = false;
-                // Resubscribed (and the status republished) just below.
-                subscribed_status = false;
-                for product_id in &watched_products {
-                    subscribe_product(&state, &session.id, product_id, &board_changes_tx).await;
-                }
             }
-            let active_status = *watchers.borrow_and_update() > 0;
-            if active_status && !subscribed_status {
-                state.topic_broker.subscribe(&session.id, &topics).await;
-                subscribed_status = true;
-                publish_snapshot(&state, &status_tx).await;
-            } else if !active_status && subscribed_status {
-                state.topic_broker.unsubscribe(&session.id, &topics).await;
-                subscribed_status = false;
-            }
-            let any_subscribed = subscribed_status || !watched_products.is_empty();
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = &mut session.closed_rx => session_lost = true,
-                changed = watchers.changed() => {
-                    if changed.is_err() { break; }
-                }
-                watch_update = board_watch_rx.recv() => {
-                    let Some((product_id, active)) = watch_update else {
+        },
+        move |callback| {
+            let (state, mut session, mut shutdown, mut watchers, board_changes_tx, mut board_watch_rx, topics) =
+                loop_state.take().expect("client event forwarder runs once");
+            async move {
+                let mut subscribed_status = false;
+                let mut watched_products = std::collections::BTreeSet::<String>::new();
+                let mut session_lost = false;
+                loop {
+                    if *shutdown.borrow() {
                         break;
-                    };
-                    if active {
-                        if watched_products.insert(product_id.clone()) {
-                            subscribe_product(&state, &session.id, &product_id, &board_changes_tx).await;
-                        }
-                    } else if watched_products.remove(&product_id) {
-                        state.topic_broker.unsubscribe(&session.id, &[work_product_topic(&product_id)]).await;
                     }
-                }
-                next = session.sink.next_laned(), if any_subscribed => {
-                    let Some((_, envelope)) = next else {
-                        session_lost = true;
-                        continue;
-                    };
-                    match envelope.payload {
-                        FrontendEvent::TopicEvent {
-                            topic,
-                            revision,
-                            event: TopicEventPayload::WorkInvalidated { product_id, .. },
-                            ..
-                        } => {
-                            if let Some(pid) = product_id
-                                .or_else(|| topic.strip_prefix("work.product.").map(str::to_owned))
-                                && watched_products.contains(&pid)
-                            {
-                                let _ = board_changes_tx.send(BoardChange { product_id: pid, revision });
-                            }
-                            if topic == TOPIC_WORK_PRODUCTS && *watchers.borrow() > 0 {
-                                publish_snapshot(&state, &status_tx).await;
+                    // The broker can close the session underneath us (for example as a
+                    // slow consumer). Open streams outlive it, so replace it.
+                    if session_lost {
+                        tracing::warn!(session_id = %session.id, "client event forwarder session closed; registering a new one");
+                        state.topic_broker.remove_session(&session.id).await;
+                        tokio::select! {
+                            _ = shutdown.changed() => break,
+                            _ = tokio::time::sleep(FORWARDER_REREGISTER_DELAY) => {}
+                        }
+                        session = ForwarderSession::register(&state).await;
+                        session_lost = false;
+                        // Resubscribed (and the status republished) just below.
+                        subscribed_status = false;
+                        for product_id in &watched_products {
+                            subscribe_product(&state, &session.id, product_id, &board_changes_tx).await;
+                        }
+                    }
+                    let active_status = *watchers.borrow_and_update() > 0;
+                    if active_status && !subscribed_status {
+                        state.topic_broker.subscribe(&session.id, &topics).await;
+                        subscribed_status = true;
+                        callback.invoke(ForwarderAction::RefreshStatus).await;
+                    } else if !active_status && subscribed_status {
+                        state.topic_broker.unsubscribe(&session.id, &topics).await;
+                        subscribed_status = false;
+                    }
+                    let any_subscribed = subscribed_status || !watched_products.is_empty();
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = &mut session.closed_rx => session_lost = true,
+                        changed = watchers.changed() => {
+                            if changed.is_err() { break; }
+                        }
+                        watch_update = board_watch_rx.recv() => {
+                            let Some((product_id, active)) = watch_update else {
+                                break;
+                            };
+                            if active {
+                                if watched_products.insert(product_id.clone()) {
+                                    subscribe_product(&state, &session.id, &product_id, &board_changes_tx).await;
+                                }
+                            } else if watched_products.remove(&product_id) {
+                                state.topic_broker.unsubscribe(&session.id, &[work_product_topic(&product_id)]).await;
                             }
                         }
-                        FrontendEvent::TopicEvent {
-                            revision,
-                            event: TopicEventPayload::ResyncRequired,
-                            ..
-                        } => {
-                            for pid in &watched_products {
-                                let _ = board_changes_tx.send(BoardChange {
-                                    product_id: pid.clone(),
+                        next = session.sink.next_laned(), if any_subscribed => {
+                            let Some((_, envelope)) = next else {
+                                session_lost = true;
+                                continue;
+                            };
+                            match envelope.payload {
+                                FrontendEvent::TopicEvent {
+                                    topic,
                                     revision,
-                                });
-                            }
-                            if *watchers.borrow() > 0 {
-                                publish_snapshot(&state, &status_tx).await;
-                            }
-                        }
-                        _ => {
-                            if *watchers.borrow() > 0 {
-                                publish_snapshot(&state, &status_tx).await;
+                                    event: TopicEventPayload::WorkInvalidated { product_id, .. },
+                                    ..
+                                } => {
+                                    if let Some(pid) = product_id
+                                        .or_else(|| topic.strip_prefix("work.product.").map(str::to_owned))
+                                        && watched_products.contains(&pid)
+                                    {
+                                        let _ = board_changes_tx.send(BoardChange { product_id: pid, revision });
+                                    }
+                                    if topic == TOPIC_WORK_PRODUCTS && *watchers.borrow() > 0 {
+                                        callback.invoke(ForwarderAction::RefreshStatus).await;
+                                    }
+                                }
+                                FrontendEvent::TopicEvent {
+                                    revision,
+                                    event: TopicEventPayload::ResyncRequired,
+                                    ..
+                                } => {
+                                    for pid in &watched_products {
+                                        let _ = board_changes_tx.send(BoardChange {
+                                            product_id: pid.clone(),
+                                            revision,
+                                        });
+                                    }
+                                    if *watchers.borrow() > 0 {
+                                        callback.invoke(ForwarderAction::RefreshStatus).await;
+                                    }
+                                }
+                                _ => {
+                                    if *watchers.borrow() > 0 {
+                                        callback.invoke(ForwarderAction::RefreshStatus).await;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                state.topic_broker.remove_session(&session.id).await;
             }
-        }
-        state.topic_broker.remove_session(&session.id).await;
-    })
+        },
+    )
 }
 
 /// Subscribe to a watched product, then report a change so writes landing
@@ -941,20 +981,25 @@ impl ServerState {
 
     pub(super) fn spawn_secondary_coordinator_idle_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("secondary_coordinator_idle_reaper", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let mut interval = tokio::time::interval(SECONDARY_IDLE_SWEEP_INTERVAL);
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let Some(state) = weak_state.upgrade() else {
-                        return;
-                    };
-                    let _ = state.sweep_secondary_coordinator_idle(Instant::now()).await;
+        boss_engine_callback_loops::spawn_fixed(
+            boss_engine_callback_loops::Supervised("secondary_coordinator_idle_reaper"),
+            boss_engine_callback_loops::Callback::named("secondary_coordinator_idle_reaper"),
+            boss_engine_callback_loops::FixedTimer::ticks(SECONDARY_IDLE_SWEEP_INTERVAL)
+                .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip)
+                .stop_when({
+                    let weak_state = weak_state.clone();
+                    move || weak_state.upgrade().is_none()
+                }),
+            move || {
+                let weak_state = weak_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        let _ = state.sweep_secondary_coordinator_idle(Instant::now()).await;
+                    }
+                    boss_engine_callback_loops::CallbackOutcome::completed()
                 }
-            }
-        })
+            },
+        )
     }
 }
 
@@ -983,7 +1028,7 @@ async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
         messages.push("Engine health details unavailable".to_owned());
     }
     let work_db = state.work_db.clone();
-    let products = match tokio::task::spawn_blocking(move || work_db.list_products()).await {
+    let products = match boss_engine_callback_loops::spawn_blocking(move || work_db.list_products()).await {
         Ok(Ok(products)) => products
             .into_iter()
             .map(|product| ProductSummary {

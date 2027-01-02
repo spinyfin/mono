@@ -62,221 +62,308 @@ pub struct Supervisor {
     pub pause_overdue_promotion: Option<Arc<AtomicBool>>,
 }
 
+#[derive(Clone)]
+enum SupervisorInvocation {
+    Startup,
+    Poll,
+    Cancel(String),
+    Shutdown,
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct SupervisorState {
+    session: Option<Session>,
+    #[builder(default)]
+    consecutive_failures: u32,
+    #[builder(default = Instant::now())]
+    retry_at: Instant,
+    #[builder(default = Instant::now())]
+    last_active: Instant,
+    #[builder(default)]
+    started: bool,
+    #[builder(default)]
+    demand: bool,
+    flag_generation: Option<(u64, u64)>,
+    #[builder(default)]
+    stop_retrying: bool,
+    cancelled_at: Option<Instant>,
+}
+
 /// Dropping/sending shutdown detaches the service but leaves tmux alive for
 /// the next engine.
 pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
-    let (shutdown, mut stop) = watch::channel(false);
-    let handle = tokio::spawn(async move {
-        let available = Arc::new(AtomicBool::new(true));
-        let probe = available.clone();
-        let (cancel_tx, mut cancels) = mpsc::unbounded_channel();
-        let sweep = Arc::new(
-            GatekeeperTimeoutSweep::builder()
-                .work_db(supervisor.host.db.clone())
-                .feature_flags(supervisor.feature_flags.clone())
-                .queued_deadline_secs(supervisor.queued_deadline_secs)
-                .queue_bound_secs(supervisor.queue_bound_secs)
-                .evaluation_deadline_secs(supervisor.evaluation_deadline_secs)
-                .publisher(supervisor.publisher.clone())
-                .is_available(Arc::new(move || probe.load(Ordering::Acquire)))
-                .on_cancel(Arc::new(move |summary| {
-                    let _ = cancel_tx.send(summary.event_id.clone());
-                }))
-                .maybe_pause_overdue_promotion(supervisor.pause_overdue_promotion.clone())
-                .build(),
-        );
-        let dispatcher = BgCoordinatorDispatcher::builder()
+    use boss_engine_callback_loops as callbacks;
+    let (shutdown, stop) = watch::channel(false);
+    let available = Arc::new(AtomicBool::new(true));
+    let probe = available.clone();
+    let (cancel_tx, cancels) = mpsc::unbounded_channel();
+    let sweep = Arc::new(
+        GatekeeperTimeoutSweep::builder()
+            .work_db(supervisor.host.db.clone())
+            .feature_flags(supervisor.feature_flags.clone())
+            .queued_deadline_secs(supervisor.queued_deadline_secs)
+            .queue_bound_secs(supervisor.queue_bound_secs)
+            .evaluation_deadline_secs(supervisor.evaluation_deadline_secs)
+            .publisher(supervisor.publisher.clone())
+            .is_available(Arc::new(move || probe.load(Ordering::Acquire)))
+            .on_cancel(Arc::new(move |summary| {
+                let _ = cancel_tx.send(summary.event_id.clone());
+            }))
+            .maybe_pause_overdue_promotion(supervisor.pause_overdue_promotion.clone())
+            .build(),
+    );
+    let dispatcher = Arc::new(
+        BgCoordinatorDispatcher::builder()
             .db(supervisor.host.db.clone())
             .observer(supervisor.host.observer.clone())
             .generations(supervisor.host.paths.generations.clone())
             .sweep(sweep.clone())
             .design_docs(supervisor.design_docs.clone())
             .feature_flags(supervisor.feature_flags.clone())
-            .build();
-        let mut session: Option<Session> = None;
-        let mut consecutive_failures: u32 = 0;
-        let mut retry_at = Instant::now();
-        let mut last_active = Instant::now();
-        let mut started = false;
-        let mut demand = false;
-        let mut flag_generation = None;
-        let mut stop_retrying = false;
-        let mut cancelled_at: Option<Instant> = None;
-        sweep
-            .run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs())
-            .await;
-        let poll = supervisor.poll_interval;
-        // Timeout promotion runs independently even when an ACP setup stalls.
-        let timeout_task =
-            crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep.clone(), supervisor.sweep_interval);
-        loop {
-            let (_, background_generation) = supervisor.feature_flags.value_and_generation("background_coordinator");
-            let (fleet_review, fleet_generation) = supervisor
-                .feature_flags
-                .value_and_generation(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG);
-            let generation = (background_generation, fleet_generation);
-            if flag_generation != Some(generation)
-                && let Err(error) = supervisor.host.db.set_fleet_episode_review(fleet_review)
-            {
-                tracing::error!(?error, "failed to synchronize fleet review authority");
-            }
-            if !supervisor
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG)
-                && let Err(error) = supervisor.host.db.close_ci_fleet_episodes()
-            {
-                tracing::error!(?error, "failed to close disabled CI episodes");
-            }
-            if flag_generation != Some(generation) {
-                // A disable/enable toggle retries immediately, so corrected
-                // configuration takes effect after a permanent error.
-                retry_at = Instant::now();
-                stop_retrying = false;
-                if session.is_none() {
-                    started = false;
-                }
-                consecutive_failures = 0;
-            }
-            if !stop_retrying && Instant::now() >= retry_at {
-                let cancel_stalled = if let (Some(since), Some(live)) = (cancelled_at, &session) {
-                    if live.service.is_idle().await.unwrap_or(false) {
-                        cancelled_at = None;
-                        false
-                    } else {
-                        since.elapsed() >= poll
+            .build(),
+    );
+
+    let state = Arc::new(tokio::sync::Mutex::new(SupervisorState::builder().build()));
+    let supervisor = Arc::new(supervisor);
+    let poll = supervisor.poll_interval;
+    let wake = supervisor.wake.clone();
+    let scheduler_sweep = sweep.clone();
+    let sweep_interval = supervisor.sweep_interval;
+    // Fixture mode parks spawn_custom before make_loop, so the timeout sweep
+    // that production starts after Startup never registers. Register it
+    // independently here; production still starts it after Startup below.
+    if boss_engine_callback_loops::fixture_scheduling() {
+        let sweep = scheduler_sweep.clone();
+        boss_engine_callback_registry::with_registration_name("gatekeeper_timeout_sweep", || {
+            crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep, sweep_interval)
+        });
+    }
+    let mut scheduler = Some((stop, cancels));
+    let handle = callbacks::spawn_custom(
+        callbacks::Tokio,
+        callbacks::RegistrationSpec::new(
+            "background_coordinator_supervisor",
+            callbacks::CallbackKind::Sweep,
+            callbacks::Schedule::Adaptive {
+                initial_delay: Duration::ZERO,
+                cadence_poll_interval: poll,
+            },
+        ),
+        SupervisorInvocation::Poll,
+        move |request| {
+            let supervisor = supervisor.clone();
+            let sweep = sweep.clone();
+            let dispatcher = dispatcher.clone();
+            let available = available.clone();
+            let state = state.clone();
+            async move {
+                let mut guard = state.lock().await;
+                let state = &mut *guard;
+                match request {
+                    SupervisorInvocation::Startup => {
+                        sweep
+                            .run_startup_reconciliation(boss_engine_utils::epoch_time::now_epoch_secs())
+                            .await;
+                        return Duration::ZERO;
                     }
-                } else {
-                    false
-                };
-                let result = if cancel_stalled {
-                    Err(anyhow::anyhow!("background turn did not finish after cancellation"))
-                } else {
-                    supervisor
-                        .pass(
-                            &mut session,
-                            &mut started,
-                            &mut demand,
-                            &mut last_active,
-                            &mut cancelled_at,
-                            &dispatcher,
-                        )
-                        .await
-                };
-                match result {
-                    Ok(healthy) => {
-                        available.store(true, Ordering::Release);
-                        if let Err(error) = supervisor.host.db.set_bg_coordinator_available(true) {
-                            tracing::error!(?error, "background ingress availability update failed");
+                    SupervisorInvocation::Shutdown => {
+                        if let Some(session) = state.session.take() {
+                            session.service.shutdown().await;
                         }
-                        supervisor.host.observer.health(None);
-                        if healthy {
-                            consecutive_failures = 0;
-                        }
+                        return Duration::ZERO;
                     }
-                    Err(error) => {
-                        if let Some(live) = session.as_ref() {
-                            match supervisor.host.db.requeue_evaluating_gatekeeper_events_for_session(
-                                &live.record.spawn_token,
-                                "background coordinator session ended",
-                            ) {
-                                Ok(outcomes) => {
-                                    let promoted: Vec<_> = outcomes
-                                        .into_iter()
-                                        .filter_map(|outcome| match outcome {
-                                            GatekeeperSessionEndOutcome::Passthrough(summary) => Some(*summary),
-                                            GatekeeperSessionEndOutcome::Requeued { .. } => None,
-                                        })
-                                        .collect();
-                                    sweep.notify_promoted(&promoted).await;
+                    SupervisorInvocation::Cancel(event) => {
+                        if let Some(session) = &state.session {
+                            match dispatcher.cancel(session, &event).await {
+                                Ok(true) => {
+                                    state.cancelled_at.get_or_insert(Instant::now());
                                 }
-                                Err(requeue_error) => {
-                                    tracing::error!(
-                                        ?requeue_error,
-                                        "failed to requeue evaluating gatekeeper events after session end"
-                                    );
+                                Ok(false) => {}
+                                Err(error) => {
+                                    tracing::warn!(?error, "background timeout cancellation failed");
+                                    state.cancelled_at = Some(Instant::now() - poll);
                                 }
                             }
                         }
-                        // Preserve requeued evaluations during a session restart.
-                        // A failed replacement start still fails open immediately.
-                        if session.is_none() {
-                            available.store(false, Ordering::Release);
-                            let _ = supervisor.host.db.set_bg_coordinator_available(false);
-                        }
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        let message = format!("{error:#}");
-                        if is_permanent_start_error(&error) {
-                            stop_retrying = true;
-                            tracing::error!(
-                                attempt = consecutive_failures,
-                                error = %message,
-                                "background coordinator start failed permanently"
-                            );
-                            supervisor.host.observer.health(Some(unavailable_health_body(
-                                consecutive_failures,
-                                &message,
-                                None,
-                                true,
-                            )));
+                        return Duration::ZERO;
+                    }
+                    SupervisorInvocation::Poll => {}
+                }
+                let (_, background_generation) =
+                    supervisor.feature_flags.value_and_generation("background_coordinator");
+                let (fleet_review, fleet_generation) = supervisor
+                    .feature_flags
+                    .value_and_generation(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG);
+                let generation = (background_generation, fleet_generation);
+                if state.flag_generation != Some(generation)
+                    && let Err(error) = supervisor.host.db.set_fleet_episode_review(fleet_review)
+                {
+                    tracing::error!(?error, "failed to synchronize fleet review authority");
+                }
+                if !supervisor
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG)
+                    && let Err(error) = supervisor.host.db.close_ci_fleet_episodes()
+                {
+                    tracing::error!(?error, "failed to close disabled CI episodes");
+                }
+                if state.flag_generation != Some(generation) {
+                    // A disable/enable toggle retries immediately, so corrected
+                    // configuration takes effect after a permanent error.
+                    state.retry_at = Instant::now();
+                    state.stop_retrying = false;
+                    if state.session.is_none() {
+                        state.started = false;
+                    }
+                    state.consecutive_failures = 0;
+                }
+                if !state.stop_retrying && Instant::now() >= state.retry_at {
+                    let cancel_stalled = if let (Some(since), Some(live)) = (state.cancelled_at, &state.session) {
+                        if live.service.is_idle().await.unwrap_or(false) {
+                            state.cancelled_at = None;
+                            false
                         } else {
-                            let delay = supervisor.delay_after_failure(consecutive_failures);
-                            retry_at = Instant::now() + delay;
-                            tracing::warn!(
-                                attempt = consecutive_failures,
-                                error = %message,
-                                retry_in_secs = delay.as_secs(),
-                                "background coordinator start failed; retrying"
-                            );
-                            supervisor.host.observer.health(Some(unavailable_health_body(
-                                consecutive_failures,
-                                &message,
-                                Some(delay),
-                                false,
-                            )));
+                            since.elapsed() >= poll
                         }
-                        if let Err(retire) = supervisor.host.retire(session.take()).await {
-                            tracing::error!(?retire, "background coordinator teardown failed");
-                        }
-                        started = false;
-                        cancelled_at = None;
-                        if stop_retrying {
-                            available.store(false, Ordering::Release);
-                            let _ = supervisor.host.db.set_bg_coordinator_available(false);
-                        }
-                        sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
-                    }
-                }
-            }
-            flag_generation = Some(generation);
-            tokio::select! {
-                _ = stop.changed() => break,
-                _ = async {
-                    match &supervisor.wake {
-                        Some(notify) => notify.notified().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
-                Some(event) = cancels.recv() => {
-                    if let Some(session) = &session {
-                        match dispatcher.cancel(session, &event).await {
-                            Ok(true) => { cancelled_at.get_or_insert(Instant::now()); }
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(?error, "background timeout cancellation failed");
-                                cancelled_at = Some(Instant::now() - poll);
+                    } else {
+                        false
+                    };
+                    let result = if cancel_stalled {
+                        Err(anyhow::anyhow!("background turn did not finish after cancellation"))
+                    } else {
+                        supervisor
+                            .pass(
+                                &mut state.session,
+                                &mut state.started,
+                                &mut state.demand,
+                                &mut state.last_active,
+                                &mut state.cancelled_at,
+                                &dispatcher,
+                            )
+                            .await
+                    };
+                    match result {
+                        Ok(healthy) => {
+                            available.store(true, Ordering::Release);
+                            if let Err(error) = supervisor.host.db.set_bg_coordinator_available(true) {
+                                tracing::error!(?error, "background ingress availability update failed");
+                            }
+                            supervisor.host.observer.health(None);
+                            if healthy {
+                                state.consecutive_failures = 0;
                             }
                         }
+                        Err(error) => {
+                            if let Some(live) = state.session.as_ref() {
+                                match supervisor.host.db.requeue_evaluating_gatekeeper_events_for_session(
+                                    &live.record.spawn_token,
+                                    "background coordinator session ended",
+                                ) {
+                                    Ok(outcomes) => {
+                                        let promoted: Vec<_> = outcomes
+                                            .into_iter()
+                                            .filter_map(|outcome| match outcome {
+                                                GatekeeperSessionEndOutcome::Passthrough(summary) => Some(*summary),
+                                                GatekeeperSessionEndOutcome::Requeued { .. } => None,
+                                            })
+                                            .collect();
+                                        sweep.notify_promoted(&promoted).await;
+                                    }
+                                    Err(requeue_error) => {
+                                        tracing::error!(
+                                            ?requeue_error,
+                                            "failed to requeue evaluating gatekeeper events after session end"
+                                        );
+                                    }
+                                }
+                            }
+                            // Preserve requeued evaluations during a session restart.
+                            // A failed replacement start still fails open immediately.
+                            if state.session.is_none() {
+                                available.store(false, Ordering::Release);
+                                let _ = supervisor.host.db.set_bg_coordinator_available(false);
+                            }
+                            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                            let message = format!("{error:#}");
+                            if is_permanent_start_error(&error) {
+                                state.stop_retrying = true;
+                                tracing::error!(
+                                    attempt = state.consecutive_failures,
+                                    error = %message,
+                                    "background coordinator start failed permanently"
+                                );
+                                supervisor.host.observer.health(Some(unavailable_health_body(
+                                    state.consecutive_failures,
+                                    &message,
+                                    None,
+                                    true,
+                                )));
+                            } else {
+                                let delay = supervisor.delay_after_failure(state.consecutive_failures);
+                                state.retry_at = Instant::now() + delay;
+                                tracing::warn!(
+                                    attempt = state.consecutive_failures,
+                                    error = %message,
+                                    retry_in_secs = delay.as_secs(),
+                                    "background coordinator start failed; retrying"
+                                );
+                                supervisor.host.observer.health(Some(unavailable_health_body(
+                                    state.consecutive_failures,
+                                    &message,
+                                    Some(delay),
+                                    false,
+                                )));
+                            }
+                            if let Err(retire) = supervisor.host.retire(state.session.take()).await {
+                                tracing::error!(?retire, "background coordinator teardown failed");
+                            }
+                            state.started = false;
+                            state.cancelled_at = None;
+                            if state.stop_retrying {
+                                available.store(false, Ordering::Release);
+                                let _ = supervisor.host.db.set_bg_coordinator_available(false);
+                            }
+                            sweep.run_pass(boss_engine_utils::epoch_time::now_epoch_secs()).await;
+                        }
                     }
                 }
-                _ = tokio::time::sleep(if retry_at > Instant::now() { poll.min(retry_at.saturating_duration_since(Instant::now())) } else { poll }) => {}
+                state.flag_generation = Some(generation);
+
+                if state.retry_at > Instant::now() {
+                    poll.min(state.retry_at.saturating_duration_since(Instant::now()))
+                } else {
+                    poll
+                }
             }
-        }
-        timeout_task.abort();
-        let _ = timeout_task.await;
-        if let Some(session) = session {
-            session.service.shutdown().await;
-        }
-    });
+        },
+        move |callback| {
+            let (mut stop, mut cancels) = scheduler.take().expect("background supervisor runs once");
+            let sweep = scheduler_sweep.clone();
+            let wake = wake.clone();
+            async move {
+                callback.invoke(SupervisorInvocation::Startup).await;
+                let timeout_task = crate::gatekeeper_timeout_sweep::spawn_loop_with_interval(sweep, sweep_interval);
+                loop {
+                    let delay = callback.invoke(SupervisorInvocation::Poll).await;
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = async {
+                            match &wake {
+                                Some(notify) => notify.notified().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                        Some(event) = cancels.recv() => { callback.invoke(SupervisorInvocation::Cancel(event)).await; }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                timeout_task.abort();
+                let _ = timeout_task.await;
+                callback.invoke(SupervisorInvocation::Shutdown).await;
+            }
+        },
+    );
     (shutdown, handle)
 }
 
@@ -472,6 +559,131 @@ fn format_delay(delay: Duration) -> String {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    struct UnavailablePreflight;
+    #[async_trait::async_trait]
+    impl crate::coordinator_tmux::chat_backend::ChatPreflightProbe for UnavailablePreflight {
+        async fn check(
+            &self,
+            _: Option<&[String]>,
+        ) -> Result<crate::coordinator_tmux::chat_backend::ChatPreflightResult> {
+            Err(crate::coordinator_tmux::chat_backend::PreflightConfigurationError("fixture unavailable".into()).into())
+        }
+    }
+
+    struct NoSessionTmux;
+    #[async_trait::async_trait]
+    impl boss_tmux::CommandRunner for NoSessionTmux {
+        async fn run(
+            &self,
+            _: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _: Option<&std::path::Path>,
+        ) -> std::io::Result<boss_tmux::CommandOutput> {
+            assert_eq!(args[2], "show-environment");
+            Ok(boss_tmux::CommandOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "can't find session: boss-bg-coordinator".into(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct HealthObserver(std::sync::Mutex<Option<String>>);
+    impl crate::bg_coordinator::BgCoordinatorObserver for HealthObserver {
+        fn trust_root(&self, _: Option<libc::pid_t>) {}
+        fn bind(&self, _: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {}
+        fn unbind(&self, _: &str) {}
+        fn health(&self, failure: Option<String>) {
+            *self.0.lock().unwrap() = failure;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_supervisor_attributes_failure_recovery_without_starting_retry_timers() {
+        use crate::coordinator_tmux::chat_backend::ChatLaunchContext;
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+        let (dir, db) = crate::test_support::open_db_arc();
+        let observer = Arc::new(HealthObserver::default());
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.set("background_coordinator", true).unwrap();
+        let host = Host::builder()
+            .db(db.clone())
+            .tmux(
+                boss_tmux::Tmux::with_runner_and_socket(
+                    "/fake/tmux",
+                    Arc::new(NoSessionTmux),
+                    dir.path().join("tmux.sock"),
+                )
+                .unwrap(),
+            )
+            .paths(crate::bg_coordinator::environment::Paths::under(dir.path()))
+            .engine_socket(dir.path().join("engine.sock"))
+            .observer(observer.clone())
+            .feature_flags(flags.clone())
+            .chat(
+                ChatLaunchContext::builder()
+                    .preflight_override(Arc::new(UnavailablePreflight))
+                    .build(),
+            )
+            .build();
+        let registry = CallbackRegistry::for_fixtures();
+        let (_stop, task) = registry.sync_scope(|| {
+            spawn_bg_coordinator_supervisor(
+                Supervisor::builder()
+                    .host(host)
+                    .feature_flags(flags)
+                    .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+                    .design_docs(Arc::new(boss_engine_design_docs::DesignDocsService::new(
+                        dir.path().join("docs"),
+                    )))
+                    .build(),
+            )
+        });
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let start = Instant::now();
+        let timeout = registry
+            .find_by_name("gatekeeper_timeout_sweep")
+            .pop()
+            .expect("timeout sweep must register independently of the parked scheduler");
+        for registration in registry.registrations() {
+            driver.invoke(registration.id()).await.unwrap();
+            assert!(coverage.statement_count(registration.id()) > 0);
+        }
+        let product = crate::test_support::create_product(&db);
+        let chore = crate::test_support::create_active_chore(&db, &product, "Overdue");
+        let exec = crate::test_support::create_execution_started_now(&db, &chore);
+        db.enqueue_gatekeeper_live_signal(&exec, boss_protocol::GatekeeperTriggerKind::LiveBlocked, "{}")
+            .unwrap();
+        let overdue = boss_engine_utils::epoch_time::now_epoch_secs() - 10_000;
+        db.connect()
+            .unwrap()
+            .execute("UPDATE gatekeeper_events SET created_at = ?1", [overdue.to_string()])
+            .unwrap();
+        driver.invoke(timeout.id()).await.unwrap();
+        let events = db.list_gatekeeper_events_for_item(&chore).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.state == boss_protocol::GatekeeperEventState::Passthrough),
+            "timeout sweep must fail-open the overdue event: {events:?}"
+        );
+        assert!(coverage.statement_count(timeout.id()) > 0);
+        assert_eq!(Instant::now(), start);
+        assert!(
+            observer
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("fixture unavailable")
+        );
+        task.abort();
+    }
 
     #[test]
     fn start_retry_delay_doubles_then_caps_before_jitter() {

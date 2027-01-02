@@ -36,7 +36,7 @@ use boss_engine_runtime::config::RuntimeConfig;
 use boss_engine_runtime::cube_client::CommandCubeClient;
 use boss_engine_runtime::events_socket::{bind_events_socket, peer_pid};
 use boss_engine_runtime::external_tracker::WorkDbOrgStateSink;
-use boss_engine_runtime::external_tracker::auth_forwarder::run_auth_forwarder;
+use boss_engine_runtime::external_tracker::auth_forwarder::AuthForwarderState;
 use boss_engine_runtime::external_tracker::github_oauth::{
     DeviceFlow, GitHubAuthController, GitHubAuthState, KeychainTokenStore, probe_and_record_org_state,
 };

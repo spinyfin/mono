@@ -10,20 +10,27 @@ use super::short_propose_run::{ShortProposeRun, run_short_propose_agent};
 use super::*;
 
 pub(super) fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut discover = true;
-        loop {
-            interval.tick().await;
-            // Scan for pre-upgrade questions once; later passes only read queued rows.
-            if let Err(err) = prepare(&state, discover).await {
-                tracing::warn!(%err, "finding decision preparation failed; retrying next pass");
-            } else {
-                discover = false;
+    use boss_engine_callback_loops as callbacks;
+    let discover = Arc::new(tokio::sync::Mutex::new(true));
+    callbacks::spawn_fixed(
+        callbacks::Tokio,
+        callbacks::Callback::named("finding_decision"),
+        callbacks::FixedTimer::ticks(Duration::from_secs(5))
+            .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
+            let state = state.clone();
+            let discover = discover.clone();
+            async move {
+                let mut discover = discover.lock().await;
+                if let Err(err) = prepare(&state, *discover).await {
+                    tracing::warn!(%err, "finding decision preparation failed; retrying next pass");
+                } else {
+                    *discover = false;
+                }
+                callbacks::CallbackOutcome::completed()
             }
-        }
-    })
+        },
+    )
 }
 
 pub(super) async fn prepare(state: &Arc<ServerState>, discover: bool) -> anyhow::Result<()> {

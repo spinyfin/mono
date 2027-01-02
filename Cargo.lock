@@ -1140,6 +1140,7 @@ dependencies = [
  "boss-engine-app-test-support",
  "boss-engine-attachments",
  "boss-engine-board-gesture",
+ "boss-engine-callback-loops",
  "boss-engine-callback-registry",
  "boss-engine-capture",
  "boss-engine-comment-classifier",
@@ -1432,6 +1433,7 @@ dependencies = [
  "boss-command-runner",
  "boss-completion-fixture-recipes",
  "boss-dispatch-events",
+ "boss-engine-callback-loops",
  "boss-engine-driver",
  "boss-engine-effort",
  "boss-engine-gh-invocation",
@@ -1579,6 +1581,7 @@ dependencies = [
  "bon",
  "boss-conflict-diagnosis",
  "boss-dispatch-events",
+ "boss-engine-callback-loops",
  "boss-engine-effort",
  "boss-engine-recovery",
  "boss-engine-storage-values",
@@ -1854,6 +1857,8 @@ dependencies = [
  "bon",
  "boss-backoff",
  "boss-ci-log-reader",
+ "boss-engine-callback-loops",
+ "boss-engine-callback-registry",
  "boss-engine-gh-invocation",
  "boss-engine-recovery",
  "boss-engine-storage-values",
@@ -1888,6 +1893,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-feature-flags",
  "boss-gh-telemetry",
  "boss-github",
  "boss-task-scope",
@@ -3525,6 +3531,7 @@ dependencies = [
 name = "boss-timer-wheel"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-callback-loops",
  "boss-event-bus",
  "boss-task-scope",
  "tokio",
