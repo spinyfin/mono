@@ -189,8 +189,7 @@ pub(crate) const RUNG_SMALL_RESOLUTION_AGENT: i64 = 2;
 /// the conflict is treated as large/architectural (design's rung-3 decline
 /// condition) and climbs straight to the full worker. Conservative default
 /// (single-file only) pending the open design question ("should rung 2 be
-/// capped to single-file semantic conflicts in v1?",
-/// `merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.attentions.json`)
+/// capped to single-file semantic conflicts in v1?")
 /// — easy to raise once the small-agent profile has telemetry behind it.
 pub(crate) const RUNG2_MAX_RESIDUAL_FILES: usize = 1;
 /// Result of running the mechanical rungs against a fresh conflict attempt.
