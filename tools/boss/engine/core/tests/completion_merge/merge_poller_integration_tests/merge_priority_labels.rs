@@ -94,7 +94,7 @@ async fn hanging_label_call_does_not_block_merge_work_and_can_be_retried() {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE merge_priority_labels SET last_attempt_at = 0 WHERE pr_url = ?1",
+            "UPDATE pr_priority_labels SET last_attempt_at = 0 WHERE pr_url = ?1 AND label = 'merge-requested'",
             [label_pr],
         )
         .unwrap();
