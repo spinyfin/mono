@@ -16,14 +16,15 @@ use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassR
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
 use boss_feature_flags::{FeatureFlagsStore, experiment_list_entry};
 use boss_protocol::{
-    BedrockMaxWorkersSetting, BranchNaming, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt,
-    CoordinatorAccess, CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DispatchFocusAction, DispatchFocusState,
-    DispatchFocusTarget, DispatchFocusTargetKind, DispatchPauseScope, DispatcherStatsReport, DriverEffectiveRouting,
-    DriverTrafficLevelsStatus, DriverTrafficSplit, EngineHealthReport, ExecutionExperiments, ExecutionKind,
-    ExecutionStatus, ExperimentApplication, FeatureFlagSnapshot, FrontendEvent, FrontendRequest,
-    FrontendRequestEnvelope, HostedPaneState, HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload,
-    LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug,
-    LiveWorkerState, MergeClickHistoryReport, MetricLiveEntry, ProbeDeliveryState, ProbeResumeEvidence, ReviewDrivers,
+    BedrockBudgetState, BedrockMaxWorkersSetting, BedrockMonthlyBudgetStatus, BranchNaming, CiJobFailureClassification,
+    CiJobLogExcerpt, CiJobRetryReceipt, CoordinatorAccess, CoordinatorConfigStatus, CoordinatorsConfigSnapshot,
+    DispatchFocusAction, DispatchFocusState, DispatchFocusTarget, DispatchFocusTargetKind, DispatchPauseScope,
+    DispatcherStatsReport, DriverEffectiveRouting, DriverTrafficLevelsStatus, DriverTrafficSplit, EngineHealthReport,
+    ExecutionExperiments, ExecutionKind, ExecutionStatus, ExperimentApplication, FeatureFlagSnapshot, FrontendEvent,
+    FrontendRequest, FrontendRequestEnvelope, HostedPaneState, HostedPaneStatus, LaunchExperimentDirective,
+    LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary, LiveStatusDebugReport,
+    LiveStatusSlotDebug, LiveWorkerState, MergeClickHistoryReport, MetricLiveEntry, OpenRouterBudgetState,
+    OpenRouterMaxWorkersSetting, OpenRouterWeeklyBudgetStatus, ProbeDeliveryState, ProbeResumeEvidence, ReviewDrivers,
     SelectedProductState, StuckReport, Task, TaskKind, TaskRuntime, TaskStatus, TmuxAdoptionState, TmuxWorkerStatus,
     WorkExecution, WorkItem, WorkRun, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
@@ -344,6 +345,9 @@ pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEve
 struct TrafficFixture {
     split: DriverTrafficSplit,
     max_workers: u32,
+    openrouter_max_workers: u32,
+    openrouter_budget_usd: u32,
+    bedrock_budget_usd: u32,
 }
 
 #[derive(Clone)]
@@ -376,6 +380,28 @@ fn traffic_result(traffic: &TrafficFixture) -> FrontendEvent {
                 upper_bound: 8,
                 cap_enabled: true,
             }),
+            openrouter_max_workers: Some(OpenRouterMaxWorkersSetting {
+                max_workers: traffic.openrouter_max_workers,
+                upper_bound: 8,
+            }),
+            openrouter_budget: Some(
+                OpenRouterWeeklyBudgetStatus::builder()
+                    .week_key("2026-W52")
+                    .limit_usd(traffic.openrouter_budget_usd)
+                    .state(OpenRouterBudgetState::Ok)
+                    .held(false)
+                    .resets_at_epoch_s(1_800_000_000)
+                    .build(),
+            ),
+            bedrock_budget: Some(
+                BedrockMonthlyBudgetStatus::builder()
+                    .month_key("2026-12")
+                    .limit_usd(traffic.bedrock_budget_usd)
+                    .state(BedrockBudgetState::Ok)
+                    .held(false)
+                    .resets_at_epoch_s(1_800_000_000)
+                    .build(),
+            ),
             ..DriverEffectiveRouting::default()
         },
         levels: DriverTrafficLevelsStatus::default(),
@@ -446,6 +472,18 @@ fn handle_moved_request(
         FrontendRequest::SetDriverPacingOverride { .. } => traffic_result(&fixture.traffic.lock().unwrap()),
         FrontendRequest::SetBedrockMaxWorkers { max_workers } => {
             fixture.traffic.lock().unwrap().max_workers = max_workers;
+            traffic_result(&fixture.traffic.lock().unwrap())
+        }
+        FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd } => {
+            fixture.traffic.lock().unwrap().openrouter_budget_usd = limit_usd;
+            traffic_result(&fixture.traffic.lock().unwrap())
+        }
+        FrontendRequest::SetBedrockMonthlyBudget { limit_usd } => {
+            fixture.traffic.lock().unwrap().bedrock_budget_usd = limit_usd;
+            traffic_result(&fixture.traffic.lock().unwrap())
+        }
+        FrontendRequest::SetOpenRouterMaxWorkers { max_workers } => {
+            fixture.traffic.lock().unwrap().openrouter_max_workers = max_workers;
             traffic_result(&fixture.traffic.lock().unwrap())
         }
         FrontendRequest::TriggerPrReview { pr_number, .. } => match pr_number {
@@ -880,6 +918,9 @@ impl Engine {
                     ..DriverTrafficSplit::default()
                 },
                 max_workers: 2,
+                openrouter_max_workers: 3,
+                openrouter_budget_usd: 25,
+                bedrock_budget_usd: 100,
             })),
             review_drivers: Arc::new(Mutex::new(ReviewDrivers::default())),
         };

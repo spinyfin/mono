@@ -510,4 +510,31 @@ impl SettingsService for SettingsServiceImpl {
             .await
             .map_err(|error| *error)
     }
+
+    async fn set_open_router_weekly_budget(
+        &self,
+        request: Request<proto::SetOpenRouterWeeklyBudgetRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_open_router_weekly_budget(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_bedrock_monthly_budget(
+        &self,
+        request: Request<proto::SetBedrockMonthlyBudgetRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_bedrock_monthly_budget(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_open_router_max_workers(
+        &self,
+        request: Request<proto::SetOpenRouterMaxWorkersRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_open_router_max_workers(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
 }

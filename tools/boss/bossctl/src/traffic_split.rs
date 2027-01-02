@@ -252,11 +252,20 @@ fn openrouter_budget_json(budget: &OpenRouterWeeklyBudgetStatus) -> Result<serde
 
 pub(crate) async fn run_openrouter_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     let (view, audited) = match set {
-        Some(limit_usd) => (
-            request(socket_path, rpc::SetOpenRouterWeeklyBudget { limit_usd }).await?,
-            true,
-        ),
-        None => (read(socket_path).await?, false),
+        Some(limit_usd) => {
+            let view = match try_set_openrouter_budget_api(socket_path, limit_usd).await? {
+                Some(view) => view,
+                None => request(socket_path, rpc::SetOpenRouterWeeklyBudget { limit_usd }).await?,
+            };
+            (view, true)
+        }
+        None => {
+            let view = match try_get_api(socket_path).await? {
+                Some(view) => view,
+                None => read(socket_path).await?,
+            };
+            (view, false)
+        }
     };
     let Some(budget) = &view.routing.openrouter_budget else {
         bail!("engine did not report openrouter_budget status");
@@ -318,11 +327,20 @@ fn bedrock_budget_json(budget: &BedrockMonthlyBudgetStatus) -> Result<serde_json
 
 pub(crate) async fn run_bedrock_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     let (view, audited) = match set {
-        Some(limit_usd) => (
-            request(socket_path, rpc::SetBedrockMonthlyBudget { limit_usd }).await?,
-            true,
-        ),
-        None => (read(socket_path).await?, false),
+        Some(limit_usd) => {
+            let view = match try_set_bedrock_budget_api(socket_path, limit_usd).await? {
+                Some(view) => view,
+                None => request(socket_path, rpc::SetBedrockMonthlyBudget { limit_usd }).await?,
+            };
+            (view, true)
+        }
+        None => {
+            let view = match try_get_api(socket_path).await? {
+                Some(view) => view,
+                None => read(socket_path).await?,
+            };
+            (view, false)
+        }
     };
     let Some(budget) = &view.routing.bedrock_budget else {
         bail!("engine did not report bedrock_budget status");
@@ -633,6 +651,8 @@ const GET_PATH: &str = "/boss.client.v1.SettingsService/GetDriverTraffic";
 const SET_LEVEL_PATH: &str = "/boss.client.v1.SettingsService/SetDriverTrafficLevel";
 const SET_SPLIT_PATH: &str = "/boss.client.v1.SettingsService/SetDriverTrafficSplit";
 const SET_PACING_PATH: &str = "/boss.client.v1.SettingsService/SetDriverPacingOverride";
+const SET_OPENROUTER_BUDGET_PATH: &str = "/boss.client.v1.SettingsService/SetOpenRouterWeeklyBudget";
+const SET_BEDROCK_BUDGET_PATH: &str = "/boss.client.v1.SettingsService/SetBedrockMonthlyBudget";
 
 fn view_from_proto(response: proto::DriverTrafficResponse) -> Result<TrafficSplitView> {
     let (split, routing, levels) = driver_traffic_response_from_proto(response)?;
@@ -710,6 +730,41 @@ async fn try_set_pacing_api(
             let mut client = client.clone();
             let body = body.clone();
             async move { client.set_driver_pacing_override(api_request(body)).await }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
+async fn try_set_openrouter_budget_api(
+    socket_path: &Option<String>,
+    limit_usd: u32,
+) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let response = api
+        .try_operator_call(SET_OPENROUTER_BUDGET_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .set_open_router_weekly_budget(api_request(proto::SetOpenRouterWeeklyBudgetRequest { limit_usd }))
+                    .await
+            }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
+async fn try_set_bedrock_budget_api(socket_path: &Option<String>, limit_usd: u32) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let response = api
+        .try_operator_call(SET_BEDROCK_BUDGET_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .set_bedrock_monthly_budget(api_request(proto::SetBedrockMonthlyBudgetRequest { limit_usd }))
+                    .await
+            }
         })
         .await?;
     response.map(|reply| view_from_proto(reply.into_inner())).transpose()

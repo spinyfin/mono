@@ -397,6 +397,27 @@ mod tests {
         ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
             Err(Status::unimplemented("not used"))
         }
+
+        async fn set_open_router_weekly_budget(
+            &self,
+            _request: Request<proto::SetOpenRouterWeeklyBudgetRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_bedrock_monthly_budget(
+            &self,
+            _request: Request<proto::SetBedrockMonthlyBudgetRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_open_router_max_workers(
+            &self,
+            _request: Request<proto::SetOpenRouterMaxWorkersRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
     }
 
     #[tokio::test(start_paused = true)]

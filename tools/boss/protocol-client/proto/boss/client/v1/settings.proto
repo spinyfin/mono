@@ -86,6 +86,15 @@ service SettingsService {
   rpc SetBedrockMaxWorkers(SetBedrockMaxWorkersRequest) returns (DriverTrafficResponse) {
     option idempotency_level = IDEMPOTENT;
   }
+  rpc SetOpenRouterWeeklyBudget(SetOpenRouterWeeklyBudgetRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetBedrockMonthlyBudget(SetBedrockMonthlyBudgetRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetOpenRouterMaxWorkers(SetOpenRouterMaxWorkersRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 message Host {
@@ -844,5 +853,14 @@ message SetDriverPacingOverrideRequest {
   DriverPacingOverride override_mode = 2;
 }
 message SetBedrockMaxWorkersRequest {
+  uint32 max_workers = 1;
+}
+message SetOpenRouterWeeklyBudgetRequest {
+  uint32 limit_usd = 1;
+}
+message SetBedrockMonthlyBudgetRequest {
+  uint32 limit_usd = 1;
+}
+message SetOpenRouterMaxWorkersRequest {
   uint32 max_workers = 1;
 }
