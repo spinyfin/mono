@@ -428,16 +428,27 @@ struct GatekeeperEventDetail: Identifiable, Equatable, Hashable, Sendable {
     }
 
     /// Deduplicated substantive action chips in chronological order.
-    var headlineActionChips: [GatekeeperActionKind] {
-        var seen: Set<GatekeeperActionKind> = []
-        var result: [GatekeeperActionKind] = []
+    var headlineActionChips: [GatekeeperHeadlineChip] {
+        var seen: Set<GatekeeperHeadlineChip> = []
+        var result: [GatekeeperHeadlineChip] = []
         for action in actions where action.actionKind.isHeadlineChip {
-            if seen.insert(action.actionKind).inserted {
-                result.append(action.actionKind)
+            let chip = GatekeeperHeadlineChip(
+                kind: action.actionKind,
+                label: GatekeeperActionDetailPresentation.parse(action: action).chipLabel
+            )
+            if seen.insert(chip).inserted {
+                result.append(chip)
             }
         }
         return result
     }
+}
+
+/// One collapsed-row chip. The label can differ between actions of one kind
+/// (a priority-only update is not an effort update).
+struct GatekeeperHeadlineChip: Hashable, Sendable {
+    let kind: GatekeeperActionKind
+    let label: String
 }
 
 /// Full reply payload for `GetGatekeeperDigest`.

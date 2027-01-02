@@ -402,7 +402,7 @@ struct GatekeeperDigestEventCard: View {
 
             HStack(alignment: .center, spacing: 8) {
                 if !detail.headlineActionChips.isEmpty {
-                    GatekeeperActionChipsWrap(kinds: detail.headlineActionChips)
+                    GatekeeperActionChipsWrap(chips: detail.headlineActionChips)
                 }
                 Spacer(minLength: 8)
                 FullRowDisclosureHeader(isExpanded: Binding(get: { isExpanded }, set: { _ in onToggleExpand() })) {
@@ -560,7 +560,7 @@ struct GatekeeperBeforeAfterInspector: View {
                         let parsed = GatekeeperActionDetailPresentation.parse(action: action)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                GatekeeperActionChip(kind: action.actionKind)
+                                GatekeeperActionChip(kind: action.actionKind, label: parsed.chipLabel)
                                 if parsed.dependencyEdge == nil && !action.targetID.isEmpty && action.targetID != detail.event.workItemID {
                                     Button {
                                         onRevealWorkItem(action.targetID)

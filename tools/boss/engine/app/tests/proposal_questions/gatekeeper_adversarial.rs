@@ -1798,6 +1798,39 @@ async fn background_creation_and_update_accept_only_high_priority() {
     assert_eq!(priority, "critical");
     assert_eq!(critical_set_by.as_deref(), Some("human"));
 
+    // Raising a chain root may not cascade over an owner-confirmed critical revision.
+    let (state, _dir, item) = fixture();
+    let revision = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Critical revision");
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, priority = 'critical', critical_set_by = 'human' WHERE id = ?1",
+            params![revision.id, item.id],
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        json!({"type": "update_work_item", "id": item.id, "patch": {"priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    assert_eq!(priority_of(&state, &item.id), "medium");
+    let (priority, critical_set_by): (String, Option<String>) = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT priority, critical_set_by FROM tasks WHERE id = ?1",
+            [&revision.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(priority, "critical");
+    assert_eq!(critical_set_by.as_deref(), Some("human"));
+
     // With the switch off, today's blanket refusal is restored.
     let (state, _dir, item) = fixture();
     state.work_db.set_metadata(key, "false").unwrap();

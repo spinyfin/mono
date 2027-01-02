@@ -141,11 +141,22 @@ impl WorkDb {
                         if value.is_null() || (field == "force_shrink" && value == false) {
                             continue;
                         }
-                        if field == "priority" && crate::critical_priority::is_critical(&task.priority) {
-                            return Err(refuse(
-                                Refusal::Scope,
-                                "Background updates cannot change the priority of a critical item.",
-                            ));
+                        if field == "priority" {
+                            if crate::critical_priority::is_critical(&task.priority) {
+                                return Err(refuse(
+                                    Refusal::Scope,
+                                    "Background updates cannot change the priority of a critical item.",
+                                ));
+                            }
+                            // A chain root's priority cascades onto its open revisions.
+                            if task.kind != TaskKind::Revision
+                                && crate::chain_helpers::has_open_critical_revision(tx, &id)?
+                            {
+                                return Err(refuse(
+                                    Refusal::Scope,
+                                    "Background updates cannot change the priority of an item with a critical open revision.",
+                                ));
+                            }
                         }
                         let allowed_field =
                             matches!(

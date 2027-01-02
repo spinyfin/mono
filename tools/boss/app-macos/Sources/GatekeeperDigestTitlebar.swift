@@ -293,7 +293,7 @@ private struct GatekeeperPopoverRow: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !detail.headlineActionChips.isEmpty {
-                GatekeeperActionChipsWrap(kinds: detail.headlineActionChips)
+                GatekeeperActionChipsWrap(chips: detail.headlineActionChips)
             }
         }
         .padding(.horizontal, 12)
@@ -434,9 +434,10 @@ struct GatekeeperDispositionBadge: View {
 
 struct GatekeeperActionChip: View {
     let kind: GatekeeperActionKind
+    let label: String
 
     var body: some View {
-        Label(kind.chipLabel, systemImage: kind.systemImage)
+        Label(label, systemImage: kind.systemImage)
             .font(.caption2.weight(.medium))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
@@ -447,13 +448,13 @@ struct GatekeeperActionChip: View {
 }
 
 struct GatekeeperActionChipsWrap: View {
-    let kinds: [GatekeeperActionKind]
+    let chips: [GatekeeperHeadlineChip]
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
-                ForEach(kinds, id: \.rawValue) { kind in
-                    GatekeeperActionChip(kind: kind)
+                ForEach(chips, id: \.self) { chip in
+                    GatekeeperActionChip(kind: chip.kind, label: chip.label)
                 }
             }
         }
