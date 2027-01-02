@@ -157,8 +157,23 @@ fn command_basename(command: &str) -> &str {
 }
 
 fn is_agent_cli(command: &str) -> bool {
+    let name = command_basename(command).to_ascii_lowercase();
+    agent_cli_names().iter().any(|agent| {
+        name == *agent
+            || name
+                .strip_prefix(agent)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .and_then(|version| version.as_bytes().first())
+                .is_some_and(u8::is_ascii_digit)
+    })
+}
+
+fn is_bare_version(command: &str) -> bool {
     let name = command_basename(command);
-    agent_cli_names().contains(&name.to_ascii_lowercase())
+    name.contains('.')
+        && name
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_script_runtime(command: &str) -> bool {
@@ -199,7 +214,10 @@ pub(super) fn has_positive_human_cli_evidence_in(peer_pid: Option<libc::pid_t>, 
         let Ok(snapshot) = table.inspect(current) else {
             return false;
         };
-        if is_agent_cli(&snapshot.command) || is_script_runtime(&snapshot.command) {
+        // Resolved native binaries may have version/platform suffixes, truncated
+        // in the OS short name. A bare version reveals no executable identity.
+        if is_agent_cli(&snapshot.command) || is_script_runtime(&snapshot.command) || is_bare_version(&snapshot.command)
+        {
             return false;
         }
         if is_human_terminal_root(current, &snapshot) {
@@ -467,6 +485,43 @@ mod tests {
             ],
         );
         assert!(!has_positive_human_cli_evidence_in(Some(210), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_versioned_grok_is_not_human() {
+        let ancestry = table(
+            &[210],
+            &[
+                (210, Some(211), "boss"),
+                (211, Some(212), "zsh"),
+                (212, Some(1), "grok-1.0.112-mac"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(210), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_bare_version_is_not_human() {
+        let ancestry = table(
+            &[210],
+            &[
+                (210, Some(211), "boss"),
+                (211, Some(212), "zsh"),
+                (212, Some(1), "2.1.358"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(210), &ancestry));
+    }
+
+    #[test]
+    fn agent_version_suffix_requires_dash_and_digit() {
+        assert!(is_agent_cli("/downloads/GROK-1.0.112-macos-aarch64"));
+        assert!(is_agent_cli("kiro-cli-1"));
+        for command in ["grok-helper", "grok-", "grok2", "grokish-1", "2.1.358"] {
+            assert!(!is_agent_cli(command), "{command}");
+        }
     }
 
     #[test]
