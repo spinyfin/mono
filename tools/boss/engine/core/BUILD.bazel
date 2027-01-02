@@ -1551,6 +1551,36 @@ rust_test(
     ),
 )
 
+# Post-reboot coordinator recovery: a committed coordinator record survives
+# while /tmp (and therefore the private tmux socket) does not. The test boots
+# the real engine against a real, never-started tmux socket and asserts that
+# the supervisor recreates the coordinator session. macOS-only because the
+# hermetic tmux binary is built from source for macOS; it runs in the macOS
+# CI selection rather than the Linux host-tmux-dependent manual drills.
+rust_test(
+    name = "coordinator_reboot_recovery_integration_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/coordinator_reboot_recovery_integration.rs"],
+    data = ["//third_party/tmux"],
+    edition = "2024",
+    env = {
+        "HOME": "/tmp",
+        "TEST_TMUX_BIN": "$(rootpath //third_party/tmux)",
+    },
+    target_compatible_with = ["@platforms//os:osx"],
+    deps = [
+        ":engine_lib",
+        ":test_cube_isolation",
+        ":tmux_fixture",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 rust_test(
     name = "background_work_rpc_test",
     size = "small",
