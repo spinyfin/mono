@@ -1,0 +1,52 @@
+load("@build_bazel_rules_apple//apple:macos.bzl", "macos_command_line_application")
+load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(
+    default_visibility = ["//visibility:private"],
+    features = ["swift.treat_warnings_as_errors"],
+)
+
+sh_binary(
+    name = "runbook_prototype",
+    srcs = ["runbook_prototype.sh"],
+    data = [":runbook_prototype_bin"],
+)
+
+macos_command_line_application(
+    name = "runbook_prototype_bin",
+    minimum_os_version = "15.0",
+    deps = [":prototype_lib"],
+)
+
+swift_library(
+    name = "prototype_lib",
+    srcs = glob(["*.swift"]),
+    copts = [
+        "-swift-version",
+        "6",
+        "-strict-concurrency=complete",
+    ],
+    module_name = "RunbookPrototype",
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        "//lib/swift/friendly-date",
+        "//tools/boss/app-macos/Sources/CrashWatchdog",
+        "//tools/boss/app-macos/Sources/ProcessExitGuard",
+        "@ghostty_kit//:GhosttyKit",
+    ],
+)
+
+sh_test(
+    name = "prototype_test",
+    size = "small",
+    srcs = ["prototype_test.sh"],
+    args = ["$(rootpath :runbook_prototype)"],
+    data = [
+        ":runbook_prototype",
+        # Verification drives the terminal's shell hook under a real zsh.
+        "@worker_zsh//:zsh",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+)

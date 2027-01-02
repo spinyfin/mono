@@ -11,6 +11,7 @@ objc_library(
     module_name = "ProcessExitGuard",
     visibility = [
         "//tools/boss/app-macos:__pkg__",
+        "//tools/boss/app-macos/RunbookPrototype:__pkg__",
         "//tools/boss/app-macos/Tests/ProcessExitGuard:__pkg__",
     ],
 )

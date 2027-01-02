@@ -19,6 +19,7 @@ apple_static_xcframework_import(
     sdk_dylibs = ["c++"],
     visibility = [
         "@@//tools/boss/app-macos:__pkg__",
+        "@@//tools/boss/app-macos/RunbookPrototype:__pkg__",
         "@@//tools/boss/app-macos/Tests/ProcessExitGuard:__pkg__",
     ],
 )
