@@ -208,7 +208,7 @@ struct FixtureBoardTransport: BoardTransport {
             cards = Array(Self.questionCards(productID: productID).prefix(4))
         case .reviewEmpty:
             cards = []
-        case .reviewReadyOnly, .reviewNoCapability:
+        case .tabsInProgress, .reviewReadyOnly, .reviewNoCapability:
             break
         case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
@@ -737,11 +737,13 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Tighten iOS work list cards so more items fit on screen",
                 section: .working,
                 sortKey: "1-0001",
-                reason: "Implementing",
+                reason: "Revising",
                 prNumber: 1471,
                 ciStatus: "running",
+                mergeReadiness: "Merge: repairing checks",
+                mergeTone: "progress",
                 activities: [
-                    makeActivity("exec-fixture-1", workItemID: "task-ios-board", label: "Implementing", minutesAgo: 12)
+                    makeActivity("exec-fixture-1", workItemID: "task-ios-board", label: "Revising", minutesAgo: 12)
                 ]
             ),
             makeCard(
@@ -750,13 +752,13 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Match Ready to Merge sort order",
                 section: .working,
                 sortKey: "1-0002",
-                reason: "Reviewing",
+                reason: "Resolving conflicts",
                 prNumber: 1469,
-                ciStatus: "passing",
-                mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good",
+                ciStatus: "failing",
+                mergeReadiness: "Merge: conflicts",
+                mergeTone: "attention",
                 activities: [
-                    makeActivity("exec-fixture-2", workItemID: "task-nav-order", label: "Reviewing", minutesAgo: 4)
+                    makeActivity("exec-fixture-2", workItemID: "task-nav-order", label: "Resolving conflicts", minutesAgo: 4)
                 ]
             ),
             makeCard(
@@ -765,21 +767,16 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Fix snapshot test timeout on CI",
                 section: .working,
                 sortKey: "1-0003",
-                reason: "Fixing CI",
+                reason: "Testing",
                 prNumber: 1464,
-                ciStatus: "failing",
-                mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good",
-                activities: [
-                    makeActivity("exec-fixture-3", workItemID: "task-ci-flake", label: "Fixing CI", minutesAgo: 27)
-                ]
+                ciStatus: "passing"
             ),
             makeCard(
                 id: "task-rebase-conflicts",
                 shortID: 1602,
                 title: "Resolve lockfile conflicts after updating gRPC Swift dependencies",
                 section: .working,
-                sortKey: "1-0000",
+                sortKey: "1-0004",
                 reason: "Rebasing onto the updated base branch after dependency changes",
                 prNumber: 1461,
                 ciStatus: "passing",
@@ -1041,6 +1038,7 @@ struct FixtureBoardTransport: BoardTransport {
         var detailsGuide = ready.first { $0.rootID == Self.readyGuideRootID }!
         detailsGuide.rootID = Self.detailsGuideRootID
         detailsGuide.section = .working
+        detailsGuide.sortKey = "1-0009"
         detailsGuide.merge.state = .droppedOut
         detailsGuide.merge.detail = "The previous merge request ended; ready to retry."
         return working + ready + [detailsGuide]
