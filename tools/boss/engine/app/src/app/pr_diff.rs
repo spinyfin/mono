@@ -2,8 +2,7 @@
 //! GitHub backed by [`boss_engine_pr_diff::PrDiffService`].
 //!
 //! Awaits its correlated response inline so read-admission permits cover the
-//! full fetch. Respects the default-on `pr_diff_rpc` kill switch before
-//! touching the service or GitHub.
+//! full fetch.
 
 use super::*;
 
@@ -15,21 +14,6 @@ pub(super) async fn handle_get_pr_diff(ctx: Dispatch, req: rpc::GetPrDiff) {
         ..
     } = ctx;
     let rpc::GetPrDiff { pr_url, refresh } = req;
-
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PR_DIFF_RPC_FLAG)
-    {
-        send_work_error(
-            &sink,
-            &request_id,
-            format!(
-                "PR diff fetching is disabled (`{}` feature flag is off)",
-                boss_feature_flags::PR_DIFF_RPC_FLAG
-            ),
-        );
-        return;
-    }
 
     match boss_gh_telemetry::scope(
         boss_gh_telemetry::callers::REQUEST_HANDLER,
@@ -152,11 +136,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handler_returns_correlated_diff_and_respects_feature_flag_kill_switch() {
+    async fn handler_returns_correlated_diff() {
         let source = FakePrDiffSource::new();
         let (state, _dir) = test_server_state(source.clone());
 
-        // Default-on flag serves the diff and correlates request_id.
         let sink = make_sink();
         handle_get_pr_diff(
             make_ctx(&state, &sink, "req-1"),
@@ -180,32 +163,6 @@ mod tests {
             other => panic!("expected PrDiffResult, got {other:?}"),
         }
         assert_eq!(source.files_calls.load(Ordering::SeqCst), 1);
-
-        // Disable the feature flag -> correlated WorkError and zero additional GitHub calls.
-        state
-            .feature_flags
-            .set(boss_feature_flags::PR_DIFF_RPC_FLAG, false)
-            .unwrap();
-        let sink_off = make_sink();
-        handle_get_pr_diff(
-            make_ctx(&state, &sink_off, "req-2"),
-            rpc::GetPrDiff {
-                pr_url: PR_URL.to_owned(),
-                refresh: true,
-            },
-        )
-        .await;
-        let events_off = drain(&sink_off).await;
-        assert_eq!(events_off.len(), 1);
-        assert_eq!(events_off[0].request_id.as_deref(), Some("req-2"));
-        match &events_off[0].payload {
-            FrontendEvent::WorkError { message } => {
-                assert!(message.contains(boss_feature_flags::PR_DIFF_RPC_FLAG), "got: {message}");
-            }
-            other => panic!("expected correlated WorkError, got {other:?}"),
-        }
-        assert_eq!(source.files_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(source.metadata_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -86,8 +86,6 @@ enum BossMergeRecoveryCapture {
 
     private static func applyIntentFixture(model: ChatViewModel, task: WorkTask, state: String) -> WorkTask {
         model.engine.onEvent = nil
-        model.featureFlags = [FeatureFlag(name: ChatViewModel.mergeReconciliationFlagName, description: "",
-            category: "merge", defaultEnabled: true, enabled: state.hasSuffix("after"), capabilityPresent: nil)]
         model.engine.simulateConnectedForTesting = true
         model.mergeWhenReady(for: task)
         model.mergeWhenReady(for: task)

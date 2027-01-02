@@ -17,8 +17,7 @@ enum PRDiffComponentScene {
                  "wrap-docstring", "wrap-raw-string", "wrap-shell"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
-            if context.arguments.contains("--legacy")
-                || ["empty", "error", "loading"].contains(context.state ?? "files") {
+            if ["empty", "error", "loading"].contains(context.state ?? "files") {
                 return
             }
             let deadline = Date().addingTimeInterval(8)
@@ -57,14 +56,7 @@ enum PRDiffComponentScene {
         },
         makeView: { context in
             let model = ComponentCaptureContext.makeDisconnectedModel()
-            let native = !context.arguments.contains("--legacy")
             model.featureFlags = [
-                FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
-                            defaultEnabled: true, enabled: native, capabilityPresent: nil),
-                FeatureFlag(name: "native_diff_moves", description: "", category: "app",
-                            defaultEnabled: true,
-                            enabled: native && !context.arguments.contains("--no-moves"),
-                            capabilityPresent: nil),
                 FeatureFlag(name: "native_diff_proto_highlighting", description: "", category: "app",
                             defaultEnabled: true,
                             enabled: !context.arguments.contains("--no-proto-highlighting"),
@@ -297,15 +289,12 @@ private struct PRDiffCaptureContent: View {
                     .padding(12)
             }
             #if canImport(DiffViewer)
-            PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
+            PRDiffContent(url: url, state: state,
                           contentsOverride: PRDiffComponentScene.contentsOverride(state: contentsState),
-                          nativeMovesEnabled: model.isNativeDiffMovesEnabled,
                           nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #else
-            PRDiffContent(url: url, state: state, nativeViewerEnabled: model.isNativeDiffViewerEnabled,
-                          nativeMovesEnabled: model.isNativeDiffMovesEnabled,
-                          nativeProtoHighlightingEnabled: model.isNativeDiffProtoHighlightingEnabled,
+            PRDiffContent(url: url, state: state,
                           initialSelectedPath: initialSelectedPath, refresh: {})
             #endif
         }

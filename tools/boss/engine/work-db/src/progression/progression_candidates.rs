@@ -1309,10 +1309,7 @@ impl WorkDb {
     /// still candidates: an item that other work picked up, or that another
     /// pass minted a run for, between the read and the write is not given a
     /// second writer. An item that became a candidate after the read waits for
-    /// the next pass. See
-    /// [`Self::mint_cleared_progression_executions_in_one_transaction`] for
-    /// the single-transaction fallback used when
-    /// `progression_sweep_split_transaction` is off.
+    /// the next pass.
     pub fn mint_progression_executions(&self) -> Result<ProgressionMint> {
         self.mint_cleared_progression_executions(None)
     }
@@ -1413,39 +1410,6 @@ impl WorkDb {
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(mint)
     }
-
-    /// Single-transaction fallback for a sweep pass: runs the retraction,
-    /// candidate predicate, and mint in one `IMMEDIATE` transaction. The sweep
-    /// uses this only when the `progression_sweep_split_transaction` kill
-    /// switch is off.
-    pub fn mint_cleared_progression_executions_in_one_transaction(
-        &self,
-        cleared: Option<&HashSet<String>>,
-    ) -> Result<ProgressionMint> {
-        let mut conn = self.connect()?;
-        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut pending = PendingEvents::new();
-        let retraction = crate::progression_ladder::retract_unwarranted_questions(&mut tx, &mut pending)?;
-        let candidates = {
-            let mut stmt = tx.prepare(&format!(
-                "{} ORDER BY c.stuck_since ASC, c.work_item_id ASC",
-                candidate_with_family_select()
-            ))?;
-            let mut candidates = stmt
-                .query_map([], read_candidate_with_family)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            candidates.retain(|(candidate, _)| cleared.is_none_or(|cleared| cleared.contains(&candidate.work_item_id)));
-            candidates
-        };
-        let infrastructure_failed = crate::progression_ladder::infrastructure_failed_items(&tx, None)?;
-        let mut mint = mint_in_transaction(&mut tx, &mut pending, infrastructure_failed, candidates)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        mint.retracted = retraction.retracted;
-        let mut ladder_failed = retraction.failed;
-        ladder_failed.append(&mut mint.ladder_failed);
-        mint.ladder_failed = ladder_failed;
-        Ok(mint)
-    }
 }
 
 /// What the read half of a pass found; see
@@ -1490,14 +1454,11 @@ pub(crate) fn recheck_candidates_sql() -> String {
 /// Candidate rows with their family key; the caller appends `WHERE` and
 /// `ORDER BY`. The key is a correlated lookup so it is sought per candidate
 /// rather than materialized for every task.
-fn candidate_with_family_select() -> String {
-    candidate_with_family_select_over("")
-}
-
-/// [`candidate_with_family_select`] with `driver` put before the candidate
-/// view in the `FROM` clause: `json_each(?1) ids CROSS JOIN` makes the id list
-/// the outer loop, so each candidate is sought by id instead of the open tasks
-/// being walked and filtered.
+///
+/// `driver` is put before the candidate view in the `FROM` clause:
+/// `json_each(?1) ids CROSS JOIN` makes the id list the outer loop, so each
+/// candidate is sought by id instead of the open tasks being walked and
+/// filtered.
 fn candidate_with_family_select_over(driver: &str) -> String {
     format!(
         "SELECT c.work_item_id, c.stuck_kind, c.stuck_since, c.grace_waived,

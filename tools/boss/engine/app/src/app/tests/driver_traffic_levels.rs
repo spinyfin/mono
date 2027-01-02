@@ -182,103 +182,24 @@ async fn last_on_off_is_a_work_error() {
 }
 
 #[tokio::test]
-async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
+async fn availability_push_carries_levels() {
     let (state, _dir) = test_server_state();
     let custom = todays_custom_split();
     state.work_db.set_driver_traffic_split(custom).unwrap();
+    let subscriber = make_session_sink();
     state
-        .feature_flags
-        .set(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG, false)
-        .unwrap();
-    assert!(
-        !state
-            .feature_flags
-            .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
-    );
-    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), custom);
-
-    let next = DriverTrafficSplit::new(0, 70, 30, 0);
-    let caller = make_session_sink();
-    crate::app::engine_meta::handle_set_driver_traffic_split(
-        dispatch(&state, caller.clone(), "set-split"),
-        boss_protocol::rpc::SetDriverTrafficSplit { split: next },
-    )
-    .await;
-    match next_event(&caller, Some("set-split")).await {
-        FrontendEvent::DriverTrafficSplitResult { split, levels, .. } => {
-            assert_eq!(split, next);
-            assert_eq!(levels, boss_protocol::DriverTrafficLevelsStatus::default());
-        }
+        .topic_broker
+        .register_session("subscriber", subscriber.clone())
+        .await;
+    state
+        .topic_broker
+        .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    state.publish_driver_availability_if_changed().await;
+    let levels = match next_event(&subscriber, None).await {
+        FrontendEvent::DriverTrafficSplitResult { levels, .. } => levels,
         other => panic!("{other:?}"),
-    }
-    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
-
-    crate::app::engine_meta::handle_set_driver_traffic_level(
-        dispatch(&state, caller.clone(), "set-level"),
-        boss_protocol::rpc::SetDriverTrafficLevel {
-            driver: DRIVER_SLUG_BEDROCK.to_owned(),
-            level: DriverTrafficLevel::ALittle,
-        },
-    )
-    .await;
-    match next_event(&caller, Some("set-level")).await {
-        FrontendEvent::WorkError { message } => {
-            assert!(message.contains("driver_traffic_levels is off"), "{message}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
-
-    crate::app::engine_meta::handle_preview_driver_traffic_level(
-        dispatch(&state, caller.clone(), "preview-level"),
-        boss_protocol::rpc::PreviewDriverTrafficLevel {
-            driver: DRIVER_SLUG_BEDROCK.to_owned(),
-            level: DriverTrafficLevel::ALittle,
-        },
-    )
-    .await;
-    match next_event(&caller, Some("preview-level")).await {
-        FrontendEvent::WorkError { message } => {
-            assert!(message.contains("driver_traffic_levels is off"), "{message}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
-}
-
-#[tokio::test]
-async fn availability_push_carries_gated_levels() {
-    async fn pushed_levels(flag_on: bool) -> boss_protocol::DriverTrafficLevelsStatus {
-        let (state, _dir) = test_server_state();
-        let custom = todays_custom_split();
-        state.work_db.set_driver_traffic_split(custom).unwrap();
-        if !flag_on {
-            state
-                .feature_flags
-                .set(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG, false)
-                .unwrap();
-        }
-        let subscriber = make_session_sink();
-        state
-            .topic_broker
-            .register_session("subscriber", subscriber.clone())
-            .await;
-        state
-            .topic_broker
-            .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
-            .await;
-        state.publish_driver_availability_if_changed().await;
-        match next_event(&subscriber, None).await {
-            FrontendEvent::DriverTrafficSplitResult { levels, .. } => levels,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    let custom = todays_custom_split();
-    let on = pushed_levels(true).await;
-    assert!(on.custom);
-    assert_eq!(on.levels, Some(DriverTrafficLevels::closest(custom)));
-
-    let off = pushed_levels(false).await;
-    assert_eq!(off, boss_protocol::DriverTrafficLevelsStatus::default());
+    };
+    assert!(levels.custom);
+    assert_eq!(levels.levels, Some(DriverTrafficLevels::closest(custom)));
 }

@@ -29,16 +29,6 @@ enum EngineHealthBannerComponentScene {
 
     static func makeView(context: ComponentCaptureContext) throws -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: true,
-                capabilityPresent: true
-            ),
-        ]
 
         if let fixturePath = context.fixtureFile {
             let data = try Data(contentsOf: URL(fileURLWithPath: fixturePath))

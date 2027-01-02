@@ -713,7 +713,6 @@ mod tests {
             std::sync::Arc::new(NoRefresh),
             probes::claude::ClaudeProbePolicy {
                 credits: std::sync::Arc::new(|| false),
-                phased: std::sync::Arc::new(|| true),
             },
         );
         let slugs: Vec<&str> = probes.iter().map(|p| p.driver()).collect();

@@ -10,15 +10,6 @@ import DiffModel
 
 @MainActor
 final class PRDiffNativeViewTests: XCTestCase {
-    func testSwitchDefaultsToAvailableRenderer() {
-        let model = ComponentCaptureContext.makeDisconnectedModel()
-        #if canImport(DiffViewer)
-        XCTAssertTrue(model.isNativeDiffViewerEnabled)
-        #else
-        XCTAssertFalse(model.isNativeDiffViewerEnabled)
-        #endif
-    }
-
     #if canImport(DiffViewer)
     func testAdapterPreservesRenameAndLineNumbers() throws {
         let file = PRDiffFile(path: "new.swift", additions: 1, deletions: 1, status: "renamed",
@@ -79,10 +70,9 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertEqual(PRDiffDocumentAdapter.path(for: parsed.id, in: [removed]), removed.path)
     }
 
-    func testOpenSurfacesSwitchBothWaysAndRememberLayoutWithoutReloading() async throws {
+    func testOpenSurfacesShareLayoutAndDocumentWithoutReloading() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
-        model.featureFlags = [flag(true)]
         let diff = PRDiffComponentScene.snapshot(state: "files")
         let reader = model.prDiffs.reader(for: diff.prUrl)
         var fetches = 0
@@ -111,10 +101,6 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertTrue(highlighters[0] === highlighters[1])
         XCTAssertTrue(highlighters[0] === (PRDiffHighlighter.shared as AnyObject))
         let initialFetches = fetches
-        model.setFeatureFlag(name: "native_diff_viewer", enabled: false)
-        try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) == nil } }
-        model.setFeatureFlag(name: "native_diff_viewer", enabled: true)
-        try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) != nil } }
         XCTAssertTrue(windows.allSatisfy { nativeView($0.contentView)?.mode == .sideBySide })
         XCTAssertEqual(fetches, initialFetches)
         XCTAssertEqual(reader.state, .loaded(diff))
@@ -159,7 +145,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                 window.isReleasedWhenClosed = false
                 progress.record("hosting.begin", surface: "window-\(surface)")
                 let host = NSHostingView(rootView: PRDiffContent(
-                    url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true, refresh: {}
+                    url: diff.prUrl, state: .loaded(diff), refresh: {}
                 ))
                 progress.record("attach.begin", surface: "window-\(surface)")
                 window.contentView = host
@@ -228,7 +214,6 @@ final class PRDiffNativeViewTests: XCTestCase {
     func testLayoutPickerHidesTitleKeepsAccessibilityAndSwitchesLayout() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
-        model.featureFlags = [flag(true)]
         let longPath = "tools/boss/app-macos/Sources/Very/Deeply/Nested/Directory/Structure/Greeting.swift"
         let diff = snapshot([tallFile(longPath)])
         let reader = model.prDiffs.reader(for: diff.prUrl)
@@ -270,30 +255,9 @@ final class PRDiffNativeViewTests: XCTestCase {
                        PRDiffLayout.sideBySide.rawValue)
     }
 
-    func testMovesFlagClearsTheOverlayWithoutReloadingTheDocument() async throws {
-        let model = ComponentCaptureContext.makeDisconnectedModel()
-        model.engine.simulateConnectedForTesting = true
-        model.featureFlags = [flag(true), movesFlag(true)]
-        let diff = PRDiffComponentScene.snapshot(state: "moves")
-        let reader = model.prDiffs.reader(for: diff.prUrl)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
-        defer { window.close() }
-        try await waitUntil { reader.requestID != nil }
-        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
-        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == false }
-        let paths = nativeView(window.contentView)?.document?.files.map(\.id)
-        model.setFeatureFlag(name: "native_diff_moves", enabled: false)
-        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == true }
-        XCTAssertEqual(nativeView(window.contentView)?.document?.files.map(\.id), paths)
-        XCTAssertNotNil(nativeView(window.contentView))
-    }
     func testSelectingAFileScrollsTheSharedDocumentAndScrollingUpdatesSelection() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
-        model.featureFlags = [flag(true)]
         let first = tallFile("first.swift")
         let second = tallFile("second.swift")
         let diff = snapshot([first, second])
@@ -334,7 +298,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
-            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff),
                           contentsOverride: ComputedSides(), refresh: {}))
         defer { window.close() }
         try await waitUntil {
@@ -365,7 +329,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView:
-            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff),
                           contents: provider, refresh: {}))
         defer { window.close() }
         try await waitUntil {
@@ -377,7 +341,6 @@ final class PRDiffNativeViewTests: XCTestCase {
     func testRefreshAndClosingTheWindowCancelOutstandingContents() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
-        model.featureFlags = [flag(true)]
         model.executionsInFlightTaskIDs = ["task_viewer"]
         let file = PRDiffFile(path: "src/mod.swift", additions: 1, deletions: 1, status: "modified",
                               omissionReason: nil, patch: "@@ -1 +1 @@\n-a\n+b", previousPath: nil)
@@ -420,16 +383,6 @@ final class PRDiffNativeViewTests: XCTestCase {
         }
         XCTAssertNil(model.workErrorMessage)
         XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
-    }
-
-    private func flag(_ enabled: Bool) -> FeatureFlag {
-        FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
-                    defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
-    }
-
-    private func movesFlag(_ enabled: Bool) -> FeatureFlag {
-        FeatureFlag(name: "native_diff_moves", description: "", category: "app",
-                    defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
     }
 
     private func snapshot(_ files: [PRDiffFile]) -> PRDiffSnapshot {

@@ -4,18 +4,6 @@ use super::*;
 
 pub(super) async fn handle(ctx: Dispatch, req: rpc::GetPrFileContents) {
     let rpc::GetPrFileContents { query } = req;
-    if !ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PR_FILE_CONTENTS_RPC_FLAG)
-    {
-        send_work_error(
-            &ctx.sink,
-            &ctx.request_id,
-            "PR file contents fetching is disabled (pr_file_contents_rpc is off)",
-        );
-        return;
-    }
     match boss_gh_telemetry::scope(
         boss_gh_telemetry::callers::REQUEST_HANDLER,
         ctx.server_state.pr_file_contents.get(&query),
@@ -92,7 +80,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn correlated_reply_and_disabled_flag_prevents_all_contents_calls() {
+    async fn correlated_reply_returns_contents() {
         let source = Arc::new(Source(AtomicUsize::new(0)));
         let diff = Arc::new(PrDiffService::with_source(source.clone()));
         let url = "https://github.com/spinyfin/mono/pull/42";
@@ -104,55 +92,42 @@ mod tests {
                 .pr_file_contents(contents)
                 .build(),
         );
-        for (enabled, request_id) in [(true, "on"), (false, "off")] {
-            if !enabled {
-                state
-                    .feature_flags
-                    .set(boss_feature_flags::PR_FILE_CONTENTS_RPC_FLAG, false)
-                    .unwrap();
-            }
-            let (tx, _) = tokio::sync::oneshot::channel();
-            let sink = Arc::new(SessionSink::new(tx, crate::app::frontend_metrics::test_registry()));
-            let ctx = Dispatch {
-                server_state: state.clone(),
-                work_db: state.work_db.clone(),
-                sink: sink.clone(),
-                request_id: request_id.into(),
-                session_id: "contents-test".into(),
-                peer_pid: None,
-                recv_instant: Instant::now(),
-                decode_ms: 0.0,
-            };
-            handle(
-                ctx,
-                rpc::GetPrFileContents {
-                    query: PrFileContentsQuery {
-                        pr_url: url.into(),
-                        base_sha: "base".into(),
-                        head_sha: "head".into(),
-                        path: "file.rs".into(),
-                        sides: if enabled {
-                            PrFileContentsSides::New
-                        } else {
-                            PrFileContentsSides::Both
-                        },
-                    },
+        let (tx, _) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(tx, crate::app::frontend_metrics::test_registry()));
+        let ctx = Dispatch {
+            server_state: state.clone(),
+            work_db: state.work_db.clone(),
+            sink: sink.clone(),
+            request_id: "on".into(),
+            session_id: "contents-test".into(),
+            peer_pid: None,
+            recv_instant: Instant::now(),
+            decode_ms: 0.0,
+        };
+        handle(
+            ctx,
+            rpc::GetPrFileContents {
+                query: PrFileContentsQuery {
+                    pr_url: url.into(),
+                    base_sha: "base".into(),
+                    head_sha: "head".into(),
+                    path: "file.rs".into(),
+                    sides: PrFileContentsSides::New,
                 },
-            )
-            .await;
-            sink.close();
-            let event = sink.next().await.unwrap();
-            assert_eq!(event.request_id.as_deref(), Some(request_id));
-            match event.payload {
-                FrontendEvent::PrFileContentsResult { contents } if enabled => {
-                    assert_eq!(contents.new, Some(PrFileContent::Text { text: "text".into() }));
-                    assert_eq!(contents.old, None);
-                }
-                FrontendEvent::WorkError { message } if !enabled => assert!(message.contains("pr_file_contents_rpc")),
-                other => panic!("unexpected reply: {other:?}"),
+            },
+        )
+        .await;
+        sink.close();
+        let event = sink.next().await.unwrap();
+        assert_eq!(event.request_id.as_deref(), Some("on"));
+        match event.payload {
+            FrontendEvent::PrFileContentsResult { contents } => {
+                assert_eq!(contents.new, Some(PrFileContent::Text { text: "text".into() }));
+                assert_eq!(contents.old, None);
             }
-            assert!(sink.next().await.is_none());
-            assert_eq!(source.0.load(Ordering::SeqCst), 1);
+            other => panic!("unexpected reply: {other:?}"),
         }
+        assert!(sink.next().await.is_none());
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
     }
 }

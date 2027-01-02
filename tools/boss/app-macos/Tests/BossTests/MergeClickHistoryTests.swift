@@ -189,18 +189,6 @@ final class MergeClickHistoryTests: XCTestCase {
         XCTAssertEqual(onDisk.filter { $0.event == "blocked_press" }.count, 2, "held records are written late, not lost")
     }
 
-    func testKillSwitchStopsRecordingAndMarksTheGap() {
-        let model = makeModel()
-        let task = makeTask(id: "flag")
-        model.engine.simulateConnectedForTesting = true
-        ledger.setRecordingEnabled(false)
-        pressAndConfirm(model, task)
-        XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id), "merge behaviour is unchanged with recording off")
-        ledger.setRecordingEnabled(true)
-
-        XCTAssertEqual(records().map(\.event), ["session_started", "recording_disabled", "recording_enabled"])
-    }
-
     func testPressWithoutAFreshInputEventIsOneAccessibilityClick() {
         ledger.inputOverride = nil
         let model = makeModel()

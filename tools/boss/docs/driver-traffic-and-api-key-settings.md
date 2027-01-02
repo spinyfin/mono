@@ -29,9 +29,7 @@ resulting percentages for every driver without applying them. Clicking
 applies the whole new split once. The last driver that is on cannot be set
 to Off; Settings says why.
 
-The `driver_traffic_levels` flag (default on) is the kill switch for that
-control. Off restores the previous plus/minus steppers without changing the
-saved split. The engine stores the levels and turns them into percentages;
+The engine stores the levels and turns them into percentages;
 the app sends one driver's new level and renders what the engine returns,
 including the preview. Allocation still uses the percentage split and its
 existing rules for holds, exclusions, and overflow.

@@ -143,9 +143,9 @@ plan answer at 24 seconds still returns inside 25 seconds with unreadable
 credits. The provider HTTP deadline remains eight seconds. No network retry,
 quota/reset, refresh-floor or routing policy is changed.
 
-## Phased probe (`claude_quota_phased_probe`)
+## Phased probe
 
-`claude_quota_phased_probe` defaults on. With it on, the plan read:
+The plan read:
 
 - passes `--settings '{"disableAllHooks":true}' --strict-mcp-config`, so the
   user's hooks and MCP servers are not part of the cold start. Neither can
@@ -172,8 +172,3 @@ and never replaced by an earlier reading. The cache waits two further seconds
 for a phased run only so the run itself can stop the group and report the
 phase. A token refresh that hangs, or a provider that cannot be reached, is a
 genuine timeout and stays one.
-
-Turning the flag off restores the plain run on the next probe, with no
-restart: the original arguments, a single wait for exit and end of output
-under the cache's 25-second timer, and the bare `no answer within 25s`
-reason.

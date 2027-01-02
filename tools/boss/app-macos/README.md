@@ -452,22 +452,19 @@ runs in a leased cube workspace the user already trusts.
 
 ### Native pull request diffs
 
-Bazel builds use the standalone `lib/swift/diff-viewer` library in both the
-navigator Diff tab and the PR diff window. The `native_diff_viewer` engine
-flag defaults on; turning it off in Feature Flags restores the legacy
-renderer in already-open surfaces. Turning it back on needs no restart or
-refresh. `swift run Boss` keeps the legacy renderer because its package does
-not link the Bazel library.
+Bazel builds always use the standalone `lib/swift/diff-viewer` library in both
+the navigator Diff tab and the PR diff window. `swift run Boss` uses the
+legacy renderer because its package does not link the Bazel library.
 
 The Unified / Side by side control remembers its choice across surfaces and
 app launches using the isolation-aware `prDiff.layout` preference. File lists,
 refresh, revision headers, and missing-patch explanations remain shared.
 
 The `pr-diff` component capture scene covers files, single, empty, error,
-loading, omitted, oversized, and computed states. Its arguments accept `--tab`,
-`--legacy`, and `--side-by-side`. For the full isolated app, the existing
+loading, omitted, oversized, and computed states. Its arguments accept `--tab`
+and `--side-by-side`. For the full isolated app, the existing
 `pr-diff-tab` and `pr-diff-window` capture states accept
-`--capture-diff-legacy` and `--capture-diff-side-by-side`.
+`--capture-diff-side-by-side`.
 `--capture-diff-scroll-check` briefly presents the isolated capture window,
 sends a two-axis wheel event to the real native scroll view, and fails unless
 both axes move. Supply `--capture-diff-json=<path>` with a patch tall and wide

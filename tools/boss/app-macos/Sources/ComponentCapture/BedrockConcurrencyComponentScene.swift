@@ -157,16 +157,6 @@ enum BedrockConcurrencyComponentScene {
     /// The levels control is the default Driver Traffic variant; every other
     /// state renders the percentage rows.
     private static func showLevels(_ model: ChatViewModel) {
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: true,
-                capabilityPresent: true
-            ),
-        ]
         model.driverTrafficLevels = DriverTrafficLevelsStatus(
             custom: false, lastOn: nil,
             levels: DriverTrafficLevels(

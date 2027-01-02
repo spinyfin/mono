@@ -272,9 +272,7 @@ struct MergeClickItemContext: Sendable, Equatable {
 ///
 /// Presses on disabled controls are recorded as `blocked_press` and never
 /// open a request. The ledger only records; merge behaviour is unchanged.
-/// The `merge_click_history` engine flag switches recording off.
 final class MergeClickLedger: @unchecked Sendable {
-    static let flagName = "merge_click_history"
     static let shared = MergeClickLedger(journal: .shared)
 
     /// Work item → (PR URL, last reviewed head) for a press, resolved on the
@@ -287,7 +285,6 @@ final class MergeClickLedger: @unchecked Sendable {
     private var appSession = UUID().uuidString
     private var seq: Int64 = 0
     private var sessionStarted = false
-    private var enabled = true
     private var pendingPress: [String: String] = [:]
     private var owner: [String: String] = [:]
     private var dialogClicks: [String: String] = [:]
@@ -309,7 +306,6 @@ final class MergeClickLedger: @unchecked Sendable {
         appSession = UUID().uuidString
         seq = 0
         sessionStarted = false
-        enabled = true
         pendingPress = [:]
         owner = [:]
         dialogClicks = [:]
@@ -317,30 +313,6 @@ final class MergeClickLedger: @unchecked Sendable {
         clickByRequest = [:]
         inFlight = [:]
         clickItem = [:]
-    }
-
-    var isRecording: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return enabled
-    }
-
-    /// Apply the `merge_click_history` flag. Each transition is journaled so
-    /// the off period is reported as a coverage gap.
-    func setRecordingEnabled(_ on: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard on != enabled else { return }
-        enabled = on
-        writeLocked(event: on ? "recording_enabled" : "recording_disabled", click: "")
-        if !on {
-            pendingPress = [:]
-            owner = [:]
-            dialogClicks = [:]
-            revisionClick = [:]
-            clickByRequest = [:]
-            inFlight = [:]
-        }
     }
 
     /// Input that activated the current press: pointer, keyboard, or (no
@@ -370,7 +342,6 @@ final class MergeClickLedger: @unchecked Sendable {
         let input = inputOverride ?? Self.currentInput()
         lock.lock()
         defer { lock.unlock() }
-        guard enabled else { return }
         writeLocked(event: "blocked_press", click: UUID().uuidString, item: workItemID, pr: context?.prURL,
                     head: context?.headSHA, surface: surface, input: input, reason: reason)
     }
@@ -394,7 +365,6 @@ final class MergeClickLedger: @unchecked Sendable {
         let dialogKey = item + "/" + (body["surface"] as? String ?? "")
         lock.lock()
         defer { lock.unlock() }
-        guard enabled else { return }
         switch event {
         case "button_clicked":
             let click = explicitClick ?? UUID().uuidString
@@ -510,7 +480,6 @@ final class MergeClickLedger: @unchecked Sendable {
     func connectionLost(message: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard enabled else { return }
         var seen = Set<String>()
         for (request, entry) in inFlight.sorted(by: { $0.key < $1.key }) where seen.insert(entry.click).inserted {
             writeLocked(event: "connection_lost", click: entry.click, item: entry.item, request: request, detail: message)

@@ -17,7 +17,7 @@ enum DriverTrafficLevelsComponentScene {
 
     static let scene = ComponentCaptureScene(
         name: "driver-traffic-levels",
-        summary: "Engine Settings Driver Traffic levels and the previous steppers",
+        summary: "Engine Settings Driver Traffic levels and the percentage fallback for older engines",
         defaultSize: defaultSize,
         states: supportedStates,
         makeView: { context in
@@ -70,21 +70,13 @@ enum DriverTrafficLevelsComponentScene {
 
     static func makeView(state: String, size: CGSize) -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: state.hasPrefix("steppers") ? false : true,
-                capabilityPresent: true
-            ),
-        ]
         switch state {
         case "steppers":
             model.driverTrafficSplit = exampleSplit
+            model.driverTrafficLevelsKnown = true
         case "steppers-custom":
             model.driverTrafficSplit = customSplit
+            model.driverTrafficLevelsKnown = true
         case "hover":
             model.driverTrafficSplit = exampleSplit
             model.driverTrafficLevels = DriverTrafficLevelsStatus(
