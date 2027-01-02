@@ -83,6 +83,7 @@ pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor:
         EventProposal {
             sha256: None,
             pending_proposal: None,
+            attempt_id: None,
         },
     )
 }
@@ -92,6 +93,7 @@ pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor:
 pub(crate) struct EventProposal<'a> {
     pub sha256: Option<&'a str>,
     pub pending_proposal: Option<&'a str>,
+    pub attempt_id: Option<&'a str>,
 }
 
 /// Records an audit event, optionally binding the approved proposal and
@@ -110,9 +112,11 @@ pub(crate) fn event_with_proposal(
             summary, created_at, detail_json)
         SELECT ?1, ?2, ?3, ?4, ?5, ?8, ?6, ?7, json_object(
             'state', state, 'check_fingerprint_sha256', check_fingerprint_sha256,
+            'act_fingerprint_sha256', act_fingerprint_sha256,
+            'definition_sha256', (SELECT definition_sha256 FROM runbook_runs WHERE id = ?2),
             'check_stale', check_stale, 'evidence_detail', json(evidence_detail_json),
             'pending_proposal', json(COALESCE(?9, pending_proposal_json)),
-            'handback', json(handback_json))
+            'handback', json(handback_json), 'attempt_id', ?10)
         FROM runbook_step_states WHERE run_id = ?2 AND step_id = ?3",
         params![
             next_id("rbe"),
@@ -123,7 +127,8 @@ pub(crate) fn event_with_proposal(
             summary,
             now_string(),
             proposal.sha256,
-            proposal.pending_proposal
+            proposal.pending_proposal,
+            proposal.attempt_id
         ],
     )?;
     Ok(())
@@ -230,12 +235,17 @@ impl WorkDb {
         );
         let in_flight = matches!(previous.state, StepState::AwaitingApproval | StepState::AgentRunning);
         let preserve_in_flight =
-            result.outcome != CheckOutcome::Pass && result.reason == CheckReason::Passive && in_flight;
+            result.outcome != CheckOutcome::Pass && result.reason != CheckReason::PostAction && in_flight;
         let state = if preserve_in_flight {
             match previous.state {
                 StepState::AwaitingApproval => "AWAITING_APPROVAL",
                 _ => "AGENT_RUNNING",
             }
+        } else if previous.state == StepState::Checking
+            && result.reason == CheckReason::Passive
+            && result.outcome != CheckOutcome::Pass
+        {
+            "CHECKING"
         } else {
             match result.outcome {
                 CheckOutcome::Pass => "CHECKED",
@@ -369,7 +379,7 @@ impl WorkDb {
         let active: Vec<_> = steps.iter().filter(|s| s.active).collect();
         if active.is_empty()
             || task.status.is_terminal()
-            || task.is_parked()
+            || parking::is_parked(tx, &task.id)?
             || !deps::gating_prereqs_for(tx, &task.id)?.is_empty()
             || active.iter().any(|s| {
                 s.check_stale
@@ -377,14 +387,6 @@ impl WorkDb {
                         || (owner && s.state == StepState::UnverifiableDone && s.check_kind == "none"))
             })
         {
-            return Ok(false);
-        }
-        let parked: bool = tx.query_row(
-            &format!("SELECT {} FROM tasks t WHERE id = ?1", parking::parked_task_sql("t")),
-            [&task.id],
-            |r| r.get(0),
-        )?;
-        if parked {
             return Ok(false);
         }
         self.update_task_in_tx(
