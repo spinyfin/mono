@@ -67,6 +67,11 @@ async fn dispatch_concurrency_via_api(
     socket_path: &Option<String>,
     set: Option<usize>,
 ) -> Result<Option<DispatchConcurrencyState>> {
+    let op = if set.is_some() {
+        "SetDispatchConcurrency"
+    } else {
+        "GetDispatchConcurrency"
+    };
     let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
     let client = api.settings_client();
     let body = proto::SetDispatchConcurrencyRequest {
@@ -84,12 +89,12 @@ async fn dispatch_concurrency_via_api(
             }
         })
         .await,
-        |status| operator_rpc_error("SetDispatchConcurrency", &api, SET_DISPATCH_CONCURRENCY_PATH, status),
+        |status| operator_rpc_error(op, &api, SET_DISPATCH_CONCURRENCY_PATH, status),
     )?
     .map(|response| {
         dispatch_concurrency_from_proto(response)
             .map(concurrency_state)
-            .map_err(|error| anyhow!("engine rejected SetDispatchConcurrency: {error}"))
+            .map_err(|error| anyhow!("engine rejected {op}: {error}"))
     })
     .transpose()
 }

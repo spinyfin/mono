@@ -17,7 +17,7 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, operator_request, operator_write};
+use crate::read::{caller_peer_pid, map_frontend_error_event, operator_read, operator_request, operator_write};
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.SettingsService/GetDispatchState"),
@@ -38,22 +38,12 @@ fn unexpected(op: &str, event: &FrontendEvent) -> Box<Status> {
     Box::new(Status::internal(format!("unexpected {op} response: {event:?}")))
 }
 
-fn required_event(event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
-    match event {
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(Box::new(Status::failed_precondition(message)))
-        }
-        FrontendEvent::WorkerTierDenied { denial } => Err(Box::new(Status::permission_denied(denial.message))),
-        other => Ok(other),
-    }
-}
-
 async fn dispatch(
     runtime: &Arc<dyn OperatorRuntime>,
     peer_pid: Option<i32>,
     request: FrontendRequest,
 ) -> Result<FrontendEvent, Box<Status>> {
-    required_event(runtime.dispatch_local_request(peer_pid, request).await?)
+    map_frontend_error_event(runtime.dispatch_local_request(peer_pid, request).await?)
 }
 
 async fn best_effort(

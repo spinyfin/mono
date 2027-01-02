@@ -7,7 +7,7 @@ use std::sync::Arc;
 use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
-use boss_protocol::CoordinatorAccess;
+use boss_protocol::{CoordinatorAccess, FrontendEvent};
 use boss_work_db::WorkDb;
 use tonic::{Request, Response, Status};
 
@@ -68,6 +68,20 @@ pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
     match request.extensions().get::<CallerIdentity>() {
         Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
         _ => None,
+    }
+}
+
+/// Map engine-level error and denial events to gRPC statuses.
+pub(crate) fn map_frontend_error_event(event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
+    match event {
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+            Err(Box::new(Status::failed_precondition(message)))
+        }
+        FrontendEvent::WorkerTierDenied { denial } => Err(Box::new(Status::permission_denied(format!(
+            "denied ({:?}): {}",
+            denial.reason, denial.message
+        )))),
+        other => Ok(other),
     }
 }
 

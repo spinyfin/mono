@@ -9,7 +9,7 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, operator_request};
+use crate::read::{caller_peer_pid, map_frontend_error_event, operator_read, operator_request};
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.MergeReviewService/ReadCiJobLog"),
@@ -22,20 +22,13 @@ fn unexpected(op: &str, event: &FrontendEvent) -> Box<Status> {
 
 fn map_ci_event(event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
     match event {
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            Err(Box::new(Status::failed_precondition(message)))
-        }
         FrontendEvent::GatekeeperRejected { reason, message, .. } => Err(Box::new(Status::failed_precondition(
             format!("refused ({reason:?}): {message}"),
         ))),
         FrontendEvent::GatekeeperSupersededByOperator { event_id } => Err(Box::new(Status::failed_precondition(
             format!("refused: gatekeeper event {event_id} was superseded by human"),
         ))),
-        FrontendEvent::WorkerTierDenied { denial } => Err(Box::new(Status::permission_denied(format!(
-            "denied ({:?}): {}",
-            denial.reason, denial.message
-        )))),
-        other => Ok(other),
+        other => map_frontend_error_event(other),
     }
 }
 
