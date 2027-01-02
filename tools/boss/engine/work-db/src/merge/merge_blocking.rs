@@ -401,7 +401,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
             }
         }
     }
-    attach_conflict_ownership(conn, &candidate_ids, &mut signals, caller);
+    attach_owed_conflict_fixes(conn, &candidate_ids, &mut signals, caller);
     if !crate::review_waiting::enabled_or_default(conn) {
         for id in &candidate_ids {
             signals.entry(id.clone()).or_default().review_waiting_switched_off = true;
@@ -536,10 +536,8 @@ fn refine_handed_back_ci_blocked_summary(task: &mut Task) {
     }
 }
 
-/// Whether conflicts under a standing request are the engine's to resolve, and
-/// the fixes it still owes. Covers every candidate because a
-/// Trunk request has no `merge_intents` row to look for.
-fn attach_conflict_ownership(
+/// Attach the owed conflict fix, if any, for each candidate.
+fn attach_owed_conflict_fixes(
     conn: &Connection,
     ids: &[String],
     signals: &mut HashMap<String, MergeBlockingSignals>,
@@ -1248,9 +1246,9 @@ pub(crate) fn ended_intent_applies_to_current_state(
     true
 }
 
-/// Whether the next step under a standing merge request is the engine's, and
-/// if so what the card says. `None` leaves the decision to the rules for
-/// requests the engine does not own, including every durable stop record.
+/// The engine's next step or hold under a standing merge request, and what the
+/// card says. `None` means there is no active request or no engine step or hold
+/// applies, so the generic rules decide.
 fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option<MergeBlockingState> {
     let trunk = signals.trunk_intent.as_ref().filter(|i| i.status == "active");
     let request = task.merge_intent.as_ref().filter(|intent| intent.is_active());
@@ -1521,13 +1519,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     if let Some(trunk) = trunk_intent {
         if trunk.status == "active" {
             match trunk.last_trunk_state.as_deref() {
-                Some(TRUNK_INTENT_SUPERSEDED_BY_CONFLICT) => {
-                    return Some(queue_rejected_conflict());
-                }
                 Some("failed" | "pending_failure") => {
-                    if is_pr_conflicting || is_conflict_blocked {
-                        return Some(queue_rejected_conflict());
-                    }
                     return Some(queue_rejected_ci());
                 }
                 Some(TRUNK_INTENT_SUBMIT_FAILED) => {
