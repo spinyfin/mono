@@ -37,6 +37,53 @@ private final class IntrinsicGrowingView: NSView {
     }
 }
 
+/// A view whose fitting height stays put while its intrinsic height grows.
+/// This is what a frame-derived `fittingSize` looks like from the host's point
+/// of view: it must not keep the row at the stale height.
+@MainActor
+private final class FixedFittingGrowingView: NSView {
+    let fittingHeight: CGFloat
+    var contentHeight: CGFloat
+
+    init(fittingHeight: CGFloat, intrinsicHeight: CGFloat) {
+        self.fittingHeight = fittingHeight
+        self.contentHeight = intrinsicHeight
+        super.init(frame: NSRect(x: 0, y: 0, width: 80, height: intrinsicHeight))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var fittingSize: NSSize {
+        NSSize(width: 80, height: fittingHeight)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 80, height: contentHeight)
+    }
+}
+
+/// A view with an explicit height constraint. Its fitting height is an
+/// intentional choice and must win over a changing intrinsic height.
+@MainActor
+private final class ConstrainedGrowingView: NSView {
+    var contentHeight: CGFloat
+
+    init(height: CGFloat, intrinsicHeight: CGFloat) {
+        self.contentHeight = intrinsicHeight
+        super.init(frame: NSRect(x: 0, y: 0, width: 80, height: height))
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: height).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 80, height: contentHeight)
+    }
+}
+
 @MainActor
 private final class StreamingModel: ObservableObject {
     @Published var lines: [String] = ["One line"]
@@ -85,6 +132,45 @@ private struct TwoControlEditor: View {
 private final class FocusableControl: NSView {
     override var acceptsFirstResponder: Bool { true }
     override var canBecomeKeyView: Bool { true }
+}
+
+@MainActor
+private final class RecreatingEditorModel: ObservableObject {
+    @Published var generation = 0
+    @Published var text = "draft text"
+}
+
+private struct RecreatingEditor: View {
+    @ObservedObject var model: RecreatingEditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Title")
+            TextField("Reply", text: $model.text)
+                .textFieldStyle(.roundedBorder)
+                .id(model.generation)
+        }
+    }
+}
+
+@MainActor
+private final class RemovableEditorModel: ObservableObject {
+    @Published var showsEditor = true
+}
+
+private struct RemovableEditor: View {
+    @ObservedObject var model: RemovableEditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            TextField("First", text: .constant("first"))
+                .textFieldStyle(.roundedBorder)
+            if model.showsEditor {
+                TextEditor(text: .constant("draft text"))
+                    .frame(height: 60)
+            }
+        }
+    }
 }
 
 private struct OldContents: DiffContentProvider {
@@ -416,6 +502,59 @@ final class DiffInlineContentTests: XCTestCase {
         XCTAssertEqual(editor.selectedRange, before)
     }
 
+    func testContentUpdateRestoresFocusAndSelectionWhenTheFocusedControlIsRecreated() async throws {
+        let model = RecreatingEditorModel()
+        let content = [DiffInlineContent(id: "editor", address: address(2)) {
+            RecreatingEditor(model: model)
+        }]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("editor"))
+        let oldField = try XCTUnwrap(findField(host))
+        XCTAssertTrue(view.window?.makeFirstResponder(oldField) == true)
+        let oldEditor = try XCTUnwrap(oldField.currentEditor() as? NSTextView)
+        oldEditor.selectedRange = NSRange(location: 2, length: 3)
+
+        // Changing the identity replaces the focused control, so the field
+        // editor and its first-responder chain are torn down.
+        model.generation = 1
+        view.inlineContent = [DiffInlineContent(id: "editor", address: address(2)) {
+            RecreatingEditor(model: model)
+        }]
+        try await settle(view)
+        pump()
+
+        let newField = try XCTUnwrap(findField(host))
+        XCTAssertFalse(newField === oldField)
+        XCTAssertTrue(view.window?.firstResponder === newField.currentEditor())
+        XCTAssertEqual(newField.currentEditor()?.selectedRange, NSRange(location: 2, length: 3))
+        XCTAssertEqual(newField.stringValue, "draft text")
+    }
+
+    func testContentUpdateLeavesFocusAloneWhenTheFocusedControlIsRemoved() async throws {
+        let model = RemovableEditorModel()
+        let content = [DiffInlineContent(id: "editor", address: address(2)) {
+            RemovableEditor(model: model)
+        }]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("editor"))
+        let editor = try XCTUnwrap(findTextViews(host).first { $0.isEditable })
+        XCTAssertTrue(view.window?.makeFirstResponder(editor) == true)
+
+        model.showsEditor = false
+        view.inlineContent = [DiffInlineContent(id: "editor", address: address(2)) {
+            RemovableEditor(model: model)
+        }]
+        try await settle(view)
+        pump()
+
+        XCTAssertTrue(findTextViews(host).isEmpty)
+        let remainingField = try XCTUnwrap(findField(host))
+        XCTAssertFalse(view.window?.firstResponder === remainingField)
+        // Focus falls back to the window rather than jumping to a control
+        // that did not have it before the update.
+        XCTAssertFalse(view.window?.firstResponder is NSView)
+    }
+
     func testDocumentNilHidesHostedContentAndRestoresItsMeasuredHeight() async throws {
         let growing = IntrinsicGrowingView(height: 37)
         let content = [DiffInlineContent(id: "size", address: address(2), appKitView: growing)]
@@ -471,7 +610,88 @@ final class DiffInlineContentTests: XCTestCase {
 
         XCTAssertEqual(view.model?.inlineHeights["grow"], 55)
         XCTAssertEqual(host.frame.height, 55)
-        XCTAssertEqual(growing.frame.height, oldFrameHeight)
+        // The row grows, and so do the embedded view's drawing bounds.
+        XCTAssertEqual(growing.frame.height, 55)
+        XCTAssertEqual(growing.frame.width, host.bounds.width)
+        XCTAssertEqual(growing.frame.origin, .zero)
+    }
+
+    func testGrownWrappingAppKitContentFillsTheRow() async throws {
+        let label = NSTextField(wrappingLabelWithString: "short")
+        label.preferredMaxLayoutWidth = 80
+        label.frame = NSRect(x: 0, y: 0, width: 80, height: 20)
+        let content = [DiffInlineContent(id: "wrap", address: address(2), appKitView: label)]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("wrap"))
+        let oldHeight = host.frame.height
+        XCTAssertEqual(label.frame.height, oldHeight)
+
+        label.stringValue = String(repeating: "wrapping words ", count: 30)
+        label.invalidateIntrinsicContentSize()
+        XCTAssertEqual(label.frame.height, oldHeight)
+        view.invalidateInlineContent("wrap")
+        try await settle(view)
+
+        XCTAssertGreaterThan(host.frame.height, oldHeight)
+        XCTAssertEqual(label.frame.height, host.bounds.height)
+        XCTAssertEqual(label.frame.width, host.bounds.width)
+        // The wrapped text needs no more height than the field was given.
+        XCTAssertGreaterThanOrEqual(label.bounds.height, label.intrinsicContentSize.height - 0.5)
+    }
+
+    func testAppKitHeightComesFromCurrentSizingInputsOnEveryMeasurement() async throws {
+        let growing = FixedFittingGrowingView(fittingHeight: 20, intrinsicHeight: 20)
+        let content = [DiffInlineContent(id: "grow", address: address(2), appKitView: growing)]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("grow"))
+        XCTAssertEqual(host.frame.height, 20)
+
+        growing.contentHeight = 55
+        growing.invalidateIntrinsicContentSize()
+        view.invalidateInlineContent("grow")
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+        XCTAssertEqual(growing.frame.height, 55)
+
+        // Re-measurement must not fall back to the unchanged fitting height.
+        view.invalidateInlineContent("grow")
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+        XCTAssertEqual(growing.frame.height, 55)
+
+        view.inlineContent = content
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+
+        view.mode = .sideBySide
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+
+        view.widen(to: 900)
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+
+        view.document = nil
+        view.document = document
+        try await settle(view)
+        XCTAssertEqual(host.frame.height, 55)
+        XCTAssertEqual(growing.frame.height, 55)
+    }
+
+    func testConstrainedAppKitHeightWinsOverIntrinsicGrowth() async throws {
+        let constrained = ConstrainedGrowingView(height: 30, intrinsicHeight: 20)
+        let content = [DiffInlineContent(id: "pinned", address: address(2), appKitView: constrained)]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("pinned"))
+        XCTAssertEqual(host.frame.height, 30)
+
+        constrained.contentHeight = 55
+        constrained.invalidateIntrinsicContentSize()
+        view.invalidateInlineContent("pinned")
+        try await settle(view)
+
+        XCTAssertEqual(host.frame.height, 30)
+        XCTAssertEqual(constrained.frame.height, 30)
     }
 
     func testSwiftUIContentCanReplaceAppKitContentWithTheSameID() async throws {

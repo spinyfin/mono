@@ -117,6 +117,19 @@ private struct FocusSnapshot {
     let selectedRange: NSRange?
 }
 
+private extension NSLayoutConstraint.Attribute {
+    /// Vertical attributes can make `fittingSize` an explicitly chosen height
+    /// rather than a value derived from the frame or intrinsic content size.
+    var isVertical: Bool {
+        switch self {
+        case .top, .bottom, .centerY, .height, .firstBaseline, .lastBaseline:
+            true
+        default:
+            false
+        }
+    }
+}
+
 /// An `NSView` the canvas can move and resize. It owns the host's view, measures
 /// it at the width the layout gives it, and reports the height it uses.
 @MainActor
@@ -131,9 +144,8 @@ package final class DiffInlineContentHostView: NSView {
     var needsNaturalWidthMeasurement: Bool { naturalWidthDirty }
     private var naturalWidthProbe: NSHostingController<AnyView>?
     private var isMeasuring = false
+    private var isApplyingContentFrame = false
     private var lastObservedHeight: CGFloat = 0
-    private var lastObservedFittingHeight: CGFloat?
-    private var lastObservedIntrinsicHeight: CGFloat?
     /// False after a measurement until the content or descriptor changes.
     private(set) var needsRemeasure = true
     /// The width used by the last measurement, if any.
@@ -165,6 +177,13 @@ package final class DiffInlineContentHostView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    package override var isFlipped: Bool {
+        // The canvas stacks content from the top down. A top-left origin keeps
+        // a content view that is shorter than its row from sitting at the
+        // bottom with the unused space above it.
+        true
     }
 
     deinit {
@@ -233,6 +252,8 @@ package final class DiffInlineContentHostView: NSView {
         contentView = made.view
         hosting = made.hosting
         widthModel = made.model
+        lastObservedHeight = 0
+        lastMeasuredWidth = nil
         addSubview(contentView)
         observeContent()
     }
@@ -311,18 +332,25 @@ package final class DiffInlineContentHostView: NSView {
         let intrinsic = contentView.intrinsicContentSize.height
         let validFitting = fitting.isFinite && fitting > 0 ? fitting : 0
         let validIntrinsic = intrinsic.isFinite && intrinsic > 0 ? intrinsic : 0
-        let fittingChanged = validFitting != (lastObservedFittingHeight ?? -1)
-        let intrinsicChanged = validIntrinsic != (lastObservedIntrinsicHeight ?? -1)
-        lastObservedFittingHeight = validFitting
-        lastObservedIntrinsicHeight = validIntrinsic
-        // Prefer the constraint-derived size. If constraints did not change
-        // but the view's intrinsic size did, the content grew on its own (a
-        // wrapping label, for example) and the row must follow it.
-        if fittingChanged, validFitting > 0 { return validFitting }
-        if intrinsicChanged, validIntrinsic > 0 { return validIntrinsic }
-        if validFitting > 0 { return validFitting }
-        if validIntrinsic > 0 { return validIntrinsic }
-        return contentView.frame.height
+        // A vertical constraint explicitly chooses the height, so a view that
+        // is deliberately pinned below (or above) its intrinsic height keeps
+        // that size. Otherwise use the larger of the two: a wrapping view can
+        // have a stale frame-derived fitting height while its intrinsic height
+        // grows, and a constraint-driven container can be taller than its
+        // intrinsic size. Both have to be shown in full.
+        if hasConstraintDerivedHeight, validFitting > 0 { return validFitting }
+        if validFitting > 0 || validIntrinsic > 0 {
+            return max(validFitting, validIntrinsic)
+        }
+        // No Auto Layout or intrinsic sizing: the view's own frame is the
+        // size the host follows.
+        return max(0, contentView.frame.height)
+    }
+
+    private var hasConstraintDerivedHeight: Bool {
+        contentView.constraints.contains {
+            $0.firstAttribute.isVertical || $0.secondAttribute.isVertical
+        }
     }
 
     private func focusableControls() -> [NSView] {
@@ -411,17 +439,31 @@ package final class DiffInlineContentHostView: NSView {
     }
 
     @objc private func contentFrameChanged() {
-        guard !isMeasuring, contentView.frame.height != lastObservedHeight else { return }
+        guard !isMeasuring, !isApplyingContentFrame,
+              contentView.frame.height != lastObservedHeight else { return }
         needsRemeasure = true
         onNeedsLayout?()
     }
 
     package override func layout() {
         super.layout()
+        // `measure` sizes the content itself. Laying out at that point would
+        // overwrite the frame-sized content's height with the host's previous
+        // height before it can be read.
+        guard !isMeasuring else { return }
         var frame = contentView.frame
         frame.origin = .zero
         frame.size.width = bounds.width
-        if hosting != nil { frame.size.height = bounds.height }
+        // AppKit content gets the measured height too, otherwise a wrapping
+        // or clipped view keeps its old bounds and draws inside a short frame
+        // even though the row has room for it. Frame-sized views are already
+        // as tall as their measured frame.
+        if hosting != nil || lastMeasuredWidth != nil {
+            frame.size.height = bounds.height
+        }
+        guard frame != contentView.frame else { return }
+        isApplyingContentFrame = true
+        defer { isApplyingContentFrame = false }
         contentView.frame = frame
     }
 }
