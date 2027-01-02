@@ -67,6 +67,7 @@ boss_feature_flags::declare_flags! {
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     FLAG_DECLARATION,
+    boss_engine_runtime::conflict_remediation::FLAG_DECLARATION,
     boss_engine_completion::flags::FLAG_DECLARATION,
     boss_engine_merge_poller::FLAG_DECLARATION,
     boss_engine_merge_priority_label::FLAG_DECLARATION,

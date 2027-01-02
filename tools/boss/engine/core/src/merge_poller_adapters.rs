@@ -474,6 +474,37 @@ impl CoreSweepHost {
         }
     }
 
+    fn conflict_options(&self) -> conflict_watch::ConflictRevisionSpawnOptions<'_> {
+        conflict_watch::ConflictRevisionSpawnOptions {
+            use_small_agent_profile: false,
+            colliding_pr: None,
+            live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
+            feature_flags: self.feature_flags.as_deref(),
+        }
+    }
+
+    /// Resolve a reported conflict with the host's live flags and notifier.
+    pub async fn resolve_conflict(
+        &self,
+        work_db: &WorkDb,
+        publisher: &dyn ExecutionPublisher,
+        pr_checker: &dyn PrStateChecker,
+        candidate: &PendingMergeCheck,
+        probe: &PrLifecycleProbe,
+        signal: ConflictSignal<'_>,
+    ) -> conflict_watch::ConflictStart {
+        conflict_watch::resolve_conflict_with_notifier(
+            work_db,
+            publisher,
+            pr_checker,
+            candidate,
+            probe,
+            signal,
+            self.conflict_options(),
+        )
+        .await
+    }
+
     /// Publish drafts through `github` instead of the `gh` command.
     pub fn with_draft_github(mut self, github: Arc<dyn GhRunner>) -> Self {
         self.merge.draft_github = github;
@@ -581,13 +612,9 @@ impl ConflictHandling for CoreSweepHost {
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
         let signal = ConflictSignal::Mergeability { remediation: mode };
-        conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
-            conflict_watch::ConflictRevisionSpawnOptions {
-                use_small_agent_profile: false, colliding_pr: None,
-                live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
-                feature_flags: self.feature_flags.as_deref(),
-            })
-            .await.changed()
+        self.resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
+            .await
+            .changed()
     }
 
     async fn on_queue_conflict_eviction(
@@ -599,14 +626,13 @@ impl ConflictHandling for CoreSweepHost {
         probe: &PrLifecycleProbe,
         colliding_pr: Option<u64>,
     ) -> QueueConflictHandoff {
-        let signal = ConflictSignal::Verdict { source: ConflictSource::TrunkQueueEviction, colliding_pr };
-        conflict_watch::resolve_conflict_with_notifier(work_db, publisher, pr_checker, candidate, probe, signal,
-            conflict_watch::ConflictRevisionSpawnOptions {
-                use_small_agent_profile: false, colliding_pr: None,
-                live_worker_notifier: self.late_bindings.live_worker_notifier.get().map(Arc::as_ref),
-                feature_flags: self.feature_flags.as_deref(),
-            })
-            .await.into_handoff()
+        let signal = ConflictSignal::Verdict {
+            source: ConflictSource::TrunkQueueEviction,
+            colliding_pr,
+        };
+        self.resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
+            .await
+            .into_handoff()
     }
 
     async fn on_conflict_resolved(
@@ -637,7 +663,15 @@ impl ConflictHandling for CoreSweepHost {
         probe: &PrLifecycleProbe,
     ) -> bool {
         // A conflict nothing has resolved yet comes before any merge retry.
-        if conflict_watch::resume_owed_resolution(work_db, publisher, candidate, probe).await {
+        if conflict_watch::resume_owed_resolution_with_options(
+            work_db,
+            publisher,
+            candidate,
+            probe,
+            self.conflict_options(),
+        )
+        .await
+        {
             return true;
         }
         crate::merge_when_ready::resume_waiting_merge(

@@ -2504,9 +2504,9 @@ impl WorkDb {
                 promoted.push(work_item_id);
             }
         }
-        // Waiting revision writers with a non-`todo` task status (restarted
-        // `in_review`, released `active`) are not visited by the `todo` loop
-        // above; promote any whose prerequisite gate has cleared.
+        // Writers parked behind a conflict fix keep a non-`todo` task status
+        // (restarted `in_review`, released `active`), so the loop above never
+        // sees them.
         promoted.extend(super::revision_sequencing::promote_waiting_writers(
             &mut pending,
             &tx,

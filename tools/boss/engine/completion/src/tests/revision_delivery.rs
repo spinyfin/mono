@@ -1023,9 +1023,12 @@ async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_a
         db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
             .unwrap();
 
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("pushed-still-conflicting".into())).await;
+        *verifier.remote_head_result.lock().await = Ok("pushed-still-conflicting".into());
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
             .handler
-            .with_branch_verifier(StubBranchVerifier::ok("my-feature"))
+            .with_branch_verifier(verifier)
             .with_merge_probe(Arc::new(ConfigurableProbe {
                 mergeability: OpenPrMergeability::Conflict,
                 head: "pushed-still-conflicting",
@@ -1111,9 +1114,12 @@ async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_a
             )
             .unwrap();
 
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("old-head".into())).await;
+        *verifier.remote_head_result.lock().await = Ok("old-head".into());
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
             .handler
-            .with_branch_verifier(StubBranchVerifier::ok("my-feature"))
+            .with_branch_verifier(verifier)
             .with_merge_probe(Arc::new(ConfigurableProbe {
                 mergeability: OpenPrMergeability::Clean,
                 head: "old-head",
@@ -1163,6 +1169,7 @@ async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_a
 
         let verifier = StubBranchVerifier::ok("my-feature");
         verifier.set_head_oid(Ok("new-rebased-head".into())).await;
+        *verifier.remote_head_result.lock().await = Ok("new-rebased-head".into());
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
             .handler
             .with_branch_verifier(verifier)

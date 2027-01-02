@@ -141,7 +141,8 @@ impl WorkerCompletionHandler {
             }
             return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
         };
-        let conflict_revision = self.is_merge_conflict_revision(execution);
+        let conflict_revision =
+            self.is_merge_conflict_revision(execution) || self.has_active_conflict_attempt(execution);
         if !conflict_revision
             && self
                 .feature_flags

@@ -167,6 +167,7 @@ impl QueueHost for EngineHost {
             &probe,
             MergeRebaseTerms {
                 blocked_reason: "ci_failure",
+                feature_flags: Some(self.feature_flags.as_ref()),
                 // The update is optional: a workspace that cannot be
                 // prepared must leave the card as it is.
                 refusal: WorkspaceRefusal::DropAttempt,

@@ -645,4 +645,3 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
         ServerState::broadcast_live_worker_states(self).await;
     }
 }
-

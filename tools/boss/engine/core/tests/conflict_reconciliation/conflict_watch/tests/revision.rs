@@ -1,4 +1,14 @@
 use super::helpers::*;
+use boss_engine_runtime::conflict_watch::{
+    LiveWorkerNotifier,
+    test_support::{
+        ConflictDetectOptions, ConflictRevisionSpawnOptions, ConflictSpawn,
+        detect_with_options as on_conflict_detected_with_options, spawn_revision as maybe_spawn_conflict_revision,
+    },
+};
+use boss_engine_runtime::feature_flags as boss_feature_flags;
+use boss_protocol::CreateRevisionInput;
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 // ----- Phase 3 cutover: engine-triggered revision as the fix vehicle -----
@@ -528,16 +538,21 @@ async fn running_findings_absorption(deferred: bool) {
         .unwrap();
 
     let pub_ = Arc::new(RecordingPublisher::default());
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let notifier = RecordingLiveWorkerNotifier::default();
     let cube = Arc::new(NoMechanicalCube);
-    let job = crate::conflict_remediation::LadderRemediationJob::new(db.clone(), pub_.clone(), cube.clone())
-        .with_pr_checker(Arc::new(open_checker()));
-    let queue = crate::conflict_remediation::ConflictRemediationQueue::new(Arc::new(job));
+    let job =
+        boss_engine_runtime::conflict_remediation::LadderRemediationJob::new(db.clone(), pub_.clone(), cube.clone())
+            .with_pr_checker(Arc::new(open_checker()));
+    let queue = boss_engine_runtime::conflict_remediation::ConflictRemediationQueue::new(Arc::new(job));
     let remediation = || {
         if deferred {
             ConflictRemediationMode::Deferred(&queue)
         } else {
-            ConflictRemediationMode::Inline(cube.as_ref())
+            ConflictRemediationMode::Inline {
+                cube: cube.as_ref(),
+                carry_policy: Default::default(),
+            }
         }
     };
     assert!(
@@ -550,7 +565,6 @@ async fn running_findings_absorption(deferred: bool) {
             ConflictDetectOptions {
                 feature_flags: None,
                 remediation: remediation(),
-                deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
             },
         )
@@ -581,7 +595,6 @@ async fn running_findings_absorption(deferred: bool) {
             ConflictDetectOptions {
                 feature_flags: None,
                 remediation: remediation(),
-                deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
             },
         )
@@ -771,7 +784,7 @@ async fn queue_eviction_absorbs_into_pending_findings_revision_without_spawning_
 
     let mut clean_probe = probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::clean()), "head-1");
     clean_probe.base_ref_oid = Some("base-1".into());
-    let handoff = queue_eviction::on_queue_conflict_eviction(
+    let handoff = on_queue_conflict_eviction(
         &db,
         pub_.as_ref(),
         &checker,
@@ -848,6 +861,7 @@ async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_re
         Some(findings.id.as_str())
     );
 
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let notifier = RecordingLiveWorkerNotifier::default();
     assert!(
         on_conflict_detected_with_options(
@@ -859,7 +873,6 @@ async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_re
             ConflictDetectOptions {
                 feature_flags: None,
                 remediation: ConflictRemediationMode::Disabled,
-                deferral: boss_feature_flags::ConflictDeferralArm::Off,
                 live_worker_notifier: Some(&notifier),
             },
         )
@@ -911,10 +924,21 @@ async fn blocked_dependency_absorbing_revision_does_not_churn_attempts_across_re
 #[tokio::test]
 async fn disabled_absorption_mints_dedicated_fifo_revision() {
     let dir = tempdir().unwrap();
-    let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-    let flag = boss_feature_flags::CONFLICT_ABSORB_INTO_PENDING_REVISION_FLAG;
+    let mut registry = boss_feature_flags::REGISTRY.clone();
+    registry.extend(
+        boss_engine_runtime::conflict_remediation::FLAG_DECLARATION
+            .entries
+            .iter()
+            .map(|entry| entry.spec.clone()),
+    );
+    let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::with_registries(
+        dir.path().join("flags.toml"),
+        registry,
+        boss_feature_flags::EXPERIMENT_REGISTRY.clone(),
+    ));
+    let flag = &boss_engine_runtime::conflict_remediation::CONFLICT_ABSORB_INTO_PENDING_REVISION;
     assert!(flags.is_enabled(flag));
-    flags.set(flag, false).unwrap();
+    flags.set(flag.name, false).unwrap();
     // Detection and queue eviction both honor the disabled flag for pending
     // and running writers, preserving FIFO without a live-worker notice.
     for (queue_eviction, running) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -946,42 +970,33 @@ async fn disabled_absorption_mints_dedicated_fifo_revision() {
                 )
                 .unwrap();
         }
-        let notifier = RecordingLiveWorkerNotifier::default();
+        db.record_merge_intent(&chore, pr, None).unwrap();
+        let notifier = Arc::new(RecordingLiveWorkerNotifier::default());
+        let host = boss_engine_runtime::merge_poller_adapters::CoreSweepHost::with_remediation(None)
+            .with_feature_flags(flags.clone());
+        host.set_live_worker_notifier(notifier.clone());
         let candidate = candidate(&product, &chore, pr);
         let probe = probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
-        if queue_eviction {
-            let handoff = queue_eviction::on_queue_conflict_eviction_with_notifier(
-                &db,
-                &publisher,
-                &checker,
-                &candidate,
-                &probe,
-                ConflictRevisionSpawnOptions {
-                    use_small_agent_profile: false,
-                    colliding_pr: None,
-                    feature_flags: Some(&flags),
-                    live_worker_notifier: Some(&notifier),
-                },
-            )
-            .await;
-            assert_eq!(handoff, boss_engine_merge_poller::QueueConflictHandoff::RevisionSpawned);
+        let signal = if queue_eviction {
+            boss_engine_runtime::conflict_watch::ConflictSignal::Verdict {
+                source: boss_engine_runtime::merge_conflict_handoff::ConflictSource::TrunkQueueEviction,
+                colliding_pr: None,
+            }
         } else {
-            assert!(
-                on_conflict_detected_with_options(
-                    &db,
-                    &publisher,
-                    &checker,
-                    &candidate,
-                    &probe,
-                    ConflictDetectOptions {
-                        remediation: ConflictRemediationMode::Disabled,
-                        deferral: ConflictDeferralArm::Off,
-                        live_worker_notifier: Some(&notifier),
-                        feature_flags: Some(&flags),
-                    },
-                )
-                .await
+            boss_engine_runtime::conflict_watch::ConflictSignal::Mergeability {
+                remediation: ConflictRemediationMode::Disabled,
+            }
+        };
+        let started = host
+            .resolve_conflict(&db, &publisher, &checker, &candidate, &probe, signal)
+            .await;
+        if queue_eviction {
+            assert_eq!(
+                started.into_handoff(),
+                boss_engine_merge_poller::QueueConflictHandoff::RevisionSpawned
             );
+        } else {
+            assert!(started.changed());
         }
         assert!(notifier.delivered.lock().unwrap().is_empty());
         let attempt = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
@@ -992,7 +1007,8 @@ async fn disabled_absorption_mints_dedicated_fifo_revision() {
         };
         assert!(dedicated.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX));
         let conn = db.connect().unwrap();
-        let prerequisites = boss_engine_runtime::work_dependencies::prerequisites_of(&conn, &dedicated_id, Some("blocks")).unwrap();
+        let prerequisites =
+            boss_engine_runtime::work_dependencies::prerequisites_of(&conn, &dedicated_id, Some("blocks")).unwrap();
         assert!(
             prerequisites.iter().any(|edge| edge.prerequisite_id == findings.id),
             "dedicated conflict revision must wait behind earlier findings"
