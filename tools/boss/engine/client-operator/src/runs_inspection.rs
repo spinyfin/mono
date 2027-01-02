@@ -6,7 +6,7 @@ use boss_protocol_client_convert::{
     hosted_pane_status_to_proto, launch_prompt_state_to_proto, launch_prompt_summary_to_proto,
     live_status_debug_report_to_proto, live_worker_state_to_proto, probe_delivery_state_to_proto,
     probe_resume_evidence_to_proto, task_runtime_to_proto, tmux_worker_status_to_proto, work_execution_to_proto,
-    work_item_attention_item_to_proto, work_item_to_json, work_run_to_proto, worker_pool_entry_to_proto,
+    work_item_attention_item_to_proto, work_item_to_proto, work_run_to_proto, worker_pool_entry_to_proto,
     workspace_pool_entry_to_proto,
 };
 use boss_protocol_client_operator::v1::{
@@ -278,10 +278,9 @@ pub(crate) async fn get_work_item_detail(
 ) -> Result<Response<GetWorkItemDetailResponse>, Box<Status>> {
     validate_required_id(&req.work_item, "work_item")?;
     match dispatch(runtime, peer_pid, FrontendRequest::GetWorkItem { id: req.work_item }).await? {
-        FrontendEvent::WorkItemResult { item } => {
-            let work_item_json = work_item_to_json(&item).map_err(|err| Box::new(Status::internal(err.to_string())))?;
-            Ok(Response::new(GetWorkItemDetailResponse { work_item_json }))
-        }
+        FrontendEvent::WorkItemResult { item } => Ok(Response::new(GetWorkItemDetailResponse {
+            work_item: Some(work_item_to_proto(&item)),
+        })),
         other => Err(unexpected_event("GetWorkItemDetail", other)),
     }
 }

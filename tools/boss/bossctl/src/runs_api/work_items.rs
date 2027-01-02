@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use boss_client::RpcCallError;
 use boss_protocol::{FrontendEvent, WorkAttentionItem, WorkItem, rpc};
-use boss_protocol_client_convert::{work_item_attention_item_from_proto, work_item_from_json};
+use boss_protocol_client_convert::{work_item_attention_item_from_proto, work_item_from_proto};
 use boss_protocol_client_operator::v1::{GetWorkItemDetailRequest, ListWorkItemAttentionItemsRequest};
 
 use super::{CallDecision, InspectionClient, InspectionError};
@@ -37,9 +37,12 @@ pub(crate) async fn resolve_work_item_for_inspection(
         Ok(CallDecision::FallbackLegacy)
     };
     match decision {
-        Ok(CallDecision::Ready(response)) => work_item_from_json(&response.into_inner().work_item_json)
-            .map(Some)
-            .context("decoding GetWorkItemDetail response"),
+        Ok(CallDecision::Ready(response)) => response
+            .into_inner()
+            .work_item
+            .context("GetWorkItemDetail response has no work item")
+            .and_then(|record| work_item_from_proto(record).context("decoding GetWorkItemDetail response"))
+            .map(Some),
         Ok(CallDecision::FallbackLegacy) => resolve_work_item_ref(client.legacy_client().await?, reference).await,
         Err(InspectionError::Reply(message)) => work_item_lookup_refused(message),
         Err(InspectionError::Transport(error)) => Err(error).context("resolving work item"),

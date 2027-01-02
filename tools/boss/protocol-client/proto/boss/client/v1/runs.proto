@@ -2,6 +2,7 @@ syntax = "proto3";
 package boss.client.v1;
 
 import "boss/client/v1/work_catalog.proto";
+import "boss/client/v1/work_item.proto";
 
 // Operator execution, proposal, and transcript read operations (local Unix
 // socket only; excluded from the iOS Swift proto bundle until a mobile client
@@ -830,11 +831,8 @@ message GetWorkItemDetailRequest {
 }
 
 message GetWorkItemDetailResponse {
-  // The complete `boss_protocol::WorkItem` (a product, project, task or chore,
-  // tagged by `item_type`) in its JSON form. It is carried whole rather than
-  // mirrored field by field so that a field added to the domain type cannot be
-  // dropped here; `boss_protocol_client_convert::work_item_from_json` decodes it.
-  string work_item_json = 1;
+  // The complete product, project, task or chore.
+  WorkRecord work_item = 1;
 }
 
 message WorkItemAttentionItem {

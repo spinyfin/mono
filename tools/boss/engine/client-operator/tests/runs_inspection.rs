@@ -25,7 +25,7 @@ use boss_protocol_client_convert::{
     hosted_pane_status_from_proto, launch_prompt_state_from_proto, launch_prompt_summary_from_proto,
     live_status_debug_report_from_proto, live_worker_state_from_proto, probe_delivery_state_from_proto,
     probe_resume_evidence_from_proto, task_runtime_from_proto, tmux_worker_status_from_proto,
-    work_execution_from_proto, work_item_attention_item_from_proto, work_item_from_json, work_run_from_proto,
+    work_execution_from_proto, work_item_attention_item_from_proto, work_item_from_proto, work_run_from_proto,
     worker_pool_entry_from_proto, workspace_pool_entry_from_proto,
 };
 use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
@@ -635,7 +635,7 @@ async fn all_inspection_rpcs_round_trip_and_admit_legacy_requests() {
         .unwrap()
         .into_inner();
     assert_eq!(
-        serde_json::to_value(work_item_from_json(&detail.work_item_json).unwrap()).unwrap(),
+        serde_json::to_value(work_item_from_proto(detail.work_item.unwrap()).unwrap()).unwrap(),
         serde_json::to_value(&sample.work_item).unwrap()
     );
     let missing_item = fx

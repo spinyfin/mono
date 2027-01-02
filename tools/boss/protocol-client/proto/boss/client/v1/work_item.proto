@@ -1,0 +1,1344 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/work_catalog.proto";
+
+// The typed form of `boss_protocol::WorkItem` and everything it carries. Every
+// message mirrors the domain type named after the `WorkRecord` prefix, field for
+// field; `boss-protocol-client-convert` destructures both sides exhaustively, so a
+// field added to the domain type does not compile until it is mapped here. A
+// `*_json` field holds a free-form value that has no schema in the domain either.
+
+// A product, project, task or chore.
+message WorkRecord {
+  oneof variant {
+    WorkRecordProduct product = 1;
+    WorkRecordProject project = 2;
+    WorkRecordTask task = 3;
+    WorkRecordTask chore = 4;
+  }
+}
+
+// A variant that carries no data.
+message WorkRecordUnit {}
+
+message WorkRecordProduct {
+  string id = 1;
+  string created_at = 2;
+  string description = 3;
+  string name = 4;
+  string slug = 5;
+  string status = 6;
+  string updated_at = 7;
+  optional string last_status_actor = 8;
+  optional string status_basis = 9;
+  optional string default_model = 10;
+  optional string default_driver = 11;
+  optional string design_repo = 12;
+  optional string dispatch_preamble = 13;
+  optional string design_guidance = 14;
+  optional string docs_repo = 15;
+  WorkRecordEditorialRules editorial_rules = 16;
+  optional string external_tracker_config_json = 17;
+  optional string external_tracker_kind = 18;
+  optional string repo_remote_url = 19;
+  optional string worker_branch_prefix = 20;
+  optional string merge_mechanism = 21;
+}
+
+message WorkRecordEditorialRules {
+  WorkRecordBranchNaming branch_naming = 1;
+  WorkRecordTrailerPolicy commit_trailer_policy = 2;
+  repeated WorkRecordRedactionRule redactions = 3;
+  WorkRecordTemplatePolicy template_policy = 4;
+  optional string instructions = 5;
+}
+
+message WorkRecordBranchNamingCustomPrefix {
+  string prefix = 1;
+}
+
+message WorkRecordBranchNaming {
+  oneof variant {
+    WorkRecordUnit boss_exec_prefix = 1;
+    WorkRecordUnit opaque_hash = 2;
+    WorkRecordBranchNamingCustomPrefix custom_prefix = 3;
+  }
+}
+
+enum WorkRecordTrailerPolicy {
+  WORK_RECORD_TRAILER_POLICY_UNSPECIFIED = 0;
+  WORK_RECORD_TRAILER_POLICY_DEFAULT = 1;
+  WORK_RECORD_TRAILER_POLICY_NO_AI_TRAILER = 2;
+}
+
+message WorkRecordRedactionRule {
+  WorkRecordRedactionKind kind = 1;
+  string pattern = 2;
+  string replacement = 3;
+}
+
+enum WorkRecordRedactionKind {
+  WORK_RECORD_REDACTION_KIND_UNSPECIFIED = 0;
+  WORK_RECORD_REDACTION_KIND_REWRITE = 1;
+  WORK_RECORD_REDACTION_KIND_BLOCK = 2;
+}
+
+enum WorkRecordTemplatePolicy {
+  WORK_RECORD_TEMPLATE_POLICY_UNSPECIFIED = 0;
+  WORK_RECORD_TEMPLATE_POLICY_OFF = 1;
+  WORK_RECORD_TEMPLATE_POLICY_ADVISE = 2;
+  WORK_RECORD_TEMPLATE_POLICY_ENFORCE = 3;
+}
+
+message WorkRecordProject {
+  string id = 1;
+  optional int64 short_id = 2;
+  string product_id = 3;
+  string created_at = 4;
+  string description = 5;
+  string goal = 6;
+  string last_status_actor = 7;
+  optional string status_basis = 8;
+  string name = 9;
+  string priority = 10;
+  string slug = 11;
+  WorkRecordProjectStatus status = 12;
+  string updated_at = 13;
+  optional string design_doc_branch = 14;
+  optional string design_doc_path = 15;
+  optional string design_doc_repo_remote_url = 16;
+  optional string parked_at = 17;
+  optional string parked_by = 18;
+  optional string parked_reason = 19;
+  optional string parked_via = 20;
+}
+
+enum WorkRecordProjectStatus {
+  WORK_RECORD_PROJECT_STATUS_UNSPECIFIED = 0;
+  WORK_RECORD_PROJECT_STATUS_PLANNED = 1;
+  WORK_RECORD_PROJECT_STATUS_ACTIVE = 2;
+  WORK_RECORD_PROJECT_STATUS_BLOCKED = 3;
+  WORK_RECORD_PROJECT_STATUS_DONE = 4;
+  WORK_RECORD_PROJECT_STATUS_ARCHIVED = 5;
+}
+
+message WorkRecordTask {
+  string id = 1;
+  WorkRecordOperatorQuestionView operator_question = 2;
+  optional int64 short_id = 3;
+  string product_id = 4;
+  bool autostart = 5;
+  bool deferred = 6;
+  bool human_driven = 7;
+  bool design_reasoning_effort_xhigh = 8;
+  optional string completion_summary = 9;
+  repeated WorkRecordBlockedSignal blocked_signals = 10;
+  int64 ci_attempts_used = 11;
+  string created_at = 12;
+  string created_via = 13;
+  string description = 14;
+  bool has_in_progress_revision = 15;
+  optional string merge_revision_work = 16;
+  bool in_revision_blocked_only = 17;
+  WorkRecordStatusReasonSummary in_progress_revision_status = 18;
+  WorkRecordStatusReasonSummary blocked_status_summary = 19;
+  bool has_in_progress_ci_fix_revision = 20;
+  optional string ci_continuation = 21;
+  bool has_attachments = 22;
+  PlanTaskKind kind = 23;
+  string last_status_actor = 24;
+  string name = 25;
+  string priority = 26;
+  optional string critical_set_by = 27;
+  optional string critical_set_at = 28;
+  optional string parked_at = 29;
+  optional string parked_by = 30;
+  optional string parked_reason = 31;
+  optional string parked_via = 32;
+  optional string parked_until = 33;
+  WorkRecordTaskStatus status = 34;
+  string updated_at = 35;
+  optional string archived_by = 36;
+  optional string archived_at = 37;
+  optional string archived_reason = 38;
+  optional string blocked_attempt_id = 39;
+  optional string blocked_reason = 40;
+  optional string blocked_detail = 41;
+  optional int64 ci_attempt_budget = 42;
+  optional string ci_required_detail = 43;
+  optional string ci_required_state = 44;
+  optional string completed_at = 45;
+  optional string deleted_at = 46;
+  optional PlanEffortLevel effort_level = 47;
+  optional string effort_matched_rule = 48;
+  optional string effort_reasons = 49;
+  WorkRecordWorkItemExternalRef external_ref = 50;
+  optional string merge_queue_state = 51;
+  optional string merge_queue_detail = 52;
+  WorkRecordMergeIntent merge_intent = 53;
+  optional string pr_mergeable_state = 54;
+  bool conflict_resolution_deferred = 55;
+  WorkRecordAutoStopNotice auto_stop_notice = 56;
+  optional string model_override = 57;
+  WorkRecordNavigatorProjection navigator = 58;
+  optional WorkRecordReasoningMode reasoning = 59;
+  optional string driver = 60;
+  optional int64 ordinal = 61;
+  optional string parent_task_id = 62;
+  optional string pr_state_polled_at = 63;
+  optional string pr_url = 64;
+  optional string project_id = 65;
+  optional string repo_remote_url = 66;
+  optional string review_guide_lifecycle = 67;
+  optional string review_guide_readable_version_id = 68;
+  optional string review_guide_selected_comparison_id = 69;
+  optional bool review_guide_stale_source = 70;
+  optional string review_guide_update_status = 71;
+  optional string review_guide_error = 72;
+  optional bool review_guide_eligible = 73;
+  optional string review_guide_skip_reason = 74;
+  optional string review_required_detail = 75;
+  optional string review_required_state = 76;
+  int64 review_cycle = 77;
+  optional string last_reviewed_sha = 78;
+  optional string revision_parent_pr_url = 79;
+  optional int64 revision_seq = 80;
+  optional string source_automation_id = 81;
+  bool ai_reviewing = 82;
+  bool board_folded_revision = 83;
+  optional string ai_review_stage = 84;
+  optional string ai_review_state = 85;
+  WorkRecordAiReviewBadge ai_review_badge = 86;
+  optional string ai_review_findings_revision_id = 87;
+  bool ready_for_review = 88;
+  optional WorkRecordReviewSection review_section = 89;
+  optional string pr_updated_at = 90;
+  optional string review_blocked_reason = 91;
+  optional string review_card_summary = 92;
+  optional string review_blocked_category = 93;
+  repeated WorkRecordCiFailureClassification ci_failure_classifications = 94;
+  WorkRecordTaskCiState ci_state = 95;
+  WorkRecordMergeBlockingState merge_blocking_state = 96;
+  WorkRecordMergePopoverStatus merge_popover_status = 97;
+  WorkRecordFileCountAllowance file_count_allowance = 98;
+  WorkRecordDesignPlanMergeSignoff design_plan_signoff = 99;
+  WorkRecordProjectDesignDocState doc_link_state = 100;
+  optional int64 origin_task_short_id = 101;
+  optional int64 origin_pr_number = 102;
+  optional string dispatch_failed_reason = 103;
+  optional string dispatch_failed_error = 104;
+  optional string dispatch_failed_at = 105;
+  repeated string tags = 106;
+  WorkRecordWorkProvenance provenance = 107;
+}
+
+message WorkRecordOperatorQuestionView {
+  string id = 1;
+  string text = 2;
+  WorkRecordOperatorAnswerType answer_type = 3;
+  string explanation = 4;
+  string asked_at = 5;
+  string execution_id = 6;
+  optional string run_summary = 7;
+  WorkRecordOperatorQuestionProvenance provenance = 8;
+  bool preparing = 9;
+  optional string question_kind = 10;
+}
+
+message WorkRecordOperatorAnswerTypeYesNoWait {
+  string name = 1;
+  string brief = 2;
+}
+
+message WorkRecordOperatorAnswerTypeCreatePrerequisiteTask {
+  string name = 1;
+  string brief = 2;
+  WorkRecordFileCountBypassSpec file_count_bypass = 3;
+  WorkRecordAnswerOptionLabels option_labels = 4;
+  optional string existing_id = 5;
+  optional string existing_pr = 6;
+}
+
+message WorkRecordOperatorAnswerTypeLinkPrerequisiteTask {
+  optional string existing_id = 1;
+  optional string existing_pr = 2;
+  string work_item_id = 3;
+  string name = 4;
+  optional string pr_url = 5;
+}
+
+message WorkRecordOperatorAnswerTypeMultipleChoice {
+  repeated string choices = 1;
+  repeated WorkRecordOperatorChoiceOption options = 2;
+  WorkRecordScopeDeferralStatus scope_deferral = 3;
+}
+
+message WorkRecordOperatorAnswerTypePerItemChoice {
+  repeated WorkRecordOperatorChoiceItem items = 1;
+  repeated string choices = 2;
+  repeated string bulk_labels = 3;
+  WorkRecordOperatorQuestionSubject subject = 4;
+}
+
+message WorkRecordOperatorAnswerType {
+  oneof variant {
+    WorkRecordUnit yes_no = 1;
+    WorkRecordOperatorAnswerTypeYesNoWait yes_no_wait = 2;
+    WorkRecordOperatorAnswerTypeCreatePrerequisiteTask create_prerequisite_task = 3;
+    WorkRecordOperatorAnswerTypeLinkPrerequisiteTask link_prerequisite_task = 4;
+    WorkRecordOperatorAnswerTypeMultipleChoice multiple_choice = 5;
+    WorkRecordOperatorAnswerTypePerItemChoice per_item_choice = 6;
+  }
+}
+
+message WorkRecordFileCountBypassSpec {
+  uint32 files = 1;
+  uint32 limit = 2;
+  optional string split_clunky_reason = 3;
+}
+
+message WorkRecordAnswerOptionLabels {
+  string yes = 1;
+  string no = 2;
+}
+
+message WorkRecordOperatorChoiceOption {
+  WorkRecordChoiceDisposition disposition = 1;
+  string label = 2;
+  optional string addendum = 3;
+  optional string target = 4;
+}
+
+enum WorkRecordChoiceDisposition {
+  WORK_RECORD_CHOICE_DISPOSITION_UNSPECIFIED = 0;
+  WORK_RECORD_CHOICE_DISPOSITION_RESUME = 1;
+  WORK_RECORD_CHOICE_DISPOSITION_ARCHIVE = 2;
+  WORK_RECORD_CHOICE_DISPOSITION_PARK = 3;
+  WORK_RECORD_CHOICE_DISPOSITION_REMOVE_DEPENDENCY = 4;
+  WORK_RECORD_CHOICE_DISPOSITION_RESTART = 5;
+  WORK_RECORD_CHOICE_DISPOSITION_ARCHIVE_REVISION = 6;
+  WORK_RECORD_CHOICE_DISPOSITION_RETRY_CI = 7;
+  WORK_RECORD_CHOICE_DISPOSITION_FORCE_MERGE = 8;
+  WORK_RECORD_CHOICE_DISPOSITION_REWRITE_ONTO_BASE = 9;
+}
+
+message WorkRecordScopeDeferralStatus {
+  repeated string untracked_findings = 1;
+  bool claimed_tracking = 2;
+  bool required_by_original_brief = 3;
+  string gives_up = 4;
+  string confirm_effect = 5;
+  optional string reject_effect = 6;
+  repeated string choice_effects = 7;
+  repeated string archived_task_ids = 8;
+  repeated WorkRecordScopeDeferralRecord records = 9;
+}
+
+message WorkRecordScopeDeferralRecord {
+  string id = 1;
+  string work_item_id = 2;
+  string summary = 3;
+  optional string display_id = 4;
+  optional string status = 5;
+  optional string pr_url = 6;
+  optional string reason = 7;
+}
+
+message WorkRecordOperatorChoiceItem {
+  WorkRecordScopeDeferralStatus scope_deferral = 1;
+  string id = 2;
+  string label = 3;
+  optional string severity = 4;
+  optional string summary = 5;
+  optional string file = 6;
+  optional string detail = 7;
+  optional string evidence = 8;
+  optional string recommendation = 9;
+  optional string recommended_choice = 10;
+  optional string source_url = 11;
+  optional string source_label = 12;
+}
+
+message WorkRecordOperatorQuestionSubject {
+  optional int64 pr_number = 1;
+  optional string pr_url = 2;
+  optional string work_item_id = 3;
+  optional string work_item_name = 4;
+}
+
+message WorkRecordOperatorQuestionProvenance {
+  bool forwarded_rewrite = 1;
+  string gatekeeper_event_id = 2;
+  WorkRecordOperatorQuestionProvenanceOrigin origin = 3;
+  optional string decision_summary = 4;
+  WorkRecordOperatorQuestionOriginalSnapshot original_question = 5;
+}
+
+enum WorkRecordOperatorQuestionProvenanceOrigin {
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_UNSPECIFIED = 0;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_REWRITTEN = 1;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_RAISED_BY_COORDINATOR = 2;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_SUPERSEDED_BY_NEWER_EVENT = 3;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_UNAVAILABLE = 4;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_TIMEOUT = 5;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_LOOP_CAP = 6;
+  WORK_RECORD_OPERATOR_QUESTION_PROVENANCE_ORIGIN_PASSTHROUGH_RATE_LIMIT = 7;
+}
+
+message WorkRecordOperatorQuestionOriginalSnapshot {
+  string explanation = 1;
+  string text = 2;
+  optional string run_summary = 3;
+}
+
+message WorkRecordBlockedSignal {
+  string work_item_id = 1;
+  string created_at = 2;
+  string reason = 3;
+  optional string attempt_id = 4;
+  optional string cleared_at = 5;
+}
+
+message WorkRecordStatusReasonSummary {
+  string tone = 1;
+  string summary = 2;
+  optional string next_step = 3;
+  optional string detail = 4;
+  repeated WorkRecordWaitBlockerRef blockers = 5;
+  repeated WorkRecordWaitBlockerRef wait_chain = 6;
+  optional string next_actor = 7;
+  bool reason_unknown = 8;
+  optional string dispatch_wait_reason = 9;
+  optional string link_url = 10;
+  optional string link_label = 11;
+}
+
+message WorkRecordWaitBlockerRef {
+  string work_item_id = 1;
+  string product_id = 2;
+  optional int64 short_id = 3;
+  string kind = 4;
+  string title = 5;
+  string status = 6;
+  optional string pr_url = 7;
+  optional string pr_label = 8;
+  optional string state_label = 9;
+  optional string next_actor = 10;
+}
+
+enum WorkRecordTaskStatus {
+  WORK_RECORD_TASK_STATUS_UNSPECIFIED = 0;
+  WORK_RECORD_TASK_STATUS_TODO = 1;
+  WORK_RECORD_TASK_STATUS_ACTIVE = 2;
+  WORK_RECORD_TASK_STATUS_BLOCKED = 3;
+  WORK_RECORD_TASK_STATUS_IN_REVIEW = 4;
+  WORK_RECORD_TASK_STATUS_DONE = 5;
+  WORK_RECORD_TASK_STATUS_ARCHIVED = 6;
+}
+
+message WorkRecordWorkItemExternalRef {
+  string canonical_id = 1;
+  string kind = 2;
+  string raw_json = 3;
+  string web_url = 4;
+  optional string synced_at = 5;
+  optional string unbound_at = 6;
+}
+
+message WorkRecordMergeIntent {
+  string id = 1;
+  string work_item_id = 2;
+  string pr_url = 3;
+  string status = 4;
+  optional string approved_head_sha = 5;
+  optional string decided_head_sha = 6;
+  optional string reason = 7;
+  optional string detail = 8;
+  WorkRecordMergeHeadBounce head_bounce = 9;
+  optional int64 retry_at = 10;
+  optional string stale_head_sha = 11;
+  int64 automatic_merges = 12;
+  string requested_at = 13;
+  optional string ended_at = 14;
+}
+
+message WorkRecordMergeHeadBounce {
+  string approved_head = 1;
+  string current_head = 2;
+  WorkRecordMergeHeadBounceReason reason = 3;
+}
+
+enum WorkRecordMergeHeadBounceReason {
+  WORK_RECORD_MERGE_HEAD_BOUNCE_REASON_UNSPECIFIED = 0;
+  WORK_RECORD_MERGE_HEAD_BOUNCE_REASON_REVIEWED_COMMITS_REWRITTEN = 1;
+  WORK_RECORD_MERGE_HEAD_BOUNCE_REASON_COMMITS_APPENDED = 2;
+  WORK_RECORD_MERGE_HEAD_BOUNCE_REASON_AUTOMATIC_FIXES_CHANGED_REVIEWED_HEAD = 3;
+  WORK_RECORD_MERGE_HEAD_BOUNCE_REASON_HUMAN_OR_UNKNOWN_CHANGES = 4;
+}
+
+message WorkRecordAutoStopNotice {
+  int64 audit_id = 1;
+  string reason_code = 2;
+  optional string detail = 3;
+  string changed_at = 4;
+  bool autostart_disabled = 5;
+  bool execution_abandoned = 6;
+}
+
+message WorkRecordNavigatorProjection {
+  uint32 version = 1;
+  string root_task_id = 2;
+  WorkRecordNavigatorRoot root = 3;
+}
+
+message WorkRecordNavigatorRoot {
+  WorkRecordNavigatorRunbook runbook = 1;
+  repeated WorkRecordNavigatorAction actions = 2;
+  repeated WorkRecordNavigatorActivityRef activities = 3;
+  repeated WorkRecordNavigatorCommand commands = 4;
+  WorkRecordNavigatorDetail default_detail = 5;
+  WorkRecordNavigatorReason reason = 6;
+  string reason_label = 7;
+  WorkRecordNavigatorRevisionSummary revisions = 8;
+  WorkRecordNavigatorSection section = 9;
+  string sort_key = 10;
+  WorkRecordNavigatorMergeEvidence merge_evidence = 11;
+}
+
+message WorkRecordNavigatorRunbook {
+  uint32 applicable_total = 1;
+  uint32 checked = 2;
+  uint32 unverifiable_done = 3;
+  uint32 regressed = 4;
+  uint32 awaiting_approval = 5;
+  uint32 active_actions = 6;
+  bool can_complete = 7;
+}
+
+message WorkRecordNavigatorActionAttention {
+  string attention_id = 1;
+  WorkRecordNavigatorHumanAction kind = 2;
+  string task_id = 3;
+}
+
+message WorkRecordNavigatorActionOpenInput {
+  WorkRecordNavigatorActivityRef activity = 1;
+}
+
+message WorkRecordNavigatorAction {
+  oneof variant {
+    WorkRecordNavigatorActionAttention attention = 1;
+    WorkRecordNavigatorActionOpenInput open_input = 2;
+    WorkRecordUnit unknown = 3;
+  }
+}
+
+enum WorkRecordNavigatorHumanAction {
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_UNSPECIFIED = 0;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_QUESTION = 1;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_INPUT = 2;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_INTERVENTION = 3;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_HUMAN_TASK = 4;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_REVIEW = 5;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_MERGE = 6;
+  WORK_RECORD_NAVIGATOR_HUMAN_ACTION_UNKNOWN = 7;
+}
+
+message WorkRecordNavigatorActivityRef {
+  string execution_id = 1;
+  string task_id = 2;
+  optional string run_id = 3;
+  optional int64 started_at = 4;
+}
+
+message WorkRecordNavigatorCommand {
+  WorkRecordNavigatorCommandKind kind = 1;
+  string task_id = 2;
+}
+
+enum WorkRecordNavigatorCommandKind {
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_UNSPECIFIED = 0;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_START = 1;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_RETRY = 2;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_PARK = 3;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_EDIT_BRIEF = 4;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_CANCEL_MERGE = 5;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_GENERATE_GUIDE = 6;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_OPEN_PR = 7;
+  WORK_RECORD_NAVIGATOR_COMMAND_KIND_UNKNOWN = 8;
+}
+
+enum WorkRecordNavigatorDetail {
+  WORK_RECORD_NAVIGATOR_DETAIL_UNSPECIFIED = 0;
+  WORK_RECORD_NAVIGATOR_DETAIL_ACTIVITY = 1;
+  WORK_RECORD_NAVIGATOR_DETAIL_ATTENTION = 2;
+  WORK_RECORD_NAVIGATOR_DETAIL_REVIEW = 3;
+  WORK_RECORD_NAVIGATOR_DETAIL_HISTORY = 4;
+  WORK_RECORD_NAVIGATOR_DETAIL_UNKNOWN = 5;
+}
+
+message WorkRecordNavigatorReasonMerged {
+  WorkRecordNavigatorMergeEvidence evidence = 1;
+}
+
+message WorkRecordNavigatorReasonActive {
+  WorkRecordNavigatorActivityKind activity = 1;
+}
+
+message WorkRecordNavigatorReasonHuman {
+  WorkRecordNavigatorHumanAction action = 1;
+}
+
+message WorkRecordNavigatorReasonWaiting {
+  WorkRecordNavigatorWait wait = 1;
+}
+
+message WorkRecordNavigatorReason {
+  oneof variant {
+    WorkRecordNavigatorReasonMerged merged = 1;
+    WorkRecordNavigatorReasonActive active = 2;
+    WorkRecordNavigatorReasonHuman human = 3;
+    WorkRecordNavigatorReasonWaiting waiting = 4;
+    WorkRecordUnit unknown = 5;
+  }
+}
+
+message WorkRecordNavigatorMergeEvidence {
+  string pr_url = 1;
+  string observed_at = 2;
+  optional string merged_at = 3;
+}
+
+enum WorkRecordNavigatorActivityKind {
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_UNSPECIFIED = 0;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_IMPLEMENTING = 1;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_REVISING = 2;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_FIXING_CI = 3;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_RESOLVING_CONFLICT = 4;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_REVIEWING = 5;
+  WORK_RECORD_NAVIGATOR_ACTIVITY_KIND_UNKNOWN = 6;
+}
+
+message WorkRecordNavigatorWaitNotBefore {
+  string at = 1;
+}
+
+message WorkRecordNavigatorWaitDeferredConflict {
+  optional string blocker = 1;
+}
+
+message WorkRecordNavigatorWaitDiagnostic {
+  string label = 1;
+}
+
+message WorkRecordNavigatorWait {
+  oneof variant {
+    WorkRecordUnit failed = 1;
+    WorkRecordUnit interrupted = 2;
+    WorkRecordUnit queued = 3;
+    WorkRecordUnit ready = 4;
+    WorkRecordUnit starting = 5;
+    WorkRecordUnit waiting = 6;
+    WorkRecordUnit activity_unavailable = 7;
+    WorkRecordUnit waiting_review = 8;
+    WorkRecordUnit waiting_checks = 9;
+    WorkRecordUnit merging = 10;
+    WorkRecordUnit applying_review = 11;
+    WorkRecordUnit review_queued = 12;
+    WorkRecordUnit repair_queued = 13;
+    WorkRecordUnit waiting_dependency = 14;
+    WorkRecordUnit focus_held = 15;
+    WorkRecordUnit dispatch_paused = 16;
+    WorkRecordUnit capacity = 17;
+    WorkRecordUnit quota = 18;
+    WorkRecordUnit backoff = 19;
+    WorkRecordUnit chain_hold = 20;
+    WorkRecordNavigatorWaitNotBefore not_before = 21;
+    WorkRecordUnit parked = 22;
+    WorkRecordUnit deferred = 23;
+    WorkRecordNavigatorWaitDeferredConflict deferred_conflict = 24;
+    WorkRecordUnit human_work = 25;
+    WorkRecordUnit unavailable_parent = 26;
+    WorkRecordNavigatorWaitDiagnostic diagnostic = 27;
+    WorkRecordUnit completed_without_pr = 28;
+    WorkRecordUnit merge_unverified = 29;
+    WorkRecordUnit unknown = 30;
+  }
+}
+
+message WorkRecordNavigatorRevisionSummary {
+  uint32 open = 1;
+  uint32 total = 2;
+  optional string current_task_id = 3;
+}
+
+enum WorkRecordNavigatorSection {
+  WORK_RECORD_NAVIGATOR_SECTION_UNSPECIFIED = 0;
+  WORK_RECORD_NAVIGATOR_SECTION_READY = 1;
+  WORK_RECORD_NAVIGATOR_SECTION_WORKING = 2;
+  WORK_RECORD_NAVIGATOR_SECTION_NEEDS_ATTENTION = 3;
+  WORK_RECORD_NAVIGATOR_SECTION_BACKLOG = 4;
+  WORK_RECORD_NAVIGATOR_SECTION_LANDED = 5;
+  WORK_RECORD_NAVIGATOR_SECTION_UNKNOWN = 6;
+}
+
+enum WorkRecordReasoningMode {
+  WORK_RECORD_REASONING_MODE_UNSPECIFIED = 0;
+  WORK_RECORD_REASONING_MODE_STANDARD = 1;
+  WORK_RECORD_REASONING_MODE_INVESTIGATION = 2;
+}
+
+message WorkRecordAiReviewBadge {
+  string label = 1;
+  string system_image = 2;
+  string tooltip = 3;
+  WorkRecordAiReviewLastReview last_review = 4;
+  optional string tooltip_after_review = 5;
+  optional string findings_markdown = 6;
+  optional uint32 finding_count = 7;
+  optional string findings_revision_title = 8;
+  optional string findings_revision_status = 9;
+  WorkRecordAiReviewSeverityCounts severity_counts = 10;
+  optional string skip_gate_outcome = 11;
+  WorkRecordNonBlockingReviewRoutingSummary non_blocking_routing = 12;
+}
+
+message WorkRecordAiReviewLastReview {
+  string reviewed_sha = 1;
+  optional int64 reviewed_at = 2;
+  optional int64 finding_count = 3;
+  bool completed_clean = 4;
+}
+
+message WorkRecordAiReviewSeverityCounts {
+  int64 critical = 1;
+  int64 high = 2;
+  int64 medium = 3;
+  int64 low = 4;
+}
+
+message WorkRecordNonBlockingReviewRoutingSummary {
+  string verdict_id = 1;
+  repeated WorkRecordNonBlockingFindingDestination destinations = 2;
+  string head_sha = 3;
+  uint32 remaining_count = 4;
+  uint32 routed_count = 5;
+  uint32 total_count = 6;
+}
+
+message WorkRecordNonBlockingFindingDestination {
+  string work_item_id = 1;
+  WorkRecordNonBlockingFindingRouteAction action = 2;
+  bool created = 3;
+  repeated string finding_ids = 4;
+  PlanTaskKind kind = 5;
+  WorkRecordTaskStatus status = 6;
+  string title = 7;
+}
+
+enum WorkRecordNonBlockingFindingRouteAction {
+  WORK_RECORD_NON_BLOCKING_FINDING_ROUTE_ACTION_UNSPECIFIED = 0;
+  WORK_RECORD_NON_BLOCKING_FINDING_ROUTE_ACTION_FIX_IN_PR = 1;
+  WORK_RECORD_NON_BLOCKING_FINDING_ROUTE_ACTION_FOLLOW_UP_AFTER_MERGE = 2;
+}
+
+enum WorkRecordReviewSection {
+  WORK_RECORD_REVIEW_SECTION_UNSPECIFIED = 0;
+  WORK_RECORD_REVIEW_SECTION_NEEDS_ATTENTION = 1;
+  WORK_RECORD_REVIEW_SECTION_READY = 2;
+  WORK_RECORD_REVIEW_SECTION_IN_REVISION = 3;
+  WORK_RECORD_REVIEW_SECTION_AI_REVIEW = 4;
+  WORK_RECORD_REVIEW_SECTION_PENDING = 5;
+  WORK_RECORD_REVIEW_SECTION_BLOCKED = 6;
+}
+
+message WorkRecordCiFailureClassification {
+  string id = 1;
+  string work_item_id = 2;
+  string pr_url = 3;
+  string head_sha = 4;
+  string check_name = 5;
+  optional string build_id = 6;
+  string job_id = 7;
+  optional string host = 8;
+  string verdict = 9;
+  string decision = 10;
+  optional string matched_signature = 11;
+  optional string signal_label = 12;
+  optional string log_excerpt = 13;
+  optional string retry_job_id = 14;
+  optional string retry_source_job_id = 15;
+  optional string prior_host = 16;
+  optional string retry_host = 17;
+  bool same_host_retry = 18;
+  optional string refunded_attempt_id = 19;
+  optional string display_summary = 20;
+  string created_at = 21;
+}
+
+message WorkRecordTaskCiState {
+  WorkRecordTaskCiOverallState state = 1;
+  repeated WorkRecordTaskCiCheck checks = 2;
+  optional string head_sha = 3;
+  optional string observed_at = 4;
+}
+
+enum WorkRecordTaskCiOverallState {
+  WORK_RECORD_TASK_CI_OVERALL_STATE_UNSPECIFIED = 0;
+  WORK_RECORD_TASK_CI_OVERALL_STATE_PENDING = 1;
+  WORK_RECORD_TASK_CI_OVERALL_STATE_PASSING = 2;
+  WORK_RECORD_TASK_CI_OVERALL_STATE_FAILING = 3;
+  WORK_RECORD_TASK_CI_OVERALL_STATE_UNKNOWN = 4;
+}
+
+message WorkRecordTaskCiCheck {
+  string name = 1;
+  optional string status = 2;
+  optional string conclusion = 3;
+  optional bool required = 4;
+  optional string target_url = 5;
+  optional string surface = 6;
+}
+
+message WorkRecordMergeBlockingState {
+  string kind = 1;
+  string badge_label = 2;
+  string status_line = 3;
+  string tooltip = 4;
+  optional string next_actor = 5;
+  optional string next_step = 6;
+  optional string popover_title = 7;
+  bool conflict_fix_failed = 8;
+  optional string active_revision_id = 9;
+}
+
+message WorkRecordMergePopoverStatus {
+  WorkRecordMergePopoverStage stage = 1;
+  WorkRecordMergeRequestEnded ended_request = 2;
+  bool request_merge = 3;
+  WorkRecordMergeRepairReview repair_review = 4;
+  string summary = 5;
+  string detail = 6;
+  repeated WorkRecordWaitBlockerRef blockers = 7;
+  string tone = 8;
+  optional string next_actor = 9;
+  optional string next_step = 10;
+  optional string action = 11;
+  bool retry_conflict_fix = 12;
+  optional string running_revision_id = 13;
+}
+
+enum WorkRecordMergePopoverStage {
+  WORK_RECORD_MERGE_POPOVER_STAGE_UNSPECIFIED = 0;
+  WORK_RECORD_MERGE_POPOVER_STAGE_UNREQUESTED = 1;
+  WORK_RECORD_MERGE_POPOVER_STAGE_REQUESTED = 2;
+  WORK_RECORD_MERGE_POPOVER_STAGE_MERGED = 3;
+  WORK_RECORD_MERGE_POPOVER_STAGE_BASE_UPDATE = 4;
+  WORK_RECORD_MERGE_POPOVER_STAGE_CONFLICT_RESOLUTION = 5;
+  WORK_RECORD_MERGE_POPOVER_STAGE_CI_REPAIR = 6;
+  WORK_RECORD_MERGE_POPOVER_STAGE_AI_REVIEW = 7;
+  WORK_RECORD_MERGE_POPOVER_STAGE_REVISION = 8;
+  WORK_RECORD_MERGE_POPOVER_STAGE_GITHUB_RETRY = 9;
+  WORK_RECORD_MERGE_POPOVER_STAGE_CHECKS = 10;
+  WORK_RECORD_MERGE_POPOVER_STAGE_IN_QUEUE = 11;
+  WORK_RECORD_MERGE_POPOVER_STAGE_HUMAN_REVIEW = 12;
+  WORK_RECORD_MERGE_POPOVER_STAGE_ENDED = 13;
+}
+
+message WorkRecordMergeRequestEnded {
+  WorkRecordMergeRequestEndReason reason = 1;
+  repeated string files = 2;
+  string approved_head = 3;
+  string repaired_head = 4;
+  string detail = 5;
+  WorkRecordMergeRepairComparison comparison = 6;
+}
+
+enum WorkRecordMergeRequestEndReason {
+  WORK_RECORD_MERGE_REQUEST_END_REASON_UNSPECIFIED = 0;
+  WORK_RECORD_MERGE_REQUEST_END_REASON_OUTSIDE_SCOPE = 1;
+  WORK_RECORD_MERGE_REQUEST_END_REASON_REVERSED_OWNER_DECISION = 2;
+  WORK_RECORD_MERGE_REQUEST_END_REASON_MISSING_MAIN_SNAPSHOT = 3;
+}
+
+message WorkRecordMergeRepairComparison {
+  string approved_base = 1;
+  string repaired_base = 2;
+  repeated WorkRecordMergeRepairFileComparison files = 3;
+}
+
+message WorkRecordMergeRepairFileComparison {
+  string file = 1;
+  string approved_patch = 2;
+  string repaired_patch = 3;
+}
+
+message WorkRecordMergeRepairReview {
+  string summary = 1;
+  optional string primary_concern = 2;
+  repeated WorkRecordMergeRepairReviewItem items = 3;
+  string detail = 4;
+}
+
+message WorkRecordMergeRepairReviewItem {
+  string file = 1;
+  string description = 2;
+}
+
+message WorkRecordFileCountAllowance {
+  uint32 files = 1;
+  uint32 limit = 2;
+  string execution_id = 3;
+  string recorded_at = 4;
+  string summary = 5;
+}
+
+message WorkRecordDesignPlanMergeSignoff {
+  WorkRecordDesignPlanMergeSignoffState state = 1;
+  string proposal_id = 2;
+  string reviewed_pr_url = 3;
+  string reviewed_pr_head_sha = 4;
+  optional string current_pr_head_sha = 5;
+  uint64 in_scope_entry_count = 6;
+  uint64 deferred_entry_count = 7;
+  uint64 estimated_changed_files = 8;
+  uint64 estimated_changed_lines = 9;
+  bool size_signoff_required = 10;
+  optional string size_note = 11;
+  string size_summary = 12;
+  repeated string scope_decisions = 13;
+  string approval_statement = 14;
+  bool blocks_merge = 15;
+  optional string merge_blocked_reason = 16;
+}
+
+enum WorkRecordDesignPlanMergeSignoffState {
+  WORK_RECORD_DESIGN_PLAN_MERGE_SIGNOFF_STATE_UNSPECIFIED = 0;
+  WORK_RECORD_DESIGN_PLAN_MERGE_SIGNOFF_STATE_PENDING_MERGE = 1;
+  WORK_RECORD_DESIGN_PLAN_MERGE_SIGNOFF_STATE_MERGE_REQUESTED = 2;
+  WORK_RECORD_DESIGN_PLAN_MERGE_SIGNOFF_STATE_STALE_HEAD = 3;
+  WORK_RECORD_DESIGN_PLAN_MERGE_SIGNOFF_STATE_APPROVED = 4;
+}
+
+message WorkRecordProjectDesignDocStateResolved {
+  WorkRecordResolvedDesignDoc resolved = 1;
+  optional string workspace_path = 2;
+  string web_url = 3;
+  optional string raw_content_url = 4;
+}
+
+message WorkRecordProjectDesignDocStateBroken {
+  string reason = 1;
+}
+
+message WorkRecordProjectDesignDocState {
+  oneof variant {
+    WorkRecordUnit not_set = 1;
+    WorkRecordProjectDesignDocStateResolved resolved = 2;
+    WorkRecordProjectDesignDocStateBroken broken = 3;
+  }
+}
+
+message WorkRecordResolvedDesignDoc {
+  string branch = 1;
+  optional string fetch_ref = 2;
+  WorkRecordResolvedDesignDocKind kind = 3;
+  string path = 4;
+  string repo_remote_url = 5;
+}
+
+message WorkRecordResolvedDesignDocKindSameProduct {
+  string product_id = 1;
+}
+
+message WorkRecordResolvedDesignDocKindOtherProduct {
+  string product_id = 1;
+}
+
+message WorkRecordResolvedDesignDocKind {
+  oneof variant {
+    WorkRecordResolvedDesignDocKindSameProduct same_product = 1;
+    WorkRecordResolvedDesignDocKindOtherProduct other_product = 2;
+    WorkRecordUnit external = 3;
+  }
+}
+
+message WorkRecordWorkProvenance {
+  WorkRecordWorkProvenanceCreatorKind creator_kind = 1;
+  string creator_label = 2;
+  string created_at = 3;
+  string summary = 4;
+  WorkRecordWorkProvenanceAvailability availability = 5;
+  repeated WorkRecordWorkProvenancePart parts = 6;
+  repeated WorkRecordWorkProvenanceSource sources = 7;
+  optional string creator_actor = 8;
+  optional string created_via = 9;
+  optional string reason = 10;
+  WorkRecordCreationTrigger trigger = 11;
+}
+
+enum WorkRecordWorkProvenanceCreatorKind {
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_UNSPECIFIED = 0;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_HUMAN_CLI = 1;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_HUMAN_APP = 2;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_HUMAN_PR_COMMENT = 3;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_COORDINATOR_CHAT = 4;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_WORKER = 5;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_BACKGROUND_COORDINATOR = 6;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_AUTOMATION = 7;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_PR_REVIEW = 8;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_CI_FIX = 9;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_MERGE_CONFLICT = 10;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_FOLLOWUP = 11;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_FILE_LIMIT_SPLIT = 12;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_PREREQUISITE = 13;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_DEFERRED_SCOPE = 14;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_IDEA_GRADUATION = 15;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_DOC_COMMENT = 16;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_ATTENTION = 17;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_EXTERNAL_TRACKER = 18;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_PROGRESSION = 19;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_FLAG_CLEANUP = 20;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_ENGINE_AUTO = 21;
+  WORK_RECORD_WORK_PROVENANCE_CREATOR_KIND_LEGACY_UNKNOWN = 22;
+}
+
+enum WorkRecordWorkProvenanceAvailability {
+  WORK_RECORD_WORK_PROVENANCE_AVAILABILITY_UNSPECIFIED = 0;
+  WORK_RECORD_WORK_PROVENANCE_AVAILABILITY_RECORDED = 1;
+  WORK_RECORD_WORK_PROVENANCE_AVAILABILITY_RECOVERED = 2;
+  WORK_RECORD_WORK_PROVENANCE_AVAILABILITY_LEGACY = 3;
+  WORK_RECORD_WORK_PROVENANCE_AVAILABILITY_UNAVAILABLE = 4;
+}
+
+message WorkRecordWorkProvenancePartText {
+  string text = 1;
+}
+
+message WorkRecordWorkProvenancePartSource {
+  uint64 source_index = 1;
+  string label = 2;
+}
+
+message WorkRecordWorkProvenancePartTimestamp {
+  string value = 1;
+}
+
+message WorkRecordWorkProvenancePart {
+  oneof variant {
+    WorkRecordWorkProvenancePartText text = 1;
+    WorkRecordWorkProvenancePartSource source = 2;
+    WorkRecordWorkProvenancePartTimestamp timestamp = 3;
+  }
+}
+
+message WorkRecordWorkProvenanceSourceWorkItem {
+  string id = 1;
+  optional int64 short_id = 2;
+  optional string product_id = 3;
+  optional string product_slug = 4;
+  optional string name = 5;
+  bool unavailable = 6;
+}
+
+message WorkRecordWorkProvenanceSourceProject {
+  string id = 1;
+  optional string name = 2;
+  optional string product_id = 3;
+  bool unavailable = 4;
+}
+
+message WorkRecordWorkProvenanceSourcePullRequest {
+  optional string url = 1;
+  optional int64 number = 2;
+  optional string repo = 3;
+}
+
+message WorkRecordWorkProvenanceSourcePrComment {
+  string url = 1;
+  string comment_id = 2;
+}
+
+message WorkRecordWorkProvenanceSourceDigestEvent {
+  string event_id = 1;
+  optional string trigger_kind = 2;
+  optional string handled_work_item_id = 3;
+  optional int64 handled_work_item_short_id = 4;
+  optional string handled_work_item_product_id = 5;
+  optional string handled_work_item_name = 6;
+  bool handled_work_item_unavailable = 7;
+}
+
+message WorkRecordWorkProvenanceSourceAutomation {
+  string automation_id = 1;
+  optional string name = 2;
+  bool unavailable = 3;
+}
+
+message WorkRecordWorkProvenanceSourceReviewBatch {
+  optional string batch_id = 1;
+  optional string proposal_id = 2;
+  optional string execution_id = 3;
+  optional string phase = 4;
+  optional uint32 finding_count = 5;
+}
+
+message WorkRecordWorkProvenanceSourceSplitFollowup {
+  string relation = 1;
+  optional string origin_work_item_id = 2;
+  optional int64 origin_short_id = 3;
+  optional string origin_product_id = 4;
+  optional string origin_name = 5;
+  optional string proposal_id = 6;
+  optional string attention_id = 7;
+  optional string idea_id = 8;
+  bool unavailable = 9;
+}
+
+message WorkRecordWorkProvenanceSourceCoordinatorChat {
+  optional string session_id = 1;
+  optional string generation_id = 2;
+  optional string message_id = 3;
+  optional string sent_at = 4;
+  optional string transport = 5;
+}
+
+message WorkRecordWorkProvenanceSourceWorkerExecution {
+  string execution_id = 1;
+  optional string work_item_id = 2;
+}
+
+message WorkRecordWorkProvenanceSourceExternalTracker {
+  string tracker_kind = 1;
+  string canonical_id = 2;
+  optional string web_url = 3;
+}
+
+message WorkRecordWorkProvenanceSourceDesignDoc {
+  string path = 1;
+  optional string repo_remote_url = 2;
+  optional string git_ref = 3;
+  optional string web_url = 4;
+}
+
+message WorkRecordWorkProvenanceSourceCiBuild {
+  optional int64 number = 1;
+  optional string url = 2;
+}
+
+message WorkRecordWorkProvenanceSourceThread {
+  string thread_id = 1;
+  optional string message_id = 2;
+  optional string label = 3;
+}
+
+message WorkRecordWorkProvenanceSource {
+  oneof variant {
+    WorkRecordWorkProvenanceSourceWorkItem work_item = 1;
+    WorkRecordWorkProvenanceSourceProject project = 2;
+    WorkRecordWorkProvenanceSourcePullRequest pull_request = 3;
+    WorkRecordWorkProvenanceSourcePrComment pr_comment = 4;
+    WorkRecordWorkProvenanceSourceDigestEvent digest_event = 5;
+    WorkRecordWorkProvenanceSourceAutomation automation = 6;
+    WorkRecordWorkProvenanceSourceReviewBatch review_batch = 7;
+    WorkRecordWorkProvenanceSourceSplitFollowup split_followup = 8;
+    WorkRecordWorkProvenanceSourceCoordinatorChat coordinator_chat = 9;
+    WorkRecordWorkProvenanceSourceWorkerExecution worker_execution = 10;
+    WorkRecordWorkProvenanceSourceExternalTracker external_tracker = 11;
+    WorkRecordWorkProvenanceSourceDesignDoc design_doc = 12;
+    WorkRecordWorkProvenanceSourceCiBuild ci_build = 13;
+    WorkRecordWorkProvenanceSourceThread thread = 14;
+  }
+}
+
+message WorkRecordCreationTriggerDirectRequest {
+  string actor = 1;
+  string created_via = 2;
+}
+
+message WorkRecordCreationTriggerApprovedDesignPlan {
+  string design_task_id = 1;
+  optional string plan_proposal_id = 2;
+  optional string approved_by = 3;
+  optional string approved_at = 4;
+  WorkRecordTriggerDoc design_doc = 5;
+  optional string planner_run_id = 6;
+}
+
+message WorkRecordCreationTriggerStoredDesignPlan {
+  string design_task_id = 1;
+  optional string plan_proposal_id = 2;
+  WorkRecordTriggerDoc design_doc = 3;
+  string planner_run_id = 4;
+}
+
+message WorkRecordCreationTriggerDesignPlanner {
+  optional string design_task_id = 1;
+  optional string planner_run_id = 2;
+  WorkRecordTriggerDoc design_doc = 3;
+}
+
+message WorkRecordCreationTriggerProjectDesignSeed {
+  string project_id = 1;
+}
+
+message WorkRecordCreationTriggerProjectPlanRecovery {
+  string project_id = 1;
+}
+
+message WorkRecordCreationTriggerDesignPostmortem {
+  string project_id = 1;
+}
+
+message WorkRecordCreationTriggerPostmortemFollowup {
+  string postmortem_task_id = 1;
+  string project_id = 2;
+}
+
+message WorkRecordCreationTriggerAutomationRun {
+  string automation_id = 1;
+}
+
+message WorkRecordCreationTriggerMergeConflict {
+  WorkRecordTriggerPullRequest pr = 1;
+  string conflict_attempt_id = 2;
+}
+
+message WorkRecordCreationTriggerCiFailure {
+  WorkRecordTriggerPullRequest pr = 1;
+  string remediation_id = 2;
+  optional string head_sha = 3;
+  WorkRecordTriggerCiBuild build = 4;
+}
+
+message WorkRecordCreationTriggerReviewFindings {
+  WorkRecordTriggerPullRequest pr = 1;
+  optional string review_batch_id = 2;
+  optional string proposal_id = 3;
+  optional string review_run_id = 4;
+  bool post_merge = 5;
+}
+
+message WorkRecordCreationTriggerReviewScopeGate {
+  WorkRecordTriggerPullRequest pr = 1;
+  optional string review_batch_id = 2;
+  optional string proposal_id = 3;
+}
+
+message WorkRecordCreationTriggerWorkerFollowupProposal {
+  string proposal_id = 1;
+  optional string origin_work_item_id = 2;
+}
+
+message WorkRecordCreationTriggerAnsweredQuestionGroup {
+  string attention_group_id = 1;
+}
+
+message WorkRecordCreationTriggerCoordinatorCandidate {
+  string candidate_id = 1;
+}
+
+message WorkRecordCreationTriggerGatekeeperAction {
+  string gatekeeper_event_id = 1;
+}
+
+message WorkRecordCreationTriggerPreservedRevision {
+  string revision_id = 1;
+  string chain_root_id = 2;
+}
+
+message WorkRecordCreationTriggerStandingMergeRequest {
+  WorkRecordTriggerPullRequest pr = 1;
+}
+
+message WorkRecordCreationTriggerDeferredScope {
+  string origin_work_item_id = 1;
+  optional string proposal_id = 2;
+}
+
+message WorkRecordCreationTriggerPrerequisiteSplit {
+  WorkRecordTriggerSplitStep step = 1;
+  string origin_work_item_id = 2;
+  optional string proposal_id = 3;
+}
+
+message WorkRecordCreationTriggerCommentFeedback {
+  optional string comment_series_id = 1;
+  optional string artifact_kind = 2;
+  optional string artifact_id = 3;
+}
+
+message WorkRecordCreationTriggerProgression {
+  string action = 1;
+  string source_work_item_id = 2;
+}
+
+message WorkRecordCreationTriggerFlagCleanup {
+  string flag = 1;
+}
+
+message WorkRecordCreationTriggerExternalTrackerImport {
+  string tracker_kind = 1;
+  string canonical_id = 2;
+  optional string url = 3;
+}
+
+message WorkRecordCreationTriggerIdeaGraduation {
+  string idea_id = 1;
+}
+
+message WorkRecordCreationTrigger {
+  oneof variant {
+    WorkRecordCreationTriggerDirectRequest direct_request = 1;
+    WorkRecordCreationTriggerApprovedDesignPlan approved_design_plan = 2;
+    WorkRecordCreationTriggerStoredDesignPlan stored_design_plan = 3;
+    WorkRecordCreationTriggerDesignPlanner design_planner = 4;
+    WorkRecordCreationTriggerProjectDesignSeed project_design_seed = 5;
+    WorkRecordCreationTriggerProjectPlanRecovery project_plan_recovery = 6;
+    WorkRecordCreationTriggerDesignPostmortem design_postmortem = 7;
+    WorkRecordCreationTriggerPostmortemFollowup postmortem_followup = 8;
+    WorkRecordCreationTriggerAutomationRun automation_run = 9;
+    WorkRecordCreationTriggerMergeConflict merge_conflict = 10;
+    WorkRecordCreationTriggerCiFailure ci_failure = 11;
+    WorkRecordCreationTriggerReviewFindings review_findings = 12;
+    WorkRecordCreationTriggerReviewScopeGate review_scope_gate = 13;
+    WorkRecordCreationTriggerWorkerFollowupProposal worker_followup_proposal = 14;
+    WorkRecordCreationTriggerAnsweredQuestionGroup answered_question_group = 15;
+    WorkRecordCreationTriggerCoordinatorCandidate coordinator_candidate = 16;
+    WorkRecordCreationTriggerGatekeeperAction gatekeeper_action = 17;
+    WorkRecordCreationTriggerPreservedRevision preserved_revision = 18;
+    WorkRecordCreationTriggerStandingMergeRequest standing_merge_request = 19;
+    WorkRecordCreationTriggerDeferredScope deferred_scope = 20;
+    WorkRecordCreationTriggerPrerequisiteSplit prerequisite_split = 21;
+    WorkRecordCreationTriggerCommentFeedback comment_feedback = 22;
+    WorkRecordCreationTriggerProgression progression = 23;
+    WorkRecordCreationTriggerFlagCleanup flag_cleanup = 24;
+    WorkRecordCreationTriggerExternalTrackerImport external_tracker_import = 25;
+    WorkRecordCreationTriggerIdeaGraduation idea_graduation = 26;
+  }
+}
+
+message WorkRecordTriggerDoc {
+  optional string repo_remote_url = 1;
+  string path = 2;
+  optional string git_ref = 3;
+}
+
+message WorkRecordTriggerPullRequest {
+  optional string url = 1;
+  optional int64 number = 2;
+  optional string repo = 3;
+}
+
+message WorkRecordTriggerCiBuild {
+  optional int64 number = 1;
+  optional string url = 2;
+}
+
+enum WorkRecordTriggerSplitStep {
+  WORK_RECORD_TRIGGER_SPLIT_STEP_UNSPECIFIED = 0;
+  WORK_RECORD_TRIGGER_SPLIT_STEP_FILE_LIMIT_SPLIT = 1;
+  WORK_RECORD_TRIGGER_SPLIT_STEP_PREREQUISITE = 2;
+  WORK_RECORD_TRIGGER_SPLIT_STEP_CONTINUATION = 3;
+}
