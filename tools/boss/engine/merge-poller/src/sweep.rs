@@ -325,6 +325,9 @@ pub(crate) async fn reconcile_batch_unlocked(
         crate::probe_tier::merging_pr_urls_for_reconcile(&merge_lists, &probe_urls, merge_in_flight.as_ref(), None)
     };
     if probe_urls.is_empty() {
+        if let Some(host) = host {
+            host.reconcile_merge_priority_labels(work_db, &HashMap::new()).await;
+        }
         tracing::debug!(
             pr_count = pr_urls.len(),
             skipped_backed_off = skipped_backed_off.len(),
@@ -489,6 +492,18 @@ pub(crate) async fn reconcile_batch_unlocked(
             Some(&expected_probe_urls),
         )
         .await;
+    if let Some(host) = host {
+        let observed_labels: HashMap<String, Vec<String>> = probe_results
+            .iter()
+            .filter_map(|(url, result)| match result {
+                Ok(probed) if matches!(probed.state, PrLifecycleState::Open(_)) => {
+                    Some((url.clone(), probed.labels.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        host.reconcile_merge_priority_labels(work_db, &observed_labels).await;
+    }
     if let Some(host) = host {
         let due = host
             .reconcile_ci_continuations(work_db, publisher, &probe_results, Some(&expected_probe_urls))

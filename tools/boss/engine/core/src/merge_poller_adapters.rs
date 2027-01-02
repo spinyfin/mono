@@ -74,6 +74,10 @@ struct MergeServices {
     background_review: Option<BackgroundReviewRuntimeHandle>,
     /// Where draft publication reads required checks and marks PRs ready.
     draft_github: Arc<dyn GhRunner>,
+    /// Syncs the GitHub PR label that runs PR CI at merge-queue priority while
+    /// a person's merge request is active. `None` disables GitHub label calls
+    /// (unit/integration tests unless overridden).
+    merge_priority_labels: Arc<std::sync::OnceLock<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>>,
 }
 
 impl MergeServices {
@@ -472,6 +476,7 @@ impl CoreSweepHost {
                 custom_review: false,
                 background_review: None,
                 draft_github: Arc::new(CommandGhRunner),
+                merge_priority_labels: Arc::new(std::sync::OnceLock::new()),
             },
             feature_flags: None,
         }
@@ -481,6 +486,25 @@ impl CoreSweepHost {
     pub fn with_draft_github(mut self, github: Arc<dyn GhRunner>) -> Self {
         self.merge.draft_github = github;
         self
+    }
+
+    /// Use `api` to manage the merge-requested PR priority label.
+    pub fn with_merge_priority_labels(
+        self,
+        api: Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>,
+    ) -> Self {
+        let _ = self.merge.merge_priority_labels.set(api);
+        self
+    }
+
+    /// Configure the merge-requested PR priority label API after construction.
+    pub fn set_merge_priority_labels(&self, api: Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>) {
+        let _ = self.merge.merge_priority_labels.set(api);
+    }
+
+    /// Return the configured merge-requested PR priority label API, if any.
+    pub fn merge_priority_labels(&self) -> Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>> {
+        self.merge.merge_priority_labels.get().cloned()
     }
 
     /// Use `executor` for the merge continuation and for turning auto-merge
@@ -883,6 +907,13 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
             tracing::warn!(?err, "could not emit merge intent audit");
         }
+    }
+
+    async fn reconcile_merge_priority_labels(&self, work_db: &WorkDb, observed_labels: &HashMap<String, Vec<String>>) {
+        let Some(api) = self.merge_priority_labels() else {
+            return;
+        };
+        let _ = boss_engine_merge_priority_label::reconcile_all_now(work_db, api.as_ref(), observed_labels).await;
     }
 
     fn queue_requeuer(&self) -> Option<&dyn boss_engine_merge_poller::queue_ci_contract::QueueRequeuer> {

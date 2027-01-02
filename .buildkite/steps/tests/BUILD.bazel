@@ -142,6 +142,7 @@ sh_test(
         "//:.bazelrc",
         "//:.ci.bazelrc",
         "//.buildkite/steps:ci-env.sh",
+        "//.buildkite/steps:exec_with_timeout.py",
         "//.buildkite/steps:remote-execution.sh",
         "//tools/remote-execution:remote-status.sh",
     ],

@@ -1,0 +1,21 @@
+[package]
+name = "boss-engine-merge-priority-label"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+boss-gh-telemetry = { path = "../../gh_telemetry" }
+boss-github = { path = "../../github" }
+boss-task-scope = { path = "../task-scope" }
+boss-work-db = { path = "../work-db" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-work-db = { path = "../work-db" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }

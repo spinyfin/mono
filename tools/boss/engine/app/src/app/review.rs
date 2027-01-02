@@ -839,6 +839,7 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     .publisher(server_state.publisher.clone())
                     .event_bus(server_state.event_bus.clone())
                     .direct_merge_executor(server_state.direct_merge_executor.clone())
+                    .maybe_merge_priority_labels(server_state.sweep_host.merge_priority_labels())
                     .publish_reason("gh_merge_queue_submitted")
                     .always_publish(false)
                     .release_deferred_conflict_on_refusal(true)
@@ -919,6 +920,7 @@ pub(super) struct DirectMergeArmRequest {
     pub publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
     pub event_bus: Arc<EventBus>,
     pub direct_merge_executor: Arc<dyn merge_when_ready::DirectMergeExecutor>,
+    pub merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
     pub publish_reason: &'static str,
     pub always_publish: bool,
     pub release_deferred_conflict_on_refusal: bool,
@@ -952,6 +954,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         publisher,
         event_bus,
         direct_merge_executor,
+        merge_priority_labels,
         publish_reason,
         always_publish,
         release_deferred_conflict_on_refusal,
@@ -1250,6 +1253,13 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 let _ = work_db.set_ci_failure_blocked_detail(&work_item_id, &pr_url, &armed_detail);
             }
             let remembered = remember_merge_request(&work_db, &work_item_id, &pr_url, Some(&success.head_sha));
+            if remembered {
+                boss_engine_merge_priority_label::spawn_mark_pr_now(
+                    work_db.clone(),
+                    merge_priority_labels.clone(),
+                    pr_url.clone(),
+                );
+            }
             tracing::info!(request_id = %request_id, elapsed_ms = record_started.elapsed().as_secs_f64() * 1000.0, "merge request durable write completed");
             // Acknowledge durable acceptance before publication takes the
             // shared decision-feed lock or wakes board readers.
@@ -1317,6 +1327,11 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 reply_already_sent,
             )
             .await;
+            boss_engine_merge_priority_label::spawn_mark_pr_now(
+                work_db.clone(),
+                merge_priority_labels.clone(),
+                pr_url.clone(),
+            );
             if let Some((classification, detail, head)) = failure_observation {
                 work_db.observe_direct_merge_attempt_failed(
                     &work_item_id,
@@ -1379,6 +1394,11 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 reply_already_sent,
             )
             .await;
+            boss_engine_merge_priority_label::spawn_mark_pr_now(
+                work_db.clone(),
+                merge_priority_labels.clone(),
+                pr_url.clone(),
+            );
             if let Some((classification, detail, head)) = failure_observation {
                 work_db.observe_direct_merge_attempt_failed(
                     &work_item_id,
@@ -1443,6 +1463,13 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             };
             // A released conflict becomes the standing request, which keeps
             // what this request confirmed.
+            if conflict_released {
+                boss_engine_merge_priority_label::spawn_mark_pr_now(
+                    work_db.clone(),
+                    merge_priority_labels.clone(),
+                    pr_url.clone(),
+                );
+            }
             let confirmation_kept = conflict_released
                 && work_db
                     .attach_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmation)
@@ -2039,6 +2066,7 @@ pub(super) async fn handle_trunk_queue_merge(
     ) {
         record_after_rebase(&work_db, &work_item_id, &pr_url, after_rebase.as_ref());
         remember_merge_request(&work_db, &work_item_id, &pr_url, None);
+        server_state.spawn_mark_merge_priority_label(pr_url.clone());
         tracing::info!(
             %work_item_id,
             %pr_url,
@@ -2222,6 +2250,9 @@ pub(super) async fn handle_trunk_queue_merge(
                 // A held request already stands. Recording it again would
                 // supersede it and lose the hold the settle step releases.
                 let remembered = !held && remember_merge_request(&work_db, &work_item_id, &pr_url, None);
+                if remembered {
+                    server_state_for_submit.spawn_mark_merge_priority_label(pr_url.clone());
+                }
                 tracing::info!(
                     %work_item_id,
                     %pr_url,

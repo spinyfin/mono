@@ -365,6 +365,9 @@ pub struct ServeOverrides {
     /// consume their responses or transition their records before a request.
     /// `None` uses `CommandMergeProbe`.
     pub merge_poll_probe: Option<Arc<dyn boss_engine_merge_poller::MergeProbe>>,
+    /// Optional merge-requested PR priority label API override for tests.
+    /// Production (when `merge_poll_probe` is `None`) uses `GhMergePriorityLabelApi`.
+    pub merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
     /// Shared worker pid map so a test can register its process as a
     /// worker shell before a subprocess `boss` call is attributed.
     pub worker_registry: Option<boss_engine_runtime::worker_registry::WorkerRegistry>,
@@ -1633,6 +1636,20 @@ async fn serve_scoped(
     // cadence tiers — see `merge_poller::spawn_loop`. It stays idle (one
     // local-DB read, zero Trunk requests) until a `trunk_queue` product's
     // merge button records an active merge intent.
+    let merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>> =
+        if overrides.merge_poll_probe.is_some() {
+            overrides.merge_priority_labels.clone()
+        } else {
+            Some(
+                overrides
+                    .merge_priority_labels
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(boss_engine_merge_priority_label::GhMergePriorityLabelApi::new())),
+            )
+        };
+    if let Some(api) = merge_priority_labels {
+        server_state.sweep_host.set_merge_priority_labels(api);
+    }
     let merge_probe = overrides
         .merge_poll_probe
         .unwrap_or_else(|| Arc::new(CommandMergeProbe::new().with_feature_flags(server_state.feature_flags.clone())));

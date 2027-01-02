@@ -1,0 +1,45 @@
+load("@mono_crates_rs//boss-engine-merge-priority-label:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "merge-priority-label",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_merge_priority_label",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/merge-poller:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/gh_telemetry",
+        "//tools/boss/github",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "merge-priority-label_test",
+    size = "small",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {"//tools/boss/engine/work-db:work_db_test_support": "boss_work_db"},
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/gh_telemetry",
+        "//tools/boss/github",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

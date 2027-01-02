@@ -1136,6 +1136,13 @@ impl ServerState {
         self.coordinator.resolved_session_directory()
     }
 
+    /// Fire-and-forget add of the merge-requested PR priority label so it is
+    /// present before any repair push without blocking or failing the merge.
+    pub(super) fn spawn_mark_merge_priority_label(&self, pr_url: String) {
+        let api = self.sweep_host.merge_priority_labels();
+        boss_engine_merge_priority_label::spawn_mark_pr_now(self.work_db.clone(), api, pr_url);
+    }
+
     /// Resolve the tmux handle for a run recorded with `server_label`:
     /// `socket_tmux` itself, unless the label is the pre-move
     /// [`boss_tmux::SERVER_LABEL`], in which case a `-L boss` handle from the

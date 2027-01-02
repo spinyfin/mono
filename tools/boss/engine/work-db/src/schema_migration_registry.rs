@@ -407,6 +407,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_intent_review_runs::migrate,
         },
         Migration {
+            id: crate::merge::merge_priority_label::MIGRATION_ID.into(),
+            apply: crate::merge::merge_priority_label::migrate,
+        },
+        Migration {
             id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
             apply: crate::ci::ci_queue_requeues::migrate,
         },

@@ -366,6 +366,7 @@ def runtime_libraries():
             "//tools/boss/engine/live-status-runtime",
             "//tools/boss/engine/merge-freshness",
             "//tools/boss/engine/merge-poller",
+            "//tools/boss/engine/merge-priority-label",
             "//tools/boss/engine/metrics",
             "//tools/boss/engine/network-verification",
             "//tools/boss/engine/offsite-backup",

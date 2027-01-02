@@ -413,7 +413,11 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             .is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG)
         {
             match work_db.begin_merge_preparation(&work_item_id, &pr_url, &progress_detail) {
-                Ok(true) => {}
+                Ok(true) => {
+                    // Mark the PR before the rebase push so CI triggered by the
+                    // rebase starts at merge-queue priority.
+                    server_state.spawn_mark_merge_priority_label(pr_url.clone());
+                }
                 Ok(false) => {
                     merge_already_requested(
                         &sink,
@@ -664,6 +668,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     .await;
                     return;
                 }
+                server_state.spawn_mark_merge_priority_label(pr_url.clone());
                 publisher
                     .publish_work_item_changed(&product_id, &work_item_id, "merge_conflict_resolution_requested")
                     .await;
@@ -960,6 +965,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                     .publisher(publisher)
                     .event_bus(server_state.event_bus.clone())
                     .direct_merge_executor(server_state.direct_merge_executor.clone())
+                    .maybe_merge_priority_labels(server_state.sweep_host.merge_priority_labels())
                     .publish_reason("ci_merge_rebase_armed")
                     .always_publish(true)
                     .release_deferred_conflict_on_refusal(false)

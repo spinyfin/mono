@@ -448,6 +448,7 @@ pub(super) async fn handle_known_conflict_merge(
                 let _ = work_db.forget_confirmed_merge_revisions(&confirmation);
             }
             if started {
+                server_state.spawn_mark_merge_priority_label(pr_url.clone());
                 super::review::merge_accepted(sink, request_id, work_item_id, pr_url, accepted_action);
             } else {
                 super::review::merge_storage_error(
