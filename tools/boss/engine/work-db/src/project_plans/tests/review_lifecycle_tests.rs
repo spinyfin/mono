@@ -2424,6 +2424,20 @@ fn human_only_small_plan_requires_merge_signoff_without_size_or_scope() {
             .approval_statement
             .contains("this 1-task implementation plan and 1 human task assigned to you")
     );
+
+    // With the kill switch off, materialisation omits the step, so the signoff
+    // must not promise it.
+    db.set_project_plan_human_steps(false).unwrap();
+    let flag_off = task(&db, &design)
+        .design_plan_signoff
+        .expect("expected design_plan_signoff");
+    assert!(flag_off.human_steps.is_empty());
+    assert!(!flag_off.approval_statement.contains("human task"));
+    assert!(
+        flag_off
+            .approval_statement
+            .contains("this 1-task implementation plan for commit")
+    );
 }
 
 #[test]

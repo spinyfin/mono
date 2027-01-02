@@ -16,6 +16,8 @@ enum DesignPlanReviewComponentScene {
         "card-popover",
         "merge-confirmation-popover",
         "merge-confirmation-dialog",
+        "merge-confirmation-popover-human-steps",
+        "merge-confirmation-dialog-human-steps",
         "merge-repair-review",
     ]
 
@@ -208,7 +210,9 @@ enum DesignPlanReviewComponentScene {
         project.designDocBranch = branch
         project.designDocRepoRemoteURL = repoURL
 
-        let signoff = makeSignoff(for: state)
+        // The human-step confirmation states show the `with-human-steps` plan
+        // on the confirmation surfaces.
+        let signoff = makeSignoff(for: state.hasSuffix("-human-steps") ? "with-human-steps" : state)
         var task = WorkTask(
             id: "task-design-5366",
             productID: product.id,
@@ -335,7 +339,7 @@ enum DesignPlanReviewComponentScene {
     private static func makeView(state: String, size: CGSize) -> some View {
         let (model, task, project) = makeFixture(state: state)
         switch state {
-        case "card-and-merge-popover", "merge-confirmation-popover":
+        case "card-and-merge-popover", "merge-confirmation-popover", "merge-confirmation-popover-human-steps":
             let snapshot = WorkCardSnapshot.build(
                 task: task,
                 context: WorkCardSnapshotContext(
@@ -344,7 +348,7 @@ enum DesignPlanReviewComponentScene {
                     productRepoURL: "git@github.com:spinyfin/mono.git"
                 )
             )
-            let confirming = state == "merge-confirmation-popover"
+            let confirming = state != "card-and-merge-popover"
             HStack(alignment: .top, spacing: 20) {
                 WorkBoardCardItem(
                     task: task,
@@ -376,7 +380,7 @@ enum DesignPlanReviewComponentScene {
             .padding(20)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
-        case "merge-confirmation-dialog":
+        case "merge-confirmation-dialog", "merge-confirmation-dialog-human-steps":
             // System `confirmationDialog` chrome is not painted in a
             // never-presented capture window. This is the same copy and
             // confirm title the dialog uses (`MergeWhenReadyConsent`).

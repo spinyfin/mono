@@ -1079,14 +1079,25 @@ async fn stored_plan_human_steps_are_omitted_when_the_flag_is_off() {
         why_human: "Requires Apple sign-in.".to_owned(),
         done_when: "The app record exists.".to_owned(),
     });
+    let mut secrets = setup.clone();
+    secrets.title = "Add signing secrets".to_owned();
+    secrets.handle = Some("secrets".to_owned());
     let mut code = plan_entry("Add release workflow");
     code.handle = Some("workflow".to_owned());
+    let mut script = plan_entry("Add signing script");
+    script.handle = Some("script".to_owned());
+    let edge = |dependent: &str, prerequisite: &str| ProposedEdge {
+        dependent: dependent.to_owned(),
+        prerequisite: prerequisite.to_owned(),
+    };
+    // script -> two human steps -> workflow, naming one step by title.
     let plan = ProjectPlan {
-        entries: vec![setup, code],
-        edges: vec![ProposedEdge {
-            dependent: "workflow".to_owned(),
-            prerequisite: "apple-setup".to_owned(),
-        }],
+        entries: vec![script, setup, secrets, code],
+        edges: vec![
+            edge("apple-setup", "script"),
+            edge("Add signing secrets", "Create Apple app record"),
+            edge("workflow", "secrets"),
+        ],
         merge_order_hints: vec![],
         confidence: Confidence::High,
         notes: "A stored human step must not become worker work after the kill switch.".to_owned(),
@@ -1103,7 +1114,7 @@ async fn stored_plan_human_steps_are_omitted_when_the_flag_is_off() {
     )
     .await;
     assert!(
-        matches!(outcome, PopulateOutcome::Staged { created: 1, .. }),
+        matches!(outcome, PopulateOutcome::Staged { created: 2, .. }),
         "{outcome:?}"
     );
     let tasks = db.list_tasks(&product_id, Some(&project_id), None, false).unwrap();
@@ -1111,13 +1122,30 @@ async fn stored_plan_human_steps_are_omitted_when_the_flag_is_off() {
         .iter()
         .find(|task| task.name == "Add release workflow")
         .expect("code task should still materialise");
-    assert!(tasks.iter().all(|task| task.name != "Create Apple app record"));
+    assert!(
+        tasks
+            .iter()
+            .all(|task| task.name != "Create Apple app record" && task.name != "Add signing secrets")
+    );
+    let script_task = tasks
+        .iter()
+        .find(|task| task.name == "Add signing script")
+        .expect("code task should still materialise");
     let deps = db
         .list_dependencies(ListDependenciesInput {
             work_item: code_task.id.clone(),
             direction: Some(DependencyDirection::Prereqs),
         })
         .unwrap();
-    assert!(deps.prerequisites.is_empty());
+    let prerequisites: Vec<&str> = deps
+        .prerequisites
+        .iter()
+        .map(|dep| dep.prerequisite_id.as_str())
+        .collect();
+    assert_eq!(
+        prerequisites,
+        [script_task.id.as_str()],
+        "ordering through the omitted steps is kept"
+    );
 }
 

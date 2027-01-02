@@ -280,29 +280,58 @@ fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAt
 
 /// Remove human-step entries from a plan that was stored while the feature
 /// was on and is being materialised after `project_plan_human_steps` was
-/// turned off. Edges and merge-order hints that touch an omitted entry are
-/// removed with it, so the remaining code work is never blocked by — and a
-/// manual-only entry is never rewritten as — a worker-dispatched task.
+/// turned off, so a manual-only entry is never rewritten as a
+/// worker-dispatched task. Ordering through an omitted step is kept: its
+/// prerequisites are connected to its dependents. Merge-order hints that touch
+/// an omitted entry are removed with it.
 fn without_human_steps(plan: &ProjectPlan) -> ProjectPlan {
-    let mut omitted_aliases = HashSet::new();
+    // Edges and hints name an entry by title or handle.
+    let mut titles_by_alias = HashMap::new();
+    let mut omitted = Vec::new();
     let mut entries = Vec::with_capacity(plan.entries.len());
     for entry in &plan.entries {
+        let title = entry.title.trim();
+        titles_by_alias.insert(title, title);
+        if let Some(handle) = entry.handle.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            titles_by_alias.insert(handle, title);
+        }
         if entry.human_step.is_some() {
-            omitted_aliases.insert(entry.title.trim().to_owned());
-            if let Some(handle) = entry.handle.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                omitted_aliases.insert(handle.to_owned());
-            }
+            omitted.push(title);
         } else {
             entries.push(entry.clone());
         }
     }
-    let touches_omitted = |endpoint: &str| omitted_aliases.contains(endpoint.trim());
-    let edges = plan
+    let title_of = |alias: &str| {
+        let alias = alias.trim();
+        titles_by_alias.get(alias).copied().unwrap_or(alias).to_owned()
+    };
+    let mut edges: Vec<ProposedEdge> = plan
         .edges
         .iter()
-        .filter(|edge| !touches_omitted(&edge.dependent) && !touches_omitted(&edge.prerequisite))
-        .cloned()
+        .map(|edge| ProposedEdge {
+            dependent: title_of(&edge.dependent),
+            prerequisite: title_of(&edge.prerequisite),
+        })
         .collect();
+    // One step at a time, so a chain of human steps collapses too.
+    for step in &omitted {
+        let (touching, mut kept): (Vec<_>, Vec<_>) = edges
+            .into_iter()
+            .partition(|edge| edge.dependent == *step || edge.prerequisite == *step);
+        for before in touching.iter().filter(|edge| edge.dependent == *step) {
+            for after in touching.iter().filter(|edge| edge.prerequisite == *step) {
+                let bridge = ProposedEdge {
+                    dependent: after.dependent.clone(),
+                    prerequisite: before.prerequisite.clone(),
+                };
+                if bridge.dependent != bridge.prerequisite && !kept.contains(&bridge) {
+                    kept.push(bridge);
+                }
+            }
+        }
+        edges = kept;
+    }
+    let touches_omitted = |alias: &str| omitted.contains(&title_of(alias).as_str());
     let merge_order_hints = plan
         .merge_order_hints
         .iter()

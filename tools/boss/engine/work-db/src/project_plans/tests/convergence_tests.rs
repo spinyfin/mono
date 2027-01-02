@@ -506,3 +506,76 @@ fn over_long_short_versions_are_refused_until_the_switch_is_off() {
     assert_eq!(question.text, "The plan is stuck. How should it proceed?");
     assert!(question.explanation.contains(&over_long.cause));
 }
+
+#[test]
+fn convergence_card_with_hand_off_wording_in_a_human_step_survives_recovery_and_merge() {
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = plan("Hand-off wording");
+    let mut human = plan.entries[0].clone();
+    human.handle = Some("certificate".to_owned());
+    human.title = "Manually export the P12 certificate".to_owned();
+    human.deliverables.clear();
+    human.likely_changed_files.clear();
+    human.estimated_changed_files = 0;
+    human.estimated_changed_lines = 0;
+    human.human_step = Some(boss_protocol::ProjectPlanHumanStep {
+        action: "Manually export the P12 certificate.".to_owned(),
+        why_required: "Signing fails without it.".to_owned(),
+        why_human: "Only you can open the keychain by hand.".to_owned(),
+        done_when: "The certificate file exists.".to_owned(),
+    });
+    plan.entries.push(human);
+    submit_with_bg(&db, &design, &execution, &plan, "hand-off-wording");
+    resolve(
+        &db,
+        &design,
+        GatekeeperResolution::ProjectPlanConvergenceEscalation {
+            assessment: assessment(),
+            findings: vec!["The setup is required.".into()],
+        },
+    );
+    let withdraw = |id: &str| {
+        db.connect()
+            .unwrap()
+            .execute("UPDATE operator_questions SET status = 'withdrawn' WHERE id = ?1", [id])
+            .unwrap();
+    };
+    let assert_card_lists_step = |previous: &str| {
+        let next = current(&db, &design).review.escalation_question_id.unwrap();
+        assert_ne!(next, previous);
+        let questions = db.list_operator_questions(&design).unwrap();
+        let card = questions.iter().find(|q| q.question.id == next).unwrap();
+        assert!(
+            card.question
+                .explanation
+                .contains("Manually export the P12 certificate.")
+        );
+        next
+    };
+
+    let first = current(&db, &design).review.escalation_question_id.unwrap();
+    withdraw(&first);
+    db.enqueue_project_plan_reviews().unwrap();
+    let recovered = assert_card_lists_step(&first);
+
+    // The merge observation raises the card in its own transaction.
+    withdraw(&recovered);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&design])
+        .unwrap();
+    let mut conn = db.connect().unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut pending = PendingEvents::new();
+    ensure_merged_design_plan_route_forward_in_tx(&tx, &mut pending, &design, true, "200").unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+    assert_card_lists_step(&recovered);
+}

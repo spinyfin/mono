@@ -118,12 +118,21 @@ pub(super) fn recovered_card(
         .and_then(|round| round.convergence.as_ref())
         .map(|assessment| {
             let human_steps = super::merge_signoff::in_scope_human_steps(&stored.plan);
-            boss_plan_review::convergence_card_with_human_steps(
-                assessment,
-                &stored.review.findings,
-                closed,
-                &human_steps,
-            )
-            .into()
+            owner_card(assessment, &stored.review.findings, closed, &human_steps)
         }))
+}
+
+/// The convergence decision card, for both the first raise and recovery.
+/// Human-step text is plan/owner data, so the card contract is checked against
+/// the fixed frame without it: a title or action must not trip the contract.
+pub(super) fn owner_card(
+    assessment: &boss_protocol::ProjectPlanConvergence,
+    findings: &[String],
+    closed: bool,
+    human_steps: &[boss_protocol::DesignPlanHumanStep],
+) -> PlanOwnerCard {
+    PlanOwnerCard::with_contract_frame(
+        boss_plan_review::convergence_card_with_human_steps(assessment, findings, closed, human_steps),
+        boss_plan_review::convergence_card(assessment, findings, closed),
+    )
 }

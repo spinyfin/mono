@@ -240,6 +240,14 @@ fn format_what_merge_approves(
         };
     }
     match (disclosures.size_signoff_required, scope_count) {
+        // A human-only signoff whose human steps are switched off.
+        (false, 0) if disclosures.in_scope_entry_count == 0 => format!(
+            "Choosing Merge approves this implementation plan for commit {commit}; it has no implementation tasks to create."
+        ),
+        (false, 0) => format!(
+            "Choosing Merge approves this {}-task implementation plan for commit {commit}, creating those {task_noun} once the design PR merges.",
+            disclosures.in_scope_entry_count,
+        ),
         (true, 0) => format!(
             "Choosing Merge approves this {}-task (~{} files) implementation plan{human_clause} for commit {commit} and creates those {task_noun} once the design PR merges.",
             disclosures.in_scope_entry_count, disclosures.estimated_changed_files,
@@ -285,11 +293,7 @@ pub(super) fn build_validated_disclosures(
         ));
     }
     if !size_signoff && cleaned_decisions.is_empty() {
-        let has_in_scope_human_step = plan
-            .entries
-            .iter()
-            .any(|entry| !entry.deferred && entry.human_step.is_some());
-        if !has_in_scope_human_step {
+        if in_scope_human_steps(plan).is_empty() {
             return Err(refuse(
                 GatekeeperRefusal::InvalidResolution,
                 "merge-signoff requires --size-signoff, at least one --scope-decision, or a plan with an in-scope human_step; use --verdict approve when none applies.",
@@ -679,6 +683,9 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
         return Ok(HashMap::new());
     }
     let flag_enabled = project_plan_merge_approval_enabled(conn)?;
+    // With the flag off, materialisation omits human steps, so the signoff must
+    // not promise them.
+    let human_steps_enabled = super::project_plan_human_steps_enabled(conn)?;
     let placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT t.id, p.proposal_id, p.review_status, p.pr_url, p.pr_head_sha,
@@ -715,9 +722,10 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
         // Deferred human steps are future scope, not owner work being assigned by
         // this Merge. They remain in the stored plan and materialise as
         // deferred tasks, but must not inflate the approval count.
-        let human_steps = serde_json::from_str::<ProjectPlan>(&plan_json)
-            .map(|plan| in_scope_human_steps(&plan))
-            .unwrap_or_default();
+        let human_steps = match serde_json::from_str::<ProjectPlan>(&plan_json) {
+            Ok(plan) if human_steps_enabled => in_scope_human_steps(&plan),
+            _ => Vec::new(),
+        };
         let approval = app_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<ProjectPlanMergeApproval>(raw).ok());

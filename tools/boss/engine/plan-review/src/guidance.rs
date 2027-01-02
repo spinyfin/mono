@@ -69,6 +69,11 @@ pub fn editorial_review_guidance_with_flags(
     } else {
         ""
     };
+    let human_step_signoff = if merge_approval && human_steps {
+        EDITORIAL_REVIEW_HUMAN_STEP_SIGNOFF_CLAUSE
+    } else {
+        ""
+    };
     let escalation_examples = if merge_approval {
         "such as an ambiguous brief or unresolved non-size/scope blocker"
     } else {
@@ -77,7 +82,7 @@ pub fn editorial_review_guidance_with_flags(
     let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples, convergence_review);
     format!(
         "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{human_step_checks}{value_checks}{scope_checks}\n\
-         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{verdicts_after_approve}"
+         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{human_step_signoff}{verdicts_after_approve}"
     )
 }
 
@@ -199,6 +204,9 @@ pub const EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE: &str = ", and confi
 /// Verdict clause documenting `--verdict merge-signoff` while `project_plan_merge_approval` is on.
 pub const EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE: &str = r#".
 - `--verdict merge-signoff [--size-signoff [--size-reason "<why footprint exceeds one capability>"]] [--scope-decision "<verbatim Decision S1: ...>" ...] --summary-file scratch/outcome.json` (or `--scope-decisions-file scratch/scope-decisions.txt`, one verbatim decision per line) when every editorial check passes with zero defects and only plan-size and/or verbatim `## Scope vs. the ask` decisions need owner signoff through the normal Merge action in Review"#;
+
+/// Extends the merge-signoff verdict clause while `project_plan_human_steps` is on.
+pub const EDITORIAL_REVIEW_HUMAN_STEP_SIGNOFF_CLAUSE: &str = ". In-scope `human_step` entries need that signoff too: use `--verdict merge-signoff` for a passing plan that has one, even when there is no plan-size or scope decision";
 
 const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rewrite the plan, modify the design task, or create work items yourself. Task materialisation stays deterministic from the stored, approved plan.
 

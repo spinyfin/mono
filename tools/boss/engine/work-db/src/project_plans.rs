@@ -2122,12 +2122,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             let human_steps = load_project_plan_in_tx(tx, &event.work_item_id)?
                 .map(|stored| merge_signoff::in_scope_human_steps(&stored.plan))
                 .unwrap_or_default();
-            let question =
-                boss_plan_review::convergence_card_with_human_steps(assessment, findings, closed, &human_steps);
-            // Human-step text is plan/owner data: validate the fixed card
-            // frame so a title or action cannot trip the card contract.
-            let frame = boss_plan_review::convergence_card(assessment, findings, closed);
-            Ok::<_, anyhow::Error>(PlanOwnerCard::with_contract_frame(question, frame))
+            Ok::<_, anyhow::Error>(convergence::owner_card(assessment, findings, closed, &human_steps))
         })
         .transpose()?;
     let (verdict, findings, question, merge_signoff_input) = match resolution {
@@ -2424,15 +2419,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     .findings(&findings)
                     .summary(summary)
                     .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
-                    .human_step_titles(
-                        stored
-                            .plan
-                            .entries
-                            .iter()
-                            .filter(|entry| !entry.deferred && entry.human_step.is_some())
-                            .map(|entry| entry.title.as_str())
-                            .collect(),
-                    )
+                    .human_step_titles(cards::human_step_titles(&stored.plan))
                     .design_is_closed(design_is_closed)
                     .build()
                     .card(),

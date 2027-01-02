@@ -5,6 +5,8 @@ use boss_protocol::{
     ProjectPlanEditorialReview, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewVerdict,
 };
 
+use super::merge_signoff::in_scope_human_steps;
+
 /// A card to raise, together with the text the card contract is checked against.
 #[derive(Clone)]
 pub(super) struct PlanOwnerCard {
@@ -72,17 +74,14 @@ fn clean_design_name(design_name: &str) -> String {
 /// Human-readable bullet list of owner-assigned human steps, or empty when
 /// the plan has none.
 fn format_human_steps(plan: &ProjectPlan) -> String {
-    let items: Vec<String> = plan
-        .entries
+    let items: Vec<String> = in_scope_human_steps(plan)
         .iter()
-        .filter(|entry| !entry.deferred)
-        .filter_map(|entry| {
-            let step = entry.human_step.as_ref()?;
-            Some(format!(
+        .map(|step| {
+            format!(
                 "- [Owner action — human task] {}: {}",
-                sanitize_card_text(&entry.title),
+                sanitize_card_text(&step.title),
                 sanitize_card_text(&step.action),
-            ))
+            )
         })
         .collect();
     if items.is_empty() {
@@ -95,11 +94,16 @@ fn format_human_steps(plan: &ProjectPlan) -> String {
     }
 }
 
-fn format_plan_task_list(task_titles: &[&str], human_step_titles: &[&str]) -> String {
+/// Titles of the in-scope human steps, to mark them in a card's task list.
+pub(super) fn human_step_titles(plan: &ProjectPlan) -> Vec<String> {
+    in_scope_human_steps(plan).into_iter().map(|step| step.title).collect()
+}
+
+fn format_plan_task_list(task_titles: &[&str], human_step_titles: &[String]) -> String {
     task_titles
         .iter()
         .map(|title| {
-            if human_step_titles.contains(title) {
+            if human_step_titles.iter().any(|human| human == title) {
                 format!("- [Owner action — human task] {}", sanitize_card_text(title))
             } else {
                 format!("- {}", sanitize_card_text(title))
@@ -220,7 +224,7 @@ pub(super) struct RoundLimit<'a> {
     task_titles: Vec<&'a str>,
     /// Titles of entries in `task_titles` that are owner-assigned human steps.
     #[builder(default)]
-    human_step_titles: Vec<&'a str>,
+    human_step_titles: Vec<String>,
     design_is_closed: bool,
 }
 
@@ -234,15 +238,7 @@ impl<'a> RoundLimit<'a> {
             .findings(&stored.review.findings)
             .summary(stored.review.summary.as_deref().unwrap_or_default())
             .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
-            .human_step_titles(
-                stored
-                    .plan
-                    .entries
-                    .iter()
-                    .filter(|entry| !entry.deferred && entry.human_step.is_some())
-                    .map(|entry| entry.title.as_str())
-                    .collect(),
-            )
+            .human_step_titles(human_step_titles(&stored.plan))
             .design_is_closed(design_is_closed)
             .build()
     }
@@ -318,7 +314,7 @@ pub(super) struct DisclosuresCard<'a> {
     design_name: &'a str,
     disclosures: &'a ProjectPlanMergeDisclosures,
     task_titles: Vec<&'a str>,
-    human_step_titles: Vec<&'a str>,
+    human_step_titles: Vec<String>,
     design_is_closed: bool,
 }
 
@@ -333,13 +329,7 @@ impl<'a> DisclosuresCard<'a> {
             design_name,
             disclosures,
             task_titles: stored.plan.entries.iter().map(|e| e.title.as_str()).collect(),
-            human_step_titles: stored
-                .plan
-                .entries
-                .iter()
-                .filter(|e| !e.deferred && e.human_step.is_some())
-                .map(|e| e.title.as_str())
-                .collect(),
+            human_step_titles: human_step_titles(&stored.plan),
             design_is_closed,
         }
     }
