@@ -93,20 +93,53 @@ rust_test(
     ),
 )
 
-# Strict 20 ms timing assertions compile only in an optimized build. CI
-# (fastbuild) still checks a generous 200 ms bound on the warm prepared
-# decision, which fails if a decision starts doing work proportional to the
-# retained quota history again. Run with `--compilation_mode=opt` to check the
-# 20 ms budgets.
+rust_library(
+    name = "perf_fixtures",
+    testonly = True,
+    srcs = ["tests/perf_fixtures.rs"],
+    crate_name = "perf_fixtures",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ],
+)
+
+# Clock-independent work-count and equivalence test run in CI. Compares small
+# vs 3x histories to verify prepared decisions and unchanged claim/refresh/
+# release retries do not do work proportional to retained history.
 rust_test(
     name = "perf_test",
-    size = "medium",
+    size = "small",
     srcs = ["tests/perf.rs"],
     edition = "2024",
     deps = [
+        ":perf_fixtures",
         ":router-fleet",
         "//tools/boss/engine/work-db",
-        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# Full 30-day history timing test with strict 20 ms budgets. Excluded from PR,
+# main, and merge-queue builds (tags = ["manual"]). Run explicitly in an
+# optimized build:
+#
+#   bazel test --compilation_mode=opt //tools/boss/engine/router-fleet:perf_opt_test
+rust_test(
+    name = "perf_opt_test",
+    size = "medium",
+    srcs = ["tests/perf_opt.rs"],
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        ":perf_fixtures",
+        ":router-fleet",
+        "//tools/boss/engine/work-db",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

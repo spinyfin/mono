@@ -6,6 +6,8 @@ mod prepared;
 mod shadow;
 mod snapshot;
 
+#[doc(hidden)]
+pub use prepared::{DecisionWorkCounts, with_work_counts};
 pub use shadow::PolicyShadowRouter;
 pub use snapshot::load_fleet_snapshot;
 

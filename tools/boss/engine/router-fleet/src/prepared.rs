@@ -2,6 +2,7 @@
 //! decisions against the same loaded inputs avoid rescanning finished runs or
 //! cloning quota history.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 
@@ -14,6 +15,71 @@ use crate::snapshot::{
     build_burn_intervals, cli_hold, credit_coverage, driver_enabled, group_samples_by_driver, overlap,
     populate_driver_windows,
 };
+
+/// Work counters recorded during a shadow routing call for verifying that
+/// decision work does not scale with retained history.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionWorkCounts {
+    /// Quota samples inspected while finding the latest usable sample per driver.
+    pub quota_samples_visited: usize,
+    /// Finished-run index lookups performed (`DriverFinishedIndex::overlap`).
+    pub finished_index_lookups: usize,
+    /// Live runs inspected across all drivers.
+    pub live_runs_visited: usize,
+    /// Burn intervals built from scratch (`build_burn_intervals`).
+    pub burn_intervals_built: usize,
+    /// Burn intervals patched or restored for the excluded execution.
+    pub burn_intervals_patched: usize,
+}
+
+thread_local! {
+    static ACTIVE_WORK_COUNTS: Cell<Option<DecisionWorkCounts>> = const { Cell::new(None) };
+}
+
+fn bump_work_count(update: impl FnOnce(&mut DecisionWorkCounts)) {
+    ACTIVE_WORK_COUNTS.with(|slot| {
+        if let Some(mut counts) = slot.get() {
+            update(&mut counts);
+            slot.set(Some(counts));
+        }
+    });
+}
+
+pub(crate) fn record_quota_sample_visited() {
+    bump_work_count(|c| c.quota_samples_visited += 1);
+}
+
+pub(crate) fn record_finished_index_lookup() {
+    bump_work_count(|c| c.finished_index_lookups += 1);
+}
+
+pub(crate) fn record_live_run_visited() {
+    bump_work_count(|c| c.live_runs_visited += 1);
+}
+
+pub(crate) fn record_burn_interval_built() {
+    bump_work_count(|c| c.burn_intervals_built += 1);
+}
+
+pub(crate) fn record_burn_interval_patched() {
+    bump_work_count(|c| c.burn_intervals_patched += 1);
+}
+
+/// Run `f` on the current thread while recording [`DecisionWorkCounts`].
+#[doc(hidden)]
+pub fn with_work_counts<R>(f: impl FnOnce() -> R) -> (R, DecisionWorkCounts) {
+    struct ResetGuard(Option<DecisionWorkCounts>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ACTIVE_WORK_COUNTS.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = ACTIVE_WORK_COUNTS.with(|slot| slot.replace(Some(DecisionWorkCounts::default())));
+    let _guard = ResetGuard(previous);
+    let result = f();
+    let counts = ACTIVE_WORK_COUNTS.with(|slot| slot.get().unwrap_or_default());
+    (result, counts)
+}
 
 pub(crate) const DRIVER_COUNT: usize = DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER.len();
 
@@ -101,6 +167,7 @@ impl DriverFinishedIndex {
 
     /// Total overlap in seconds of all indexed finished runs with `[start, end]`.
     pub(crate) fn overlap(&self, start: i64, end: i64) -> u64 {
+        record_finished_index_lookup();
         if start >= end || self.times.is_empty() {
             return 0;
         }
@@ -372,6 +439,7 @@ impl PreparedFleetSnapshot {
 
         // Restore any burn intervals modified by the previous excluded execution.
         for idx in dirty_intervals.drain(..) {
+            record_burn_interval_patched();
             if let Some(&(native, auxiliary)) = self.burn.all_live.get(&idx) {
                 let interval = &mut snapshot.burn_intervals[idx];
                 interval.native_worker_seconds = native;
@@ -419,6 +487,7 @@ impl PreparedFleetSnapshot {
                     interval.native_worker_seconds = interval.native_worker_seconds.saturating_sub(sub);
                 }
                 dirty_intervals.push(br.interval_idx);
+                record_burn_interval_patched();
             }
         }
 
@@ -474,6 +543,7 @@ impl PreparedFleetSnapshot {
     fn live_worker_seconds_excluding(&self, di: usize, start: i64, end: i64, excluding_execution: &str) -> u64 {
         let mut seconds = 0_u64;
         for run in &self.history.live_by_driver[di] {
+            record_live_run_visited();
             if run.execution_id == excluding_execution {
                 continue;
             }
