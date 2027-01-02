@@ -6,7 +6,7 @@ import XCTest
 /// input must leave at least 80% of a CPU and 70% of run-loop time idle; normal
 /// update traffic must leave a majority idle. The slack accommodates timer
 /// alignment and shared CI hosts, not a continuously updating layout graph.
-private enum IdleBudget {
+enum IdleBudget {
     static let seconds = 5.0
     static let quietCPUPercent = 20.0
     static let quietAwakePercent = 30.0
@@ -189,14 +189,21 @@ final class AppIdleTests: XCTestCase {
                 "\(line) counters: \(IdleCPUSample.counters(samples))")
         }
         if surface == .coordinator {
-            // Opt-in reproduction inputs (see the app README). CI sets neither.
+            // Opt-in reproduction inputs (see the app README). CI sets none.
             let environment = ProcessInfo.processInfo.environment
             let forceQueued = environment["BOSS_IDLE_FORCE_QUEUED"] == "1"
             let hogs = CPUHogs(count: environment["BOSS_IDLE_CPU_HOGS"].flatMap(Int.init) ?? 0)
             defer { hogs.stop() }
-            print("APPIDLE_EXPERIMENT force_queued=\(forceQueued) cpu_hogs=\(hogs.count)")
+            let load = try AppIdleLoadProcesses(
+                count: environment["BOSS_IDLE_LOAD_PROCESSES"].flatMap(Int.init) ?? 0)
+            defer { if load.isRunning { load.stop() } }
+            print("APPIDLE_EXPERIMENT force_queued=\(forceQueued) cpu_hogs=\(hogs.count) load_processes=\(load.count)")
+            // Other work on the host must not keep the main thread waiting.
+            let realTime = try AppIdleRealTimeThread.unlessDisabled()
+            defer { realTime?.restore() }
             let typing = try await scenario.measureTyping(forceQueued: forceQueued)
             hogs.stop()
+            print("APPIDLE_EXPERIMENT load_cpu_s=\(load.stop())")
             print("IDLE_TYPING \(typing.metrics)")
             XCTAssertGreaterThanOrEqual(Double(typing.inputs), 20, typing.failureDetails)
             XCTAssertLessThanOrEqual(typing.p95Ms, IdleBudget.inputP95Milliseconds, typing.failureDetails)
@@ -206,7 +213,7 @@ final class AppIdleTests: XCTestCase {
 }
 
 /// Controlled CPU contention: spinning threads at the main thread's priority.
-private final class CPUHogs: Sendable {
+final class CPUHogs: Sendable {
     let count: Int
     private let stopped = OSAllocatedUnfairLock(initialState: false)
 

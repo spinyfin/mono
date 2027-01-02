@@ -224,7 +224,8 @@ final class AppIdleModelTests: XCTestCase {
             replayedEvents: 75,
             host: "ci-host.local",
             processors: 10,
-            loadAverage: (4.5, 3.2, 2.1)
+            loadAverage: (4.5, 3.2, 2.1),
+            mainPriorityMin: 97
         )
         XCTAssertTrue(sample.line.hasPrefix("APPIDLE_TYPING_SAMPLE "))
         XCTAssertTrue(sample.failureDetails.contains("frames=blocking_function"))
@@ -250,6 +251,10 @@ final class AppIdleModelTests: XCTestCase {
             "layout_ms=1.00,1.00,1.00,1.00,1.00",
             "work_p95_ms=3.00",
             "work_cpu_p95_ms=2.00",
+            // Running is queued plus own CPU; off CPU is the rest of the latency.
+            "run_ms=5.00,7.00,42.00,6.00,8.00",
+            "off_cpu_ms=5.00,5.00,8.00,5.00,5.00",
+            "main_priority_min=97",
         ] {
             XCTAssertTrue(sample.line.contains(token), token)
         }
