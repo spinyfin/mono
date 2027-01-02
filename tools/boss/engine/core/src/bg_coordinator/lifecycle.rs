@@ -20,6 +20,8 @@ pub struct Host {
     pub paths: environment::Paths,
     pub engine_socket: std::path::PathBuf,
     pub observer: Arc<dyn BgCoordinatorObserver>,
+    /// Read at each launch, so a flag change applies to the next session.
+    pub feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     pub settings: Option<Arc<SettingsStore>>,
     #[builder(default = "opus".to_owned())]
     pub model: String,
@@ -196,6 +198,18 @@ impl Host {
         let mut environment = BTreeMap::from([
             ("BOSS_SPAWN_TOKEN".into(), record.spawn_token.clone()),
             ("BOSS_SOCKET_PATH".into(), self.engine_socket.display().to_string()),
+            (
+                boss_worker_processes::SINGLE_REGISTRATION_ENV.into(),
+                if self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG)
+                {
+                    "1"
+                } else {
+                    "0"
+                }
+                .into(),
+            ),
         ]);
         if let Ok(bin) = std::env::var("BOSS_BIN_DIR") {
             environment.insert("BOSS_BIN_DIR".into(), bin.clone());

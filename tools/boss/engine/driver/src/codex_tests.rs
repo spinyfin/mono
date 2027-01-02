@@ -2330,7 +2330,7 @@ fn count_tool_call_processes(
     guards: &[MaterializedGuard],
     registry_dir: &Path,
     command_override: Option<&str>,
-    startup_probe: Option<&str>,
+    edit_startup_file: Option<&dyn Fn(&str) -> String>,
 ) -> (usize, String) {
     use std::io::Write as _;
 
@@ -2344,10 +2344,17 @@ fn count_tool_call_processes(
     // Source the production shell environment from an audit startup file that
     // logs absolute-path children launched by the shell itself (including from
     // startup files), not just children visible through a PATH wrapper or the
-    // Python audit hook.
+    // Python audit hook. `set -T` keeps the DEBUG trap active inside the
+    // sourced file, and the `trap` function chains the production DEBUG trap
+    // after the audit one instead of letting it replace it.
     let audit_env = root.join("audit-bash-env");
     let audit_script = r#"__boss_audit_debug() {
-  __boss_word=${BASH_COMMAND%% *}
+  __boss_word=$BASH_COMMAND
+  case "$__boss_word" in
+    \'*) __boss_word=${__boss_word#?}; __boss_word=${__boss_word%%\'*};;
+    \"*) __boss_word=${__boss_word#?}; __boss_word=${__boss_word%%\"*};;
+    *) __boss_word=${__boss_word%% *};;
+  esac
   case "$__boss_word" in
     */*) ;;
     *) return 0;;
@@ -2356,17 +2363,28 @@ fn count_tool_call_processes(
     printf 'shell %s %s\n' "$$" "$__boss_word" >> "$BOSS_PROCESS_LOG"
   fi
 }
-trap '__boss_audit_debug' DEBUG
+trap() {
+  if [ "$#" -eq 2 ] && [ "$2" = DEBUG ]; then
+    builtin trap "__boss_audit_debug; $1" DEBUG
+  else
+    builtin trap "$@"
+  fi
+}
+set -T
+builtin trap '__boss_audit_debug' DEBUG
 . @PRODUCTION@
-trap '__boss_audit_debug' DEBUG
-if [ -n "${BOSS_TEST_STARTUP_COMMAND:-}" ]; then eval "$BOSS_TEST_STARTUP_COMMAND"; fi
 "#;
+    // A probe has to run inside the sourced startup file, so it is added to a
+    // copy of the production one.
+    let mut startup_file = env_dir.join("bash-env");
+    if let Some(edit) = edit_startup_file {
+        let production = fs::read_to_string(&startup_file).unwrap();
+        startup_file = root.join("probed-bash-env");
+        fs::write(&startup_file, edit(&production)).unwrap();
+    }
     fs::write(
         &audit_env,
-        audit_script.replace(
-            "@PRODUCTION@",
-            &shell_quote(&env_dir.join("bash-env").display().to_string()),
-        ),
+        audit_script.replace("@PRODUCTION@", &shell_quote(&startup_file.display().to_string())),
     )
     .unwrap();
 
@@ -2442,9 +2460,6 @@ _boss_runpy.run_path(_boss_sys.argv[0], run_name='__main__')
         .env("BOSS_PROCESS_ROOT", registry_dir)
         .env("BOSS_PROCESS_LOG", &log)
         .env_remove("GIT_DIR");
-    if let Some(probe) = startup_probe {
-        command.env("BOSS_TEST_STARTUP_COMMAND", probe);
-    }
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2517,32 +2532,34 @@ fn one_tool_call_starts_no_more_than_a_small_fixed_number_of_processes() {
     );
 
     // Sensitivity check: an absolute-path child launched by the shell wrapper
-    // is counted too.
-    let (shell_noisy_count, shell_noisy_log) = count_tool_call_processes(
-        tmp.path(),
-        &guards,
-        &registry,
-        Some("sh -c '/bin/echo shell-child >/dev/null'"),
-        None,
-    );
-    assert!(
-        shell_noisy_count > total_processes,
-        "counter must detect an absolute-path child launched by a shell (got {shell_noisy_count}, baseline {total_processes}):\n{shell_noisy_log}"
-    );
+    // is counted too, whether or not the path is quoted.
+    for shell_command in [
+        "sh -c '/bin/echo shell-child >/dev/null'",
+        r#"sh -c '"/bin/echo" shell-child >/dev/null'"#,
+    ] {
+        let (shell_noisy_count, shell_noisy_log) =
+            count_tool_call_processes(tmp.path(), &guards, &registry, Some(shell_command), None);
+        assert!(
+            shell_noisy_count > total_processes,
+            "counter must detect the child of {shell_command:?} (got {shell_noisy_count}, baseline {total_processes}):\n{shell_noisy_log}"
+        );
+    }
 
     // Sensitivity check: an absolute-path child launched by a shell startup
-    // file is counted too.
-    let (startup_noisy_count, startup_noisy_log) = count_tool_call_processes(
-        tmp.path(),
-        &guards,
-        &registry,
-        None,
-        Some("/bin/echo startup-child >/dev/null"),
-    );
-    assert!(
-        startup_noisy_count > total_processes,
-        "counter must detect an absolute-path child launched by shell startup files (got {startup_noisy_count}, baseline {total_processes}):\n{startup_noisy_log}"
-    );
+    // file is counted too, both before the production file installs its own
+    // DEBUG trap (needs `set -T`) and after it (needs the chained trap).
+    let probe = "/bin/echo startup-child >/dev/null";
+    let before = |production: &str| format!("{probe}\n{production}\n");
+    let after = |production: &str| format!("{production}\n{probe}\n");
+    let edits: [(&str, &dyn Fn(&str) -> String); 2] = [("start", &before), ("end", &after)];
+    for (position, edit) in edits {
+        let (startup_noisy_count, startup_noisy_log) =
+            count_tool_call_processes(tmp.path(), &guards, &registry, None, Some(edit));
+        assert!(
+            startup_noisy_count > total_processes,
+            "counter must detect a child launched at the {position} of a startup file (got {startup_noisy_count}, baseline {total_processes}):\n{startup_noisy_log}"
+        );
+    }
 }
 
 #[test]

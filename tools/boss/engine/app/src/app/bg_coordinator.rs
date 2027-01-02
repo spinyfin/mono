@@ -135,6 +135,7 @@ impl ServerState {
             .engine_socket(socket.to_path_buf())
             .observer(Arc::new(Observer(Arc::downgrade(self))))
             .settings(self.settings.clone())
+            .feature_flags(self.feature_flags.clone())
             .model(
                 self.settings
                     .get_string(boss_engine_runtime::settings::BG_COORDINATOR_MODEL_SETTING)

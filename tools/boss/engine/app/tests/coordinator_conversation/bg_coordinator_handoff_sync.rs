@@ -350,6 +350,7 @@ async fn interactive_handoff_and_shared_guidance_flow_to_bg_coordinator_with_wri
         .paths(paths.clone())
         .engine_socket(dir.path().join("engine.sock"))
         .observer(observer.clone())
+        .feature_flags(state.feature_flags.clone())
         .chat(
             ChatLaunchContext::builder()
                 .preflight_override(Arc::new(FakePreflight))
