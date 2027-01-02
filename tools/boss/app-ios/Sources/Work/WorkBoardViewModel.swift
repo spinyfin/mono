@@ -203,6 +203,10 @@ final class WorkBoardViewModel {
         tearDownStore()
     }
 
+    func chatNavigatorCards(productID: String) async throws -> [Boss_Client_V1_NavigatorCard] {
+        try await transport.chatNavigatorCards(productID: productID)
+    }
+
     /// Loads full read-only details for a work item from `BoardService.GetWorkItem`.
     func loadWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
         try await transport.getWorkItem(workItemID: workItemID)

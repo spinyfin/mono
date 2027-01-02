@@ -23,4 +23,5 @@ message CaughtUp {}
 message ProductSummary {
   string product_id = 1;
   string name = 2;
+  string slug = 3; // Product-qualified chat references.
 }

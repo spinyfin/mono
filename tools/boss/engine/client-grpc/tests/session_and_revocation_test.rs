@@ -277,6 +277,7 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
         status.products.push(ProductSummary {
             product_id: "product".into(),
             name: "Project".into(),
+            slug: "project".into(),
         });
     });
     let update = frame(&mut stream).await.unwrap().unwrap();

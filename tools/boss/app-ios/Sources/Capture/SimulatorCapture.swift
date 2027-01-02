@@ -111,7 +111,7 @@ final class SimulatorCapture {
     }
 
     let scene: Scene
-    let flags: SimulatorCaptureFlags
+    var flags: SimulatorCaptureFlags
 
     init(scene: Scene, appearance: ColorScheme? = nil, dynamicTypeSize: DynamicTypeSize? = nil) {
         self.scene = scene
@@ -244,7 +244,9 @@ final class SimulatorCapture {
         case let other?:
             fatalError("unknown --capture-dynamic-type \(other)")
         }
-        return SimulatorCapture(scene: scene, appearance: appearance, dynamicTypeSize: dynamicTypeSize)
+        let capture = SimulatorCapture(scene: scene, appearance: appearance, dynamicTypeSize: dynamicTypeSize)
+        capture.flags.chatTaskReference = flagValue("--capture-chat-task", in: arguments)
+        return capture
     }
 
     func makeModel() -> AppModel {

@@ -94,7 +94,9 @@ struct RootShellView: View {
 
     @ViewBuilder private var chatTab: some View {
         if let chat = model.chat {
-            IOSCoordinatorChatView(chat: chat, products: model.boardProducts ?? [])
+            IOSCoordinatorChatView(
+                chat: chat, products: model.boardProducts ?? [],
+                board: model.board, onAskCoordinator: askCoordinator)
                 // A new pairing is a new conversation, with none of the old state.
                 .id(ObjectIdentifier(chat))
         } else {

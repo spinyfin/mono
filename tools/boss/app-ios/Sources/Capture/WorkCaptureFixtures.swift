@@ -127,7 +127,12 @@ struct FixtureBoardTransport: BoardTransport {
         var mono = Boss_Client_V1_ProductSummary()
         mono.productID = "prod-mono"
         mono.name = "mono"
+        mono.slug = "mono"
         return [mono]
+    }
+
+    func chatNavigatorCards(productID: String) async throws -> [Boss_Client_V1_NavigatorCard] {
+        captureCards(productID: productID)
     }
 
     @MainActor func navigator(

@@ -137,7 +137,7 @@ private struct ChatMessageRowView: View {
 
     @ViewBuilder private var reply: some View {
         if !message.text.isEmpty {
-            ChatMarkdownText(text: message.text).equatable()
+            ChatMarkdownText(text: message.text, linksTasks: true).equatable()
         }
         images
         if message.isStreaming {

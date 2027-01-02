@@ -502,7 +502,7 @@ struct FixtureChatTransport: CoordinatorChatTransport {
         let reply = """
             Two changes are ready to merge:
 
-            - **Retry backoff**: checks are green.
+            - **Retry backoff** (mono/T\(1609)): checks are green.
             - **Pairing copy**: one review comment left.
 
             Run `bossctl devices list` to see this phone.
