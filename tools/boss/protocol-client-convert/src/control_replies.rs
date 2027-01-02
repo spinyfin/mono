@@ -1,8 +1,8 @@
 //! Control reply conversions preserve command rendering and settled probe outcomes.
 use crate::{
-    ConvertError, control_u8, probe_delivery_expectation_from_proto, probe_delivery_expectation_to_proto,
+    ConvertError, probe_delivery_expectation_from_proto, probe_delivery_expectation_to_proto,
     probe_delivery_state_from_proto, probe_delivery_state_to_proto, probe_interrupt_outcome_from_proto,
-    probe_interrupt_outcome_to_proto, work_execution_from_proto, work_execution_to_proto,
+    probe_interrupt_outcome_to_proto, u32_to_u8, work_execution_from_proto, work_execution_to_proto,
 };
 use boss_protocol::FrontendEvent;
 use boss_protocol_client_operator::v1 as proto;
@@ -120,7 +120,7 @@ pub fn focus_worker_pane_reply_from_proto(
 ) -> Result<FrontendEvent, ConvertError> {
     Ok(FrontendEvent::WorkerPaneFocused {
         run_id: value.run_id,
-        slot_id: control_u8(value.slot_id, "slot_id")?,
+        slot_id: u32_to_u8("slot_id", value.slot_id)?,
     })
 }
 
@@ -145,7 +145,7 @@ pub fn send_worker_input_reply_from_proto(
 ) -> Result<FrontendEvent, ConvertError> {
     Ok(FrontendEvent::WorkerInputSent {
         run_id: value.run_id,
-        slot_id: control_u8(value.slot_id, "slot_id")?,
+        slot_id: u32_to_u8("slot_id", value.slot_id)?,
         probe_id: value.probe_id,
     })
 }
@@ -166,7 +166,7 @@ pub fn interrupt_worker_reply_from_proto(
 ) -> Result<FrontendEvent, ConvertError> {
     Ok(FrontendEvent::WorkerPaneInterrupted {
         run_id: value.run_id,
-        slot_id: control_u8(value.slot_id, "slot_id")?,
+        slot_id: u32_to_u8("slot_id", value.slot_id)?,
     })
 }
 
@@ -180,7 +180,7 @@ pub fn retire_pane_reply_to_proto(event: FrontendEvent) -> Result<proto::RetireP
 }
 pub fn retire_pane_reply_from_proto(value: proto::RetirePaneResponse) -> Result<FrontendEvent, ConvertError> {
     Ok(FrontendEvent::PaneRetired {
-        slot_id: control_u8(value.slot_id, "slot_id")?,
+        slot_id: u32_to_u8("slot_id", value.slot_id)?,
     })
 }
 
@@ -248,7 +248,7 @@ pub fn probe_run_reply_from_proto(value: proto::ProbeRunResponse) -> Result<Fron
             urgent: v.urgent,
             state: probe_delivery_state_from_proto(v.state)?,
             interrupt: probe_interrupt_outcome_from_proto(v.interrupt)?,
-            interrupt_attempts: control_u8(v.interrupt_attempts, "interrupt_attempts")?,
+            interrupt_attempts: u32_to_u8("interrupt_attempts", v.interrupt_attempts)?,
             detail: v.detail,
         },
         Result::Refused(v) => FrontendEvent::ProbeRefused {

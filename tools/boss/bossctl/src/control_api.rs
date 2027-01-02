@@ -1,6 +1,7 @@
 //! Typed control transport with a fallback only for the operator kill switch.
 use crate::api_client::{ApiCallOutcome, ApiClient, disabled_by_flag_error, request};
 use crate::runs_api::InspectionClient;
+use anyhow::Context;
 use boss_client::RpcCallError;
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{FrontendEvent, rpc, rpc::RpcRequest};
@@ -198,15 +199,49 @@ control_request!(
     "/boss.client.v1.RunsService/ListWorkExecutions"
 );
 
+/// Wire-form work-item id when `reference` is a work-item selector.
+///
+/// Bare and hash short ids become the `T{n}` wire form so both
+/// `GetWorkItem` and `ListExecutions` hit the engine choke point
+/// uniformly. Other selector forms pass through unchanged.
+pub(crate) fn wire_id_for_work_item_ref(reference: &str) -> Option<String> {
+    if !boss_protocol::is_friendly_work_item_selector(reference) && !boss_protocol::is_typed_work_item_id(reference) {
+        return None;
+    }
+    Some(match boss_protocol::parse_work_item_selector(reference) {
+        boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
+        _ => reference.to_owned(),
+    })
+}
+
+/// Classify a work-item resolution RPC error.
+///
+/// Discriminate via protocol markers (not free-form English) so a
+/// reworded engine message cannot silently flip fall-through back to
+/// "pick the first product". Ambiguity must surface; not-found and
+/// unexpected reply shapes fall through as `Ok(None)`.
+pub(crate) fn classify_work_item_resolution_error<T>(error: RpcCallError) -> anyhow::Result<Option<T>> {
+    match error {
+        RpcCallError::Transport(error) => Err(error).context("resolving work item"),
+        RpcCallError::Reply(event) => match *event {
+            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
+                    anyhow::bail!("{message}");
+                }
+                if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+                    return Ok(None);
+                }
+                anyhow::bail!("{message}");
+            }
+            _ => Ok(None),
+        },
+    }
+}
+
 impl InspectionClient {
     pub(crate) async fn resolve_control_work_item(&mut self, reference: &str) -> anyhow::Result<Option<String>> {
-        if !boss_protocol::is_friendly_work_item_selector(reference) && !boss_protocol::is_typed_work_item_id(reference)
-        {
+        let Some(wire_id) = wire_id_for_work_item_ref(reference) else {
             return Ok(None);
-        }
-        let wire_id = match boss_protocol::parse_work_item_selector(reference) {
-            boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
-            _ => reference.to_owned(),
         };
         match self
             .call(rpc::ListExecutions {
@@ -216,16 +251,71 @@ impl InspectionClient {
             .await
         {
             Ok(reply) => Ok(reply.work_item_id),
-            Err(RpcCallError::Transport(error)) => Err(error.context("resolving work item")),
-            Err(RpcCallError::Reply(event)) => match *event {
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-                        return Ok(None);
-                    }
-                    anyhow::bail!("{message}")
-                }
-                _ => Ok(None),
-            },
+            Err(error) => classify_work_item_resolution_error(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+    use boss_protocol::{WORK_ITEM_ID_AMBIGUOUS_MARKER, WORK_ITEM_ID_NOT_FOUND_MARKER};
+
+    #[test]
+    fn wire_id_none_for_run_ids_and_names() {
+        assert_eq!(wire_id_for_work_item_ref("exec_abc"), None);
+        assert_eq!(wire_id_for_work_item_ref("crew-name"), None);
+    }
+
+    #[test]
+    fn wire_id_normalizes_short_ids() {
+        assert_eq!(wire_id_for_work_item_ref("42").as_deref(), Some("T42"));
+        assert_eq!(wire_id_for_work_item_ref("#7").as_deref(), Some("T7"));
+        assert_eq!(wire_id_for_work_item_ref("t3").as_deref(), Some("T3"));
+    }
+
+    #[test]
+    fn wire_id_passes_through_typed_and_product_selectors() {
+        assert_eq!(wire_id_for_work_item_ref("task_abc").as_deref(), Some("task_abc"));
+        assert_eq!(wire_id_for_work_item_ref("boss/42").as_deref(), Some("boss/42"));
+    }
+
+    fn reply_error(message: &str) -> RpcCallError {
+        RpcCallError::Reply(Box::new(FrontendEvent::WorkError {
+            message: message.to_owned(),
+        }))
+    }
+
+    #[test]
+    fn classify_not_found_falls_through() {
+        let result: anyhow::Result<Option<()>> =
+            classify_work_item_resolution_error(reply_error(WORK_ITEM_ID_NOT_FOUND_MARKER));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn classify_ambiguous_is_error() {
+        let result: anyhow::Result<Option<()>> =
+            classify_work_item_resolution_error(reply_error(WORK_ITEM_ID_AMBIGUOUS_MARKER));
+        let err = result.expect_err("ambiguous must not fall through");
+        assert!(err.to_string().contains(WORK_ITEM_ID_AMBIGUOUS_MARKER));
+    }
+
+    #[test]
+    fn classify_unknown_work_error_is_error() {
+        let result: anyhow::Result<Option<()>> = classify_work_item_resolution_error(reply_error("engine exploded"));
+        let err = result.expect_err("unknown work error must surface");
+        assert!(err.to_string().contains("engine exploded"));
+    }
+
+    #[test]
+    fn classify_transport_keeps_context() {
+        let result: anyhow::Result<Option<()>> =
+            classify_work_item_resolution_error(RpcCallError::Transport(anyhow!("socket closed")));
+        let err = result.expect_err("transport must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("resolving work item"), "{text}");
+        assert!(text.contains("socket closed"), "{text}");
     }
 }

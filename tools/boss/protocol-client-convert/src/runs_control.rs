@@ -1,5 +1,5 @@
 //! Typed control requests shared by the engine and command-line adapter.
-use crate::ConvertError;
+use crate::{ConvertError, u32_to_u8};
 use boss_protocol::{DispatchAdmissionEntryPoint, ProbeDeliveryExpectation, ProbeInterruptOutcome, rpc};
 use boss_protocol_client_operator::v1 as proto;
 
@@ -33,13 +33,6 @@ proto_enum!(
     ProbeDeliveryExpectation,
     [Immediate, NextToolBoundary, NextTurnBoundary]
 );
-
-pub fn control_u8(value: u32, field: &'static str) -> Result<u8, ConvertError> {
-    u8::try_from(value).map_err(|_| ConvertError::OutOfRange {
-        field,
-        value: value.into(),
-    })
-}
 
 pub fn request_execution_to_proto(value: rpc::RequestExecution) -> proto::RequestExecutionRequest {
     let value = value.input;
@@ -205,7 +198,7 @@ pub fn retire_pane_to_proto(value: rpc::RetirePane) -> proto::RetirePaneRequest 
 }
 pub fn retire_pane_from_proto(value: proto::RetirePaneRequest) -> Result<rpc::RetirePane, ConvertError> {
     Ok(rpc::RetirePane {
-        slot_id: control_u8(value.slot_id, "slot_id")?,
+        slot_id: u32_to_u8("slot_id", value.slot_id)?,
     })
 }
 

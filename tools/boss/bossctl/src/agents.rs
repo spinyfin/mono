@@ -11,6 +11,7 @@ use super::*;
 
 use boss_client::RpcCallError;
 
+use crate::control_api::{classify_work_item_resolution_error, wire_id_for_work_item_ref};
 use crate::runs_api::{InspectionClient, InspectionError};
 
 /// `println!` into a `String`, so a report can be built and asserted on.
@@ -151,38 +152,12 @@ fn work_item_fallback_eligible(reference: &str) -> bool {
 /// "no such work item". Ambiguity still hard-errors — it must never
 /// fall through to the first-product-match path.
 pub(crate) async fn resolve_work_item_ref(client: &mut BossClient, reference: &str) -> Result<Option<WorkItem>> {
-    let looks_like_work_item =
-        boss_protocol::is_friendly_work_item_selector(reference) || boss_protocol::is_typed_work_item_id(reference);
-    if !looks_like_work_item {
+    let Some(wire_id) = wire_id_for_work_item_ref(reference) else {
         return Ok(None);
-    }
-    // Normalize bare/hash short ids to the T{n} wire form so GetWorkItem
-    // hits the shared engine choke point uniformly.
-    let wire_id = match boss_protocol::parse_work_item_selector(reference) {
-        boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
-        _ => reference.to_owned(),
     };
     match client.call(rpc::GetWorkItem { id: wire_id }).await {
         Ok(reply) => Ok(Some(reply.item)),
-        Err(RpcCallError::Transport(error)) => Err(error).context("resolving work item"),
-        Err(RpcCallError::Reply(event)) => match *event {
-            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                // Discriminate via protocol markers (not free-form English) so
-                // a reworded engine message cannot silently flip this back to
-                // "pick the first product". Ambiguity must surface; not-found
-                // falls through to no_worker_matches_error.
-                if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
-                    bail!("{message}");
-                }
-                if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-                    return Ok(None);
-                }
-                // Unknown error class from the engine — surface it rather
-                // than swallow.
-                bail!("{message}");
-            }
-            _ => Ok(None),
-        },
+        Err(error) => classify_work_item_resolution_error(error),
     }
 }
 
