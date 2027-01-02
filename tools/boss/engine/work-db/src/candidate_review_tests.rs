@@ -92,8 +92,8 @@ fn fixture() -> (tempfile::TempDir, WorkDb, String, String, String) {
     (dir, db, origin, candidate_id, product)
 }
 
-// Existing ordinary candidates remain owner-decidable even though their intake
-// and automatic retry sweep are retired. Keep active-origin coverage for them.
+// A stored candidate without a `deferred-scope:` origin: owner-decidable, and
+// ignored by `enqueue_deferral_origin_candidate_reviews`.
 fn historical_fixture() -> (tempfile::TempDir, WorkDb, String, String, String) {
     let (dir, db) = open_db();
     let product = create_product(&db);
@@ -945,7 +945,10 @@ fn origin_with_only_a_candidate_raise_stays_eligible_for_progression() {
 
 #[test]
 fn dismissed_raise_is_not_re_reviewed() {
-    let (_dir, db, origin, candidate_id, _product) = historical_fixture();
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    // Isolate the dismissal exclusion from left_out_work's follow-on question,
+    // which otherwise opens on dismissal when the origin already has a PR.
+    db.set_left_out_work_outcomes(false).unwrap();
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();

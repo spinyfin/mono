@@ -356,9 +356,8 @@ impl WorkDb {
         Ok(ended)
     }
 
-    /// Label an attempt row with whether the conflict was deferred at
-    /// detection time. First label wins: a row keeps the label it was written
-    /// with even if the flags change later.
+    /// Label an attempt row with `arm` if not already set. First label wins:
+    /// once written, a row keeps its initial label.
     pub fn stamp_conflict_resolution_deferral_arm(&self, attempt_id: &str, arm: &str) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(

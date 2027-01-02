@@ -20,11 +20,11 @@
 //! [`crate::merge_conflict_handoff`]. See `tools/boss/docs/merge-intent.md`,
 //! "Conflicts are the engine's job". What runs from [`resolve_conflict`]:
 //!
-//!   - [`on_conflict_detected`] — the PR reads
-//!     [`OpenPrMergeability::Conflict`]. Flips the parent
-//!     `tasks` row from `in_review` to `blocked: merge_conflict`
-//!     unless the auto-rebase flow already owns the slot (design
-//!     Q7) or the WHERE-guard misses (human moved the row).
+//!   - [`on_conflict_detected_with`] — the PR reads
+//!     [`OpenPrMergeability::Conflict`]. Checks [`conflict_deferral::gate`]
+//!     and, when resolving, flips the parent `tasks` row from `in_review` to
+//!     `blocked: merge_conflict` unless the auto-rebase flow already owns the
+//!     slot (design Q7) or the WHERE-guard misses (human moved the row).
 //!
 //!   - `on_queue_conflict_eviction` — a merge queue or a refused merge
 //!     reported the conflict, whatever the PR reads.
@@ -183,36 +183,12 @@ fn repeated_declared_blocker_holds(work_db: &WorkDb, candidate: &PendingMergeChe
     false
 }
 
-/// Conflict-detection entry point — creates a `conflict_resolutions`
-/// attempt and dispatches an engine-triggered revision fix vehicle when
-/// the probe reports `OpenPrMergeability::Conflict`.
+/// Test-only resolve-now wrapper around [`resolve_conflict_now`] that
+/// **skips [`conflict_deferral::gate`]**.
 ///
-/// **Parent-state model (post-revision-unification):**
-/// While an active conflict-resolution revision is in flight, the
-/// parent stays in `in_review` (Review column) — exactly as a normal
-/// revision leaves its parent. The parent flips to
-/// `blocked: merge_conflict` only when there is no tractable fix
-/// vehicle: the churn cap was exceeded, or `create_revision` failed
-/// (parent PR no longer revisable). That is the genuine "needs a
-/// human" terminal.
-///
-/// Implementation note: we still call `mark_chore_blocked_merge_conflict`
-/// as the upfront WHERE guard (it enforces `status='in_review'` to
-/// protect against human-moved rows), then immediately clear it back to
-/// `in_review` and upsert the `task_blocked_signals` row whenever a
-/// revision is successfully spawned. The brief intermediate `blocked`
-/// state is invisible to the sweep — the entire detect → spawn → unblock
-/// sequence runs within a single call.
-///
-/// Returns `true` when the parent task status changed (in either
-/// direction) or a fresh attempt row was created; `false` for purely
-/// idempotent repeat probes and human-owned rows.
-///
-/// **Escalation ladder:** when `cube_client` is `Some`, a fresh conflict
-/// first attempts the engine-direct mechanical rebase (rung 1) before spawning
-/// a worker — see [`crate::conflict_ladder`]. A clean rebase resolves and
-/// pushes the PR with no agent; the harness retires the attempt and this
-/// returns early. `None` (missing cube client) takes the worker-only path.
+/// Do not call this from production detection paths: it always starts
+/// conflict resolution even when no merge has been requested. Production
+/// callers go through [`resolve_conflict`] / [`on_conflict_detected_with`].
 pub async fn on_conflict_detected(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,

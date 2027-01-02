@@ -161,7 +161,9 @@ fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> 
 }
 
 /// True when this `candidate_review` event is for a `deferred-scope:` origin
-/// candidate. Only deferral-origin reviews remain active.
+/// candidate. Callers use this to gate `candidate_review` evaluation on
+/// `background_coordinator` while draining other `candidate_review` events as
+/// passthrough.
 pub fn event_reviews_deferral_origin_candidate(event: &GatekeeperEvent) -> bool {
     if event.trigger_kind != GatekeeperTriggerKind::CandidateReview {
         return false;
