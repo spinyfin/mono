@@ -24,6 +24,7 @@ async fn repair_stops(f: &Fixture, revision: &Task, before: &str, pushed: &str, 
     pushes.record(&run.id);
     let verifier = StubBranchVerifier::ok("feature");
     verifier.set_head_oid(Ok(pushed.into())).await;
+    verifier.set_fresh_head_oid(Ok(pushed.into())).await;
     let handler = TestHarness::new(Arc::new(f.db.clone()), StubPrDetector::ok(None))
         .handler
         .with_staged_revision_pushes(pushes)
@@ -54,6 +55,7 @@ async fn repair_stops(f: &Fixture, revision: &Task, before: &str, pushed: &str, 
         .unwrap();
     if let Some(outside) = outside {
         verifier.set_head_oid(Ok(outside.into())).await;
+        verifier.set_fresh_head_oid(Ok(outside.into())).await;
         assert_eq!(handler.on_stop(&run.id).await, StopOutcome::AwaitingInput);
         assert!(f.db.execution_pr_head_baseline_absorbed(&run.id).unwrap());
         assert_eq!(
@@ -80,11 +82,14 @@ async fn repeated_stops_keep_one_or_two_chained_repairs_authorized_through_merge
         f.db.set_conflict_resolution_revision_task_id(&conflict, &revision.id)
             .unwrap();
         repair_stops(&f, &revision, APPROVED, RESOLVED, None).await;
+        f.db.mark_conflict_resolution_succeeded(&conflict, Some(RESOLVED))
+            .unwrap();
         let head = if chained {
             let ci = ci_attempt(&f, RESOLVED);
             let revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{ci}"));
             f.db.set_ci_remediation_revision_task_id(&ci, &revision.id).unwrap();
             repair_stops(&f, &revision, RESOLVED, FIXED, None).await;
+            f.db.mark_ci_remediation_succeeded(&ci, Some(FIXED)).unwrap();
             FIXED
         } else {
             RESOLVED
@@ -105,6 +110,7 @@ async fn an_outside_push_during_repair_still_ends_the_request() {
     let revision = f.revision(&format!("{CREATED_VIA_CI_FIX_PREFIX}{ci}"));
     f.db.set_ci_remediation_revision_task_id(&ci, &revision.id).unwrap();
     repair_stops(&f, &revision, APPROVED, FIXED, Some(RESOLVED)).await;
+    f.db.mark_ci_remediation_succeeded(&ci, Some(FIXED)).unwrap();
     f.probe(RESOLVED, "success");
     settle(&f.db, &f.candidate, &f.github, &EquivalentReview).await.unwrap();
     assert!(f.github.merges().is_empty());

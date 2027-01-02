@@ -18,6 +18,7 @@ async fn own_push_survives_repeated_stops_and_handler_restart() {
         pushes.record(&run);
         let verifier = StubBranchVerifier::ok("boss/parent");
         verifier.set_head_oid(Ok(PUSHED.into())).await;
+        verifier.set_fresh_head_oid(Ok(PUSHED.into())).await;
         let flags = legacy_inference_flags(workspace.path());
         flags.set("retain_repair_push_evidence", recovery_enabled).unwrap();
         let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
@@ -71,6 +72,7 @@ async fn another_partys_push_is_not_covered_by_a_retained_own_push() {
     db.set_revision_stop_contributed_head(&run, PUSHED).unwrap();
     let verifier = StubBranchVerifier::ok("boss/parent");
     verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
