@@ -2099,6 +2099,17 @@ pub async fn compose_worker_spawn(
         } else {
             None
         };
+        let design_question_cards = work_db.design_question_cards_enabled().unwrap_or(true);
+        let open_design_questions = if design_question_cards
+            && let WorkItem::Task(t) | WorkItem::Chore(t) = prompt_work_item
+            && matches!(
+                t.kind,
+                boss_protocol::TaskKind::Design | boss_protocol::TaskKind::Revision
+            ) {
+            work_db.open_proposal_design_questions(&t.id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
                 .main_red_resume(main_red_resume)
@@ -2106,7 +2117,8 @@ pub async fn compose_worker_spawn(
                 .project_plan_unrequested_scope_review(
                     work_db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
                 )
-                .design_question_cards(work_db.design_question_cards_enabled().unwrap_or(true))
+                .design_question_cards(design_question_cards)
+                .open_design_questions(&open_design_questions)
                 .project_plan_correction(work_db.project_plan_correction_enabled().unwrap_or(true))
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)

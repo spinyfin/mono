@@ -2510,6 +2510,7 @@ dependencies = [
  "boss-protocol",
  "boss-review-fix-brief",
  "boss-review-guide",
+ "boss-shell-quote",
  "boss-tmux",
  "boss-work-db",
  "boss-work-db-test-support",

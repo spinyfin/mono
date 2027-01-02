@@ -100,10 +100,10 @@ pub(crate) enum ProposeCommand {
     /// --rationale "observed transient 5xx during this task"`
     FollowupTask(FollowupTaskArgs),
     /// Ask a design-doc question for the repo owner. Applied synchronously:
-    /// the question lands on the design's card (yes/no, multiple-choice, or
-    /// free text) and the design stays in review. Answers collect into one
-    /// revision. Keep the question in the document itself, with a
-    /// recommendation.
+    /// the question lands in the design's attention group (yes/no,
+    /// multiple-choice, or free text) and the design stays in review. Answers
+    /// collect into one revision. Keep the question in the document itself,
+    /// with a recommendation.
     ///
     /// Examples:
     /// `boss propose design-question --type yes-no --question "Gate behind a flag?" --heading rollout --recommendation "Yes, so it can be turned off."`
@@ -737,7 +737,7 @@ pub(crate) struct DesignQuestionArgs {
     #[arg(long = "type", value_enum)]
     question_type: DesignQuestionTypeArg,
 
-    /// The question shown on the design's card.
+    /// The question shown in the design's attention group.
     #[arg(long)]
     question: String,
 

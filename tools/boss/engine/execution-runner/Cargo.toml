@@ -36,6 +36,7 @@ boss-pr-template = { path = "../pr-template" }
 boss-protocol = { path = "../../protocol" }
 boss-review-fix-brief = { path = "../review-fix-brief" }
 boss-review-guide = { path = "../review-guide" }
+boss-shell-quote = { path = "../../shell-quote" }
 boss-tmux = { path = "../../tmux" }
 boss-work-db = { path = "../work-db" }
 boss-progression-brief = { path = "../progression-brief" }

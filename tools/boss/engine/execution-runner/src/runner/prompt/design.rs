@@ -6,6 +6,7 @@
 //! check — see the module's call sites in `compose_execution_prompt`.
 
 use crate::work::Project;
+use boss_shell_quote::shell_quote;
 
 const VISUAL_PROTOTYPE_RULE: &str = include_str!(env!("VISUAL_PROTOTYPE_RULE"));
 
@@ -105,6 +106,7 @@ pub(super) fn compose_design_directive(
     design_guidance: Option<&str>,
     project_plan_unrequested_scope_review: bool,
     design_question_cards: bool,
+    open_design_questions: &[boss_protocol::DesignQuestionProposalPayload],
 ) -> String {
     let mut out = String::new();
     out.push_str(&design_guidance_block(design_guidance));
@@ -170,6 +172,9 @@ pub(super) fn compose_design_directive(
     out.push_str("  - This section is what the design doc's auto-populate step will consume to materialise dependent tasks with edges, so completeness matters.\n");
     if design_question_cards {
         out.push_str(&design_questions_proposal_block());
+        if !open_design_questions.is_empty() {
+            out.push_str(&design_revision_questions_block(open_design_questions));
+        }
     } else {
         out.push_str(&legacy_design_questions_manifest_block());
     }
@@ -225,20 +230,20 @@ pub(super) fn compose_design_postmortem_directive(
 /// `tools/boss/docs/designs/attentions.md`, "Creation pipeline"). Appended
 /// to the `project_design` directive while `design_question_cards` is on:
 /// a design worker sends questions with `"$BOSS_BIN" propose design-question`.
-/// The engine stages them onto the design's card; answers collect into one
-/// revision while the design stays in review.
+/// The engine collects them into the design's attention group; answers collect
+/// into one revision while the design stays in review.
 fn design_questions_proposal_block() -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let mut out = String::new();
     out.push_str(&format!("- OPTIONAL — open questions for the human: if, while writing the doc, you have specific decisions you want a human to make (yes/no calls, multiple-choice forks, or free-text prompts), send each one with `{boss} propose design-question`.\n"));
-    out.push_str("  - Required flags: `--type yes-no|multiple-choice|prompt`, `--question` (the question shown on the card), `--heading` (the document heading the question is about), `--recommendation` (your recommended answer).\n");
+    out.push_str("  - Required flags: `--type yes-no|multiple-choice|prompt`, `--question` (the question shown in the design's attention group), `--heading` (the document heading the question is about), `--recommendation` (your recommended answer).\n");
     out.push_str("  - For `--type multiple-choice`, repeat `--choices` once per option (at least two).\n");
     out.push_str("  - Examples:\n");
     out.push_str(&format!("    `{boss} propose design-question --type yes-no --question \"Gate extraction behind a flag?\" --heading rollout --recommendation \"Yes, so the change can be turned off.\"`\n"));
     out.push_str(&format!("    `{boss} propose design-question --type multiple-choice --question \"One table or two?\" --choices one --choices two --heading data-model --recommendation \"One table.\"`\n"));
     out.push_str(&format!("    `{boss} propose design-question --type prompt --question \"What timeout should we use?\" --heading timeouts --recommendation \"30s.\"`\n"));
     out.push_str("  - Also write each question in the document itself, with the same recommendation. The command is the machine-actionable copy; the document is what a reviewer reads.\n");
-    out.push_str("  - Only send these when you genuinely need the human to decide something. Do NOT restate the doc's \"Risks / open questions\" prose as commands. The engine keeps the design in review and batches answers into one revision. A later revision that drops a question withdraws it.\n");
+    out.push_str("  - Only send these when you genuinely need the human to decide something. Do NOT restate the doc's \"Risks / open questions\" prose as commands. The engine keeps the design in review and batches answers into one revision. A later revision or redispatched design run that sends any questions and omits an open one withdraws it.\n");
     out
 }
 
@@ -257,14 +262,51 @@ fn legacy_design_questions_manifest_block() -> String {
     out
 }
 
-/// Reminder emitted on design revisions while `design_question_cards` is on:
-/// any execution that submits `propose design-question` is treated as the
-/// full snapshot of open questions for the design.
-pub(super) fn design_revision_questions_block() -> String {
+/// Reminder emitted on design revisions (and redispatched design runs with
+/// open questions) while `design_question_cards` is on: any execution that
+/// submits `propose design-question` is treated as the full snapshot of open
+/// questions for the design, so open proposal-backed questions are listed
+/// verbatim for resending.
+pub(super) fn design_revision_questions_block(
+    open_questions: &[boss_protocol::DesignQuestionProposalPayload],
+) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    format!(
-        "- **Open design questions — send the full open set if you send any.** If this revision sends any `{boss} propose design-question`, resend every question that is still open as well as any new one. Any open proposal-backed question omitted from this run's proposals is withdrawn when the run finishes. If you have no changes to the open questions, do not send any `propose design-question`.\n"
-    )
+    let mut out = format!(
+        "- **Open design questions — send the full open set if you send any.** If this run sends any `{boss} propose design-question`, resend every question that is still open as well as any new one (resends of already-open questions do not count against the per-execution cap). Any open proposal-backed question omitted from this run's proposals is withdrawn when the run finishes. If you have no changes to the open questions, do not send any `propose design-question`.\n"
+    );
+    if !open_questions.is_empty() {
+        out.push_str(
+            "  Currently open proposal-backed questions. To keep them open, run each command below verbatim:\n",
+        );
+        for question in open_questions {
+            out.push_str(&design_question_resend_block(question));
+        }
+    }
+    out
+}
+
+/// One resend command in its own fenced block. Values are POSIX-quoted so the
+/// shell passes them through unchanged, and the content is not indented because
+/// indentation would become part of a multi-line value.
+fn design_question_resend_block(question: &boss_protocol::DesignQuestionProposalPayload) -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let mut command = format!(
+        "{boss} propose design-question --type {} --question {}",
+        question.question_type.replace('_', "-"),
+        shell_quote(&question.prompt),
+    );
+    for choice in &question.choices {
+        command.push_str(&format!(" --choices {}", shell_quote(choice)));
+    }
+    command.push_str(&format!(
+        " --heading {} --recommendation {}",
+        shell_quote(&question.heading),
+        shell_quote(&question.recommendation),
+    ));
+    // The fence must be longer than any backtick run in the question text.
+    let longest_run = command.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!("{fence}sh\n{command}\n{fence}\n")
 }
 
 /// If the parent project has an explicit `design_doc_path` pointer
@@ -382,22 +424,79 @@ mod plan_prompt_tests {
 
     #[test]
     fn design_questions_use_the_command_when_enabled_and_manifest_when_disabled() {
-        let directive = compose_design_directive(None, None, true, true);
+        let directive = compose_design_directive(None, None, true, true, &[]);
         assert!(directive.contains("propose design-question"));
         assert!(!directive.contains(".attentions.json"));
+        assert!(directive.contains("attention group"));
+        assert!(!directive.contains("design's card"));
 
-        let legacy = compose_design_directive(None, None, true, false);
+        let legacy = compose_design_directive(None, None, true, false, &[]);
         assert!(legacy.contains(".attentions.json"));
         assert!(!legacy.contains("propose design-question"));
 
-        let revision_reminder = design_revision_questions_block();
+        let open = vec![boss_protocol::DesignQuestionProposalPayload {
+            question_type: "multiple_choice".into(),
+            prompt: "One table or two?".into(),
+            heading: "data-model".into(),
+            recommendation: "One table.".into(),
+            choices: vec!["one".into(), "two".into()],
+        }];
+        let revision_reminder = design_revision_questions_block(&open);
         assert!(revision_reminder.contains("propose design-question"));
         assert!(revision_reminder.contains("resend every question that is still open"));
+        assert!(revision_reminder.contains("--type multiple-choice"));
+        assert!(revision_reminder.contains("--question 'One table or two?'"));
+        assert!(revision_reminder.contains("--choices 'one' --choices 'two'"));
+        assert!(revision_reminder.contains("--heading 'data-model'"));
+        assert!(revision_reminder.contains("--recommendation 'One table.'"));
+
+        let resumed = compose_design_directive(None, None, true, true, &open);
+        assert!(resumed.contains("Currently open proposal-backed questions"));
+        assert!(resumed.contains("One table or two?"));
+    }
+
+    #[test]
+    fn design_question_resend_command_preserves_shell_metacharacters() {
+        let question = boss_protocol::DesignQuestionProposalPayload {
+            question_type: "multiple_choice".into(),
+            prompt: "Should `design_question_cards` default on?\nCosts $HOME or $(whoami); \"yes\" or 'no'?".into(),
+            heading: "roll`out` $1".into(),
+            recommendation: "```\n'Yes' \\n \"really\"".into(),
+            choices: vec!["`on`".into(), "$(off)\n'later'".into()],
+        };
+
+        let block = design_question_resend_block(&question);
+        let (opening, rest) = block.split_once('\n').unwrap();
+        let fence = opening.strip_suffix("sh").unwrap();
+        let command = rest.strip_suffix(&format!("\n{fence}\n")).unwrap();
+        assert!(!command.contains(fence));
+
+        let words = shlex::split(command).unwrap();
+        let boss = shlex::split(boss_engine_worker_bin::WORKER_BOSS_INVOCATION).unwrap();
+        assert_eq!(
+            words[boss.len()..],
+            [
+                "propose",
+                "design-question",
+                "--type",
+                "multiple-choice",
+                "--question",
+                &question.prompt,
+                "--choices",
+                &question.choices[0],
+                "--choices",
+                &question.choices[1],
+                "--heading",
+                &question.heading,
+                "--recommendation",
+                &question.recommendation,
+            ]
+        );
     }
 
     #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
-        let directive = compose_design_directive(None, None, true, true);
+        let directive = compose_design_directive(None, None, true, true, &[]);
         let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
@@ -414,7 +513,7 @@ mod plan_prompt_tests {
         assert!(directive.contains("That later ask is not itself approval"));
         assert!(!directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
 
-        let legacy_directive = compose_design_directive(None, None, false, true);
+        let legacy_directive = compose_design_directive(None, None, false, true, &[]);
         assert!(legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
         assert!(!legacy_directive.contains("Do not ask the user whether to add it"));

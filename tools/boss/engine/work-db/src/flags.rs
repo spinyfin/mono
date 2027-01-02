@@ -56,8 +56,8 @@ boss_feature_flags::declare_flags! {
         added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
     };
 
-    /// Project `boss propose design-question` onto the design's card and gate
-    /// answer collection/withdrawal on the submission boundary.
+    /// Collect `boss propose design-question` into the design's attention
+    /// group and gate answer collection/withdrawal on the submission boundary.
     pub const DESIGN_QUESTION_CARDS: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "design_question_cards",
         description: "Collect design questions from `boss propose design-question`, hold recovery, \
