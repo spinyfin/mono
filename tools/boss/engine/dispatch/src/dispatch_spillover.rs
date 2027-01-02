@@ -10,10 +10,10 @@
 //! # The priority order
 //!
 //! There are three dispatch pools (see [`crate::coordinator`]): the
-//! interactive/main pool (main indexes 1..=32; legacy slots 1..=16 and
-//! 45..=60), the automation pool (`auto-worker-N`, slots 17..=24), and the
-//! review pool (`review-N`, slots 25..=40). Automation
-//! work routinely exceeds its 8 slots while interactive slots sit idle.
+//! interactive/main pool, the automation pool (`auto-worker-N`), and the
+//! review pool (`review-N`). `boss_protocol::worker_identity` holds the
+//! slot layout. Automation work routinely fills its own slots while
+//! interactive slots sit idle.
 //!
 //! This module implements two interlocking rules:
 //!

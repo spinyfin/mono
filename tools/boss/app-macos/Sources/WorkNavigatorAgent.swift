@@ -445,7 +445,13 @@ struct NavigatorSlotSessionContent: View {
     @ObservedObject var session: TerminalPaneSession
     let slot: WorkNavigatorTerminalSlot
 
-    var body: some View { slot.content(session: session) }
+    var body: some View {
+        slot.content(session: session)
+            // A pane the Agents view never drew has no surface to borrow yet.
+            .onChange(of: slot.isActive ? ObjectIdentifier(session) : nil, initial: true) { _, shown in
+                if shown != nil { session.requestSurface() }
+            }
+    }
 }
 
 /// Read-only view of a worker hosted on another machine, through the same

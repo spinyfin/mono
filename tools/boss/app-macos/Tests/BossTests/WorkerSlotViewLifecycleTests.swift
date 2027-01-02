@@ -165,16 +165,18 @@ final class WorkerSlotViewLifecycleTests: XCTestCase {
             }
         }
 
-        // Page 0 selected: run-a is visible, run-b is on an unselected page.
+        // Page 0 selected: run-a is visible. run-b is on an unselected page, so
+        // no terminal surface has been created for it yet.
         let host = NSHostingView(rootView: rootView(screenVisible: true))
         host.frame = CGRect(origin: .zero, size: area)
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(recorder.created, 2)
+        XCTAssertEqual(recorder.created, 1)
         XCTAssertEqual(recorder.dismantled, 0)
         XCTAssertEqual(recorder.lastSurfaceVisibleByRunId["run-a"], true)
-        XCTAssertEqual(recorder.lastSurfaceVisibleByRunId["run-b"], false)
+        XCTAssertNil(recorder.lastSurfaceVisibleByRunId["run-b"])
+        XCTAssertEqual(workspace.viewersByRunId["run-b"]?.session?.surfaceRequested, false)
 
-        // Select page 1: run-a stops rendering, run-b starts rendering, neither dismantles.
+        // Select page 1: run-b's surface is created, run-a's is kept but stops rendering.
         grid.selectPage(1)
         host.rootView = rootView(screenVisible: true)
         host.layoutSubtreeIfNeeded()

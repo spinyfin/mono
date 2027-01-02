@@ -74,6 +74,7 @@ pub const BLOCKS: &[SlotBlock] = &[
         len: 8,
         overflow: true,
     },
+    SlotBlock::regular(SlotPool::Main, 69, 41, 68),
 ];
 
 // Blocks are non-empty, ascending and disjoint; slot 0 is never allocated.

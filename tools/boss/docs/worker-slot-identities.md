@@ -49,20 +49,4 @@ the concurrency ceiling is the main pool's 32.
 
 ## Staged migration
 
-**Dynamic capacity is not activated by this groundwork.** No configuration or
-operator action can activate it through this change.
-
-The 32-slot main pool is an intentional exception to the ordering below:
-splitting main indexes 17–32 into the unallocated legacy slots 45–60 fits
-within the existing legacy slot byte, moves no existing slot number, and
-requires no wire, registry, or session-addressing migration. The full
-migration described next remains a separate, optional refactor and is not a
-prerequisite for the 32-slot ceiling; any further raise beyond the legacy
-slot byte still follows the staged ordering below.
-
-Consumers should first carry the canonical identity internally and use the
-checked codec at existing numeric boundaries. Next, migrate storage, wire
-messages, registry keys, session addressing and UI consumers together with
-explicit compatibility/version handling. Only after those boundaries no longer
-require a legacy byte can allocation limits be raised in a separate change.
-Keep persona leases independent throughout; do not derive names from indexes.
+A slot is still a single byte. The main pool can grow within the unallocated range (137–199) by changing `MAIN_WORKER_CAPACITY`. A raise beyond that byte follows an ordered migration: consumers first carry the canonical identity internally and use the checked codec at existing numeric boundaries; then storage, wire messages, registry keys, session addressing and UI consumers migrate together with explicit compatibility/version handling; only when those boundaries no longer need a legacy byte can allocation limits be raised. Keep persona leases independent throughout; do not derive names from indexes.

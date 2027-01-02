@@ -1,7 +1,7 @@
 //! Slot display labels for dispatch JSON and `bossctl dispatch diagnose`.
 
 use boss_protocol::DispatchPool;
-use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool, is_overflow_slot};
+use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool, is_overflow_slot, main_ordinal_for_index};
 
 use crate::{MAX_WORKER_POOL_SIZE, WORKER_PAGE_SIZE};
 
@@ -17,11 +17,11 @@ pub fn worker_page_label(slot_id: u8) -> Option<String> {
     if identity.pool != WorkerSlotPool::Local(DispatchPool::Main) {
         return None;
     }
-    let index = identity.index.get() as usize;
-    if index > MAX_WORKER_POOL_SIZE {
+    let ordinal = main_ordinal_for_index(identity.index.get())?;
+    if ordinal >= MAX_WORKER_POOL_SIZE {
         return None;
     }
-    Some(match (index - 1) / WORKER_PAGE_SIZE {
+    Some(match ordinal / WORKER_PAGE_SIZE {
         0 => "Bridge Crew".to_owned(),
         1 => "Lower Decks".to_owned(),
         n => format!("Deck {}", n + 1),
@@ -31,7 +31,7 @@ pub fn worker_page_label(slot_id: u8) -> Option<String> {
 /// User-facing pool name for a legacy slot (`"interactive"`, `"automation"`,
 /// `"overflow"`, `"review"`, `"progression"`, or `"remote"`). Used by
 /// `bossctl dispatch diagnose` to label each slot with its physical pool
-/// (including upper interactive slots 45–60 and remote virtual slots).
+/// (including the upper interactive slots and remote virtual slots).
 pub fn worker_pool_display_label(slot_id: u8) -> Option<&'static str> {
     let identity = WorkerSlotIdentity::from_legacy_slot(slot_id)?;
     if is_overflow_slot(slot_id) {
@@ -66,8 +66,12 @@ mod tests {
         for slot in 53u8..=60 {
             assert_eq!(worker_page_label(slot).as_deref(), Some("Deck 4"), "slot {slot}");
         }
+        // The page after Deck 4 starts past the overflow slots.
+        assert_eq!(worker_page_label(69).as_deref(), Some("Deck 5"));
+        assert_eq!(worker_page_label(136).as_deref(), Some("Deck 13"));
         assert_eq!(worker_page_label(0), None);
         assert_eq!(worker_page_label(61), None);
+        assert_eq!(worker_page_label(137), None);
         assert_eq!(worker_page_label(LOWER_MAIN_SLOTS + 1), None);
         assert_eq!(worker_page_label(boss_protocol::REMOTE_SLOT_BASE), None);
     }
@@ -77,7 +81,7 @@ mod tests {
         for slot in 1u8..=LOWER_MAIN_SLOTS {
             assert_eq!(worker_pool_display_label(slot), Some("interactive"), "slot {slot}");
         }
-        for slot in 45u8..=60 {
+        for slot in (45u8..=60).chain(69..=136) {
             assert_eq!(worker_pool_display_label(slot), Some("interactive"), "slot {slot}");
         }
         assert_eq!(worker_pool_display_label(17), Some("automation"));
@@ -94,6 +98,6 @@ mod tests {
         for slot in 61u8..=68 {
             assert_eq!(worker_pool_display_label(slot), Some("overflow"), "slot {slot}");
         }
-        assert_eq!(worker_pool_display_label(69), None);
+        assert_eq!(worker_pool_display_label(137), None);
     }
 }

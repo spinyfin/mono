@@ -1,7 +1,7 @@
 //! Lease-pending occupancy: the interactive cap counts live workers only,
-//! concurrent cube leases are bounded per repo, a timed-out lease backs
-//! off instead of immediately re-claiming, and wait text never calls
-//! lease-pending rows "working".
+//! concurrent cube leases are bounded per repo, concurrent worker starts
+//! are paced, a timed-out lease backs off instead of immediately
+//! re-claiming, and wait text never calls lease-pending rows "working".
 //!
 //! Shared fixtures live in [`super::helpers`].
 
@@ -727,4 +727,104 @@ async fn repeated_lease_timeouts_back_off_for_longer_each_time() {
         not_before(id)
     );
     assert_eq!(cube.lease_calls.lock().await.len(), 2);
+}
+
+/// Holds every spawn until the test opens the gate for it.
+struct GatedRunner {
+    gate: Semaphore,
+    inner: FakeExecutionRunner,
+}
+
+#[async_trait]
+impl ExecutionRunner for GatedRunner {
+    async fn run_execution(
+        &self,
+        worker_id: &str,
+        execution: &WorkExecution,
+        work_item: &WorkItem,
+        workspace_path: &Path,
+        cube_change_id: Option<&str>,
+    ) -> Result<RunOutcome> {
+        self.gate.acquire().await.expect("the gate stays open").forget();
+        self.inner
+            .run_execution(worker_id, execution, work_item, workspace_path, cube_change_id)
+            .await
+    }
+}
+
+async fn wait_for_ready_rows(db: &WorkDb, execution_ids: &[String], ready: usize) {
+    for _ in 0..500 {
+        let waiting = execution_ids
+            .iter()
+            .filter(|id| db.get_execution(id).unwrap().status == ExecutionStatus::Ready)
+            .count();
+        if waiting == ready {
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never reached {ready} rows left ready");
+}
+
+/// A backlog larger than the start bound is released a few at a time: the
+/// rest stay ready, unclaimed, until a start finishes.
+#[tokio::test]
+async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
+    const HELD: usize = 3;
+    let dir = tempdir().unwrap();
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+    let product = create_test_product(&db);
+    // Ready rows are minted directly: reconciliation admits only as many
+    // chores as the default concurrency limit, fewer than this backlog needs.
+    let execution_ids: Vec<String> = (0..MAX_CONCURRENT_WORKER_STARTS + HELD)
+        .map(|i| {
+            let chore = create_test_chore_manual(&db, product.id.clone(), format!("Start storm {i}"));
+            create_ready_chore_execution(&db, chore.id).id
+        })
+        .collect();
+
+    let runner = Arc::new(GatedRunner {
+        gate: Semaphore::new(0),
+        inner: FakeExecutionRunner::default(),
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::with_publisher(
+            db.clone(),
+            WorkerPool::new(MAX_WORKER_POOL_SIZE),
+            Arc::new(FakeCubeClient::default()),
+            runner.clone(),
+            Arc::new(RecordingPublisher::with_enabled_flag("worker_start_pacing")),
+        )
+        .with_max_concurrent_leases_per_repo(execution_ids.len()),
+    );
+    coordinator
+        .set_max_concurrent_interactive_workers(execution_ids.len())
+        .unwrap();
+
+    coordinator.drain_ready_queue_for_test().await;
+    wait_for_ready_rows(&db, &execution_ids, HELD).await;
+    let occupancy = coordinator.worker_pool().occupancy().await;
+    assert_eq!(
+        occupancy.working + occupancy.lease_pending,
+        MAX_CONCURRENT_WORKER_STARTS,
+        "a held row must not claim a slot"
+    );
+    for id in &execution_ids {
+        let row = db.get_execution(id).unwrap();
+        if row.status == ExecutionStatus::Ready {
+            assert_eq!(
+                row.dispatch_wait_reason.as_deref(),
+                Some(WAITING_FOR_WORKER_STARTS_REASON)
+            );
+        }
+    }
+
+    // One worker comes up: exactly one held row starts, with no further prod.
+    runner.gate.add_permits(1);
+    wait_for_ready_rows(&db, &execution_ids, HELD - 1).await;
+
+    runner.gate.add_permits(execution_ids.len());
+    wait_for_ready_rows(&db, &execution_ids, 0).await;
 }

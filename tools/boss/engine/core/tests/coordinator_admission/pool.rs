@@ -904,13 +904,12 @@ async fn default_pool_dispatches_five_concurrent_autostart_chores() {
     assert_eq!(coordinator.worker_pool().idle_count().await, MAX_WORKER_POOL_SIZE - 5);
 }
 
-/// The main pool's ceiling is 32: with the live cap raised to it
-/// (`bossctl dispatch concurrency --set 32`), 32 back-to-back autostart chores
-/// all reach `running` on 32 distinct main worker ids, each of which decodes to
-/// its own legacy slot, and a 33rd waits.
+/// With the live cap raised to the main pool's ceiling (`bossctl dispatch
+/// concurrency --set 100`), a backlog of one more than that fills every main
+/// worker, each on its own main slot, and the last row waits.
 #[tokio::test]
-async fn raised_cap_dispatches_thirty_two_concurrent_main_workers() {
-    const TOTAL: usize = 32;
+async fn raised_cap_fills_every_main_worker() {
+    const TOTAL: usize = MAX_WORKER_POOL_SIZE;
     let dir = tempdir().unwrap();
     let db =
         Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
@@ -942,13 +941,13 @@ async fn raised_cap_dispatches_thirty_two_concurrent_main_workers() {
             .filter(|execution| execution.status == ExecutionStatus::Running)
             .count()
     };
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         if running_count() == TOTAL {
             break;
         }
         sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(running_count(), TOTAL, "all 32 main workers must be admitted");
+    assert_eq!(running_count(), TOTAL, "every main worker must be admitted");
     assert_eq!(coordinator.worker_pool().idle_count().await, 0);
 
     let claims = coordinator.worker_pool().claims().await;
@@ -956,11 +955,13 @@ async fn raised_cap_dispatches_thirty_two_concurrent_main_workers() {
         .iter()
         .map(|claim| slot_id_from_worker_id(&claim.worker_id).expect("main worker id must decode"))
         .collect();
-    assert_eq!(slots.len(), TOTAL, "every main worker holds a distinct legacy slot");
+    assert_eq!(slots.len(), TOTAL, "every main worker holds a distinct slot");
     assert!(
-        slots
-            .iter()
-            .all(|slot| (1..=16).contains(slot) || (45..=60).contains(slot)),
+        slots.iter().all(|slot| {
+            boss_protocol::worker_identity::MAIN_SLOT_RANGES
+                .iter()
+                .any(|range| range.contains(slot))
+        }),
         "main slots must stay in the main ranges, got {slots:?}"
     );
 }

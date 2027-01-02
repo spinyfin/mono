@@ -726,16 +726,14 @@ async fn interactive_concurrency_cap_holds_ready_rows() {
 }
 
 /// [`ExecutionCoordinator::set_max_concurrent_interactive_workers`]
-/// rejects `0` outright and clamps anything above
-/// [`MAX_WORKER_POOL_SIZE`] down to it, reporting which happened via
-/// [`SetConcurrencyCapOutcome`] rather than silently doing something
-/// other than what was asked. Uses a full-size pool so the ceiling
+/// rejects `0` and anything above [`MAX_WORKER_POOL_SIZE`] with a message
+/// naming the bounds, leaving the live value alone. Uses a full-size pool so the ceiling
 /// under test is the compile-time [`MAX_WORKER_POOL_SIZE`], not the
 /// live pool capacity (see
 /// `set_max_concurrent_interactive_workers_clamps_to_live_pool_capacity`
 /// for the shrunk-pool case).
 #[tokio::test]
-async fn set_max_concurrent_interactive_workers_rejects_zero_and_clamps_overflow() {
+async fn set_max_concurrent_interactive_workers_rejects_zero_and_above_the_ceiling() {
     use boss_engine_runtime::coordinator::{MAX_CONCURRENT_INTERACTIVE_WORKERS, MAX_WORKER_POOL_SIZE};
     let dir = tempdir().unwrap();
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
@@ -754,10 +752,18 @@ async fn set_max_concurrent_interactive_workers_rejects_zero_and_clamps_overflow
     );
 
     let outcome = coordinator
-        .set_max_concurrent_interactive_workers(MAX_WORKER_POOL_SIZE + 5)
-        .expect("above-ceiling values clamp rather than error");
+        .set_max_concurrent_interactive_workers(100)
+        .expect("the ceiling itself applies verbatim");
     assert_eq!(outcome.applied, MAX_WORKER_POOL_SIZE);
-    assert_eq!(outcome.clamped_from, Some(MAX_WORKER_POOL_SIZE + 5));
+    assert_eq!(outcome.clamped_from, None);
+
+    let err = coordinator
+        .set_max_concurrent_interactive_workers(101)
+        .expect_err("above-ceiling values are refused, not clamped");
+    assert!(
+        err.contains("between 1 and 100"),
+        "error should name the bounds, got: {err}"
+    );
     assert_eq!(coordinator.max_concurrent_interactive_workers(), MAX_WORKER_POOL_SIZE);
 
     let outcome = coordinator

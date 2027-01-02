@@ -20,6 +20,9 @@ use boss_protocol::WorkExecution;
 /// The per-repository workspace lease limiter is at capacity.
 pub const WAITING_FOR_WORKSPACE_REASON: &str = "Waiting for a workspace";
 
+/// As many workers are already starting as the engine allows at once.
+pub const WAITING_FOR_WORKER_STARTS_REASON: &str = "Waiting for other workers to finish starting";
+
 /// Worker pool has no free slot this drain pass.
 pub const DISPATCH_WAIT_REASON_POOL_EXHAUSTED: &str = "pool_exhausted";
 
@@ -546,6 +549,7 @@ pub fn is_capacity_wait_reason(reason: &str) -> bool {
     matches!(
         reason,
         WAITING_FOR_WORKSPACE_REASON
+            | WAITING_FOR_WORKER_STARTS_REASON
             | DISPATCH_WAIT_REASON_POOL_EXHAUSTED
             | DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED
             | DISPATCH_WAIT_REASON_DISPATCH_PAUSED
@@ -600,6 +604,7 @@ mod tests {
     fn capacity_recognizes_persisted_text_and_not_event_codes() {
         for reason in [
             WAITING_FOR_WORKSPACE_REASON.to_owned(),
+            WAITING_FOR_WORKER_STARTS_REASON.to_owned(),
             interactive_cap_wait_reason(8, 0),
             interactive_cap_wait_reason(6, 2),
             DISPATCH_WAIT_REASON_POOL_EXHAUSTED.to_owned(),

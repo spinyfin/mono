@@ -120,7 +120,7 @@ use crate::*;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
     DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED, DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
-    WAITING_FOR_WORKSPACE_REASON,
+    WAITING_FOR_WORKER_STARTS_REASON, WAITING_FOR_WORKSPACE_REASON,
 };
 use boss_engine_storage_values::environment_failure::{environment_unreachable_sql, is_environment_unreachable};
 use boss_engine_storage_values::progression::{
@@ -566,6 +566,7 @@ fn stuck_since_sql(a: &str) -> String {
 fn not_capacity_wait_sql(a: &str) -> String {
     let reasons = [
         WAITING_FOR_WORKSPACE_REASON,
+        WAITING_FOR_WORKER_STARTS_REASON,
         DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
         DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED,
         DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
