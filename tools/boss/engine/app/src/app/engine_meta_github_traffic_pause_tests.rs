@@ -29,10 +29,6 @@ async fn recv_payload(sink: &SessionSink) -> FrontendEvent {
 #[tokio::test]
 async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while_taxonomy_works() {
     let (state, _dir) = test_server_state();
-    state
-        .feature_flags
-        .set(boss_feature_flags::CURRENT_CONDITIONS_FEED_FLAG, true)
-        .unwrap();
 
     let health_sink = make_session_sink();
     state
@@ -49,8 +45,8 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
     // Pause GitHub traffic via SetFeatureFlag (the RPC behind `bossctl github pause` and Feature Flags UI).
     handle_set_feature_flag(
         make_dispatch(&state, &rpc_sink, "pause-1"),
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::GITHUB_API_TRAFFIC_FLAG.to_owned(),
+        boss_protocol::rpc::SetFeatureFlag {
+            name: crate::flags::GITHUB_API_TRAFFIC.name.to_owned(),
             enabled: false,
             source: Some("bossctl".to_owned()),
         },
@@ -72,7 +68,7 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
     // `GetConditions` reports `github_traffic_paused` on `queue:github`.
     conditions::handle_get_conditions(
         make_dispatch(&state, &rpc_sink, "cond-1"),
-        FrontendRequest::GetConditions,
+        boss_protocol::rpc::GetConditions,
     )
     .await;
     let FrontendEvent::ConditionsResult { enabled, conditions } = recv_payload(&rpc_sink).await else {
@@ -120,7 +116,7 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
     // Pressing Merge while paused returns a clear, non-generic paused message.
     review::handle_merge_when_ready(
         make_dispatch(&state, &rpc_sink, "merge-1"),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: chore.id.clone(),
             confirmed_revisions: vec![],
             design_plan_consent: None,
@@ -137,8 +133,8 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
     // Resume via UnsetFeatureFlag (the RPC behind `bossctl github resume`).
     handle_unset_feature_flag(
         make_dispatch(&state, &rpc_sink, "resume-1"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: boss_feature_flags::GITHUB_API_TRAFFIC_FLAG.to_owned(),
+        boss_protocol::rpc::UnsetFeatureFlag {
+            name: crate::flags::GITHUB_API_TRAFFIC.name.to_owned(),
             source: Some("bossctl".to_owned()),
         },
     )
@@ -156,7 +152,7 @@ async fn github_api_traffic_flag_controls_gate_health_conditions_and_merge_while
 
     conditions::handle_get_conditions(
         make_dispatch(&state, &rpc_sink, "cond-2"),
-        FrontendRequest::GetConditions,
+        boss_protocol::rpc::GetConditions,
     )
     .await;
     let FrontendEvent::ConditionsResult {

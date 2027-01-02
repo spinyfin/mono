@@ -493,10 +493,11 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
             && ci_blocked_reason.is_none()
             && pr_mergeable_state.as_deref() == Some("conflicting");
         if server_state.is_github_traffic_paused() {
-            refuse_merge_when_ready(
+            refuse_merge_when_ready_typed(
                 &sink,
                 &request_id,
                 &work_item_id,
+                ClientMergeRefusalReason::GithubRefused,
                 merge_when_ready::GITHUB_PAUSED_MERGE_MESSAGE.to_owned(),
             );
             return;

@@ -282,9 +282,7 @@ impl ServerState {
     }
 
     pub(super) fn is_github_traffic_paused(&self) -> bool {
-        !self
-            .feature_flags
-            .is_enabled(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG)
+        !self.feature_flags.is_enabled(crate::flags::GITHUB_API_TRAFFIC.name)
     }
 
     pub(super) fn github_traffic_paused_since_epoch_s(&self) -> Option<i64> {
@@ -513,7 +511,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+            if name == crate::flags::GITHUB_API_TRAFFIC.name {
                 server_state.note_github_traffic_enabled(enabled);
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
@@ -748,7 +746,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;
             }
-            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+            if name == crate::flags::GITHUB_API_TRAFFIC.name {
                 server_state.broadcast_engine_health().await;
             }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
@@ -887,7 +885,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+            if name == crate::flags::GITHUB_API_TRAFFIC.name {
                 server_state.note_github_traffic_enabled(enabled);
             }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
@@ -1084,7 +1082,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;
             }
-            if name == boss_feature_flags::GITHUB_API_TRAFFIC_FLAG {
+            if name == crate::flags::GITHUB_API_TRAFFIC.name {
                 server_state.broadcast_engine_health().await;
             }
             send_response(&sink, &request_id, FrontendEvent::FeatureFlagSet { name, enabled });
@@ -2283,13 +2281,13 @@ pub(super) fn initialize_github_traffic(feature_flags: &boss_feature_flags::Feat
     // registries omit `github_api_traffic`; pausing the process-wide
     // gate in that case holds every review dispatch in this process.
     // Apply the gate only when the flag is actually in the store.
-    match feature_flags.get(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) {
+    match feature_flags.get(crate::flags::GITHUB_API_TRAFFIC.name) {
         Some(false) => {
             boss_github::set_github_traffic_enabled(false);
             boss_engine_utils::epoch_time::now_epoch_secs()
         }
         Some(true) => {
-            if feature_flags.is_overridden(boss_feature_flags::GITHUB_API_TRAFFIC_FLAG) == Some(true) {
+            if feature_flags.is_overridden(crate::flags::GITHUB_API_TRAFFIC.name) == Some(true) {
                 boss_github::set_github_traffic_enabled(true);
             }
             0
