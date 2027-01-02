@@ -705,6 +705,19 @@ mod tests {
             .unwrap();
         assert_eq!(run_cost_columns, 9, "expected all per-run cost columns");
 
+        let execution_launch_columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('work_executions')
+                 WHERE name IN ('driver', 'model', 'effort_level', 'reasoning')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            execution_launch_columns, 4,
+            "expected the launch tuple to record driver, model, effort and reasoning"
+        );
+
         let tmux_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('work_runs')

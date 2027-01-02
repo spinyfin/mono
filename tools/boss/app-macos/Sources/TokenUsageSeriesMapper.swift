@@ -514,12 +514,16 @@ struct UsageSeriesMapper {
             add(to: captureEpoch, "No token data before \(date)")
         }
         // Two `dimension_started` notes can exist: the grouping dimension's
-        // first recorded value (matches `dimension_from_epoch_s`) and the
+        // first recorded value (matches `dimension_from_epoch_s`, or the
+        // fixed launch-tuple migration for reasoning) and the
         // `tasks.completed_at` migration. Tell them apart by that match.
-        let dimensionIndex: Int? = report.groupBy == nil ? nil : notes.firstIndex {
-            $0.code == "dimension_started"
-                && $0.epochS != nil
-                && $0.epochS == report.coverage.dimensionFromEpochS
+        let dimensionIndex: Int? = report.groupBy == nil ? nil : notes.firstIndex { note in
+            guard note.code == "dimension_started" else { return false }
+            if note.epochS != nil && note.epochS == report.coverage.dimensionFromEpochS {
+                return true
+            }
+            guard let dimension = report.groupBy else { return false }
+            return note.detail.hasPrefix("grouped by \(dimension.rawValue):")
         }
         if let dimensionIndex, let epoch = notes[dimensionIndex].epochS, let dimension = report.groupBy {
             add(to: epoch, "\(dimension.pickerLabel) not recorded before \(FriendlyDate.dateOnly(plot(UsageSeriesGeometry.date(epoch)), calendar: plotCalendar))")

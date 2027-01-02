@@ -547,7 +547,19 @@ sql_table_mapper! {
     } else {
         experiments: Default::default(),
         owning_task_id: None,
+        reasoning: None,
     }
+}
+
+/// [`map_execution`] plus the optional trailing `reasoning` column. Kept
+/// separate so the shared execution column list keeps its width: many queries
+/// append their own columns after it and read them by index.
+pub(crate) fn map_execution_with_reasoning(row: &Row<'_>) -> rusqlite::Result<WorkExecution> {
+    let mut execution = map_execution(row)?;
+    if let Ok(index) = row.as_ref().column_index("reasoning") {
+        execution.reasoning = parsed_column_if_set(row, index)?;
+    }
+    Ok(execution)
 }
 
 /// A JSON text column, or `T::default()` when it is NULL or does not parse.

@@ -550,6 +550,7 @@ async fn bedrock_sidecar_replays_into_exact_metered_cost() {
                 .generated_at_epoch_s(epoch + 3600)
                 .capture_start_epoch_s(0)
                 .completed_at_start_epoch_s(0)
+                .reasoning_start_epoch_s(0)
                 .retention_max_age_secs(86_400)
                 .group_by(dimension)
                 .build();

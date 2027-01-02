@@ -781,6 +781,17 @@ final class TokenUsageTreeBuilderTests: XCTestCase {
         )
     }
 
+    func testExecutionReasoningUsesLaunchValueInsteadOfTaskCurrent() throws {
+        var root = sampleChainRoot()
+        root.reasoningCurrent = "standard"
+        root.executions[0].reasoningLaunched = "investigation"
+        let nodes = TokenUsageTree.build(sampleReport(tasks: [root]))
+        let taskNode = try XCTUnwrap(nodes.first)
+        let execNode = try XCTUnwrap(taskNode.children?.first { $0.kind == .execution })
+        XCTAssertEqual(execNode.reasoning, "investigation")
+        XCTAssertEqual(taskNode.reasoning, "standard")
+    }
+
     func testSessionStateRejectsUntaggedErrorsAndClearsPendingOnTimeout() {
         var state = TokenUsageSessionState()
         let gen = state.beginRequest(requestId: "req-1")

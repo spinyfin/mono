@@ -379,6 +379,15 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: "20270101_0000_execution_reasoning".into(),
+            apply: |conn| {
+                if !table_has_column(conn, "work_executions", "reasoning")? {
+                    conn.execute_batch("ALTER TABLE work_executions ADD COLUMN reasoning TEXT;")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: churn_split_exemption::MIGRATION_ID.into(),
             apply: churn_split_exemption::migrate,
         },
@@ -544,6 +553,56 @@ mod tests {
                 .unwrap();
             assert_eq!(remaining, 0);
         }
+    }
+
+    #[test]
+    fn execution_reasoning_migration_adds_nullable_column_without_backfill() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            assert!(
+                super::super::table_has_column(&conn, "work_executions", "reasoning").unwrap(),
+                "the current fixture already includes reasoning"
+            );
+            conn.execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+                    VALUES ('p', 'p', 'p', 'active', '1', '1');
+                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+                    VALUES ('t', 'p', 'chore', 't', 'done', '1', '1');
+                 INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+                    VALUES ('e', 't', 'chore_implementation', 'completed', 'r', '1');
+                 ALTER TABLE work_executions DROP COLUMN reasoning;
+                 DELETE FROM schema_migrations WHERE id = '20270101_0000_execution_reasoning';",
+            )
+            .unwrap();
+            assert!(
+                !super::super::table_has_column(&conn, "work_executions", "reasoning").unwrap(),
+                "upgrade fixture must start without reasoning"
+            );
+        }
+        drop(db);
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(
+            super::super::table_has_column(&conn, "work_executions", "reasoning").unwrap(),
+            "opening an older database must add reasoning"
+        );
+        let value: Option<String> = conn
+            .query_row("SELECT reasoning FROM work_executions WHERE id = 'e'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, None, "existing rows must remain NULL, never backfilled");
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20270101_0000_execution_reasoning'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1, "the upgrade must record the named migration");
+        drop(dir);
     }
 
     #[test]

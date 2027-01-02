@@ -127,6 +127,9 @@ pub struct UsageRunRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// `work_executions.reasoning`: the reasoning mode the execution launched
+    /// with; `None` for executions that predate launch-time capture.
+    pub execution_reasoning: Option<String>,
     /// `work_executions.effort_value`: resolved driver-level reasoning effort
     /// at launch; `"none"` when the driver has no knob, NULL when unknown.
     pub execution_effort_value: Option<String>,
@@ -233,6 +236,7 @@ pub struct UsageDurationExecutionRecord {
     pub driver: RecordedDriver,
     pub execution_model: Option<String>,
     pub execution_effort: Option<String>,
+    pub execution_reasoning: Option<String>,
     pub execution_effort_value: Option<String>,
     pub execution_effort_source: Option<String>,
     pub execution_run_done_outcome: Option<String>,
@@ -345,6 +349,8 @@ pub struct UsageExecutionRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// As [`UsageRunRecord::execution_reasoning`].
+    pub execution_reasoning: Option<String>,
     /// As [`UsageRunRecord::execution_effort_value`].
     pub execution_effort_value: Option<String>,
     /// As [`UsageRunRecord::execution_effort_source`].
@@ -395,6 +401,7 @@ impl TryFrom<UsageDurationExecutionRecord> for UsageExecutionRecord {
             driver: record.driver,
             execution_model: record.execution_model,
             execution_effort: record.execution_effort,
+            execution_reasoning: record.execution_reasoning,
             execution_effort_value: record.execution_effort_value,
             execution_effort_source: record.execution_effort_source,
             execution_run_done_outcome: record.execution_run_done_outcome,

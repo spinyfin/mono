@@ -239,7 +239,8 @@ static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     ) END,
     {launch_failed},
     we.effort_value,
-    we.effort_source
+    we.effort_source,
+    we.reasoning
 "
     )
 });
@@ -293,6 +294,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         driver,
         execution_model: row.get(26)?,
         execution_effort: row.get(27)?,
+        execution_reasoning: row.get(42)?,
         execution_effort_value,
         execution_effort_source,
         execution_run_done_outcome: row.get(36)?,
@@ -446,9 +448,12 @@ fn cost_records_for_task_ids(conn: &Connection, task_ids: &[impl AsRef<str>]) ->
 /// Execution columns of [`UsageExecutionRecord`] in field order of
 /// [`map_usage_execution_record`]. `error_sql` is the error-text expression:
 /// the usage path falls back to `work_runs.error_text`, the experiment
-/// duration path does not.
-fn execution_columns(error_sql: &str) -> String {
+/// duration path does not. `include_reasoning` is false for the experiment
+/// duration projection, which never groups by reasoning and must not pay for
+/// the extra column at fleet scale.
+fn execution_columns(error_sql: &str, include_reasoning: bool) -> String {
     let launch_failed = launch_failed_sql("we");
+    let reasoning = if include_reasoning { "we.reasoning" } else { "NULL" };
     format!(
         "
     we.id,
@@ -479,12 +484,14 @@ fn execution_columns(error_sql: &str) -> String {
     ) END,
     {launch_failed},
     we.effort_value,
-    we.effort_source
+    we.effort_source,
+    {reasoning}
 "
     )
 }
 
-static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| execution_columns(usage_execution_error_sql()));
+static USAGE_EXECUTION_COLUMNS: LazyLock<String> =
+    LazyLock::new(|| execution_columns(usage_execution_error_sql(), true));
 
 fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
     let driver = map_launch_driver(row.get(9)?, row.get(10)?);
@@ -508,6 +515,7 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
         driver,
         execution_model: row.get(10)?,
         execution_effort: row.get(11)?,
+        execution_reasoning: row.get(21)?,
         execution_effort_value,
         execution_effort_source,
         execution_run_done_outcome: row.get(15)?,
@@ -548,7 +556,7 @@ fn duration_error_sql() -> &'static str {
     ), '')"
 }
 
-static DURATION_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| execution_columns(duration_error_sql()));
+static DURATION_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| execution_columns(duration_error_sql(), false));
 
 /// Existing `boss cost` duration window: same columns as series executions,
 /// including the `work_runs.error_text` fallback.
@@ -805,9 +813,9 @@ struct DurationTaskContext {
 
 fn map_duration_task_context(row: &Row) -> rusqlite::Result<DurationTaskContext> {
     Ok(DurationTaskContext {
-        created_via: row.get(21)?,
-        parent_task_id: row.get(22)?,
-        task_kind: row.get(23)?,
+        created_via: row.get(22)?,
+        parent_task_id: row.get(23)?,
+        task_kind: row.get(24)?,
     })
 }
 

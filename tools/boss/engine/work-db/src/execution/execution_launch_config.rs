@@ -38,6 +38,9 @@ pub struct ExecutionLaunchRecord<'a> {
     pub driver: &'a str,
     pub model: &'a str,
     pub effort_level: Option<EffortLevel>,
+    /// The resolved reasoning mode persisted for this launch. `None` leaves
+    /// the column NULL, meaning the launch predates reasoning capture.
+    pub reasoning: Option<ReasoningMode>,
     /// Resolved driver-level reasoning effort value persisted for this launch
     /// (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `"default"`
     /// when Boss omitted the flag for a driver that supports an effort knob).
@@ -183,18 +186,32 @@ impl WorkDb {
         model: &str,
         effort_level: Option<EffortLevel>,
     ) -> Result<WorkExecution> {
+        self.record_execution_launch_config_with_reasoning(execution_id, driver, model, effort_level, None)
+    }
+
+    /// [`Self::record_execution_launch_config`] with the resolved reasoning
+    /// mode recorded beside the rest of the launch tuple.
+    pub fn record_execution_launch_config_with_reasoning(
+        &self,
+        execution_id: &str,
+        driver: &str,
+        model: &str,
+        effort_level: Option<EffortLevel>,
+        reasoning: Option<ReasoningMode>,
+    ) -> Result<WorkExecution> {
         self.record_execution_launch(
             &ExecutionLaunchRecord::builder()
                 .execution_id(execution_id)
                 .driver(driver)
                 .model(model)
                 .maybe_effort_level(effort_level)
+                .maybe_reasoning(reasoning)
                 .build(),
         )
     }
 
-    /// The single launch-record writer: driver, model, effort level and the
-    /// experiment arm set, in one transaction.
+    /// The single launch-record writer: driver, model, effort level, reasoning
+    /// and the experiment arm set, in one transaction.
     ///
     /// The first launch of an execution writes all of them, and, when it is the
     /// first launch of its PR family, opens the family's row in the outcome
@@ -246,15 +263,17 @@ impl WorkDb {
              SET driver = ?2,
                  model = ?3,
                  effort_level = ?4,
-                 effort_value = ?5,
-                 effort_source = ?6,
-                 experiment_arms = ?7
+                 reasoning = ?5,
+                 effort_value = ?6,
+                 effort_source = ?7,
+                 experiment_arms = ?8
              WHERE id = ?1",
             params![
                 execution_id,
                 record.driver,
                 record.model,
                 record.effort_level.map(|level| level.as_str()),
+                record.reasoning.map(|mode| mode.as_str()),
                 record.effort_value,
                 record.effort_source,
                 arms.as_ref().map(canonical_arm_text),

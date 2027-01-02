@@ -99,6 +99,10 @@ pub struct UsageSeriesQuery {
     /// When `tasks.completed_at` went live (`COMPLETED_AT_MIGRATION_EPOCH_S`);
     /// terminal tasks before this were backfilled with `created_at`.
     pub completed_at_start_epoch_s: i64,
+    /// When `work_executions.reasoning` began to be recorded at launch
+    /// (`REASONING_LAUNCH_TUPLE_MIGRATION_EPOCH_S`); earlier executions fall
+    /// back to the task's current setting.
+    pub reasoning_start_epoch_s: i64,
     /// The age past which never-started failed, abandoned, orphaned and
     /// cancelled executions become eligible for pruning
     /// (`DEFAULT_RETENTION_MAX_AGE_SECS`); executions with a worker run are
@@ -626,6 +630,7 @@ impl<'a> ExecFact<'a> {
             execution_kind: Some(self.exec.execution_kind.as_str()),
             execution_status: Some(self.exec.execution_status.as_str()),
             execution_effort: self.exec.execution_effort.as_deref(),
+            execution_reasoning: self.exec.execution_reasoning.as_deref(),
             execution_effort_value: self.exec.execution_effort_value.as_deref(),
             execution_effort_source: self.exec.execution_effort_source.as_deref(),
             execution_model: self.exec.execution_model.as_deref(),
@@ -680,6 +685,7 @@ impl<'a> CompletedTaskFact<'a> {
                 execution_kind: None,
                 execution_status: None,
                 execution_effort: None,
+                execution_reasoning: None,
                 execution_effort_value: None,
                 execution_effort_source: None,
                 execution_model: None,
@@ -1055,7 +1061,18 @@ fn build_coverage(
             ),
         });
     }
+    if query.group_by == Some(UsageDimension::Reasoning) && query.since_epoch_s < query.reasoning_start_epoch_s {
+        notes.push(UsageSeriesNote {
+            code: note::DIMENSION_STARTED.to_owned(),
+            epoch_s: Some(query.reasoning_start_epoch_s),
+            detail: format!(
+                "grouped by reasoning: work_executions.reasoning has been recorded at launch since {}; executions before that migration fall back to the task's current setting",
+                format_epoch_iso8601(query.reasoning_start_epoch_s)
+            ),
+        });
+    }
     if let Some(dimension) = query.group_by
+        && dimension != UsageDimension::Reasoning
         && has_unrecorded_before_dim_start
     {
         let detail = match dimension_from_epoch_s {
@@ -1172,8 +1189,8 @@ fn build_coverage(
 }
 
 /// Dimensions whose value was only recorded from some point in time (the
-/// launch-tuple driver, model and effort columns, plus the resolved driver
-/// effort and its provenance). All others either always existed or are
+/// launch-tuple driver, model, effort and reasoning columns, plus the resolved
+/// driver effort and its provenance). All others either always existed or are
 /// legitimately absent for some facts.
 fn dimension_has_recording_era(dimension: UsageDimension) -> bool {
     matches!(
@@ -1181,6 +1198,7 @@ fn dimension_has_recording_era(dimension: UsageDimension) -> bool {
         UsageDimension::Driver
             | UsageDimension::Model
             | UsageDimension::Effort
+            | UsageDimension::Reasoning
             | UsageDimension::EffortValue
             | UsageDimension::EffortSource
     )

@@ -128,10 +128,13 @@ pub(crate) fn query_tasks<S: AsRef<str>>(conn: &Connection, ids: &[S]) -> Result
 }
 
 pub(crate) fn query_execution(conn: &Connection, id: &str) -> Result<Option<WorkExecution>> {
-    static SQL: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| format!("SELECT {EXECUTION_BARE_COLUMNS} FROM work_executions WHERE id = ?1"));
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT {EXECUTION_BARE_COLUMNS}, reasoning FROM work_executions WHERE id = ?1")
+    });
     let mut stmt = conn.prepare_cached(&SQL)?;
-    stmt.query_row([id], map_execution).optional().map_err(Into::into)
+    stmt.query_row([id], map_execution_with_reasoning)
+        .optional()
+        .map_err(Into::into)
 }
 
 pub(crate) fn query_run(conn: &Connection, id: &str) -> Result<Option<WorkRun>> {

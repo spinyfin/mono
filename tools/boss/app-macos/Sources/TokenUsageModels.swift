@@ -31,7 +31,8 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
 
     var id: String { rawValue }
 
-    /// Menu title. Reasoning is the task's current setting, not a launch-tuple value.
+    /// Menu title. Reasoning is the execution's launch-time value when recorded,
+    /// falling back to the task's current setting for older executions.
     var pickerLabel: String {
         switch self {
         case .product: return "Product"
@@ -42,7 +43,7 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
         case .driver: return "Driver"
         case .model: return "Model"
         case .effort: return "Effort"
-        case .reasoning: return "Reasoning (current)"
+        case .reasoning: return "Reasoning"
         case .taskStatus: return "Task status"
         case .executionStatus: return "Execution status"
         case .endReason: return "End reason"
@@ -492,6 +493,9 @@ struct ExecutionUsageNode: Codable, Equatable, Hashable, Sendable, Identifiable 
     var runs: [RunUsageRow]
     var driver: String?
     var effortLaunched: String?
+    /// Reasoning mode recorded on the execution at launch. Nil for executions
+    /// that predate launch-time reasoning capture.
+    var reasoningLaunched: String? = nil
     var finishedAtEpochS: Int64?
     var hostId: String?
     var modelLaunched: String?

@@ -941,6 +941,10 @@ pub struct WorkExecution {
     /// unclassified; `None` with no driver is a pre-recording execution.
     #[serde(default)]
     pub effort_level: Option<super::common::EffortLevel>,
+    /// The reasoning mode at the moment this execution launched. `None`
+    /// means the execution predates launch-time reasoning capture.
+    #[serde(default)]
+    pub reasoning: Option<super::common::ReasoningMode>,
     /// Recorded when the row is created on the orphan recovery re-dispatch
     /// path (when the predecessor execution was `orphaned`) and for
     /// merge-cancelled review followups. Dispatch does not read it: it

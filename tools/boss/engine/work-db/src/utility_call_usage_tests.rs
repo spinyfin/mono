@@ -63,6 +63,7 @@ fn series_report(db: &WorkDb, since: i64, until: i64) -> boss_protocol::TokenUsa
             .generated_at_epoch_s(until)
             .capture_start_epoch_s(0)
             .completed_at_start_epoch_s(0)
+            .reasoning_start_epoch_s(0)
             .retention_max_age_secs(14 * 86_400)
             .bucket(boss_protocol::UsageBucketWidth::Week)
             .build(),

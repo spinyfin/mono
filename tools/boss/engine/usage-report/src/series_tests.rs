@@ -19,6 +19,7 @@ fn series_query(since: i64, until: i64) -> UsageSeriesQuery {
         .generated_at_epoch_s(until)
         .capture_start_epoch_s(CAPTURE_START)
         .completed_at_start_epoch_s(COMPLETED_AT_START)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(RETENTION)
         .build()
 }
@@ -709,6 +710,58 @@ fn coverage_emits_notes_for_every_boundary_and_pricing_gap() {
         "grouped dimension boundary must be stamped: {dim_notes:?}"
     );
     assert_eq!(report.pricing_gaps, vec!["<synthetic>"]);
+}
+
+#[test]
+fn reasoning_grouping_stamps_the_launch_tuple_migration() {
+    const REASONING_START: i64 = 1_798_761_600;
+    let legacy = with_tokens(
+        run("r_old", "e_old", "t1", DAY0),
+        Some(100),
+        Some(50),
+        Some(10),
+        Some(20),
+        Some(60_000),
+    );
+    let mut launched = with_tokens(
+        run("r_new", "e_new", "t1", DAY0 + DAY),
+        Some(100),
+        Some(50),
+        Some(10),
+        Some(20),
+        Some(60_000),
+    );
+    launched.execution_reasoning = Some("investigation".into());
+    let mut task_record = task("t1", "t1", None);
+    task_record.reasoning = Some("standard".into());
+    let q = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        group_by: Some(UsageDimension::Reasoning),
+        reasoning_start_epoch_s: REASONING_START,
+        ..series_query(DAY0, DAY0 + 5 * DAY)
+    };
+    let recs = UsageSeriesRecords {
+        runs: vec![legacy, launched],
+        finished_executions: Vec::new(),
+        tasks: vec![task_record],
+    };
+
+    let report = build_usage_series_report(&q, &recs, None);
+
+    assert_eq!(report.coverage.dimension_from_epoch_s, Some(DAY0 + DAY));
+    let notes: Vec<_> = report
+        .coverage
+        .notes
+        .iter()
+        .filter(|note| note.code == note::DIMENSION_STARTED)
+        .collect();
+    assert_eq!(notes.len(), 1, "expected only the reasoning migration note: {notes:?}");
+    assert_eq!(notes[0].epoch_s, Some(REASONING_START));
+    assert!(
+        notes[0].detail.starts_with("grouped by reasoning:"),
+        "{}",
+        notes[0].detail
+    );
 }
 
 #[test]

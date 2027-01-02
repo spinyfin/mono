@@ -179,6 +179,7 @@ fn series_experiment_filter_applies_to_runs_and_runless_completed_executions() {
         .generated_at_epoch_s(BASE_EPOCH_S + 100)
         .capture_start_epoch_s(0)
         .completed_at_start_epoch_s(0)
+        .reasoning_start_epoch_s(0)
         .retention_max_age_secs(RETENTION)
         .experiment("alpha")
         .group_by(UsageDimension::PipelineStage)

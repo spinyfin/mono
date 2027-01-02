@@ -935,6 +935,7 @@ pub(crate) struct DimensionSource<'a> {
     pub execution_kind: Option<&'a str>,
     pub execution_status: Option<&'a str>,
     pub execution_effort: Option<&'a str>,
+    pub execution_reasoning: Option<&'a str>,
     pub execution_effort_value: Option<&'a str>,
     pub execution_effort_source: Option<&'a str>,
     pub execution_model: Option<&'a str>,
@@ -957,6 +958,7 @@ impl<'a> DimensionSource<'a> {
             execution_kind: Some(facts.rec.execution_kind.as_str()),
             execution_status: Some(facts.rec.execution_status.as_str()),
             execution_effort: facts.rec.execution_effort.as_deref(),
+            execution_reasoning: facts.rec.execution_reasoning.as_deref(),
             execution_effort_value: facts.rec.execution_effort_value.as_deref(),
             execution_effort_source: facts.rec.execution_effort_source.as_deref(),
             execution_model: facts.rec.execution_model.as_deref(),
@@ -1023,8 +1025,8 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
         },
         UsageDimension::EffortSource => src.execution_effort_source.map_or_else(|| none("unknown"), same),
         UsageDimension::Reasoning => src
-            .task
-            .and_then(|task| task.reasoning.as_deref())
+            .execution_reasoning
+            .or_else(|| src.task.and_then(|task| task.reasoning.as_deref()))
             .map_or_else(|| none("(none)"), same),
         UsageDimension::TaskStatus => src
             .task
@@ -1080,6 +1082,7 @@ pub(crate) fn has_recorded_dimension(src: &DimensionSource<'_>, dimension: Usage
         UsageDimension::Driver => src.driver_source == DriverSource::LaunchTuple,
         UsageDimension::Model => src.run_model.is_some() || src.execution_model.is_some(),
         UsageDimension::Effort => src.execution_effort.is_some(),
+        UsageDimension::Reasoning => src.execution_reasoning.is_some(),
         UsageDimension::EffortValue => {
             src.execution_effort_value.is_some() || src.execution_effort_source == Some(EFFORT_SOURCE_NO_KNOB)
         }

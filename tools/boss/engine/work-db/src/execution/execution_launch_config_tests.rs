@@ -217,6 +217,41 @@ fn first_launch_writes_the_tuple_and_the_arms_together() {
 }
 
 #[test]
+fn first_launch_records_reasoning_and_a_later_launch_keeps_it() {
+    let (_dir, db) = open_db();
+    let execution = new_execution(&db);
+    let updated = db
+        .record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("claude")
+                .model("opus")
+                .effort_level(EffortLevel::Small)
+                .reasoning(ReasoningMode::Investigation)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(updated.reasoning, Some(ReasoningMode::Investigation));
+
+    let relaunched = db
+        .record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("claude")
+                .model("opus")
+                .effort_level(EffortLevel::Small)
+                .reasoning(ReasoningMode::Standard)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(
+        relaunched.reasoning,
+        Some(ReasoningMode::Investigation),
+        "the first launch's reasoning is historical"
+    );
+}
+
+#[test]
 fn an_empty_arm_set_is_recorded_as_nothing_running_and_is_not_null() {
     let (_dir, db) = open_db();
     let execution = new_execution(&db);
