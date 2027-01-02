@@ -1425,7 +1425,7 @@ fn ordinary_archived_task_still_shows_archive_with_reason_and_actor() {
     assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
     let event = &feed.events[0];
     assert_eq!(event.event.kind, Kind::WorkItemArchived);
-    assert_eq!(event.event.title, "You archived a task");
+    assert_eq!(event.event.title, "Someone archived a task");
     assert_eq!(event.event.detail.as_deref(), Some("duplicate of the shipped change"));
     assert_eq!(event.event.actor.as_deref(), Some("human"));
 }
@@ -1564,7 +1564,7 @@ fn legacy_resolution_only_suppresses_the_first_archive() {
 #[test]
 fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
     for (actor, title) in [
-        ("human", "You archived a task"),
+        ("human", "Someone archived a task"),
         ("engine", "Boss engine archived a task"),
         ("boss", "Coordinator archived a task"),
         ("bg_coordinator", "Background coordinator archived a task"),
