@@ -121,7 +121,11 @@ pub async fn reconcile_design_doc_questions(
     pr_url: &str,
     merged: bool,
 ) -> Option<(AttentionGroup, Vec<Attention>)> {
-    let source_task_id = work_db.design_question_source_task_id(task_id).ok().flatten()?;
+    let source_task_id = if work_db.design_question_cards_enabled().unwrap_or(true) {
+        work_db.design_question_source_task_id(task_id).ok().flatten()?
+    } else {
+        task_id.to_owned()
+    };
     let allow_doc_only_manifest_pairing = work_db.doc_only_manifest_pairing_enabled().unwrap_or(true);
     let load = load_design_question_manifest(
         task_id,

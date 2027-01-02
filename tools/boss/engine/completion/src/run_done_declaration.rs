@@ -2069,7 +2069,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
 
 /// Doc-link and design-question reconciliation for a declared-delivery
 /// completion, after the local termination write has completed.
-async fn run_declared_delivery_doc_link_detection(
+pub(super) async fn run_declared_delivery_doc_link_detection(
     work_db: &crate::work::WorkDb,
     collaborators: &CompletionCollaborators,
     publisher: &dyn ExecutionPublisher,

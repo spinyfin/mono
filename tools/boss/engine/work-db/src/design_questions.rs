@@ -54,22 +54,15 @@ fn explicit_design_doc_path(project: &boss_protocol::Project) -> Option<String> 
         .map(str::to_owned)
 }
 
-/// Walk a design or a revision chain to its design task. Returns `None` for
-/// every other work kind.
+/// Walk a design or a revision chain to its design task using the bounded
+/// [`crate::chain_helpers::chain_root`] traversal. Returns `None` for every
+/// other work kind, broken chains, and cycles.
 pub(crate) fn design_chain_root_task_id(tx: &Connection, task_id: &str) -> Result<Option<String>> {
-    let Some(task) = query_task(tx, task_id)? else {
+    let root_id = crate::chain_helpers::chain_root(tx, task_id)?;
+    let Some(root) = query_task(tx, &root_id)? else {
         return Ok(None);
     };
-    match task.kind {
-        TaskKind::Design => Ok(Some(task.id)),
-        TaskKind::Revision => {
-            let Some(parent_id) = task.parent_task_id.as_deref().filter(|id| !id.is_empty()) else {
-                return Ok(None);
-            };
-            design_chain_root_task_id(tx, parent_id)
-        }
-        _ => Ok(None),
-    }
+    Ok((root.kind == TaskKind::Design).then_some(root.id))
 }
 
 /// The canonical doc path for a project, falling back to the conventional
@@ -365,7 +358,140 @@ fn member_key(member: &boss_protocol::Attention) -> String {
     )
 }
 
+fn prior_open_design_question_keys_in_tx(tx: &Connection, execution_id: &str) -> Result<HashSet<String>> {
+    let Some(execution) = query_execution(tx, execution_id)? else {
+        return Ok(HashSet::new());
+    };
+    let Some(task) = query_task(tx, &execution.work_item_id)? else {
+        return Ok(HashSet::new());
+    };
+    let Some(project_id) = task.project_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(HashSet::new());
+    };
+    let Some(source_task_id) = design_chain_root_task_id(tx, &task.id)? else {
+        return Ok(HashSet::new());
+    };
+    let Some(group_id) = open_design_group_id(tx, project_id, &source_task_id)? else {
+        return Ok(HashSet::new());
+    };
+    let mut keys = HashSet::new();
+    for member in crate::attentions::members_in_tx(tx, &group_id)? {
+        if member.answer_state != "open" {
+            continue;
+        }
+        let Some(source_proposal_id) = member.source_proposal_id.as_deref() else {
+            continue;
+        };
+        let from_this_execution: bool = tx
+            .query_row(
+                "SELECT execution_id = ?2 FROM worker_proposals WHERE id = ?1",
+                params![source_proposal_id, execution_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !from_this_execution {
+            keys.insert(member_key(&member));
+        }
+    }
+    Ok(keys)
+}
+
+/// True when `payload_json` matches an already-open proposal-backed design
+/// question created by a prior execution in the same design chain.
+pub(crate) fn is_open_design_question_resend(tx: &Connection, execution_id: &str, payload_json: &str) -> Result<bool> {
+    let Ok(payload) = serde_json::from_str::<DesignQuestionProposalPayload>(payload_json) else {
+        return Ok(false);
+    };
+    let keys = prior_open_design_question_keys_in_tx(tx, execution_id)?;
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let key = crate::attentions::content_key(
+        "question",
+        Some(&payload.question_type),
+        Some(&payload.prompt),
+        Some(&payload.heading),
+        None,
+    );
+    Ok(keys.contains(&key))
+}
+
+/// Number of `design_question` proposals recorded in `execution_id` that are
+/// idempotent resends of open proposal-backed questions from prior executions.
+pub(crate) fn count_prior_open_design_question_resends(tx: &Connection, execution_id: &str) -> Result<usize> {
+    let prior_keys = prior_open_design_question_keys_in_tx(tx, execution_id)?;
+    if prior_keys.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = tx.prepare(
+        "SELECT payload_json FROM worker_proposals
+         WHERE execution_id = ?1 AND kind = 'design_question'
+           AND state IN ('applied', 'proposed')",
+    )?;
+    let payloads = stmt.query_map([execution_id], |row| row.get::<_, String>(0))?;
+    let mut count = 0;
+    for payload in payloads {
+        if let Ok(payload) = serde_json::from_str::<DesignQuestionProposalPayload>(&payload?) {
+            let key = crate::attentions::content_key(
+                "question",
+                Some(&payload.question_type),
+                Some(&payload.prompt),
+                Some(&payload.heading),
+                None,
+            );
+            if prior_keys.contains(&key) {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 impl WorkDb {
+    /// Currently open proposal-backed design questions for the design chain
+    /// containing `task_id`, ordered by ordinal. Returns an empty list when
+    /// `design_question_cards` is off, when the task is not in a design chain,
+    /// or when there is no open design-question group.
+    pub fn open_proposal_design_questions(&self, task_id: &str) -> Result<Vec<DesignQuestionProposalPayload>> {
+        let conn = self.connect()?;
+        if !cards_enabled(&conn)? {
+            return Ok(Vec::new());
+        }
+        let Some(task) = query_task(&conn, task_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(project_id) = task.project_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let Some(source_task_id) = design_chain_root_task_id(&conn, task_id)? else {
+            return Ok(Vec::new());
+        };
+        let Some(group_id) = open_design_group_id(&conn, project_id, &source_task_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut members = crate::attentions::members_in_tx(&conn, &group_id)?;
+        members.sort_by_key(|m| m.ordinal);
+        Ok(members
+            .into_iter()
+            .filter(|m| m.answer_state == "open" && m.source_proposal_id.is_some())
+            .map(|m| {
+                let choices = m
+                    .choice_options
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                    .unwrap_or_default();
+                DesignQuestionProposalPayload {
+                    question_type: m.question_type.unwrap_or_default(),
+                    prompt: m.prompt_text.unwrap_or_default(),
+                    heading: m.source_anchor.unwrap_or_default(),
+                    recommendation: m.rationale.unwrap_or_default(),
+                    choices,
+                }
+            })
+            .collect())
+    }
+
     /// Whether `design_question_cards` is enabled in work-db metadata.
     pub fn design_question_cards_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
@@ -1410,5 +1536,152 @@ mod tests {
         );
         let dismissed = db.dismiss_attention_with_attribution(&g.id, None, attr).unwrap();
         assert_eq!(dismissed.state, "dismissed");
+    }
+
+    #[test]
+    fn revision_resends_eight_open_questions_and_adds_one_without_withdrawing() {
+        let (_dir, db) = open_db();
+        let (design, design_exec_id) = fixture(&db);
+        let count = boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION;
+        for i in 0..count {
+            submit(
+                &db,
+                &design,
+                &design_exec_id,
+                &format!("d-{i}"),
+                yes_no(&format!("h-{i}"), &format!("Open question {i}?")),
+            );
+        }
+        let revision = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&design.product_id)
+                    .project_id(design.project_id.clone().unwrap())
+                    .name("Revise design")
+                    .description("Add one more question.")
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+                params![revision.id, design.id],
+            )
+            .unwrap();
+        let rev_exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+
+        let open = db.open_proposal_design_questions(&revision.id).unwrap();
+        assert_eq!(open.len(), count);
+        for (i, payload) in open.iter().enumerate() {
+            submit(&db, &revision, &rev_exec.id, &format!("r-resend-{i}"), payload.clone());
+        }
+        submit(
+            &db,
+            &revision,
+            &rev_exec.id,
+            "r-new",
+            yes_no("h-new", "Ninth question?"),
+        );
+
+        db.withdraw_dropped_design_questions(&revision.id, &rev_exec.id, None)
+            .unwrap();
+        let all = members(&db, &design);
+        assert_eq!(all.len(), count + 1);
+        assert!(all.iter().all(|m| m.answer_state == "open"));
+    }
+
+    #[test]
+    fn design_chain_root_returns_none_for_parent_cycle() {
+        let (_dir, db) = open_db();
+        let (design, _execution_id) = fixture(&db);
+        let project_id = design.project_id.clone().unwrap();
+        let a = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&design.product_id)
+                    .project_id(&project_id)
+                    .name("Rev A")
+                    .description("Cycle A")
+                    .build(),
+            )
+            .unwrap();
+        let b = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&design.product_id)
+                    .project_id(&project_id)
+                    .name("Rev B")
+                    .description("Cycle B")
+                    .build(),
+            )
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+            params![a.id, b.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+            params![b.id, a.id],
+        )
+        .unwrap();
+        assert_eq!(design_chain_root_task_id(&conn, &a.id).unwrap(), None);
+        assert_eq!(design_chain_root_task_id(&conn, &b.id).unwrap(), None);
+    }
+
+    #[test]
+    fn flag_off_restores_unfiltered_intake_and_skips_design_group_lookup() {
+        let (_dir, db) = open_db();
+        let (design, execution_id) = fixture(&db);
+        let project_id = design.project_id.clone().unwrap();
+        let prompt = "Keep legacy manifest question?";
+        submit(&db, &design, &execution_id, "q", yes_no("rollout", prompt));
+        let original_group = group(&db, &design);
+        let member = members(&db, &design).into_iter().next().unwrap();
+        db.answer_attention(&member.id, Some("yes".into()), false, false)
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE attention_groups SET state = 'resolved' WHERE id = ?1",
+                [&original_group.id],
+            )
+            .unwrap();
+
+        let intake = || {
+            CreateAttentionInput::builder()
+                .kind("question")
+                .association_project_id(&project_id)
+                .source_kind(SOURCE_KIND_DESIGN_DOC)
+                .source_task_id(&design.id)
+                .source_doc_path("docs/designs/moved-path.md")
+                .question_type("yes_no")
+                .prompt_text(prompt)
+                .source_anchor("rollout")
+                .build()
+        };
+
+        // Flag ON: settled question is filtered out.
+        assert!(db.reconcile_attentions(vec![intake()]).unwrap().is_none());
+
+        // Flag OFF: settled question is NOT filtered out, and open design group
+        // lookup by source_task_id is skipped when the doc path moved.
+        crate::placement_switch::set(&db, crate::flags::DESIGN_QUESTION_CARDS.name, false).unwrap();
+        let (new_group, created) = db
+            .reconcile_attentions(vec![intake()])
+            .unwrap()
+            .expect("flag-off intake should not filter settled question");
+        assert_eq!(created.len(), 1);
+        assert_ne!(new_group.id, original_group.id);
     }
 }

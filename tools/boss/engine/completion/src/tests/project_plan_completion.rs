@@ -460,3 +460,186 @@ async fn follow_up_that_does_not_change_the_breakdown_releases_holds_while_the_p
     assert_eq!(held, 0);
     assert_eq!(follow_pr.as_deref(), Some(pr_url));
 }
+
+fn seed_design_with_question(workspace: &Path, pr_url: &str) -> (Arc<WorkDb>, String, String, String) {
+    let (_dir, db, product, task_id, execution_id) = fixture(workspace);
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product,
+            name: "Design question collection".into(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET kind = 'design', project_id = ?2, pr_url = ?3 WHERE id = ?1",
+        rusqlite::params![task_id, project.id, pr_url],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET kind = 'project_design' WHERE id = ?1",
+        [&execution_id],
+    )
+    .unwrap();
+    drop(conn);
+    let payload = serde_json::json!({
+        "question_type": "yes_no",
+        "prompt": "Gate behind a flag?",
+        "heading": "rollout",
+        "recommendation": "Yes."
+    })
+    .to_string();
+    let res = db
+        .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &task_id,
+            kind: boss_protocol::ProposalKind::DesignQuestion,
+            payload_json: &payload,
+            idempotency_key: "dq-1",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.proposal.state, boss_protocol::ProposalState::Applied);
+    if !pr_url.is_empty() {
+        let plan_payload = serde_json::json!({
+            "design_task_id": task_id,
+            "submitted_execution_id": execution_id,
+            "pr_url": pr_url,
+            "plan": {
+                "entries": [{
+                    "title": "Implement storage",
+                    "kind": "project_task",
+                    "deliverables": ["Store records"],
+                    "likely_changed_files": ["src/storage.rs"],
+                    "estimated_changed_files": 1,
+                    "estimated_changed_lines": 100,
+                    "effort": "small",
+                    "reasoning": "One bounded storage change",
+                    "description": "Implement record storage"
+                }],
+                "edges": [],
+                "merge_order_hints": [],
+                "confidence": "high",
+                "notes": "One bounded change"
+            }
+        });
+        let plan_res = db
+            .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &task_id,
+                kind: boss_protocol::ProposalKind::ProjectPlan,
+                payload_json: &plan_payload.to_string(),
+                idempotency_key: "plan-1",
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan_res.proposal.state, boss_protocol::ProposalState::Applied);
+    }
+    (db, project.id, task_id, execution_id)
+}
+
+fn collection_complete_at(db: &WorkDb, project_id: &str, design_id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT collection_complete_at FROM attention_groups
+             WHERE kind = 'question' AND source_kind = 'design_doc'
+               AND association_project_id = ?1 AND source_task_id = ?2
+             ORDER BY generation DESC LIMIT 1",
+            rusqlite::params![project_id, design_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn finalize_pr_transition_closes_design_question_collection_only_for_open_pr() {
+    let pr_url = "https://github.com/spinyfin/mono/pull/6045";
+    let merged_ws = tempdir().unwrap();
+    let (merged_db, merged_project, merged_design, merged_exec) = seed_design_with_question(merged_ws.path(), pr_url);
+    let TestHarness {
+        handler: merged_handler,
+        ..
+    } = TestHarness::new(merged_db.clone(), StubPrDetector::ok(None));
+    let _ = merged_handler
+        .finalize_pr_transition(&merged_exec, pr_url.to_owned(), WorkerPrCompletionTarget::Done, "test")
+        .await;
+    assert!(
+        collection_complete_at(&merged_db, &merged_project, &merged_design).is_none(),
+        "merged PR must not close design-question collection"
+    );
+
+    let open_ws = tempdir().unwrap();
+    let (open_db, open_project, open_design, open_exec) = seed_design_with_question(open_ws.path(), pr_url);
+    let TestHarness {
+        handler: open_handler, ..
+    } = TestHarness::new(open_db.clone(), StubPrDetector::ok(None));
+    let branch = expected_branch_name(&open_exec, &BranchNaming::BossExecPrefix, None);
+    let open_handler = open_handler.with_branch_verifier(StubBranchVerifier::ok(&branch));
+    let _ = open_handler
+        .finalize_pr_transition(
+            &open_exec,
+            pr_url.to_owned(),
+            WorkerPrCompletionTarget::InReview,
+            "test",
+        )
+        .await;
+    assert!(
+        collection_complete_at(&open_db, &open_project, &open_design).is_some(),
+        "open design PR must close design-question collection"
+    );
+}
+
+#[tokio::test]
+async fn run_done_closes_design_question_collection_only_with_open_design_pr() {
+    let pr_url = "https://github.com/spinyfin/mono/pull/6046";
+    let no_pr_ws = tempdir().unwrap();
+    let (no_pr_db, no_pr_project, no_pr_design, no_pr_exec) = seed_design_with_question(no_pr_ws.path(), "");
+    let no_pr_flags = crate::feature_flags::FeatureFlagsStore::new(no_pr_ws.path().join("flags.toml"));
+    let no_pr_collabs = CompletionCollaborators::noop();
+    let TestHarness {
+        publisher: no_pr_pub, ..
+    } = TestHarness::new(no_pr_db.clone(), StubPrDetector::ok(None));
+    let no_pr_exec_row = no_pr_db.get_execution(&no_pr_exec).unwrap();
+    crate::run_done_declaration::run_declared_delivery_doc_link_detection(
+        &no_pr_db,
+        &no_pr_collabs,
+        no_pr_pub.as_ref(),
+        &no_pr_flags,
+        no_pr_ws.path(),
+        &no_pr_exec_row,
+        "",
+    )
+    .await;
+    assert!(
+        collection_complete_at(&no_pr_db, &no_pr_project, &no_pr_design).is_none(),
+        "empty PR url must not close design-question collection"
+    );
+
+    let open_ws = tempdir().unwrap();
+    let (open_db, open_project, open_design, open_exec) = seed_design_with_question(open_ws.path(), pr_url);
+    let open_flags = crate::feature_flags::FeatureFlagsStore::new(open_ws.path().join("flags.toml"));
+    let open_collabs = CompletionCollaborators::noop();
+    let TestHarness {
+        publisher: open_pub, ..
+    } = TestHarness::new(open_db.clone(), StubPrDetector::ok(None));
+    let open_exec_row = open_db.get_execution(&open_exec).unwrap();
+    crate::run_done_declaration::run_declared_delivery_doc_link_detection(
+        &open_db,
+        &open_collabs,
+        open_pub.as_ref(),
+        &open_flags,
+        open_ws.path(),
+        &open_exec_row,
+        pr_url,
+    )
+    .await;
+    assert!(
+        collection_complete_at(&open_db, &open_project, &open_design).is_some(),
+        "open design PR must close design-question collection via run_done"
+    );
+}

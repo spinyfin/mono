@@ -438,8 +438,25 @@ impl WorkDb {
                     )));
                 }
             } else {
-                let counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
-                if let Err(refusal) = check_rate_caps(input.kind, counts) {
+                let mut counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
+                let exempt_design_question_resend = if input.kind == ProposalKind::DesignQuestion {
+                    if crate::design_questions::is_open_design_question_resend(
+                        &tx,
+                        input.execution_id,
+                        input.payload_json,
+                    )? {
+                        true
+                    } else {
+                        let resends =
+                            crate::design_questions::count_prior_open_design_question_resends(&tx, input.execution_id)?;
+                        counts.for_kind = counts.for_kind.saturating_sub(resends as _);
+                        counts.total = counts.total.saturating_sub(resends as _);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !exempt_design_question_resend && let Err(refusal) = check_rate_caps(input.kind, counts) {
                     if input.kind != ProposalKind::RunDone || !flags.run_report_limit_resolution {
                         return Ok(Err(refusal));
                     }

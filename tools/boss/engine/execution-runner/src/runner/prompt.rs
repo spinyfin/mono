@@ -63,9 +63,15 @@ pub(super) struct ExecutionPromptParams<'a> {
     project_plan_unrequested_scope_review: bool,
     /// The `design_question_cards` kill switch: when true, emit the
     /// `propose design-question` instruction (and the resend reminder on design
-    /// revisions); when false, emit the legacy `.attentions.json` instruction.
+    /// revisions / resumed design runs); when false, emit the legacy
+    /// `.attentions.json` instruction.
     #[builder(default = true)]
     design_question_cards: bool,
+    /// Open proposal-backed design questions for the current design chain,
+    /// rendered verbatim so revision and resumed-design workers can resend
+    /// them without accidentally withdrawing unanswered questions.
+    #[builder(default = &[])]
+    open_design_questions: &'a [boss_protocol::DesignQuestionProposalPayload],
     /// The `project_plan_correction` kill switch: tell follow-ups that change
     /// an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
@@ -243,6 +249,7 @@ fn compose_execution_prompt_body(
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
         design_question_cards,
+        open_design_questions,
         project_plan_correction,
         execution,
         work_item,
@@ -440,6 +447,7 @@ fn compose_execution_prompt_body(
                     design_guidance,
                     project_plan_unrequested_scope_review,
                     design_question_cards,
+                    open_design_questions,
                 ));
                 prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
             }
@@ -460,6 +468,7 @@ fn compose_execution_prompt_body(
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
                     .design_question_cards(design_question_cards)
+                    .open_design_questions(open_design_questions)
                     .project_plan_correction(project_plan_correction)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .maybe_bazel_workspace(bazel_workspace)
@@ -1308,6 +1317,8 @@ struct RevisionDirectiveOpts<'a> {
     project_plan_unrequested_scope_review: bool,
     #[builder(default = true)]
     design_question_cards: bool,
+    #[builder(default = &[])]
+    open_design_questions: &'a [boss_protocol::DesignQuestionProposalPayload],
     /// The `project_plan_correction` kill switch: tell non-design revisions
     /// that change an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
@@ -1341,6 +1352,7 @@ fn compose_revision_directive(
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
         design_question_cards,
+        open_design_questions,
         project_plan_correction,
         recovered_work,
         bazel_workspace,
@@ -1388,7 +1400,7 @@ fn compose_revision_directive(
         }
         out.push_str(&design::project_plan_revision_unchanged_entries());
         if design_question_cards {
-            out.push_str(&design::design_revision_questions_block());
+            out.push_str(&design::design_revision_questions_block(open_design_questions));
         }
     } else if project_plan_correction {
         out.push_str(&design::project_plan_correction_followup_block());

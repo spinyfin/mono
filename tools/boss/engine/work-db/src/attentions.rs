@@ -786,12 +786,18 @@ pub(crate) fn reconcile_attentions_in_tx(
     tx: &Connection,
     inputs: Vec<CreateAttentionInput>,
 ) -> Result<Option<(AttentionGroup, Vec<Attention>)>> {
-    let inputs = crate::design_questions::filter_settled_design_inputs(tx, inputs)?;
+    let cards_on = crate::design_questions::cards_enabled(tx)?;
+    let inputs = if cards_on {
+        crate::design_questions::filter_settled_design_inputs(tx, inputs)?
+    } else {
+        inputs
+    };
     let Some(first) = inputs.first() else {
         return Ok(None);
     };
 
-    let group = if first.kind == "question"
+    let group = if cards_on
+        && first.kind == "question"
         && first.source_kind.as_deref() == Some("design_doc")
         && first.group_id.as_deref().filter(|id| !id.is_empty()).is_none()
         && let Some(project_id) = first.association_project_id.as_deref().filter(|id| !id.is_empty())
