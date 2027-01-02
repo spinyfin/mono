@@ -389,10 +389,10 @@ impl WorkerCompletionHandler {
     }
 
     /// `Some(detail)` when a non-no-op ordinary revision has a readable head
-    /// equal to its Stop/nudge baseline and no metadata, queue, or
-    /// Stop-contribution evidence. `None` means publication is proven or
-    /// cannot be disproven.
-    fn ordinary_revision_unpublished_detail(
+    /// equal to its Stop/nudge baseline (or the baseline read failed) and no
+    /// metadata, queue, or Stop-contribution evidence. `None` means
+    /// publication is proven or cannot be disproven.
+    pub(super) fn ordinary_revision_unpublished_detail(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: &str,
@@ -430,7 +430,12 @@ impl WorkerCompletionHandler {
                     "ordinary revision publication: nudge baseline read failed; \
                      treating publication as unproven",
                 );
-                return None;
+                return Some(format!(
+                    "Execution `{}` declared delivered to {pr_url}, but its recorded baseline could not be \
+                     read from the database ({err}), so publication could not be verified. Retry the delivery \
+                     declaration once the database is readable.",
+                    execution.id
+                ));
             }
         };
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {

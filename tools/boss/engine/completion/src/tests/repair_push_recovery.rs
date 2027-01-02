@@ -154,3 +154,19 @@ async fn a_url_less_push_after_a_first_stop_is_credited_to_the_run() {
         Some(PUSHED)
     );
 }
+
+#[tokio::test]
+async fn ordinary_revision_delivery_refuses_when_nudge_baseline_read_fails() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    let mut missing = db.get_execution(&run).unwrap();
+    missing.id = "exec_missing_baseline".into();
+    let handler = TestHarness::new(db, StubPrDetector::ok(None)).handler;
+    let detail = handler
+        .ordinary_revision_unpublished_detail(&missing, PR, Some(PUSHED), false)
+        .expect("baseline read error must refuse delivery as unproven");
+    assert!(
+        detail.contains("baseline could not be read"),
+        "unexpected refusal detail: {detail}"
+    );
+}

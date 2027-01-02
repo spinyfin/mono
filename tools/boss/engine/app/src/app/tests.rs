@@ -1641,3 +1641,126 @@ async fn url_less_revision_push_is_staged_from_post_tool_use() {
         "a URL-less direct push must be recorded for the revision"
     );
 }
+
+#[tokio::test]
+async fn url_printing_cube_pr_update_is_staged_when_retain_flag_is_off() {
+    let (server_state, _dir) = test_server_state_with_fakes();
+    server_state
+        .feature_flags
+        .set(boss_engine_completion::flags::RETAIN_REPAIR_PUSH_EVIDENCE.name, false)
+        .unwrap();
+    let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'revision_implementation' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "claude-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "cube pr update --branch fix" }),
+            tool_response: serde_json::json!({
+                "stdout": "https://github.com/example/repo/pull/42\n"
+            }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert!(
+        server_state.background.staged_revision_pushes.take(&execution_id),
+        "a URL-printing cube pr update must still be staged when retain_repair_push_evidence is off"
+    );
+}
+
+#[tokio::test]
+async fn url_less_push_requires_positive_ref_update_output() {
+    let (server_state, _dir) = test_server_state_with_fakes();
+    let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'revision_implementation' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+
+    for (command, stdout, label) in [
+        (
+            "jj git push 2>&1 | tail",
+            "Changes to push to origin:\n  Move forward bookmark fix from aaa to bbb\nError: Failed to push some refs to origin\n",
+            "piped jj push with Error",
+        ),
+        (
+            "git push origin fix 2>&1 | tail",
+            "To github.com:example/repo.git\n ! [rejected] fix -> fix (non-fast-forward)\n",
+            "piped git push rejected",
+        ),
+        ("jj git push", "Nothing changed.\n", "jj push nothing changed"),
+        ("git push origin fix", "Everything up-to-date\n", "git push up to date"),
+        ("jj git push", "nothing pushed\n", "nothing pushed"),
+        ("jj git push", "", "missing output"),
+        (
+            "jj git push",
+            "Warning: Ref refs/heads/fix was rejected\n",
+            "jj ref was rejected",
+        ),
+    ] {
+        let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+                tool_response: serde_json::json!({ "stdout": stdout }),
+            },
+            Some(execution_id.clone()),
+            None,
+        );
+        dispatch_worker_event_fanout(&server_state, &event).await;
+        assert!(
+            !server_state.background.staged_revision_pushes.take(&execution_id),
+            "{label} must not be staged as push evidence"
+        );
+    }
+
+    for (command, stdout, label) in [
+        (
+            "jj git push",
+            "Changes to push to origin:\n  Move forward bookmark fix from abcdef1 to 1234567\n",
+            "jj move forward bookmark",
+        ),
+        (
+            "git push origin fix",
+            "To github.com:example/repo.git\n   abcdef1..1234567  fix -> fix\n",
+            "git fast-forward push",
+        ),
+        (
+            "git push origin fix",
+            "To github.com:example/repo.git\n * [new branch]      fix -> fix\n",
+            "git new branch push",
+        ),
+    ] {
+        let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+                tool_response: serde_json::json!({ "stdout": stdout }),
+            },
+            Some(execution_id.clone()),
+            None,
+        );
+        dispatch_worker_event_fanout(&server_state, &event).await;
+        assert!(
+            server_state.background.staged_revision_pushes.take(&execution_id),
+            "{label} must be staged as push evidence"
+        );
+    }
+}
