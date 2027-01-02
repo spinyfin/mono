@@ -493,7 +493,7 @@ async fn prepare_packaged_read_only_fixture() -> PackagedRuntimeFixture {
             .map_err(classify_snapshot_error)?;
         persist_auth_provision(&provision_generation, &snapshot)?;
         let observer = boss_engine_codex_hook_trust::CodexAppServerObserver::new(provision_paths.cli);
-        codex_policy::materialize_coordinator_codex_home(&provision_home, &provision_cwd, &observer, policy)?;
+        codex_policy::materialize_coordinator_codex_home(&provision_home, &provision_cwd, &observer, policy, true)?;
         Ok(())
     })
     .await
