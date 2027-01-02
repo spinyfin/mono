@@ -311,7 +311,6 @@ impl WorkerCompletionHandler {
             outcome,
             StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. } | StopOutcome::ReviewerEnqueued { .. }
         );
-        let terminal_policy = self.feature_flags.worker_terminal_policy();
         if finalized {
             self.record_pr_created_fallback_hit(execution, source, row_existed);
         }

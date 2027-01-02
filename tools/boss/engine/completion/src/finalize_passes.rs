@@ -190,7 +190,7 @@ impl WorkerCompletionHandler {
             detail.as_deref(),
         ) {
             Ok(true) => {
-                if automation_outcome_proposals_first && !used_proposal {
+                if !used_proposal {
                     self.record_automation_outcome_fallback_hit(
                         execution,
                         detail.as_deref().unwrap_or(""),
