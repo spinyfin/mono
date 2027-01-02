@@ -56,7 +56,9 @@ impl WorkDb {
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
         let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
         let plan_escalation = crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?;
-        if !candidate_raise
+        let design = crate::design_question_cards::is_open_design_question(&tx, &question.question.id)?;
+        if !design
+            && !candidate_raise
             && !origin_gap
             && !plan_escalation
             && (task.status != TaskStatus::Blocked
@@ -82,7 +84,26 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&dismissal)?],
         )?;
         anyhow::ensure!(changed == 1, "question dismissal lost inside its transaction");
-        if candidate_raise {
+        let mut pending = PendingEvents::new();
+        if design {
+            crate::design_question_cards::dismiss_question_in_tx(
+                &tx,
+                &mut pending,
+                &question.question.id,
+                actor,
+                note,
+            )?;
+            let queued = crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(&tx, &task.id)?;
+            if !queued.is_empty() {
+                crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
+                    &tx,
+                    &mut pending,
+                    &task.id,
+                    &queued,
+                    &now,
+                )?;
+            }
+        } else if candidate_raise {
             crate::candidate_review::dismiss_raise_in_tx(&tx, &question.question.id, &task.id)?;
         } else if origin_gap {
             crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
@@ -101,7 +122,6 @@ impl WorkDb {
                 )?;
             }
         }
-        let mut pending = PendingEvents::new();
         let mut touched_work_item_ids = crate::question_dedup::dismiss_linked_items_in_tx(
             &mut pending,
             &tx,

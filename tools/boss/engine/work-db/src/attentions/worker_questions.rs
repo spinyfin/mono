@@ -129,6 +129,7 @@ fn create_with_key(
             prompt.push_str(&existing);
             ("yes_no", None)
         }
+        OperatorAnswerType::Prompt => ("prompt", None),
     };
     create_attention_in_tx(
         conn,

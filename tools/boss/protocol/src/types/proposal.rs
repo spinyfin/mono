@@ -37,7 +37,7 @@ pub enum ProposalKind {
     Blocked,
     DeferredScope,
     FollowupTask,
-    /// Design worker's question for the repo owner; auto-applies into the design's attention group.
+    /// Design worker's question for the repo owner; auto-applies onto the design's card.
     DesignQuestion,
     AutomationOutcome,
     PrCreated,
@@ -639,10 +639,13 @@ pub struct FollowupTaskProposalPayload {
     pub proposed_work_kind: Option<String>,
 }
 
+/// Payload for `ProposalKind::DesignQuestion`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesignQuestionProposalPayload {
+    /// One of `"yes_no"` / `"multiple_choice"` / `"prompt"`.
     pub question_type: String,
     pub prompt: String,
+    /// Design-doc heading; stored as the attention member's `source_anchor`.
     pub heading: String,
     pub recommendation: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1600,7 +1603,8 @@ impl OperatorQuestion {
             OperatorAnswerType::YesNo
             | OperatorAnswerType::YesNoWait { .. }
             | OperatorAnswerType::CreatePrerequisiteTask { .. }
-            | OperatorAnswerType::LinkPrerequisiteTask { .. } => {}
+            | OperatorAnswerType::LinkPrerequisiteTask { .. }
+            | OperatorAnswerType::Prompt => {}
         }
         Ok(())
     }
@@ -2036,6 +2040,8 @@ pub enum OperatorAnswerType {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subject: Option<OperatorQuestionSubject>,
     },
+    /// Free-text answer ([`OperatorAnswer::Prompt`]).
+    Prompt,
 }
 
 /// One engine-created follow-up work item linked on a scope-disposition decision card.
@@ -2561,7 +2567,7 @@ impl OperatorAnswerType {
                     }
                 }
             }
-            Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. } => {}
+            Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. } | Self::Prompt => {}
         }
         Ok(())
     }
@@ -2639,6 +2645,13 @@ impl OperatorAnswerType {
                     Err(format!("`{value}` is not one of the offered choices"))
                 }
             }
+            (Self::Prompt, OperatorAnswer::Prompt { value }) => {
+                if value.trim().is_empty() {
+                    Err("a prompt question needs a nonempty answer".into())
+                } else {
+                    Ok(())
+                }
+            }
             (Self::PerItemChoice { items, choices, .. }, OperatorAnswer::PerItemChoice { choices: selected }) => {
                 for item in items {
                     let Some(value) = selected.get(&item.id) else {
@@ -2662,6 +2675,8 @@ impl OperatorAnswerType {
                 Err("this question is answered by choosing an option for each listed item".into())
             }
             (_, OperatorAnswer::PerItemChoice { .. }) => Err("this question does not accept per-item choices".into()),
+            (Self::Prompt, _) => Err("this question is answered with free text".into()),
+            (_, OperatorAnswer::Prompt { .. }) => Err("this question does not accept a free-text answer".into()),
             (Self::MultipleChoice { .. }, OperatorAnswer::YesNo { .. }) => {
                 Err("this question is answered by choosing one of its options, not Yes/No".into())
             }
@@ -2777,7 +2792,8 @@ impl OperatorAnswerType {
             | Self::YesNoWait { .. }
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
-            | Self::PerItemChoice { .. } => None,
+            | Self::PerItemChoice { .. }
+            | Self::Prompt => None,
         }
     }
 
@@ -2850,6 +2866,10 @@ pub enum OperatorAnswer {
     /// [`OperatorAnswerType::PerItemChoice`] `choices`.
     PerItemChoice {
         choices: std::collections::BTreeMap<String, String>,
+    },
+    /// Trimmed free-text answer for [`OperatorAnswerType::Prompt`].
+    Prompt {
+        value: String,
     },
 }
 
@@ -2952,48 +2972,6 @@ pub struct OperatorQuestionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_rerun_on_yes: Option<CiRerunOnYes>,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum OperatorQuestionError {
-    NotFound,
-    Conflict {
-        state: String,
-        answer: Option<OperatorAnswer>,
-    },
-    ValidationFailed {
-        message: String,
-    },
-}
-
-impl std::fmt::Display for OperatorQuestionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no operator question found for that id"),
-            Self::Conflict { state, answer } => {
-                write!(f, "the question can no longer be answered (state: {state}")?;
-                match answer {
-                    Some(OperatorAnswer::YesNo { value }) => {
-                        write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
-                    }
-                    Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
-                    Some(OperatorAnswer::PerItemChoice { choices }) => {
-                        let summary = choices
-                            .iter()
-                            .map(|(id, value)| format!("{id}={value}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        write!(f, ", recorded answer: {summary}")?;
-                    }
-                    None => {}
-                }
-                write!(f, ")")
-            }
-            Self::ValidationFailed { message } => write!(f, "invalid answer: {message}"),
-        }
-    }
-}
-impl std::error::Error for OperatorQuestionError {}
 
 #[cfg(test)]
 mod tests;

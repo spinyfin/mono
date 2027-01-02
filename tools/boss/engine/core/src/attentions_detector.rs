@@ -144,7 +144,8 @@ pub async fn reconcile_design_doc_questions(
             }
             inputs
         }
-        ManifestLoad::Absent | ManifestLoad::Failed => {
+        ManifestLoad::Failed => return None,
+        ManifestLoad::Absent => {
             if let Err(err) = work_db.withdraw_dropped_design_questions(task_id, execution_id, None) {
                 tracing::warn!(
                     task_id,

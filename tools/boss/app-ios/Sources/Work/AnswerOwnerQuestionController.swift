@@ -117,6 +117,15 @@ final class AnswerOwnerQuestionController {
         Task { await send(questionID: question.questionID, answer: answer) }
     }
 
+    func submitPrompt(_ question: Boss_Client_V1_OwnerQuestion, text: String) {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard buttonsEnabled(for: question.questionID), !value.isEmpty else { return }
+        sentQuestions[question.questionID] = question
+        var answer = Boss_Client_V1_OwnerQuestionAnswer()
+        answer.promptText = value
+        Task { await send(questionID: question.questionID, answer: answer) }
+    }
+
     func submitFindings(_ question: Boss_Client_V1_OwnerQuestion) {
         guard canSubmitFindings(question) else { return }
         sentQuestions[question.questionID] = question
@@ -277,6 +286,8 @@ final class AnswerOwnerQuestionController {
             answer.yesNo = label == labels.yes
         case .multipleChoice:
             answer.choice = label
+        case .prompt:
+            answer.promptText = label
         case .perItemChoice:
             var perItem = Boss_Client_V1_OwnerQuestionPerItemAnswer()
             var selected: [String: String] = [:]
@@ -308,6 +319,8 @@ final class AnswerOwnerQuestionController {
             return perItem.choices.sorted { $0.key < $1.key }
                 .map { "\(findingNames[$0.key] ?? $0.key): \($0.value)" }
                 .joined(separator: ", ")
+        case .promptText(let value):
+            return value
         case nil:
             return nil
         }

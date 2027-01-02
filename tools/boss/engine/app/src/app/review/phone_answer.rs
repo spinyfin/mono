@@ -236,6 +236,7 @@ fn proto_to_operator_answer(answer: &ClientOwnerQuestionAnswer) -> Option<Operat
                 .map(|(id, value)| (id.clone(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
         }),
+        client_owner_question_answer::Kind::PromptText(value) => Some(OperatorAnswer::Prompt { value: value.clone() }),
     }
 }
 
@@ -249,6 +250,7 @@ fn operator_answer_to_proto(answer: &OperatorAnswer) -> ClientOwnerQuestionAnswe
                     choices: choices.iter().map(|(id, value)| (id.clone(), value.clone())).collect(),
                 })
             }
+            OperatorAnswer::Prompt { value } => client_owner_question_answer::Kind::PromptText(value.clone()),
         }),
     }
 }

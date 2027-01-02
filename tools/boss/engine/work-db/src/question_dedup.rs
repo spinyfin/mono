@@ -672,6 +672,18 @@ pub(super) fn apply_item_answer_in_tx(
     {
         return Ok(ItemAnswerEffect::default());
     }
+    if ctx.is_canonical
+        && crate::design_question_cards::answer_question_in_tx(
+            pending,
+            tx,
+            &question.question.id,
+            ctx.chosen,
+            ctx.actor,
+            ctx.now,
+        )?
+    {
+        return Ok(ItemAnswerEffect::default());
+    }
     // Saved left-out work is decided the same way: only work records change,
     // unless the owner asked for it to be done in this PR.
     if ctx.is_canonical && crate::left_out_work::is_leftover_question(tx, &question.question.id)? {
@@ -1351,6 +1363,20 @@ pub(super) fn apply_item_answer_in_tx(
         }
         (OperatorAnswer::YesNo { value: false }, _) => {
             let block = declined_block(&question.question, &timestamp, ctx.actor);
+            let restart = restart_after_answer_from(
+                pending,
+                tx,
+                task,
+                &question.question,
+                &block,
+                RestartOptions::new(ctx.now, suppress_start).with_background_admission(ctx.background_admission),
+                attribution,
+            )?;
+            effect.minted_execution = restart.minted;
+            effect.dispatch_work_item_id = restart.dispatch_work_item_id;
+        }
+        (OperatorAnswer::Prompt { value }, OperatorAnswerType::Prompt) => {
+            let block = choice_block(&question.question, value, &timestamp, ctx.actor);
             let restart = restart_after_answer_from(
                 pending,
                 tx,

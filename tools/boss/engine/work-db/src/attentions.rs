@@ -757,7 +757,9 @@ impl WorkDb {
         )?;
         let group = query_attention_group(&tx, &group.id)?
             .with_context(|| format!("missing attention group after dismiss: {}", group.id))?;
-        tx.commit()?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::sync_group_in_tx(&tx, &mut pending, &group)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(group)
     }
 
@@ -775,7 +777,9 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let group = set_member_answer_state_in_tx(&tx, member_id, new_state, answer, actor, reason)?;
-        tx.commit()?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::sync_group_in_tx(&tx, &mut pending, &group)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(group)
     }
 }

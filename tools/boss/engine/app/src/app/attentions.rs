@@ -1296,4 +1296,137 @@ mod submission_tests {
             1
         );
     }
+    #[tokio::test]
+    async fn design_card_answers_recover_into_exactly_one_revision() {
+        let checker = Arc::new(boss_work_db::FakePrStateChecker::always(
+            boss_work_db::PrOpenState::Open,
+        ));
+        let (state, _dir) = crate::app::tests::test_server_state_with_pr_state_checker(checker.clone());
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Design Q")
+                    .repo_remote_url("https://github.com/spinyfin/mono")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Questions")
+                    .build(),
+            )
+            .unwrap();
+        let design = state
+            .work_db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.kind == boss_protocol::TaskKind::Design)
+            .unwrap();
+        state
+            .work_db
+            .update_work_item(
+                &design.id,
+                boss_protocol::WorkItemPatch {
+                    status: Some("in_review".into()),
+                    pr_url: Some("https://github.com/spinyfin/mono/pull/6029".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let execution = state
+            .work_db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&design.id)
+                    .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                    .status(boss_protocol::ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let mut retries = Default::default();
+        let mut startup = true;
+        for (index, prompt) in ["Use a flag?", "Keep the reader?"].iter().enumerate() {
+            let payload = boss_protocol::DesignQuestionProposalPayload {
+                question_type: "yes_no".into(),
+                prompt: (*prompt).into(),
+                heading: format!("choice-{index}"),
+                recommendation: "Yes.".into(),
+                choices: vec![],
+            };
+            state
+                .work_db
+                .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &design.id,
+                    kind: boss_protocol::ProposalKind::DesignQuestion,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: &format!("question-{index}"),
+                })
+                .unwrap()
+                .unwrap();
+            let question = state
+                .work_db
+                .list_tasks(&product.id, Some(&project.id), None, false)
+                .unwrap()
+                .into_iter()
+                .find(|task| task.id == design.id)
+                .unwrap()
+                .operator_question
+                .unwrap();
+            state
+                .work_db
+                .answer_operator_question(&question.id, boss_protocol::OperatorAnswer::YesNo { value: index == 0 })
+                .unwrap();
+            state.recover_attention_submissions(&mut retries, &mut startup).await;
+            assert!(
+                state
+                    .work_db
+                    .list_tasks(&product.id, Some(&project.id), None, false)
+                    .unwrap()
+                    .iter()
+                    .all(|task| task.kind != boss_protocol::TaskKind::Revision)
+            );
+        }
+        assert!(
+            state
+                .work_db
+                .complete_design_question_collection(
+                    &design.id,
+                    &execution.id,
+                    "https://github.com/spinyfin/mono/pull/6029"
+                )
+                .unwrap()
+        );
+        state.recover_attention_submissions(&mut retries, &mut startup).await;
+        state.recover_attention_submissions(&mut retries, &mut startup).await;
+        let revisions: Vec<_> = state
+            .work_db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .filter(|task| task.kind == boss_protocol::TaskKind::Revision)
+            .collect();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].parent_task_id.as_deref(), Some(design.id.as_str()));
+        assert!(revisions[0].description.contains("Use a flag?"));
+        assert!(revisions[0].description.contains("Keep the reader?"));
+        assert!(revisions[0].description.contains("**Answer:** yes"));
+        assert!(revisions[0].description.contains("**Answer:** no"));
+        assert_eq!(
+            state
+                .work_db
+                .list_tasks(&product.id, Some(&project.id), None, false)
+                .unwrap()
+                .into_iter()
+                .find(|task| task.id == design.id)
+                .unwrap()
+                .status,
+            boss_protocol::TaskStatus::InReview
+        );
+    }
 }

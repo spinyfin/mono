@@ -78,6 +78,12 @@ fn choice_proto(value: &str) -> ClientOwnerQuestionAnswer {
     }
 }
 
+fn prompt_proto(value: &str) -> ClientOwnerQuestionAnswer {
+    ClientOwnerQuestionAnswer {
+        kind: Some(client_owner_question_answer::Kind::PromptText(value.to_owned())),
+    }
+}
+
 fn per_item_proto(choices: &[(&str, &str)]) -> ClientOwnerQuestionAnswer {
     ClientOwnerQuestionAnswer {
         kind: Some(client_owner_question_answer::Kind::PerItem(
@@ -357,6 +363,24 @@ async fn phone_answers_every_question_kind() {
         caller.clone(),
         &per_item.question_id,
         per_item_proto(&[("F1", SCOPE_FIX), ("F2", SCOPE_ACCEPT)]),
+    )
+    .await;
+    assert_eq!(response.outcome, i32::from(ClientOwnerQuestionAnswerOutcome::Accepted));
+
+    let prompt = park_with_question(
+        &state,
+        "Prompt",
+        OperatorQuestion {
+            text: "What timeout should we use?".into(),
+            explanation: "Context:\ntimeouts\n\nRecommendation:\n30s.".into(),
+            answer_type: OperatorAnswerType::Prompt,
+        },
+    );
+    let response = answer(
+        &runtime,
+        caller.clone(),
+        &prompt.question_id,
+        prompt_proto("30 seconds"),
     )
     .await;
     assert_eq!(response.outcome, i32::from(ClientOwnerQuestionAnswerOutcome::Accepted));

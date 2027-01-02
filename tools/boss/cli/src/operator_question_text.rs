@@ -20,6 +20,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
         OperatorAnswerType::LinkPrerequisiteTask { .. } => "link_prerequisite_task",
         OperatorAnswerType::MultipleChoice { .. } => "multiple_choice",
         OperatorAnswerType::PerItemChoice { .. } => "per_item_choice",
+        OperatorAnswerType::Prompt => "prompt",
     };
     lines.push(format!(
         "  Answer type: {answer_type}; asked: {}; execution: {}",

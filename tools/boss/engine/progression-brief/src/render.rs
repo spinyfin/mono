@@ -587,6 +587,7 @@ fn render_answer(answer: &OperatorAnswer) -> String {
             .map(|(id, value)| format!("{id}={value}"))
             .collect::<Vec<_>>()
             .join("; "),
+        OperatorAnswer::Prompt { value } => value.clone(),
     }
 }
 

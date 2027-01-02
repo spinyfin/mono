@@ -179,6 +179,7 @@ impl AnswerAction {
             OperatorAnswer::MultipleChoice { value } => &self.answer == value,
             // Per-item decisions are the engine's own scope gate; no bound change rides on them.
             OperatorAnswer::PerItemChoice { .. } => false,
+            OperatorAnswer::Prompt { .. } => false,
         }
     }
 }
@@ -205,9 +206,10 @@ pub fn validate_answer_actions(answer_type: &OperatorAnswerType, actions: &[Answ
             OperatorAnswerType::YesNoWait { .. }
             | OperatorAnswerType::CreatePrerequisiteTask { .. }
             | OperatorAnswerType::LinkPrerequisiteTask { .. }
-            | OperatorAnswerType::PerItemChoice { .. } => {
+            | OperatorAnswerType::PerItemChoice { .. }
+            | OperatorAnswerType::Prompt => {
                 return Err(
-                    "a prerequisite or per-item question already says what each answer does; it cannot also bind a change".into(),
+                    "a prerequisite, per-item, or prompt question already says what each answer does; it cannot also bind a change".into(),
                 );
             }
         }
@@ -490,6 +492,49 @@ pub fn engine_option_sets() -> Vec<(&'static str, Vec<String>)> {
         ("item dispositions", item_disposition_labels()),
     ]
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum OperatorQuestionError {
+    NotFound,
+    Conflict {
+        state: String,
+        answer: Option<OperatorAnswer>,
+    },
+    ValidationFailed {
+        message: String,
+    },
+}
+
+impl std::fmt::Display for OperatorQuestionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "no operator question found for that id"),
+            Self::Conflict { state, answer } => {
+                write!(f, "the question can no longer be answered (state: {state}")?;
+                match answer {
+                    Some(OperatorAnswer::YesNo { value }) => {
+                        write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
+                    }
+                    Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
+                    Some(OperatorAnswer::PerItemChoice { choices }) => {
+                        let summary = choices
+                            .iter()
+                            .map(|(id, value)| format!("{id}={value}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        write!(f, ", recorded answer: {summary}")?;
+                    }
+                    Some(OperatorAnswer::Prompt { value }) => write!(f, ", recorded answer: {value}")?,
+                    None => {}
+                }
+                write!(f, ")")
+            }
+            Self::ValidationFailed { message } => write!(f, "invalid answer: {message}"),
+        }
+    }
+}
+impl std::error::Error for OperatorQuestionError {}
 
 #[cfg(test)]
 mod tests {

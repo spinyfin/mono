@@ -530,6 +530,7 @@ fn button_specs(question: &OperatorQuestion) -> Result<Vec<(String, OperatorAnsw
         OperatorAnswerType::PerItemChoice { .. } => {
             Err("Per-item owner cards cannot be rewritten by the gatekeeper.".into())
         }
+        OperatorAnswerType::Prompt => Err("Free-text owner cards cannot be rewritten by the gatekeeper.".into()),
         _ => Ok(vec![
             ("Yes".into(), OperatorAnswer::YesNo { value: true }),
             ("No".into(), OperatorAnswer::YesNo { value: false }),

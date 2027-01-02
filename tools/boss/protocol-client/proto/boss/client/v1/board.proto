@@ -410,6 +410,7 @@ enum OwnerQuestionKind {
   OWNER_QUESTION_KIND_PER_ITEM_CHOICE = 4;
   OWNER_QUESTION_KIND_CREATE_PREREQUISITE_TASK = 5;
   OWNER_QUESTION_KIND_LINK_PREREQUISITE_TASK = 6;
+  OWNER_QUESTION_KIND_PROMPT = 7;
 }
 // Provenance origin when a question passed through background review.
 enum OwnerQuestionProvenanceOrigin {
@@ -543,6 +544,7 @@ message OwnerQuestionAnswer {
     bool yes_no = 1;
     string choice = 2;
     OwnerQuestionPerItemAnswer per_item = 3;
+    string prompt_text = 4;
   }
 }
 enum OwnerQuestionAnswerOutcome {

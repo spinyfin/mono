@@ -164,8 +164,17 @@ pub(crate) fn filter_settled_design_inputs(
         );
         let mut settled = false;
         for group_id in design_group_ids_for_input(tx, &input)? {
+            let terminal_manifest_group = input.source_proposal_id.is_none()
+                && tx.query_row(
+                    "SELECT state IN ('actioned', 'dismissed') FROM attention_groups WHERE id = ?1",
+                    [&group_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
             for member in crate::attentions::members_in_tx(tx, &group_id)? {
-                if matches!(member.answer_state.as_str(), "open" | "withdrawn") {
+                if !terminal_manifest_group
+                    && (member.answer_state == "open"
+                        || (member.answer_state == "withdrawn" && input.source_proposal_id.is_some()))
+                {
                     continue;
                 }
                 if member_key(&member) == key {
@@ -326,8 +335,11 @@ pub(crate) fn apply_design_question(
         return Ok(ApplyDecision::Applied(ApplyOutcome::default()));
     }
     note_proposal_group_in_tx(tx, &group.id, execution_id, added_or_reopened)?;
+    let mut pending = crate::event_publish::PendingEvents::new();
+    crate::design_question_cards::project_next_in_tx(tx, &mut pending, &source_task_id, Some(execution_id))?;
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(attention_id),
+        pending_events: pending,
         ..Default::default()
     }))
 }
@@ -439,7 +451,10 @@ impl WorkDb {
                 )?;
             }
         }
-        tx.commit()?;
+        let mut pending = crate::event_publish::PendingEvents::new();
+        crate::design_question_cards::project_next_in_tx(&tx, &mut pending, &source_task_id, Some(execution_id))?;
+        crate::stage_task_board_change(&mut pending, &tx, &source_task_id)?;
+        crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(())
     }
 

@@ -267,6 +267,7 @@ pub fn owner_question_from_view(work_item_id: &str, question: &OperatorQuestionV
             choice_items = items.iter().map(map_choice_item).collect();
             OwnerQuestionKind::PerItemChoice
         }
+        OperatorAnswerType::Prompt => OwnerQuestionKind::Prompt,
     };
 
     OwnerQuestion {
@@ -355,6 +356,7 @@ pub fn answer_choices_from_view(question: &OperatorQuestionView) -> Vec<OwnerQue
             }
         }
         OperatorAnswerType::PerItemChoice { choices, .. } => choices.iter().map(|label| choice(label, None)).collect(),
+        OperatorAnswerType::Prompt => Vec::new(),
     }
 }
 

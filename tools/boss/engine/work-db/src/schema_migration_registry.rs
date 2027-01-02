@@ -366,6 +366,14 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator::working_notes::migrate,
         },
         Migration {
+            id: schema_design_question_cards::BINDING_MIGRATION_ID.into(),
+            apply: schema_design_question_cards::migrate_binding,
+        },
+        Migration {
+            id: schema_design_question_cards::MIGRATION_ID.into(),
+            apply: schema_design_question_cards::migrate,
+        },
+        Migration {
             id: schema_design_question_lifecycle::MIGRATION_ID.into(),
             apply: schema_design_question_lifecycle::migrate,
         },

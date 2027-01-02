@@ -2035,7 +2035,8 @@ fn apply_run_done(
         super::attentions::worker_questions::dismiss_superseded_in_tx(tx, execution_id)?;
         tx.execute(
             "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'declaration_superseded'
-             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+             WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+               AND COALESCE(question_kind, 'worker') != 'design'",
             [execution_id],
         )?;
         crate::gatekeeper::supersede_active_events_for_execution_in_tx(tx, execution_id, &now_string())?;

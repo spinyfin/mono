@@ -63,7 +63,7 @@ pub(crate) fn other_visible_question_id(
         .query_row(
             "SELECT id FROM operator_questions
              WHERE work_item_id = ?1 AND id != ?2 AND status = 'open'
-               AND COALESCE(question_kind, 'worker') NOT IN ('candidate_review', 'origin_gap')
+               AND COALESCE(question_kind, 'worker') NOT IN ('candidate_review', 'origin_gap', 'design')
              ORDER BY created_at ASC, id ASC LIMIT 1",
             params![work_item_id, pending_id],
             |row| row.get(0),
