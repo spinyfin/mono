@@ -657,14 +657,21 @@ struct CoordinatorChatRowVisibility: ViewModifier {
 /// streamed chunk cost more the longer the transcript was. A row that holds a
 /// selection keeps tracking off screen.
 struct CoordinatorChatRowTextTracking: ViewModifier {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    let entryID: String
     @State private var isVisible = false
 
     func body(content: Content) -> some View {
         content
             .textual.textSelectionTracksLayout(isVisible)
             // Any visible part counts, even of a row hundreds of screens tall.
-            .onScrollVisibilityChange(threshold: 0.0001) { isVisible = $0 }
-            .onDisappear { isVisible = false }
+            .onScrollVisibilityChange(threshold: 0.0001) { note($0, "visible=\($0)") }
+            .onDisappear { note(false, "disappeared") }
+    }
+
+    private func note(_ visible: Bool, _ report: @autoclosure () -> String) {
+        isVisible = visible
+        renderProbe?.rowTextVisibility[entryID, default: []].append(report())
     }
 }
 
