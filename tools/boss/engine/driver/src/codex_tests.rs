@@ -2549,12 +2549,13 @@ fn one_tool_call_starts_no_more_than_a_small_fixed_number_of_processes() {
     // file is counted too, both before the production file installs its own
     // DEBUG trap (needs `set -T`) and after it (needs the chained trap).
     let probe = "/bin/echo startup-child >/dev/null";
-    let before = |production: &str| format!("{probe}\n{production}\n");
-    let after = |production: &str| format!("{production}\n{probe}\n");
-    let edits: [(&str, &dyn Fn(&str) -> String); 2] = [("start", &before), ("end", &after)];
-    for (position, edit) in edits {
+    for position in ["start", "end"] {
+        let edit = |production: &str| match position {
+            "start" => format!("{probe}\n{production}\n"),
+            _ => format!("{production}\n{probe}\n"),
+        };
         let (startup_noisy_count, startup_noisy_log) =
-            count_tool_call_processes(tmp.path(), &guards, &registry, None, Some(edit));
+            count_tool_call_processes(tmp.path(), &guards, &registry, None, Some(&edit));
         assert!(
             startup_noisy_count > total_processes,
             "counter must detect a child launched at the {position} of a startup file (got {startup_noisy_count}, baseline {total_processes}):\n{startup_noisy_log}"
