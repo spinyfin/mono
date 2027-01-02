@@ -199,17 +199,11 @@ private struct EngineConfigPane: View {
                 ), in: 0...100, step: 5) {
                     Text("Sol for eligible Codex work: \(chatModel.codexSolPercentage)%")
                 }
-                Text("Sol is the standard model for eligible Codex work: standard small work and automated revisions. Lower this to send a share of that work to Astra instead; failed Sol work always retries on Astra.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .help("Sol handles eligible Codex work; lowering this sends a share to Astra. Failed Sol work always retries on Astra.")
             } header: {
                 Text("Driver Traffic")
             } footer: {
-                HStack(alignment: .top) {
-                    Text("Sets how much new work each driver receives. Quota exhaustion changes effective routing beside each driver without editing these shares. PR reviews use the Code Review Drivers below, not this split.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                HStack {
                     Spacer()
                     HelpLink(destination: settingsHelpURL)
                 }
@@ -363,6 +357,7 @@ private struct DriverTrafficSplitRowBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             DriverTrafficSplitBar(split: chatModel.driverTrafficSplit)
+                .help("Pins can use registered drivers at 0%. Work-kind capabilities can restrict routing; Kiro requires the local Mac.")
             if chatModel.driverEffectiveRouting.allUnavailable {
                 Text("Effective routing: none — every funded driver is exhausted; new work waits until a quota is available again.")
                     .font(.caption)
@@ -370,8 +365,6 @@ private struct DriverTrafficSplitRowBody: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Effective routing unavailable")
             }
-            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
-                .font(.caption).foregroundStyle(.secondary)
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 Stepper(
                     value: Binding(
@@ -399,6 +392,9 @@ private struct DriverTrafficSplitRowBody: View {
                     }
                 }
                 .accessibilityLabel(accessibilityLabel(for: driver))
+                .help(driver == .openrouter
+                    ? "The OpenRouter share applies to small coding tasks and small revisions of implementation tasks only (excluding CI fixes and conflict repairs)."
+                    : "")
             }
             OpenRouterShareNote()
             BedrockConcurrencyControls()
@@ -425,31 +421,8 @@ private struct DriverTrafficSplitRowBody: View {
     }
 }
 
-/// Bedrock's live concurrency cap, read-only: for engines that do not report
-/// the maximum workers setting.
-struct BedrockConcurrencyNote: View {
-    let concurrency: BedrockConcurrencyLimit
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Bedrock concurrency: \(concurrency.summary)")
-            if let note = concurrency.limitNote {
-                Text(note)
-            }
-            if let line = concurrency.lastSignalLine(now: Date()) {
-                Text(line)
-                    .help(FriendlyDate.absolute(epochSeconds: concurrency.lastSignalEpochS) ?? "")
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// Monthly Bedrock dollar limit editor and live list-price spend summary,
-/// rendered beside the Bedrock concurrency status in Driver Traffic settings.
+/// Monthly Bedrock dollar limit editor in Driver Traffic. The spend itself is
+/// shown on the Bedrock row in Driver Quota, not repeated here.
 struct BedrockMonthlyBudgetControl: View {
     var body: some View {
         WindowScopedOrLegacyModel {
@@ -468,53 +441,27 @@ private struct BedrockMonthlyBudgetControlBody: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let budget {
-                Text("Bedrock monthly limit: \(budget.summary)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(statusColor(budget.state))
-                    .fixedSize(horizontal: false, vertical: true)
-                if let reason = budget.reason {
-                    EngineText(reason)
-                        .font(.caption)
-                        .foregroundStyle(statusColor(budget.state))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                Text("Bedrock monthly limit: unavailable from engine (estimate at list price, not the AWS bill)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        DriverDollarLimitControl(
+            tint: DriverSlug.bedrock.tint,
+            title: "Bedrock monthly limit",
+            fieldLabel: "Monthly limit (USD)",
+            placeholder: "200",
+            accessibilityLabel: "Bedrock monthly limit in USD",
+            limitUsd: budget?.limitUsd,
+            help: "Whole dollars. Spend is estimated at API list price, not the AWS bill. Resets at midnight on the 1st in the host's local time zone. 0 stops new Bedrock launches; work already running can overshoot the limit.",
+            onSave: { chatModel.setBedrockMonthlyBudget(limitUsd: $0) },
+            onSync: { error = nil },
+            onInvalid: {
+                error = "Enter a non-negative whole dollar amount (0 stops all new Bedrock launches)."
             }
-            WholeDollarLimitField(
-                label: "Monthly limit (USD)",
-                placeholder: "200",
-                accessibilityLabel: "Bedrock monthly limit in USD",
-                limitUsd: budget?.limitUsd,
-                onSave: { chatModel.setBedrockMonthlyBudget(limitUsd: $0) },
-                onSync: { error = nil },
-                onInvalid: {
-                    error = "Enter a non-negative whole dollar amount (0 stops all new Bedrock launches)."
-                }
-            )
+        ) {
             if let error {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            Text("Estimated spend at API list price, not the AWS bill. Resets at midnight on the 1st of each calendar month in the host's local time zone. Zero stops all new Bedrock launches; there is no unlimited value. Runs already in progress finish, so spend can overshoot by the work in flight.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 2)
-    }
-
-    private func statusColor(_ state: BedrockBudgetState) -> Color {
-        switch state {
-        case .ok: return .secondary
-        case .nearLimit: return .orange
-        case .limitReached, .unavailable: return .red
-        }
     }
 }
 

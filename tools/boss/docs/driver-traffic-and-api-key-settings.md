@@ -373,8 +373,9 @@ To allocate Bedrock work, the repo owner saves a bearer token in Settings and
 either raises its share or enables the 5% route trial below. CLI users can
 supply `--bedrock <pct>` or `--set bedrock=<pct>,claude=<remainder>`; omitted
 drivers become zero, so read and preserve the other desired shares when setting
-a full split. No Bedrock quota probe is available: Settings displays **Not
-tracked**, and absence of a probe never marks Bedrock exhausted. Boss enforces a
+a full split. No Bedrock quota probe is available. Driver Quota shows the local
+**monthly dollar limit** as a spend line, progress bar and token count; absence
+of a probe never marks Bedrock exhausted. Boss enforces a
 local **monthly dollar limit** (default **$200** per calendar month in the host's
 local time zone, stored in `metadata['bedrock_monthly_budget_usd']`). See
 [Monthly dollar limit](#monthly-dollar-limit) below. Observed provider refusals
@@ -505,9 +506,11 @@ independent of `bedrock_concurrency_cap`:
 - **Estimate, not the AWS bill.** Spend is estimated from recorded tokens and
   API list prices in `tools/boss/engine/cost-pricing/src/table.rs` (normalising
   Bedrock's stored gross `input_tokens` to net input first, rounded up to
-  integer microdollars per entry so comparisons never undercount). Settings,
-  `bossctl`, and live conditions label every figure an **estimate at list
-  price, not the AWS bill**.
+  integer microdollars per entry so comparisons never undercount). Driver Quota
+  marks every spend figure **est.**; `bossctl` and live conditions label it an
+  **estimate at list price, not the AWS bill**. The same window's recorded token
+  total appears beside the bar, with the cached share and any runs that have no
+  token data under **Details**.
 - **Calendar month and month-boundary attribution.** Windows follow the
   calendar month in the host's local time zone and reset at `00:00` on the 1st
   of the next month. Every `set_run_cost_snapshot` update on a Bedrock run
@@ -715,7 +718,9 @@ limit and from the [worker maximum](#openrouter-worker-maximum):
   OpenRouter's reported cost in `run_provider_requests` for every run active
   in the week. Rows have no timestamp and are replaced whole, so a run that
   crosses Monday counts in both weeks. In-flight runs count. The figure is
-  OpenRouter-reported usage and excludes its 5.5% card-purchase fee.
+  OpenRouter-reported usage and excludes its 5.5% card-purchase fee. Driver Quota
+  shows the same window's recorded token total beside the bar, with the cached
+  share and any runs that have no token data under **Details**.
 - **Missing cost.** A successful response without a reported cost is priced
   from its own tokens at the serving host's listed rates, where the model
   records them (Ergo). Otherwise, and for tokens with no request rows, the

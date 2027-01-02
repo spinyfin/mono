@@ -97,6 +97,11 @@ final class OpenRouterControlsTests: XCTestCase {
                     "week_key": "2026-12-28",
                     "limit_usd": 25,
                     "spent_microusd": 4_000_000,
+                    "token_usage": [
+                        "total_tokens": 12_500_000,
+                        "cached_tokens": 11_000_000,
+                        "runs_without_tokens": 1,
+                    ],
                     "state": "ok",
                     "held": false,
                     "resets_at_epoch_s": 1_799_049_600,
@@ -111,31 +116,33 @@ final class OpenRouterControlsTests: XCTestCase {
         XCTAssertEqual(decoded.1.levels?.openrouter, .aLittle)
         XCTAssertEqual(decoded.0.openrouterMaxWorkers, OpenRouterMaxWorkersSetting(maxWorkers: 3, upperBound: 8))
         XCTAssertEqual(decoded.0.openrouterBudget?.limitUsd, 25)
-        XCTAssertEqual(decoded.0.openrouterBudget?.spendLine, "Spent this week: $4.00 of $25.00")
+        XCTAssertEqual(decoded.0.openrouterBudget?.tokenUsage?.totalTokens, 12_500_000)
+        XCTAssertEqual(decoded.0.openrouterBudget?.tokenUsage?.runsWithoutTokens, 1)
+        let spendLine = decoded.0.openrouterBudget.map { DriverSpendLimit(openrouter: $0).line(now: Date()) } ?? ""
+        XCTAssertTrue(spendLine.contains("$4.00 of $25 (16%)"), spendLine)
     }
 
     func testSpendWordingCoversEstimatedUnavailableAndHeld() {
         var budget = OpenRouterWeeklyBudgetStatus(
             limitUsd: 10, spentMicrousd: 4_200_000, estimatedMicrousd: 0,
             state: .ok, resetsAtEpochS: 1_799_049_600)
-        XCTAssertEqual(budget.estimateLines, ["None of it is estimated."])
+        XCTAssertFalse(DriverSpendLimit(openrouter: budget).isEstimated)
 
         budget.estimatedMicrousd = 310_000
         budget.reservedMicrousd = 500_000
         budget.unmeasuredRuns = 1
-        XCTAssertEqual(budget.spendLine, "Spent this week: $4.20 of $10.00")
-        XCTAssertEqual(budget.estimateLines, [
-            "Includes $0.31 estimated for missing cost.",
-            "Includes $0.50 reserved for 1 finished run with no reported data.",
-        ])
+        var spend = DriverSpendLimit(openrouter: budget)
+        XCTAssertTrue(spend.isEstimated)
+        XCTAssertTrue(spend.line(now: Date()).contains("$4.20 est. of $10 (42%)"), spend.line(now: Date()))
 
         budget.spendIncomplete = true
         budget.spentMicrousd = nil
         budget.limitUsd = nil
         budget.state = .unavailable
-        XCTAssertEqual(
-            budget.spendLine, "Spent this week: unavailable of unreadable — held (spend unavailable)")
-        XCTAssertEqual(budget.estimateLines, [])
+        spend = DriverSpendLimit(openrouter: budget)
+        XCTAssertFalse(spend.showsBar)
+        XCTAssertTrue(spend.line(now: Date()).contains("Weekly: spend unavailable"), spend.line(now: Date()))
+        XCTAssertEqual(spend.state.label, "Spend unavailable")
     }
 
     @MainActor

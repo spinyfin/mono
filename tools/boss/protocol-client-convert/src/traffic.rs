@@ -4,8 +4,8 @@
 use boss_protocol::{
     BedrockBudgetState, BedrockConcurrencyLimit, BedrockMaxWorkersSetting, BedrockMonthlyBudgetStatus,
     DriverEffectiveRouting, DriverModelGroupPacing, DriverPacingOverride, DriverPacingRateSource, DriverPacingStatus,
-    DriverTrafficLevel, DriverTrafficLevels, DriverTrafficLevelsStatus, DriverTrafficSplit, KiroConcurrencyLimit,
-    OpenRouterBudgetState, OpenRouterMaxWorkersSetting, OpenRouterWeeklyBudgetStatus,
+    DriverTokenUsage, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficLevelsStatus, DriverTrafficSplit,
+    KiroConcurrencyLimit, OpenRouterBudgetState, OpenRouterMaxWorkersSetting, OpenRouterWeeklyBudgetStatus,
 };
 use boss_protocol_client_operator::v1 as proto;
 
@@ -233,12 +233,29 @@ pub fn openrouter_max_workers_from_proto(setting: proto::OpenRouterMaxWorkersSet
     }
 }
 
+fn driver_token_usage_to_proto(usage: DriverTokenUsage) -> proto::DriverTokenUsage {
+    proto::DriverTokenUsage {
+        total_tokens: usage.total_tokens,
+        cached_tokens: usage.cached_tokens,
+        runs_without_tokens: usage.runs_without_tokens,
+    }
+}
+
+fn driver_token_usage_from_proto(usage: proto::DriverTokenUsage) -> DriverTokenUsage {
+    DriverTokenUsage {
+        total_tokens: usage.total_tokens,
+        cached_tokens: usage.cached_tokens,
+        runs_without_tokens: usage.runs_without_tokens,
+    }
+}
+
 pub fn bedrock_budget_to_proto(budget: &BedrockMonthlyBudgetStatus) -> proto::BedrockMonthlyBudgetStatus {
     proto::BedrockMonthlyBudgetStatus {
         month_key: budget.month_key.clone(),
         limit_usd: budget.limit_usd,
         spent_microusd: budget.spent_microusd,
         spend_incomplete: budget.spend_incomplete,
+        token_usage: budget.token_usage.map(driver_token_usage_to_proto),
         state: bedrock_budget_state_to_proto(budget.state) as i32,
         held: budget.held,
         reason: budget.reason.clone(),
@@ -257,6 +274,7 @@ pub fn bedrock_budget_from_proto(
         limit_usd: budget.limit_usd,
         spent_microusd: budget.spent_microusd,
         spend_incomplete: budget.spend_incomplete,
+        token_usage: budget.token_usage.map(driver_token_usage_from_proto),
         state: bedrock_budget_state_from_proto(budget.state)?,
         held: budget.held,
         reason: budget.reason,
@@ -276,6 +294,7 @@ pub fn openrouter_budget_to_proto(budget: &OpenRouterWeeklyBudgetStatus) -> prot
         estimated_microusd: budget.estimated_microusd,
         reserved_microusd: budget.reserved_microusd,
         spend_incomplete: budget.spend_incomplete,
+        token_usage: budget.token_usage.map(driver_token_usage_to_proto),
         state: openrouter_budget_state_to_proto(budget.state) as i32,
         held: budget.held,
         reason: budget.reason.clone(),
@@ -296,6 +315,7 @@ pub fn openrouter_budget_from_proto(
         estimated_microusd: budget.estimated_microusd,
         reserved_microusd: budget.reserved_microusd,
         spend_incomplete: budget.spend_incomplete,
+        token_usage: budget.token_usage.map(driver_token_usage_from_proto),
         state: openrouter_budget_state_from_proto(budget.state)?,
         held: budget.held,
         reason: budget.reason,
@@ -558,6 +578,11 @@ mod tests {
                     .limit_usd(200)
                     .spent_microusd(1_000_000)
                     .spend_incomplete(true)
+                    .token_usage(DriverTokenUsage {
+                        total_tokens: 1_200,
+                        cached_tokens: 300,
+                        runs_without_tokens: 1,
+                    })
                     .state(BedrockBudgetState::NearLimit)
                     .held(false)
                     .reason("near")
@@ -576,6 +601,11 @@ mod tests {
                     .estimated_microusd(500_000)
                     .reserved_microusd(100_000)
                     .spend_incomplete(false)
+                    .token_usage(DriverTokenUsage {
+                        total_tokens: 2_400,
+                        cached_tokens: 600,
+                        runs_without_tokens: 0,
+                    })
                     .state(OpenRouterBudgetState::Ok)
                     .held(false)
                     .reason("ok")

@@ -26,7 +26,9 @@ enum BedrockConcurrencyComponentScene {
         "levels",
         "budget-near-limit",
         "budget-limit-reached",
+        "budget-zero-limit",
         "budget-unavailable",
+        "budget-credentials-hold",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -59,9 +61,29 @@ enum BedrockConcurrencyComponentScene {
             "limit_usd": 200,
             "spent_microusd": 42_150_000,
             "spend_incomplete": false,
+            "token_usage": [
+                "total_tokens": 48_200_000,
+                "cached_tokens": 45_900_000,
+                "runs_without_tokens": 2,
+            ],
             "state": "ok",
             "held": false,
             "resets_at_epoch_s": now + 86_400 * 8,
+        ]
+        let openRouterBudget: [String: Any] = [
+            "week_key": "2026-12-28",
+            "limit_usd": 50,
+            "spent_microusd": 5_060_000,
+            "estimated_microusd": 0,
+            "reserved_microusd": 0,
+            "token_usage": [
+                "total_tokens": 52_800_000,
+                "cached_tokens": 50_100_000,
+                "runs_without_tokens": 0,
+            ],
+            "state": "ok",
+            "held": false,
+            "resets_at_epoch_s": now + 86_400 * 3,
         ]
         switch state {
         case "partial", "paused":
@@ -95,6 +117,7 @@ enum BedrockConcurrencyComponentScene {
             maximum["cap_enabled"] = false
             payload["bedrock_max_workers"] = maximum
             payload["bedrock_budget"] = budget
+            payload["openrouter_budget"] = openRouterBudget
             return payload
         case "older-engine":
             limit["max_limit"] = 1
@@ -104,11 +127,17 @@ enum BedrockConcurrencyComponentScene {
             budget["spent_microusd"] = 185_500_000
             budget["state"] = "near_limit"
             budget["reason"] = "Bedrock spend is at 92% of the monthly dollar limit ($185.50 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
-        case "budget-limit-reached":
+        case "budget-limit-reached", "budget-credentials-hold":
             budget["spent_microusd"] = 204_250_000
             budget["state"] = "limit_reached"
             budget["held"] = true
             budget["reason"] = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
+        case "budget-zero-limit":
+            budget["limit_usd"] = 0
+            budget["spent_microusd"] = 0
+            budget["state"] = "limit_reached"
+            budget["held"] = true
+            budget["reason"] = "Bedrock monthly dollar limit is $0.00 (no new Bedrock launches allowed; $0.00 estimated at list price, not the AWS bill, this month; resets 2026-12-31T23:00:00Z)."
         case "budget-unavailable":
             budget["spent_microusd"] = NSNull()
             budget["spend_incomplete"] = true
@@ -124,6 +153,7 @@ enum BedrockConcurrencyComponentScene {
         payload["bedrock_concurrency"] = limit
         payload["bedrock_max_workers"] = maximum
         payload["bedrock_budget"] = budget
+        payload["openrouter_budget"] = openRouterBudget
         return payload
     }
 
@@ -178,7 +208,15 @@ enum BedrockConcurrencyComponentScene {
             from: payload(state: state, now: Int(Date().timeIntervalSince1970))
         )
         // A held budget also reaches the Driver Quota card, as a dispatch status.
-        if let budget = model.driverEffectiveRouting.bedrockBudget, budget.held {
+        // A credentials failure outranks it there.
+        if state == "budget-credentials-hold" {
+            model.driverQuota.dispatch = [
+                DriverDispatchStatus(
+                    driver: DriverSlug.bedrock.rawValue, state: .credentials,
+                    explanation: "Sign in on the host. Authentication is checked automatically.",
+                    untilEpochS: nil),
+            ]
+        } else if let budget = model.driverEffectiveRouting.bedrockBudget, budget.held {
             model.driverQuota.dispatch = [
                 DriverDispatchStatus(
                     driver: DriverSlug.bedrock.rawValue, state: .billingLimit,

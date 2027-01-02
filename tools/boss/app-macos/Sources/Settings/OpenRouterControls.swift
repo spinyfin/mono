@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Under the driver shares: what OpenRouter's share covers, and whether
-/// automatic routing uses it at all.
+/// Under the driver shares: whether automatic routing uses OpenRouter's share.
+/// The share's scope is on the OpenRouter row's tooltip; only the switch-off
+/// state needs a standing notice.
 struct OpenRouterShareNote: View {
     var body: some View {
         WindowScopedOrLegacyModel {
@@ -15,16 +16,12 @@ private struct OpenRouterShareNoteBody: View {
     private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("The OpenRouter share applies to small coding tasks and small revisions of implementation tasks only (excluding CI fixes and conflict repairs).")
-                .foregroundStyle(.secondary)
-            if !chatModel.isOpenRouterTrafficAllocationEnabled {
-                OpenRouterNotice(
-                    "OpenRouter traffic allocation is switched off (openrouter_traffic_allocation). Automatic routing skips OpenRouter and keeps the saved share; pins still run.")
-            }
+        if !chatModel.isOpenRouterTrafficAllocationEnabled {
+            OpenRouterNotice(
+                "OpenRouter traffic allocation is switched off (openrouter_traffic_allocation). Automatic routing skips OpenRouter and keeps the saved share; pins still run.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.caption)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -80,23 +77,19 @@ private struct OpenRouterWorkersControl: View {
     let setting: OpenRouterMaxWorkersSetting
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Stepper(
-                value: Binding(get: { setting.maxWorkers }, set: { chatModel.setOpenRouterMaxWorkers($0) }),
-                in: setting.range
-            ) {
-                DriverMaxWorkersStepperLabel(
-                    tint: DriverSlug.openrouter.tint,
-                    title: "OpenRouter maximum workers",
-                    value: setting.maxWorkers
-                )
-            }
-            .accessibilityLabel("OpenRouter maximum workers")
-            .accessibilityValue("\(setting.maxWorkers)")
-            Text("Unpinned work over the maximum moves to another eligible provider; pinned work waits.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        Stepper(
+            value: Binding(get: { setting.maxWorkers }, set: { chatModel.setOpenRouterMaxWorkers($0) }),
+            in: setting.range
+        ) {
+            DriverMaxWorkersStepperLabel(
+                tint: DriverSlug.openrouter.tint,
+                title: "OpenRouter maximum workers",
+                value: setting.maxWorkers
+            )
         }
+        .accessibilityLabel("OpenRouter maximum workers")
+        .accessibilityValue("\(setting.maxWorkers)")
+        .help("Unpinned work over the maximum moves to another eligible provider; pinned work waits.")
     }
 }
 
@@ -109,70 +102,22 @@ private struct OpenRouterWeeklyBudgetControl: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(DriverSlug.openrouter.tint)
-                    .frame(width: 8, height: 8)
-                Text("OpenRouter weekly limit")
-                    .font(.body.weight(.medium))
-            }
-            if let budget {
-                status(budget)
-            } else {
-                Text("OpenRouter spend is unavailable from this engine.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        DriverDollarLimitControl(
+            tint: DriverSlug.openrouter.tint,
+            title: "OpenRouter weekly limit",
+            fieldLabel: "Weekly limit (USD)",
+            placeholder: "10",
+            accessibilityLabel: "OpenRouter weekly limit in USD",
+            limitUsd: budget?.limitUsd,
+            help: "Whole dollars. Resets Monday at midnight in the host's local time zone. 0 stops new OpenRouter launches; work already running can overshoot the limit.",
+            onSave: { chatModel.setOpenRouterWeeklyBudget(limitUsd: $0) }
+        ) {
             if !chatModel.isOpenRouterWeeklyBudgetEnabled {
                 OpenRouterNotice(
                     "The weekly limit is switched off (openrouter_weekly_budget). The limit is not enforced until it is switched on again.")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            WholeDollarLimitField(
-                label: "Weekly limit (USD)",
-                placeholder: "10",
-                accessibilityLabel: "OpenRouter weekly limit in USD",
-                limitUsd: budget?.limitUsd,
-                onSave: { chatModel.setOpenRouterWeeklyBudget(limitUsd: $0) }
-            )
-            Text("Whole dollars. Zero stops all new OpenRouter launches; there is no unlimited value. Runs already in progress finish, so spend can overshoot by the work in flight. The week starts Monday at midnight in the host's local time zone.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func status(_ budget: OpenRouterWeeklyBudgetStatus) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(budget.spendLine)
-                .monospacedDigit()
-                .foregroundStyle(statusColor(budget.state))
-            Group {
-                Text("OpenRouter's reported usage, excluding its card fee.")
-                ForEach(budget.estimateLines, id: \.self) { line in
-                    Text(line)
-                }
-                if let reset = FriendlyDate.format(epochSeconds: budget.resetsAtEpochS, includeTodayLabel: true) {
-                    Text("Resets \(reset)")
-                        .help(FriendlyDate.absolute(epochSeconds: budget.resetsAtEpochS) ?? "")
-                }
-                if let reason = budget.reason {
-                    EngineText(reason)
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func statusColor(_ state: OpenRouterBudgetState) -> Color {
-        switch state {
-        case .ok: return .primary
-        case .nearLimit: return .orange
-        case .limitReached, .unavailable: return .red
         }
     }
 }

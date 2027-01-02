@@ -267,6 +267,13 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .engine))
+        // Showing the Engine tab would otherwise focus its API key field. The
+        // system's password AutoFill list for that field arrives late and can
+        // order the window back on screen after `orderOut`, so keep focus off
+        // every text field for the whole test.
+        let focusSink = FocusSink()
+        window.contentView?.addSubview(focusSink)
+        window.initialFirstResponder = focusSink
         SettingsPaneDiagnostics.reset()
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
@@ -280,6 +287,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         SettingsPaneDiagnostics.reset()
         RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(window.isVisible, "the ordered-out window must still be off screen")
         XCTAssertEqual(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
                        "an ordered-out Settings window must not redraw the quota section")
 
@@ -298,6 +306,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         SettingsPaneDiagnostics.reset()
         RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(window.isVisible, "the closed window must still be off screen")
         XCTAssertEqual(SettingsPaneDiagnostics.driverQuotaPaneEvaluations, 0,
                        "a closed Settings window must not redraw the quota section")
 
@@ -310,6 +319,10 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         let reopenedAfterClose = try XCTUnwrap(SettingsPaneDiagnostics.driverQuotaRenderedAt)
         XCTAssertGreaterThan(reopenedAfterClose, reopenedAt,
                              "reopening after close must refresh the 'Checked … ago' clock")
+    }
+
+    private final class FocusSink: NSView {
+        override var acceptsFirstResponder: Bool { true }
     }
 
     private func waitForQuotaWindowVisible(_ window: NSWindow, _ visible: Bool) {

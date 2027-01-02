@@ -21,6 +21,7 @@ private struct DriverTrafficLevelsControlBody: View {
         VStack(alignment: .leading, spacing: 10) {
             captionSlot
             DriverTrafficSplitBar(split: chatModel.displayedDriverTrafficSplit)
+                .help("Pins can use registered drivers at 0%. Work-kind capabilities can restrict routing; Kiro requires the local Mac.")
             if chatModel.driverEffectiveRouting.allUnavailable {
                 Text("Effective routing: none — every funded driver is exhausted; new work waits until a quota is available again.")
                     .font(.caption)
@@ -28,9 +29,6 @@ private struct DriverTrafficLevelsControlBody: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel("Effective routing unavailable")
             }
-            Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             levelsGrid
             if showsClaudeTogetherWithAgy3pWarning {
                 Text("Claude and Antigravity (Claude) both have a share. When Claude is held for quota, its share redistributes across remaining funded drivers, including Antigravity (Claude).")
@@ -156,6 +154,9 @@ private struct DriverTrafficLevelsControlBody: View {
                     DriverTrafficShareTick(driver: driver, percent: percent)
                         .frame(width: DriverTrafficRowMetrics.shareBarWidth, height: 8)
                 }
+                .help(driver == .openrouter
+                    ? "The OpenRouter share applies to small coding tasks and small revisions of implementation tasks only (excluding CI fixes and conflict repairs)."
+                    : "")
             }
         }
     }

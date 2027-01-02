@@ -16,32 +16,36 @@ final class BedrockConcurrencyProgressTests: XCTestCase {
         ).notes
     }
 
-    func testRuleNoteUsesConfiguredThresholds() {
-        var cap = fresh()
-        cap.stepUpMinActiveSecs = 600
-        cap.stepUpMinAdmittedRequests = 200
-        cap.stepUpMaxThrottledBps = 1000
-        XCTAssertTrue(cap.ruleNote.contains("10 active minutes, 200 admitted requests and under 10%"))
-    }
-
-    func testAdaptiveOffHidesProgress() {
-        var cap = fresh()
-        cap.adaptiveEnabled = false
-        XCTAssertFalse(notes(cap).contains("Progress as the engine words it."))
-    }
-
     @MainActor
-    func testEngineProgressLineIsShownVerbatim() throws {
+    func testProgressLineMovesFromDriverTrafficToTheQuotaRow() throws {
         let decoded = DriverEffectiveRouting.decode(
             from: BedrockConcurrencyComponentScene.payload(state: "partial", now: 1000)
         )
         let cap = try XCTUnwrap(decoded.bedrockConcurrency)
         let line = try XCTUnwrap(cap.progressLine)
-        XCTAssertTrue(notes(cap).contains(line))
-        let older = try XCTUnwrap(BedrockConcurrencyLimit.decode([
-            "limit": 1, "max_limit": 2, "occupancy": 1, "adaptive_enabled": true,
-        ]))
-        XCTAssertNil(older.progressLine)
-        XCTAssertFalse(older.ruleNote.contains("30"))
+        XCTAssertFalse(notes(cap).contains(line))
+        XCTAssertTrue(row(cap).accessibilityValue.contains(line))
+
+        var off = cap
+        off.adaptiveEnabled = false
+        XCTAssertFalse(row(off).accessibilityValue.contains(line))
+    }
+
+    func testThrottleSignalIsCurrentWhileTheLimitIsLoweredOrTheSignalIsRecent() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        var cap = fresh()
+        cap.lastSignalEpochS = 1_000
+        XCTAssertTrue(cap.isThrottleCurrent(now: now), "limit is still below the maximum")
+        cap.limit = 2
+        XCTAssertFalse(cap.isThrottleCurrent(now: now))
+        cap.lastSignalEpochS = 99_000
+        XCTAssertTrue(cap.isThrottleCurrent(now: now))
+    }
+
+    @MainActor
+    private func row(_ cap: BedrockConcurrencyLimit) -> DriverQuotaRow {
+        DriverQuotaRow(
+            entry: DriverQuotaEntry(driver: "bedrock", observedAtEpochS: 1_000, outcome: .notTracked),
+            now: Date(timeIntervalSince1970: 1_000), checking: false, bedrockConcurrency: cap)
     }
 }

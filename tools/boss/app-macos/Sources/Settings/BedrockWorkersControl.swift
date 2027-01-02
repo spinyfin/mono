@@ -19,12 +19,8 @@ struct BedrockWorkersState: Equatable, Sendable {
         var notes: [String] = []
         if !concurrency.adaptiveEnabled {
             notes.append("Adaptive concurrency is off, so the limit is fixed at \(concurrency.limit) whatever the maximum is.")
-        } else {
-            if concurrency.limit < setting.maxWorkers {
-                notes.append("The current limit is \(concurrency.limit), below the maximum of \(setting.maxWorkers).")
-            }
-            if let progress = concurrency.progressLine { notes.append(progress) }
-            notes.append(concurrency.ruleNote)
+        } else if concurrency.limit < setting.maxWorkers {
+            notes.append("The current limit is \(concurrency.limit), below the maximum of \(setting.maxWorkers).")
         }
         if concurrency.occupancy > concurrency.limit {
             notes.append("Running workers are not stopped; new ones wait until the active count is below the limit.")
@@ -34,7 +30,7 @@ struct BedrockWorkersState: Equatable, Sendable {
 }
 
 /// Settings > Engine > driver traffic: the Bedrock concurrency block under the
-/// shares. An engine that does not report a maximum gets the read-only note.
+/// shares. An engine that does not report a maximum has nothing to set here.
 struct BedrockConcurrencyControls: View {
     var body: some View {
         WindowScopedOrLegacyModel {
@@ -54,8 +50,6 @@ private struct BedrockConcurrencyControlsBody: View {
                 state: BedrockWorkersState(setting: setting, concurrency: routing.bedrockConcurrency),
                 onChange: { chatModel.setBedrockMaxWorkers($0) }
             )
-        } else if let concurrency = routing.bedrockConcurrency {
-            BedrockConcurrencyNote(concurrency: concurrency)
         }
     }
 }
@@ -82,22 +76,19 @@ private struct BedrockWorkersControl: View {
             .accessibilityLabel("Bedrock maximum workers")
             .accessibilityValue("\(state.setting.maxWorkers)")
 
-            VStack(alignment: .leading, spacing: 4) {
-                if let concurrency = state.concurrency {
-                    Text("Bedrock concurrency: \(concurrency.summary)")
-                    if let line = concurrency.lastSignalLine(now: Date()) {
-                        Text(line)
-                            .help(FriendlyDate.absolute(epochSeconds: concurrency.lastSignalEpochS) ?? "")
+            // Active count, throttle signal and step-up progress are on the
+            // Bedrock row in Driver Quota, not repeated here.
+            if !state.notes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(state.notes, id: \.self) { note in
+                        Text(note)
                     }
                 }
-                ForEach(state.notes, id: \.self) { note in
-                    Text(note)
-                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityElement(children: .combine)
         }
     }
 }

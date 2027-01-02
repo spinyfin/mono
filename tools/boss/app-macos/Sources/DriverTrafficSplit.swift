@@ -361,6 +361,16 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
         return maxLimit == limit ? nil : "Configured maximum: \(maxLimit)"
     }
 
+    /// Whether the last signal still describes the present: the limit is
+    /// still lowered, or the signal is recent.
+    func isThrottleCurrent(now: Date) -> Bool {
+        if adaptiveEnabled && limit < maxLimit { return true }
+        guard let lastSignalEpochS else { return false }
+        return now.timeIntervalSince1970 - TimeInterval(lastSignalEpochS) <= Self.recentSignalSecs
+    }
+
+    private static let recentSignalSecs: TimeInterval = 30 * 60
+
     /// The last throttling storm or terminal 429, timed in local terms.
     func lastSignalLine(now: Date) -> String? {
         guard let lastSignal, !lastSignal.isEmpty else { return nil }
@@ -422,11 +432,32 @@ enum BedrockBudgetState: String, Equatable, Sendable {
     case unavailable
 }
 
+/// Token totals over the same period as a dollar limit, computed by the engine.
+struct DriverTokenUsage: Equatable, Sendable {
+    var totalTokens: Int
+    var cachedTokens: Int
+    var runsWithoutTokens: Int
+
+    static func decode(_ raw: [String: Any]) -> DriverTokenUsage? {
+        guard let total = (raw["total_tokens"] as? NSNumber)?.intValue,
+              let cached = (raw["cached_tokens"] as? NSNumber)?.intValue,
+              let runs = (raw["runs_without_tokens"] as? NSNumber)?.intValue else {
+            return nil
+        }
+        return DriverTokenUsage(
+            totalTokens: total,
+            cachedTokens: cached,
+            runsWithoutTokens: runs
+        )
+    }
+}
+
 struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
     var monthKey: String
     var limitUsd: Int?
     var spentMicrousd: Int?
     var spendIncomplete: Bool = false
+    var tokenUsage: DriverTokenUsage? = nil
     var state: BedrockBudgetState
     var held: Bool
     var reason: String? = nil
@@ -444,26 +475,6 @@ struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
         return negative ? "-$\(dollars).\(rem)" : "$\(dollars).\(rem)"
     }
 
-    var summary: String {
-        let spend: String
-        if let spentMicrousd {
-            spend = spendIncomplete
-                ? "at least \(Self.formatMicrousd(spentMicrousd))"
-                : Self.formatMicrousd(spentMicrousd)
-        } else {
-            spend = "unavailable"
-        }
-        let limit = limitUsd.map { "$\($0).00" } ?? "unreadable"
-        let suffix: String
-        switch state {
-        case .ok: suffix = ""
-        case .nearLimit: suffix = " — near limit"
-        case .limitReached: suffix = " — held (limit reached)"
-        case .unavailable: suffix = " — held (spend unavailable)"
-        }
-        return "\(spend) / \(limit) this month (estimate at list price, not the AWS bill)\(suffix)"
-    }
-
     static func decode(_ raw: [String: Any]) -> BedrockMonthlyBudgetStatus? {
         guard let monthKey = raw["month_key"] as? String,
               let stateRaw = raw["state"] as? String,
@@ -477,6 +488,7 @@ struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
             limitUsd: (raw["limit_usd"] as? NSNumber)?.intValue,
             spentMicrousd: (raw["spent_microusd"] as? NSNumber)?.intValue,
             spendIncomplete: (raw["spend_incomplete"] as? NSNumber)?.boolValue ?? false,
+            tokenUsage: (raw["token_usage"] as? [String: Any]).flatMap(DriverTokenUsage.decode),
             state: state,
             held: held,
             reason: raw["reason"] as? String,

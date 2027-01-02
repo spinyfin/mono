@@ -2,9 +2,10 @@ use boss_engine_driver::opencode::openrouter_models::{self, OpenRouterModel, Tok
 use boss_engine_storage_values::provider_requests::OPENROUTER_GATEWAY;
 use boss_engine_utils::iso8601::{format_epoch_iso8601, parse_stored_timestamp};
 use boss_protocol::{
-    DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD, DRIVER_SLUG_OPENROUTER, MICROUSD_PER_USD,
+    DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD, DRIVER_SLUG_OPENROUTER, DriverTokenUsage, MICROUSD_PER_USD,
     OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT, OpenRouterBudgetState, OpenRouterWeeklyBudgetStatus,
 };
+use boss_usage_report::{RunTokens, normalise_run_tokens};
 #[cfg(test)]
 use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -266,6 +267,62 @@ fn has_run_tokens(run: &RunRow) -> bool {
     .any(|tokens| tokens > 0)
 }
 
+fn has_any_token_data(run: &RunRow) -> bool {
+    [
+        run.input_tokens,
+        run.output_tokens,
+        run.cache_creation_tokens,
+        run.cache_read_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .is_some()
+}
+
+/// Display totals for a run's own recorded token columns. OpenRouter stores
+/// gross input (including cache reads), so normalise before summing; the four
+/// net classes then count every token once.
+fn run_display_tokens(run: &RunRow) -> (u64, u64) {
+    let normalised = normalise_run_tokens(
+        Some(DRIVER_SLUG_OPENROUTER),
+        RunTokens {
+            input: run.input_tokens,
+            output: run.output_tokens,
+            cache_creation: run.cache_creation_tokens,
+            cache_read: run.cache_read_tokens,
+        },
+    );
+    let as_u64 = |value: Option<i64>| u64::try_from(value.unwrap_or(0).max(0)).unwrap_or(u64::MAX);
+    let total = as_u64(normalised.input)
+        .saturating_add(as_u64(normalised.output))
+        .saturating_add(as_u64(normalised.cache_creation))
+        .saturating_add(as_u64(normalised.cache_read));
+    (total, as_u64(normalised.cache_read))
+}
+
+/// Display totals from OpenRouter's reported request row: its prompt count
+/// includes cached and cache-write tokens, so prompt + completion counts each
+/// token once.
+fn provider_display_tokens(row: &ProviderRow) -> (u64, u64) {
+    let as_u64 = |value: i64| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
+    (
+        as_u64(row.prompt_tokens).saturating_add(as_u64(row.completion_tokens)),
+        as_u64(row.cached_tokens),
+    )
+}
+
+fn provider_has_tokens(row: &ProviderRow) -> bool {
+    [
+        row.prompt_tokens,
+        row.cached_tokens,
+        row.cache_write_tokens,
+        row.completion_tokens,
+    ]
+    .into_iter()
+    .any(|tokens| tokens > 0)
+}
+
 fn parse_required_timestamp(field: &str, run_id: &str, raw: &str) -> std::result::Result<i64, String> {
     parse_stored_timestamp(raw).ok_or_else(|| format!("unreadable {field} on run {run_id}: '{raw}'"))
 }
@@ -399,6 +456,7 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
     let mut reserved_microusd: i128 = 0;
     let mut uncosted_runs: u32 = 0;
     let mut unmeasured_runs: u32 = 0;
+    let mut token_usage = DriverTokenUsage::default();
     let week_scoped = week_scoped_read_enabled(conn);
     let runs = query_runs(conn, &window, week_scoped)?;
     let provider_rows_by_run = query_provider_rows(conn, &window, week_scoped)?;
@@ -413,6 +471,24 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
         let model = resolve_run_model(&run);
         let run_has_tokens = has_run_tokens(&run);
         let provider_rows = provider_rows_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[]);
+        if run_has_tokens {
+            let (total, cached) = run_display_tokens(&run);
+            token_usage.total_tokens = token_usage.total_tokens.saturating_add(total);
+            token_usage.cached_tokens = token_usage.cached_tokens.saturating_add(cached);
+        } else if !provider_rows.is_empty() {
+            let mut any_tokens = false;
+            for row in provider_rows {
+                let (total, cached) = provider_display_tokens(row);
+                token_usage.total_tokens = token_usage.total_tokens.saturating_add(total);
+                token_usage.cached_tokens = token_usage.cached_tokens.saturating_add(cached);
+                any_tokens |= provider_has_tokens(row);
+            }
+            if !any_tokens && !has_any_token_data(&run) {
+                token_usage.runs_without_tokens = token_usage.runs_without_tokens.saturating_add(1);
+            }
+        } else if !has_any_token_data(&run) {
+            token_usage.runs_without_tokens = token_usage.runs_without_tokens.saturating_add(1);
+        }
         if !provider_rows.is_empty() {
             let mut total_requests: i64 = 0;
             let mut total_failed: i64 = 0;
@@ -542,6 +618,7 @@ fn evaluate_inner(conn: &Connection, now_epoch_s: i64, tz: WeekZone) -> Result<O
         .resets_at_epoch_s(window.resets_at_epoch_s)
         .uncosted_runs(uncosted_runs)
         .unmeasured_runs(unmeasured_runs)
+        .token_usage(token_usage)
         .build())
 }
 
@@ -766,6 +843,9 @@ mod tests {
         assert_eq!(initial.limit_usd, Some(10));
         assert_eq!(initial.state, OpenRouterBudgetState::Ok);
         assert_eq!(initial.spent_microusd, Some(0));
+        let initial_tokens = initial.token_usage.unwrap();
+        assert_eq!(initial_tokens.total_tokens, 0);
+        assert_eq!(initial_tokens.runs_without_tokens, 0);
 
         for (cost_usd, limit, expected) in [
             (8, 10, OpenRouterBudgetState::Ok),
@@ -863,6 +943,9 @@ mod tests {
             Some(2 * OPENROUTER_UNMEASURED_RUN_RESERVATION_MICROUSD)
         );
         assert_eq!(status.state, OpenRouterBudgetState::Ok);
+        let tokens = status.token_usage.unwrap();
+        assert_eq!(tokens.total_tokens, 0);
+        assert_eq!(tokens.runs_without_tokens, 2);
     }
 
     #[test]
@@ -907,6 +990,10 @@ mod tests {
         drop(conn);
         let status = status_at(&db, now());
         assert_eq!(status.estimated_microusd, Some(49_750));
+        let tokens = status.token_usage.unwrap();
+        assert_eq!(tokens.total_tokens, 1_100_000);
+        assert_eq!(tokens.cached_tokens, 900_000);
+        assert_eq!(tokens.runs_without_tokens, 0);
         assert_eq!(status.spent_microusd, Some(49_750));
     }
 

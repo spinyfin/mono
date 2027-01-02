@@ -233,7 +233,7 @@ final class DriverTrafficSplitTests: XCTestCase {
         )
         XCTAssertTrue(state.isEditable)
         XCTAssertEqual(state.notes.first, "The current limit is 1, below the maximum of 2.")
-        XCTAssertTrue(state.notes.contains { $0.contains("30 active minutes") }, "\(state.notes)")
+        XCTAssertFalse(state.notes.contains { $0.contains("30 active minutes") }, "\(state.notes)")
         XCTAssertFalse(state.notes.contains { $0.hasPrefix("Running workers") })
 
         // Lowered below the running workers: none of them is stopped.
@@ -313,6 +313,11 @@ final class DriverTrafficSplitTests: XCTestCase {
                 "limit_usd": 200,
                 "spent_microusd": 185_500_000,
                 "spend_incomplete": false,
+                "token_usage": [
+                    "total_tokens": 48_200_000,
+                    "cached_tokens": 45_900_000,
+                    "runs_without_tokens": 2,
+                ],
                 "state": "near_limit",
                 "held": false,
                 "reason": "Bedrock spend is at 92% of the monthly dollar limit.",
@@ -323,10 +328,9 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(budget.limitUsd, 200)
         XCTAssertEqual(budget.state, .nearLimit)
         XCTAssertFalse(budget.held)
-        XCTAssertEqual(
-            budget.summary,
-            "$185.50 / $200.00 this month (estimate at list price, not the AWS bill) — near limit"
-        )
+        XCTAssertEqual(budget.tokenUsage?.totalTokens, 48_200_000)
+        XCTAssertEqual(budget.tokenUsage?.cachedTokens, 45_900_000)
+        XCTAssertEqual(budget.tokenUsage?.runsWithoutTokens, 2)
 
         let unavailable = try XCTUnwrap(BedrockMonthlyBudgetStatus.decode([
             "month_key": "2026-12",
@@ -338,10 +342,6 @@ final class DriverTrafficSplitTests: XCTestCase {
             "resets_at_epoch_s": 1_798_761_600,
         ]))
         XCTAssertTrue(unavailable.held)
-        XCTAssertEqual(
-            unavailable.summary,
-            "unavailable / $200.00 this month (estimate at list price, not the AWS bill) — held (spend unavailable)"
-        )
         XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockBudget)
     }
 
