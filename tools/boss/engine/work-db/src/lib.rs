@@ -844,7 +844,6 @@ mod description_checklist;
 mod description_guard;
 mod design_postmortem;
 mod design_questions;
-pub use design_questions::DesignQuestionCollectionInProgressError;
 mod dispatch;
 mod doc_only_doc_link;
 mod done_history;
@@ -1072,6 +1071,7 @@ pub use critical_priority::{
 };
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
+pub use design_questions::DesignQuestionCollectionInProgressError;
 pub use dispatch::*;
 pub use doc_only_doc_link::{
     has_sibling_attentions_manifest, is_attentions_manifest_beside_markdown, is_doc_only_change_set,
