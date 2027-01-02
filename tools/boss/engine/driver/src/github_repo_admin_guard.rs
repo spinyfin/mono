@@ -8,28 +8,12 @@
 //! `gh secret`/`gh variable` subcommands). Read-only inspection and normal PR,
 //! issue, check, and release workflows remain allowed.
 //!
-//! Runtime kill switch: controlled by the `github_repo_admin_guard` feature
-//! flag (default ON). The hook is always installed. It reads
-//! `BOSS_FEATURE_FLAGS_PATH` on every PreToolUse, so flipping the flag via
-//! `bossctl flags set github_repo_admin_guard false` (or unsetting it) takes
-//! effect at the next tool call with no code change, DB edit, or worker
-//! restart. Local workers point at the resolved feature-flags file. Spoke
-//! remote workers point at a replica next to the events socket
-//! ([`replica_path`]); the spoke writes that replica from the `Spawn` payload
-//! and updates it when the hub pushes the host-scoped `FeatureFlags` command
-//! on flag changes. SSH remote workers receive no `BOSS_FEATURE_FLAGS_PATH`
-//! and no replica, so their hook fails closed and keeps the guard enabled
-//! regardless of the flag. A running spoke worker sees toggles only if its
-//! hook command or environment carries `BOSS_FEATURE_FLAGS_PATH`.
-
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use boss_ssh_transport::shell_quote;
 
-/// Environment variable naming the engine's `feature-flags.toml` file so the
-/// guard honors runtime toggles of
-/// [`boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`].
+/// Feature-flag overrides used by the shared shell command parser and worker hooks.
 pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 
 /// Spawn.env payload carrying the current override TOML so a remote host can
@@ -43,24 +27,16 @@ pub const FEATURE_FLAGS_TOML_ENV: &str = "BOSS_FEATURE_FLAGS_TOML";
 /// process environment after the replica is materialised.
 pub const FEATURE_FLAGS_GENERATION_ENV: &str = "BOSS_FEATURE_FLAGS_GENERATION";
 
-/// Feature-flag key checked in `feature-flags.toml`. Matches
-/// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
-pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
 /// Stable marker in the rendered guard script so hook-list inspection and
 /// remote launch filtering can recognize this guard unambiguously.
-pub const GUARD_MARKER: &str = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
+pub const GUARD_MARKER: &str = "github_repo_admin_guard";
 
 const TEMPLATE: &str = include_str!("github_repo_admin_guard.py");
 const REVIEW_GUIDE_GUARD_PY: &str = crate::render_review_guide_guard!("", "");
 
 static RENDERED_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     crate::guard_python::with_command_tokenizer(
-        &TEMPLATE
-            .replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY)
-            .replace(
-                "__GITHUB_REPO_ADMIN_GUARD_FLAG__",
-                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG,
-            ),
+        &TEMPLATE.replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY),
     )
 });
 
@@ -163,8 +139,8 @@ pub fn apply_replica_if_fresh(
 /// Kiro. Passes the resolved feature-flags path through `BOSS_FEATURE_FLAGS_PATH`
 /// when available (local workers). Remote settings pass `None` here; spoke
 /// workers then call [`with_remote_flags_path_in_settings`] to point the same
-/// env var at the replica, while SSH remote workers leave it unset and keep the
-/// guard enabled regardless of the flag.
+/// env var at the replica. SSH remote workers leave it unset, using the shared
+/// shell parser defaults. Repository administration protection is unconditional.
 pub fn hook_command(feature_flags_path: Option<&Path>) -> String {
     let py = shell_quote(script());
     match feature_flags_path {
@@ -936,45 +912,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn kill_switch_flag_off_allows_everything_and_re_enabling_blocks_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let flags_path = tmp.path().join("feature-flags.toml");
-
-        // Missing file -> default ON -> blocks.
-        let (decision, _) = run_guard_with_flags(
-            "gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true",
-            Some(&flags_path),
-            None,
-        );
-        assert_eq!(decision, "block");
-
-        // Flag explicitly false -> allows every previously blocked form.
-        let flag = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
-        std::fs::write(&flags_path, format!("{flag} = false\n")).unwrap();
-        for (label, cmd) in blocked_cases() {
-            let (decision, reason) = run_guard_with_flags(cmd, Some(&flags_path), None);
-            assert_eq!(
-                decision, "approve",
-                "with flag off, case {label:?} (`{cmd}`) must pass, got: {reason:?}"
-            );
-        }
-
-        // Flip back to true -> immediately blocks again.
-        std::fs::write(&flags_path, format!("{flag} = true\n")).unwrap();
-        let (decision, _) = run_guard_with_flags(
-            "gh repo edit spinyfin/mono --allow-update-branch",
-            Some(&flags_path),
-            None,
-        );
-        assert_eq!(decision, "block");
-
-        // Corrupt TOML fails closed (default ON).
-        std::fs::write(&flags_path, "not = valid = toml").unwrap();
-        let (decision, _) = run_guard_with_flags("gh repo delete spinyfin/mono --yes", Some(&flags_path), None);
-        assert_eq!(decision, "block");
-    }
-
-    #[test]
     fn malformed_payload_fails_closed_and_non_bash_tool_approves() {
         let run_raw = |stdin: &str| -> String {
             let mut child = Command::new("python3")
@@ -1060,14 +997,6 @@ pub(crate) mod tests {
 
         let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
         assert_eq!(decision, "approve", "{reason}");
-
-        std::fs::write(
-            &flags_path,
-            format!("{} = false\n", boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG),
-        )
-        .unwrap();
-        let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
-        assert_eq!(decision, "approve", "{reason}");
     }
     #[test]
     fn replica_path_replaces_the_events_socket_extension() {
@@ -1099,10 +1028,10 @@ pub(crate) mod tests {
     fn write_replica_is_atomic_and_rejects_oversize() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("events.feature-flags.toml");
-        write_replica(&path, b"github_repo_admin_guard = false\n").unwrap();
+        write_replica(&path, b"shell_noexec_and_literal_for = false\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "github_repo_admin_guard = false\n"
+            "shell_noexec_and_literal_for = false\n"
         );
         assert!(!path.with_extension("toml.tmp").exists());
         let err = write_replica(&path, &vec![b'x'; 64 * 1024 + 1]).unwrap_err();
@@ -1115,38 +1044,22 @@ pub(crate) mod tests {
         let path = tmp.path().join("events.feature-flags.toml");
         let tracker = std::sync::atomic::AtomicU64::new(0);
 
-        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = false\n", 2, Some(&tracker)).unwrap());
+        assert!(apply_replica_if_fresh(&path, b"shell_noexec_and_literal_for = false\n", 2, Some(&tracker)).unwrap());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "github_repo_admin_guard = false\n"
+            "shell_noexec_and_literal_for = false\n"
         );
         // Older snapshot (e.g. a Spawn composed before the toggle) must not revert it.
         assert!(!apply_replica_if_fresh(&path, b"", 1, Some(&tracker)).unwrap());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "github_repo_admin_guard = false\n"
+            "shell_noexec_and_literal_for = false\n"
         );
         // Newer snapshot overwrites it.
-        assert!(apply_replica_if_fresh(&path, b"github_repo_admin_guard = true\n", 3, Some(&tracker)).unwrap());
+        assert!(apply_replica_if_fresh(&path, b"shell_noexec_and_literal_for = true\n", 3, Some(&tracker)).unwrap());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "github_repo_admin_guard = true\n"
-        );
-    }
-
-    #[test]
-    fn rendered_script_binds_flag_name_from_boss_feature_flags() {
-        let rendered = script();
-        assert!(
-            !rendered.contains("__GITHUB_REPO_ADMIN_GUARD_FLAG__"),
-            "rendered script must expand the flag-name placeholder"
-        );
-        assert!(
-            rendered.contains(&format!(
-                "FLAG_NAME = {:?}",
-                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG
-            )),
-            "rendered script must bind FLAG_NAME from boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG"
+            "shell_noexec_and_literal_for = true\n"
         );
     }
 }

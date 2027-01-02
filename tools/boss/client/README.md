@@ -77,7 +77,7 @@ Autostart keeps its meaning (`--no-engine-autostart` still forbids it). When
 it applies, the client starts at most one engine per call and waits for an
 engine that is already starting or restarting (live pid file) — or an active
 app-driven upgrade/restart handoff (`<pid_file>.handoff`, holding an exclusive
-`flock` with a bounded deadline while `engine_upgrade_handoff_gate` is enabled) —
+`flock` with a bounded deadline) —
 rather than
 racing a second. A spawn failure, or the started engine exiting before it is
 ready, is reported immediately (with the engine-resolution context) rather

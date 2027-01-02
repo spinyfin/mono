@@ -1882,7 +1882,7 @@ fn feature_flags_replica_uses_spoke_events_socket_and_ignores_wire_path() {
         ),
         (
             boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
-            "github_repo_admin_guard = false\n".to_owned(),
+            "shell_noexec_and_literal_for = false\n".to_owned(),
         ),
         (
             boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_GENERATION_ENV.to_owned(),
@@ -1894,7 +1894,7 @@ fn feature_flags_replica_uses_spoke_events_socket_and_ignores_wire_path() {
     super::materialise_feature_flags_replica(&mut env, Some(&spoke_socket), Some(&tracker)).unwrap();
     assert_eq!(
         std::fs::read_to_string(&spoke_replica).unwrap(),
-        "github_repo_admin_guard = false\n"
+        "shell_noexec_and_literal_for = false\n"
     );
     assert!(
         !hub_replica.exists(),
@@ -1921,7 +1921,7 @@ fn stale_spawn_feature_flags_snapshot_does_not_overwrite_newer_live_toggle() {
     // Spawn that was composed earlier (generation 1).
     boss_engine_driver::github_repo_admin_guard::apply_replica_if_fresh(
         &spoke_replica,
-        b"github_repo_admin_guard = false\n",
+        b"shell_noexec_and_literal_for = false\n",
         2,
         Some(&tracker),
     )
@@ -1940,7 +1940,7 @@ fn stale_spawn_feature_flags_snapshot_does_not_overwrite_newer_live_toggle() {
     super::materialise_feature_flags_replica(&mut env, Some(&spoke_socket), Some(&tracker)).unwrap();
     assert_eq!(
         std::fs::read_to_string(&spoke_replica).unwrap(),
-        "github_repo_admin_guard = false\n",
+        "shell_noexec_and_literal_for = false\n",
         "older Spawn snapshot must not revert newer live toggle"
     );
     assert_eq!(

@@ -31,7 +31,6 @@ fn discovery(dir: &Path, retry: RetryPolicy) -> Discovery {
         legacy_socket_path: None,
         legacy_pid_file_path: None,
         control_token_path: dir.join("engine.token"),
-        feature_flags_path: dir.join("feature-flags.toml"),
         autostart: false,
         engine: EngineCommand {
             program: "unused".into(),
@@ -811,8 +810,8 @@ async fn autostart_skips_dying_replacing_pid_listener_until_replacement_binds() 
 }
 
 #[tokio::test]
-async fn autostart_recovers_after_handoff_marker_expires_or_kill_switch_turns_off() {
-    // 1. Expired marker (wedged-but-alive app) must fall back to CLI autostart.
+async fn autostart_recovers_after_handoff_marker_expires() {
+    // Expired marker (wedged-but-alive app) must fall back to CLI autostart.
     let dir = tempfile::tempdir().unwrap();
     let counter = dir.path().join("spawns");
     let release = dir.path().join("release");
@@ -850,50 +849,5 @@ async fn autostart_recovers_after_handoff_marker_expires_or_kill_switch_turns_of
     assert_eq!(
         launches, 1,
         "once the handoff marker TTL expires, CLI autostart must proceed"
-    );
-
-    // 2. Runtime kill switch `engine_upgrade_handoff_gate = false` bypasses a live marker immediately.
-    let dir_off = tempfile::tempdir().unwrap();
-    let counter_off = dir_off.path().join("spawns");
-    let release_off = dir_off.path().join("release");
-    let _cleanup_off = FixtureShell::new(release_off.clone());
-    let mut discovery_off = discovery(dir_off.path(), fast_policy(Duration::from_millis(300), &notices));
-    discovery_off.autostart = true;
-    discovery_off.engine = EngineCommand {
-        program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            format!(
-                "echo x >> '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
-                counter_off.display(),
-                release_off.display()
-            ),
-        ],
-        source: "test".into(),
-        attempted: Vec::new(),
-    };
-    std::fs::write(
-        &discovery_off.feature_flags_path,
-        "engine_upgrade_handoff_gate = false\n",
-    )
-    .unwrap();
-    let _live_guard = HandoffMarkerGuard::acquire(
-        &discovery_off.pid_file_path,
-        55_001,
-        None,
-        "handoff-tok-disabled",
-        &discovery_off.socket_path,
-        Duration::from_secs(60),
-    )
-    .unwrap();
-
-    let _ = BossClient::connect(&discovery_off).await;
-    let off_launches = std::fs::read_to_string(&counter_off)
-        .unwrap_or_default()
-        .lines()
-        .count();
-    assert_eq!(
-        off_launches, 1,
-        "disabling engine_upgrade_handoff_gate must restore pre-handoff CLI autostart immediately"
     );
 }

@@ -386,7 +386,7 @@ async fn actual_daemon_writes_a_feature_flags_replica_next_to_the_events_socket(
         command_id: "flags-one".into(),
         not_after_unix_ms: i64::MAX,
         body: Some(command::Body::FeatureFlags(v1::FeatureFlags {
-            toml: b"github_repo_admin_guard = false\n".to_vec(),
+            toml: b"shell_noexec_and_literal_for = false\n".to_vec(),
             generation: 2,
         })),
         ..Default::default()
@@ -417,7 +417,7 @@ async fn actual_daemon_writes_a_feature_flags_replica_next_to_the_events_socket(
     let replica = hub.root().join("events.feature-flags.toml");
     assert_eq!(
         std::fs::read_to_string(&replica).unwrap(),
-        "github_repo_admin_guard = false\n"
+        "shell_noexec_and_literal_for = false\n"
     );
 
     // An older generation must not overwrite the newer replica.
@@ -453,7 +453,7 @@ async fn actual_daemon_writes_a_feature_flags_replica_next_to_the_events_socket(
     assert!(stale_done);
     assert_eq!(
         std::fs::read_to_string(&replica).unwrap(),
-        "github_repo_admin_guard = false\n",
+        "shell_noexec_and_literal_for = false\n",
         "stale FeatureFlags generation must not revert the replica"
     );
     drop(daemon);

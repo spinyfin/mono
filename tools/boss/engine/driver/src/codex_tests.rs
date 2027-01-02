@@ -1217,7 +1217,7 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
 }
 
 #[test]
-fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switch() {
+fn github_repo_admin_guard_is_armed_through_the_trace_shim() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("codex-home");
     let data_dir = tmp.path().join("boss-data");
@@ -1257,14 +1257,6 @@ fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switc
     let (decision, reason) = run_codex_wrapper(
         &guard.command_path,
         "gh api repos/spinyfin/mono/branches/main/protection",
-        &workspace,
-    );
-    assert_eq!(decision, "approve", "{reason}");
-
-    fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
-    let (decision, reason) = run_codex_wrapper(
-        &guard.command_path,
-        "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
         &workspace,
     );
     assert_eq!(decision, "approve", "{reason}");

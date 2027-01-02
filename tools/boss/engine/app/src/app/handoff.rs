@@ -36,20 +36,13 @@ enum HandoffObservation {
 
 /// Acquire `PidFileGuard` for `pid_path` while synchronizing with any active
 /// app-driven handoff on `<pid_path>.handoff`.
-pub(super) fn acquire_pid_file_with_handoff_gate(
-    pid_path: &Path,
-    db_path: &Path,
-    cwd: &Path,
-) -> Result<StartupLockOutcome, AcquireError> {
-    let state_root = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(cwd);
-    let flags_path = boss_feature_flags::FeatureFlagsStore::default_path(state_root);
+pub(super) fn acquire_pid_file_with_handoff_gate(pid_path: &Path) -> Result<StartupLockOutcome, AcquireError> {
     let inherited_token = std::env::var(ENGINE_HANDOFF_TOKEN_ENV).ok();
     let inherited_app_pid = std::env::var("BOSS_APP_PID")
         .ok()
         .and_then(|raw| raw.trim().parse::<u32>().ok());
     acquire_pid_file_with_handoff_gate_with(
         pid_path,
-        &flags_path,
         inherited_token.as_deref(),
         inherited_app_pid,
         current_epoch_ms,
@@ -60,40 +53,24 @@ pub(super) fn acquire_pid_file_with_handoff_gate(
 
 fn acquire_pid_file_with_handoff_gate_with(
     pid_path: &Path,
-    feature_flags_path: &Path,
     inherited_token: Option<&str>,
     inherited_app_pid: Option<u32>,
     now_epoch_ms: impl Fn() -> i64,
     authorized_lock_retry_timeout: Duration,
     after_initial_check: impl FnOnce(),
 ) -> Result<StartupLockOutcome, AcquireError> {
-    let initial = observe_handoff(
-        pid_path,
-        feature_flags_path,
-        inherited_token,
-        inherited_app_pid,
-        now_epoch_ms(),
-    );
+    let initial = observe_handoff(pid_path, inherited_token, inherited_app_pid, now_epoch_ms());
     if let HandoffObservation::ForeignAppHandoff { app_pid } = initial {
         return Ok(StartupLockOutcome::DeferredToAppHandoff { app_pid });
     }
 
     after_initial_check();
 
-    let _publication = boss_engine_handoff::is_handoff_gate_enabled(feature_flags_path)
-        .then(|| boss_engine_handoff::lock_handoff_publication(pid_path))
-        .transpose()
-        .map_err(|source| AcquireError::Io {
-            path: pid_path.to_path_buf(),
-            source,
-        })?;
-    let synchronized = observe_handoff(
-        pid_path,
-        feature_flags_path,
-        inherited_token,
-        inherited_app_pid,
-        now_epoch_ms(),
-    );
+    let _publication = boss_engine_handoff::lock_handoff_publication(pid_path).map_err(|source| AcquireError::Io {
+        path: pid_path.to_path_buf(),
+        source,
+    })?;
+    let synchronized = observe_handoff(pid_path, inherited_token, inherited_app_pid, now_epoch_ms());
     if let HandoffObservation::ForeignAppHandoff { app_pid } = synchronized {
         return Ok(StartupLockOutcome::DeferredToAppHandoff { app_pid });
     }
@@ -106,13 +83,9 @@ fn acquire_pid_file_with_handoff_gate_with(
     let guard = match guard {
         Ok(guard) => guard,
         Err(err @ AcquireError::AlreadyHeld { .. }) => {
-            if let HandoffObservation::ForeignAppHandoff { app_pid } = observe_handoff(
-                pid_path,
-                feature_flags_path,
-                inherited_token,
-                inherited_app_pid,
-                now_epoch_ms(),
-            ) {
+            if let HandoffObservation::ForeignAppHandoff { app_pid } =
+                observe_handoff(pid_path, inherited_token, inherited_app_pid, now_epoch_ms())
+            {
                 return Ok(StartupLockOutcome::DeferredToAppHandoff { app_pid });
             }
             return Err(err);
@@ -124,13 +97,9 @@ fn acquire_pid_file_with_handoff_gate_with(
     // `<pid_path>`. If a foreign app handoff published `<pid_path>.handoff`
     // while we were preempted after the initial observation, drop `guard`
     // immediately so the app's replacement engine can take the instance lock.
-    if let HandoffObservation::ForeignAppHandoff { app_pid } = observe_handoff(
-        pid_path,
-        feature_flags_path,
-        inherited_token,
-        inherited_app_pid,
-        now_epoch_ms(),
-    ) {
+    if let HandoffObservation::ForeignAppHandoff { app_pid } =
+        observe_handoff(pid_path, inherited_token, inherited_app_pid, now_epoch_ms())
+    {
         drop(guard);
         return Ok(StartupLockOutcome::DeferredToAppHandoff { app_pid });
     }
@@ -157,12 +126,11 @@ fn acquire_with_authorized_retry(
 
 fn observe_handoff(
     pid_path: &Path,
-    feature_flags_path: &Path,
     inherited_token: Option<&str>,
     inherited_app_pid: Option<u32>,
     now_epoch_ms: i64,
 ) -> HandoffObservation {
-    let Some(marker) = active_handoff_at(pid_path, feature_flags_path, now_epoch_ms) else {
+    let Some(marker) = active_handoff_at(pid_path, now_epoch_ms) else {
         return HandoffObservation::None;
     };
     classify_marker(&marker, inherited_token, inherited_app_pid)
@@ -197,7 +165,6 @@ mod tests {
     fn standalone_defers_while_authorized_app_child_proceeds() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("engine.pid");
-        let flags_path = dir.path().join("feature-flags.toml");
         let _held = HandoffMarkerGuard::acquire_marker(
             &pid_path,
             EngineHandoffMarker {
@@ -212,61 +179,51 @@ mod tests {
 
         // Standalone launch (no token) is blocked by app pid 31382.
         assert_eq!(
-            observe_handoff(&pid_path, &flags_path, None, None, 1000),
+            observe_handoff(&pid_path, None, None, 1000),
             HandoffObservation::ForeignAppHandoff { app_pid: 31382 }
         );
         // Wrong token (even with matching BOSS_APP_PID inherited from an old shell) is blocked.
         assert_eq!(
-            observe_handoff(&pid_path, &flags_path, Some("wrong"), Some(31382), 1000),
+            observe_handoff(&pid_path, Some("wrong"), Some(31382), 1000),
             HandoffObservation::ForeignAppHandoff { app_pid: 31382 }
         );
         // Matching handoff token proceeds.
         assert_eq!(
-            observe_handoff(&pid_path, &flags_path, Some("secret-handoff"), Some(31382), 1000),
+            observe_handoff(&pid_path, Some("secret-handoff"), Some(31382), 1000),
             HandoffObservation::AuthorizedAppChild
         );
         // Expired marker does not block standalone launch.
-        assert_eq!(
-            observe_handoff(&pid_path, &flags_path, None, None, 2000),
-            HandoffObservation::None
-        );
+        assert_eq!(observe_handoff(&pid_path, None, None, 2000), HandoffObservation::None);
     }
 
     #[test]
     fn unlocked_marker_never_blocks_standalone_startup() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("engine.pid");
-        let flags_path = dir.path().join("feature-flags.toml");
         std::fs::write(
             handoff_marker_path(&pid_path),
             r#"{"app_pid":31382,"handoff_token":"secret","socket_path":"/tmp/x.sock","expires_at_epoch_ms":999999}"#,
         )
         .unwrap();
 
-        assert_eq!(
-            observe_handoff(&pid_path, &flags_path, None, None, 1000),
-            HandoffObservation::None
-        );
+        assert_eq!(observe_handoff(&pid_path, None, None, 1000), HandoffObservation::None);
     }
 
     #[test]
     fn preempted_standalone_startup_yields_instance_lock_to_app_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("engine.pid");
-        let flags_path = dir.path().join("feature-flags.toml");
 
         let observed_no_marker = Arc::new(Barrier::new(2));
         let handoff_published = Arc::new(Barrier::new(2));
 
         let standalone_pid_path = pid_path.clone();
-        let standalone_flags_path = flags_path.clone();
         let observed_clone = Arc::clone(&observed_no_marker);
         let published_clone = Arc::clone(&handoff_published);
 
         let standalone = std::thread::spawn(move || {
             acquire_pid_file_with_handoff_gate_with(
                 &standalone_pid_path,
-                &standalone_flags_path,
                 None,
                 None,
                 current_epoch_ms,
@@ -298,11 +255,9 @@ mod tests {
         // Resume standalone AND race the app's authorized replacement engine
         // against it immediately.
         let app_pid_path = pid_path.clone();
-        let app_flags_path = flags_path.clone();
         let app_replacement = std::thread::spawn(move || {
             acquire_pid_file_with_handoff_gate_with(
                 &app_pid_path,
-                &app_flags_path,
                 Some("app-replacement-token"),
                 Some(4242),
                 current_epoch_ms,
@@ -342,20 +297,17 @@ mod tests {
     fn preempted_standalone_defers_before_acquiring_instance_lock() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("engine.pid");
-        let flags_path = dir.path().join("feature-flags.toml");
 
         let observed_no_marker = Arc::new(Barrier::new(2));
         let handoff_published = Arc::new(Barrier::new(2));
 
         let standalone_pid_path = pid_path.clone();
-        let standalone_flags_path = flags_path.clone();
         let observed_clone = Arc::clone(&observed_no_marker);
         let published_clone = Arc::clone(&handoff_published);
 
         let standalone = std::thread::spawn(move || {
             acquire_pid_file_with_handoff_gate_with(
                 &standalone_pid_path,
-                &standalone_flags_path,
                 None,
                 None,
                 current_epoch_ms,
@@ -395,7 +347,6 @@ mod tests {
 
         let app_outcome = acquire_pid_file_with_handoff_gate_with(
             &pid_path,
-            &flags_path,
             Some("deterministic-app-token"),
             Some(5150),
             current_epoch_ms,

@@ -970,7 +970,7 @@ fn guard_commands_always_includes_boss_launch_guard() {
 }
 
 #[test]
-fn github_repo_admin_guard_refuses_writes_and_honors_kill_switch() {
+fn github_repo_admin_guard_refuses_writes() {
     assert!(
         super::python3_available(),
         "python3 is required for adapter acceptance tests"
@@ -991,21 +991,6 @@ fn github_repo_admin_guard_refuses_writes_and_honors_kill_switch() {
     let (code, body, _) = authorize(
         &fx.process_home,
         &run_command_payload("gh api repos/spinyfin/mono/branches/main/protection"),
-    );
-    assert_eq!(code, 0);
-    assert_eq!(decision(&body), "auto_approve", "{body}");
-
-    // Flipping the kill switch off in feature-flags.toml allows the command at runtime.
-    let boss_data_dir = fx.tmp.path().join("boss-data");
-    std::fs::create_dir_all(&boss_data_dir).unwrap();
-    std::fs::write(
-        boss_data_dir.join("feature-flags.toml"),
-        "github_repo_admin_guard = false\n",
-    )
-    .unwrap();
-    let (code, body, _) = authorize(
-        &fx.process_home,
-        &run_command_payload("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true"),
     );
     assert_eq!(code, 0);
     assert_eq!(decision(&body), "auto_approve", "{body}");

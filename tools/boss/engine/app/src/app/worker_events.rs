@@ -980,7 +980,6 @@ async fn dispatch_live_worker_state_outcome_inner(
             .live_worker_states
             .get(slot_id)
             .is_some_and(|state| state.activity == boss_protocol::WorkerActivity::Working)
-        && server_state.feature_flags.is_enabled("declared_wait_resume")
     {
         match server_state.work_db.record_expired_wait_resumed(run_id, now) {
             Ok(true) => tracing::info!(

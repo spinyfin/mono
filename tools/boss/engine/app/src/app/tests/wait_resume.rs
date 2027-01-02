@@ -7,7 +7,6 @@ use boss_engine_runtime::events_socket::IncomingHookEvent;
 use boss_protocol::{StopReason, WorkerActivity, WorkerEvent};
 
 const SLOT: u8 = 6;
-const FLAG: &str = "declared_wait_resume";
 
 struct PausedRead {
     runner: Arc<tmux_stub::RecordingPaneRunner>,
@@ -83,7 +82,6 @@ fn fixture() -> (
     let runner = install_live_tmux_delivery(&state, &run, SLOT, "wait-worker");
     state.live_worker_states.apply_event(SLOT, &stopped());
     assert!(state.live_worker_states.wait_resume_token(&run).is_some());
-    assert!(state.feature_flags.is_enabled(FLAG));
     (state, dir, run, runner)
 }
 
@@ -220,8 +218,8 @@ async fn human_input_before_the_sweep_consumes_the_fallback() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn held_completed_and_kill_switch_disabled_runs_are_not_prompted() {
-    for mode in ["held", "completed", "disabled"] {
+async fn held_and_completed_runs_are_not_prompted() {
+    for mode in ["held", "completed"] {
         let (state, _dir, run, runner) = fixture();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let wait = declare(&state, &run, now - 60, 60, mode);
@@ -238,7 +236,7 @@ async fn held_completed_and_kill_switch_disabled_runs_are_not_prompted() {
                     )
                     .unwrap();
             }
-            _ => state.feature_flags.set(FLAG, false).unwrap(),
+            _ => unreachable!(),
         }
         state.resume_expired_wait(&run, now).await;
         assert!(!runner.wrote_text(), "{mode}");

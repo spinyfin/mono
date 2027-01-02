@@ -136,15 +136,6 @@ impl ServerState {
         let Some(wait) = self.work_db.latest_declared_wait(run_id)? else {
             return Ok(None);
         };
-        if !self.feature_flags.is_enabled("declared_wait_resume") {
-            self.drain_pending_probes_matching(
-                run_id,
-                ProbeDeliveryState::Dropped,
-                "wait resume kill switch disabled",
-                |p| matches!(p.origin, ProbeOrigin::WaitResume(_)),
-            );
-            return Ok(None);
-        }
         if wait.proposal_id.is_none() {
             return Ok(None);
         }

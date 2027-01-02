@@ -709,7 +709,7 @@ async fn feature_flags_requires_its_optional_contract_before_submission() {
         let mut flags = command("flags");
         flags.run = None;
         flags.body = Some(command::Body::FeatureFlags(boss_protocol_spoke::v1::FeatureFlags {
-            toml: b"github_repo_admin_guard = false\n".to_vec(),
+            toml: b"shell_noexec_and_literal_for = false\n".to_vec(),
             generation: 1,
         }));
         if supported {

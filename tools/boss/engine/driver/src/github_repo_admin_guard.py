@@ -6,8 +6,7 @@ Refuses shell commands that mutate GitHub repository settings or administration
 `gh ruleset`, `gh secret`, and `gh variable` subcommands) while keeping
 read-only inspection and normal PR/issue/check/release work allowed.
 
-Controlled at runtime by the `github_repo_admin_guard` feature flag (default ON)
-via `BOSS_FEATURE_FLAGS_PATH` pointing at the engine's `feature-flags.toml`.
+The github_repo_admin_guard is always enforced.
 """
 import json
 import os
@@ -21,7 +20,6 @@ from urllib.parse import unquote, urlparse
 # COMMAND_TOKENIZER_FRAGMENT
 # NESTED_SHELL_BODIES_FRAGMENT
 
-FLAG_NAME = "__GITHUB_REPO_ADMIN_GUARD_FLAG__"
 MAX_DEPTH = 4
 MAX_PAYLOAD_FILE_BYTES = 256 * 1024
 
@@ -165,10 +163,6 @@ def emit(decision, reason=None):
 
 
 # FEATURE_FLAG_READER_FRAGMENT
-
-def is_guard_disabled():
-    return feature_flag_disabled(FLAG_NAME)
-
 
 def expand_file_substitutions(token, shell_vars, cwd, written_files):
     """Expand `$(cat file)` / `$(< file)` / `` `cat file` `` substitutions via read_local_file."""
@@ -1307,9 +1301,6 @@ def inspect_command(command, cwd, shell_vars=None, written_files=None, depth=0):
 
 
 def main():
-    if is_guard_disabled():
-        emit("approve")
-
     try:
         payload = json.load(sys.stdin)
     except Exception as error:
