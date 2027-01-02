@@ -1,9 +1,11 @@
-//! Fail-closed PreToolUse guard materialisation (shim + wrapper).
+//! Fail-closed PreToolUse guard materialisation.
 //!
-//! Codex treats a crashed, timed-out, or unlaunchable hook as approval. Every
-//! Boss-owned Codex guard therefore runs through [`wrapper_body`] so those
-//! cases become a block, the shim sha256 is verified on each call, and a
-//! trace is recorded.
+//! Codex treats a crashed, timed-out, or unlaunchable hook as approval.
+//! By default, [`materialize_fail_closed_guard`] runs the guard through the
+//! single-process chain runner ([`super::guard_runner`]) so those cases become
+//! a block and a trace record is written. The per-guard shim+wrapper helpers
+//! ([`prepare_fail_closed_home`], [`wrap_existing_guard`]) remain as the
+//! fallback when `codex_single_process_guard_chain` is disabled.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,23 +13,41 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
 
+use super::guard_runner::{self, ChainGuard};
 use super::guard_trace::{GUARD_TRACE_SHIM_FILENAME, GUARD_TRACE_SHIM_SCRIPT, guard_trace_path, wrapper_body};
 use super::{MaterializedGuard, write_executable};
 
-/// Materialise one PreToolUse guard through the fail-closed shim+wrapper
-/// chain workers use.
+/// Materialise one PreToolUse guard through the single-process fail-closed
+/// guard chain runner used by workers (and the Codex coordinator).
 ///
-/// Writes `$CODEX_HOME/guards/boss_guard_trace.py`, `00_{name}.py`, and
-/// `00_{name}.sh`. The returned `command_path` is the wrapper, which is
-/// what Codex must invoke.
+/// Writes `00_{name}.py`, `boss_guard_chain.json`, and `boss_guard_chain.sh`
+/// under `$CODEX_HOME/guards/`. The returned `command_path` is the wrapper,
+/// which is what Codex must invoke.
 pub fn materialize_fail_closed_guard(
     codex_home: &Path,
     name: &'static str,
     script: &str,
     matcher: &'static str,
 ) -> anyhow::Result<MaterializedGuard> {
-    let ctx = prepare_fail_closed_home(codex_home)?;
-    wrap_inline_guard(&ctx, 0, name, script, matcher, &[], None)
+    let guards_dir = codex_home.join("guards");
+    fs::create_dir_all(&guards_dir).with_context(|| format!("creating {}", guards_dir.display()))?;
+    let guard_name = format!("00_{name}");
+    let guard_path = guards_dir.join(format!("{guard_name}.py"));
+    write_executable(&guard_path, script)?;
+    let trace_path = guard_trace_path(codex_home);
+    let mut guard = guard_runner::materialize_guard_chain(
+        &guards_dir,
+        &trace_path,
+        &[ChainGuard {
+            name: guard_name,
+            path: guard_path,
+            matcher,
+            extra_env: Vec::new(),
+        }],
+        None,
+    )?;
+    guard.matcher = Some(matcher);
+    Ok(guard)
 }
 
 pub(super) struct FailClosedHome {
@@ -50,21 +70,6 @@ pub(super) fn prepare_fail_closed_home(codex_home: &Path) -> anyhow::Result<Fail
         shim_sha256,
         trace_path,
     })
-}
-
-fn wrap_inline_guard(
-    ctx: &FailClosedHome,
-    index: usize,
-    name: &str,
-    script: &str,
-    matcher: &'static str,
-    extra_env: &[(&str, String)],
-    timeout_sec: Option<u64>,
-) -> anyhow::Result<MaterializedGuard> {
-    let guard_name = format!("{index:02}_{name}");
-    let guard_path = ctx.guards_dir.join(format!("{guard_name}.py"));
-    write_executable(&guard_path, script)?;
-    wrap_existing_guard(ctx, &guard_name, &guard_path, matcher, extra_env, timeout_sec)
 }
 
 pub(super) fn wrap_existing_guard(

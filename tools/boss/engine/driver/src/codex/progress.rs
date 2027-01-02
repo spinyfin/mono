@@ -191,10 +191,10 @@ impl CodexRolloutProgressSession {
             ArmedChainStatus::Intact | ArmedChainStatus::Unknown => false,
         };
 
-        // Drain the trace either way. A broken chain is broken at its first bad
-        // entry, so a run that lost one wrapper of five still has four guards
-        // recording — and a `block` they issue while the chain is degraded is
-        // exactly what an operator needs to see.
+        // Drain the trace either way. Under the single-process chain wrapper,
+        // a broken wrapper loses every guard, but manifest or runner failures
+        // still append `guard_error` records. When the kill switch restores
+        // per-guard wrappers, remaining guards keep running and recording.
         let read = guard_trace::read_records_from(&guard_trace::guard_trace_path(&codex_home), self.guard_trace_line);
         self.guard_trace_line = read.next_line;
         if read.records.is_empty() && read.unparseable_lines == 0 {

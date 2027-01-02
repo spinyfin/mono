@@ -231,7 +231,7 @@ class OwnershipTests(unittest.TestCase):
             locked = Path(directory) / "locked"
             locked.mkdir(mode=0o500)
             try:
-                result = subprocess.run(["/bin/bash", "-c", "echo ran"], capture_output=True, text=True,
+                result = subprocess.run(["/bin/bash", "-c", "bash -c 'echo ran'"], capture_output=True, text=True,
                                         env={**os.environ, **hooks, "BOSS_RUN_ID": "run", "BOSS_PROCESS_ROOT": str(locked / "registry")})
             finally:
                 locked.chmod(0o700)

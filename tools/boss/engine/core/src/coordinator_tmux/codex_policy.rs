@@ -39,7 +39,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Guard name passed to [`materialize_fail_closed_guard`]. The wrapper
-/// Codex invokes is `$CODEX_HOME/guards/00_spawn_agent_fork_turns.sh`.
+/// Codex invokes is `$CODEX_HOME/guards/boss_guard_chain.sh`, which runs
+/// `00_spawn_agent_fork_turns.py` via the single-process chain runner.
 pub const SPAWN_AGENT_GUARD_NAME: &str = "spawn_agent_fork_turns";
 
 /// Matcher for the coordinator policy guard. `.*` so a namespaced
@@ -1632,7 +1633,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&workspace).unwrap();
 
-        let wrapper_path = home.join("guards").join("00_spawn_agent_fork_turns.sh");
+        let wrapper_path = home.join("guards").join("boss_guard_chain.sh");
         fs::create_dir_all(wrapper_path.parent().unwrap()).unwrap();
         fs::write(&wrapper_path, "placeholder\n").unwrap();
         let config_path = home.join("config.toml");
@@ -1659,7 +1660,7 @@ mod tests {
         assert_eq!(rules, render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly));
         assert!(home.join(HOOK_TRUST_ATTESTATION_FILENAME).is_file());
         assert!(wrapper_path.is_file());
-        assert!(home.join("guards").join("boss_guard_trace.py").is_file());
+        assert!(home.join("guards").join("boss_guard_chain.json").is_file());
     }
 
     #[test]

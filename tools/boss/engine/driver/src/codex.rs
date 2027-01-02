@@ -1569,6 +1569,42 @@ fn materialize_guards_for(
         });
     }
 
+    if planned.is_empty() {
+        bail!("CodexDriver refuses to arm zero PreToolUse guards (ToolUseInterception declared)");
+    }
+
+    let use_chain = config.feature_flags_path.as_deref().is_none_or(|path| {
+        boss_feature_flags::FeatureFlagsStore::new(path.to_path_buf())
+            .peek_enabled(boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG)
+    });
+
+    if !use_chain {
+        let ctx = fail_closed::prepare_fail_closed_home(codex_home)?;
+        let mut materialized = Vec::with_capacity(planned.len());
+        for (index, guard) in planned.into_iter().enumerate() {
+            let guard_name = format!("{index:02}_{}", guard.name);
+            let guard_path = match guard.source {
+                GuardSource::Inline(source) => {
+                    let script = guards_dir.join(format!("{guard_name}.py"));
+                    write_executable(&script, &source)?;
+                    script
+                }
+                GuardSource::Existing(path) => path,
+            };
+            let timeout_sec =
+                (guard.name == "checkleft_push_guard").then_some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS);
+            materialized.push(fail_closed::wrap_existing_guard(
+                &ctx,
+                &guard_name,
+                &guard_path,
+                guard.matcher,
+                &guard.extra_env,
+                timeout_sec,
+            )?);
+        }
+        return Ok(materialized);
+    }
+
     let mut chain_guards = Vec::new();
     let mut chain_timeout = None;
     for (index, guard) in planned.into_iter().enumerate() {
@@ -1591,9 +1627,6 @@ fn materialize_guards_for(
         });
     }
 
-    if chain_guards.is_empty() {
-        bail!("CodexDriver refuses to arm zero PreToolUse guards (ToolUseInterception declared)");
-    }
     Ok(vec![guard_runner::materialize_guard_chain(
         &guards_dir,
         &trace_path,

@@ -119,10 +119,9 @@ def install(source):
     # Registration failure must never stop the shell: an unregistered process
     # inside the workspace is still an occupant that keeps its lease.
     shell_stamp = (
-        'root="${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}"; '
         "{ [ -z \"${BOSS_RUN_ID:-}\" ] || printf 'BOSS_RUN_ID=%s\\n' \"$BOSS_RUN_ID\"; "
         "[ -z \"${BOSS_SPAWN_TOKEN:-}\" ] || printf 'BOSS_SPAWN_TOKEN=%s\\n' \"$BOSS_SPAWN_TOKEN\"; "
-        '} > "$root/$$.shell" 2>/dev/null || :; '
+        '} 2>/dev/null > "${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}/$$.shell" || :; '
     )
     register_line = (
         f'if [ -n "${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}" ]; then '

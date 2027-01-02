@@ -268,19 +268,35 @@ fn toml_declares_tool(text: &str, name: &str) -> bool {
 /// startup files prevents path_helper and user profiles from undoing the seal.
 /// The DEBUG trap repeats the PATH restore after a later snapshot `export PATH`.
 pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
+    write_shell_environment_with_options(bin_dir, true)
+}
+
+/// Like [`write_shell_environment`], controlled by whether nested shells
+/// suppress repeated Python registration and write a shell-only ownership stamp
+/// (`worker_shell_single_registration`).
+pub fn write_shell_environment_with_options(bin_dir: &Path, single_registration: bool) -> io::Result<PathBuf> {
     let dir = environment_dir(bin_dir);
     std::fs::create_dir_all(&dir)?;
-    let shell_stamp = r#"root="${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}"; { [ -z "${BOSS_RUN_ID:-}" ] || printf 'BOSS_RUN_ID=%s\n' "$BOSS_RUN_ID"; [ -z "${BOSS_SPAWN_TOKEN:-}" ] || printf 'BOSS_SPAWN_TOKEN=%s\n' "$BOSS_SPAWN_TOKEN"; } > "$root/$$.shell" 2>/dev/null || :; "#;
-    let registration = format!(
-        "if [ -n \"${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}\" ]; then \
-           if [ -z \"${{BOSS_WORKER_PROCESS_REGISTERED:-}}\" ]; then \
-             export BOSS_WORKER_PROCESS_REGISTERED=1; \
-             python3 -c {} --register \"$$\" || echo \"boss: worker process registration failed; continuing unregistered\" >&2; \
-           else {shell_stamp} fi; \
-         fi\n",
-        sh_quote(boss_worker_processes::SCRIPT),
-        shell_stamp = shell_stamp,
-    );
+    let registration = if single_registration {
+        let shell_stamp = r#"{ [ -z "${BOSS_RUN_ID:-}" ] || printf 'BOSS_RUN_ID=%s\n' "$BOSS_RUN_ID"; [ -z "${BOSS_SPAWN_TOKEN:-}" ] || printf 'BOSS_SPAWN_TOKEN=%s\n' "$BOSS_SPAWN_TOKEN"; } 2>/dev/null > "${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}/$$.shell" || :; "#;
+        format!(
+            "if [ -n \"${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}\" ]; then \
+               if [ -z \"${{BOSS_WORKER_PROCESS_REGISTERED:-}}\" ]; then \
+                 export BOSS_WORKER_PROCESS_REGISTERED=1; \
+                 python3 -c {} --register \"$$\" || echo \"boss: worker process registration failed; continuing unregistered\" >&2; \
+               else {shell_stamp} fi; \
+             fi\n",
+            sh_quote(boss_worker_processes::SCRIPT),
+            shell_stamp = shell_stamp,
+        )
+    } else {
+        format!(
+            "if [ -n \"${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}\" ]; then \
+               python3 -c {} --register \"$$\" || echo \"boss: worker process registration failed; continuing unregistered\" >&2; \
+             fi\n",
+            sh_quote(boss_worker_processes::SCRIPT),
+        )
+    };
     write_launcher(
         &dir,
         "bash-env",
@@ -586,7 +602,7 @@ mod tests {
             .env("BASH_ENV", env_dir.join("bash-env"))
             .env("BOSS_RUN_ID", "run-123")
             .env("BOSS_PROCESS_ROOT", readonly_parent.join("registry"))
-            .args(["-c", "true"])
+            .args(["-c", "bash -c true"])
             .output()
             .unwrap();
 
@@ -594,8 +610,59 @@ mod tests {
         assert!(result.status.success(), "{result:?}");
         assert!(
             result.stderr.is_empty(),
-            "expected no stderr on denied write, got: {}",
+            "expected no stderr on denied write (including nested shell stamp), got: {}",
             String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn nested_shell_stamp_does_not_overwrite_exported_root_variable() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("worker-bin");
+        let env_dir = write_shell_environment(&bin).unwrap();
+        let registry = root.path().join("registry");
+        std::fs::create_dir_all(&registry).unwrap();
+        let result = Command::new("/bin/bash")
+            .env("BASH_ENV", env_dir.join("bash-env"))
+            .env("BOSS_RUN_ID", "run-123")
+            .env("BOSS_PROCESS_ROOT", &registry)
+            .env("root", "/sentinel/user/root")
+            .args(["-c", "bash -c 'printf \"%s\" \"$root\"'"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), "/sentinel/user/root");
+    }
+
+    #[test]
+    fn disabling_single_registration_restores_per_shell_python_registration() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("worker-bin");
+        let env_dir = write_shell_environment_with_options(&bin, false).unwrap();
+        let fake_bin = root.path().join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let log = root.path().join("registrations.log");
+        write_launcher(
+            &fake_bin,
+            "python3",
+            "#!/bin/sh\nprintf 'registered\\n' >> \"$REGISTRATION_LOG\"\n",
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+        let result = Command::new("/bin/bash")
+            .env("BASH_ENV", env_dir.join("bash-env"))
+            .env("BOSS_RUN_ID", "run-123")
+            .env("REGISTRATION_LOG", &log)
+            .env("PATH", path)
+            .args(["-c", "bash -c 'bash -c true'"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let registrations = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            registrations.lines().count(),
+            3,
+            "with single registration disabled, every nested shell must register: {registrations:?}"
         );
     }
 
