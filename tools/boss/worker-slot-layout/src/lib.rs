@@ -130,16 +130,20 @@ const fn pool_eq(left: SlotPool, right: SlotPool) -> bool {
 /// `ordinal` is 0-based across that sequence, which is also a worker
 /// pool's slot-vector position. Appending a regular block therefore
 /// keeps overflow identities on overflow ordinals.
-pub const fn index_for_ordinal(pool: SlotPool, mut ordinal: usize) -> Option<u32> {
+pub const fn index_for_ordinal(pool: SlotPool, ordinal: usize) -> Option<u32> {
+    index_for_ordinal_in(BLOCKS, pool, ordinal)
+}
+
+const fn index_for_ordinal_in(blocks: &[SlotBlock], pool: SlotPool, mut ordinal: usize) -> Option<u32> {
     let mut pass = 0;
     while pass < 2 {
         let overflow = pass == 1;
         let mut i = 0;
-        while i < BLOCKS.len() {
-            if pool_eq(BLOCKS[i].pool, pool) && BLOCKS[i].overflow == overflow {
-                let len = BLOCKS[i].len as usize;
+        while i < blocks.len() {
+            if pool_eq(blocks[i].pool, pool) && blocks[i].overflow == overflow {
+                let len = blocks[i].len as usize;
                 if ordinal < len {
-                    return Some(BLOCKS[i].first_index + ordinal as u32);
+                    return Some(blocks[i].first_index + ordinal as u32);
                 }
                 ordinal -= len;
             }
@@ -152,17 +156,21 @@ pub const fn index_for_ordinal(pool: SlotPool, mut ordinal: usize) -> Option<u32
 
 /// Inverse of [`index_for_ordinal`]: the 0-based ordinal of `index` in `pool`.
 pub const fn ordinal_for_index(pool: SlotPool, index: u32) -> Option<usize> {
+    ordinal_for_index_in(BLOCKS, pool, index)
+}
+
+const fn ordinal_for_index_in(blocks: &[SlotBlock], pool: SlotPool, index: u32) -> Option<usize> {
     let mut ordinal = 0;
     let mut pass = 0;
     while pass < 2 {
         let overflow = pass == 1;
         let mut i = 0;
-        while i < BLOCKS.len() {
-            if pool_eq(BLOCKS[i].pool, pool) && BLOCKS[i].overflow == overflow {
-                if index >= BLOCKS[i].first_index && index <= BLOCKS[i].last_index() {
-                    return Some(ordinal + (index - BLOCKS[i].first_index) as usize);
+        while i < blocks.len() {
+            if pool_eq(blocks[i].pool, pool) && blocks[i].overflow == overflow {
+                if index >= blocks[i].first_index && index <= blocks[i].last_index() {
+                    return Some(ordinal + (index - blocks[i].first_index) as usize);
                 }
-                ordinal += BLOCKS[i].len as usize;
+                ordinal += blocks[i].len as usize;
             }
             i += 1;
         }

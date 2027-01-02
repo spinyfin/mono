@@ -58,3 +58,39 @@ fn ordinals_walk_regular_blocks_then_overflow() {
         }
     }
 }
+
+#[test]
+fn appended_regular_block_precedes_overflow_in_ordinal_order() {
+    const BLOCKS_WITH_APPEND: &[SlotBlock] = &[
+        SlotBlock::regular(SlotPool::Main, 1, 1, 2),
+        SlotBlock::regular(SlotPool::Review, 3, 1, 1),
+        SlotBlock {
+            pool: SlotPool::Main,
+            first_slot: 4,
+            first_index: 3,
+            len: 2,
+            overflow: true,
+        },
+        SlotBlock::regular(SlotPool::Main, 6, 5, 2),
+    ];
+
+    // The appended regular workers come before the persisted overflow
+    // identities even though their indexes and slots come after them.
+    for (ordinal, index) in [1, 2, 5, 6, 3, 4].into_iter().enumerate() {
+        assert_eq!(
+            index_for_ordinal_in(BLOCKS_WITH_APPEND, SlotPool::Main, ordinal),
+            Some(index)
+        );
+        assert_eq!(
+            ordinal_for_index_in(BLOCKS_WITH_APPEND, SlotPool::Main, index),
+            Some(ordinal)
+        );
+    }
+    assert_eq!(index_for_ordinal_in(BLOCKS_WITH_APPEND, SlotPool::Main, 6), None);
+    assert_eq!(ordinal_for_index_in(BLOCKS_WITH_APPEND, SlotPool::Main, 0), None);
+    assert_eq!(ordinal_for_index_in(BLOCKS_WITH_APPEND, SlotPool::Main, 7), None);
+    assert_eq!(index_for_ordinal_in(BLOCKS_WITH_APPEND, SlotPool::Review, 0), Some(1));
+    assert_eq!(ordinal_for_index_in(BLOCKS_WITH_APPEND, SlotPool::Review, 1), Some(0));
+    assert_eq!(index_for_ordinal_in(BLOCKS_WITH_APPEND, SlotPool::Review, 1), None);
+    assert_eq!(ordinal_for_index_in(BLOCKS_WITH_APPEND, SlotPool::Review, 2), None);
+}

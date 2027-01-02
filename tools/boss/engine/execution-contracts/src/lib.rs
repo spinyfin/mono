@@ -2068,7 +2068,6 @@ mod tests {
             }
         }
         assert_eq!(try_worker_id_for_slot(45).as_deref(), Some("worker-17"));
-        assert_eq!(slot_id_from_worker_id("worker-41"), None);
     }
 
     #[test]
@@ -2246,9 +2245,9 @@ mod tests {
         assert_eq!(select_spill_claim_index(&s, None, PAGE), None);
     }
 
-    /// A 32-slot pool: `bridge_busy` of page 0 and `rest_busy` slots of pages
-    /// 1..=3 occupied, each filled from the low index.
-    fn paged_32(bridge_busy: usize, rest_busy: usize) -> Vec<SlotView> {
+    /// A full-capacity pool: `bridge_busy` of page 0 and `rest_busy` slots
+    /// after page 0 occupied, each filled from the low index.
+    fn paged_full_capacity(bridge_busy: usize, rest_busy: usize) -> Vec<SlotView> {
         let flags: Vec<bool> = (0..MAX_WORKER_POOL_SIZE)
             .map(|i| {
                 if i < PAGE {
@@ -2265,29 +2264,42 @@ mod tests {
     fn spill_continues_onto_every_page_after_the_first() {
         // Lower Decks (page 1) is full; spill moves on to page 2, then page 3,
         // and Bridge Crew stays untouched throughout.
-        assert_eq!(select_spill_claim_index(&paged_32(0, 0), None, PAGE), Some(8));
-        assert_eq!(select_spill_claim_index(&paged_32(0, 8), None, PAGE), Some(16));
-        assert_eq!(select_spill_claim_index(&paged_32(8, 20), None, PAGE), Some(28));
-        assert_eq!(select_spill_claim_index(&paged_32(0, 24), None, PAGE), None);
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, 0), None, PAGE),
+            Some(8)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, 8), None, PAGE),
+            Some(16)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(8, 20), None, PAGE),
+            Some(28)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, MAX_WORKER_POOL_SIZE - PAGE), None, PAGE),
+            None
+        );
     }
 
     #[test]
     fn spill_affinity_can_pick_a_later_page_but_never_bridge_crew() {
-        let mut s = paged_32(0, 0);
+        let mut s = paged_full_capacity(0, 0);
         s[20].last_workspace_id = Some("ws-warm".to_owned());
         assert_eq!(select_spill_claim_index(&s, Some("ws-warm"), PAGE), Some(20));
-        let mut s = paged_32(0, 0);
+        let mut s = paged_full_capacity(0, 0);
         s[2].last_workspace_id = Some("ws-warm".to_owned());
         assert_eq!(select_spill_claim_index(&s, Some("ws-warm"), PAGE), Some(8));
     }
 
     #[tokio::test]
-    async fn a_full_32_slot_pool_claims_every_slot_in_order_then_refuses() {
+    async fn a_full_pool_claims_every_slot_in_order_then_refuses() {
         let pool = WorkerPool::new(MAX_WORKER_POOL_SIZE);
-        assert_eq!(pool.capacity().await, 32);
-        for n in 1..=MAX_WORKER_POOL_SIZE {
-            let claimed = pool.claim_worker(&format!("e-{n}"), None).await.unwrap();
-            assert_eq!(claimed, format!("worker-{n}"));
+        assert_eq!(pool.capacity().await, MAX_WORKER_POOL_SIZE);
+        for ordinal in 0..MAX_WORKER_POOL_SIZE {
+            let claimed = pool.claim_worker(&format!("e-{ordinal}"), None).await.unwrap();
+            let index = boss_protocol::worker_identity::main_index_for_ordinal(ordinal).unwrap();
+            assert_eq!(claimed, format!("worker-{index}"));
             assert!(slot_id_from_worker_id(&claimed).is_some());
         }
         assert!(pool.claim_worker("overflow", None).await.is_none());

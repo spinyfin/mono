@@ -112,7 +112,14 @@ async fn overflow_survivor_is_readopted_after_restart_without_reissuing_its_slot
 #[tokio::test]
 async fn overflow_readoption_restores_upper_boundary_and_rejects_invalid_identities() {
     let pool = WorkerPool::new(1);
-    for invalid in ["worker-41", "worker-200", "worker-033", "worker-0", "review-33"] {
+    let beyond_allocation = format!("worker-{}", MAX_WORKER_POOL_SIZE + MAX_WORKER_OVERFLOW + 1);
+    for invalid in [
+        beyond_allocation.as_str(),
+        "worker-200",
+        "worker-033",
+        "worker-0",
+        "review-33",
+    ] {
         assert!(!pool.reclaim_slot(invalid, "invalid").await, "{invalid}");
     }
     assert!(pool.reclaim_slot("worker-40", "last-overflow").await);
