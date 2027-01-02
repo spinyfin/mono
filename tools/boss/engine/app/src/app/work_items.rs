@@ -2197,9 +2197,8 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: rpc::RevealWorkI
         // coordinator chat panel so the panel inherits the engine's short-id
         // resolution rules. Admit the registered app session explicitly as
         // well as any caller matching `RpcTier::AppOrBoss`.
-        let authorized = coordinator_chat::is_app_session(&server_state, &session_id).await
-            || server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid);
-        if !authorized {
+        let from_app = coordinator_chat::is_app_session(&server_state, &session_id).await;
+        if !from_app && !server_state.authorize_rpc(RpcTier::AppOrBoss, peer_pid) {
             tracing::warn!(
                 peer_pid = ?peer_pid,
                 id = %id,
@@ -2221,7 +2220,11 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: rpc::RevealWorkI
         // app's own `EngineResponse` until the 8s timeout expires. Detach
         // the round-trip onto a background task so the read loop stays free
         // and the reply still lands on the original `request_id`.
-        boss_task_scope::spawn(async move {
+        //
+        // Every other caller is answered before the handler returns: the
+        // client API closes its reply sink at that point, so a detached
+        // reply would be lost.
+        let reveal = async move {
             match server_state.reveal_work_item(&id).await {
                 Ok(canonical_id) => {
                     tracing::info!(
@@ -2272,7 +2275,12 @@ pub(super) async fn handle_reveal_work_item(ctx: Dispatch, req: rpc::RevealWorkI
                     );
                 }
             }
-        });
+        };
+        if from_app {
+            boss_task_scope::spawn(reveal);
+        } else {
+            reveal.await;
+        }
     }
 }
 

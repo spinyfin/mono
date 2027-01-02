@@ -22,6 +22,7 @@ async fn control_commands_and_wait_exit_codes_match_on_both_transports() {
         (&["probe", "Data", "continue", "--urgent"], 0),
         (&["probe", "Data", "continue", "--no-interrupt"], 0),
         (&["probe", "Data", "fail"], 1),
+        (&["probe", "Data", "refuse"], 1),
         (&["work", "start", "task_control"], 0),
         (&["work", "cancel", "exec_control"], 0),
         (&["work", "clear-predecessor", "task_control"], 0),

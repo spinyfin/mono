@@ -930,10 +930,16 @@ message ProbeDeliveredResult {
   uint32 interrupt_attempts = 6;
   optional string detail = 7;
 }
+message ProbeRefusedResult {
+  string run_id = 1;
+  string reason = 2;
+}
+
 message ProbeRunResponse {
   oneof result {
     ProbeQueuedResult queued = 1;
     ProbeDeliveredResult delivered = 2;
+    ProbeRefusedResult refused = 3;
   }
 }
 

@@ -225,6 +225,7 @@ pub fn probe_run_reply_to_proto(event: FrontendEvent) -> Result<proto::ProbeRunR
             interrupt_attempts: interrupt_attempts.into(),
             detail,
         }),
+        FrontendEvent::ProbeRefused { run_id, reason } => Result::Refused(proto::ProbeRefusedResult { run_id, reason }),
         other => return Err(Box::new(other)),
     };
     Ok(proto::ProbeRunResponse { result: Some(result) })
@@ -249,6 +250,10 @@ pub fn probe_run_reply_from_proto(value: proto::ProbeRunResponse) -> Result<Fron
             interrupt: probe_interrupt_outcome_from_proto(v.interrupt)?,
             interrupt_attempts: control_u8(v.interrupt_attempts, "interrupt_attempts")?,
             detail: v.detail,
+        },
+        Result::Refused(v) => FrontendEvent::ProbeRefused {
+            run_id: v.run_id,
+            reason: v.reason,
         },
     })
 }

@@ -56,7 +56,12 @@ pub fn reply(request: &R) -> Option<E> {
             interrupt,
             text,
         } => {
-            if *interrupt {
+            if text == "refuse" {
+                E::ProbeRefused {
+                    run_id: run_id.clone(),
+                    reason: "run is not live".into(),
+                }
+            } else if *interrupt {
                 E::ProbeDelivered {
                     run_id: run_id.clone(),
                     probe_id: "probe-control".into(),
