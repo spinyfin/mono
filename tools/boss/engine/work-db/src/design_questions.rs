@@ -164,9 +164,16 @@ pub(crate) fn filter_settled_design_inputs(
         );
         let mut settled = false;
         for group_id in design_group_ids_for_input(tx, &input)? {
+            let terminal_manifest_group = input.source_proposal_id.is_none()
+                && tx.query_row(
+                    "SELECT state IN ('actioned', 'dismissed') FROM attention_groups WHERE id = ?1",
+                    [&group_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
             for member in crate::attentions::members_in_tx(tx, &group_id)? {
-                if member.answer_state == "open"
-                    || (member.answer_state == "withdrawn" && input.source_proposal_id.is_some())
+                if !terminal_manifest_group
+                    && (member.answer_state == "open"
+                        || (member.answer_state == "withdrawn" && input.source_proposal_id.is_some()))
                 {
                     continue;
                 }

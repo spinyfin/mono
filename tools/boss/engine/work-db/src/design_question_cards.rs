@@ -632,6 +632,30 @@ mod tests {
     }
 
     #[test]
+    fn dismissed_legacy_group_closes_card_and_cannot_be_reimported() {
+        let (_dir, db) = open_db();
+        let (design, execution) = fixture(&db);
+        let input = CreateAttentionInput::builder()
+            .kind("question")
+            .association_project_id(design.project_id.as_ref().unwrap())
+            .source_kind("design_doc")
+            .source_task_id(&design.id)
+            .source_doc_path("docs/designs/design.md")
+            .question_type("yes_no")
+            .prompt_text("Use a flag?")
+            .source_anchor("rollout")
+            .build();
+        let (group, _) = db.reconcile_attentions(vec![input.clone()]).unwrap().unwrap();
+        db.withdraw_dropped_design_questions(&design.id, &execution, None)
+            .unwrap();
+        assert!(card(&db, &design.id).is_some());
+        db.dismiss_attention(&group.id, Some("No longer needed".into()))
+            .unwrap();
+        assert!(card(&db, &design.id).is_none());
+        assert!(db.reconcile_attentions(vec![input]).unwrap().is_none());
+    }
+
+    #[test]
     fn absent_snapshot_preserves_card_and_removed_manifest_member_is_not_reimported() {
         let (_dir, db) = open_db();
         let (design, execution) = fixture(&db);
