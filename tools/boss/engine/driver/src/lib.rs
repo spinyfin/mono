@@ -36,6 +36,7 @@ mod home_paths;
 pub use credentials::DriverCredentialsUnavailable;
 pub use env_directive::{EnvDirective, render_env_directive};
 pub mod discovery;
+pub mod flags;
 pub mod git_store_guard;
 pub mod github_repo_admin_guard;
 pub mod hook_settings;
@@ -2034,6 +2035,12 @@ pub trait AgentDriver: Send + Sync {
     /// Interactive drivers that own a distinctive surface override this
     /// with their own markers.
     fn pane_monitor_spec(&self) -> Option<PaneMonitorSpec> {
+        None
+    }
+
+    /// Distinctive empty composer frame, independent of optional footer hints.
+    /// This is additional readiness evidence; every other admission gate remains.
+    fn launcher_composer_ready_marker(&self) -> Option<&'static str> {
         None
     }
 

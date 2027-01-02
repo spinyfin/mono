@@ -311,6 +311,13 @@ impl AgentDriver for AgyDriver {
             .then(|| crate::DriverCredentialsUnavailable::new("agy", "CLI requested sign-in"))
     }
 
+    fn launcher_composer_ready_marker(&self) -> Option<&'static str> {
+        // The 1.6.4 footer may omit or overwrite the shortcut hint. Require
+        // both composer borders and its empty input row, never the banner.
+        // TerminalTail trims trailing spaces; border width is immaterial.
+        Some("────\n>\n────")
+    }
+
     fn launcher_starting_markers(&self) -> Vec<String> {
         vec![
             "Welcome to Antigravity CLI!".into(),

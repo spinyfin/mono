@@ -11,6 +11,7 @@ pub mod coordinator;
 pub mod dispatch_inflight;
 pub mod dispatch_metrics;
 mod dispatch_spillover;
+pub mod flags;
 
 // Short aliases for the storage, metrics and host crates so coordinator
 // sources can refer to them as `crate::work`, `crate::metrics`, ...

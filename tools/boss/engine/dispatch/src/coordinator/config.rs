@@ -51,6 +51,7 @@ impl ExecutionCoordinator {
             Arc::new(LocalHostAdapterProvider::new(Arc::clone(&host_adapter)));
         Self {
             worker_run_lifetime: Arc::new(|| true),
+            pre_brief_launch_retry: Arc::new(|| true),
             work_db,
             worker_pool,
             automation_pool: WorkerPool::new_automation(MAX_AUTOMATION_POOL_SIZE),

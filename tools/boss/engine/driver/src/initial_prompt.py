@@ -201,6 +201,34 @@ def ready_for_prompt(view, raw, paste_enabled, markers, starting_markers):
             and not any(marker in visible for marker in starting_markers))
 
 
+def readiness_unmet(view, raw, paste_enabled, markers, starting_markers,
+                    now, ready_since=None, settings_watch=None, pre_gate=None):
+    """Name every admission condition, without putting the private brief in logs."""
+    unmet = []
+    if not raw:
+        unmet.append("terminal raw mode")
+    if not paste_enabled:
+        unmet.append("bracketed paste mode")
+    visible = view.tail()
+    if not any(marker in visible for marker in markers):
+        unmet.append("ready composer marker")
+    held = [marker.decode("utf-8", "replace") for marker in starting_markers if marker in visible]
+    if held:
+        unmet.append(f"startup screens still visible: {held!r}")
+    if settings_watch is not None and not settings_watch.ready:
+        if not settings_watch.initialized:
+            unmet.append("settings log initialization")
+        if settings_watch.pending:
+            unmet.append(f"settings log required evidence: {sorted(settings_watch.pending)!r}")
+        if settings_watch.initialized_at is None or now - settings_watch.initialized_at < SETTINGS_SETTLE:
+            unmet.append(f"settings log settle ({SETTINGS_SETTLE}s)")
+    if pre_gate is not None and not pre_gate.done:
+        unmet.append(f"pre-brief gate ({pre_gate.phase})")
+    if ready_since is None or now - ready_since < 0.2:
+        unmet.append("readiness stability (0.2s)")
+    return "; unmet readiness conditions: " + ", ".join(unmet)
+
+
 # How long the composer may take to show a pasted brief before Return is sent
 # without that evidence. Measured against Claude Code 2.1.322 with 47 KB briefs,
 # from the last paste byte written to the placeholder appearing: 6-22 ms for an
@@ -742,10 +770,10 @@ class PreBriefGateRunner:
             else:
                 self.ready_since = None
                 if now >= self.deadline:
-                    held = next((m for m in starting_markers if m in view.tail()), None)
                     raise TimeoutError(
                         f"driver did not become ready for pre-brief gate within {self.stage_timeout}s"
-                        + (f"; it was still showing {held.decode('utf-8', 'replace')!r}" if held else "")
+                        + readiness_unmet(view, raw, paste_enabled, markers, starting_markers,
+                                          now, self.ready_since, pre_gate=self)
                     )
             return b"", False
 
@@ -895,6 +923,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
     settings_watch = None if settings_check is None else SettingsLogWatcher(settings_check)
     delivered = False
     paste_started = False
+    user_input_before_brief = False
     submitting = False
     paste_enabled = False
     ready_since = None
@@ -960,11 +989,16 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 # Name the startup screen that held delivery back, so the failure
                 # says what the driver was showing instead of only that it was slow.
                 if stage == "ready" and settings_watch is not None and settings_watch.authentication in settings_watch.pending:
-                    raise DriverCredentialsUnavailable("agy", "CLI did not confirm authentication before startup deadline")
-                held = next((marker for marker in starting_markers if marker in view.tail()), None)
+                    raise DriverCredentialsUnavailable(
+                        "agy", "CLI did not confirm authentication before startup deadline"
+                        + readiness_unmet(view, not termios.tcgetattr(master)[3] & termios.ICANON,
+                                          paste_enabled, markers, starting_markers, now,
+                                          ready_since, settings_watch, pre_gate))
                 raise TimeoutError({
                     "ready": f"driver did not become ready for initial brief within {readiness_timeout}s"
-                             + (f"; it was still showing {held.decode('utf-8', 'replace')!r}" if held else ""),
+                             + readiness_unmet(view, not termios.tcgetattr(master)[3] & termios.ICANON,
+                                               paste_enabled, markers, starting_markers, now,
+                                               ready_since, settings_watch, pre_gate),
                     "paste": f"driver did not read the initial brief within {readiness_timeout}s",
                     "submit": f"driver did not read the submit key within {readiness_timeout}s",
                 }[stage])
@@ -1065,6 +1099,11 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                                 raise RuntimeError("pre-brief integrity gate has not completed; input refused")
                             raise RuntimeError("agy settings have not initialized; input refused")
                     else:
+                        # A person may have supplied instructions while the
+                        # automatic paste was still waiting. Missing hooks do
+                        # not prove those bytes were harmless or unsubmitted.
+                        if not paste_started and has_user_bytes(stdin_reply_buf + data):
+                            user_input_before_brief = True
                         if stdin_reply_buf:
                             pending += stdin_reply_buf
                             stdin_reply_buf = b""
@@ -1128,7 +1167,8 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
         # lines before cleanup, even when the CLI exits before creating a log.
         # Never capture a delivered brief or subsequent worker output here.
         if not delivered:
-            log("startup_failed", reason=str(error), output_tail=view.tail().decode("utf-8", "replace")[-4096:])
+            log("startup_failed", reason=str(error), brief_attempted=paste_started or user_input_before_brief,
+                output_tail=view.tail().decode("utf-8", "replace")[-4096:])
         raise
     finally:
         try:
@@ -1189,6 +1229,14 @@ def log_delivery(step, **fields):
     write_marker(DELIVERY_LOG, json.dumps(record).encode() + b"\n", os.O_APPEND)
 
 
+def readiness_markers(config):
+    markers = [s.encode() for s in config["agent_markers"]]
+    alternative = config.get("composer_ready_marker")
+    if alternative and not feature_flag_disabled(config["composer_ready_flag"]):
+        markers.append(alternative.encode())
+    return markers
+
+
 def main():
     # Attempt-scoped evidence for remote cleanup; absent means inconclusive.
     Path(__file__).with_name("worker.pid").write_text(str(os.getpid()))
@@ -1196,7 +1244,7 @@ def main():
     if not argv:
         raise ValueError("missing worker driver")
     config = json.loads(Path(__file__).with_name("initial-prompt.json").read_text())
-    markers = [s.encode() for s in config["agent_markers"]]
+    markers = readiness_markers(config)
     starting_markers = [s.encode() for s in config["starting_markers"]]
     landed_markers = [s.encode() for s in config.get("paste_landed_markers", [])]
     if not markers:

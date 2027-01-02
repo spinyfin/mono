@@ -2340,6 +2340,11 @@ mod dialog_credential_tests {
 
 fn with_launcher_diagnostics(result: Result<()>, home: &Path) -> Result<()> {
     result.map_err(|error| {
+        let error = if crate::driver::initial_prompt::brief_was_not_attempted(home) {
+            error.context(boss_execution_contracts::BriefNotAttempted)
+        } else {
+            error
+        };
         let error = match crate::driver::initial_prompt::startup_failure_diagnostics(home) {
             Some(detail) => error.context(detail),
             None => error,

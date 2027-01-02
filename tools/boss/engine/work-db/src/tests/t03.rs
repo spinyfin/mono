@@ -285,6 +285,77 @@ fn finish_execution_run_records_worker_failure_basis_and_parks_the_task() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn pre_brief_retry_rechecks_turn_evidence_and_manual_move_in_the_finish_transaction() {
+    for changed in ["accepted", "in_turn", "todo", "cancelled"] {
+        let (_dir, path) = disk_db_path("pre-brief-retry-race");
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
+        let product = create_test_product(&db);
+        let chore = create_test_chore(&db, product.id.clone(), "Launch recovery");
+        let execution = create_ready_chore_execution(&db, chore.id.clone());
+        let (_, run) = db
+            .start_execution_run(
+                &execution.id,
+                "worker-1",
+                "mono",
+                "lease-1",
+                "workspace",
+                "/tmp/workspace",
+            )
+            .unwrap();
+        match changed {
+            "accepted" => db.finish_prompt_confirmation(&execution.id).unwrap(),
+            "in_turn" => {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE work_runs SET semantic_turn_condition = 'in_turn' WHERE id = ?1",
+                        [&run.id],
+                    )
+                    .unwrap();
+            }
+            "todo" => {
+                db.update_work_item(
+                    &chore.id,
+                    WorkItemPatch {
+                        status: Some("todo".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            "cancelled" => {
+                db.cancel_running_execution(&execution.id).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let was_live = db.get_execution(&execution.id).unwrap().status.is_live();
+        let result = db.finish_execution_run_with_pre_brief_retry(
+            FinishExecutionRunInput::builder()
+                .execution_id(&execution.id)
+                .run_id(&run.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .increment_pre_start_failure_count(true)
+                .record_last_error(true)
+                .error_text("launcher failed before attempting brief")
+                .build(),
+            &[Duration::ZERO],
+        );
+        if was_live {
+            let (execution, _, _) = result.unwrap();
+            assert_eq!(execution.status, ExecutionStatus::Failed, "{changed}");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("is not live"), "{changed}");
+        }
+        assert_ne!(
+            db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Ready,
+            "{changed}"
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WorkerFailureParkCaller {
     FinishExecutionRun,

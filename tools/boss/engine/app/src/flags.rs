@@ -42,6 +42,8 @@ pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     boss_engine_merge_poller::FLAG_DECLARATION,
     boss_experiments::FLAG_DECLARATION,
     boss_work_db::flags::FLAG_DECLARATION,
+    boss_engine_driver::flags::FLAG_DECLARATION,
+    boss_engine_dispatch::flags::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
     boss_rpc_reporting::FLAG_DECLARATION,
     boss_ci_log_reader::flags::FLAG_DECLARATION,

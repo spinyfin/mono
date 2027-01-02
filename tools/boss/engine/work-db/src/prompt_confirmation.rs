@@ -48,9 +48,13 @@ impl WorkDb {
         let Some(run) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
             return Ok(false);
         };
-        Ok(conn.query_row(
-            "SELECT COALESCE(prompt_confirmed = 1, 0) OR COALESCE(semantic_turn_condition IN ('in_turn', 'ended'), 0) FROM work_runs WHERE id = ?1",
-            params![run], |row| row.get(0),
-        )?)
+        prompt_acceptance_recorded_on(&conn, &run)
     }
+}
+
+pub(crate) fn prompt_acceptance_recorded_on(conn: &Connection, run: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(prompt_confirmed = 1, 0) OR COALESCE(semantic_turn_condition IN ('in_turn', 'ended'), 0) FROM work_runs WHERE id = ?1",
+        params![run], |row| row.get(0),
+    )?)
 }

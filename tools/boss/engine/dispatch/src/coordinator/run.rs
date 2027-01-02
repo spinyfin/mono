@@ -909,7 +909,18 @@ impl ExecutionCoordinator {
                     resolved_at: None,
                 });
 
-                match self.work_db.finish_execution_run(
+                let retry_delays = if (self.pre_brief_launch_retry)()
+                    && released
+                    && !abort_unconfirmed
+                    && !blocking_dialog
+                    && !is_slot_busy
+                    && err.is::<boss_execution_contracts::BriefNotAttempted>()
+                {
+                    self.pre_start_retry_delays.as_slice()
+                } else {
+                    &[]
+                };
+                match self.work_db.finish_execution_run_with_pre_brief_retry(
                     FinishExecutionRunInput::builder()
                         .execution_id(&execution.id)
                         .run_id(&run.id)
@@ -923,13 +934,25 @@ impl ExecutionCoordinator {
                         )
                         .maybe_attention(attention)
                         .build(),
+                    retry_delays,
                 ) {
                     Ok((execution, _run, attention_item)) => {
-                        self.notify_review_guide_pre_start_failure(&execution);
+                        let retrying = execution.status == ExecutionStatus::Ready;
+                        if !retrying {
+                            self.notify_review_guide_pre_start_failure(&execution);
+                        }
+                        if retrying {
+                            let delay = retry_delays[(execution.pre_start_failure_count - 1) as usize];
+                            let coordinator = self.clone();
+                            boss_task_scope::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                coordinator.kick();
+                            });
+                        }
                         // Driver teardown ran before cube release unless the
                         // worker abort was unconfirmed. That path deliberately
                         // retains driver state and the lease for manual recovery.
-                        // The execution is now durably `failed` in the DB —
+                        // The run is now durably failed in the DB —
                         // safe to have `pool_claim_sweep` own reclaiming this
                         // slot instead of releasing it immediately (see the
                         // `hold_slot_busy` declaration above and the tail of
@@ -953,7 +976,8 @@ impl ExecutionCoordinator {
                             execution_kind = %execution.kind,
                             attention_item_id = attention_item_id.as_deref().unwrap_or(""),
                             attention_kind = PANE_SPAWN_FAILED_ATTENTION_KIND,
-                            "filed pane_spawn_failed attention item for the failed spawn",
+                            retrying,
+                            "recorded pane spawn failure",
                         );
                         let mut error_details = serde_json::json!({
                             "run_id": run.id,
@@ -964,6 +988,8 @@ impl ExecutionCoordinator {
                             "page": slot_id.and_then(worker_page_label),
                             "pre_start_failure_count": execution.pre_start_failure_count,
                             "transient_failure_count": execution.transient_failure_count,
+                            "will_retry": retrying,
+                            "dispatch_not_before": execution.dispatch_not_before,
                         });
                         // A `SlotBusy` spawn rejection means the engine and
                         // the app disagree about slot occupancy — the
@@ -1019,7 +1045,7 @@ impl ExecutionCoordinator {
                         // queue a fresh execution automatically, so the item
                         // stays in Doing and dispatches onto the next free
                         // slot exactly like a plain pool-exhaustion wait.
-                        if execution.kind != ExecutionKind::PrReview && !is_slot_busy && !blocking_dialog {
+                        if execution.kind != ExecutionKind::PrReview && !is_slot_busy && !blocking_dialog && !retrying {
                             match self.work_db.bounce_dispatch_failed_to_backlog_for_kind(
                                 &execution.work_item_id,
                                 "pane_spawn_failed",
@@ -1105,7 +1131,7 @@ impl ExecutionCoordinator {
                         // row at it, mirroring `EngineTriageDispatcher::fire`
                         // rather than waiting for the automation's next
                         // scheduled occurrence.
-                        if execution.kind == ExecutionKind::AutomationTriage {
+                        if execution.kind == ExecutionKind::AutomationTriage && !retrying {
                             if is_slot_busy && !abort_unconfirmed {
                                 match self.work_db.create_automation_triage_execution(
                                     &execution.work_item_id,
@@ -1522,6 +1548,10 @@ impl ExecutionCoordinator {
     /// Install a live kill-switch reader for detached worker run lifetimes.
     pub fn set_worker_run_lifetime(&mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) {
         self.worker_run_lifetime = enabled;
+    }
+
+    pub fn set_pre_brief_launch_retry(&mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.pre_brief_launch_retry = enabled;
     }
 
     async fn record_run_completion(

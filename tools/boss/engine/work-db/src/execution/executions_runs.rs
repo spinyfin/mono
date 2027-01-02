@@ -2273,6 +2273,18 @@ impl WorkDb {
         &self,
         input: FinishExecutionRunInput,
     ) -> Result<(WorkExecution, WorkRun, Option<WorkAttentionItem>)> {
+        self.finish_execution_run_with_pre_brief_retry(input, &[])
+    }
+
+    /// Finish a stopped launch, optionally retrying when the caller has positive
+    /// evidence that no brief paste was attempted. The run remains in history;
+    /// the same execution retains its bounded pre-start counter and backoff.
+    /// Caller must confirm teardown and lease release before allowing retries.
+    pub fn finish_execution_run_with_pre_brief_retry(
+        &self,
+        input: FinishExecutionRunInput,
+        retry_delays: &[Duration],
+    ) -> Result<(WorkExecution, WorkRun, Option<WorkAttentionItem>)> {
         let FinishExecutionRunInput {
             execution_id,
             run_id,
@@ -2286,7 +2298,7 @@ impl WorkDb {
             launch_failed,
             record_last_error,
             worker_failure_basis,
-            attention,
+            mut attention,
         } = input;
         // Re-borrow the owned fields as the &str/Option<&str> shapes the
         // transaction body was written against, so the SQL below is unchanged.
@@ -2334,7 +2346,32 @@ impl WorkDb {
         if run_status == "active" && !execution_status.is_live() {
             bail!("an active run requires a live execution");
         }
-        let execution_status = if run_status == "active" {
+        let retry_delay = if !retry_delays.is_empty()
+            && execution_status == ExecutionStatus::Failed
+            && run_status == "failed"
+            && increment_pre_start_failure_count
+            && worker_failure_basis.is_none()
+            && !crate::prompt_confirmation::prompt_acceptance_recorded_on(&tx, run_id)?
+            && tx
+                .query_row(
+                    "SELECT status = 'active' AND deleted_at IS NULL FROM tasks WHERE id = ?1",
+                    [&execution.work_item_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false)
+        {
+            usize::try_from(execution.pre_start_failure_count)
+                .ok()
+                .and_then(|count| retry_delays.get(count))
+                .copied()
+        } else {
+            None
+        };
+        let execution_status = if retry_delay.is_some() {
+            attention = None;
+            ExecutionStatus::Ready
+        } else if run_status == "active" {
             execution.status
         } else {
             execution_status
@@ -2353,6 +2390,21 @@ impl WorkDb {
         };
         let normalized_result_summary = normalize_optional_text(result_summary.map(str::to_owned));
         let normalized_error_text = normalize_optional_text(error_text.map(str::to_owned));
+        let normalized_error_text = if !retry_delays.is_empty()
+            && retry_delay.is_none()
+            && execution.pre_start_failure_count >= retry_delays.len() as i64
+        {
+            let reason = format!(
+                "Automatic launch retry limit reached after {} attempts",
+                execution.pre_start_failure_count + 1
+            );
+            if let Some(item) = &mut attention {
+                item.body_markdown.push_str(&format!("\n\n{reason}."));
+            }
+            Some(format!("{}; {reason}", normalized_error_text.unwrap_or_default()))
+        } else {
+            normalized_error_text
+        };
         let effective_execution_error = if execution_status == ExecutionStatus::Failed {
             Some(
                 normalized_error_text
@@ -2409,6 +2461,16 @@ impl WorkDb {
                 normalized_completion_source.as_deref(),
             ],
         )?;
+
+        if let Some(delay) = retry_delay {
+            let not_before = (boss_engine_utils::epoch_time::now_epoch_secs() as u64 + delay.as_secs()).to_string();
+            tx.execute(
+                "UPDATE work_executions SET started_at = NULL, dispatch_not_before = ?2,
+                 dispatch_not_before_source = 'failure_backoff', dispatch_wait_reason = NULL,
+                 dispatch_wait_since = NULL, dispatch_wait_blocker_id = NULL WHERE id = ?1",
+                params![execution_id, not_before],
+            )?;
+        }
 
         tx.execute(
             "UPDATE work_runs

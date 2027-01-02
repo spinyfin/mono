@@ -16,6 +16,7 @@ mod execution_bookmarks;
 mod execution_contracts;
 mod local_only_driver_placement;
 mod post_merge_review_dispatch;
+mod pre_brief_retry;
 mod pre_start_streak;
 mod progression_spawn;
 mod review_batch_dispatch;
