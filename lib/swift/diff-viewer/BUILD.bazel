@@ -1,0 +1,31 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:private"])
+
+# The viewer is a standalone component: an app plugs its own behaviour in
+# through the viewer's protocols, and nothing here may reach into an app.
+#
+# `genquery` evaluates against the real dependency graph at build time, so the
+# test below fails on the change that adds such a dependency.
+VIEWER_TARGETS = [
+    "//lib/swift/diff-viewer/Demo:demo_lib",
+    "//lib/swift/diff-viewer/Sources/DiffCommenting",
+    "//lib/swift/diff-viewer/Sources/DiffHighlighting",
+    "//lib/swift/diff-viewer/Sources/DiffModel",
+    "//lib/swift/diff-viewer/Sources/DiffViewer",
+]
+
+genquery(
+    name = "viewer_deps",
+    expression = "deps(set(%s))" % " ".join(VIEWER_TARGETS),
+    scope = VIEWER_TARGETS,
+)
+
+sh_test(
+    name = "no_boss_deps_test",
+    size = "small",
+    srcs = ["no_boss_deps_test.sh"],
+    args = ["$(rootpath :viewer_deps)"] + VIEWER_TARGETS,
+    data = [":viewer_deps"],
+    target_compatible_with = ["@platforms//os:macos"],
+)

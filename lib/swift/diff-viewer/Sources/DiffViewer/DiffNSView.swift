@@ -1,5 +1,7 @@
 import AppKit
+import DiffCommenting
 import DiffModel
+import SwiftUI
 
 /// A scrolling diff, unified or side by side. Markdown files wrap inside their
 /// column by default; other files do not wrap, and the gutter stays put while
@@ -81,6 +83,7 @@ public final class DiffNSView: NSView {
                 canvas.pickedRange = pickedRange
                 if !isCommittingPick {
                     canvas.pickAnchor = pickedRange?.first
+                    commentController?.pickChanged(focus: false)
                 }
             }
         }
@@ -125,6 +128,33 @@ public final class DiffNSView: NSView {
     /// a document or content change. The item is hidden, never moved to a
     /// nearby line.
     public var onInlineContentMissing: (([String]) -> Void)?
+
+    /// Turns on conversations on the diff's lines. The backend supplies the
+    /// actions a reader can take on picked lines and the conversations to
+    /// show, and receives what the reader writes. Nil, the default, adds
+    /// nothing to the view.
+    public var commenting: (any DiffCommentBackend)? {
+        didSet { if commenting !== oldValue { commentingBackendChanged() } }
+    }
+    /// Where unsent text is kept. Replace it to keep drafts across launches.
+    public var commentDrafts: any DiffCommentDraftStore = DiffCommentMemoryDrafts() {
+        didSet { commentController?.drafts = commentDrafts }
+    }
+    /// Replaces how the body of a message is drawn. The view still draws the
+    /// author, the time and the controls around it.
+    public var commentMessageContent: ((DiffCommentMessage, DiffConversation) -> AnyView)? {
+        didSet {
+            guard commentMessageContent != nil || oldValue != nil else { return }
+            commentController?.style.messageContent = commentMessageContent
+        }
+    }
+    /// Exists only while `commenting` is set.
+    package var commentController: DiffCommentController?
+    /// Set by a new document until commenting has looked its places up again.
+    var commentDocumentChanged = false
+    /// Files whose contents were asked for and could not be used, so the
+    /// lines outside their patch will not become readable.
+    var contextGaveUp: Set<Int> = []
 
     /// The file at the top of the view, or the last one `scroll(to:)` asked for
     /// until the view scrolls again.
@@ -254,7 +284,14 @@ public final class DiffNSView: NSView {
         canvas.onToggleContext = { [weak self] in self?.toggleExtraContext(file: $0) }
         canvas.onLineCursorChange = { [weak self] in self?.lineCursor = $0 }
         canvas.onPickRange = { [weak self] range in self?.commitPickedRange(range) }
-        canvas.onMarkClick = { [weak self] mark in self?.onMarkClick?(mark) }
+        canvas.onMarkClick = { [weak self] mark in
+            if DiffCommentID.owns(mark.id), let controller = self?.commentController {
+                controller.clicked(mark)
+            } else {
+                self?.onMarkClick?(mark)
+            }
+        }
+        canvas.onPickDragEnd = { [weak self] in self?.commentController?.focusComposer() }
         canvas.onMarkNavigate = { [weak self] forward in self?.showMark(forward: forward) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
@@ -440,6 +477,7 @@ public final class DiffNSView: NSView {
         canvas.resetAccessibility()
         cancelContents()
         canvas.syntax = nil
+        contextGaveUp.removeAll()
         cancelMoveDetection()
         guard let document else {
             model = nil
@@ -454,7 +492,7 @@ public final class DiffNSView: NSView {
         model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
                            collapsed: collapsed, wrapsLines: wrapsLines,
                            viewportWidth: viewport > 1 ? viewport : .greatestFiniteMagnitude,
-                           picksLines: linePickingEnabled, marks: marks,
+                           picksLines: picksLines, marks: allMarks,
                            inlineItems: inlineItems,
                            inlineHeights: previous?.inlineHeights ?? [:],
                            inlineNaturalWidths: previous?.inlineNaturalWidths ?? [:])
@@ -486,6 +524,7 @@ public final class DiffNSView: NSView {
             }
             scrollClip(toY: clamped(offset))
         }
+        commentDocumentChanged = commentController != nil
         scheduleInlineMissingReport()
         needsLayout = true
     }
@@ -528,6 +567,7 @@ public final class DiffNSView: NSView {
         appearance = theme.appearanceName.flatMap(NSAppearance.init(named:))
         canvas.theme = theme
         stickyHeader.theme = theme
+        commentController?.style.theme = theme
         if let old = model, old.metrics.font.pointSize != theme.fontSize {
             canvas.cache.removeAll()
             model = old.rebuilt(metrics: DiffMetrics(fontSize: theme.fontSize), mode: old.mode)
@@ -843,14 +883,14 @@ public final class DiffNSView: NSView {
         canvas.resetAccessibility()
     }
 
-    private func rebuildDecorations() {
+    func rebuildDecorations() {
         guard let old = model else { return }
         let clip = scrollView.contentView.bounds
         let top = old.position(atOffset: clip.minY + canvas.coveredHeight)
         let inset = top.map { old.offset(of: $0) - clip.minY }
         let covered = canvas.coveredHeight
         let rebuilt = old.rebuilt(metrics: old.metrics, mode: old.mode,
-                                  picksLines: linePickingEnabled, marks: marks)
+                                  picksLines: picksLines, marks: allMarks)
         model = rebuilt
         canvas.cache.removeAll()
         canvas.resetAccessibility()
@@ -866,6 +906,7 @@ public final class DiffNSView: NSView {
         isCommittingPick = true
         pickedRange = range
         isCommittingPick = false
+        commentController?.pickChanged(focus: false)
         onPickedRangeChange?(range)
         onPickedLinesChange?(range.flatMap { pickedLines(for: $0) })
     }

@@ -1,3 +1,4 @@
+import DiffCommenting
 import DiffModel
 import SwiftUI
 
@@ -37,6 +38,9 @@ public struct DiffView: NSViewRepresentable {
     private let onMarkClick: ((DiffLineMark) -> Void)?
     private let inlineContent: [DiffInlineContent]
     private let onInlineContentMissing: (([String]) -> Void)?
+    private let commenting: (any DiffCommentBackend)?
+    private let commentDrafts: (any DiffCommentDraftStore)?
+    private let commentMessage: ((DiffCommentMessage, DiffConversation) -> AnyView)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again. Source text is coloured by
@@ -50,7 +54,10 @@ public struct DiffView: NSViewRepresentable {
     /// does with them, as on `DiffNSView`, a turn of the main actor later.
     /// `inlineContent` places host views below addressed lines;
     /// `onInlineContentMissing` reports the identifiers whose line is gone
-    /// after a document change.
+    /// after a document change. `commenting` turns on conversations on the
+    /// diff's lines, as on `DiffNSView`: lines can then be picked without a
+    /// `pickedRange` binding. `commentDrafts` replaces where unsent text is
+    /// kept, and `commentMessage` how the body of a message is drawn.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
@@ -66,7 +73,10 @@ public struct DiffView: NSViewRepresentable {
                 marks: [DiffLineMark] = [],
                 onMarkClick: ((DiffLineMark) -> Void)? = nil,
                 inlineContent: [DiffInlineContent] = [],
-                onInlineContentMissing: (([String]) -> Void)? = nil) {
+                onInlineContentMissing: (([String]) -> Void)? = nil,
+                commenting: (any DiffCommentBackend)? = nil,
+                commentDrafts: (any DiffCommentDraftStore)? = nil,
+                commentMessage: ((DiffCommentMessage, DiffConversation) -> AnyView)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
@@ -86,6 +96,9 @@ public struct DiffView: NSViewRepresentable {
         self.onMarkClick = onMarkClick
         self.inlineContent = inlineContent
         self.onInlineContentMissing = onInlineContentMissing
+        self.commenting = commenting
+        self.commentDrafts = commentDrafts
+        self.commentMessage = commentMessage
     }
 
     @MainActor
@@ -177,9 +190,16 @@ public struct DiffView: NSViewRepresentable {
             if view.pickedRange != pickedRange.wrappedValue {
                 view.pickedRange = pickedRange.wrappedValue
             }
-        } else if view.pickedRange != nil {
+        } else if commenting == nil, view.pickedRange != nil {
+            // With commenting on and no binding, the pick belongs to the
+            // view: an update must not close the box being written in.
             view.pickedRange = nil
         }
+        if let commentDrafts, commentDrafts !== view.commentDrafts { view.commentDrafts = commentDrafts }
+        if commentMessage != nil || view.commentMessageContent != nil {
+            view.commentMessageContent = commentMessage
+        }
+        if commenting !== view.commenting { view.commenting = commenting }
         if view.marks != marks { view.marks = marks }
         view.inlineContent = inlineContent
         view.document = document

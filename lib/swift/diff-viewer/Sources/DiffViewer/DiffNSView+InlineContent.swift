@@ -11,9 +11,10 @@ private final class InlineKeyEventBox: @unchecked Sendable {
 
 extension DiffNSView {
     func updateInlineContent() {
-        let items = inlineContent.map(\.item)
+        let content = allInlineContent
+        let items = content.map(\.item)
         updateInlineEscapeMonitor()
-        canvas.setInlineContent(inlineContent)
+        canvas.setInlineContent(content)
         if items != inlineItems {
             inlineItems = items
             if model != nil {
@@ -25,7 +26,7 @@ extension DiffNSView {
     }
 
     private func updateInlineEscapeMonitor() {
-        guard !inlineContent.isEmpty else {
+        guard !inlineContent.isEmpty || commentController != nil else {
             if let inlineEscapeMonitor {
                 NSEvent.removeMonitor(inlineEscapeMonitor)
                 self.inlineEscapeMonitor = nil
@@ -68,10 +69,21 @@ extension DiffNSView {
     }
 
     private func reportMissingInlineContent() {
+        if commentDocumentChanged {
+            commentDocumentChanged = false
+            commentController?.documentChanged()
+        }
         guard let model else { return }
         let supplied = Set(model.inlineItems.map(\.id))
-        let missing = supplied.subtracting(model.validInlineIDs)
+        var missing = supplied.subtracting(model.validInlineIDs)
             .subtracting(model.unknownInlineIDs)
+        if let commentController {
+            // Commenting's own items are its to place; the host hears only
+            // about the content it supplied.
+            let owned = missing.filter(DiffCommentID.owns)
+            missing.subtract(owned)
+            commentController.layoutSettled(missing: owned)
+        }
         guard missing != reportedInlineMissing else { return }
         let appeared = missing.subtracting(reportedInlineMissing)
         reportedInlineMissing = missing

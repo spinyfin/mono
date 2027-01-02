@@ -13,8 +13,14 @@ public struct DiffInlineContent: Identifiable {
     public let address: DiffLineAddress
     /// The range the content belongs to, when it has one.
     public let range: DiffLineRange?
+    /// True when the content follows the file rather than a numbered line.
+    let followsFile: Bool
 
     let source: DiffInlineContentSource
+    /// Set when the content reads everything it shows from the object this
+    /// names. A hosted view built for the same object is then left alone,
+    /// so supplying the content again costs nothing and moves no focus.
+    var rootToken: ObjectIdentifier?
 
     /// Content shown below `address`, or below the last line of `range`.
     public init<Content: View>(id: String, address: DiffLineAddress,
@@ -22,6 +28,7 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = address
         self.range = nil
+        self.followsFile = false
         self.source = .swiftUI { AnyView(content()) }
     }
 
@@ -30,6 +37,18 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = range.last
         self.range = range
+        self.followsFile = false
+        self.source = .swiftUI { AnyView(content()) }
+    }
+
+    /// Content shown below the last drawable row of `file`, or below its
+    /// notice when it has no source lines.
+    public init<Content: View>(id: String, afterFile file: DiffFileID,
+                               @ViewBuilder content: @escaping @MainActor () -> Content) {
+        self.id = id
+        self.address = DiffLineAddress(file: file, side: .new, lineNumber: 0)
+        self.range = nil
+        self.followsFile = true
         self.source = .swiftUI { AnyView(content()) }
     }
 
@@ -39,6 +58,7 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = address
         self.range = nil
+        self.followsFile = false
         self.source = .appKit(appKitView)
     }
 
@@ -46,11 +66,21 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = range.last
         self.range = range
+        self.followsFile = false
+        self.source = .appKit(appKitView)
+    }
+
+    public init(id: String, afterFile file: DiffFileID, appKitView: NSView) {
+        self.id = id
+        self.address = DiffLineAddress(file: file, side: .new, lineNumber: 0)
+        self.range = nil
+        self.followsFile = true
         self.source = .appKit(appKitView)
     }
 
     var item: DiffInlineItem {
-        range.map { DiffInlineItem(id: id, range: $0) } ?? DiffInlineItem(id: id, address: address)
+        if followsFile { return DiffInlineItem(id: id, afterFile: address.file) }
+        return range.map { DiffInlineItem(id: id, range: $0) } ?? DiffInlineItem(id: id, address: address)
     }
 }
 
@@ -115,6 +145,7 @@ package final class DiffInlineContentHostView: NSView {
     private var hosting: DiffInlineHostingView?
     private var widthModel: DiffInlineRootModel?
     private var swiftUIMaker: (@MainActor () -> AnyView)?
+    private var rootToken: ObjectIdentifier?
     private var naturalWidth: CGFloat = 0
     private var naturalWidthDirty = true
     private var isMeasuring = false
@@ -139,6 +170,7 @@ package final class DiffInlineContentHostView: NSView {
         if case let .swiftUI(make) = descriptor.source {
             self.swiftUIMaker = make
         }
+        self.rootToken = descriptor.rootToken
         super.init(frame: .zero)
         clipsToBounds = true
         addSubview(contentView)
@@ -178,12 +210,15 @@ package final class DiffInlineContentHostView: NSView {
         switch descriptor.source {
         case let .swiftUI(make):
             guard let hosting, let widthModel else { return }
+            if let token = descriptor.rootToken, token == rootToken { return }
+            rootToken = descriptor.rootToken
             swiftUIMaker = make
             let focus = captureFocus()
             hosting.rootView = DiffInlineRoot(model: widthModel, content: make())
             restoreFocus(focus)
         case let .appKit(view):
             guard view !== contentView else { break }
+            rootToken = nil
             contentView.removeFromSuperview()
             NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification,
                                                       object: contentView)
@@ -272,8 +307,9 @@ package final class DiffInlineContentHostView: NSView {
               responder === self || responder.isDescendant(of: self) else { return nil }
         let control = (responder as? NSTextField)
             ?? ((responder as? NSTextView)?.delegate as? NSView)
+            ?? responder
         let controls = focusableControls()
-        let index = control.flatMap { controls.firstIndex(of: $0) }
+        let index = controls.firstIndex(of: control)
         let range = (responder as? NSTextView)?.selectedRange
             ?? (control as? NSTextField)?.currentEditor()?.selectedRange
         return FocusSnapshot(controlIndex: index, selectedRange: range)

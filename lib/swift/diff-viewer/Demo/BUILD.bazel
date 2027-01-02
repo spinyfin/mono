@@ -23,7 +23,10 @@ swift_library(
         "-strict-concurrency=complete",
     ],
     module_name = "DiffViewerDemo",
+    # For the check that the viewer and its demo depend on no app.
+    visibility = ["//lib/swift/diff-viewer:__pkg__"],
     deps = [
+        "//lib/swift/diff-viewer/Sources/DiffCommenting",
         "//lib/swift/diff-viewer/Sources/DiffHighlighting",
         "//lib/swift/diff-viewer/Sources/DiffModel",
         "//lib/swift/diff-viewer/Sources/DiffViewer",

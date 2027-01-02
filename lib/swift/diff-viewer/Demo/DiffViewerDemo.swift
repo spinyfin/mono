@@ -62,7 +62,9 @@ struct DiffViewerDemo {
 
     @MainActor
     private static func capture(_ options: DemoOptions) throws {
-        let (document, contents) = try DemoContents.open(options)
+        let example = options.comments.map { DemoCommentExample($0) }
+        let (document, contents): (DiffDocument, DemoContents?) =
+            try example == nil ? DemoContents.open(options) : (DemoCommentExample.document, nil)
 
         func file(_ path: String) throws -> DiffFileID {
             guard let file = document.files.first(where: { $0.id.newPath == path || $0.id.oldPath == path }) else {
@@ -119,6 +121,11 @@ struct DiffViewerDemo {
         view.scrollView.hasHorizontalScroller = false
         view.document = document
         view.layoutSubtreeIfNeeded()
+        if let example {
+            view.commentDrafts = example.drafts
+            view.commenting = example.backend
+            if let pick = example.pick { view.pickedRange = pick }
+        }
         if let hover = options.hover {
             let file = try file(hover.path)
             view.canvas.showAddButton(at: DiffLineAddress(file: file, side: hover.side,
@@ -138,6 +145,26 @@ struct DiffViewerDemo {
             } while !view.isSettled
         }
         try drawAndSettle()
+        if let example {
+            // What the backend publishes, and how a send ends, arrive on
+            // later turns of the main actor.
+            func wait(until done: () -> Bool) throws {
+                let deadline = Date(timeIntervalSinceNow: 30)
+                while !done() {
+                    guard Date() < deadline else { throw DemoError(message: "timed out preparing the comments") }
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                }
+                try drawAndSettle()
+            }
+            let expected = example.backend.count
+            try wait { view.commentController?.conversations.count == expected }
+            if example.sends, let composer = view.commentController?.activeComposer {
+                composer.submit()
+                try wait { composer.isSubmitting || composer.error != nil }
+                if example.backend.behaviour == .failing { try wait { composer.error != nil } }
+            }
+            try drawAndSettle()
+        }
         if let expand = options.expand {
             view.expandEveryGap(expand)
             try drawAndSettle()

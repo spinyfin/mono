@@ -31,6 +31,10 @@ public struct DiffTheme: Sendable, Equatable {
     public var selectionBackground: NSColor
     public var pickedBackground: NSColor
     public var pickedGutter: NSColor
+    /// Conversations on lines: the selected action, links and the accent tone.
+    public var commentAccent: NSColor
+    /// The caution tone of a conversation's state.
+    public var commentCaution: NSColor
     /// Source text colours. A kind without one is drawn in `text`.
     public var syntax: [SyntaxColor: NSColor]
     /// Point size of the monospaced code font.
@@ -74,6 +78,8 @@ public struct DiffTheme: Sendable, Equatable {
             selectionBackground: color(0xB3D7FF, 0x3A5F8A),
             pickedBackground: color(0xDDF4FF, 0x12304A),
             pickedGutter: color(0xB6E3FF, 0x1B466C),
+            commentAccent: color(0x0969DA, 0x58A6FF),
+            commentCaution: color(0x9A6700, 0xD29922),
             syntax: [
                 .comment: color(0x59636E, 0x9198A1),
                 .keyword: color(0xCF222E, 0xFF7B72),

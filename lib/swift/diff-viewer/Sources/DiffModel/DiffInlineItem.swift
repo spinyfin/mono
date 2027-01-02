@@ -11,16 +11,30 @@ public struct DiffInlineItem: Identifiable, Hashable, Sendable {
     /// Set when the content belongs to a range. Placement uses `address`, its
     /// last line; the range is kept for the host's own bookkeeping.
     public let range: DiffLineRange?
+    /// True when the content follows the file's last drawable row (the notice
+    /// when the file has no source lines) instead of a numbered line.
+    public let followsFile: Bool
 
     public init(id: String, address: DiffLineAddress) {
         self.id = id
         self.address = address
         self.range = nil
+        self.followsFile = false
     }
 
     public init(id: String, range: DiffLineRange) {
         self.id = id
         self.address = range.last
         self.range = range
+        self.followsFile = false
+    }
+
+    /// Content shown below the last drawable row of `file`, or below its
+    /// notice when it has no source lines.
+    public init(id: String, afterFile file: DiffFileID) {
+        self.id = id
+        self.address = DiffLineAddress(file: file, side: .new, lineNumber: 0)
+        self.range = nil
+        self.followsFile = true
     }
 }
