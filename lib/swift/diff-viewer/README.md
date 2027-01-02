@@ -258,7 +258,7 @@ In AppKit, assign `DiffNSView.commenting`. Commenting turns line picking on by i
 
 Editing, deleting and resolving are optional. `operations(for:message:)` returns the `DiffCommentOperations` (`.edit`, `.delete`, `.resolve`) the backend supports for a message, or for the conversation when `message` is `nil`, so a host can allow editing only the reader's own messages. Controls for operations not returned are not shown. The default returns none, and the default `edit`, `delete` and `setResolved` throw `DiffCommentError.unsupported`.
 
-**Drafts.** Unsent text is saved on every change through a `DiffCommentDraftStore` (`drafts()`, `save(_:)`, `removeDraft(for:)`), keyed by what it is for: a place, a reply to a conversation, or an edit of a message. The default, `DiffCommentMemoryDrafts`, lasts as long as the view. Pass `commentDrafts:` to `DiffView`, or set `DiffNSView.commentDrafts`, to keep them across launches. Picking somewhere else leaves a ✎ mark on the lines with a draft; picking them again brings the text back. A draft whose lines are no longer in the document is listed with that file's missing conversations, with its text, so it can still be sent or discarded. A draft is removed when it is sent or cancelled.
+**Drafts.** Unsent text is saved on every change through a `DiffCommentDraftStore` (`drafts()`, `save(_:)`, `removeDraft(for:)`), keyed by what it is for: a place, a reply to a conversation, or an edit of a message. The default, `DiffCommentMemoryDrafts`, lasts as long as the view. Pass `commentDrafts:` to `DiffView`, or set `DiffNSView.commentDrafts`, to keep them across launches. Picking somewhere else leaves a ✎ mark on the lines with a draft; picking them again brings the text back. A draft whose lines are no longer in the document is listed with that file's missing conversations, with its original lines and its text, so it can still be sent or discarded; once listed, its box stays while emptied, until it is cancelled or sent. A draft is removed when it is sent or cancelled.
 
 **Missing places.** A conversation is shown under the last line of its place when those lines are in the diff with the same text. When they are not, it goes in a list at the end of that file, with its original lines, and can still be read and replied to. The viewer never guesses a new place. A host that knows where the lines went publishes the conversation again with a new `place`.
 
@@ -270,15 +270,15 @@ A place outside the hunks is compared with the file's contents. Until a `DiffCon
 
 The keys add:
 
-| Keys     | Action                                                                                |
-| -------- | ------------------------------------------------------------------------------------- |
-| `c`      | Write on the picked lines, picking the current line if nothing is picked              |
-| `t`, `T` | Go to the next or previous conversation, including missing ones, wrapping at the ends |
-| `o`      | Collapse or reopen the current conversation                                           |
-| `r`      | Reply to the current conversation                                                     |
-| ⌘Return  | In a writing box, send                                                                |
-| ⌘1 … ⌘9  | In a writing box, choose that action                                                  |
-| Escape   | In a writing box, return to the diff; again, clear the pick (the draft is kept)       |
+| Keys     | Action                                                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `c`      | Write on the picked lines, picking the current line if nothing is picked                                                                                           |
+| `t`, `T` | Go to the next or previous conversation, including missing ones, wrapping at the ends. With no current one and none on screen, go onwards from the scroll position |
+| `o`      | Collapse or reopen the current conversation                                                                                                                        |
+| `r`      | Reply to the current conversation                                                                                                                                  |
+| ⌘Return  | In a writing box, send                                                                                                                                             |
+| ⌘1 … ⌘9  | In a writing box, choose that action                                                                                                                               |
+| Escape   | In a writing box, return to the diff; again, clear the pick (the draft is kept)                                                                                    |
 
 VoiceOver reads a conversation's mark after its line ("Conversation, 2 messages", then the state), a writing box as "Write on" and its lines, each line of an edited copy as unchanged, removed or added, and a send that failed as "Not sent" with the error.
 

@@ -99,6 +99,13 @@ extension DiffNSView {
         return DiffCommentPlace(range: range, text: lines.joined(separator: "\n"))
     }
 
+    /// The document offset of a row of `file`, or of the file's header when
+    /// the row is not shown, as in a collapsed file.
+    func commentOffset(inFile file: DiffFileID, row: (DiffLayout) -> DiffRowPosition?) -> CGFloat? {
+        guard let model, let index = model.document.files.firstIndex(where: { $0.id == file }) else { return nil }
+        return model.offset(of: row(model) ?? DiffRowPosition(file: index, row: 0))
+    }
+
     /// Scrolls to hosted commenting content, expanding its file if needed.
     func showCommentContent(_ id: String) {
         guard let current = model else { return }

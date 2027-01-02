@@ -1075,6 +1075,76 @@ final class DiffCommentingViewTests: XCTestCase {
         XCTAssertEqual(controller.currentConversation, "here")
     }
 
+    func testKeysStepFromTheScrollPositionWhenNoConversationIsOnScreen() async throws {
+        let added = (1...300).map { "+line \($0)" }.joined(separator: "\n")
+        let long = DiffDocument(patch: Data("""
+        diff --git a/f.swift b/f.swift
+        --- a/f.swift
+        +++ b/f.swift
+        @@ -0,0 +1,300 @@
+        \(added)
+        """.utf8))
+        for (key, expected) in [("t", ["below", "belowToo", "above"]), ("T", ["above", "belowToo", "below"])] {
+            let backend = FakeCommentBackend()
+            backend.publish([
+                conversation("above", place(5, "line 5"), backend),
+                conversation("below", place(290, "line 290"), backend),
+                conversation("belowToo", place(290, "line 290"), backend),
+            ])
+            let view = try await makeView(long, backend: backend)
+            view.scroll(to: DiffLineAddress(file: file, side: .new, lineNumber: 150))
+            try await settle(view)
+            let controller = try controller(view)
+            XCTAssertNil(controller.currentConversation)
+            for id in expected {
+                try press(view, key)
+                XCTAssertEqual(controller.currentConversation, id, "after \(key)")
+            }
+        }
+    }
+
+    func testAnEmptiedDraftStaysInTheMissingListUntilCancelled() async throws {
+        let backend = FakeCommentBackend()
+        let store = DiffCommentMemoryDrafts()
+        store.save(DiffCommentDraft(target: .place(place(2, "an older line")), action: "note",
+                                    message: "About this"))
+        let view = try await makeView(backend: backend, drafts: store)
+        let controller = try controller(view)
+        try await wait(view, for: "the missing draft") { controller.missing[self.file] != nil }
+        let composer = try XCTUnwrap(controller.missing[file]?.drafts.first)
+
+        composer.message = ""
+        XCTAssertEqual(store.drafts(), [])
+        backend.publish([conversation("c1", place(4, "4"), backend)])
+        try await wait(view, for: "the publish") { controller.models["c1"] != nil }
+        XCTAssertTrue(controller.missing[file]?.drafts.first === composer)
+
+        composer.message = "Retyped"
+        XCTAssertEqual(store.drafts().map(\.message), ["Retyped"])
+        composer.cancel()
+        try await settle(view)
+        XCTAssertNil(controller.missing[file])
+    }
+
+    /// The original lines are measured through the list's height: SwiftUI
+    /// builds no accessibility tree for a test to read.
+    func testAMissingDraftForAMessageOnlyActionShowsItsOriginalLines() async throws {
+        let short = try await missingListHeight(originalText: "gone")
+        let long = try await missingListHeight(originalText: "gone\ngone\ngone\ngone\ngone\ngone")
+        XCTAssertGreaterThan(long, short + 40)
+    }
+
+    private func missingListHeight(originalText: String) async throws -> CGFloat {
+        let store = DiffCommentMemoryDrafts()
+        store.save(DiffCommentDraft(target: .place(place(2, originalText)), action: "note",
+                                    message: "About this"))
+        let view = try await makeView(backend: FakeCommentBackend(), drafts: store)
+        let controller = try controller(view)
+        try await wait(view, for: "the missing draft") { controller.missing[self.file] != nil }
+        XCTAssertEqual(controller.missing[file]?.drafts.first?.collectsEditedLines, false)
+        return try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.missing(file))).frame.height
+    }
+
     func testTheCollapseControlDoesNotSayReopen() {
         XCTAssertEqual(DiffCommentText.collapseControl(true), "Expand conversation")
         XCTAssertEqual(DiffCommentText.collapseControl(false), "Collapse conversation")

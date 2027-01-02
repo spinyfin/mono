@@ -145,6 +145,23 @@ struct DiffCommentEditView: View {
     }
 }
 
+/// The text a place was written against, for lines no longer in the diff.
+struct DiffCommentOriginalLines: View {
+    let text: String
+    let theme: DiffTheme
+
+    var body: some View {
+        Text(text.isEmpty ? " " : text)
+            .font(theme.code)
+            .foregroundStyle(theme.color(\.text))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(theme.color(\.headerBackground), in: RoundedRectangle(cornerRadius: 4))
+            .accessibilityLabel("Original lines: \(text)")
+    }
+}
+
 /// A message's Markdown: inline styles and links in prose, and fenced code
 /// blocks in the code font.
 struct DiffCommentMarkdown: View {
@@ -432,16 +449,9 @@ struct DiffConversationCard: View {
                 .foregroundStyle(theme.color(\.secondaryText))
                 .padding(.horizontal, 10)
                 .padding(.top, 4)
-            Text(conversation.place.text.isEmpty ? " " : conversation.place.text)
-                .font(theme.code)
-                .foregroundStyle(theme.color(\.text))
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(theme.color(\.headerBackground), in: RoundedRectangle(cornerRadius: 4))
+            DiffCommentOriginalLines(text: conversation.place.text, theme: theme)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
-                .accessibilityLabel("Original lines: \(conversation.place.text)")
         }
     }
 
@@ -586,6 +596,12 @@ struct DiffMissingCommentsList: View {
                     .padding(.top, count > 0 ? 4 : 8)
                     .padding(.bottom, 2)
                 ForEach(model.drafts, id: \.target) { composer in
+                    if let place = composer.place {
+                        DiffCommentOriginalLines(text: place.text, theme: theme)
+                            .frame(maxWidth: 760)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 4)
+                    }
                     DiffCommentComposerBox(composer: composer, style: style)
                 }
             }

@@ -254,6 +254,23 @@ package final class DiffCommentController {
             items.append(item)
         }
 
+        // A box already in a missing list stays until it is cancelled or
+        // sent: emptying it removes its stored draft, but not what is being
+        // typed into.
+        for file in view.document?.files.map(\.id) ?? [] {
+            guard let listed = missing[file]?.drafts else { continue }
+            let current = missingDraftsByFile[file] ?? []
+            let kept = listed.filter { composer in
+                if current.contains(where: { $0 === composer }) { return true }
+                guard composers[composer.target] === composer, composer !== activeComposer,
+                      let place = composer.place else { return false }
+                return DiffCommentPlacement.resolve(place, line: { view.commentLine(at: $0) }) == .missing
+            }
+            guard !kept.isEmpty else { continue }
+            if missingByFile[file] == nil, missingDraftsByFile[file] == nil { missingOrder.append(file) }
+            missingDraftsByFile[file] = kept + current.filter { composer in !kept.contains { $0 === composer } }
+        }
+
         var missingModels: [DiffFileID: DiffMissingCommentsModel] = [:]
         for file in missingOrder {
             let conversations = missingByFile[file] ?? []
@@ -606,7 +623,8 @@ package final class DiffCommentController {
 
     // MARK: Moving between conversations
 
-    /// Scrolls to the next or previous conversation from where the view is.
+    /// Scrolls to the next or previous conversation: from the current one,
+    /// else to the one on screen, else onwards from the scroll position.
     func showConversation(forward: Bool) {
         let ordered = orderedConversationIDs()
         guard !ordered.isEmpty else { return }
@@ -619,7 +637,22 @@ package final class DiffCommentController {
             revealConversation(id)
             return
         }
-        revealConversation(forward ? ordered[0] : ordered[ordered.count - 1])
+        let top = view?.scrollView.contentView.bounds.minY ?? 0
+        let isBelow = { (id: String) in (self.offset(ofConversation: id) ?? 0) >= top }
+        let onwards = forward ? ordered.first(where: isBelow) : ordered.last { !isBelow($0) }
+        revealConversation(onwards ?? (forward ? ordered[0] : ordered[ordered.count - 1]))
+    }
+
+    /// How far down the document a conversation is shown.
+    private func offset(ofConversation id: String) -> CGFloat? {
+        guard let view, let model = models[id] else { return nil }
+        let range = model.conversation.place.range
+        guard model.isPlaced else {
+            return view.commentOffset(inFile: range.file) {
+                $0.inlinePosition(of: DiffCommentID.missing(range.file))
+            }
+        }
+        return view.commentOffset(inFile: range.file) { $0.position(of: range.last) }
     }
 
     /// Scrolls to the conversation after or before `id`, in reading order.
