@@ -67,6 +67,14 @@ private struct BossMarkdownViewportActiveKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+/// True for top-level coordinator prose/tables/code blocks whose horizontal
+/// container width matches the transcript column (`documentWidth - 24`),
+/// allowing `AvailableWidthReader` to seed its initial pass without a second
+/// full table/code measurement pass. Cleared inside indented containers.
+private struct BossMarkdownUsesCoordinatorColumnWidthKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var markdownCompactHeadings: Bool {
         get { self[MarkdownCompactHeadingsKey.self] }
@@ -106,6 +114,11 @@ extension EnvironmentValues {
     var bossMarkdownViewportActive: Bool {
         get { self[BossMarkdownViewportActiveKey.self] }
         set { self[BossMarkdownViewportActiveKey.self] = newValue }
+    }
+
+    var bossMarkdownUsesCoordinatorColumnWidth: Bool {
+        get { self[BossMarkdownUsesCoordinatorColumnWidthKey.self] }
+        set { self[BossMarkdownUsesCoordinatorColumnWidthKey.self] = newValue }
     }
 }
 
@@ -559,8 +572,10 @@ struct BossListItemStyle: StructuredText.ListItemStyle {
                     .textual.padding(.trailing, .fontScaled(0.5))
                 configuration.block(droppingFirst: task.dropCount)
                     .environment(\.markdownTaskDone, task.checked)
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             } else {
                 configuration.block
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             }
         }
     }
@@ -653,43 +668,12 @@ struct BossCodeBlockStyle: StructuredText.CodeBlockStyle {
     }
 }
 
-/// Off-screen code-block container that proposes unbounded horizontal width to
-/// `configuration.label` (matching `Overflow`'s `ScrollView(.horizontal)`),
-/// reserves identical vertical padding (`18` bottom on horizontal overflow,
-/// `12` otherwise), and avoids instantiating an AppKit `NSScrollView`,
-/// `NSHostingView`, or `.onGeometryChange` observer while off screen.
-private struct CompactOffscreenCodeLayout: Layout {
-    let gutter: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let subview = subviews.first else { return .zero }
-        let labelSize = subview.sizeThatFits(.unspecified)
-        let availableWidth = proposal.width
-        let hasOverflow = availableWidth.map { labelSize.width + 24 > $0 + 1 } ?? false
-        let bottomPadding: CGFloat = hasOverflow ? 18 : 12
-        return CGSize(
-            width: availableWidth ?? (labelSize.width + 24 + gutter),
-            height: 12 + labelSize.height + bottomPadding
-        )
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let subview = subviews.first else { return }
-        subview.place(
-            at: CGPoint(x: bounds.minX + 12, y: bounds.minY + 12),
-            anchor: .topLeading,
-            proposal: .unspecified
-        )
-    }
-}
-
 private struct BossCompactCodeBlockView: View {
     let configuration: StructuredText.CodeBlockStyle.Configuration
     @Environment(\.codeBlockCopyEnabled) private var copyEnabled
     @Environment(\.codeBlockRawText) private var rawText
     @Environment(\.codeBlockFencedSources) private var fencedSources
     @Environment(\.codeBlockCopyPasteboardBox) private var copyPasteboardBox
-    @Environment(\.bossMarkdownViewportActive) private var viewportActive
 
     @State private var copied = false
     @State private var contentWidth: CGFloat = 0
@@ -722,48 +706,36 @@ private struct BossCompactCodeBlockView: View {
 
     var body: some View {
         let gutter = showsCopyButton ? Self.copyButtonGutter : 0
-        Group {
-            if viewportActive {
-                ZStack(alignment: .topTrailing) {
-                    AvailableWidthReader { availableWidth in
-                        let hasHorizontalOverflow = availableWidth.map { contentWidth - gutter > $0 + 1 } ?? false
-                        Overflow { state in
-                            let viewportWidth = state.containerWidth ?? availableWidth
-                            configuration.label
-                                .textual.lineSpacing(.fontScaled(0.225))
-                                .textual.fontScale(0.85)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .monospaced()
-                                .padding(.top, 12)
-                                .padding(.bottom, hasHorizontalOverflow ? 18 : 12)
-                                .padding(.leading, 12)
-                                .padding(.trailing, 12 + gutter)
-                                .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
-                                    contentWidth = width
-                                }
-                                .frame(minWidth: viewportWidth, alignment: .leading)
-                        }
-                        .scrollIndicators(.visible, axes: .horizontal)
-                        .overlay(alignment: .trailing) {
-                            if hasHorizontalOverflow {
-                                horizontalOverflowIndicator
-                            }
-                        }
-                    }
-                    if showsCopyButton {
-                        CoordinatorChatCopyCodeButton(copied: copied, action: performCopy)
-                            .fixedSize()
-                            .padding(6)
-                    }
-                }
-            } else {
-                CompactOffscreenCodeLayout(gutter: gutter) {
+        ZStack(alignment: .topTrailing) {
+            AvailableWidthReader { availableWidth in
+                let hasHorizontalOverflow = availableWidth.map { contentWidth - gutter > $0 + 1 } ?? false
+                Overflow { state in
+                    let viewportWidth = state.containerWidth ?? availableWidth
                     configuration.label
                         .textual.lineSpacing(.fontScaled(0.225))
                         .textual.fontScale(0.85)
                         .fixedSize(horizontal: false, vertical: true)
                         .monospaced()
+                        .padding(.top, 12)
+                        .padding(.bottom, hasHorizontalOverflow ? 18 : 12)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 12 + gutter)
+                        .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
+                            contentWidth = width
+                        }
+                        .frame(minWidth: viewportWidth, alignment: .leading)
                 }
+                .scrollIndicators(.visible, axes: .horizontal)
+                .overlay(alignment: .trailing) {
+                    if hasHorizontalOverflow {
+                        horizontalOverflowIndicator
+                    }
+                }
+            }
+            if showsCopyButton {
+                CoordinatorChatCopyCodeButton(copied: copied, action: performCopy)
+                    .fixedSize()
+                    .padding(6)
             }
         }
         .background(
@@ -930,6 +902,7 @@ struct BossBlockQuoteStyle: StructuredText.BlockQuoteStyle {
                 configuration.label
                     .foregroundStyle(.secondary)
                     .textual.padding(.horizontal, .fontScaled(1))
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             }
         }
     }
@@ -941,56 +914,23 @@ extension StructuredText.BlockQuoteStyle where Self == BossBlockQuoteStyle {
 
 // MARK: - Table
 
-/// Off-screen table container that proposes the exact column width directly to
-/// the table (matching `ProposeWidthLayout(width: viewportWidth)`) without
-/// mounting an AppKit `NSScrollView` / `NSHostingView` while off screen.
-private struct CompactOffscreenTableLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let subview = subviews.first else { return .zero }
-        let tableSize = subview.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(
-            width: max(proposal.width ?? tableSize.width, 0),
-            height: tableSize.height
-        )
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let subview = subviews.first else { return }
-        let tableSize = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-        let xOffset = tableSize.width < bounds.width ? bounds.minX + (bounds.width - tableSize.width) / 2 : bounds.minX
-        subview.place(
-            at: CGPoint(x: xOffset, y: bounds.minY),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: bounds.width, height: nil)
-        )
-    }
-}
-
 private struct BossTableContainer<TableContent: View>: View {
-    @Environment(\.bossMarkdownViewportActive) private var viewportActive
     let editorial: Bool
     @ViewBuilder let tableContent: () -> TableContent
 
     var body: some View {
-        if editorial || viewportActive {
-            AvailableWidthReader { availableWidth in
-                Overflow { state in
-                    // `Overflow`'s own container width is authoritative when the
-                    // scroll view has reported geometry; `availableWidth` covers
-                    // the first layout pass and offscreen hosts, where
-                    // `.onScrollGeometryChange` never fires.
-                    let viewportWidth = state.containerWidth ?? availableWidth
-                    ProposeWidthLayout(width: viewportWidth) {
-                        tableContent()
-                    }
-                    .frame(minWidth: viewportWidth, alignment: .center)
+        AvailableWidthReader { availableWidth in
+            Overflow { state in
+                // `Overflow`'s own container width is authoritative when the
+                // scroll view has reported geometry; `availableWidth` covers
+                // the first layout pass and offscreen hosts, where
+                // `.onScrollGeometryChange` never fires.
+                let viewportWidth = state.containerWidth ?? availableWidth
+                ProposeWidthLayout(width: viewportWidth) {
+                    tableContent()
                 }
+                .frame(minWidth: viewportWidth, alignment: .center)
             }
-        } else {
-            CompactOffscreenTableLayout {
-                tableContent()
-            }
-            .clipped()
         }
     }
 }
@@ -1145,19 +1085,36 @@ extension StructuredText.TableCellStyle where Self == BossTableCellStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
 }
 
+private final class AvailableWidthSeedTracker {
+    var lastRenderedWidth: CGFloat?
+}
+
 /// Measures the parent's proposal before entering the horizontal scroll view.
 /// Both flexible bounds are explicit so an intrinsically wide table cannot
 /// enlarge the measured viewport and feed that width back into table layout.
 private struct AvailableWidthReader<Content: View>: View {
+    @Environment(\.bossMarkdownUsesCoordinatorColumnWidth) private var usesCoordinatorColumnWidth
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @State private var availableWidth: CGFloat?
+    @State private var seedTracker = AvailableWidthSeedTracker()
     @ViewBuilder let content: (CGFloat?) -> Content
 
     var body: some View {
-        content(availableWidth)
+        let seededWidth = usesCoordinatorColumnWidth ? tailFollowControl?.coordinatorColumnWidth : nil
+        let effectiveWidth = availableWidth ?? seededWidth
+        let _ = (seedTracker.lastRenderedWidth = effectiveWidth)
+        content(effectiveWidth)
             .frame(minWidth: 0, maxWidth: .infinity)
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
-                guard width > 0, availableWidth != width else { return }
-                availableWidth = width
+                guard width > 0 else { return }
+                if let current = availableWidth {
+                    guard abs(current - width) > 0.01 else { return }
+                    availableWidth = width
+                } else if let rendered = seedTracker.lastRenderedWidth, abs(rendered - width) <= 0.01 {
+                    return
+                } else {
+                    availableWidth = width
+                }
             }
     }
 }

@@ -22,21 +22,87 @@ struct CoordinatorChatPanel: View, @MainActor Equatable {
     }
 
     var body: some View {
-        CoordinatorChatPanelContent(model: model)
-            .environment(\.coordinatorChatTailFollowControl, CoordinatorChatTailFollowControl(state: model.followState))
-            .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
-            .environment(\.openURL, OpenURLAction { [weak model] url in
-                if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
-                    model?.requestRevealWorkItem(workItemID)
-                    return .handled
-                }
-                return .systemAction
-            })
-            .bossMarkdown()
+        VStack(spacing: 0) {
+            CoordinatorChatPanelContent(model: model)
+            CoordinatorChatInputChrome(model: model)
+        }
+        // Escape stops the turn from anywhere inside the panel; the composer
+        // handles it itself while it has focus.
+        .onKeyPress(.escape) {
+            model.requestStop() ? .handled : .ignored
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .environment(\.coordinatorChatAgentStatusClock, model.viewSlices.chrome.usesAgentStatusClock)
+        .environment(\.coordinatorChatTailFollowControl, model.tailFollowControl)
+        .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
+        .environment(\.openURL, model.openURLAction)
+        .bossMarkdown()
     }
 }
 
-private struct CoordinatorChatPanelContent: View {
+/// Status row and composer. Hosted in its own `NSHostingView` inside
+/// `HostedCoordinatorChatPanel` so typing does not mark the conversation
+/// transcript layout graph dirty.
+struct CoordinatorChatInputChrome: View {
+    let model: CoordinatorChatModel
+    var onHeightChanged: ((CGFloat) -> Void)? = nil
+
+    var body: some View {
+        let chrome = model.viewSlices.chrome
+        let stack = VStack(spacing: 0) {
+            if chrome.offFilterPendingPermissionEntryID != nil {
+                offFilterPermissionBanner
+            }
+            Divider()
+            CoordinatorChatStatusRow(model: model)
+            CoordinatorChatComposer(model: model)
+        }
+        if let onHeightChanged {
+            VStack(spacing: 0) {
+                stack
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { height in
+                        if height.isFinite, height > 1 {
+                            onHeightChanged(height)
+                        }
+                    }
+                Spacer(minLength: 0)
+            }
+        } else {
+            stack
+        }
+    }
+
+    private var offFilterPermissionBanner: some View {
+        Button {
+            model.showOffFilterPermission()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Waiting for permission outside this thread")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("Show in full chat")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("coordinator-chat-off-filter-permission")
+    }
+}
+
+struct CoordinatorChatPanelContent: View {
     let model: CoordinatorChatModel
 
     private var follow: CoordinatorChatFollowState { model.followState }
@@ -91,22 +157,8 @@ private struct CoordinatorChatPanelContent: View {
                 CoordinatorChatConversationView(model: model)
                     .equatable()
             }
-
-            if chrome.offFilterPendingPermissionEntryID != nil {
-                offFilterPermissionBanner
-            }
-
-            Divider()
-            CoordinatorChatStatusRow(model: model)
-            CoordinatorChatComposer(model: model)
-        }
-        // Escape stops the turn from anywhere inside the panel; the composer
-        // handles it itself while it has focus.
-        .onKeyPress(.escape) {
-            model.requestStop() ? .handled : .ignored
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
         .environment(\.coordinatorChatAgentStatusClock, chrome.usesAgentStatusClock)
     }
 
@@ -161,33 +213,6 @@ private struct CoordinatorChatPanelContent: View {
         .padding(.vertical, 6)
         .background(Color.accentColor.opacity(0.08))
         .accessibilityIdentifier("coordinator-chat-thread-filter-banner")
-    }
-
-    private var offFilterPermissionBanner: some View {
-        Button {
-            model.showOffFilterPermission()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Waiting for permission outside this thread")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("Show in full chat")
-                        .font(.caption2)
-                        .foregroundStyle(Color.accentColor)
-                }
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.16))
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("coordinator-chat-off-filter-permission")
     }
 
     // MARK: - Inline Reveal Error Banner
@@ -506,6 +531,7 @@ private struct CoordinatorChatTranscriptSegmentsView: View {
             case let .mounted(entry):
                 CoordinatorChatTimelineRowView(
                     row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
+                    allowsOffscreenFreeze: true,
                     onAnswerPermission: actions.onAnswerPermission,
                     onSelectThread: actions.onSelectThread,
                     onShowInFullChat: actions.onShowInFullChat,

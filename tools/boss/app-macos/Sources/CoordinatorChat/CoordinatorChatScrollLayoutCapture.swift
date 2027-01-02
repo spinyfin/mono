@@ -29,6 +29,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Marker, context: Context) {
+        context.coordinator.isUpdatingNSView = true
+        defer { context.coordinator.isUpdatingNSView = false }
         context.coordinator.canJumpToEntry = canJumpToEntry
         context.coordinator.tailTargetID = tailTargetID
         context.coordinator.notePendingEntryJump(pendingEntryJump)
@@ -56,6 +58,21 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
     }
 
+    final class PreDrawTriggerView: NSView {
+        var onWillDraw: (() -> Void)?
+
+        override var isOpaque: Bool { false }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewWillDraw() {
+            super.viewWillDraw()
+            onWillDraw?()
+        }
+
+        override func draw(_ dirtyRect: NSRect) {}
+    }
+
     @MainActor
     final class Coordinator {
         private struct Layout: Equatable {
@@ -67,19 +84,27 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private let follow: CoordinatorChatFollowState
         private weak var scroll: NSScrollView?
         private weak var document: NSView?
+        private weak var preDrawHost: (any CoordinatorChatPreDrawHost)?
+        private var preDrawView: PreDrawTriggerView?
+        var isUpdatingNSView = false
         private var observers: [NSObjectProtocol] = []
         private var committed: Layout?
         private var scheduled = false
+        private var visibilityRefreshScheduled = false
         private var bottomVisibilityScheduled = false
         private var documentFrameChangedSinceCommit = false
         private var viewportFrameChangedSinceCommit = false
         private var needsSettledScrollReconcile = false
+        private var needsPinnedFollowReconcile = false
         private var isNotifyingHostedFrameChange = false
         private var isLiveScrolling = false
         private var lastHistoryPrependVersion: UInt64 = 0
         private var lastContentVersion: UInt64 = 0
         private var lastKnownGeometry: CoordinatorChatScrollGeometry?
         private var lastObservedWindowSize: CGSize?
+        private var lastObservedDocumentSize: CGSize?
+        private var lastObservedViewportWidth: CGFloat?
+        private var lastObservedHostWidth: CGFloat?
         private var anchorDistanceFromBottom: CGFloat?
         private var lastCompensatedDocHeight: CGFloat?
         private var keepPinnedAtBottomDuringPrepend = false
@@ -140,7 +165,20 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func deferScrollReconcileUntilSettled() {
             needsSettledScrollReconcile = true
+            preDrawView?.needsDisplay = true
             scheduleIfChanged()
+        }
+
+        private func scheduleVisibilityRefreshIfNeeded() {
+            guard !visibilityRefreshScheduled else { return }
+            visibilityRefreshScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.visibilityRefreshScheduled = false
+                if !self.isInLayoutPass {
+                    self.refreshViewportRowVisibility()
+                }
+            }
         }
 
         private func cancelRemountAnchorSettle() {
@@ -287,6 +325,10 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 self?.beginCollapseRestore(entryID: entryID, saved: saved)
             }
             follow.prepareNativeDrawing = { [weak self] in self?.prepareForDrawing() }
+            follow.isInViewOrLayoutPass = { [weak self] in
+                guard let self else { return false }
+                return self.isUpdatingNSView || self.isInLayoutPass
+            }
             follow.reconcileSettledFollow = { [weak self] in
                 self?.reconcileSettledPinnedFollowFromCatchUp() ?? false
             }
@@ -296,6 +338,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     self.deferScrollReconcileUntilSettled()
                     return
                 }
+                self.scheduleVisibilityRefreshIfNeeded()
                 self.finishExplicitEntryJumpIfMeasured()
                 if self.pendingCollapseRestore?.entryID == rowID { self.applyPendingCollapseRestoreIfNeeded() }
                 guard self.readingAnchor?.rowID == rowID else { return }
@@ -328,15 +371,31 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 self.applyUnpinnedReadingAnchorIfNeeded()
             }
             follow.userScrollDidEnd = { [weak self] in
-                guard let self, !self.follow.isFollowing, let geometry = self.currentGeometry else { return }
+                guard let self else { return }
+                self.scheduleVisibilityRefreshIfNeeded()
+                guard !self.follow.isFollowing, let geometry = self.currentGeometry else { return }
                 self.cancelRemountAnchorSettle()
                 self.cancelExplicitEntryJump()
                 self.pendingDetachedUnpinnedOffsetY = nil
                 self.captureReadingAnchor(from: geometry)
             }
             follow.tailRowDidRealize = { [weak self] rowID in
-                guard let self, rowID == self.tailTargetID, self.follow.shouldFollowLayout else { return }
+                guard let self, self.follow.shouldFollowLayout else { return }
+                let matchesPending = rowID == self.follow.pendingTailRealizationID
+                guard matchesPending || rowID == self.tailTargetID else { return }
+                self.needsPinnedFollowReconcile = true
                 self.follow.layoutChanged?()
+                self.deferScrollReconcileUntilSettled()
+            }
+            follow.onFollowCatchUpScroll = { [weak self] in
+                guard let self else { return }
+                self.needsPinnedFollowReconcile = true
+                self.deferScrollReconcileUntilSettled()
+            }
+            follow.onPinToBottomRequested = { [weak self] in
+                guard let self else { return }
+                self.needsPinnedFollowReconcile = true
+                self.deferScrollReconcileUntilSettled()
             }
             follow.onScrollCaptureStateChanged = { [weak self] contentVersion, prependVersion, tailTargetID, pendingJump, isSeeking in
                 guard let self else { return }
@@ -347,6 +406,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 self.noteContentVersion(contentVersion)
                 self.noteHistoryPrependVersion(prependVersion)
                 if contentChanged, self.follow.shouldFollowLayout {
+                    self.needsPinnedFollowReconcile = true
                     self.deferScrollReconcileUntilSettled()
                 }
             }
@@ -356,6 +416,9 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             guard version != lastContentVersion else { return }
             lastContentVersion = version
             follow.trace("layoutCapture contentVersion=\(version)")
+            if follow.shouldFollowLayout {
+                needsPinnedFollowReconcile = true
+            }
             // A live tail append grows the document below the viewport; stop
             // compensating for an earlier top prepend so it cannot shift down.
             clearPrependAnchor()
@@ -425,12 +488,29 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func clearPendingCollapseRestore() {
+            let hadPending = pendingCollapseRestore != nil
             pendingCollapseRestore = nil
+            if hadPending {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pendingCollapseRestore == nil else { return }
+                    self.follow.isCollapseRestoreActive = false
+                    self.follow.flushPendingFreezeEntryIDs()
+                }
+            } else {
+                follow.isCollapseRestoreActive = false
+            }
         }
 
         private func beginCollapseRestore(entryID: String, saved: CoordinatorChatPreExpandPosition) {
             clearPendingCollapseRestore()
+            follow.isCollapseRestoreActive = true
+            // Clear any readingAnchor (and its temporary readingRange bottom
+            // inset) captured while scrolled deep inside the expanded body so
+            // maxOffset reflects the real collapsed document height.
+            readingAnchor = nil
+            follow.savedReadingAnchor = nil
             pendingCollapseRestore = (entryID, saved, document?.frame.height ?? 0, frameForReadingAnchor(entryID)?.height)
+            deferScrollReconcileUntilSettled()
         }
 
         private func applyPendingCollapseRestoreIfNeeded() {
@@ -443,6 +523,10 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             let viewportHeight = scroll.contentView.bounds.height
             guard docHeight > 0, viewportHeight > 0 else { return }
 
+            if pending.saved.wasFollowing {
+                readingAnchor = nil
+                follow.savedReadingAnchor = nil
+            }
             let maxOffset = max(0, docHeight + scroll.contentInsets.bottom - viewportHeight)
             let rowFrame = frameForReadingAnchor(pending.entryID)
             let rowChanged: Bool
@@ -460,10 +544,10 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 if pending.saved.wasFollowing {
                     clearPendingCollapseRestore()
                     scrollProgrammatically(to: maxOffset, updateReadingAnchor: false)
-                    if currentGeometry?.isAtBottom == true {
-                        readingAnchor = nil
-                        follow.resumeFollowingFromCollapseRestore()
-                    }
+                    readingAnchor = nil
+                    follow.resumeFollowingFromCollapseRestore()
+                    needsPinnedFollowReconcile = true
+                    follow.layoutChanged?()
                     return
                 }
                 let targetY = min(maxOffset, max(0, pending.saved.offsetY))
@@ -474,6 +558,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 scrollProgrammatically(to: targetY, updateReadingAnchor: false)
                 if pending.saved.rowViewportOffset == nil {
                     clearPendingCollapseRestore()
+                    follow.releaseRealizedAnchorRow?()
                     if let geometry = currentGeometry {
                         captureReadingAnchor(from: geometry)
                     }
@@ -499,12 +584,17 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
             clearPendingCollapseRestore()
             scrollProgrammatically(to: desiredY, updateReadingAnchor: false)
-            if !pending.saved.wasFollowing, let geometry = currentGeometry {
-                captureReadingAnchor(from: geometry, preservingRowID: pending.entryID)
+            if !pending.saved.wasFollowing {
+                follow.releaseRealizedAnchorRow?()
+                if let geometry = currentGeometry {
+                    captureReadingAnchor(from: geometry, preservingRowID: pending.entryID)
+                }
             }
-            if pending.saved.wasFollowing, currentGeometry?.isAtBottom == true {
+            if pending.saved.wasFollowing {
                 readingAnchor = nil
                 follow.resumeFollowingFromCollapseRestore()
+                needsPinnedFollowReconcile = true
+                follow.layoutChanged?()
             }
         }
 
@@ -529,8 +619,16 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     }
                 }
                 isApplyingProgrammaticScroll = false
-            } else if shouldUpdateAnchor, !follow.isFollowing, let current = currentGeometry {
-                captureReadingAnchor(from: current)
+                if !isPreparingNativeDrawing {
+                    scheduleVisibilityRefreshIfNeeded()
+                }
+            } else if let current = currentGeometry {
+                if anchorDistanceFromBottom == nil {
+                    lastKnownGeometry = current
+                }
+                if shouldUpdateAnchor, !follow.isFollowing {
+                    captureReadingAnchor(from: current)
+                }
             }
         }
 
@@ -599,8 +697,9 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             guard !isInLayoutPass, let scroll, let document else { return }
             let viewport = scroll.contentView.bounds
             guard viewport.height > 0 else { return }
+            follow.lastViewportHeight = viewport.height
             if document.frame.width > 1 {
-                follow.markdownSizeCache.updateDocumentWidth(document.frame.width)
+                follow.syncDocumentWidth(document.frame.width, inLayoutPass: false)
             }
             let signature = VisibilityScanSignature(
                 viewport: viewport,
@@ -653,7 +752,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 deferScrollReconcileUntilSettled()
                 return
             }
-            guard !follow.hasPendingPrePhaseScroll,
+            guard needsPinnedFollowReconcile,
+                  !follow.hasPendingPrePhaseScroll,
                   !isExplicitJumpActive,
                   pendingCollapseRestore == nil,
                   follow.shouldFollowLayout,
@@ -661,13 +761,14 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                   let document,
                   document.isFlipped
             else { return }
-            // On initial mount before the first layout commit, wait for
-            // ScrollPosition.scrollTo(id:) if the tail sits in an unrealized
-            // LazyVStack slot. Once committed and already following, moving
-            // NSClipView to maxOffset directly lets LazyVStack realize visible
-            // tail rows without mutating @State ScrollPosition.
-            if committed == nil, let tailTargetID, !hasRealizedTailRow(tailTargetID) {
-                return
+            if committed == nil, lastKnownGeometry == nil, let tailTargetID, !hasRealizedTailRow(tailTargetID) {
+                let tentativeMax = max(
+                    0,
+                    document.frame.height + scroll.contentInsets.bottom - scroll.contentView.bounds.height
+                )
+                if tentativeMax < 1 {
+                    return
+                }
             }
             let docHeight = document.frame.height
             let viewportHeight = scroll.contentView.bounds.height
@@ -677,6 +778,9 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             if abs(maxOffset - currentOrigin.y) >= 0.5 {
                 follow.trace("layoutCapture settledFollow reason=\(reason) from=\(currentOrigin.y) to=\(maxOffset) docHeight=\(docHeight)")
                 scrollProgrammatically(to: maxOffset, updateReadingAnchor: false)
+            }
+            if abs(maxOffset - scroll.contentView.bounds.origin.y) < 0.5 {
+                needsPinnedFollowReconcile = false
             }
         }
 
@@ -807,6 +911,33 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             return follow.rowFrame(for: id)
         }
 
+        /// Reconciles scroll offset once immediately after `AppIdleHostingView.layout()`
+        /// completes (`AppIdleLayoutScope.chatLayoutDepth == 0`), keeping all clip-view
+        /// scrolling out of `super.layout()` while ensuring no un-reconciled frame can
+        /// be observed or drawn after layout settles.
+        private func reconcileAfterHostLayout() {
+            guard !isInLayoutPass,
+                  !isPreparingNativeDrawing,
+                  !readingRange.isAdjusting,
+                  !follow.isUserScrollInProgress,
+                  !isLiveScrolling,
+                  !isExplicitJumpActive
+            else { return }
+            let needsWork = needsSettledScrollReconcile
+                || needsPinnedFollowReconcile
+                || pendingCollapseRestore != nil
+                || keepPinnedAtBottomDuringPrepend
+                || anchorDistanceFromBottom != nil
+                || (!follow.isFollowing && (readingAnchor != nil || pendingDetachedUnpinnedOffsetY != nil))
+            guard needsWork else { return }
+            needsSettledScrollReconcile = false
+            if !follow.isFollowing, let anchor = readingAnchor, frameForReadingAnchor(anchor.rowID) != nil {
+                remountAnchorRowReported = true
+            }
+            reconcileSettledScrollPosition(reason: "afterHostLayout")
+            scheduleVisibilityRefreshIfNeeded()
+        }
+
         /// Reconcile actual row placement after layout settles and before AppKit
         /// draws it. Never runs while inside `layout()`.
         private func prepareForDrawing() {
@@ -824,7 +955,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     isFollowing: follow.isFollowing,
                     hasCollapseRestore: pendingCollapseRestore != nil
                 )
-                if sig == lastPreparedDrawSignature && !isSettlingExplicitEntryJump && !needsSettledScrollReconcile {
+                if sig == lastPreparedDrawSignature && !isSettlingExplicitEntryJump && !needsSettledScrollReconcile && !needsPinnedFollowReconcile {
                     return
                 }
                 lastPreparedDrawSignature = sig
@@ -1020,6 +1151,14 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 scrollProgrammatically(to: desiredY, updateReadingAnchor: false)
                 follow.savedDetachedOffsetY = desiredY
             }
+            if widthChanged,
+               !isInLayoutPass,
+               abs(document.frame.width - scroll.contentView.bounds.width) < 1,
+               frameForReadingAnchor(anchor.rowID) != nil,
+               let geometry = currentGeometry
+            {
+                captureReadingAnchor(from: geometry, preservingRowID: readingAnchorIsAligned ? anchor.rowID : nil)
+            }
         }
 
         private func handleRowFramesUpdated() {
@@ -1045,9 +1184,12 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             if scroll == nil, let existingScroll = self.scroll {
                 follow.needsRemountScrollRestore = true
+                if existingScroll.contentView.bounds.height > 0 {
+                    follow.lastViewportHeight = existingScroll.contentView.bounds.height
+                }
                 if !follow.isFollowing {
                     let currentY = existingScroll.contentView.bounds.origin.y
-                    if existingScroll.window != nil || currentY > 0 || follow.savedDetachedOffsetY == nil {
+                    if currentY > 0 || follow.savedDetachedOffsetY == nil {
                         follow.savedDetachedOffsetY = currentY
                     }
                     if let readingAnchor {
@@ -1061,6 +1203,12 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             clearAnchorFrameObservers()
             observers.forEach(NotificationCenter.default.removeObserver)
             observers.removeAll()
+            preDrawHost?.onDidFinishChatLayout = nil
+            preDrawHost?.onDidPrepareForDrawing = nil
+            preDrawHost = nil
+            preDrawView?.onWillDraw = nil
+            preDrawView?.removeFromSuperview()
+            preDrawView = nil
             explicitJumpSettleWorkItem?.cancel()
             explicitJumpSettleWorkItem = nil
             cancelRemountAnchorSettle()
@@ -1076,8 +1224,12 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             observeReadingAnchorGeometry()
             committed = nil
             lastObservedWindowSize = scroll?.window?.contentLayoutRect.size
+            lastObservedDocumentSize = document?.frame.size
+            lastObservedViewportWidth = scroll?.contentView.bounds.width
+            lastObservedHostWidth = scroll?.window?.contentView?.bounds.width ?? scroll?.superview?.bounds.width
             documentFrameChangedSinceCommit = false
             viewportFrameChangedSinceCommit = false
+            needsPinnedFollowReconcile = follow.isFollowing
             isLiveScrolling = false
             follow.setNativeLiveScrolling(false)
             if scroll == nil {
@@ -1088,6 +1240,67 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 requestedRealizeRowID = nil
             }
             guard let scroll, let document else { return }
+
+            var candidateHost = scroll.superview
+            while let view = candidateHost {
+                if let host = view as? any CoordinatorChatPreDrawHost {
+                    host.onDidFinishChatLayout = { [weak self] in
+                        self?.reconcileAfterHostLayout()
+                    }
+                    host.onDidPrepareForDrawing = { [weak self] in
+                        guard let self else { return }
+                        self.prepareForDrawing()
+                        self.follow.renderProbe?.willDraw?()
+                    }
+                    preDrawHost = host
+                    break
+                }
+                candidateHost = view.superview
+            }
+
+            let trigger = PreDrawTriggerView(frame: NSRect(x: 0, y: 0, width: 2, height: 2))
+            trigger.onWillDraw = { [weak self] in
+                guard let self else { return }
+                self.prepareForDrawing()
+                self.follow.renderProbe?.willDraw?()
+            }
+            (scroll.superview ?? scroll).addSubview(trigger)
+            preDrawView = trigger
+
+            var hostTargets: [NSView] = []
+            if let windowContent = scroll.window?.contentView {
+                hostTargets.append(windowContent)
+            }
+            var ancestor = scroll.superview
+            while let view = ancestor {
+                if String(describing: type(of: view)).contains("HostingView"),
+                   !hostTargets.contains(where: { $0 === view })
+                {
+                    hostTargets.append(view)
+                }
+                ancestor = view.superview
+            }
+            for target in hostTargets {
+                target.postsFrameChangedNotifications = true
+                observers.append(NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification, object: target, queue: nil
+                ) { [weak self] note in
+                    guard let resized = note.object as? NSView else { return }
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let nextW = resized.bounds.width
+                        guard nextW > 1 else { return }
+                        if let prevW = self.lastObservedHostWidth, abs(nextW - prevW) < 0.5 {
+                            return
+                        }
+                        self.lastObservedHostWidth = nextW
+                        if self.follow.isFollowing {
+                            self.needsPinnedFollowReconcile = true
+                            self.deferScrollReconcileUntilSettled()
+                        }
+                    }
+                })
+            }
 
             if !follow.isFollowing {
                 readingAnchor = follow.savedReadingAnchor
@@ -1116,7 +1329,11 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.scheduleBottomVisibilityUpdate()
-                    guard let self, !self.isApplyingProgrammaticScroll, !self.isLiveScrolling else { return }
+                    guard let self, !self.isApplyingProgrammaticScroll else { return }
+                    if self.isLiveScrolling || self.follow.isUserScrollInProgress {
+                        self.scheduleVisibilityRefreshIfNeeded()
+                        return
+                    }
                     self.recordClipBounds()
                 }
             })
@@ -1196,35 +1413,52 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             if follow.isFollowing {
                 cancelRemountAnchorSettle()
                 readingAnchor = nil
-            } else if !isExplicitJumpActive, !isSettlingRemountAnchor, readingAnchor == nil, pendingDetachedUnpinnedOffsetY == nil {
+            } else if !isExplicitJumpActive, !isSettlingRemountAnchor, pendingCollapseRestore == nil,
+                      readingAnchor == nil, pendingDetachedUnpinnedOffsetY == nil {
                 captureReadingAnchor(from: geometry)
             }
         }
 
         private func recordClipBounds() {
             guard !readingRange.isAdjusting, !follow.isUserScrollInProgress, !isLiveScrolling, let geometry = currentGeometry else { return }
+            if geometry.containerSize.height > 0 {
+                follow.lastViewportHeight = geometry.containerSize.height
+            }
             // A message-target scroll realizes lazy text but aligns above the
             // transcript padding. Recognize that exact programmatic placement
-            // before interpreting it as a wheel movement away from the bottom,
-            // and finish the remaining padding snap after layout settles.
-            if follow.shouldFollowLayout, let id = follow.pendingTailRealizationID,
+            // once the row is realized before interpreting it as a wheel
+            // movement away from the bottom, and finish the remaining padding
+            // snap after layout settles.
+            if follow.shouldFollowLayout,
+               let id = follow.pendingTailRealizationID ?? tailTargetID,
                let frame = frameForReadingAnchor(id),
-               abs(frame.maxY - geometry.containerSize.height - geometry.offsetY) < 1 {
+               abs(frame.maxY - geometry.containerSize.height - geometry.offsetY) < 2.0
+            {
                 follow.pendingTailRealizationID = nil
                 follow.noteProgrammaticAnchorAdjustment(geometry)
+                needsPinnedFollowReconcile = true
+                follow.layoutChanged?()
                 if isInLayoutPass {
                     deferScrollReconcileUntilSettled()
                 } else {
                     applySettledPinnedFollowIfNeeded(reason: "tailRealized")
-                    follow.layoutChanged?()
                 }
                 return
             }
             let previous = lastKnownGeometry
             let previousWidth = previous?.contentSize.width
-            let discreteMovement = previous.map {
-                $0.contentSize == geometry.contentSize && $0.containerSize == geometry.containerSize
-                    && abs($0.offsetY - geometry.offsetY) >= 0.5
+            let discreteMovement = !documentFrameChangedSinceCommit
+                && !viewportFrameChangedSinceCommit
+                && (previous.map {
+                    abs($0.contentSize.width - geometry.contentSize.width) < 0.5
+                        && abs($0.contentSize.height - geometry.contentSize.height) < 0.5
+                        && abs($0.containerSize.width - geometry.containerSize.width) < 0.5
+                        && abs($0.containerSize.height - geometry.containerSize.height) < 0.5
+                        && abs($0.offsetY - geometry.offsetY) >= 0.5
+                } ?? false)
+            let documentSizeChangedFromPrevious = previous.map {
+                abs($0.contentSize.width - geometry.contentSize.width) >= 0.5
+                    || abs($0.contentSize.height - geometry.contentSize.height) >= 0.5
             } ?? false
             if discreteMovement, isSettlingRemountAnchor || pendingDetachedUnpinnedOffsetY != nil {
                 cancelRemountAnchorSettle()
@@ -1234,23 +1468,36 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             if anchorDistanceFromBottom == nil {
                 lastKnownGeometry = geometry
             }
-            follow.clipBoundsChanged(geometry)
+            follow.clipBoundsChanged(geometry, inLayoutPass: isInLayoutPass)
+            if isInLayoutPass, follow.shouldFollowLayout, abs(geometry.offsetY - geometry.bottomOffset) >= 0.5 {
+                needsPinnedFollowReconcile = true
+                deferScrollReconcileUntilSettled()
+                return
+            }
             refreshViewportRowVisibility()
             if !follow.isFollowing, !isExplicitJumpActive, anchorDistanceFromBottom == nil, pendingCollapseRestore == nil {
+                if isInLayoutPass {
+                    deferScrollReconcileUntilSettled()
+                    return
+                }
+                if discreteMovement {
+                    follow.releaseRealizedAnchorRow?()
+                    captureReadingAnchor(from: geometry)
+                    return
+                }
                 // SwiftUI can reapply an estimated offset after placing rows
                 // within the same document/viewport layout pass. Compensate
                 // after layout settles (and before drawing), keeping that clamp
-                // out of the reading anchor.
+                // out of the reading anchor. Never treat an out-of-layout
+                // discrete wheel step (unchanged document & viewport) as a clamp.
                 let viewportWidthChanged = committed.map {
                     abs($0.viewport.width - geometry.containerSize.width) >= 1
                 } ?? false
                 let widthLayoutIsIncomplete = abs(geometry.contentSize.width - geometry.containerSize.width) >= 1
-                if documentFrameChangedSinceCommit || (viewportFrameChangedSinceCommit && (viewportWidthChanged || widthLayoutIsIncomplete)) {
-                    if isInLayoutPass {
-                        deferScrollReconcileUntilSettled()
-                    } else {
-                        applyUnpinnedReadingAnchorIfNeeded()
-                    }
+                if documentFrameChangedSinceCommit || documentSizeChangedFromPrevious
+                    || (viewportFrameChangedSinceCommit && (viewportWidthChanged || widthLayoutIsIncomplete))
+                {
+                    applyUnpinnedReadingAnchorIfNeeded()
                     return
                 }
                 if isSettlingRemountAnchor || pendingDetachedUnpinnedOffsetY != nil {
@@ -1290,6 +1537,17 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
 
         private func documentFrameChanged() {
             scheduleBottomVisibilityUpdate()
+            let currentDocSize = document?.frame.size ?? .zero
+            let docSizeChanged = lastObservedDocumentSize.map {
+                abs($0.width - currentDocSize.width) >= 0.5 || abs($0.height - currentDocSize.height) >= 0.5
+            } ?? true
+            lastObservedDocumentSize = currentDocSize
+            if currentDocSize.width > 1 {
+                follow.syncDocumentWidth(currentDocSize.width, inLayoutPass: isInLayoutPass)
+            }
+            if docSizeChanged, follow.isFollowing {
+                needsPinnedFollowReconcile = true
+            }
             if isInLayoutPass {
                 let wasNotifying = isNotifyingHostedFrameChange
                 isNotifyingHostedFrameChange = true
@@ -1343,10 +1601,21 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func viewportFrameChanged() {
+            if let h = scroll?.contentView.bounds.height, h > 0 {
+                follow.lastViewportHeight = h
+            }
+            let currentViewportWidth = scroll?.contentView.bounds.width
+            let viewportWidthChanged = (currentViewportWidth != nil && lastObservedViewportWidth != nil)
+                ? abs((currentViewportWidth ?? 0) - (lastObservedViewportWidth ?? 0)) >= 0.5
+                : false
+            lastObservedViewportWidth = currentViewportWidth
             let currentWindowSize = scroll?.window?.contentLayoutRect.size
             let windowSizeChanged = lastObservedWindowSize != currentWindowSize
             lastObservedWindowSize = currentWindowSize
-            if windowSizeChanged {
+            if windowSizeChanged || viewportWidthChanged {
+                if follow.isFollowing {
+                    needsPinnedFollowReconcile = true
+                }
                 if isInLayoutPass {
                     needsSettledScrollReconcile = true
                 } else if follow.isFollowing {

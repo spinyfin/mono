@@ -296,7 +296,7 @@ struct CoordinatorChatTurnSourceView: View {
     @State private var expansion: Bool?
 
     private func expanded(_ presentation: CoordinatorChatLargeMessagePresentation) -> Bool {
-        isExpanded ?? expansion ?? ((presentation.isCompactAutomatic && onSetExpanded != nil) ? false : startsExpanded)
+        expansion ?? isExpanded ?? ((presentation.isCompactAutomatic && onSetExpanded != nil) ? false : startsExpanded)
     }
 
     private var sourceBody: some View {
@@ -308,8 +308,8 @@ struct CoordinatorChatTurnSourceView: View {
 
     private func setExpanded(_ next: Bool, current: Bool) {
         setCoordinatorChatMessageExpanded(next, current: current, entryID: entryID, control: tailFollowControl) { value in
+            expansion = value
             onSetExpanded?(value)
-            if isExpanded == nil { expansion = value }
         }
     }
 
@@ -357,5 +357,8 @@ struct CoordinatorChatTurnSourceView: View {
         .padding(.vertical, (isCompact && !isOpen) ? 7 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .onChange(of: isExpanded) { _, next in
+            expansion = next
+        }
     }
 }

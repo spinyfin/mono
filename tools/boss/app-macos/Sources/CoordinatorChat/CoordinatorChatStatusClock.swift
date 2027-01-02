@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import SwiftUI
 
@@ -46,5 +47,126 @@ struct CoordinatorChatStatusClock<Content: View>: View {
                 }
                 for await _ in lifetime {}
             }
+    }
+}
+
+/// Single-line `NSTextField` clock label for running agent cards so one-second
+/// elapsed-time updates mutate `stringValue` in place without marking the
+/// enclosing chat `NSHostingView` dirty for layout.
+struct CoordinatorChatStatusClockLabel: NSViewRepresentable {
+    let text: (Date) -> String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: text)
+    }
+
+    func makeNSView(context: Context) -> Label {
+        context.coordinator.install()
+    }
+
+    func updateNSView(_ nsView: Label, context: Context) {
+        context.coordinator.text = text
+        context.coordinator.refresh()
+    }
+
+    static func dismantleNSView(_ nsView: Label, coordinator: Coordinator) {
+        coordinator.tearDown()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Label, context: Context) -> CGSize? {
+        let width = proposal.width ?? nsView.fittingSize.width
+        return CGSize(width: max(width, 1), height: Label.lineHeight)
+    }
+
+    @MainActor
+    final class Coordinator {
+        let label = Label()
+        var text: (Date) -> String
+        private var date = Date()
+        private var subscription: AnyCancellable?
+
+        init(text: @escaping (Date) -> String) {
+            self.text = text
+        }
+
+        func install() -> Label {
+            date = .now
+            label.stringValue = text(date)
+            label.onWindowChanged = { [weak self] hasWindow in
+                if hasWindow {
+                    self?.startSubscriptionIfNeeded()
+                } else {
+                    self?.stopSubscription()
+                }
+            }
+            if label.window != nil {
+                startSubscriptionIfNeeded()
+            }
+            return label
+        }
+
+        func refresh() {
+            label.stringValue = text(date)
+            if label.window != nil {
+                startSubscriptionIfNeeded()
+            }
+        }
+
+        private func startSubscriptionIfNeeded() {
+            guard subscription == nil else { return }
+            date = .now
+            label.stringValue = text(date)
+            subscription = CoordinatorChatClockPolicy.ticks.sink { [weak self] next in
+                guard let self else { return }
+                self.date = next
+                AppIdleMeasurement.active?.work["chat_agent_clock_tick", default: 0] += 1
+                self.label.stringValue = self.text(next)
+            }
+        }
+
+        private func stopSubscription() {
+            subscription?.cancel()
+            subscription = nil
+        }
+
+        func tearDown() {
+            stopSubscription()
+            label.onWindowChanged = nil
+        }
+    }
+
+    final class Label: NSTextField {
+        private static let labelFont = NSFont.monospacedDigitSystemFont(
+            ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize,
+            weight: .regular
+        )
+        static let lineHeight: CGFloat = ceil(labelFont.ascender - labelFont.descender + labelFont.leading)
+        var onWindowChanged: ((Bool) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window != nil)
+        }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            isEditable = false
+            isSelectable = false
+            isBordered = false
+            drawsBackground = false
+            font = Self.labelFont
+            textColor = .secondaryLabelColor
+            lineBreakMode = .byTruncatingTail
+            usesSingleLineMode = true
+            cell?.truncatesLastVisibleLine = true
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override var intrinsicContentSize: NSSize {
+            NSSize(width: NSView.noIntrinsicMetric, height: Self.lineHeight)
+        }
+
+        override func invalidateIntrinsicContentSize() {}
     }
 }

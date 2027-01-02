@@ -9,13 +9,32 @@ enum AppIdleLayoutScope {
     fileprivate(set) static var chatLayoutDepth = 0
 }
 
+@MainActor
+protocol CoordinatorChatPreDrawHost: AnyObject {
+    var onDidFinishChatLayout: (@MainActor () -> Void)? { get set }
+    var onDidPrepareForDrawing: (@MainActor () -> Void)? { get set }
+}
+
 /// Counts actual AppKit work without publishing observed state. The generic
 /// root identifies the two isolated panels without adding a SwiftUI input.
-final class AppIdleHostingView<Content: View>: NSHostingView<Content> {
+final class AppIdleHostingView<Content: View>: NSHostingView<Content>, CoordinatorChatPreDrawHost {
+    /// Cached intrinsic height for `ParentSizedPanel(intrinsicHeight: true)` so
+    /// keystrokes and window-key transitions do not re-query `fittingSize`.
+    var lastReportedHeight: CGFloat = 0
+    var onDidFinishChatLayout: (@MainActor () -> Void)?
+    var onDidPrepareForDrawing: (@MainActor () -> Void)?
+    private var isPreparingDraw = false
+    private var isReconcilingPostLayout = false
+    private var lastLaidOutKeyWindow: Bool?
+    private var keyWindowCatchUpScheduled = false
+
     private lazy var surface: String = {
         let name = String(describing: Content.self)
         if name.contains("HostedCoordinatorChatContent") { return "chat" }
+        if name.contains("HostedCoordinatorChatChrome") { return "composer" }
         if name.contains("WorkersDetailView") { return "agents" }
+        if name.contains("StyledWorkBoard") { return "board" }
+        if name.contains("HostedWorkSidebar") { return "sidebar" }
         return "window"
     }()
 
@@ -39,18 +58,60 @@ final class AppIdleHostingView<Content: View>: NSHostingView<Content> {
     override func layout() {
         let isChat = surface == "chat"
         if isChat { AppIdleLayoutScope.chatLayoutDepth += 1 }
-        defer { if isChat { AppIdleLayoutScope.chatLayoutDepth -= 1 } }
-        guard let probe = AppIdleMeasurement.active else {
-            super.layout()
+        if shouldDeferKeyWindowLayout() {
+            if isChat { AppIdleLayoutScope.chatLayoutDepth -= 1 }
+            scheduleKeyWindowLayoutCatchUp()
+            AppIdleMeasurement.active?.work["\(surface)_key_layout_deferred", default: 0] += 1
             return
         }
-        probe.work["window_layout", default: 0] += 1
-        measure("layout", probe: probe) { super.layout() }
+        lastLaidOutKeyWindow = window?.isKeyWindow
+        if let probe = AppIdleMeasurement.active {
+            if surface == "window" {
+                probe.work["window_layout", default: 0] += 1
+            }
+            measure("layout", probe: probe) { super.layout() }
+        } else {
+            super.layout()
+        }
+        if isChat {
+            AppIdleLayoutScope.chatLayoutDepth -= 1
+            if AppIdleLayoutScope.chatLayoutDepth == 0, !isReconcilingPostLayout, !isPreparingDraw {
+                isReconcilingPostLayout = true
+                defer { isReconcilingPostLayout = false }
+                onDidFinishChatLayout?()
+            }
+        }
+    }
+
+    private func shouldDeferKeyWindowLayout() -> Bool {
+        guard let window, let last = lastLaidOutKeyWindow else { return false }
+        return window.isKeyWindow != last
+    }
+
+    private func scheduleKeyWindowLayoutCatchUp() {
+        guard !keyWindowCatchUpScheduled else { return }
+        keyWindowCatchUpScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.keyWindowCatchUpScheduled = false
+            self.lastLaidOutKeyWindow = self.window?.isKeyWindow
+            self.needsLayout = true
+            self.layoutSubtreeIfNeeded()
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let probe = AppIdleMeasurement.active else { return super.hitTest(point) }
         return measure("hit_test", probe: probe) { super.hitTest(point) }
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        guard surface == "chat", !isPreparingDraw else { return }
+        isPreparingDraw = true
+        defer { isPreparingDraw = false }
+        layoutSubtreeIfNeeded()
+        onDidPrepareForDrawing?()
     }
 
     private func measure<Result>(_ operation: String, probe: AppIdleMeasurement, body: () -> Result) -> Result {

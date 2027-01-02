@@ -144,13 +144,13 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
         VStack(alignment: .leading, spacing: rowSpacing) {
             if !anchorAtEnd {
                 ForEach(rows.prefix(measuredCount)) { row in
-                    rowView(row)
+                    rowView(row, isAlwaysMounted: true)
                 }
             }
             if !lazyRows.isEmpty || (!anchorAtEnd && liveTailBox != nil) {
                 LazyVStack(alignment: .leading, spacing: rowSpacing) {
                     ForEach(lazyRows) { row in
-                        rowView(row)
+                        rowView(row, isAlwaysMounted: false)
                     }
                     if !anchorAtEnd, let liveTailBox {
                         CoordinatorChatLiveTailHost(box: liveTailBox, actions: actions)
@@ -159,12 +159,12 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
             }
             if trailingCount > 0 {
                 ForEach(rows.suffix(trailingCount)) { row in
-                    rowView(row)
+                    rowView(row, isAlwaysMounted: true)
                 }
             }
             if anchorAtEnd {
                 ForEach(rows.suffix(measuredCount)) { row in
-                    rowView(row)
+                    rowView(row, isAlwaysMounted: true)
                 }
                 if let liveTailBox {
                     CoordinatorChatLiveTailHost(box: liveTailBox, actions: actions)
@@ -174,9 +174,10 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
         .modifier(CoordinatorChatRowFrameProbe(id: segmentID, tracksScrollAnchor: false))
     }
 
-    private func rowView(_ row: CoordinatorChatRenderedTimelineRow) -> some View {
+    private func rowView(_ row: CoordinatorChatRenderedTimelineRow, isAlwaysMounted: Bool) -> some View {
         CoordinatorChatTimelineRowView(
             row: row,
+            isAlwaysMounted: isAlwaysMounted,
             onAnswerPermission: actions.onAnswerPermission,
             onSelectThread: actions.onSelectThread,
             onShowInFullChat: actions.onShowInFullChat,
@@ -187,6 +188,8 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
 
 struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
     let row: CoordinatorChatRenderedTimelineRow
+    var isAlwaysMounted = true
+    var allowsOffscreenFreeze = false
     var onAnswerPermission: (String, String) -> Void
     var onSelectThread: (String, String) -> Void = { _, _ in }
     var onShowInFullChat: (String) -> Void = { _ in }
@@ -194,6 +197,8 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row
+            && lhs.isAlwaysMounted == rhs.isAlwaysMounted
+            && lhs.allowsOffscreenFreeze == rhs.allowsOffscreenFreeze
     }
 
     var body: some View {
@@ -221,7 +226,10 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     onShowInFullChat: { onShowInFullChat(timelineItem.id) }
                 ))
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
-                .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
+                .modifier(CoordinatorChatRowTextTracking(
+                    entryID: row.entry.id,
+                    allowsOffscreenFreeze: allowsOffscreenFreeze
+                ))
                 .id(row.entry.id)
             } else {
                 CoordinatorChatItemRow(
@@ -244,7 +252,10 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                 )
                 .equatable()
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
-                .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
+                .modifier(CoordinatorChatRowTextTracking(
+                    entryID: row.entry.id,
+                    allowsOffscreenFreeze: allowsOffscreenFreeze
+                ))
                 .id(row.entry.id)
             }
         }

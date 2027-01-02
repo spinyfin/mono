@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 // MARK: - Model
 
@@ -166,6 +167,14 @@ final class CoordinatorChatModel: ObservableObject {
     let followState = CoordinatorChatFollowState()
     let viewSlices = CoordinatorChatViewSlices()
     let liveTailBox = CoordinatorChatLiveTailBox()
+    lazy var tailFollowControl = CoordinatorChatTailFollowControl(state: followState)
+    lazy var openURLAction = OpenURLAction { [weak self] url in
+        if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
+            self?.requestRevealWorkItem(workItemID)
+            return .handled
+        }
+        return .systemAction
+    }
     var optimisticFilterItemUidsByThread: [String: Set<String>] = [:]
     var optimisticStreamingTurn: (threadId: String, afterSeq: UInt64)?
     var unfilteredScrollSnapshot: CoordinatorChatUnfilteredScrollSnapshot?

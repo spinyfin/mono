@@ -16,6 +16,10 @@ final class CoordinatorChatNativeRowGeometry {
 
     func view(_ id: String) -> NSView? { rows[id]?.view }
 
+    func bumpRevision() {
+        revision &+= 1
+    }
+
     func note(_ id: String, view: NSView, mounted: Bool) {
         if mounted {
             hasBeenUsed = true
@@ -68,6 +72,18 @@ struct CoordinatorChatNativeRowProbe: NSViewRepresentable {
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        override func setFrameSize(_ newSize: NSSize) {
+            let oldSize = frame.size
+            super.setFrameSize(newSize)
+            guard acceptsRegistration, superview != nil, window != nil, oldSize != newSize else { return }
+            if isSegment {
+                tailControl?.noteNativeSegmentSizeChanged(entryID)
+            } else {
+                probe?.nativeRows.bumpRevision()
+                tailControl?.noteNativeRowSizeChanged(entryID)
+            }
+        }
+
         override func viewDidMoveToSuperview() {
             super.viewDidMoveToSuperview()
             refreshRegistration()
@@ -97,6 +113,12 @@ struct CoordinatorChatNativeRowProbe: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Marker, context: Context) {
+        if view.entryID != id {
+            view.acceptsRegistration = false
+            view.refreshRegistration()
+            view.entryID = id
+            view.acceptsRegistration = true
+        }
         if view.isSegment != isSegment {
             view.acceptsRegistration = false
             view.refreshRegistration()
