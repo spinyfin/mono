@@ -940,6 +940,9 @@ impl WorkDb {
                 work_item_id: id.to_owned(),
             });
         }
+        if before.human_driven && before.description != updated.description {
+            stage_task_board_change(pending, tx, id)?;
+        }
         // Same single-item projection `get_work_item` runs, so SetStatus's
         // WorkItemUpdated does not flicker derived flags to mapper zeros
         // for the 150 ms until the invalidation refetch lands.

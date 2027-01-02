@@ -597,7 +597,9 @@ fn runbooks_reconcile_preserves_truth_and_claims_are_not_truth() {
     let before = state(&db, &id, "signing");
     let reordered = manual_step() + &checked_step("signing").replace("Setup", "New prose");
     assert_eq!(db.reconcile_runbook(&id, &reordered, Some("runbook.md")).unwrap(), run);
-    assert_eq!(state(&db, &id, "signing"), before);
+    let mut expected = before.clone();
+    expected.title = "New prose".into();
+    assert_eq!(state(&db, &id, "signing"), expected);
     assert_eq!(state(&db, &id, "cable").state, StepState::UnverifiableDone);
     let changed = reordered.replace("query: ready", "query: new_contract");
     db.reconcile_runbook(&id, &changed, None).unwrap();
@@ -717,8 +719,11 @@ fn runbooks_upgrade_and_restart_retain_state_and_audit() {
         conn.execute_batch("DROP TABLE runbook_step_events; DROP TABLE runbook_step_states; DROP TABLE runbook_runs;")
             .unwrap();
         conn.execute(
-            "DELETE FROM schema_migrations WHERE id = ?1",
-            [crate::runbook_schema::MIGRATION_ID],
+            "DELETE FROM schema_migrations WHERE id IN (?1, ?2)",
+            [
+                crate::runbook_schema::MIGRATION_ID,
+                crate::runbook_schema::STEP_TITLE_ACTOR_MIGRATION_ID,
+            ],
         )
         .unwrap();
     }
