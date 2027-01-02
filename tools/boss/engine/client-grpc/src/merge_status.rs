@@ -490,7 +490,7 @@ mod tests {
         let waiting_card = navigator_card_from_task_with_merge(&waiting, true, Some(&facts)).unwrap();
         assert!(before.sort_key < waiting_card.sort_key);
         assert_eq!(waiting_card.merge.unwrap().state(), MergeState::Waiting);
-        let mut ring = NavigatorDeltaRing::new(
+        let mut ring = NavigatorDeltaRing::<_, ()>::new(
             "epoch".into(),
             8,
             1,

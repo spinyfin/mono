@@ -1637,6 +1637,7 @@ mod tests {
                 card("b", NavigatorSection::Working, "1"),
             ],
             removed_root_ids: vec!["c".into()],
+            meta: (),
         };
         let working_only = delta_frame(
             "e1",

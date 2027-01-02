@@ -1205,6 +1205,8 @@ dependencies = [
  "boss-rpc-reporting",
  "boss-rpc-session-queue",
  "boss-rpc-work-catalog",
+ "boss-runbook-checks",
+ "boss-runbook-format",
  "boss-single-flight",
  "boss-spoke-adapter",
  "boss-ssh-transport",

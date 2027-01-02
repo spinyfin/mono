@@ -927,3 +927,61 @@ async fn watch_runbook_closes_with_flag_trailer_when_disabled_mid_stream() {
     );
     fixture.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn handlers_reject_invalid_input_and_unknown_step_ids() {
+    let fixture = Fixture::start(LocalPeerClass::Operator, None).await;
+    let mut client = RunbookServiceClient::new(fixture.local_channel.clone());
+
+    let watch_err = client
+        .watch_runbook(fixture.req(
+            WatchRunbookRequest {
+                work_item_id: String::new(),
+                resume_cursor: None,
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(watch_err.code(), Code::InvalidArgument);
+
+    let reason_err = client
+        .run_check(fixture.req(
+            RunCheckRequest {
+                work_item_id: "task_1".into(),
+                step_id: "enable-and-build".into(),
+                reason: RunbookCheckReason::Unspecified as i32,
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(reason_err.code(), Code::InvalidArgument);
+
+    let empty_id_err = client
+        .mark_unverifiable_step_done(fixture.req(
+            MarkUnverifiableStepDoneRequest {
+                work_item_id: String::new(),
+                step_id: "host-setup".into(),
+                done: true,
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(empty_id_err.code(), Code::InvalidArgument);
+
+    let unknown_step = client
+        .start_step_agent(fixture.req(
+            StartStepAgentRequest {
+                work_item_id: "task_1".into(),
+                step_id: "no-such-step".into(),
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_step.code(), Code::NotFound);
+
+    fixture.server.shutdown().await;
+}

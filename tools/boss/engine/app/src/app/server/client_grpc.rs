@@ -1011,6 +1011,9 @@ async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
 mod board_runtime_tests;
 
 #[cfg(test)]
+mod runbook_runtime_tests;
+
+#[cfg(test)]
 mod phone_answer_tests;
 
 /// The reaper's own rules are tested in `coordinator-instances`; this covers

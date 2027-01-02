@@ -1232,3 +1232,57 @@ fn runbooks_action_events_record_proposal_sha_and_pending_proposal() {
     let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["pending_proposal"]["target"], "release");
 }
+
+#[test]
+fn runbooks_projection_matches_stream_owner_actionable_rules() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = r#"---
+kind: runbook
+title: Mixed
+---
+- [ ] Human step {#human who=person after=none}
+
+  ```runbook-check
+  kind: none
+  reason: Manual host verification
+  ```
+
+- [ ] Either step {#either who=either after=none}
+
+  ```runbook-check
+  kind: none
+  reason: Either a person or an agent can run this
+  ```
+
+- [ ] Failed step {#fail who=person after=none}
+
+  ```runbook-check
+  kind: engine_state
+  query: ready
+  ```
+
+- [ ] Agent step {#agent who=agent after=fail}
+
+  ```runbook-check
+  kind: engine_state
+  query: ready
+  ```
+"#;
+    db.update_work_item(
+        &id,
+        WorkItemPatch {
+            description: Some(source.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = db.reconcile_runbook(&id, source, None).unwrap();
+    db.record_runbook_check(&run, "fail", &result(&db, &id, "fail", CheckOutcome::FailMalformed))
+        .unwrap();
+    let projected = db.runbook_projection(&id).unwrap().unwrap();
+    assert_eq!(projected.owner_actionable_steps, 3);
+    assert_eq!(projected.next_step_label, "fail: Failed step");
+    assert_eq!(projected.applicable_total, 4);
+    assert_eq!(state(&db, &id, "agent").state, StepState::Blocked);
+}

@@ -61,11 +61,13 @@ pub use boss_protocol_client::v1::{
     MergeWhenReadyResponse as ClientMergeWhenReadyResponse, OwnerQuestion as ClientOwnerQuestion,
     OwnerQuestionAnswer as ClientOwnerQuestionAnswer, OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
     OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary,
-    RecordLocalSigningCheckResponse as ClientRecordLocalSigningCheckResponse, RunCheckRequest as ClientRunCheckRequest,
-    RunCheckResponse as ClientRunCheckResponse, RunbookSnapshot as ClientRunbookSnapshot,
+    RecordLocalSigningCheckResponse as ClientRecordLocalSigningCheckResponse, ResetReason as ClientResetReason,
+    RunCheckRequest as ClientRunCheckRequest, RunCheckResponse as ClientRunCheckResponse,
+    RunCheckStepResult as ClientRunCheckStepResult, RunbookCheckReason as ClientRunbookCheckReason,
+    RunbookSnapshot as ClientRunbookSnapshot, RunbookStep as ClientRunbookStep,
     RunbookStepState as ClientRunbookStepState,
     SetDescriptionChecklistItemRequest as ClientSetDescriptionChecklistItemRequest, WorkItem as ClientWorkItem,
-    owner_question_answer as client_owner_question_answer,
+    owner_question_answer as client_owner_question_answer, runbook_frame as client_runbook_frame,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use method_policy::{

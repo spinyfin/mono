@@ -1,11 +1,12 @@
 //! Typed `boss.client.v1.RunbookService` with resumable cursor streaming,
 //! `RUNBOOK_SURFACE` enforcement, and a narrow [`StepActionExecutor`] seam.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use boss_board_projection::{CatchUpPlan, NavigatorDeltaEntry, NavigatorDeltaRing, NavigatorResetReason};
 use boss_engine_storage_values::runbook::{
     LocalSigningFacts as StorageLocalSigningFacts, RunbookRun, RunbookStepState as StorageStepState,
     StepEvidenceDetail, StepState as StorageState,
@@ -210,38 +211,13 @@ pub trait RunbookRuntime: Send + Sync {
 
 /// Build a compact [`RunbookSummary`] from the `WorkDb` navigator projection.
 pub fn summary_from_projection(projection: &boss_protocol::NavigatorRunbook) -> RunbookSummary {
-    let next_step_label = if projection.awaiting_approval > 0 {
-        format!("{} awaiting approval", projection.awaiting_approval)
-    } else if projection.regressed > 0 {
-        format!("{} regressed", projection.regressed)
-    } else if projection.active_actions > 0 {
-        format!("{} running", projection.active_actions)
-    } else if projection.applicable_total > 0
-        && projection.checked + projection.unverifiable_done == projection.applicable_total
-    {
-        if projection.can_complete {
-            "Ready to complete".to_owned()
-        } else {
-            "All steps verified".to_owned()
-        }
-    } else {
-        let remaining = projection
-            .applicable_total
-            .saturating_sub(projection.checked + projection.unverifiable_done);
-        if remaining > 0 {
-            format!("{remaining} remaining")
-        } else {
-            String::new()
-        }
-    };
-    let owner_actionable_steps = projection.awaiting_approval + projection.regressed;
     RunbookSummary {
         checked_steps: projection.checked,
         total_steps: projection.applicable_total,
-        owner_actionable_steps,
+        owner_actionable_steps: projection.owner_actionable_steps,
         agent_running_steps: projection.active_actions,
         awaiting_approval_steps: projection.awaiting_approval,
-        next_step_label,
+        next_step_label: projection.next_step_label.clone(),
         unverifiable_done_steps: projection.unverifiable_done,
         regressed_steps: projection.regressed,
         can_complete: projection.can_complete,
@@ -503,41 +479,28 @@ fn storage_signing_facts(facts: LocalSigningFacts) -> StorageLocalSigningFacts {
     }
 }
 
-#[derive(Debug, Clone)]
-struct DeltaEntry {
-    base_seq: u64,
-    seq: u64,
-    upserted_steps: Vec<RunbookStep>,
-    removed_step_ids: Vec<String>,
-    summary: Option<RunbookSummary>,
-}
+type RunbookDeltaMeta = Option<RunbookSummary>;
+type RunbookRingDelta = NavigatorDeltaEntry<RunbookStep, RunbookDeltaMeta>;
 
 struct RunbookRing {
-    epoch_id: String,
-    seq: u64,
+    inner: NavigatorDeltaRing<RunbookStep, RunbookDeltaMeta>,
     snapshot: RunbookSnapshot,
-    deltas: VecDeque<DeltaEntry>,
-    capacity: usize,
 }
 
 impl RunbookRing {
     fn new(epoch_id: String, capacity: usize, snapshot: RunbookSnapshot) -> Self {
+        let cards = steps_map(&snapshot);
         Self {
-            epoch_id,
-            seq: 1,
+            inner: NavigatorDeltaRing::new(epoch_id, capacity, 1, cards),
             snapshot,
-            deltas: VecDeque::new(),
-            capacity: capacity.max(1),
         }
     }
 
     fn apply(&mut self, next_epoch: impl FnOnce() -> String, next: RunbookSnapshot) -> Option<RunbookUpdate> {
         if snapshot_metadata_changed(&self.snapshot, &next) {
             let epoch_id = next_epoch();
-            self.epoch_id = epoch_id.clone();
-            self.seq = 1;
+            self.inner.reset(epoch_id.clone(), 1, steps_map(&next));
             self.snapshot = next.clone();
-            self.deltas.clear();
             return Some(RunbookUpdate::Reset {
                 epoch_id,
                 seq: 1,
@@ -545,59 +508,62 @@ impl RunbookRing {
                 reason: ResetReason::EpochChanged,
             });
         }
-        let delta = diff_steps(&self.snapshot, &next, self.seq);
-        if delta.is_none() && self.snapshot.summary == next.summary {
-            return None;
+        let summary_changed = self.snapshot.summary != next.summary;
+        let revision = self.inner.revision().saturating_add(1);
+        match self
+            .inner
+            .apply_revision_with_meta(revision, steps_map(&next), next.summary.clone(), summary_changed)
+        {
+            Ok(Some(entry)) => {
+                self.snapshot = next;
+                Some(RunbookUpdate::Delta {
+                    epoch_id: self.inner.epoch_id().to_owned(),
+                    entry,
+                })
+            }
+            Ok(None) => None,
+            Err(_) => {
+                let epoch_id = next_epoch();
+                self.inner.reset(epoch_id.clone(), 1, steps_map(&next));
+                self.snapshot = next.clone();
+                Some(RunbookUpdate::Reset {
+                    epoch_id,
+                    seq: 1,
+                    snapshot: next,
+                    reason: ResetReason::EpochChanged,
+                })
+            }
         }
-        let (upserted_steps, removed_step_ids) = delta.unwrap_or_default();
-        let base_seq = self.seq;
-        let seq = base_seq.saturating_add(1);
-        let entry = DeltaEntry {
-            base_seq,
-            seq,
-            upserted_steps,
-            removed_step_ids,
-            summary: next.summary.clone(),
-        };
-        self.seq = seq;
-        self.snapshot = next;
-        if self.deltas.len() >= self.capacity {
-            self.deltas.pop_front();
-        }
-        self.deltas.push_back(entry.clone());
-        Some(RunbookUpdate::Delta {
-            epoch_id: self.epoch_id.clone(),
-            entry,
-        })
     }
 
     fn catch_up(&self, resume_cursor: Option<&Cursor>) -> Vec<RunbookFrame> {
-        let Some(cursor) = resume_cursor else {
-            return snapshot_frames(&self.epoch_id, self.seq, &self.snapshot, ResetReason::Unspecified);
-        };
-        if cursor.epoch_id != self.epoch_id {
-            return snapshot_frames(&self.epoch_id, self.seq, &self.snapshot, ResetReason::EpochChanged);
+        let resume = resume_cursor.map(|cursor| (cursor.epoch_id.as_str(), cursor.seq));
+        match self.inner.catch_up(resume) {
+            CatchUpPlan::Snapshot {
+                epoch_id,
+                revision,
+                reason,
+                ..
+            } => snapshot_frames(&epoch_id, revision, &self.snapshot, proto_reset_reason(reason)),
+            CatchUpPlan::Deltas {
+                epoch_id,
+                revision,
+                deltas,
+            } => {
+                let mut frames: Vec<_> = deltas.iter().map(|entry| delta_frame(&epoch_id, entry)).collect();
+                frames.push(caught_up_frame(&epoch_id, revision));
+                frames
+            }
         }
-        if cursor.seq == self.seq {
-            return vec![caught_up_frame(&self.epoch_id, self.seq)];
-        }
-        if cursor.seq > self.seq {
-            return snapshot_frames(&self.epoch_id, self.seq, &self.snapshot, ResetReason::EpochChanged);
-        }
-        let oldest_base = self.deltas.front().map(|d| d.base_seq);
-        let Some(oldest_base) = oldest_base else {
-            return snapshot_frames(&self.epoch_id, self.seq, &self.snapshot, ResetReason::CursorExpired);
-        };
-        if cursor.seq < oldest_base {
-            return snapshot_frames(&self.epoch_id, self.seq, &self.snapshot, ResetReason::CursorExpired);
-        }
-        let mut frames = Vec::new();
-        for entry in self.deltas.iter().filter(|entry| entry.base_seq >= cursor.seq) {
-            frames.push(delta_frame(&self.epoch_id, entry));
-        }
-        frames.push(caught_up_frame(&self.epoch_id, self.seq));
-        frames
     }
+}
+
+fn steps_map(snapshot: &RunbookSnapshot) -> BTreeMap<String, RunbookStep> {
+    snapshot
+        .steps
+        .iter()
+        .map(|step| (step.step_id.clone(), step.clone()))
+        .collect()
 }
 
 fn snapshot_metadata_changed(prev: &RunbookSnapshot, next: &RunbookSnapshot) -> bool {
@@ -609,28 +575,11 @@ fn snapshot_metadata_changed(prev: &RunbookSnapshot, next: &RunbookSnapshot) -> 
         || prev.definition_sha256 != next.definition_sha256
 }
 
-fn diff_steps(
-    prev: &RunbookSnapshot,
-    next: &RunbookSnapshot,
-    _base_seq: u64,
-) -> Option<(Vec<RunbookStep>, Vec<String>)> {
-    let prev_map: BTreeMap<&str, &RunbookStep> = prev.steps.iter().map(|s| (s.step_id.as_str(), s)).collect();
-    let next_ids: BTreeSet<&str> = next.steps.iter().map(|s| s.step_id.as_str()).collect();
-    let mut upserted = Vec::new();
-    for step in &next.steps {
-        if prev_map.get(step.step_id.as_str()).copied() != Some(step) {
-            upserted.push(step.clone());
-        }
-    }
-    let removed: Vec<String> = prev_map
-        .keys()
-        .filter(|id| !next_ids.contains(*id))
-        .map(|id| (*id).to_owned())
-        .collect();
-    if upserted.is_empty() && removed.is_empty() {
-        None
-    } else {
-        Some((upserted, removed))
+fn proto_reset_reason(reason: NavigatorResetReason) -> ResetReason {
+    match reason {
+        NavigatorResetReason::Unspecified => ResetReason::Unspecified,
+        NavigatorResetReason::EpochChanged => ResetReason::EpochChanged,
+        NavigatorResetReason::CursorExpired => ResetReason::CursorExpired,
     }
 }
 
@@ -654,17 +603,17 @@ fn snapshot_frames(
     ]
 }
 
-fn delta_frame(epoch_id: &str, entry: &DeltaEntry) -> RunbookFrame {
+fn delta_frame(epoch_id: &str, entry: &RunbookRingDelta) -> RunbookFrame {
     RunbookFrame {
         cursor: Some(Cursor {
             epoch_id: epoch_id.to_owned(),
-            seq: entry.seq,
+            seq: entry.revision,
         }),
         body: Some(runbook_frame::Body::Delta(RunbookDelta {
-            base_seq: entry.base_seq,
-            upserted_steps: entry.upserted_steps.clone(),
-            removed_step_ids: entry.removed_step_ids.clone(),
-            summary: entry.summary.clone(),
+            base_seq: entry.base_revision,
+            upserted_steps: entry.upserted.clone(),
+            removed_step_ids: entry.removed_root_ids.clone(),
+            summary: entry.meta.clone(),
         })),
     }
 }
@@ -679,11 +628,12 @@ fn caught_up_frame(epoch_id: &str, seq: u64) -> RunbookFrame {
     }
 }
 
+/// Live update published by [`RunbookHub`] after a watched runbook changes.
 #[derive(Debug, Clone)]
-enum RunbookUpdate {
+pub enum RunbookUpdate {
     Delta {
         epoch_id: String,
-        entry: DeltaEntry,
+        entry: RunbookRingDelta,
     },
     Reset {
         epoch_id: String,
@@ -742,6 +692,11 @@ impl RunbookHub {
         &self.runtime
     }
 
+    #[cfg(test)]
+    async fn tracked_item_count(&self) -> usize {
+        self.items.lock().await.len()
+    }
+
     fn next_epoch_id(&self) -> String {
         let seq = self.epoch_counter.fetch_add(1, Ordering::Relaxed);
         format!("{}-{seq}", self.process_nonce)
@@ -756,40 +711,133 @@ impl RunbookHub {
     }
 
     pub fn spawn_change_listener(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+        const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
         let hub = Arc::clone(self);
         let mut changes = self.runtime.subscribe_runbook_changes();
         tokio::spawn(async move {
+            let mut pending_retries = BTreeSet::<String>::new();
+            let mut retry_backoff = INITIAL_RETRY_BACKOFF;
+            let retry_sleep = tokio::time::sleep(INITIAL_RETRY_BACKOFF);
+            tokio::pin!(retry_sleep);
             loop {
                 if *shutdown.borrow() {
                     break;
                 }
+                let has_retries = !pending_retries.is_empty();
                 tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
                     event = changes.recv() => {
+                        let mut changed = BTreeSet::<String>::new();
+                        let mut lagged = 0u64;
                         match event {
                             Ok(change) => {
-                                let state = hub.items.lock().await.get(&change.work_item_id).cloned();
-                                if let Some(state) = state {
-                                    let _ = hub.refresh_locked(&change.work_item_id, &state).await;
-                                }
+                                changed.insert(change.work_item_id);
                             }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::warn!(skipped, "runbook change notifications lagged; refreshing watched runbooks");
-                                let tracked: Vec<(String, Arc<ItemRunbookState>)> = {
-                                    let items = hub.items.lock().await;
-                                    items.iter().map(|(id, state)| (id.clone(), Arc::clone(state))).collect()
-                                };
-                                for (id, state) in tracked {
-                                    let _ = hub.refresh_locked(&id, &state).await;
-                                }
-                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => lagged += skipped,
                             Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                        for _ in 0..changes.len() {
+                            match changes.try_recv() {
+                                Ok(change) => {
+                                    changed.insert(change.work_item_id);
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(skipped)) => lagged += skipped,
+                                Err(_) => break,
+                            }
+                        }
+                        let targets: Vec<(String, Arc<ItemRunbookState>)> = {
+                            let mut items = hub.items.lock().await;
+                            items.retain(|_, state| state.tx.receiver_count() > 0);
+                            if lagged > 0 {
+                                tracing::warn!(skipped = lagged, "runbook change notifications lagged; refreshing watched runbooks");
+                                items.iter().map(|(id, state)| (id.clone(), Arc::clone(state))).collect()
+                            } else {
+                                changed
+                                    .into_iter()
+                                    .filter_map(|id| items.get(&id).map(Arc::clone).map(|state| (id, state)))
+                                    .collect()
+                            }
+                        };
+                        let was_empty = pending_retries.is_empty();
+                        for (work_item_id, result) in hub.refresh_items(targets).await {
+                            match result {
+                                Ok(()) => {
+                                    pending_retries.remove(&work_item_id);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        work_item_id = %work_item_id,
+                                        error = %error.message(),
+                                        "failed to refresh runbook after change; scheduling retry"
+                                    );
+                                    pending_retries.insert(work_item_id);
+                                }
+                            }
+                        }
+                        if pending_retries.is_empty() {
+                            retry_backoff = INITIAL_RETRY_BACKOFF;
+                        } else if was_empty {
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
+                        }
+                    }
+                    _ = &mut retry_sleep, if has_retries => {
+                        let targets: Vec<(String, Arc<ItemRunbookState>)> = {
+                            let items = hub.items.lock().await;
+                            pending_retries
+                                .iter()
+                                .filter_map(|id| items.get(id).map(|state| (id.clone(), Arc::clone(state))))
+                                .filter(|(_, state)| state.tx.receiver_count() > 0)
+                                .collect()
+                        };
+                        let mut still_failing = BTreeSet::new();
+                        for (work_item_id, result) in hub.refresh_items(targets).await {
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    work_item_id = %work_item_id,
+                                    error = %error.message(),
+                                    retry_in_ms = retry_backoff.as_millis() as u64,
+                                    "retry refreshing runbook failed"
+                                );
+                                still_failing.insert(work_item_id);
+                            }
+                        }
+                        pending_retries = still_failing;
+                        if pending_retries.is_empty() {
+                            retry_backoff = INITIAL_RETRY_BACKOFF;
+                        } else {
+                            retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
+                            retry_sleep.as_mut().reset(tokio::time::Instant::now() + retry_backoff);
                         }
                     }
                 }
             }
         })
+    }
+
+    async fn refresh_items(
+        &self,
+        targets: Vec<(String, Arc<ItemRunbookState>)>,
+    ) -> Vec<(String, Result<(), Box<Status>>)> {
+        futures::future::join_all(targets.into_iter().map(|(work_item_id, state)| async move {
+            let result = self.refresh_locked(&work_item_id, &state).await;
+            (work_item_id, result)
+        }))
+        .await
+    }
+
+    async fn remove_if_uninitialized(&self, work_item_id: &str, state: &Arc<ItemRunbookState>) {
+        let mut items = self.items.lock().await;
+        if let Some(entry) = items.get(work_item_id)
+            && Arc::ptr_eq(entry, state)
+            && entry.tx.receiver_count() == 0
+            && entry.refresh_lock.try_lock().is_ok()
+            && entry.ring.try_lock().is_ok_and(|ring| ring.is_none())
+        {
+            items.remove(work_item_id);
+        }
     }
 
     async fn refresh_locked(&self, work_item_id: &str, state: &Arc<ItemRunbookState>) -> Result<(), Box<Status>> {
@@ -822,15 +870,22 @@ impl RunbookHub {
         Ok(())
     }
 
-    async fn subscribe_and_catch_up(
+    /// Subscribe to live updates for `work_item_id` and return catch-up frames
+    /// for the optional resume cursor.
+    pub async fn subscribe_and_catch_up(
         &self,
         work_item_id: &str,
         resume_cursor: Option<Cursor>,
     ) -> Result<(Vec<RunbookFrame>, broadcast::Receiver<RunbookUpdate>), Box<Status>> {
         let state = self.item_state(work_item_id).await;
-        let _refresh_guard = state.refresh_lock.lock().await;
+        let refresh_guard = state.refresh_lock.lock().await;
         let rx = state.tx.subscribe();
-        self.load_and_apply(work_item_id, &state).await?;
+        if let Err(error) = self.load_and_apply(work_item_id, &state).await {
+            drop(refresh_guard);
+            drop(rx);
+            self.remove_if_uninitialized(work_item_id, &state).await;
+            return Err(error);
+        }
         let ring_guard = state.ring.lock().await;
         let ring = ring_guard
             .as_ref()
@@ -844,9 +899,13 @@ impl RunbookHub {
         resume_cursor: Option<Cursor>,
     ) -> Result<Vec<RunbookFrame>, Box<Status>> {
         let state = self.item_state(work_item_id).await;
-        let _refresh_guard = state.refresh_lock.lock().await;
-        if state.ring.lock().await.is_none() {
-            self.load_and_apply(work_item_id, &state).await?;
+        let refresh_guard = state.refresh_lock.lock().await;
+        if state.ring.lock().await.is_none()
+            && let Err(error) = self.load_and_apply(work_item_id, &state).await
+        {
+            drop(refresh_guard);
+            self.remove_if_uninitialized(work_item_id, &state).await;
+            return Err(error);
         }
         let ring_guard = state.ring.lock().await;
         let ring = ring_guard.as_ref().expect("runbook delta ring must be initialized");
@@ -878,6 +937,14 @@ impl StreamCursor {
             })
         }
     }
+}
+
+fn skip_queued_reset(cursor: &StreamCursor, epoch_id: &str, seq: u64) -> bool {
+    epoch_id == cursor.epoch_id && seq <= cursor.seq
+}
+
+fn catch_up_on_epoch_mismatch(cursor: &StreamCursor, epoch_id: &str) -> bool {
+    !cursor.epoch_id.is_empty() && epoch_id != cursor.epoch_id
 }
 
 enum WatchEvent {
@@ -955,6 +1022,10 @@ impl runbook_service_server::RunbookService for Runbooks {
     ) -> Result<Response<Self::WatchRunbookStream>, Status> {
         let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
         self.ensure_surface_enabled().map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let mut gate = RemoteStreamGate::open(&self.auth, caller).map_err(|error| *error)?;
         let input = request.into_inner();
         let hub = Arc::clone(self.hub().map_err(|error| *error)?);
@@ -1003,10 +1074,10 @@ impl runbook_service_server::RunbookService for Runbooks {
                     }
                     WatchEvent::Update(update) => match *update {
                         Ok(RunbookUpdate::Delta { epoch_id, entry }) => {
-                            if epoch_id != cursor_state.epoch_id || entry.seq <= cursor_state.seq {
+                            if epoch_id != cursor_state.epoch_id || entry.revision <= cursor_state.seq {
                                 continue;
                             }
-                            if entry.base_seq != cursor_state.seq {
+                            if entry.base_revision != cursor_state.seq {
                                 let frames = hub
                                     .catch_up_from_ring(&work_item_id, cursor_state.as_cursor())
                                     .await
@@ -1024,7 +1095,20 @@ impl runbook_service_server::RunbookService for Runbooks {
                             yield frame;
                         }
                         Ok(RunbookUpdate::Reset { epoch_id, seq, snapshot, reason }) => {
-                            if epoch_id == cursor_state.epoch_id && seq == cursor_state.seq {
+                            if skip_queued_reset(&cursor_state, &epoch_id, seq) {
+                                continue;
+                            }
+                            if catch_up_on_epoch_mismatch(&cursor_state, &epoch_id) {
+                                let frames = hub
+                                    .catch_up_from_ring(&work_item_id, cursor_state.as_cursor())
+                                    .await
+                                    .map_err(|error| *error)?;
+                                for frame in frames {
+                                    cursor_state.observe(&frame);
+                                    gate.check().map_err(|error| *error)?;
+                                    check_runbook_surface_flag(&stream_flags).map_err(|error| *error)?;
+                                    yield frame;
+                                }
                                 continue;
                             }
                             let frames = snapshot_frames(&epoch_id, seq, &snapshot, reason);
@@ -1074,6 +1158,10 @@ impl runbook_service_server::RunbookService for Runbooks {
         crate::session_service::touch_caller(&self.auth.store, &caller, None)
             .await
             .map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let caller = Self::runbook_caller(caller).map_err(|error| *error)?;
         let response = self
             .hub()
@@ -1125,6 +1213,10 @@ impl runbook_service_server::RunbookService for Runbooks {
         crate::session_service::touch_caller(&self.auth.store, &caller, None)
             .await
             .map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let caller = Self::runbook_caller(caller).map_err(|error| *error)?;
         let response = self
             .hub()
@@ -1145,17 +1237,22 @@ impl runbook_service_server::RunbookService for Runbooks {
         crate::session_service::touch_caller(&self.auth.store, &caller, None)
             .await
             .map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let caller = Self::runbook_caller(caller).map_err(|error| *error)?;
         let input = request.into_inner();
-        if self.step_actions.is_available()
-            && let Some(hub) = &self.hub
-        {
+        if let Some(hub) = &self.hub {
             let state = hub
                 .runtime()
                 .load_runbook_snapshot(&input.work_item_id)
                 .await
                 .map_err(|e| *e)?;
-            if let Some(step) = state.snapshot.steps.iter().find(|s| s.step_id == input.step_id) {
+            let Some(step) = state.snapshot.steps.iter().find(|s| s.step_id == input.step_id) else {
+                return Err(Status::not_found(format!("unknown step {}", input.step_id)));
+            };
+            if self.step_actions.is_available() {
                 let current = RunbookStepState::try_from(step.state).unwrap_or(RunbookStepState::Unspecified);
                 if !is_start_step_agent_state_legal(current) {
                     return Err(Status::failed_precondition(format!(
@@ -1182,6 +1279,10 @@ impl runbook_service_server::RunbookService for Runbooks {
         crate::session_service::touch_caller(&self.auth.store, &caller, None)
             .await
             .map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let caller = Self::runbook_caller(caller).map_err(|error| *error)?;
         let response = self
             .step_actions
@@ -1200,6 +1301,10 @@ impl runbook_service_server::RunbookService for Runbooks {
         crate::session_service::touch_caller(&self.auth.store, &caller, None)
             .await
             .map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let caller = Self::runbook_caller(caller).map_err(|error| *error)?;
         let response = self
             .step_actions
@@ -1207,5 +1312,176 @@ impl runbook_service_server::RunbookService for Runbooks {
             .await
             .map_err(|error| *error)?;
         Ok(Response::new(response))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct FailRuntime {
+        tx: broadcast::Sender<RunbookChange>,
+    }
+
+    impl FailRuntime {
+        fn new() -> Arc<Self> {
+            let (tx, _) = broadcast::channel(16);
+            Arc::new(Self { tx })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunbookRuntime for FailRuntime {
+        async fn load_runbook_snapshot(&self, work_item_id: &str) -> Result<RunbookSnapshotState, Box<Status>> {
+            Err(Box::new(Status::not_found(format!("no runbook for {work_item_id}"))))
+        }
+
+        async fn run_check(
+            &self,
+            _caller: RunbookCaller,
+            _request: RunCheckRequest,
+        ) -> Result<RunCheckResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        async fn record_local_signing_check(
+            &self,
+            _caller: RunbookCaller,
+            _work_item_id: &str,
+            _step_id: &str,
+            _facts: StorageLocalSigningFacts,
+        ) -> Result<RecordLocalSigningCheckResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        async fn mark_unverifiable_step_done(
+            &self,
+            _caller: RunbookCaller,
+            _request: MarkUnverifiableStepDoneRequest,
+        ) -> Result<MarkUnverifiableStepDoneResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        fn subscribe_runbook_changes(&self) -> broadcast::Receiver<RunbookChange> {
+            self.tx.subscribe()
+        }
+    }
+
+    struct SeededRuntime {
+        snapshot: StdMutex<RunbookSnapshot>,
+        tx: broadcast::Sender<RunbookChange>,
+    }
+
+    impl SeededRuntime {
+        fn new(snapshot: RunbookSnapshot) -> Arc<Self> {
+            let (tx, _) = broadcast::channel(16);
+            Arc::new(Self {
+                snapshot: StdMutex::new(snapshot),
+                tx,
+            })
+        }
+
+        fn emit(&self, work_item_id: &str) {
+            let _ = self.tx.send(RunbookChange {
+                work_item_id: work_item_id.to_owned(),
+            });
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunbookRuntime for SeededRuntime {
+        async fn load_runbook_snapshot(&self, _work_item_id: &str) -> Result<RunbookSnapshotState, Box<Status>> {
+            Ok(RunbookSnapshotState {
+                snapshot: self.snapshot.lock().unwrap().clone(),
+            })
+        }
+
+        async fn run_check(
+            &self,
+            _caller: RunbookCaller,
+            _request: RunCheckRequest,
+        ) -> Result<RunCheckResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        async fn record_local_signing_check(
+            &self,
+            _caller: RunbookCaller,
+            _work_item_id: &str,
+            _step_id: &str,
+            _facts: StorageLocalSigningFacts,
+        ) -> Result<RecordLocalSigningCheckResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        async fn mark_unverifiable_step_done(
+            &self,
+            _caller: RunbookCaller,
+            _request: MarkUnverifiableStepDoneRequest,
+        ) -> Result<MarkUnverifiableStepDoneResponse, Box<Status>> {
+            Err(Box::new(Status::unimplemented("unused")))
+        }
+
+        fn subscribe_runbook_changes(&self) -> broadcast::Receiver<RunbookChange> {
+            self.tx.subscribe()
+        }
+    }
+
+    fn sample_snapshot(work_item_id: &str) -> RunbookSnapshot {
+        RunbookSnapshot {
+            run_id: "rbr_1".into(),
+            work_item_id: work_item_id.to_owned(),
+            title: "Sample".into(),
+            source_kind: "inline_description".into(),
+            definition_sha256: "def-v1".into(),
+            summary: Some(RunbookSummary::default()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_first_load_drops_uninitialized_hub_entry() {
+        let hub = RunbookHub::new(FailRuntime::new());
+        let err = hub.subscribe_and_catch_up("task_missing", None).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert_eq!(hub.tracked_item_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn unwatched_hub_entries_are_evicted_on_change() {
+        let runtime = SeededRuntime::new(sample_snapshot("task_1"));
+        let hub = RunbookHub::new(runtime.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        hub.spawn_change_listener(shutdown_rx);
+        let (_frames, rx) = hub.subscribe_and_catch_up("task_1", None).await.unwrap();
+        assert_eq!(hub.tracked_item_count().await, 1);
+        drop(rx);
+        runtime.emit("task_1");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if hub.tracked_item_count().await == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unwatched hub entry should be evicted");
+    }
+
+    #[test]
+    fn skip_queued_reset_covers_same_epoch_and_older_seq() {
+        let cursor = StreamCursor {
+            epoch_id: "e1".into(),
+            seq: 5,
+        };
+        assert!(skip_queued_reset(&cursor, "e1", 5));
+        assert!(skip_queued_reset(&cursor, "e1", 1));
+        assert!(!skip_queued_reset(&cursor, "e1", 6));
+        assert!(!skip_queued_reset(&cursor, "e2", 1));
+        assert!(catch_up_on_epoch_mismatch(&cursor, "e2"));
+        assert!(!catch_up_on_epoch_mismatch(&cursor, "e1"));
+        assert!(!catch_up_on_epoch_mismatch(&StreamCursor::default(), "e2"));
     }
 }
