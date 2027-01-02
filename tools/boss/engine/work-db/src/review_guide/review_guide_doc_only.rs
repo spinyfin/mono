@@ -51,28 +51,44 @@ impl WorkDb {
     }
 
     /// Mirror runtime changes and reclassify local captures before invalidating board projections.
+    ///
+    /// One unreadable packet must not abort the apply: the metadata mirror is
+    /// written first so a later engine start sees the same value, and remaining
+    /// rows still reclassify. Packets are loaded one at a time so startup does
+    /// not hold every source blob in memory.
     pub fn set_doc_only_manifest_pairing(&self, enabled: bool) -> Result<()> {
         if self.doc_only_manifest_pairing_enabled()? == enabled {
             return Ok(());
         }
-        let ids = {
-            let conn = self.connect()?;
-            let mut stmt = conn.prepare("SELECT id FROM pr_review_guide_source_comparisons")?;
-            stmt.query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let captures = ids
-            .iter()
-            .map(|id| self.get_pr_review_guide_comparison_by_id(id))
-            .collect::<Result<Vec<_>>>()?;
+        let artifact_root = self.artifact_root()?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![crate::flags::DOC_ONLY_MANIFEST_PAIRING.name, enabled.to_string()],
         )?;
-        for capture in captures.into_iter().flatten() {
-            record(&tx, &capture.comparison_id, &capture.packet)?;
+        let rows = {
+            let mut stmt = tx.prepare("SELECT id, packet_path, packet_hash FROM pr_review_guide_source_comparisons")?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (comparison_id, packet_path, packet_hash) in rows {
+            match load_packet(&artifact_root, packet_path.as_deref(), &packet_hash) {
+                Ok(packet) => record(&tx, &comparison_id, &packet)?,
+                Err(error) => {
+                    tracing::warn!(
+                        comparison_id,
+                        error = %error,
+                        "skipping unreadable review-guide source comparison while applying doc_only_manifest_pairing"
+                    );
+                }
+            }
         }
         tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
         tx.commit()?;
@@ -273,6 +289,70 @@ mod tests {
             )
             .unwrap();
         assert!(stored, "a stale old-rule classification corrects on re-check");
+    }
+
+    fn persist_paired_design_capture(
+        db: &WorkDb,
+        root: &str,
+        sequence: i64,
+        head: &str,
+        stem: &str,
+    ) -> PrReviewGuideSourceCapture {
+        let mut packet = review_guide_source_packet("base", head);
+        packet.files = vec![
+            file(&format!("tools/boss/docs/designs/{stem}.md")),
+            file(&format!("tools/boss/docs/designs/{stem}.attentions.json")),
+        ];
+        let PrSourceCapturePersistOutcome::Stored(capture) = db
+            .persist_pr_review_guide_source_capture(root, sequence, PrSourceCaptureTrigger::Creation, &packet)
+            .unwrap()
+        else {
+            panic!("capture expected")
+        };
+        capture
+    }
+
+    fn stored_doc_only(db: &WorkDb, comparison_id: &str) -> bool {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT doc_only FROM pr_review_guide_source_comparisons WHERE id = ?1",
+                [comparison_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn pairing_toggle_skips_an_unreadable_packet_and_reclassifies_the_rest() {
+        let (dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "pairing toggle with a bad packet");
+        let readable = persist_paired_design_capture(&db, &root, 1, "readable-head", "foo");
+        let unreadable = persist_paired_design_capture(&db, &root, 2, "unreadable-head", "bar");
+        assert!(stored_doc_only(&db, &readable.comparison_id));
+        assert!(stored_doc_only(&db, &unreadable.comparison_id));
+        std::fs::write(
+            dir.path().join(unreadable.packet_path.as_ref().unwrap()),
+            b"invalid packet",
+        )
+        .unwrap();
+        assert!(
+            db.get_pr_review_guide_comparison_by_id(&unreadable.comparison_id)
+                .is_err()
+        );
+
+        db.set_doc_only_manifest_pairing(false).unwrap();
+        assert!(!db.doc_only_manifest_pairing_enabled().unwrap());
+        assert!(!stored_doc_only(&db, &readable.comparison_id));
+        assert!(
+            stored_doc_only(&db, &unreadable.comparison_id),
+            "unreadable row keeps its last classification"
+        );
+
+        db.set_doc_only_manifest_pairing(true).unwrap();
+        assert!(db.doc_only_manifest_pairing_enabled().unwrap());
+        assert!(stored_doc_only(&db, &readable.comparison_id));
+        assert!(stored_doc_only(&db, &unreadable.comparison_id));
     }
 
     #[test]
