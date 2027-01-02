@@ -577,7 +577,12 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
     if query_task(conn, work_item_id)?.is_some_and(|task| {
         matches!(
             task.blocked_reason.as_deref(),
-            Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed")
+            Some(
+                "worker_failed"
+                    | "awaiting_operator_answer"
+                    | "question_dismissed"
+                    | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+            )
         ) || crate::declared_incomplete::holds_dispatch(&task)
     }) || positioning_hold_active(conn, work_item_id)?
     {
@@ -867,8 +872,6 @@ pub(crate) fn abandoned_never_started(conn: &Connection, execution: &WorkExecuti
     )?)
 }
 
-const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
-
 /// SQL true when `{we}` is a terminal row whose item still has open
 /// `repo_unresolved` attention and now resolves a repo — the reconcile
 /// continuation arm. `{we}` and `{t}` are compile-time aliases.
@@ -890,7 +893,7 @@ fn answered_repo_unresolved_continuation_sql(we: &str, t: &str) -> String {
                        AND attn.kind = '{kind}'
                        AND attn.status = 'open')
          AND {repo}",
-        terminal = TERMINAL_EXECUTION_STATUSES_SQL,
+        terminal = crate::terminal_execution_statuses_sql(),
         kind = kind,
         repo = repo,
         we = we,
@@ -2145,7 +2148,8 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             actor,
             "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL,
                  last_status_actor = ?3, updated_at = ?2
-             WHERE id = ?1 AND status = 'blocked' AND blocked_reason IN ('worker_failed', 'awaiting_operator_answer', 'question_dismissed')",
+             WHERE id = ?1 AND status = 'blocked'
+               AND blocked_reason IN ('worker_failed', 'awaiting_operator_answer', 'awaiting_gatekeeper', 'question_dismissed')",
             params![work_item_id, now, actor],
         )?;
 

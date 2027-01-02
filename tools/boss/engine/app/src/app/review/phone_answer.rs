@@ -203,6 +203,14 @@ fn map_error(
                 detail: message,
             })
         }
+        OperatorQuestionAnswerError::Protocol(
+            error @ (OperatorQuestionError::Ambiguous { .. } | OperatorQuestionError::LiveExecution { .. }),
+        ) => Ok(ClientAnswerOwnerQuestionResponse {
+            question_id: question_id.to_owned(),
+            outcome: i32::from(ClientOwnerQuestionAnswerOutcome::Refused),
+            recorded_answer: None,
+            detail: error.to_string(),
+        }),
         OperatorQuestionAnswerError::CiRerunProvider(err) => {
             tracing::error!(error = %format!("{err:#}"), "phone answer could not re-run CI");
             Err(Box::new(GrpcStatus::internal(CI_RERUN_NOT_STARTED)))

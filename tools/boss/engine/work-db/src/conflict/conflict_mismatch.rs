@@ -27,12 +27,9 @@ use boss_protocol::{
     OperatorAnswerType, OperatorQuestion, OperatorQuestionView,
 };
 
-const TERMINAL_EXECUTION_STATUSES: &str = "'completed', 'failed', 'cancelled', 'orphaned', 'abandoned'";
-
 /// Archive mechanism recorded on the conflict revision a *Rewrite* answer
 /// replaces with a port revision.
 pub const ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER: &str = "conflict_rewrite_answer";
-
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record a worker's `architectural_mismatch` stop on its live attempt.
@@ -194,8 +191,9 @@ pub(crate) fn mark_operator_forced_admission_in_tx(tx: &Transaction<'_>, work_it
             &format!(
                 "SELECT id FROM work_executions
                  WHERE work_item_id = ?1
-                   AND status NOT IN ({TERMINAL_EXECUTION_STATUSES})
-                 ORDER BY created_at DESC, id DESC LIMIT 1"
+                   AND status NOT IN ({})
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                crate::terminal_execution_statuses_sql()
             ),
             [work_item_id],
             |row| row.get(0),

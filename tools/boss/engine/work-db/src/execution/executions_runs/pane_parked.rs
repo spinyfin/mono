@@ -222,6 +222,14 @@ impl WorkDb {
             None,
         )?;
         let mut pending = PendingEvents::new();
+        crate::question_lookup::park_if_terminal_execution_left_question_in_tx(
+            &tx,
+            &mut pending,
+            execution_id,
+            &updated.work_item_id,
+            &now,
+            "terminal_execution_with",
+        )?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(updated))

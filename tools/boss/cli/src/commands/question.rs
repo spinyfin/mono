@@ -7,6 +7,10 @@ use clap::Args;
 pub(crate) struct TaskAnswerArgs {
     #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     pub id: String,
+    /// Resolve a friendly short id against this product (slug or id),
+    /// overriding BOSS_PRODUCT and the app selection.
+    #[arg(long)]
+    pub product: Option<String>,
     /// Answer a genuine yes/no question Yes. On a question whose answers have
     /// names (for example Split / Bypass limit) this still works and means the
     /// first option, so existing scripts and older clients keep answering.
@@ -28,6 +32,10 @@ pub(crate) struct TaskAnswerArgs {
 pub(crate) struct TaskDismissQuestionArgs {
     #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     pub id: String,
+    /// Resolve a friendly short id against this product (slug or id),
+    /// overriding BOSS_PRODUCT and the app selection.
+    #[arg(long)]
+    pub product: Option<String>,
     /// Dismiss only this question, which must belong to the item.
     #[arg(long)]
     pub question: Option<String>,

@@ -9,7 +9,7 @@ pub use operator_questions::{AnswerFlags, OperatorAnswerOutcome};
 pub(crate) use operator_questions::{
     OPERATOR_QUESTION_RECORD_SELECT, QuestionInsertOutcome, authorization_block, choice_block, declined_block,
     file_count_bypass_authorization_block, insert_question_with_liveness, map_question, question_parkable,
-    question_restart, withdraw_questions,
+    question_restart, select_open_question_by_item_order_sql, withdraw_questions,
 };
 use poll::{read_pr_observation_columns, retain_known_poll_value, stage_merge_flow_poll_events};
 #[doc(hidden)]
@@ -133,13 +133,14 @@ fn park_task_for_worker_failure_basis_with_reason(
     let Some(task) = query_task(tx, work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
         return Ok(());
     };
+    let has_open_question = crate::question_lookup::item_has_open_operator_question(tx, work_item_id)?;
     let linked_detail = if question.is_some() && blocked_reason_override.is_none() {
         crate::question_dedup::linked_blocked_detail_for_item(tx, work_item_id)?
     } else {
         None
     };
     let trimmed = diagnostic.trim();
-    let target_blocked_reason = blocked_reason_override.unwrap_or(if question.is_some() {
+    let target_blocked_reason = blocked_reason_override.unwrap_or(if has_open_question {
         "awaiting_operator_answer"
     } else {
         "worker_failed"
@@ -148,8 +149,8 @@ fn park_task_for_worker_failure_basis_with_reason(
         TaskStatus::Active | TaskStatus::Todo => {
             let detail_text = match (linked_detail.as_deref(), question) {
                 (Some(detail), _) => detail,
-                (None, Some(q)) => q.text.as_str(),
-                (None, None) => trimmed,
+                (None, Some(q)) if has_open_question => q.text.as_str(),
+                _ => trimmed,
             };
             crate::task_status_audit::execute(
                 tx,
@@ -172,12 +173,45 @@ fn park_task_for_worker_failure_basis_with_reason(
         }
         TaskStatus::Blocked
             if task.blocked_reason.is_some()
-                && (!trimmed.is_empty() || task.blocked_reason.as_deref() == Some("worker_failed")) =>
+                && (!trimmed.is_empty()
+                    || has_open_question
+                    || matches!(
+                        task.blocked_reason.as_deref(),
+                        Some("worker_failed" | "awaiting_operator_answer")
+                    )) =>
         {
             let folded = match task.blocked_detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(existing) if trimmed.is_empty() => existing.to_owned(),
                 Some(existing) => format!("{existing}\n\n{trimmed}"),
                 None => trimmed.to_owned(),
+            };
+            let reconciled_blocked_reason = if has_open_question
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some("worker_failed" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER | "question_dismissed")
+                ) {
+                Some("awaiting_operator_answer")
+            } else if !has_open_question && task.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
+                Some(
+                    if crate::question_lookup::item_has_pending_gatekeeper_hold(tx, work_item_id)? {
+                        boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+                    } else {
+                        "worker_failed"
+                    },
+                )
+            } else {
+                task.blocked_reason.as_deref()
+            };
+            let detail_to_write = if reconciled_blocked_reason == Some("awaiting_operator_answer")
+                && task.blocked_reason.as_deref() != Some("awaiting_operator_answer")
+            {
+                match (linked_detail.as_deref(), question) {
+                    (Some(detail), _) => detail.to_owned(),
+                    (None, Some(q)) => q.text.clone(),
+                    (None, None) => folded,
+                }
+            } else {
+                folded
             };
             crate::task_status_audit::execute(
                 tx,
@@ -190,12 +224,12 @@ fn park_task_for_worker_failure_basis_with_reason(
                  WHERE id = ?1 AND deleted_at IS NULL AND status = 'blocked' AND blocked_reason IS NOT NULL",
                 params![
                     work_item_id,
-                    folded,
+                    detail_to_write,
                     now,
-                    task.blocked_reason.as_deref(),
-                    question.is_none()
+                    reconciled_blocked_reason,
+                    !has_open_question
                         && basis.waives_progression_grace()
-                        && task.blocked_reason.as_deref() == Some("worker_failed"),
+                        && reconciled_blocked_reason == Some("worker_failed"),
                 ],
             )?;
         }
@@ -2903,62 +2937,6 @@ impl WorkDb {
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(before != after)
-    }
-
-    /// Write the Merging-UI columns for `work_item_id` directly — the
-    /// Trunk-owned counterpart to [`Self::update_task_pr_poll_state`],
-    /// whose `preserve_merge_queue_state` gate deliberately keeps the
-    /// GitHub probe off these two columns for a `trunk_queue` product.
-    ///
-    /// Two callers: `app::review::handle_trunk_queue_merge`'s optimistic
-    /// write right after a successful `submitPullRequest`, and the Trunk
-    /// queue poller on every observation (including the `NULL, NULL`
-    /// Review snap-back when an entry leaves the queue).
-    ///
-    /// Returns whether the stored pair actually moved. The poller re-derives
-    /// identical JSON on most sweeps, and the macOS app is push-only — so
-    /// without this the poller would either publish a `work_item_changed`
-    /// per PR per 15 s regardless of news, or have to re-read the row
-    /// itself to tell. Does not stamp `updated_at`, consistent with
-    /// `update_task_pr_poll_state` also leaving it alone.
-    pub fn set_task_merge_queue_state(
-        &self,
-        work_item_id: &str,
-        merge_queue_state: Option<&str>,
-        merge_queue_detail: Option<&str>,
-    ) -> Result<bool> {
-        let conn = self.connect()?;
-        // `IS NOT` (not `<>`) so a NULL on either side compares as a value:
-        // `NULL <> 'queued'` is NULL, i.e. not true, which would silently
-        // swallow the very first write and the snap-back back to NULL.
-        let changed = conn.execute(
-            "UPDATE tasks SET merge_queue_state = ?2, merge_queue_detail = ?3 \
-             WHERE id = ?1 AND deleted_at IS NULL \
-               AND (merge_queue_state IS NOT ?2 OR merge_queue_detail IS NOT ?3)",
-            params![work_item_id, merge_queue_state, merge_queue_detail],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// The currently stored `merge_queue_detail` blob for `work_item_id`,
-    /// if any.
-    ///
-    /// Used by the Trunk queue poller to seed a fresh write's
-    /// `section_order` from the value the last renumbering pass settled
-    /// on, rather than a provisional one derived fresh from this probe's
-    /// raw queue position — which, whenever the real Trunk queue has any
-    /// non-Boss-tracked member ahead of a tracked one, differs from the
-    /// renumbered value and would otherwise be immediately overwritten
-    /// (and republished) again every single pass.
-    pub fn get_task_merge_queue_detail(&self, work_item_id: &str) -> Result<Option<String>> {
-        let detail = self
-            .query_opt(
-                "SELECT merge_queue_detail FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                params![work_item_id],
-                |row| row.get::<_, Option<String>>(0),
-            )?
-            .flatten();
-        Ok(detail)
     }
 }
 

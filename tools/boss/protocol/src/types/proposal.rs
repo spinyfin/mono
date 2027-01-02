@@ -2937,47 +2937,14 @@ pub struct OperatorQuestionRecord {
     pub ci_rerun_on_yes: Option<CiRerunOnYes>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum OperatorQuestionError {
-    NotFound,
-    Conflict {
-        state: String,
-        answer: Option<OperatorAnswer>,
-    },
-    ValidationFailed {
-        message: String,
-    },
-}
+#[path = "proposal_operator_question_error.rs"]
+mod operator_question_error;
 
-impl std::fmt::Display for OperatorQuestionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound => write!(f, "no operator question found for that id"),
-            Self::Conflict { state, answer } => {
-                write!(f, "the question can no longer be answered (state: {state}")?;
-                match answer {
-                    Some(OperatorAnswer::YesNo { value }) => {
-                        write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
-                    }
-                    Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
-                    Some(OperatorAnswer::PerItemChoice { choices }) => {
-                        let summary = choices
-                            .iter()
-                            .map(|(id, value)| format!("{id}={value}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        write!(f, ", recorded answer: {summary}")?;
-                    }
-                    None => {}
-                }
-                write!(f, ")")
-            }
-            Self::ValidationFailed { message } => write!(f, "invalid answer: {message}"),
-        }
-    }
-}
-impl std::error::Error for OperatorQuestionError {}
+pub use operator_question_error::{OpenOperatorQuestionSummary, OperatorQuestionError};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "proposal_tests.rs"]
+mod lookup_tests;
