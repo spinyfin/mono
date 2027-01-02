@@ -122,6 +122,100 @@ final class ProseWrappingTests: XCTestCase {
         XCTAssertNil(result.wrapOffset(at: 19), "Closing delimiter line")
     }
 
+    func testSwiftPromptWithBacktickShellReferencesWraps() async throws {
+        let source = #"""
+        let prompt = """
+            The Boss session launches with `$BOSS_BIN_DIR` prepended to `PATH`,
+            pointing at the binaries bundled inside this app bundle for the session.
+            command for a worker to run, or when in doubt), use `$BOSS_BIN`
+            (full path to `boss`) or `$BOSS_BIN_DIR/bossctl`. Never substitute
+            ### 4. Heredoc for descriptions with backticks / `$vars`
+            Use `--description "$(cat <<'EOF' … EOF)"` when the description contains code, file paths, or shell metacharacters.
+            """
+        """#
+        let result = try await highlight(source, .swift)
+        let lines = source.components(separatedBy: "\n")
+        let prose = [
+            "The Boss session launches",
+            "use `$BOSS_BIN`",
+            "or `$BOSS_BIN_DIR/bossctl`",
+            "Heredoc for descriptions",
+            "Use `--description",
+        ]
+        for fragment in prose {
+            let index = try XCTUnwrap(lines.firstIndex { $0.contains(fragment) }, fragment)
+            XCTAssertNotNil(result.wrapOffset(at: index + 1), fragment)
+        }
+    }
+
+    func testMarkdownInlineCodeSpanOpenersWrapProse() async throws {
+        let proseLines = [
+            "`$BOSS_BIN_DIR` is the bundled binary directory for this session.",
+            "Use `$BOSS_BIN_DIR` to find the bundled binary directory for this session.",
+            "Use\t`$BOSS_BIN_DIR` to find the bundled binary directory for this session.",
+            "Use (`$BOSS_BIN_DIR`) to find the bundled binary directory for this session.",
+            "Use **`$BOSS_BIN_DIR`** to find the bundled binary directory for this session.",
+        ]
+        for proseLine in proseLines {
+            let source = #"""
+            let prompt = """
+                \#(proseLine)
+                This second prose line gives the string enough ordinary words to wrap.
+                """
+            """#
+            let result = try await highlight(source, .swift)
+            XCTAssertEqual(result.wrapOffset(at: 2), 4, proseLine)
+        }
+    }
+
+    func testShellScriptExpansionsAndBacktickCommandsStayUnwrapped() async throws {
+        let scriptLines = [
+            "branch=`git rev-parse $REF`",
+            "$(cat file)",
+            "printf `$CMD`",
+            "child=$!",
+            // A space before the opening backtick makes this look like a
+            // Markdown code span, but the span itself starts with shell.
+            "run `git rev-parse $REF`",
+            "run `child=$!`",
+            "run `echo $CMD`",
+            "run `$CMD",
+        ]
+        for scriptLine in scriptLines {
+            let source = #"""
+            let script = """
+                \#(scriptLine)
+                This prose sentence would wrap if the whole string were not detected as a script.
+                """
+            """#
+            let result = try await highlight(source, .swift)
+            for lineNumber in 1...4 {
+                XCTAssertNil(result.wrapOffset(at: lineNumber),
+                             "\(scriptLine) line \(lineNumber) must not wrap")
+            }
+        }
+    }
+
+    func testFencedShellInsideWrappingStringStaysUnwrapped() async throws {
+        let source = #"""
+        let prompt = """
+            This paragraph explains the deployment procedure in ordinary prose for reviewers reading the guide.
+            ```sh
+            run `git rev-parse $REF`
+            printf `$CMD`
+            ```
+            This closing paragraph explains what the deployment command guarantees for callers.
+            """
+        """#
+        let result = try await highlight(source, .swift)
+        XCTAssertEqual(result.wrapOffset(at: 2), 4)
+        for lineNumber in 3...6 {
+            XCTAssertNil(result.wrapOffset(at: lineNumber),
+                         "Fenced line \(lineNumber) must not wrap")
+        }
+        XCTAssertEqual(result.wrapOffset(at: 7), 4)
+    }
+
     func testSwiftRawMultilineStringWrapsProseAndSkipsInterpolation() async throws {
         let source = ##"""
         let raw = #"""

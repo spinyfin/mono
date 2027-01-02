@@ -642,10 +642,72 @@ public enum ProseWrapping {
         return b == UInt8(ascii: "-") || b == UInt8(ascii: "+")
     }
 
+    /// A backtick opens a Markdown inline code span only at the start of a line
+    /// or after whitespace, `(`, or `*`. This deliberately excludes shell
+    /// command substitution with a backtick immediately after `=`, where the
+    /// variable is still real shell evidence.
+    private static func isMarkdownInlineCodeOpener(_ slice: ArraySlice<UInt8>,
+                                                   at index: Int) -> Bool {
+        guard slice[index] == UInt8(ascii: "`") else { return false }
+        guard index > slice.startIndex else { return true }
+        let previous = slice[index - 1]
+        return previous == 0x20 || previous == 0x09
+            || previous == UInt8(ascii: "(") || previous == UInt8(ascii: "*")
+    }
+
+    private static func closingMarkdownInlineCode(_ slice: ArraySlice<UInt8>,
+                                                  after opener: Int) -> Int? {
+        var idx = opener + 1
+        while idx < slice.endIndex {
+            if slice[idx] == UInt8(ascii: "`") { return idx }
+            idx += 1
+        }
+        return nil
+    }
+
+    /// Inline code normally quotes text rather than executing it. Keep shell
+    /// detection for spans that themselves start like shell, plus the
+    /// punctuation-only expansions that do not read as prose variable names.
+    private static func markdownCodeSpanRequiresShellScan(_ span: ArraySlice<UInt8>) -> Bool {
+        if startsWithASCII(span, "#!") { return true }
+        if isShellSetOption(span) { return true }
+        if startsWithASCII(span, "if [") || startsWithASCII(span, "if [[") { return true }
+        if startsWithShellCommand(span) { return true }
+        var idx = span.startIndex
+        while idx < span.endIndex {
+            if span[idx] == UInt8(ascii: "$"), idx + 1 < span.endIndex {
+                let next = span[idx + 1]
+                if next == UInt8(ascii: "@") || next == UInt8(ascii: "*")
+                    || next == UInt8(ascii: "#") || next == UInt8(ascii: "?")
+                    || next == UInt8(ascii: "$") || next == UInt8(ascii: "!") {
+                    return true
+                }
+                if next == UInt8(ascii: "(") {
+                    // A quoted `"$(...)"` inside a prose code span is a
+                    // description of a command, not necessarily a script.
+                    if idx == span.startIndex || span[idx - 1] != UInt8(ascii: "\"") {
+                        return true
+                    }
+                }
+            }
+            idx += 1
+        }
+        return false
+    }
+
     private static func hasShellExpansion(_ slice: ArraySlice<UInt8>,
                                            ignoresTemplateSubstitution: Bool) -> Bool {
         var idx = slice.startIndex
         while idx < slice.endIndex {
+            if slice[idx] == UInt8(ascii: "`"),
+               isMarkdownInlineCodeOpener(slice, at: idx),
+               let close = closingMarkdownInlineCode(slice, after: idx) {
+                let span = slice[(idx + 1)..<close]
+                if !markdownCodeSpanRequiresShellScan(span) {
+                    idx = close + 1
+                    continue
+                }
+            }
             if slice[idx] == UInt8(ascii: "$"), idx + 1 < slice.endIndex {
                 let next = slice[idx + 1]
                 if next == UInt8(ascii: "{") {
