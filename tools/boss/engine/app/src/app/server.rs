@@ -258,48 +258,6 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
     }
 }
 
-/// Spawn the GitHub OAuth auth-state forwarder.
-///
-/// At boot it restores any keychain-persisted token (so the status surface
-/// reflects a prior connection across engine restarts), then hands the
-/// controller's state channel to [`run_auth_forwarder`], which:
-/// - pushes the display-safe [`GitHubAuthStateDto`] on the `github.auth` topic
-///   whenever it differs from the last one pushed, so subscribed frontends
-///   re-render, and
-/// - runs the org/SSO probe ([`probe_and_record_org_state`]) once per
-///   authorization that lands as `Authorized { org_state: Unknown }`.
-///
-/// A probe that resolves to `Unknown` (no GitHub-tracked product, transient
-/// failure) is not retried by this loop: re-probing is the job of the
-/// on-demand recheck (`GitHubAuthStatus`, and a product's tracker config
-/// changing), both via [`github_auth::spawn_org_recheck`]. A newly connected
-/// session reads the current state with its connect-time `GitHubAuthStatus`.
-fn spawn_github_auth_forwarder(server_state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let controller = server_state.github_auth.clone();
-        // Restore a persisted token (if any) before subscribing, so the first
-        // loop iteration sees the restored `Authorized { Unknown }` state and
-        // runs the org probe.
-        controller.restore_from_store();
-
-        let rx = controller.subscribe();
-        let probe_state = server_state.clone();
-        let broadcast_state = server_state.clone();
-        run_auth_forwarder(
-            rx,
-            |token| {
-                let server_state = probe_state.clone();
-                async move { github_auth::spawn_org_recheck(server_state, token) }
-            },
-            |dto| {
-                let server_state = broadcast_state.clone();
-                async move { server_state.broadcast_github_auth_state(dto).await }
-            },
-        )
-        .await;
-    })
-}
-
 /// What `WorkConfig::events_socket_path` should be after this `serve` call,
 /// given the path the config already carries and the path (if any) this call
 /// is about to bind.
@@ -2844,20 +2802,7 @@ async fn serve_scoped(
     // Only armed for test-fixture engines (watched_parent_pid is Some).
     let orphan_trigger = Arc::new(Notify::new());
     if let Some(ppid) = watched_parent_pid {
-        let trigger = orphan_trigger.clone();
-        boss_task_scope::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if !process_is_alive(ppid) {
-                    tracing::warn!(
-                        parent_pid = ppid,
-                        "parent process exited — test-fixture engine orphaned; exiting cleanly"
-                    );
-                    trigger.notify_one();
-                    break;
-                }
-            }
-        });
+        spawn_parent_watchdog(ppid, orphan_trigger.clone());
     }
 
     tracing::info!(

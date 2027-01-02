@@ -23,7 +23,8 @@ use crate::work::{
     BeginEngineHostSessionOutcome, HostClockSampleTrigger, OpenEngineHostSession, PersistHostTimingStep,
     RecordOrderlyEngineShutdown, WorkDb,
 };
-use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, UnboundedSubscription};
+use boss_engine_callback_loops as callbacks;
+use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use boss_host_suspension::{
     BracketConfig, BracketOutcome, ClockError, HostClock, HostClockSample, HostClockSampler, SampleStep,
     SamplerAvailability, SamplerDiagnostics, evaluate_bracket, platform_clock,
@@ -386,12 +387,6 @@ impl HostTimingState {
             _ => {}
         }
     }
-
-    fn drain_boundary_events(&self, events: &mut UnboundedSubscription) {
-        while let Ok(event) = events.try_recv() {
-            self.apply_boundary_event(event);
-        }
-    }
 }
 
 fn step_sample(step: &SampleStep) -> &HostClockSample {
@@ -738,44 +733,92 @@ fn spawn_inner(
     // After a host suspension, one fresh post-wake sample is wanted rather
     // than a catch-up burst of ticks.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let periodic = boss_task_scope::spawn(async move {
-        loop {
-            ticker.tick().await;
-            if loop_state.shutdown.started.load(Ordering::Acquire) {
-                break;
-            }
-            if matches!(
-                loop_state.poll_once("periodic"),
-                Err(ClockError::UnsupportedPlatform { .. })
-            ) {
-                break;
-            }
-        }
-    });
-
-    let events = event_subscription.take().map(|mut events| {
-        let event_state = Arc::clone(&state);
-        boss_task_scope::spawn(async move {
-            loop {
-                if event_state.shutdown.started.load(Ordering::Acquire) {
-                    event_state.drain_boundary_events(&mut events);
-                    break;
+    let periodic = callbacks::spawn_custom(
+        callbacks::TaskScope,
+        callbacks::RegistrationSpec::new(
+            "host_timing_periodic",
+            callbacks::CallbackKind::Sweep,
+            callbacks::Schedule::Fixed {
+                interval,
+                initial_delay: interval,
+            },
+        ),
+        (),
+        move |()| {
+            let state = loop_state.clone();
+            async move {
+                if state.shutdown.started.load(Ordering::Acquire) {
+                    return false;
                 }
-                tokio::select! {
-                    biased;
-                    _ = event_state.shutdown.notify.notified() => {
-                        event_state.drain_boundary_events(&mut events);
-                        break;
-                    }
-                    event = events.recv() => {
-                        match event {
-                            Some(event) => event_state.apply_boundary_event(event),
-                            None => break,
+                !matches!(state.poll_once("periodic"), Err(ClockError::UnsupportedPlatform { .. }))
+            }
+        },
+        {
+            let mut ticker = Some(ticker);
+            move |callback| {
+                let mut ticker = ticker.take().expect("host timing runs once");
+                async move {
+                    loop {
+                        ticker.tick().await;
+                        if !callback.invoke(()).await {
+                            break;
                         }
                     }
                 }
             }
-        })
+        },
+    );
+
+    let events = event_subscription.take().map(|events| {
+        let event_state = Arc::clone(&state);
+        let handler_state = Arc::clone(&state);
+        let mut events = Some(events);
+        callbacks::spawn_custom(
+            callbacks::TaskScope,
+            callbacks::RegistrationSpec::new(
+                "host_timing_events",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            Event::ExecutionStatusChanged {
+                execution_id: "fixture-execution".into(),
+                task_id: "fixture-task".into(),
+                status: "running".into(),
+            },
+            move |event| {
+                let state = handler_state.clone();
+                async move {
+                    state.apply_boundary_event(event);
+                }
+            },
+            move |callback| {
+                let mut events = events.take().expect("host timing events run once");
+                let event_state = event_state.clone();
+                async move {
+                    loop {
+                        if event_state.shutdown.started.load(Ordering::Acquire) {
+                            while let Ok(event) = events.try_recv() {
+                                callback.invoke(event).await;
+                            }
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = event_state.shutdown.notify.notified() => {
+                                while let Ok(event) = events.try_recv() { callback.invoke(event).await; }
+                                break;
+                            }
+                            event = events.recv() => match event {
+                                Some(event) => { callback.invoke(event).await; }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+            },
+        )
     });
 
     HostTimingMonitor {
@@ -794,6 +837,35 @@ mod tests {
     use super::*;
 
     const BASE_WALL_MS: i64 = 1_796_400_000_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn registered_host_timing_passes_attribute_persisted_samples_without_waiting() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+        let (_dir, db) = crate::test_support::open_db_arc();
+        let clock = FakeHostClock::new(LOCAL_HOST_ID, "fixture-boot", BASE_WALL_MS);
+        let registry = CallbackRegistry::for_fixtures();
+        let monitor = registry.sync_scope(|| {
+            spawn_with_store(
+                Box::new(clock.clone()),
+                HostTimingConfig::default(),
+                db.clone(),
+                Arc::new(EventBus::new()),
+            )
+        });
+        let before = monitor.diagnostics().samples_taken;
+        clock.advance_awake(Duration::from_secs(5));
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let start = tokio::time::Instant::now();
+        for registration in registry.registrations() {
+            driver.invoke(registration.id()).await.unwrap();
+            assert!(coverage.statement_count(registration.id()) > 0);
+        }
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(monitor.diagnostics().samples_taken > before);
+        assert!(db.latest_engine_host_session(LOCAL_HOST_ID).unwrap().is_some());
+        monitor.abort();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn monitor_samples_startup_periodic_sleep_and_orderly_shutdown() {

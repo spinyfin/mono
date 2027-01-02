@@ -58,6 +58,7 @@ APP_DEPS = [
     "//tools/boss/engine/driver-quota",
     "//tools/boss/engine/editorial",
     "//tools/boss/engine/effort",
+    "//tools/boss/engine/callback-loops",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine-handoff",
     "//tools/boss/engine/experiments",

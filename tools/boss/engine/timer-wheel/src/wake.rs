@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use boss_engine_callback_loops as callbacks;
 use boss_event_bus::{Event, EventBus, EventKind, Subscription, TopicFilter};
 use tokio::task::JoinHandle;
 
@@ -58,29 +59,44 @@ pub fn spawn_wake_loop(
 ) -> JoinHandle<()> {
     // Subscribe before returning so an immediate change is not lost.
     let events = bus.subscribe(TopicFilter::kinds([EventKind::Timer, EventKind::WorkItemChanged]));
-    boss_task_scope::spawn(run(wheel, events, deadline_id, source, clock))
+    callbacks::spawn_custom(
+        callbacks::TaskScope,
+        callbacks::RegistrationSpec::new(
+            deadline_id,
+            callbacks::CallbackKind::EventSubscriber,
+            callbacks::Schedule::EventDriven {
+                initial_delay: Duration::ZERO,
+            },
+        ),
+        (),
+        move |()| {
+            let source = source.clone();
+            let clock = clock.clone();
+            let wheel = wheel.clone();
+            async move {
+                let now = clock();
+                if source.next_due().is_some_and(|due| due <= now) {
+                    source.fire_due(now).await;
+                }
+                let now = clock();
+                let nap = source
+                    .next_due()
+                    .filter(|due| *due > now)
+                    .map_or(RECHECK, |due| Duration::from_secs(due.abs_diff(now)).min(RECHECK));
+                wheel.schedule_after(deadline_id, nap);
+                nap
+            }
+        },
+        {
+            let mut events = Some(events);
+            move |callback| run(callback, events.take().expect("wake loop runs once"), deadline_id)
+        },
+    )
 }
 
-async fn run(
-    wheel: Arc<TimerWheel>,
-    mut events: Subscription,
-    deadline_id: &'static str,
-    source: Arc<dyn WakeSource>,
-    clock: WallClock,
-) {
+async fn run(callback: callbacks::CustomCallback<(), Duration>, mut events: Subscription, deadline_id: &str) {
     loop {
-        let now = clock();
-        if source.next_due().is_some_and(|due| due <= now) {
-            source.fire_due(now).await;
-        }
-        // A wake still overdue here failed to fire; retry it at the recheck
-        // interval rather than spinning on it.
-        let now = clock();
-        let nap = source
-            .next_due()
-            .filter(|due| *due > now)
-            .map_or(RECHECK, |due| Duration::from_secs(due.abs_diff(now)).min(RECHECK));
-        wheel.schedule_after(deadline_id, nap);
+        let nap = callback.invoke(()).await;
         // Bus delivery is best-effort, so a dropped timer event must not stall
         // the loop.
         let backstop = tokio::time::sleep(nap + RECHECK);

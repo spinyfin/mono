@@ -1,4 +1,6 @@
+mod callbacks;
 use super::*;
+use callbacks::{PollCallbacks, PollRequest, PollResult};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -800,393 +802,283 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
     // keep the parameter count under clippy::too_many_arguments.
     kicks: (Arc<Notify>, boss_event_bus::Subscription),
 ) -> tokio::task::JoinHandle<()> {
-    let LoopServices {
-        cube_client,
-        completion_handler,
-        trunk_queue_api,
-        host,
-        active_products,
-        detection_stall,
-        ci_stall,
-        ci_log_reader_factory,
-        pr_diff_fetcher,
-    } = services;
-    let (kick, mut pr_reconcile_requests) = kicks;
-    let poll_loop = async move {
-        let quiesce_window = Duration::from_secs(15).min(interval / 4);
-        let mut schedule = PrPollSchedule::default();
-        // Phase timing and the walk rotations, kept across passes and
-        // outside each pass future so both survive a pass dropped at its
-        // budget.
-        let pass_state = PassState::with_ci_stall_signal(ci_stall);
-        let mut pr_requests_closed = false;
-        // The queue's own conflict evictions go straight to the host's conflict
-        // lane: GitHub often still calls such a PR mergeable.
-        let mut trunk_probe = crate::trunk_queue_poller::TrunkQueueProbe::new()
-            .with_conflict_lane(Arc::clone(&host) as Arc<dyn crate::host::ConflictHandling>);
-        let _passes = host.start_passes();
-        // Conflict remediation runs on the host's bounded background tasks, never
-        // on this detection path; see `SweepHost::on_conflict_detected`.
-        let budget = pass_budget(interval);
-        loop {
-            // With the sweep flag off no full sweep runs: the wait loop below
-            // still serves keyed reconcile requests and the merge-queue
-            // observer, and re-checks the flag each interval.
-            let last_run_at = if !loop_arms(sweep_enabled()).full_sweep {
-                Instant::now()
-            } else {
-                // Refresh the shared-token budget from GitHub before probing so
-                // this sweep's cadence reflects spend by every consumer (siblings,
-                // the release job, ad-hoc `gh`) — not just the poller's own last
-                // batch — and so the first sweep on boot isn't blind at the
-                // `i64::MAX` sentinel. Free (0 GraphQL points) and best-effort.
-                gh_scope(callers::MERGE_POLLER_BUDGET_REFRESH, refresh_rate_limit_budget()).await;
-                pass_state.set_active_products(active_products.active_product_ids().await);
-                // Ahead of the pass so its stranded-attempt rescue never hands a
-                // granted attempt to a worker without the coordinator's focus.
-                crate::resume_reserved_coordinator_attempts(work_db.as_ref(), publisher.as_ref(), &GhPrStateChecker)
-                    .await;
-                // Scoped so every GitHub call this pass makes — including the
-                // ones inside helpers the adaptive path also uses — is
-                // attributed to the batched full sweep rather than blended
-                // with the per-PR path below. The two have very different
-                // per-point efficiency, and a single "merge_poller" bucket
-                // would confirm whichever culprit you already suspected.
-                let completed = run_pass_within_budget(
-                    "full_sweep",
-                    budget,
-                    interval,
-                    &metrics,
-                    pass_state.trace(),
-                    gh_scope(
-                        callers::MERGE_POLLER_SWEEP,
-                        run_one_pass_tracked(
-                            work_db.as_ref(),
-                            probe.as_ref(),
-                            publisher.as_ref(),
-                            SweepHandlers {
-                                cube_client: Some(cube_client.as_ref()),
-                                completion_handler: Some(completion_handler.as_ref()),
-                                host: Some(host.as_ref()),
-                                parked_ids: None,
-                            },
-                            &pass_state,
-                            budget,
-                        ),
-                    ),
-                )
-                .await;
-                let last_run_at = Instant::now();
-                // An abandoned pass, or a pass that yielded at the open-walk
-                // reserve with open PRs still unwalked, is a health signal: it
-                // stays on the engine health report until a pass walks every
-                // open candidate.
-                record_pass_result(
-                    &detection_stall,
-                    completed.is_some(),
-                    &pass_state.trace().timings(),
-                    budget,
-                    boss_engine_utils::epoch_time::now_epoch_secs(),
-                );
-                let (outcome, observations) = match completed {
-                    Some((outcome, observations)) => (outcome, Some(observations)),
-                    None => (SweepOutcome::default(), None),
-                };
-                record_sweep_metrics(&metrics, &outcome);
-                if outcome.total_transitions() > 0 || outcome.pr_recheck_unresolved > 0 {
-                    tracing::info!(
-                        merged = outcome.merged,
-                        conflict_flagged = outcome.conflict_flagged,
-                        conflict_cleared = outcome.conflict_cleared,
-                        ci_flagged = outcome.ci_flagged,
-                        ci_cleared = outcome.ci_cleared,
-                        pr_recheck_recovered = outcome.pr_recheck_recovered,
-                        pr_recheck_unresolved = outcome.pr_recheck_unresolved,
-                        merge_queue_rebounced = outcome.merge_queue_rebounced,
-                        late_pr_recovered = outcome.late_pr_recovered,
-                        revision_invalidated = outcome.revision_invalidated,
-                        worker_stopped_on_review = outcome.worker_stopped_on_review,
-                        comments_reopened = outcome.comments_reopened,
-                        closed_unmerged = outcome.closed_unmerged,
-                        orphaned_revisions_settled = outcome.orphaned_revisions_settled,
-                        trunk_episodes_adopted = outcome.trunk_episodes_adopted,
-                        "merge poller: sweep transitions",
-                    );
-                }
-
-                // Reconcile the adaptive schedule against what this sweep just
-                // probed. The sweep already knows every candidate's tier — it
-                // took the probe — so the schedule is driven from that instead
-                // of re-reading all four candidate lists and seeding a Hot
-                // guess that costs an adaptive probe to correct.
-                //
-                // PRs the sweep covers at least as promptly as their own tier
-                // would (every Cold PR, at today's 60s sweep vs 180s Cold) hold
-                // no slot at all: an adaptive poll for them is a duplicate of a
-                // probe the sweep just made. They are still polled — by the
-                // sweep, sooner — and every exclusion is logged with its reason.
-                //
-                // An abandoned pass has no observations, and the schedule is
-                // left as the last completed pass built it — see
-                // `apply_pass_observations`.
-                if let Some(exclusions) =
-                    schedule.apply_pass_observations(observations.as_deref(), last_run_at, interval)
-                {
-                    ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
-                    if exclusions.total() > 0 || schedule.tracked() > 0 {
-                        tracing::debug!(
-                            adaptive_tracked = schedule.tracked(),
-                            observed = observations.as_ref().map_or(0, Vec::len),
-                            excluded_terminal = exclusions.terminal,
-                            excluded_covered_by_full_sweep = exclusions.covered_by_full_sweep,
-                            "merge poller: adaptive poll schedule reconciled against sweep observations",
-                        );
-                    }
-                }
-
-                last_run_at
-            };
-
-            // Wait for the periodic full-sweep interval, an activation
-            // kick, a targeted kick, or the next PR's adaptive poll time —
-            // whichever comes first. Kicks received within the quiesce
-            // window are silently absorbed — the inner loop keeps
-            // listening so the first kick that arrives after the window
-            // has elapsed triggers a pass immediately. The adaptive-timer
-            // and targeted-kick arms never `break 'wait`: reconciling one
-            // PR is not a full sweep, so neither resets `last_run_at` or
-            // the full-sweep quiesce clock — they just reschedule that PR
-            // and keep waiting.
-            'wait: loop {
-                let now = Instant::now();
-                let elapsed = now.duration_since(last_run_at);
-                // Stretch the full-sweep cadence alongside the per-PR
-                // adaptive tiers (`PollTier::interval`) once the hourly
-                // GitHub quota is running low — see
-                // `rate_limit_throttle_factor`. A no-op (factor 1.0) once
-                // quota is healthy.
-                let throttle = rate_limit_throttle_factor();
-                let effective_interval = if throttle > 1.0 {
-                    interval.mul_f64(throttle)
-                } else {
-                    interval
-                };
-                let remaining_interval = effective_interval.saturating_sub(elapsed);
-                let pr_wait = schedule
-                    .next_due()
-                    .map(|at| at.saturating_duration_since(now))
-                    .unwrap_or(NO_PR_DUE_WAIT);
-                // The Trunk observer's own cadence: 15s while an entry is
-                // testing, 30s while entries only wait, and a bare
-                // local-DB rescan when nothing is enqueued. Deliberately
-                // NOT folded into `remaining_interval`: it must be able to
-                // tick faster than the 60s full sweep without dragging the
-                // GitHub probe (and its API quota) along with it.
-                let trunk_wait = trunk_probe.next_wake_at(now).saturating_duration_since(now);
-                let arms = loop_arms(sweep_enabled());
-                tokio::select! {
-                    _ = crate::shared_ci::wait_for_due(probe.as_ref()), if arms.adaptive => {
-                        let mut due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
-                        for extra in schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW) {
-                            if !due.contains(&extra) {
-                                due.push(extra);
-                            }
-                        }
-                        if !due.is_empty() {
-                            record_adaptive_batch(&metrics, due.len());
-                            if let Some((outcome, observations)) = reconcile_batch_within_budget(
-                                &metrics,
-                                gh_scope(callers::MERGE_POLLER_ADAPTIVE, crate::sweep::reconcile_batch_with_state(
-                                    work_db.as_ref(),
-                                    probe.as_ref(),
-                                    publisher.as_ref(),
-                                    SweepHandlers {
-                                        cube_client: Some(cube_client.as_ref()),
-                                        completion_handler: Some(completion_handler.as_ref()),
-                                        host: Some(host.as_ref()),
-                                        parked_ids: None,
-                                    },
-                                    Some(&pass_state),
-                                    &due,
-                                )),
-                                &due,
-                            ).await {
-                                record_sweep_metrics(&metrics, &outcome);
-                                let now = Instant::now();
-                                for (pr_url, tier) in &observations {
-                                    schedule.reschedule(pr_url, *tier, now, interval);
-                                }
-                                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
-                            }
-                        }
-                        if let Some(service) = probe.ci_observations() {
-                            service.defer_due();
-                        }
-                    }
-                    _ = tokio::time::sleep(remaining_interval) => {
-                        break 'wait;
-                    }
-                    _ = tokio::time::sleep(trunk_wait), if arms.merge_queue => {
-                        // Rides the poller's loop but ticks on its own
-                        // faster cadence, so it gets its own bucket
-                        // rather than inflating the sweep's.
-                        let outcome = gh_scope(
-                            callers::TRUNK_QUEUE_POLLER,
-                            trunk_probe.run_pass(
-                                &crate::trunk_queue_poller::TrunkSweepContext {
-                                    contract_fetcher: &crate::queue_ci_contract::ProviderFetcher,
-                                    work_db: work_db.as_ref(),
-                                    publisher: publisher.as_ref(),
-                                    api: trunk_queue_api.as_ref(),
-                                },
-                                Instant::now(),
-                            ),
-                        ).await;
-                        crate::trunk_queue_poller::record_pass_metrics(&metrics, &outcome);
-                        if outcome.is_noteworthy() {
-                            tracing::info!(
-                                queues_probed = outcome.queues_probed,
-                                entry_lookups = outcome.entry_lookups,
-                                state_writes = outcome.state_writes,
-                                intents_retired = outcome.intents_retired,
-                                probe_failures = outcome.probe_failures,
-                                attentions_filed = outcome.attentions_filed,
-                                "merge poller: trunk queue pass",
-                            );
-                        }
-                    }
-                    _ = tokio::time::sleep(pr_wait), if arms.adaptive => {
-                        // Everything due within the coalescing window goes
-                        // out as ONE batch. The un-batched predecessor
-                        // reconciled the due set one PR at a time, and a
-                        // single-PR GraphQL query costs the same 1-point
-                        // minimum as a 25-PR one — so per-PR reconciling
-                        // spent 2 points per PR while the batched sweep
-                        // spent ~1 point per *hundred nodes* across all of
-                        // them. Reaching forward by the window is what makes
-                        // the due set bigger than one; see
-                        // `ADAPTIVE_COALESCE_WINDOW`.
-                        let mut due = schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW);
-                        let ci_due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
-                        let drained_shared_ci = !ci_due.is_empty();
-                        for extra in ci_due {
-                            if !due.contains(&extra) {
-                                due.push(extra);
-                            }
-                        }
-                        if due.is_empty() {
-                            continue;
-                        }
-                        record_adaptive_batch(&metrics, due.len());
-                        // Bounded like the full sweep: this runs inside
-                        // the wait `select!`, so an unbounded reconcile
-                        // stalls the trunk observer, the activation kick,
-                        // and every other PR's adaptive timer with it.
-                        //
-                        // Its own gh scope, kept distinct from the sweep's:
-                        // the two paths have very different per-point
-                        // efficiency, and one blended bucket would confirm
-                        // whichever culprit you already suspected.
-                        let Some((outcome, observations)) = reconcile_batch_within_budget(
-                            &metrics,
-                            gh_scope(
-                                callers::MERGE_POLLER_ADAPTIVE,
-                                crate::sweep::reconcile_batch_with_state(
-                                    work_db.as_ref(),
-                                    probe.as_ref(),
-                                    publisher.as_ref(),
-                                    SweepHandlers {
-                                        cube_client: Some(cube_client.as_ref()),
-                                        completion_handler: Some(completion_handler.as_ref()),
-                                        host: Some(host.as_ref()),
-                                        parked_ids: None,
-                                    },
-                                    Some(&pass_state),
-                                    &due,
-                                ),
-                            ),
-                            &due,
-                        )
-                        .await
-                        else {
-                            // Timed out: these PRs hold no adaptive slot for
-                            // now; the next full sweep's observations re-add
-                            // the ones that still warrant one.
-                            if drained_shared_ci
-                                && let Some(service) = probe.ci_observations()
-                            {
-                                service.defer_due();
-                            }
-                            continue;
-                        };
-                        if drained_shared_ci
-                            && let Some(service) = probe.ci_observations()
-                        {
-                            service.defer_due();
-                        }
-                        record_sweep_metrics(&metrics, &outcome);
-                        if outcome.total_transitions() > 0 {
-                            tracing::info!(
-                                pr_count = due.len(),
-                                merged = outcome.merged,
-                                conflict_flagged = outcome.conflict_flagged,
-                                conflict_cleared = outcome.conflict_cleared,
-                                ci_flagged = outcome.ci_flagged,
-                                ci_cleared = outcome.ci_cleared,
-                                merge_queue_rebounced = outcome.merge_queue_rebounced,
-                                "merge poller: batched adaptive reconcile transitions",
-                            );
-                        }
-                        let now = Instant::now();
-                        for (pr_url, tier) in &observations {
-                            schedule.reschedule(pr_url, *tier, now, interval);
-                        }
-                        ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
-                    }
-                    _ = kick.notified() => {
-                        let now = Instant::now();
-                        let since_last = now.saturating_duration_since(last_run_at);
-                        if kick_clears_quiesce(last_run_at, now, quiesce_window) {
-                            tracing::debug!(
-                                since_last_ms = since_last.as_millis(),
-                                "merge poller: activation kick → immediate sweep",
-                            );
-                            break 'wait;
-                        }
-                        tracing::debug!(
-                            since_last_ms = since_last.as_millis(),
-                            quiesce_ms = quiesce_window.as_millis(),
-                            "merge poller: kick within quiesce window, absorbing",
-                        );
-                    }
-                    event = pr_reconcile_requests.recv(), if arms.requested && !pr_requests_closed => {
-                        // Due passengers retain the batched query savings of the adaptive path.
-                        let due = if arms.adaptive && matches!(&event, Some(Event::PrReconcileRequested { .. })) {
-                            schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
+    use boss_engine_callback_loops as registered;
+    let host = services.host.clone();
+    let passes = Arc::new(
+        PollCallbacks::builder()
+            .work_db(work_db)
+            .probe(probe.clone())
+            .publisher(publisher)
+            .interval(interval)
+            .metrics(metrics.clone())
+            .pass_state(PassState::with_ci_stall_signal(services.ci_stall.clone()))
+            .trunk_probe(tokio::sync::Mutex::new(
+                crate::trunk_queue_poller::TrunkQueueProbe::new()
+                    .with_conflict_lane(host.clone() as Arc<dyn crate::host::ConflictHandling>),
+            ))
+            .services(services)
+            .build(),
+    );
+    let handler = passes.clone();
+    let (kick, pr_reconcile_requests) = kicks;
+    let mut pr_reconcile_requests = Some(pr_reconcile_requests);
+    registered::spawn_custom(
+        registered::TaskScope,
+        registered::RegistrationSpec::new(
+            "merge_poller",
+            registered::CallbackKind::Sweep,
+            registered::Schedule::fixed(interval),
+        ),
+        PollRequest::Trunk,
+        move |request| {
+            let passes = handler.clone();
+            crate::ci_watch::with_poller_ci_overrides(
+                passes.services.ci_log_reader_factory.clone(),
+                passes.services.pr_diff_fetcher.clone(),
+                async move { passes.run(request).await },
+            )
+        },
+        move |callback| {
+            let mut pr_reconcile_requests = pr_reconcile_requests.take().expect("merge poller runs once");
+            let probe = probe.clone();
+            let host = host.clone();
+            let metrics = metrics.clone();
+            let passes = passes.clone();
+            let kick = kick.clone();
+            crate::ci_watch::with_poller_ci_overrides(
+                passes.services.ci_log_reader_factory.clone(),
+                passes.services.pr_diff_fetcher.clone(),
+                async move {
+                    let quiesce_window = Duration::from_secs(15).min(interval / 4);
+                    let mut schedule = PrPollSchedule::default();
+                    let mut pr_requests_closed = false;
+                    let _passes = host.start_passes();
+                    // Conflict remediation runs on the host's bounded background tasks, never
+                    // on this detection path; see `SweepHost::on_conflict_detected`.
+                    loop {
+                        // With the sweep flag off no full sweep runs: the wait loop below
+                        // still serves keyed reconcile requests and the merge-queue
+                        // observer, and re-checks the flag each interval.
+                        let last_run_at = if !loop_arms(sweep_enabled()).full_sweep {
+                            Instant::now()
                         } else {
-                            Vec::new()
-                        };
-                        let services = PrReconcileServices::builder()
-                            .work_db(work_db.as_ref()).probe(probe.as_ref()).publisher(publisher.as_ref())
-                            .cube_client(cube_client.as_ref()).completion_handler(completion_handler.as_ref())
-                            .host(host.as_ref()).due(due).build();
-                        if let Some(observations) = handle_pr_reconcile_request(
-                            event, &mut pr_requests_closed, services, &metrics,
-                        ).await {
-                            let now = Instant::now();
-                            for (url, tier) in &observations {
-                                schedule.reschedule(url, *tier, now, interval);
+                            let PollResult::Full(last_run_at, observations) = callback.invoke(PollRequest::Full).await
+                            else {
+                                unreachable!()
+                            };
+                            // Reconcile the adaptive schedule against what this sweep just
+                            // probed. The sweep already knows every candidate's tier — it
+                            // took the probe — so the schedule is driven from that instead
+                            // of re-reading all four candidate lists and seeding a Hot
+                            // guess that costs an adaptive probe to correct.
+                            //
+                            // PRs the sweep covers at least as promptly as their own tier
+                            // would (every Cold PR, at today's 60s sweep vs 180s Cold) hold
+                            // no slot at all: an adaptive poll for them is a duplicate of a
+                            // probe the sweep just made. They are still polled — by the
+                            // sweep, sooner — and every exclusion is logged with its reason.
+                            //
+                            // An abandoned pass has no observations, and the schedule is
+                            // left as the last completed pass built it — see
+                            // `apply_pass_observations`.
+                            if let Some(exclusions) =
+                                schedule.apply_pass_observations(observations.as_deref(), last_run_at, interval)
+                            {
+                                ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                                if exclusions.total() > 0 || schedule.tracked() > 0 {
+                                    tracing::debug!(
+                                        adaptive_tracked = schedule.tracked(),
+                                        observed = observations.as_ref().map_or(0, Vec::len),
+                                        excluded_terminal = exclusions.terminal,
+                                        excluded_covered_by_full_sweep = exclusions.covered_by_full_sweep,
+                                        "merge poller: adaptive poll schedule reconciled against sweep observations",
+                                    );
+                                }
                             }
-                            ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+
+                            last_run_at
+                        };
+
+                        // Wait for the periodic full-sweep interval, an activation
+                        // kick, a targeted kick, or the next PR's adaptive poll time —
+                        // whichever comes first. Kicks received within the quiesce
+                        // window are silently absorbed — the inner loop keeps
+                        // listening so the first kick that arrives after the window
+                        // has elapsed triggers a pass immediately. The adaptive-timer
+                        // and targeted-kick arms never `break 'wait`: reconciling one
+                        // PR is not a full sweep, so neither resets `last_run_at` or
+                        // the full-sweep quiesce clock — they just reschedule that PR
+                        // and keep waiting.
+                        'wait: loop {
+                            let now = Instant::now();
+                            let elapsed = now.duration_since(last_run_at);
+                            // Stretch the full-sweep cadence alongside the per-PR
+                            // adaptive tiers (`PollTier::interval`) once the hourly
+                            // GitHub quota is running low — see
+                            // `rate_limit_throttle_factor`. A no-op (factor 1.0) once
+                            // quota is healthy.
+                            let throttle = rate_limit_throttle_factor();
+                            let effective_interval = if throttle > 1.0 {
+                                interval.mul_f64(throttle)
+                            } else {
+                                interval
+                            };
+                            let remaining_interval = effective_interval.saturating_sub(elapsed);
+                            let pr_wait = schedule
+                                .next_due()
+                                .map(|at| at.saturating_duration_since(now))
+                                .unwrap_or(NO_PR_DUE_WAIT);
+                            // The Trunk observer's own cadence: 15s while an entry is
+                            // testing, 30s while entries only wait, and a bare
+                            // local-DB rescan when nothing is enqueued. Deliberately
+                            // NOT folded into `remaining_interval`: it must be able to
+                            // tick faster than the 60s full sweep without dragging the
+                            // GitHub probe (and its API quota) along with it.
+                            let trunk_wait = passes
+                                .trunk_probe
+                                .lock()
+                                .await
+                                .next_wake_at(now)
+                                .saturating_duration_since(now);
+                            let arms = loop_arms(sweep_enabled());
+                            tokio::select! {
+                                _ = crate::shared_ci::wait_for_due(probe.as_ref()), if arms.adaptive => {
+                                    let mut due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
+                                    for extra in schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW) {
+                                        if !due.contains(&extra) {
+                                            due.push(extra);
+                                        }
+                                    }
+                                    if !due.is_empty() {
+                                        record_adaptive_batch(&metrics, due.len());
+                                        if let PollResult::Adaptive(Some((outcome, observations))) = callback.invoke(PollRequest::Adaptive(due)).await {
+                                            record_sweep_metrics(&metrics, &outcome);
+                                            let now = Instant::now();
+                                            for (pr_url, tier) in &observations {
+                                                schedule.reschedule(pr_url, *tier, now, interval);
+                                            }
+                                            ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                                        }
+                                    }
+                                    if let Some(service) = probe.ci_observations() {
+                                        service.defer_due();
+                                    }
+                                }
+                                _ = tokio::time::sleep(remaining_interval) => {
+                                    break 'wait;
+                                }
+                                _ = tokio::time::sleep(trunk_wait), if arms.merge_queue => {
+                                    // Rides the poller's loop but ticks on its own
+                                    // faster cadence, so it gets its own bucket
+                                    // rather than inflating the sweep's.
+                                    callback.invoke(PollRequest::Trunk).await;
+                                }
+                                _ = tokio::time::sleep(pr_wait), if arms.adaptive => {
+                                    // Everything due within the coalescing window goes
+                                    // out as ONE batch. The un-batched predecessor
+                                    // reconciled the due set one PR at a time, and a
+                                    // single-PR GraphQL query costs the same 1-point
+                                    // minimum as a 25-PR one — so per-PR reconciling
+                                    // spent 2 points per PR while the batched sweep
+                                    // spent ~1 point per *hundred nodes* across all of
+                                    // them. Reaching forward by the window is what makes
+                                    // the due set bigger than one; see
+                                    // `ADAPTIVE_COALESCE_WINDOW`.
+                                    let mut due = schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW);
+                                    let ci_due = crate::shared_ci::due_within(probe.as_ref(), ADAPTIVE_COALESCE_WINDOW);
+                                    let drained_shared_ci = !ci_due.is_empty();
+                                    for extra in ci_due {
+                                        if !due.contains(&extra) {
+                                            due.push(extra);
+                                        }
+                                    }
+                                    if due.is_empty() {
+                                        continue;
+                                    }
+                                    record_adaptive_batch(&metrics, due.len());
+                                    // Bounded like the full sweep: this runs inside
+                                    // the wait `select!`, so an unbounded reconcile
+                                    // stalls the trunk observer, the activation kick,
+                                    // and every other PR's adaptive timer with it.
+                                    //
+                                    // Its own gh scope, kept distinct from the sweep's:
+                                    // the two paths have very different per-point
+                                    // efficiency, and one blended bucket would confirm
+                                    // whichever culprit you already suspected.
+                                    let PollResult::Adaptive(Some((outcome, observations))) = callback.invoke(PollRequest::Adaptive(due.clone())).await
+                                    else {
+                                        // Timed out: these PRs hold no adaptive slot for
+                                        // now; the next full sweep's observations re-add
+                                        // the ones that still warrant one.
+                                        if drained_shared_ci
+                                            && let Some(service) = probe.ci_observations()
+                                        {
+                                            service.defer_due();
+                                        }
+                                        continue;
+                                    };
+                                    if drained_shared_ci
+                                        && let Some(service) = probe.ci_observations()
+                                    {
+                                        service.defer_due();
+                                    }
+                                    record_sweep_metrics(&metrics, &outcome);
+                                    if outcome.total_transitions() > 0 {
+                                        tracing::info!(
+                                            pr_count = due.len(),
+                                            merged = outcome.merged,
+                                            conflict_flagged = outcome.conflict_flagged,
+                                            conflict_cleared = outcome.conflict_cleared,
+                                            ci_flagged = outcome.ci_flagged,
+                                            ci_cleared = outcome.ci_cleared,
+                                            merge_queue_rebounced = outcome.merge_queue_rebounced,
+                                            "merge poller: batched adaptive reconcile transitions",
+                                        );
+                                    }
+                                    let now = Instant::now();
+                                    for (pr_url, tier) in &observations {
+                                        schedule.reschedule(pr_url, *tier, now, interval);
+                                    }
+                                    ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                                }
+                                _ = kick.notified() => {
+                                    let now = Instant::now();
+                                    let since_last = now.saturating_duration_since(last_run_at);
+                                    if kick_clears_quiesce(last_run_at, now, quiesce_window) {
+                                        tracing::debug!(
+                                            since_last_ms = since_last.as_millis(),
+                                            "merge poller: activation kick → immediate sweep",
+                                        );
+                                        break 'wait;
+                                    }
+                                    tracing::debug!(
+                                        since_last_ms = since_last.as_millis(),
+                                        quiesce_ms = quiesce_window.as_millis(),
+                                        "merge poller: kick within quiesce window, absorbing",
+                                    );
+                                }
+                                event = pr_reconcile_requests.recv(), if arms.requested && !pr_requests_closed => {
+                                    // Due passengers retain the batched query savings of the adaptive path.
+                                    let due = if arms.adaptive && matches!(&event, Some(Event::PrReconcileRequested { .. })) {
+                                        schedule.drain_due_within(Instant::now(), ADAPTIVE_COALESCE_WINDOW)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let PollResult::Requested(closed, observations) = callback.invoke(PollRequest::Requested(event, due)).await else { unreachable!() };
+                                    pr_requests_closed = closed;
+                                    if let Some(observations) = observations {
+                                        let now = Instant::now();
+                                        for (url, tier) in &observations {
+                                            schedule.reschedule(url, *tier, now, interval);
+                                        }
+                                        ADAPTIVE_TRACKED.set(&metrics, schedule.tracked() as i64);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
-        }
-    };
-    boss_task_scope::spawn(crate::ci_watch::with_poller_ci_overrides(
-        ci_log_reader_factory,
-        pr_diff_fetcher,
-        Box::pin(poll_loop),
-    ))
+                },
+            )
+        },
+    )
 }

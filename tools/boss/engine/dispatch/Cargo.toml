@@ -11,6 +11,7 @@ workspace = "../../../.."
 test-support = []
 
 [dependencies]
+boss-engine-callback-loops = { path = "../callback-loops" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }

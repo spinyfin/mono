@@ -637,7 +637,7 @@ impl ServerState {
         let ActionedAttentionGroup {
             group,
             produced_work_item_ids,
-        } = tokio::task::spawn_blocking(move || {
+        } = boss_engine_callback_loops::spawn_blocking(move || {
             db.action_attention_group_with_attribution(
                 &id,
                 skip_unanswered,
@@ -779,16 +779,31 @@ impl ServerState {
     /// The action transaction preserves answers and creates each artifact once.
     pub(super) fn start_attention_submission_monitor(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        boss_task_scope::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            let mut retries = std::collections::HashMap::<String, SubmissionRetry>::new();
-            let mut startup = true;
-            loop {
-                interval.tick().await;
-                let Some(state) = weak.upgrade() else { return };
-                state.recover_attention_submissions(&mut retries, &mut startup).await;
-            }
-        });
+        use boss_engine_callback_loops as callbacks;
+        let progress = Arc::new(tokio::sync::Mutex::new((
+            std::collections::HashMap::<String, SubmissionRetry>::new(),
+            true,
+        )));
+        callbacks::spawn_fixed(
+            callbacks::TaskScope,
+            callbacks::Callback::named("attention_submission_monitor"),
+            callbacks::FixedTimer::ticks(Duration::from_secs(5)).stop_when({
+                let weak = weak.clone();
+                move || weak.upgrade().is_none()
+            }),
+            move || {
+                let weak = weak.clone();
+                let progress = progress.clone();
+                async move {
+                    if let Some(state) = weak.upgrade() {
+                        let mut progress = progress.lock().await;
+                        let (retries, startup) = &mut *progress;
+                        state.recover_attention_submissions(retries, startup).await;
+                    }
+                    callbacks::CallbackOutcome::completed()
+                }
+            },
+        );
     }
 }
 

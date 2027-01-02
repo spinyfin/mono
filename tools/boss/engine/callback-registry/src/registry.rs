@@ -374,10 +374,11 @@ impl FixtureControl {
 
     /// Invoke without the per-registration serial lock.
     ///
-    /// Production RPC dispatch uses this so concurrent requests for one
-    /// handler keep their normal concurrency; the fixture driver still uses
-    /// the serialized path.
-    pub(crate) async fn invoke_unserialized(
+    /// Production RPC dispatch and custom callback schedulers use this so
+    /// concurrent requests keep their existing concurrency. The caller owns
+    /// synchronization of mutable handler state; the fixture driver still
+    /// uses the serialized path.
+    pub async fn invoke_unserialized(
         &self,
         request: InvocationRequest,
         observer: Option<Arc<dyn CallbackObserver>>,

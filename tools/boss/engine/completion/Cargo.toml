@@ -21,6 +21,7 @@ test-support = [
 ]
 
 [dependencies]
+boss-engine-callback-loops = { path = "../callback-loops" }
 boss-completion-fixture-recipes = { path = "../completion-fixture-recipes", optional = true }
 boss-work-db-test-support = { path = "../work-db-test-support", optional = true }
 anyhow = { workspace = true }

@@ -3,6 +3,7 @@
 //! `coordinator` module split; see [`super`] for the struct and shared types.
 use super::predecessor_hold::PredecessorHold;
 use super::*;
+use boss_engine_callback_loops as callbacks;
 
 /// A queued answer agent older than this is unusual enough to require an
 /// operator-visible signal. This observes the existing queue only; it does
@@ -82,33 +83,35 @@ impl ExecutionCoordinator {
             return None;
         }
         let coordinator = Arc::clone(self);
-        Some(boss_event_bus::spawn_supervised(
-            "coordinator_dispatch_ready",
-            move || {
-                let coordinator = Arc::clone(&coordinator);
+        let handler = coordinator.clone();
+        Some(callbacks::spawn_custom(
+            callbacks::Supervised("coordinator_dispatch_ready"),
+            callbacks::RegistrationSpec::new(
+                "coordinator_dispatch_ready",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            (),
+            move |()| {
+                let coordinator = handler.clone();
+                async move {
+                    coordinator.note_dispatch_ready();
+                }
+            },
+            move |callback| {
+                let coordinator = coordinator.clone();
                 async move {
                     let mut subscription = coordinator
                         .event_bus
                         .subscribe(TopicFilter::kind(EventKind::DispatchReady));
-                    // Reconcile pass: catch up on anything a dropped event (or a
-                    // gap while a prior attempt was restarting after a panic)
-                    // might have missed, exactly like every other bus subscriber
-                    // reconciles on start — see `spawn_supervised`'s contract.
-                    coordinator.note_dispatch_ready();
+                    callback.invoke(()).await;
                     while subscription.recv().await.is_some() {
-                        coordinator.note_dispatch_ready();
+                        callback.invoke(()).await;
                     }
-                    // `recv()` only returns `None` once the bus itself is
-                    // dropped; `spawn_supervised` treats that as a clean,
-                    // deliberate exit and does NOT restart this loop. The
-                    // coordinator owns the bus for its own lifetime, so this
-                    // is currently unreachable — but `warn!` here rather than
-                    // falling out silently, so a future change that makes it
-                    // reachable is observable instead of quietly ending
-                    // dispatch-ready subscription forever.
                     tracing::warn!(
-                        "dispatch_ready subscriber: event bus dropped, subscription ended; \
-                         no more DispatchReady events will be delivered via the bus",
+                        "dispatch_ready subscriber: event bus dropped, subscription ended; no more DispatchReady events will be delivered via the bus"
                     );
                 }
             },
@@ -152,76 +155,81 @@ impl ExecutionCoordinator {
     ///   heartbeat does NOT address.
     pub fn spawn_scheduler_heartbeat(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
         let coordinator = self.clone();
-        boss_task_scope::spawn(async move {
-            // Stagger startup so the first beat doesn't race the
-            // engine's own boot-time `kick()` (see `app.rs`).
-            tokio::time::sleep(interval).await;
-            let interval_ms = interval.as_millis() as u64;
-            let mut unexplained_waits = UnexplainedWaitWatch::default();
-            let mut queued_displays = None;
-            loop {
-                coordinator.note_heartbeat_beat();
-                coordinator.spawn_in_doubt_reconcile();
-                // A deadline can pass without a DB write (including while dispatch
-                // is paused). Publish changed engine projections, never ask clients
-                // to guess the next hold or run their own countdown timers.
-                coordinator
-                    .refresh_queued_displays(&mut queued_displays, boss_engine_utils::epoch_time::now_epoch_secs())
-                    .await;
-                let ready = match coordinator.work_db.list_ready_executions() {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        tracing::warn!(
-                            ?err,
-                            "scheduler heartbeat: failed to list ready executions; skipping pass"
-                        );
-                        coordinator.note_dispatch_ready();
-                        tokio::time::sleep(interval).await;
-                        continue;
+        let progress = Arc::new(tokio::sync::Mutex::new((UnexplainedWaitWatch::default(), None)));
+        let interval_ms = interval.as_millis() as u64;
+        callbacks::spawn_fixed(
+            callbacks::TaskScope,
+            callbacks::Callback::named("scheduler_heartbeat"),
+            callbacks::FixedTimer::after_pass(interval).initial_delay(interval),
+            move || {
+                let coordinator = coordinator.clone();
+                let progress = progress.clone();
+                async move {
+                    let mut progress = progress.lock().await;
+                    let (unexplained_waits, queued_displays) = &mut *progress;
+                    coordinator.note_heartbeat_beat();
+                    coordinator.spawn_in_doubt_reconcile();
+                    // A deadline can pass without a DB write (including while dispatch
+                    // is paused). Publish changed engine projections, never ask clients
+                    // to guess the next hold or run their own countdown timers.
+                    coordinator
+                        .refresh_queued_displays(queued_displays, boss_engine_utils::epoch_time::now_epoch_secs())
+                        .await;
+                    let ready = match coordinator.work_db.list_ready_executions() {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "scheduler heartbeat: failed to list ready executions; skipping pass"
+                            );
+                            coordinator.note_dispatch_ready();
+                            return callbacks::CallbackOutcome::completed();
+                        }
+                    };
+                    let mut stranded = coordinator.stranded_ready_executions(&ready, interval_ms);
+                    // A row the focus set is holding is queued on purpose, not
+                    // stranded; reporting it would warn every beat for as long as
+                    // focus mode stays on.
+                    let focus = coordinator.dispatch_focus();
+                    if focus.is_active() && !stranded.is_empty() {
+                        let held = coordinator
+                            .work_db
+                            .executions_outside_dispatch_focus(&ready, &focus)
+                            .unwrap_or_default();
+                        stranded.retain(|(id, _)| !held.contains(id));
                     }
-                };
-                let mut stranded = coordinator.stranded_ready_executions(&ready, interval_ms);
-                // A row the focus set is holding is queued on purpose, not
-                // stranded; reporting it would warn every beat for as long as
-                // focus mode stays on.
-                let focus = coordinator.dispatch_focus();
-                if focus.is_active() && !stranded.is_empty() {
-                    let held = coordinator
-                        .work_db
-                        .executions_outside_dispatch_focus(&ready, &focus)
-                        .unwrap_or_default();
-                    stranded.retain(|(id, _)| !held.contains(id));
+                    if !stranded.is_empty() {
+                        tracing::warn!(
+                            count = stranded.len(),
+                            oldest_age_ms = stranded
+                                .iter()
+                                .map(|(_, age_ms)| *age_ms)
+                                .max()
+                                .unwrap_or(0),
+                            execution_ids = ?stranded
+                                .iter()
+                                .map(|(id, _)| id.as_str())
+                                .collect::<Vec<_>>(),
+                            "scheduler heartbeat: ready execution(s) older than \
+                             the heartbeat interval found — kick/drain handoff \
+                             may have dropped a wakeup; re-kicking now",
+                        );
+                    }
+                    coordinator.raise_ready_answer_agent_alarms(&ready, ANSWER_AGENT_READY_AGE_ALARM_THRESHOLD);
+                    // A wait the engine cannot name is reported here, never repaired.
+                    coordinator.flag_unexplained_waits(unexplained_waits).await;
+                    // NOT `kick()`: when `enable_dispatch_ready_bus` is on,
+                    // `kick()` only publishes to the event bus and returns —
+                    // routing the heartbeat through it would make the bus the
+                    // sole path to `run_scheduler`, defeating the entire point
+                    // of a bus-independent backstop. Call the double-latch
+                    // directly so this wakeup always reaches the scheduler.
+                    coordinator.note_dispatch_ready();
+
+                    callbacks::CallbackOutcome::completed()
                 }
-                if !stranded.is_empty() {
-                    tracing::warn!(
-                        count = stranded.len(),
-                        oldest_age_ms = stranded
-                            .iter()
-                            .map(|(_, age_ms)| *age_ms)
-                            .max()
-                            .unwrap_or(0),
-                        execution_ids = ?stranded
-                            .iter()
-                            .map(|(id, _)| id.as_str())
-                            .collect::<Vec<_>>(),
-                        "scheduler heartbeat: ready execution(s) older than \
-                         the heartbeat interval found — kick/drain handoff \
-                         may have dropped a wakeup; re-kicking now",
-                    );
-                }
-                coordinator.raise_ready_answer_agent_alarms(&ready, ANSWER_AGENT_READY_AGE_ALARM_THRESHOLD);
-                // A wait the engine cannot name is reported here, never repaired.
-                coordinator.flag_unexplained_waits(&mut unexplained_waits).await;
-                // NOT `kick()`: when `enable_dispatch_ready_bus` is on,
-                // `kick()` only publishes to the event bus and returns —
-                // routing the heartbeat through it would make the bus the
-                // sole path to `run_scheduler`, defeating the entire point
-                // of a bus-independent backstop. Call the double-latch
-                // directly so this wakeup always reaches the scheduler.
-                coordinator.note_dispatch_ready();
-                tokio::time::sleep(interval).await;
-            }
-        })
+            },
+        )
     }
 
     /// Return every `ready` execution whose `created_at` is older than

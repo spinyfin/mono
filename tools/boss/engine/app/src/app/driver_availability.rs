@@ -7,6 +7,7 @@
 //! elapses without anyone reopening Settings.
 
 use super::*;
+use boss_engine_callback_loops as callbacks;
 use boss_protocol::{
     DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficLevelsStatus, DriverTrafficSplit,
     EngineHealthIssue,
@@ -501,70 +502,96 @@ impl ServerState {
     /// Settings reopen.
     pub fn spawn_driver_availability_broadcaster(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("engine_driver_availability", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let Some(state) = weak_state.upgrade() else {
-                    return;
-                };
-                let mut events = state.event_bus.subscribe(TopicFilter::kinds([
-                    EventKind::ExecutionTerminal,
-                    EventKind::ExecutionStatusChanged,
-                    EventKind::DispatchReady,
-                    EventKind::WorkItemChanged,
-                    EventKind::DispatchPathChanged,
-                    EventKind::TaskTerminal,
-                    EventKind::PrMerged,
-                    EventKind::Timer,
-                ]));
-                state.reconcile_zero_share_pre_start_streaks().await;
-                state.publish_driver_availability_if_changed().await;
-                drop(state);
-                // Outside the loop so unrelated timer events cannot keep
-                // postponing the fallback refresh.
-                let mut fallback = tokio::time::interval(Duration::from_secs(60));
-                fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                fallback.tick().await;
-                let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::channel::<()>(1);
-                let mut recovery_task: Option<tokio::task::JoinHandle<()>> = None;
-                loop {
-                    tokio::select! {
-                        event = events.recv() => {
-                            let Some(event) = event else {
-                                tracing::warn!(
-                                    "driver-availability broadcaster: event bus closed; quota notices will no longer push"
-                                );
-                                return;
-                            };
-                            if let Event::Timer { deadline_id } = &event
-                                && deadline_id != RESET_DEADLINE_ID
-                            {
-                                continue;
-                            }
-                        }
-                        _ = fallback.tick() => {
-                            if recovery_task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
-                                && let Some(state) = weak_state.upgrade()
-                            {
-                                let tx = recovery_tx.clone();
-                                recovery_task = Some(boss_task_scope::spawn(async move {
-                                    state.recover_driver_credentials().await;
-                                    let _ = tx.try_send(());
-                                }));
-                            }
-                        }
-                        Some(()) = recovery_rx.recv() => {
-                            recovery_task = None;
-                        }
-                    }
+        let handler_state = weak_state.clone();
+        callbacks::spawn_custom(
+            callbacks::Supervised("engine_driver_availability"),
+            callbacks::RegistrationSpec::new(
+                "engine_driver_availability",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            false,
+            move |recover_credentials| {
+                let weak_state = handler_state.clone();
+                async move {
                     let Some(state) = weak_state.upgrade() else {
                         return;
                     };
-                    state.reconcile_zero_share_pre_start_streaks().await;
-                    state.publish_driver_availability_if_changed().await;
+                    if recover_credentials {
+                        state.recover_driver_credentials().await;
+                    } else {
+                        state.reconcile_zero_share_pre_start_streaks().await;
+                        state.publish_driver_availability_if_changed().await;
+                    }
                 }
-            }
-        })
+            },
+            move |callback| {
+                let weak_state = weak_state.clone();
+                async move {
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let mut events = state.event_bus.subscribe(TopicFilter::kinds([
+                        EventKind::ExecutionTerminal,
+                        EventKind::ExecutionStatusChanged,
+                        EventKind::DispatchReady,
+                        EventKind::WorkItemChanged,
+                        EventKind::DispatchPathChanged,
+                        EventKind::TaskTerminal,
+                        EventKind::PrMerged,
+                        EventKind::Timer,
+                    ]));
+                    callback.invoke(false).await;
+                    drop(state);
+                    // Outside the loop so unrelated timer events cannot keep
+                    // postponing the fallback refresh.
+                    let mut fallback = tokio::time::interval(Duration::from_secs(60));
+                    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    fallback.tick().await;
+                    let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::channel::<()>(1);
+                    let mut recovery_task: Option<tokio::task::JoinHandle<()>> = None;
+                    loop {
+                        tokio::select! {
+                            event = events.recv() => {
+                                let Some(event) = event else {
+                                    tracing::warn!(
+                                        "driver-availability broadcaster: event bus closed; quota notices will no longer push"
+                                    );
+                                    return;
+                                };
+                                if let Event::Timer { deadline_id } = &event
+                                    && deadline_id != RESET_DEADLINE_ID
+                                {
+                                    continue;
+                                }
+                            }
+                            _ = fallback.tick() => {
+                                if recovery_task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+                                    && let Some(state) = weak_state.upgrade()
+                                {
+                                    let tx = recovery_tx.clone();
+                                    let callback = callback.clone();
+                                    recovery_task = Some(boss_task_scope::spawn(async move {
+                                        callback.invoke(true).await;
+                                        drop(state);
+                                        let _ = tx.try_send(());
+                                    }));
+                                }
+                            }
+                            Some(()) = recovery_rx.recv() => {
+                                recovery_task = None;
+                            }
+                        }
+                        let Some(_state) = weak_state.upgrade() else {
+                            return;
+                        };
+                        callback.invoke(false).await;
+                    }
+                }
+            },
+        )
     }
 }
 

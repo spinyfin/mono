@@ -941,20 +941,25 @@ impl ServerState {
 
     pub(super) fn spawn_secondary_coordinator_idle_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak_state = Arc::downgrade(self);
-        boss_event_bus::spawn_supervised("secondary_coordinator_idle_reaper", move || {
-            let weak_state = weak_state.clone();
-            async move {
-                let mut interval = tokio::time::interval(SECONDARY_IDLE_SWEEP_INTERVAL);
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let Some(state) = weak_state.upgrade() else {
-                        return;
-                    };
-                    let _ = state.sweep_secondary_coordinator_idle(Instant::now()).await;
+        boss_engine_callback_loops::spawn_fixed(
+            boss_engine_callback_loops::Supervised("secondary_coordinator_idle_reaper"),
+            boss_engine_callback_loops::Callback::named("secondary_coordinator_idle_reaper"),
+            boss_engine_callback_loops::FixedTimer::ticks(SECONDARY_IDLE_SWEEP_INTERVAL)
+                .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip)
+                .stop_when({
+                    let weak_state = weak_state.clone();
+                    move || weak_state.upgrade().is_none()
+                }),
+            move || {
+                let weak_state = weak_state.clone();
+                async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        let _ = state.sweep_secondary_coordinator_idle(Instant::now()).await;
+                    }
+                    boss_engine_callback_loops::CallbackOutcome::completed()
                 }
-            }
-        })
+            },
+        )
     }
 }
 

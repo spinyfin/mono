@@ -16,6 +16,7 @@ DISPATCH_DEPS = [
     "//tools/boss/engine/conflict-diagnosis",
     "//tools/boss/engine/dispatch-events",
     "//tools/boss/engine/effort",
+    "//tools/boss/engine/callback-loops",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",

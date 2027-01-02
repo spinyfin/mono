@@ -1048,26 +1048,33 @@ pub fn spawn_cancelled_review_guide_worker_stopper(
     event_bus: Arc<EventBus>,
     stop: CancelledGuideStopFn,
 ) -> tokio::task::JoinHandle<()> {
-    boss_event_bus::spawn_supervised("cancelled_review_guide_stop", move || {
-        let work_db = Arc::clone(&work_db);
-        let event_bus = Arc::clone(&event_bus);
-        let stop = Arc::clone(&stop);
-        async move {
-            let mut subscription = event_bus.subscribe(TopicFilter::kind(EventKind::ExecutionTerminal));
-            while let Some(event) = subscription.recv().await {
-                let Event::ExecutionTerminal { execution_id, .. } = event else {
-                    continue;
-                };
+    use boss_engine_callback_loops::{Subscriber, Supervised, spawn_subscriber};
+    spawn_subscriber(
+        Supervised("cancelled_review_guide_stop"),
+        Subscriber {
+            name: "cancelled_review_guide_stop",
+            bus: event_bus,
+            filter: TopicFilter::kind(EventKind::ExecutionTerminal),
+            fixture_event: "fixture-cancelled-review-guide".to_owned(),
+        },
+        || async {},
+        |event| match event {
+            Event::ExecutionTerminal { execution_id, .. } => Some(execution_id),
+            _ => None,
+        },
+        move |execution_id| {
+            let work_db = Arc::clone(&work_db);
+            let stop = Arc::clone(&stop);
+            async move {
                 let Ok(execution) = work_db.get_execution(&execution_id) else {
-                    continue;
+                    return;
                 };
-                if execution.kind != ExecutionKind::PrReviewGuide || execution.status != ExecutionStatus::Cancelled {
-                    continue;
+                if execution.kind == ExecutionKind::PrReviewGuide && execution.status == ExecutionStatus::Cancelled {
+                    stop(execution_id).await;
                 }
-                stop(execution_id).await;
             }
-        }
-    })
+        },
+    )
 }
 
 fn record_capture_failure(

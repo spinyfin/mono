@@ -2,30 +2,62 @@ use super::*;
 
 impl ServerState {
     pub(super) async fn start_tmux_health_monitor(self: &Arc<Self>) {
-        let mut changes = boss_engine_runtime::tmux_health::subscribe();
+        let changes = boss_engine_runtime::tmux_health::subscribe();
         let mut servers = Vec::<boss_tmux::Tmux>::new();
         self.refresh_tmux_health(&mut servers).await;
         let weak = Arc::downgrade(self);
         let socket_path = self.tmux.socket_path.clone();
-        boss_task_scope::spawn(async move {
-            // Also notice executable upgrades or external server replacements
-            // while no worker is spawning. Lifecycle notifications refresh sooner.
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    observation = changes.recv() => {
-                        if let Ok(tmux) = observation {
-                            if tmux.socket_path().is_some_and(|path| path != socket_path) { continue; }
-                            servers.retain(|old| old.socket_path() != tmux.socket_path());
-                            servers.push(tmux);
+        use boss_engine_callback_loops as callbacks;
+        let servers = Arc::new(tokio::sync::Mutex::new(servers));
+        let mut changes = Some(changes);
+        callbacks::spawn_custom(
+            callbacks::TaskScope,
+            callbacks::RegistrationSpec::new(
+                "tmux_health_monitor",
+                callbacks::CallbackKind::EventSubscriber,
+                callbacks::Schedule::EventDriven {
+                    initial_delay: Duration::ZERO,
+                },
+            ),
+            None::<boss_tmux::Tmux>,
+            move |observation| {
+                let weak = weak.clone();
+                let servers = servers.clone();
+                async move {
+                    let mut servers = servers.lock().await;
+                    if let Some(tmux) = observation {
+                        servers.retain(|old| old.socket_path() != tmux.socket_path());
+                        servers.push(tmux);
+                    }
+                    let Some(state) = weak.upgrade() else {
+                        return false;
+                    };
+                    state.refresh_tmux_health(&mut servers).await;
+                    true
+                }
+            },
+            move |callback| {
+                let mut changes = changes.take().expect("tmux health monitor runs once");
+                let socket_path = socket_path.clone();
+                async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    loop {
+                        let observation = tokio::select! {
+                            observation = changes.recv() => {
+                                if let Ok(tmux) = &observation {
+                                    if tmux.socket_path().is_some_and(|path| path != socket_path) { continue; }
+                                }
+                                observation.ok()
+                            }
+                            _ = interval.tick() => None,
+                        };
+                        if !callback.invoke(observation).await {
+                            return;
                         }
                     }
-                    _ = interval.tick() => {}
                 }
-                let Some(state) = weak.upgrade() else { return };
-                state.refresh_tmux_health(&mut servers).await;
-            }
-        });
+            },
+        );
     }
 
     async fn refresh_tmux_health(self: &Arc<Self>, servers: &mut Vec<boss_tmux::Tmux>) {
