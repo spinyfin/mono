@@ -136,6 +136,7 @@ rust_test(
         "merge_review_actions",
         "merge_review_reads",
         "settings_dispatch",
+        "settings_flags",
     ]
 ]
 

@@ -92,7 +92,6 @@ impl MergeReviewService for MergeReviewServiceImpl {
         .await
         .map_err(|error| *error)
     }
-
     async fn read_ci_job_log(
         &self,
         request: Request<proto::ReadCiJobLogRequest>,
@@ -107,6 +106,42 @@ impl MergeReviewService for MergeReviewServiceImpl {
         request: Request<proto::RetryCiJobRequest>,
     ) -> Result<Response<proto::RetryCiJobResponse>, Status> {
         crate::merge_review_actions::retry_ci_job(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn trigger_pr_review(
+        &self,
+        request: Request<proto::TriggerPrReviewRequest>,
+    ) -> Result<Response<proto::TriggerPrReviewResponse>, Status> {
+        crate::merge_review_actions::trigger_pr_review(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_review_drivers(
+        &self,
+        request: Request<proto::GetReviewDriversRequest>,
+    ) -> Result<Response<proto::ReviewDriversResponse>, Status> {
+        crate::merge_review_actions::get_review_drivers(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_review_drivers(
+        &self,
+        request: Request<proto::SetReviewDriversRequest>,
+    ) -> Result<Response<proto::ReviewDriversResponse>, Status> {
+        crate::merge_review_actions::set_review_drivers(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn list_merge_clicks(
+        &self,
+        request: Request<proto::ListMergeClicksRequest>,
+    ) -> Result<Response<proto::ListMergeClicksResponse>, Status> {
+        crate::merge_review_actions::list_merge_clicks(&self.runtime, request)
             .await
             .map_err(|error| *error)
     }

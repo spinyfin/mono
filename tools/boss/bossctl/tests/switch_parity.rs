@@ -20,6 +20,7 @@ use bossctl_test_support::engine::{Engine, bind_dummy_frontend, bossctl, bossctl
 use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_ARTIFACT_SLUG, ReviewFixture};
 use tokio_stream::wrappers::UnixListenerStream;
 
+mod flags_traffic_review_parity;
 mod hosts_switch_parity;
 mod worker_inspection_switch_parity;
 

@@ -286,7 +286,6 @@ mod tests {
         ) -> Result<Response<proto::RunRetentionPassResponse>, Status> {
             Err(Status::unimplemented("not used"))
         }
-
         async fn get_dispatch_state(
             &self,
             _request: Request<proto::GetDispatchStateRequest>,
@@ -340,6 +339,62 @@ mod tests {
             &self,
             _request: Request<proto::SetSettingRequest>,
         ) -> Result<Response<proto::SetSettingResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn list_feature_flags(
+            &self,
+            _request: Request<proto::ListFeatureFlagsRequest>,
+        ) -> Result<Response<proto::ListFeatureFlagsResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_feature_flag(
+            &self,
+            _request: Request<proto::SetFeatureFlagRequest>,
+        ) -> Result<Response<proto::SetFeatureFlagResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn unset_feature_flag(
+            &self,
+            _request: Request<proto::UnsetFeatureFlagRequest>,
+        ) -> Result<Response<proto::SetFeatureFlagResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_driver_traffic(
+            &self,
+            _request: Request<proto::GetDriverTrafficRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_driver_traffic_level(
+            &self,
+            _request: Request<proto::SetDriverTrafficLevelRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_driver_traffic_split(
+            &self,
+            _request: Request<proto::SetDriverTrafficSplitRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_driver_pacing_override(
+            &self,
+            _request: Request<proto::SetDriverPacingOverrideRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_bedrock_max_workers(
+            &self,
+            _request: Request<proto::SetBedrockMaxWorkersRequest>,
+        ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
             Err(Status::unimplemented("not used"))
         }
     }

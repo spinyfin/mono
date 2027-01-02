@@ -11,13 +11,18 @@ use boss_feature_flags::{
     EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, experiment_list_entry, list_experiments,
 };
 use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, rpc};
+use boss_protocol_client_convert::feature_flags_list_from_proto;
+use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient;
 use clap::Subcommand;
 use serde_json::json;
+
+use crate::api_client::{ApiClient, PermissionHint, request};
 
 /// Recorded with every change so the engine log names the surface behind it.
 const FLAG_CHANGE_SOURCE: &str = "bossctl";
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FlagsAction {
     /// List every feature flag with its current value, default and section.
     ///
@@ -67,7 +72,99 @@ struct FlagsSnapshot {
     experiments: Vec<ExperimentListEntry>,
 }
 
+const LIST_PATH: &str = "/boss.client.v1.SettingsService/ListFeatureFlags";
+const SET_PATH: &str = "/boss.client.v1.SettingsService/SetFeatureFlag";
+const UNSET_PATH: &str = "/boss.client.v1.SettingsService/UnsetFeatureFlag";
+
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsAction) -> Result<()> {
+    match try_api(socket_path, json, &action).await? {
+        Some(output) => {
+            println!("{output}");
+            Ok(())
+        }
+        None => run_legacy(socket_path, json, action).await,
+    }
+}
+
+async fn try_api(socket_path: &Option<String>, json: bool, action: &FlagsAction) -> Result<Option<String>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let Some(snapshot) = list_via_api(&api, &client).await? else {
+        return Ok(None);
+    };
+    let output = match action {
+        FlagsAction::List => render_list(&snapshot, json)?,
+        FlagsAction::Set { key, value } => {
+            let before = known_flag(&snapshot.flags, key)?;
+            let changed = api
+                .try_operator_call(SET_PATH, || {
+                    let mut client = client.clone();
+                    let body = proto::SetFeatureFlagRequest {
+                        name: key.clone(),
+                        enabled: *value,
+                    };
+                    async move { client.set_feature_flag(request(body)).await }
+                })
+                .await?;
+            if changed.is_none() {
+                return Ok(None);
+            }
+            let after = snapshot_after_change(&api, &client, socket_path).await?;
+            render_change(&before, &after, json)?
+        }
+        FlagsAction::Unset { key } => {
+            let before = known_flag(&snapshot.flags, key)?;
+            let changed = api
+                .try_operator_call(UNSET_PATH, || {
+                    let mut client = client.clone();
+                    let body = proto::UnsetFeatureFlagRequest { name: key.clone() };
+                    async move { client.unset_feature_flag(request(body)).await }
+                })
+                .await?;
+            if changed.is_none() {
+                return Ok(None);
+            }
+            let after = snapshot_after_change(&api, &client, socket_path).await?;
+            render_change(&before, &after, json)?
+        }
+    };
+    Ok(Some(output))
+}
+
+async fn list_via_api(
+    api: &ApiClient,
+    client: &SettingsServiceClient<tonic::transport::Channel>,
+) -> Result<Option<FlagsSnapshot>> {
+    let response = api
+        .try_operator_call(LIST_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .list_feature_flags(request(proto::ListFeatureFlagsRequest {}))
+                    .await
+            }
+        })
+        .await?;
+    Ok(response.map(|reply| {
+        let (flags, experiments) = feature_flags_list_from_proto(reply.into_inner());
+        FlagsSnapshot { flags, experiments }
+    }))
+}
+
+// A successful mutation can turn off the API itself. Only the read falls back:
+// retain the original before snapshot and never replay the completed mutation.
+async fn snapshot_after_change(
+    api: &ApiClient,
+    client: &SettingsServiceClient<tonic::transport::Channel>,
+    socket_path: &Option<String>,
+) -> Result<FlagsSnapshot> {
+    match list_via_api(api, client).await? {
+        Some(snapshot) => Ok(snapshot),
+        None => fetch(&mut super::connect(socket_path).await?).await,
+    }
+}
+
+pub(crate) async fn run_legacy(socket_path: &Option<String>, json: bool, action: FlagsAction) -> Result<()> {
     let mut client = super::connect(socket_path).await?;
     let output = match action {
         FlagsAction::List => render_list(&fetch(&mut client).await?, json)?,
@@ -511,7 +608,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (socket, store) = spawn_local_engine(&dir);
 
-        run(
+        run_legacy(
             &socket,
             false,
             FlagsAction::Set {
@@ -528,7 +625,7 @@ mod tests {
             boss_feature_flags::ExperimentState::Split
         );
 
-        run(
+        run_legacy(
             &socket,
             false,
             FlagsAction::Set {
@@ -551,7 +648,7 @@ mod tests {
 
         // `unset` hands the split flag back to its default (on) and the
         // experiment returns to a half-and-half split.
-        run(
+        run_legacy(
             &socket,
             false,
             FlagsAction::Unset {
@@ -581,12 +678,12 @@ mod tests {
                 key: "no_such_flag".into(),
             },
         ] {
-            let err = run(&socket, false, action).await.unwrap_err().to_string();
+            let err = run_legacy(&socket, false, action).await.unwrap_err().to_string();
             assert!(err.contains("unknown feature flag"), "{err}");
         }
         assert!(!store.path().exists(), "a refused change must not write the store");
 
-        let err = run(
+        let err = run_legacy(
             &socket,
             false,
             FlagsAction::Set {

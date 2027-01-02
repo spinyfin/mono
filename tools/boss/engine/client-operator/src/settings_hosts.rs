@@ -367,7 +367,6 @@ impl SettingsService for SettingsServiceImpl {
             .await
             .map_err(|error| *error)
     }
-
     async fn get_dispatch_state(
         &self,
         request: Request<proto::GetDispatchStateRequest>,
@@ -436,6 +435,78 @@ impl SettingsService for SettingsServiceImpl {
         request: Request<proto::SetSettingRequest>,
     ) -> Result<Response<proto::SetSettingResponse>, Status> {
         crate::settings_dispatch::set_setting(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn list_feature_flags(
+        &self,
+        request: Request<proto::ListFeatureFlagsRequest>,
+    ) -> Result<Response<proto::ListFeatureFlagsResponse>, Status> {
+        crate::settings_flags::list_feature_flags(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_feature_flag(
+        &self,
+        request: Request<proto::SetFeatureFlagRequest>,
+    ) -> Result<Response<proto::SetFeatureFlagResponse>, Status> {
+        crate::settings_flags::set_feature_flag(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn unset_feature_flag(
+        &self,
+        request: Request<proto::UnsetFeatureFlagRequest>,
+    ) -> Result<Response<proto::SetFeatureFlagResponse>, Status> {
+        crate::settings_flags::unset_feature_flag(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_driver_traffic(
+        &self,
+        request: Request<proto::GetDriverTrafficRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::get_driver_traffic(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_driver_traffic_level(
+        &self,
+        request: Request<proto::SetDriverTrafficLevelRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_driver_traffic_level(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_driver_traffic_split(
+        &self,
+        request: Request<proto::SetDriverTrafficSplitRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_driver_traffic_split(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_driver_pacing_override(
+        &self,
+        request: Request<proto::SetDriverPacingOverrideRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_driver_pacing_override(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_bedrock_max_workers(
+        &self,
+        request: Request<proto::SetBedrockMaxWorkersRequest>,
+    ) -> Result<Response<proto::DriverTrafficResponse>, Status> {
+        crate::settings_traffic::set_bedrock_max_workers(&self.runtime, request)
             .await
             .map_err(|error| *error)
     }

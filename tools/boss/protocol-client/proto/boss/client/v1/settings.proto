@@ -34,7 +34,6 @@ service SettingsService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
   rpc RunRetentionPass(RunRetentionPassRequest) returns (RunRetentionPassResponse);
-
   // One composed read for `bossctl state`: pause, automation, health subset,
   // focus, and coordinator config. Replaces the five older socket requests.
   rpc GetDispatchState(GetDispatchStateRequest) returns (GetDispatchStateResponse) {
@@ -61,6 +60,30 @@ service SettingsService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
   rpc SetSetting(SetSettingRequest) returns (SetSettingResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc ListFeatureFlags(ListFeatureFlagsRequest) returns (ListFeatureFlagsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc SetFeatureFlag(SetFeatureFlagRequest) returns (SetFeatureFlagResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc UnsetFeatureFlag(UnsetFeatureFlagRequest) returns (SetFeatureFlagResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc GetDriverTraffic(GetDriverTrafficRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc SetDriverTrafficLevel(SetDriverTrafficLevelRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetDriverTrafficSplit(SetDriverTrafficSplitRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetDriverPacingOverride(SetDriverPacingOverrideRequest) returns (DriverTrafficResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetBedrockMaxWorkers(SetBedrockMaxWorkersRequest) returns (DriverTrafficResponse) {
     option idempotency_level = IDEMPOTENT;
   }
 }
@@ -282,7 +305,6 @@ message RunRetentionPassRequest {
 message RunRetentionPassResponse {
   RetentionReport report = 1;
 }
-
 enum DispatchPauseScope {
   DISPATCH_PAUSE_SCOPE_UNSPECIFIED = 0;
   DISPATCH_PAUSE_SCOPE_NEW_WORK = 1;
@@ -572,4 +594,255 @@ message SetSettingResponse {
   optional string value = 3;
   optional int64 int_value = 4;
   optional CoordinatorsConfigSnapshot coordinators = 5;
+}
+
+message FeatureFlagSnapshot {
+  string name = 1;
+  string description = 2;
+  string category = 3;
+  bool default_enabled = 4;
+  bool enabled = 5;
+  optional bool capability_present = 6;
+  bool overridden = 7;
+  optional int64 state_since_epoch_s = 8;
+  bool state_since_exact = 9;
+}
+
+message ExperimentListEntry {
+  string key = 1;
+  string description = 2;
+  string state = 3;
+  optional string lane = 4;
+  bool splits = 5;
+  repeated string requires = 6;
+  repeated string waiting_on = 7;
+  optional string held_by = 8;
+  repeated string applicable_drivers = 9;
+  optional string primary_stage = 10;
+  optional string run_predicate_label = 11;
+}
+
+message ListFeatureFlagsRequest {}
+message ListFeatureFlagsResponse {
+  repeated FeatureFlagSnapshot flags = 1;
+  repeated ExperimentListEntry experiments = 2;
+}
+message SetFeatureFlagRequest {
+  string name = 1;
+  bool enabled = 2;
+}
+message UnsetFeatureFlagRequest {
+  string name = 1;
+}
+message SetFeatureFlagResponse {
+  string name = 1;
+  bool enabled = 2;
+}
+
+enum DriverTrafficLevel {
+  DRIVER_TRAFFIC_LEVEL_UNSPECIFIED = 0;
+  DRIVER_TRAFFIC_LEVEL_OFF = 1;
+  DRIVER_TRAFFIC_LEVEL_A_LITTLE = 2;
+  DRIVER_TRAFFIC_LEVEL_NORMAL = 3;
+  DRIVER_TRAFFIC_LEVEL_A_LOT = 4;
+}
+
+message DriverTrafficSplit {
+  uint32 claude = 1;
+  uint32 codex = 2;
+  uint32 grok = 3;
+  uint32 agy = 4;
+  uint32 agy_3p = 5;
+  uint32 kiro = 6;
+  uint32 bedrock = 7;
+  uint32 openrouter = 8;
+}
+
+message DriverTrafficLevels {
+  DriverTrafficLevel claude = 1;
+  DriverTrafficLevel codex = 2;
+  DriverTrafficLevel grok = 3;
+  DriverTrafficLevel agy = 4;
+  DriverTrafficLevel agy_3p = 5;
+  DriverTrafficLevel kiro = 6;
+  DriverTrafficLevel bedrock = 7;
+  DriverTrafficLevel openrouter = 8;
+}
+
+message DriverTrafficLevelsStatus {
+  bool custom = 1;
+  optional string last_on = 2;
+  optional DriverTrafficLevels levels = 3;
+  bool preview = 4;
+}
+
+message KiroConcurrencyLimit {
+  uint32 limit = 1;
+  uint32 occupancy = 2;
+  int64 last_signal_epoch_s = 3;
+  int64 next_increase_epoch_s = 4;
+  string last_signal = 5;
+}
+
+message BedrockConcurrencyLimit {
+  uint32 limit = 1;
+  uint32 max_limit = 2;
+  uint32 occupancy = 3;
+  bool adaptive_enabled = 4;
+  optional uint64 probe_active_secs = 5;
+  optional uint64 probe_admitted_requests = 6;
+  optional uint64 probe_throttled_attempts = 7;
+  optional uint64 step_up_min_active_secs = 8;
+  optional uint64 step_up_min_admitted_requests = 9;
+  optional uint32 step_up_max_throttled_bps = 10;
+  optional uint32 next_limit = 11;
+  optional string progress_line = 12;
+  optional int64 last_signal_epoch_s = 13;
+  optional string last_signal = 14;
+}
+
+message BedrockMaxWorkersSetting {
+  uint32 max_workers = 1;
+  uint32 upper_bound = 2;
+  bool cap_enabled = 3;
+}
+
+message OpenRouterMaxWorkersSetting {
+  uint32 max_workers = 1;
+  uint32 upper_bound = 2;
+}
+
+enum BedrockBudgetState {
+  BEDROCK_BUDGET_STATE_UNSPECIFIED = 0;
+  BEDROCK_BUDGET_STATE_OK = 1;
+  BEDROCK_BUDGET_STATE_NEAR_LIMIT = 2;
+  BEDROCK_BUDGET_STATE_LIMIT_REACHED = 3;
+  BEDROCK_BUDGET_STATE_UNAVAILABLE = 4;
+}
+
+message BedrockMonthlyBudgetStatus {
+  string month_key = 1;
+  optional uint32 limit_usd = 2;
+  optional int64 spent_microusd = 3;
+  bool spend_incomplete = 4;
+  BedrockBudgetState state = 5;
+  bool held = 6;
+  optional string reason = 7;
+  int64 resets_at_epoch_s = 8;
+  uint32 unmeasured_runs = 9;
+  repeated string unpriced_models = 10;
+  uint32 legacy_attributed_runs = 11;
+}
+
+enum OpenRouterBudgetState {
+  OPEN_ROUTER_BUDGET_STATE_UNSPECIFIED = 0;
+  OPEN_ROUTER_BUDGET_STATE_OK = 1;
+  OPEN_ROUTER_BUDGET_STATE_NEAR_LIMIT = 2;
+  OPEN_ROUTER_BUDGET_STATE_LIMIT_REACHED = 3;
+  OPEN_ROUTER_BUDGET_STATE_UNAVAILABLE = 4;
+}
+
+message OpenRouterWeeklyBudgetStatus {
+  string week_key = 1;
+  optional uint32 limit_usd = 2;
+  optional int64 spent_microusd = 3;
+  optional int64 reported_microusd = 4;
+  optional int64 estimated_microusd = 5;
+  optional int64 reserved_microusd = 6;
+  bool spend_incomplete = 7;
+  OpenRouterBudgetState state = 8;
+  bool held = 9;
+  optional string reason = 10;
+  int64 resets_at_epoch_s = 11;
+  uint32 uncosted_runs = 12;
+  uint32 unmeasured_runs = 13;
+}
+
+enum DriverPacingOverrideMode {
+  DRIVER_PACING_OVERRIDE_MODE_UNSPECIFIED = 0;
+  DRIVER_PACING_OVERRIDE_MODE_AUTO = 1;
+  DRIVER_PACING_OVERRIDE_MODE_DISABLED = 2;
+  DRIVER_PACING_OVERRIDE_MODE_CAP = 3;
+}
+
+message DriverPacingOverride {
+  DriverPacingOverrideMode mode = 1;
+  optional uint64 cap_max_workers = 2;
+}
+
+enum DriverPacingRateSource {
+  DRIVER_PACING_RATE_SOURCE_UNSPECIFIED = 0;
+  DRIVER_PACING_RATE_SOURCE_NO_SHORT_WINDOW = 1;
+  DRIVER_PACING_RATE_SOURCE_PRIOR = 2;
+  DRIVER_PACING_RATE_SOURCE_MEASURED = 3;
+}
+
+message DriverModelGroupPacing {
+  string id = 1;
+  string label = 2;
+  uint64 active_workers = 3;
+  uint32 burn_bps_per_worker_hour = 4;
+  uint64 cap = 5;
+  DriverPacingRateSource rate_source = 6;
+  string reason = 7;
+  uint32 remaining_bps = 8;
+  int64 remaining_secs = 9;
+  uint32 window_minutes = 10;
+  optional string model_group = 11;
+  optional int64 resets_at_epoch_s = 12;
+  optional int64 resume_at_epoch_s = 13;
+}
+
+message DriverPacingStatus {
+  string driver = 1;
+  uint64 active_workers = 2;
+  repeated DriverModelGroupPacing groups = 3;
+  uint64 measured_runs = 4;
+  DriverPacingOverride override_mode = 5;
+  DriverPacingRateSource rate_source = 6;
+  string reason = 7;
+  optional uint32 burn_bps_per_worker_hour = 8;
+  optional uint64 cap = 9;
+  optional uint32 remaining_bps = 10;
+  optional int64 remaining_secs = 11;
+  optional uint64 requests_per_worker_hour_tenths = 12;
+  optional int64 resets_at_epoch_s = 13;
+  optional int64 resume_at_epoch_s = 14;
+  optional uint64 tokens_per_worker_hour = 15;
+  optional uint32 window_minutes = 16;
+}
+
+message DriverEffectiveRouting {
+  optional DriverTrafficSplit effective = 1;
+  repeated string exclusions = 2;
+  bool all_unavailable = 3;
+  optional KiroConcurrencyLimit kiro_concurrency = 4;
+  optional BedrockConcurrencyLimit bedrock_concurrency = 5;
+  optional BedrockMaxWorkersSetting bedrock_max_workers = 6;
+  optional BedrockMonthlyBudgetStatus bedrock_budget = 7;
+  optional OpenRouterWeeklyBudgetStatus openrouter_budget = 8;
+  optional OpenRouterMaxWorkersSetting openrouter_max_workers = 9;
+  repeated DriverPacingStatus pacing = 10;
+}
+
+message DriverTrafficResponse {
+  DriverTrafficSplit split = 1;
+  DriverEffectiveRouting routing = 2;
+  DriverTrafficLevelsStatus levels = 3;
+}
+
+message GetDriverTrafficRequest {}
+message SetDriverTrafficLevelRequest {
+  string driver = 1;
+  DriverTrafficLevel level = 2;
+}
+message SetDriverTrafficSplitRequest {
+  DriverTrafficSplit split = 1;
+}
+message SetDriverPacingOverrideRequest {
+  string driver = 1;
+  DriverPacingOverride override_mode = 2;
+}
+message SetBedrockMaxWorkersRequest {
+  uint32 max_workers = 1;
 }

@@ -3,8 +3,15 @@
 
 use anyhow::{Context, Result};
 use boss_protocol::{BedrockConcurrencyLimit, BedrockMaxWorkersSetting, rpc};
+use boss_protocol_client_convert::driver_traffic_response_from_proto;
+use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient;
 
 use super::traffic_split;
+use crate::api_client::{ApiClient, PermissionHint, request};
+
+const GET_PATH: &str = "/boss.client.v1.SettingsService/GetDriverTraffic";
+const SET_PATH: &str = "/boss.client.v1.SettingsService/SetBedrockMaxWorkers";
 
 fn step_rule(live: &BedrockConcurrencyLimit) -> String {
     let requirements = match (
@@ -89,6 +96,51 @@ fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLi
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
+    match try_api(socket_path, json, set).await? {
+        Some(()) => Ok(()),
+        None => run_legacy(socket_path, json, set).await,
+    }
+}
+
+async fn try_api(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<Option<()>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let reply = match set {
+        Some(max_workers) => {
+            api.try_operator_call(SET_PATH, || {
+                let mut client = client.clone();
+                async move {
+                    client
+                        .set_bedrock_max_workers(request(proto::SetBedrockMaxWorkersRequest { max_workers }))
+                        .await
+                }
+            })
+            .await?
+        }
+        None => {
+            api.try_operator_call(GET_PATH, || {
+                let mut client = client.clone();
+                async move {
+                    client
+                        .get_driver_traffic(request(proto::GetDriverTrafficRequest {}))
+                        .await
+                }
+            })
+            .await?
+        }
+    };
+    let Some(reply) = reply else {
+        return Ok(None);
+    };
+    let (_split, routing, _levels) = driver_traffic_response_from_proto(reply.into_inner())?;
+    let setting = routing
+        .bedrock_max_workers
+        .context("the running engine does not report a Bedrock maximum; update the engine")?;
+    println!("{}", render(&setting, routing.bedrock_concurrency.as_ref(), json)?);
+    Ok(Some(()))
+}
+
+async fn run_legacy(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     // The engine owns the bounds, so an out-of-range value is sent and refused there.
     let view = match set {
         Some(max_workers) => traffic_split::request(socket_path, rpc::SetBedrockMaxWorkers { max_workers }).await?,
