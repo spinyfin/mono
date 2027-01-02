@@ -571,6 +571,50 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertTrue(DriverSpendLimit(openrouter: budget).line(now: Date()).contains("est."))
     }
 
+    func testOverBudgetRowStillShowsACredentialsOrProviderHold() {
+        let reason = "Bedrock monthly dollar limit reached ($204.25 / $200.00 estimate)."
+        let budget = BedrockMonthlyBudgetStatus(
+            monthKey: "2026-12", limitUsd: 200, spentMicrousd: 204_250_000,
+            state: .limitReached, held: true, reason: reason, resetsAtEpochS: 1_798_761_600)
+        let entry = DriverQuotaEntry(driver: "bedrock", observedAtEpochS: 0, outcome: .notTracked)
+        func row(_ state: DriverDispatchState, _ explanation: String) -> DriverQuotaRow {
+            DriverQuotaRow(
+                entry: entry, now: Date(timeIntervalSince1970: 1_798_100_000), checking: false,
+                dispatch: DriverDispatchStatus(driver: "bedrock", state: state, explanation: explanation),
+                bedrockBudget: budget)
+        }
+
+        for (state, label) in [
+            (DriverDispatchState.credentials, "Not signed in"),
+            (.providerRefusal, "Paused by provider"),
+            (.billingLimit, "Paused by provider"),
+        ] {
+            let held = row(state, "Something else holds dispatch.")
+            XCTAssertEqual(held.statusText, label)
+            XCTAssertTrue(held.statusIsHold)
+            XCTAssertEqual(held.statusColor, .orange)
+            XCTAssertTrue(held.accessibilityValue.contains("Something else holds dispatch."))
+            XCTAssertTrue(held.accessibilityValue.contains("$204.25 est. of $200"))
+        }
+
+        // The engine's budget hold repeats the reason, even a spend tick behind.
+        let budgetOnly = row(.billingLimit, reason.replacingOccurrences(of: "204.25", with: "203.10"))
+        XCTAssertNil(budgetOnly.providerHold)
+        XCTAssertEqual(budgetOnly.statusText, "Limit reached")
+    }
+
+    func testStoppedAndOkNeedTheEngineStateAndAReadableSpend() {
+        func spend(limit: Int, spent: Int?) -> DriverSpendLimit {
+            DriverSpendLimit(bedrock: BedrockMonthlyBudgetStatus(
+                monthKey: "2026-12", limitUsd: limit, spentMicrousd: spent,
+                state: .ok, held: false, resetsAtEpochS: 1_798_761_600))
+        }
+        XCTAssertFalse(spend(limit: 0, spent: 0).line(now: Date()).contains("stopped"))
+        let unreadable = spend(limit: 200, spent: nil)
+        XCTAssertEqual(unreadable.state.label, "Spend unavailable")
+        XCTAssertFalse(unreadable.showsBar)
+    }
+
     func testDollarLimitAccessibilityKeepsStatusTokensAndConcurrency() {
         let budget = BedrockMonthlyBudgetStatus(
             monthKey: "2026-12", limitUsd: 200, spentMicrousd: 22_050_000,

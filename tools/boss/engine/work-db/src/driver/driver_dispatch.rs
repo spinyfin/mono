@@ -27,15 +27,20 @@ pub(crate) fn driver_dispatch_statuses_with_availability(
         .iter()
         .map(|driver| classify(conn, driver, now, availability, &raw, &refusals))
         .collect::<Result<_>>()?;
-    if availability.bedrock_budget.as_ref().is_some_and(|budget| budget.held) {
-        statuses.push(classify(
-            conn,
-            boss_protocol::DRIVER_SLUG_BEDROCK,
-            now,
-            availability,
-            &raw,
-            &refusals,
-        )?);
+    // Bedrock and OpenRouter have no subscription quota, so they get a status
+    // only while something holds them. The OpenRouter weekly limit is not one
+    // of those: the app reads it from the budget status.
+    let budget_held = availability.bedrock_budget.as_ref().is_some_and(|budget| budget.held);
+    for (driver, budget_held) in [
+        (boss_protocol::DRIVER_SLUG_BEDROCK, budget_held),
+        (boss_protocol::DRIVER_SLUG_OPENROUTER, false),
+    ] {
+        if budget_held
+            || availability.blocked.iter().any(|block| block.driver == driver)
+            || refusals.contains_key(driver)
+        {
+            statuses.push(classify(conn, driver, now, availability, &raw, &refusals)?);
+        }
     }
     Ok(statuses)
 }
@@ -60,12 +65,7 @@ fn classify(
 
     if let Some(block) = block {
         if block.credentials || boss_engine_driver::provider_limit::is_auth_refusal_text(&block.provider_message) {
-            return Ok(status(
-                driver,
-                DriverDispatchState::Credentials,
-                "Sign in on the host. Authentication is checked automatically.",
-                None,
-            ));
+            return Ok(credentials_status(driver));
         }
         if boss_engine_driver::provider_limit::is_credit_refusal_text(message) {
             return Ok(status(
@@ -99,6 +99,18 @@ fn classify(
         ));
     }
 
+    if let Some(reason) = refusals.get(driver) {
+        if boss_engine_driver::provider_limit::is_auth_refusal_text(reason) {
+            return Ok(credentials_status(driver));
+        }
+        return Ok(status(
+            driver,
+            DriverDispatchState::CliAdmission,
+            format!("CLI admission refused: {reason}"),
+            None,
+        ));
+    }
+
     if driver == boss_protocol::DRIVER_SLUG_BEDROCK
         && let Some(budget) = availability.bedrock_budget.as_ref()
         && budget.held
@@ -113,23 +125,6 @@ fn classify(
                 .clone()
                 .unwrap_or_else(|| "Bedrock monthly dollar limit is holding new launches.".to_owned()),
             until,
-        ));
-    }
-
-    if let Some(reason) = refusals.get(driver) {
-        if boss_engine_driver::provider_limit::is_auth_refusal_text(reason) {
-            return Ok(status(
-                driver,
-                DriverDispatchState::Credentials,
-                "Sign in on the host. Authentication is checked automatically.",
-                None,
-            ));
-        }
-        return Ok(status(
-            driver,
-            DriverDispatchState::CliAdmission,
-            format!("CLI admission refused: {reason}"),
-            None,
         ));
     }
 
@@ -185,6 +180,15 @@ fn status(
         .build()
 }
 
+fn credentials_status(driver: &str) -> DriverDispatchStatus {
+    let explanation = if driver == boss_protocol::DRIVER_SLUG_OPENROUTER {
+        "API key missing; add it in Settings."
+    } else {
+        "Sign in on the host. Authentication is checked automatically."
+    };
+    status(driver, DriverDispatchState::Credentials, explanation, None)
+}
+
 fn until_if_reported(block: &ActiveDriverBlock) -> Option<i64> {
     block.reset_reported.then_some(block.until_epoch_s)
 }
@@ -195,6 +199,8 @@ fn quota_held_explanation(driver: &str, block: &ActiveDriverBlock) -> String {
         "agy-3p" => "Antigravity (Claude)",
         "claude" => "Claude",
         "codex" => "Codex",
+        boss_protocol::DRIVER_SLUG_BEDROCK => "Bedrock",
+        boss_protocol::DRIVER_SLUG_OPENROUTER => "OpenRouter",
         other => other,
     };
     if block.provider_message.trim().is_empty() {
@@ -592,6 +598,33 @@ mod tests {
             assert_eq!(status.state, DriverDispatchState::QuotaHeld, "{driver}");
             assert!(!status.explanation.to_ascii_lowercase().contains("fresh"));
             assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    /// A driver inside its dollar limit but without credentials must not read
+    /// as healthy: Bedrock and OpenRouter have no other status to show it.
+    #[test]
+    fn missing_credentials_hold_bedrock_and_openrouter_without_a_budget_hold() {
+        for driver in [
+            boss_protocol::DRIVER_SLUG_BEDROCK,
+            boss_protocol::DRIVER_SLUG_OPENROUTER,
+        ] {
+            let (_dir, db) = crate::test_support::open_db();
+            assert!(
+                db.driver_dispatch_statuses()
+                    .unwrap()
+                    .iter()
+                    .all(|status| status.driver != driver),
+                "{driver} reports nothing while nothing holds it"
+            );
+            db.record_driver_credential_failure(&boss_engine_driver::DriverCredentialsUnavailable {
+                driver: driver.into(),
+                reason: "no credentials".into(),
+            })
+            .unwrap();
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::Credentials, "{driver}");
+            assert!(status.state.holds_dispatch());
         }
     }
 

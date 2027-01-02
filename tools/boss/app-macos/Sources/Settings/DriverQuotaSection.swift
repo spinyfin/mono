@@ -244,6 +244,7 @@ struct DriverSpendLimit: Equatable, Sendable {
         case .unavailable: .unavailable
         }
         reason = budget.reason
+        if spentMicrousd == nil { state = .unavailable }
         resetsAtEpochS = budget.resetsAtEpochS
         // Bedrock spend is always a list-price estimate, never the AWS bill.
         isEstimated = true
@@ -262,6 +263,7 @@ struct DriverSpendLimit: Equatable, Sendable {
         case .unavailable: .unavailable
         }
         reason = budget.reason
+        if spentMicrousd == nil { state = .unavailable }
         resetsAtEpochS = budget.resetsAtEpochS
         isEstimated = budget.spentMicrousd != nil
             && ((budget.estimatedMicrousd ?? 0) > 0
@@ -343,7 +345,8 @@ struct DriverSpendLimit: Equatable, Sendable {
             return "\(period.title): \(amountText), limit unreadable\(reset)"
         }
         var line = "\(period.title): \(amountText)\(isEstimated ? " est." : "") of \(limitText)"
-        if limitUsd == 0 {
+        if limitUsd == 0 && state == .limitReached {
+            // With enforcement off the engine reports OK: nothing is stopped.
             line += " (stopped)"
         } else if let percentText {
             line += " (\(percentText))"
@@ -880,8 +883,8 @@ struct DriverQuotaRow: View {
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
     /// Set on the Bedrock row only: its local monthly dollar limit.
     var bedrockBudget: BedrockMonthlyBudgetStatus? = nil
-    /// Set on the OpenRouter row only. The engine does not send a dispatch
-    /// status for OpenRouter, so the weekly-limit hold is read from here.
+    /// Set on the OpenRouter row only. The engine's OpenRouter dispatch status
+    /// never covers the weekly limit, so that hold is read from here.
     var openrouterBudget: OpenRouterWeeklyBudgetStatus? = nil
 
     var spendLimit: DriverSpendLimit? {
@@ -947,16 +950,29 @@ struct DriverQuotaRow: View {
         return budget.resetsAtEpochS
     }
 
+    /// A dispatch hold that says something the spend status does not:
+    /// credentials, a CLI or provider refusal. The engine's own Bedrock budget
+    /// hold repeats the budget reason and is left to the spend status. Digits
+    /// are ignored because spend moves between the two snapshots.
+    var providerHold: DriverDispatchStatus? {
+        guard let dispatch, dispatch.state.holdsDispatch else { return nil }
+        if dispatch.state == .billingLimit, let reason = spendLimit?.reason,
+           dispatch.explanation.filter({ !$0.isNumber }) == reason.filter({ !$0.isNumber }) {
+            return nil
+        }
+        return dispatch
+    }
+
     var statusIsHold: Bool {
         dispatch?.state.holdsDispatch == true || openrouterBudgetHold != nil
     }
 
     var statusText: String {
+        if let providerHold {
+            return dispatchStatusText(providerHold)
+        }
         if let spendLimit {
             return spendLimit.state.label
-        }
-        if let dispatch, dispatch.state.holdsDispatch {
-            return dispatchStatusText(dispatch)
         }
         if let budget = openrouterBudgetHold {
             return budget.state == .limitReached ? "Paused by weekly limit" : "Paused"
@@ -976,7 +992,7 @@ struct DriverQuotaRow: View {
     }
 
     var statusColor: Color {
-        if let spendLimit { return spendLimit.state.color }
+        if providerHold == nil, let spendLimit { return spendLimit.state.color }
         return statusIsHold ? .orange : .secondary
     }
 
@@ -996,7 +1012,7 @@ struct DriverQuotaRow: View {
         case .providerRefusal, .billingLimit:
             return "Paused by provider"
         case .credentials:
-            return "Not signed in"
+            return entry.driver == "openrouter" ? "No API key" : "Not signed in"
         case .cliAdmission:
             return "CLI refused"
         case .paced:
@@ -1084,11 +1100,21 @@ struct DriverQuotaRow: View {
             }
             if let spendLimit {
                 spendLimitView(spendLimit)
+                if providerHold != nil {
+                    explanationView
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if let bedrockConcurrency {
                 Text(bedrockConcurrency.summary)
                     .font(.caption).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
+                if bedrockConcurrency.isThrottleCurrent(now: now) {
+                    lastSignalView(bedrockConcurrency)
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             DisclosureGroup("Details") {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1103,15 +1129,16 @@ struct DriverQuotaRow: View {
                     if let note = bedrockConcurrency?.limitNote {
                         Text(note)
                     }
-                    if let line = bedrockConcurrency?.lastSignalLine(now: now) {
-                        Text(line)
-                            .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
+                    if let concurrency = bedrockConcurrency {
+                        if !concurrency.isThrottleCurrent(now: now) {
+                            lastSignalView(concurrency)
+                        }
+                        if concurrency.adaptiveEnabled, let line = concurrency.progressLine {
+                            Text(line)
+                        }
                     }
                     if spendLimit == nil && (dispatch != nil || pacing != nil || openrouterBudgetHold != nil) {
-                        let prose = explanationProse
-                        Text(prose.text)
-                            .help(DriverQuotaReading.absoluteResetInstant(pauseUntil)
-                                ?? (prose.help.isEmpty ? prose.text : prose.help))
+                        explanationView
                     }
                     if let pacing {
                         Text("\(pacing.activeWorkers) active workers · \(pacing.overrideMode.menuButtonLabel)")
@@ -1165,6 +1192,20 @@ struct DriverQuotaRow: View {
                 Text("Awaiting recheck").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(.vertical, 2)
+    }
+
+    private var explanationView: some View {
+        let prose = explanationProse
+        return Text(prose.text)
+            .help(DriverQuotaReading.absoluteResetInstant(pauseUntil)
+                ?? (prose.help.isEmpty ? prose.text : prose.help))
+    }
+
+    @ViewBuilder private func lastSignalView(_ concurrency: BedrockConcurrencyLimit) -> some View {
+        if let line = concurrency.lastSignalLine(now: now) {
+            Text(line)
+                .help(FriendlyDate.absolute(epochSeconds: concurrency.lastSignalEpochS) ?? "")
+        }
     }
 
     private func spendLimitView(_ spend: DriverSpendLimit) -> some View {
@@ -1268,7 +1309,9 @@ struct DriverQuotaRow: View {
             return "unavailable: \(kind.shortLabel), \(reason)\(pacingClause)"
         case .pending, .notTracked:
             let concurrencyClause = bedrockConcurrency.map { concurrency in
-                let details = [concurrency.limitNote, concurrency.lastSignalLine(now: now)].compactMap { $0 }
+                let progress = concurrency.adaptiveEnabled ? concurrency.progressLine : nil
+                let details = [concurrency.limitNote, concurrency.lastSignalLine(now: now), progress]
+                    .compactMap { $0 }
                 return "; " + ([concurrency.summary] + details).joined(separator: "; ")
             } ?? ""
             if let spend = spendLimit {
@@ -1280,9 +1323,12 @@ struct DriverQuotaRow: View {
                    let reason = spend.reason, !reason.isEmpty {
                     parts.append(FriendlyDateProse.engine(reason, now: now).text)
                 }
+                if providerHold != nil {
+                    parts.insert("\(statusText); \(explanationProse.text)", at: 0)
+                }
                 return parts.joined(separator: "; ") + concurrencyClause + pacingClause
             }
-            let blocked = openrouterBudgetHold == nil ? "" : "\(statusText); \(explanationProse.text) "
+            let blocked = statusIsHold ? "\(statusText); \(explanationProse.text) " : ""
             return "\(blocked)\(entry.outcome.headline(checking: checking))\(concurrencyClause)\(pacingClause)"
         }
     }

@@ -331,10 +331,6 @@ final class DriverTrafficSplitTests: XCTestCase {
         XCTAssertEqual(budget.tokenUsage?.totalTokens, 48_200_000)
         XCTAssertEqual(budget.tokenUsage?.cachedTokens, 45_900_000)
         XCTAssertEqual(budget.tokenUsage?.runsWithoutTokens, 2)
-        XCTAssertEqual(
-            budget.summary,
-            "$185.50 / $200.00 this month (estimate at list price, not the AWS bill) — near limit"
-        )
 
         let unavailable = try XCTUnwrap(BedrockMonthlyBudgetStatus.decode([
             "month_key": "2026-12",
@@ -346,10 +342,6 @@ final class DriverTrafficSplitTests: XCTestCase {
             "resets_at_epoch_s": 1_798_761_600,
         ]))
         XCTAssertTrue(unavailable.held)
-        XCTAssertEqual(
-            unavailable.summary,
-            "unavailable / $200.00 this month (estimate at list price, not the AWS bill) — held (spend unavailable)"
-        )
         XCTAssertNil(DriverEffectiveRouting.decode(from: [:]).bedrockBudget)
     }
 

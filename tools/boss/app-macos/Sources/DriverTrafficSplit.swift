@@ -361,6 +361,16 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
         return maxLimit == limit ? nil : "Configured maximum: \(maxLimit)"
     }
 
+    /// Whether the last signal still describes the present: the limit is
+    /// still lowered, or the signal is recent.
+    func isThrottleCurrent(now: Date) -> Bool {
+        if adaptiveEnabled && limit < maxLimit { return true }
+        guard let lastSignalEpochS else { return false }
+        return now.timeIntervalSince1970 - TimeInterval(lastSignalEpochS) <= Self.recentSignalSecs
+    }
+
+    private static let recentSignalSecs: TimeInterval = 30 * 60
+
     /// The last throttling storm or terminal 429, timed in local terms.
     func lastSignalLine(now: Date) -> String? {
         guard let lastSignal, !lastSignal.isEmpty else { return nil }
@@ -463,26 +473,6 @@ struct BedrockMonthlyBudgetStatus: Equatable, Sendable {
         let dollars = cents / 100
         let rem = String(format: "%02d", cents % 100)
         return negative ? "-$\(dollars).\(rem)" : "$\(dollars).\(rem)"
-    }
-
-    var summary: String {
-        let spend: String
-        if let spentMicrousd {
-            spend = spendIncomplete
-                ? "at least \(Self.formatMicrousd(spentMicrousd))"
-                : Self.formatMicrousd(spentMicrousd)
-        } else {
-            spend = "unavailable"
-        }
-        let limit = limitUsd.map { "$\($0).00" } ?? "unreadable"
-        let suffix: String
-        switch state {
-        case .ok: suffix = ""
-        case .nearLimit: suffix = " — near limit"
-        case .limitReached: suffix = " — held (limit reached)"
-        case .unavailable: suffix = " — held (spend unavailable)"
-        }
-        return "\(spend) / \(limit) this month (estimate at list price, not the AWS bill)\(suffix)"
     }
 
     static func decode(_ raw: [String: Any]) -> BedrockMonthlyBudgetStatus? {

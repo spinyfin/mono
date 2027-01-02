@@ -421,29 +421,6 @@ private struct DriverTrafficSplitRowBody: View {
     }
 }
 
-/// Bedrock's live concurrency cap, read-only: for engines that do not report
-/// the maximum workers setting.
-struct BedrockConcurrencyNote: View {
-    let concurrency: BedrockConcurrencyLimit
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Bedrock concurrency: \(concurrency.summary)")
-            if let note = concurrency.limitNote {
-                Text(note)
-            }
-            if let line = concurrency.lastSignalLine(now: Date()) {
-                Text(line)
-                    .help(FriendlyDate.absolute(epochSeconds: concurrency.lastSignalEpochS) ?? "")
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 /// Monthly Bedrock dollar limit editor in Driver Traffic. The spend itself is
 /// shown on the Bedrock row in Driver Quota, not repeated here.
 struct BedrockMonthlyBudgetControl: View {

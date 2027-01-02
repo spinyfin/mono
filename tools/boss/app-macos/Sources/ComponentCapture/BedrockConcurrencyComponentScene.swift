@@ -28,6 +28,7 @@ enum BedrockConcurrencyComponentScene {
         "budget-limit-reached",
         "budget-zero-limit",
         "budget-unavailable",
+        "budget-credentials-hold",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -126,7 +127,7 @@ enum BedrockConcurrencyComponentScene {
             budget["spent_microusd"] = 185_500_000
             budget["state"] = "near_limit"
             budget["reason"] = "Bedrock spend is at 92% of the monthly dollar limit ($185.50 / $200.00 estimate at list price, not the AWS bill); resets 2026-12-31T23:00:00Z."
-        case "budget-limit-reached":
+        case "budget-limit-reached", "budget-credentials-hold":
             budget["spent_microusd"] = 204_250_000
             budget["state"] = "limit_reached"
             budget["held"] = true
@@ -207,7 +208,15 @@ enum BedrockConcurrencyComponentScene {
             from: payload(state: state, now: Int(Date().timeIntervalSince1970))
         )
         // A held budget also reaches the Driver Quota card, as a dispatch status.
-        if let budget = model.driverEffectiveRouting.bedrockBudget, budget.held {
+        // A credentials failure outranks it there.
+        if state == "budget-credentials-hold" {
+            model.driverQuota.dispatch = [
+                DriverDispatchStatus(
+                    driver: DriverSlug.bedrock.rawValue, state: .credentials,
+                    explanation: "Sign in on the host. Authentication is checked automatically.",
+                    untilEpochS: nil),
+            ]
+        } else if let budget = model.driverEffectiveRouting.bedrockBudget, budget.held {
             model.driverQuota.dispatch = [
                 DriverDispatchStatus(
                     driver: DriverSlug.bedrock.rawValue, state: .billingLimit,
