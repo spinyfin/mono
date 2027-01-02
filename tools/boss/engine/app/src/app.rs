@@ -1715,6 +1715,9 @@ impl ServerState {
         work_db.set_owner_question_neutral_run(
             feature_flags.is_enabled(&boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN),
         )?;
+        work_db.set_scoped_merge_reviewer_status(
+            feature_flags.is_enabled(&boss_work_db::flags::SCOPED_MERGE_REVIEWER_STATUS),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

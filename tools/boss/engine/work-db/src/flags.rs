@@ -1,5 +1,13 @@
 //! Typed flags owned by work-db.
 boss_feature_flags::declare_flags! {
+    pub const SCOPED_MERGE_REVIEWER_STATUS: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "scoped_merge_reviewer_status",
+        category: "merge",
+        description: "Only replace the merge popover with background review when the card is held awaiting the gatekeeper. DEFAULT ON. Off restores the override for any active background event, including non-blocking follow-up triage.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+    };
     /// Treat runs that end with an owner question as neutral instead of failed.
     pub const OWNER_QUESTION_NEUTRAL_RUN: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "owner_question_neutral_run",
@@ -55,6 +63,10 @@ pub(crate) fn enabled(conn: &crate::Connection) -> crate::Result<bool> {
 }
 
 impl crate::WorkDb {
+    pub fn set_scoped_merge_reviewer_status(&self, enabled: bool) -> crate::Result<()> {
+        crate::placement_switch::set(self, SCOPED_MERGE_REVIEWER_STATUS.name, enabled)
+    }
+
     /// Called at startup and on runtime flag changes; invalidates board snapshots.
     pub fn set_runbook_surface(&self, enabled: bool) -> crate::Result<()> {
         crate::placement_switch::set(self, RUNBOOK_SURFACE.name, enabled)

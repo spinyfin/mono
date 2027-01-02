@@ -139,9 +139,6 @@ struct WorkCardStatus: Equatable, Identifiable {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
     }
-    var shaComparison: WorkMergeIntent.ShaComparison? = nil
-    /// Evidence heading, shown only inside collapsed Details.
-    var findingSummary: String? = nil
     var findingDetails: [String] = []
     var repairReview: WorkMergeRepairReview? = nil
     var link: URL? = nil
@@ -229,13 +226,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             .map { $0.withNextStep(task: task, context: context) }
     }
 
-    private struct CiRepairPresentation {
-        let exhausted: Bool
-        let repairing: Bool
-        let stopped: Bool
-    }
-
-    private static func resolveCiRepair(_ task: WorkTask, context: WorkCardSnapshotContext) -> CiRepairPresentation {
+    private static func resolveCiRepair(_ task: WorkTask, context: WorkCardSnapshotContext) -> CIRepairState {
         let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
             || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
         let ciFixRevisionRunning = task.hasInProgressCiFixRevision
@@ -246,7 +237,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let repairing = !exhausted && (ciFixRevisionRunning || infraRetrying || (!repairEnded && (context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
             || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? ""))))
         let stopped = !repairing && !exhausted && repairEnded
-        return CiRepairPresentation(exhausted: exhausted, repairing: repairing, stopped: stopped)
+        return exhausted ? .exhausted : repairing ? .repairing : stopped ? .stopped : .undiagnosed
     }
 
     private struct ParsedCheckDetail {
@@ -326,10 +317,10 @@ struct WorkCardStatus: Equatable, Identifiable {
         let parsed = parseCheckDetail(task.ciRequiredDetail)
         let effectiveState = parsed.prHeadCiState ?? task.ciRequiredState
         if pr != nil {
-            switch effectiveState {
-            case "success":
+            switch CIPhase(rawValue: effectiveState ?? "") ?? .unknown {
+            case .passed:
                 result = Self(id: .ci, tone: .good, symbol: "checkmark.circle.fill", summary: "CI: all required checks passed")
-            case "fail":
+            case .failed:
                 let repair = resolveCiRepair(task, context: context)
                 let ciNeedsAttention = task.ciContinuation == "failed_needs_attention" && task.status == "active"
                 let needsAttention = repair.exhausted || repair.stopped || (ciNeedsAttention && !repair.repairing)
@@ -378,9 +369,9 @@ struct WorkCardStatus: Equatable, Identifiable {
                         )
                     }
                 }
-            case "in_progress":
+            case .running:
                 result = Self(id: .ci, tone: .progress, symbol: "clock", summary: "CI: checks running")
-            default:
+            case .unknown:
                 break
             }
             result.workItemID = task.id
@@ -487,8 +478,8 @@ struct WorkCardStatus: Equatable, Identifiable {
             return result
         }
         if pr != nil {
-            switch task.aiReviewState {
-            case "reviewed_all_clear", "reviewed_clean_pending":
+            switch ReviewPhase(rawValue: task.aiReviewState ?? "") ?? .unknown {
+            case .clean, .cleanPending:
                 // Clean describes review alone, independent of CI, mergeability and revisions.
                 let summary = finishedRevisions.map { "AI review: current head is clean (addressed by \($0))" }
                     ?? "AI review: current head is clean"
@@ -499,7 +490,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 } else if task.aiReviewBadge?.skipGateOutcome == "skipped_noop_clean" {
                     result.summary = "AI review: clean (unchanged from reviewed head)"
                 }
-            case "reviewed_with_findings":
+            case .findings:
                 let summary: String
                 let base = task.aiReviewBadge.flatMap { $0.label.isEmpty ? nil : $0.label } ?? "AI review: findings"
                 if let finishedRevisions {
@@ -511,16 +502,16 @@ struct WorkCardStatus: Equatable, Identifiable {
                     summary = base
                 }
                 result = Self(id: .aiReview, tone: .pending, symbol: "exclamationmark.shield.fill", summary: summary)
-            case "reviewing":
+            case .running:
                 result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
-            case "review_queued":
+            case .queued:
                 if let wait = waitOverride {
                     result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                     waitDetailLines = wait.extraDetail
                 } else {
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
                 }
-            case "stale":
+            case .stale:
                 if let wait = waitOverride {
                     result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                     waitDetailLines = wait.extraDetail
@@ -529,7 +520,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                         .map { "AI review: stale (older head \($0), current head not reviewed)" }
                         ?? "AI review: stale (older head, current head not reviewed)"
                 }
-            case "review_not_required":
+            case .notRequired:
                 if let outcome = task.aiReviewBadge?.skipGateOutcome,
                    ["skipped_cycle_cap", "skipped_noop"].contains(outcome),
                    let label = task.aiReviewBadge?.label {
@@ -542,7 +533,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                 } else {
                     result.summary = "AI review: none scheduled"
                 }
-            case "not_reviewed":
+            case .notReviewed:
                 switch task.reviewBlockedCategory {
                 case "review_gave_up", "review_unreviewed_after_reap":
                     result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",
@@ -568,7 +559,7 @@ struct WorkCardStatus: Equatable, Identifiable {
                         result.summary = "AI review: current head not reviewed"
                     }
                 }
-            default:
+            case .unknown:
                 switch task.reviewBlockedCategory {
                 case "review_gave_up", "review_unreviewed_after_reap":
                     result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",

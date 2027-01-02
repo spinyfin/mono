@@ -343,7 +343,7 @@ extension WorkerLiveState: Hashable {
     }
 }
 
-enum WorkerActivity: String, Hashable {
+enum WorkerActivity: String, Hashable, CaseIterable {
     case spawning
     case working
     case waitingForInput = "waiting_for_input"
