@@ -65,6 +65,18 @@ service RunsService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  // The stored work item a selector names: canonical id, friendly short id or
+  // `slug/n`. An unknown or ambiguous selector is FAILED_PRECONDITION with the
+  // engine's resolver message.
+  rpc GetWorkItemDetail(GetWorkItemDetailRequest) returns (GetWorkItemDetailResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Every operational attention item recorded for one work item, in any status.
+  rpc ListWorkItemAttentionItems(ListWorkItemAttentionItemsRequest) returns (ListWorkItemAttentionItemsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
   // Worker-pool claim summary and/or cube workspace-pool summary. At least one
   // of `include_workers` or `include_workspaces` must be set.
   rpc GetPoolSummaries(GetPoolSummariesRequest) returns (GetPoolSummariesResponse) {
@@ -811,4 +823,39 @@ message GetLiveStatusDiagnosticsRequest {}
 
 message GetLiveStatusDiagnosticsResponse {
   LiveStatusDebugReport report = 1;
+}
+
+message GetWorkItemDetailRequest {
+  string work_item = 1;
+}
+
+message GetWorkItemDetailResponse {
+  // The complete `boss_protocol::WorkItem` (a product, project, task or chore,
+  // tagged by `item_type`) in its JSON form. It is carried whole rather than
+  // mirrored field by field so that a field added to the domain type cannot be
+  // dropped here; `boss_protocol_client_convert::work_item_from_json` decodes it.
+  string work_item_json = 1;
+}
+
+message WorkItemAttentionItem {
+  string id = 1;
+  string body_markdown = 2;
+  string created_at = 3;
+  string kind = 4;
+  string status = 5;
+  string title = 6;
+  optional string execution_id = 7;
+  optional string resolved_at = 8;
+  optional string work_item_id = 9;
+  optional string converted_task_id = 10;
+}
+
+message ListWorkItemAttentionItemsRequest {
+  string work_item_id = 1;
+}
+
+message ListWorkItemAttentionItemsResponse {
+  // The canonical id the request resolved to.
+  string work_item_id = 1;
+  repeated WorkItemAttentionItem items = 2;
 }

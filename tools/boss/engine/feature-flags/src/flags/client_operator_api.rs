@@ -13,7 +13,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     description: "Serve operator-only boss.client.v1 RPCs to local bossctl callers. \
          DEFAULT ON. Gates dispatch controls (pause, resume, state, conditions, focus, \
          concurrency, stuck report, selected product, device-listener setting), \
-         CI job log/retry, and the worker-inspection RPCs on RunsService. Turning it off \
+         CI job log/retry, and the worker-inspection RPCs on RunsService (including their work-item \
+         lookup and attention-item reads). Turning it off \
          makes those commands use the older frontend socket. \
          Set false with `bossctl flags set client_operator_api off`.",
     category: "network",

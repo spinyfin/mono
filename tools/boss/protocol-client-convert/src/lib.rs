@@ -78,7 +78,9 @@ mod dispatch;
 pub mod review;
 pub use dispatch::*;
 mod runs_inspection;
+mod work_items;
 pub use runs_inspection::*;
+pub use work_items::*;
 
 /// Every non-zero value the protobuf enum declares must map to a domain value
 /// and back to itself.

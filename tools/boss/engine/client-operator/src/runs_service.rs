@@ -16,8 +16,9 @@ use boss_protocol_client_operator::v1::{
     GetExecutionTranscriptResponse, GetLaunchPromptRequest, GetLaunchPromptResponse, GetLiveStatusDiagnosticsRequest,
     GetLiveStatusDiagnosticsResponse, GetPoolSummariesRequest, GetPoolSummariesResponse, GetProbeStatusRequest,
     GetProbeStatusResponse, GetRunRequest, GetRunResponse, GetTaskRuntimeRequest, GetTaskRuntimeResponse,
-    GetWorkerProposalRequest, GetWorkerProposalResponse, ListExecutionsRequest, ListExecutionsResponse,
-    ListLiveWorkersRequest, ListLiveWorkersResponse, ListRunsRequest, ListRunsResponse, ListWorkerPanesRequest,
+    GetWorkItemDetailRequest, GetWorkItemDetailResponse, GetWorkerProposalRequest, GetWorkerProposalResponse,
+    ListExecutionsRequest, ListExecutionsResponse, ListLiveWorkersRequest, ListLiveWorkersResponse, ListRunsRequest,
+    ListRunsResponse, ListWorkItemAttentionItemsRequest, ListWorkItemAttentionItemsResponse, ListWorkerPanesRequest,
     ListWorkerPanesResponse, ListWorkerProposalsRequest, ListWorkerProposalsResponse, ProposalKind, ProposalState,
     TranscriptFormat,
 };
@@ -68,6 +69,8 @@ pub const POLICIES: &[MethodPolicy] = &[
     gated_local_read_policy("/boss.client.v1.RunsService/GetRun"),
     gated_local_read_policy("/boss.client.v1.RunsService/ListRuns"),
     gated_local_read_policy("/boss.client.v1.RunsService/GetTaskRuntime"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetWorkItemDetail"),
+    gated_local_read_policy("/boss.client.v1.RunsService/ListWorkItemAttentionItems"),
     gated_local_read_policy("/boss.client.v1.RunsService/GetPoolSummaries"),
     gated_local_read_policy("/boss.client.v1.RunsService/GetLaunchPrompt"),
     gated_local_read_policy("/boss.client.v1.RunsService/GetProbeStatus"),
@@ -365,6 +368,26 @@ impl RunsService for RunsServiceImpl {
     ) -> Result<Response<GetTaskRuntimeResponse>, Status> {
         let peer_pid = caller_peer_pid(&request);
         runs_inspection::get_task_runtime(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_work_item_detail(
+        &self,
+        request: Request<GetWorkItemDetailRequest>,
+    ) -> Result<Response<GetWorkItemDetailResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_work_item_detail(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn list_work_item_attention_items(
+        &self,
+        request: Request<ListWorkItemAttentionItemsRequest>,
+    ) -> Result<Response<ListWorkItemAttentionItemsResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::list_work_item_attention_items(self.runtime.as_ref(), peer_pid, request.into_inner())
             .await
             .map_err(|err| *err)
     }

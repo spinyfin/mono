@@ -42,6 +42,9 @@ const GET_LAUNCH_PROMPT_PATH: &str = "/boss.client.v1.RunsService/GetLaunchPromp
 const GET_PROBE_STATUS_PATH: &str = "/boss.client.v1.RunsService/GetProbeStatus";
 const GET_LIVE_STATUS_DIAGNOSTICS_PATH: &str = "/boss.client.v1.RunsService/GetLiveStatusDiagnostics";
 
+mod work_items;
+pub(crate) use work_items::resolve_work_item_for_inspection;
+
 /// Distinguishes engine reply refusals from transport/auth/API failures so
 /// best-effort status enrichments keep their existing behavior.
 pub(crate) enum InspectionError {
@@ -99,8 +102,7 @@ pub(crate) struct InspectionApi {
 /// Client handle for worker- and run-inspection commands.
 ///
 /// Opens the gRPC API connection up front; the older frontend socket is opened
-/// lazily only when the engine reports `client_operator_api` off (or when a
-/// command resolves a work-item selector via a still-legacy lookup).
+/// lazily only when the engine reports `client_operator_api` off.
 pub(crate) enum InspectionClient {
     Api(Box<InspectionApi>),
     #[cfg(test)]

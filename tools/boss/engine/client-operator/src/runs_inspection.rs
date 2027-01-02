@@ -6,13 +6,16 @@ use boss_protocol_client_convert::{
     hosted_pane_status_to_proto, launch_prompt_state_to_proto, launch_prompt_summary_to_proto,
     live_status_debug_report_to_proto, live_worker_state_to_proto, probe_delivery_state_to_proto,
     probe_resume_evidence_to_proto, task_runtime_to_proto, tmux_worker_status_to_proto, work_execution_to_proto,
-    work_run_to_proto, worker_pool_entry_to_proto, workspace_pool_entry_to_proto,
+    work_item_attention_item_to_proto, work_item_to_json, work_run_to_proto, worker_pool_entry_to_proto,
+    workspace_pool_entry_to_proto,
 };
 use boss_protocol_client_operator::v1::{
     GetExecutionRequest, GetExecutionResponse, GetLaunchPromptRequest, GetLaunchPromptResponse,
     GetLiveStatusDiagnosticsResponse, GetPoolSummariesRequest, GetPoolSummariesResponse, GetProbeStatusRequest,
     GetProbeStatusResponse, GetRunRequest, GetRunResponse, GetTaskRuntimeRequest, GetTaskRuntimeResponse,
-    ListLiveWorkersResponse, ListRunsRequest, ListRunsResponse, ListWorkerPanesRequest, ListWorkerPanesResponse,
+    GetWorkItemDetailRequest, GetWorkItemDetailResponse, ListLiveWorkersResponse, ListRunsRequest, ListRunsResponse,
+    ListWorkItemAttentionItemsRequest, ListWorkItemAttentionItemsResponse, ListWorkerPanesRequest,
+    ListWorkerPanesResponse,
 };
 use tonic::{Response, Status};
 
@@ -265,5 +268,40 @@ pub(crate) async fn get_live_status_diagnostics(
             report: Some(live_status_debug_report_to_proto(&report)),
         })),
         other => Err(unexpected_event("GetLiveStatusDiagnostics", other)),
+    }
+}
+
+pub(crate) async fn get_work_item_detail(
+    runtime: &dyn OperatorRuntime,
+    peer_pid: Option<i32>,
+    req: GetWorkItemDetailRequest,
+) -> Result<Response<GetWorkItemDetailResponse>, Box<Status>> {
+    validate_required_id(&req.work_item, "work_item")?;
+    match dispatch(runtime, peer_pid, FrontendRequest::GetWorkItem { id: req.work_item }).await? {
+        FrontendEvent::WorkItemResult { item } => {
+            let work_item_json = work_item_to_json(&item).map_err(|err| Box::new(Status::internal(err.to_string())))?;
+            Ok(Response::new(GetWorkItemDetailResponse { work_item_json }))
+        }
+        other => Err(unexpected_event("GetWorkItemDetail", other)),
+    }
+}
+
+pub(crate) async fn list_work_item_attention_items(
+    runtime: &dyn OperatorRuntime,
+    peer_pid: Option<i32>,
+    req: ListWorkItemAttentionItemsRequest,
+) -> Result<Response<ListWorkItemAttentionItemsResponse>, Box<Status>> {
+    validate_required_id(&req.work_item_id, "work_item_id")?;
+    let request = FrontendRequest::ListAttentionItemsForWorkItem {
+        work_item_id: req.work_item_id,
+    };
+    match dispatch(runtime, peer_pid, request).await? {
+        FrontendEvent::AttentionItemsForWorkItemList { work_item_id, items } => {
+            Ok(Response::new(ListWorkItemAttentionItemsResponse {
+                work_item_id,
+                items: items.iter().map(work_item_attention_item_to_proto).collect(),
+            }))
+        }
+        other => Err(unexpected_event("ListWorkItemAttentionItems", other)),
     }
 }
