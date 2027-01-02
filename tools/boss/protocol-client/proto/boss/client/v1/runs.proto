@@ -2,6 +2,7 @@ syntax = "proto3";
 package boss.client.v1;
 
 import "boss/client/v1/work_catalog.proto";
+import "boss/client/v1/work_item.proto";
 
 // Operator execution, proposal, and transcript read operations (local Unix
 // socket only; excluded from the iOS Swift proto bundle until a mobile client
@@ -62,6 +63,18 @@ service RunsService {
 
   // Live runtime summary for a single task or chore.
   rpc GetTaskRuntime(GetTaskRuntimeRequest) returns (GetTaskRuntimeResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // The stored work item a selector names: canonical id, friendly short id or
+  // `slug/n`. An unknown or ambiguous selector is FAILED_PRECONDITION with the
+  // engine's resolver message.
+  rpc GetWorkItemDetail(GetWorkItemDetailRequest) returns (GetWorkItemDetailResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Every operational attention item recorded for one work item, in any status.
+  rpc ListWorkItemAttentionItems(ListWorkItemAttentionItemsRequest) returns (ListWorkItemAttentionItemsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
@@ -811,4 +824,36 @@ message GetLiveStatusDiagnosticsRequest {}
 
 message GetLiveStatusDiagnosticsResponse {
   LiveStatusDebugReport report = 1;
+}
+
+message GetWorkItemDetailRequest {
+  string work_item = 1;
+}
+
+message GetWorkItemDetailResponse {
+  // The complete product, project, task or chore.
+  WorkRecord work_item = 1;
+}
+
+message WorkItemAttentionItem {
+  string id = 1;
+  string body_markdown = 2;
+  string created_at = 3;
+  string kind = 4;
+  string status = 5;
+  string title = 6;
+  optional string execution_id = 7;
+  optional string resolved_at = 8;
+  optional string work_item_id = 9;
+  optional string converted_task_id = 10;
+}
+
+message ListWorkItemAttentionItemsRequest {
+  string work_item_id = 1;
+}
+
+message ListWorkItemAttentionItemsResponse {
+  // The canonical id the request resolved to.
+  string work_item_id = 1;
+  repeated WorkItemAttentionItem items = 2;
 }

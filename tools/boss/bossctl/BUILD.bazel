@@ -36,6 +36,7 @@ rust_library(
         "src/review.rs",
         "src/review_views.rs",
         "src/runs_api.rs",
+        "src/runs_api/work_items.rs",
         "src/selected_product.rs",
         "src/stuck_report.rs",
         "src/tests.rs",

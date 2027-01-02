@@ -29,6 +29,7 @@ proto_library(
         "proto/boss/client/v1/runs.proto",
         "proto/boss/client/v1/settings.proto",
         "proto/boss/client/v1/work_catalog.proto",
+        "proto/boss/client/v1/work_item.proto",
     ],
     strip_import_prefix = "proto",
     visibility = ["//tools/boss/engine/client-operator:__pkg__"],

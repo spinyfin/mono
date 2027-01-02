@@ -22,8 +22,8 @@ use boss_protocol::{
     HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
     LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, MetricLiveEntry,
     ProbeDeliveryState, ProbeResumeEvidence, SelectedProductState, StuckReport, Task, TaskKind, TaskRuntime,
-    TaskStatus, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem, WorkRun, WorkerActivity,
-    WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
+    TaskStatus, TmuxAdoptionState, TmuxWorkerStatus, WorkAttentionItem, WorkExecution, WorkItem, WorkRun,
+    WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 use boss_protocol_client::v1::ListAttachmentsResponse;
 use boss_work_db::WorkDb;
@@ -33,6 +33,15 @@ use tonic::Status;
 
 /// A work item with no live worker, for the work-item form of `agents status`.
 pub const PARKED_WORK_ITEM_ID: &str = "task_parity_parked";
+
+/// Friendly selector of the parked work item.
+pub const PARKED_SELECTOR: &str = "T42";
+/// Friendly selector of the work item the live worker `Data` is running.
+pub const LIVE_SELECTOR: &str = "T43";
+/// A selector the resolver knows nothing about.
+pub const UNKNOWN_SELECTOR: &str = "T98";
+/// A selector that matches work items in two products.
+pub const AMBIGUOUS_SELECTOR: &str = "T99";
 
 /// Worker-inspection requests in arrival order, `Debug`-formatted.
 type RequestLog = Arc<std::sync::Mutex<Vec<String>>>;
@@ -192,24 +201,68 @@ pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEve
                 .execution_status(ExecutionStatus::Running)
                 .build(),
         },
-        FrontendRequest::GetWorkItem { id } if id == PARKED_WORK_ITEM_ID => FrontendEvent::WorkItemResult {
-            item: WorkItem::Task(
-                Task::builder()
-                    .id(PARKED_WORK_ITEM_ID)
-                    .product_id("prod_parity")
-                    .kind(TaskKind::Task)
-                    .name("Parked parity task")
-                    .description("")
-                    .status(TaskStatus::Todo)
-                    .created_at("1800000000")
-                    .updated_at("1800000000")
-                    .build(),
+        FrontendRequest::GetWorkItem { id } if id == PARKED_WORK_ITEM_ID || id == PARKED_SELECTOR => {
+            FrontendEvent::WorkItemResult {
+                item: WorkItem::Task(
+                    Task::builder()
+                        .id(PARKED_WORK_ITEM_ID)
+                        .short_id(42)
+                        .product_id("prod_parity")
+                        .kind(TaskKind::Task)
+                        .name("Parked parity task")
+                        .description("")
+                        .status(TaskStatus::Todo)
+                        .created_at("1800000000")
+                        .updated_at("1800000000")
+                        .dispatch_failed_reason("churn_guard_parked")
+                        .dispatch_failed_error("restarted too often")
+                        .dispatch_failed_at("1800000002")
+                        .build(),
+                ),
+            }
+        }
+        FrontendRequest::GetWorkItem { id } if id == "task_parity_1" || id == LIVE_SELECTOR => {
+            FrontendEvent::WorkItemResult {
+                item: WorkItem::Chore(
+                    Task::builder()
+                        .id("task_parity_1")
+                        .short_id(43)
+                        .product_id("prod_parity")
+                        .kind(TaskKind::Chore)
+                        .name("Parity task")
+                        .description("")
+                        .status(TaskStatus::Active)
+                        .created_at("1800000000")
+                        .updated_at("1800000000")
+                        .build(),
+                ),
+            }
+        }
+        FrontendRequest::GetWorkItem { id } if id == UNKNOWN_SELECTOR => FrontendEvent::WorkError {
+            message: format!("{}: {id}", boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER),
+        },
+        FrontendRequest::GetWorkItem { id } if id == AMBIGUOUS_SELECTOR => FrontendEvent::WorkError {
+            message: format!(
+                "{}: {id} matches task_a, task_b",
+                boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER
             ),
         },
         FrontendRequest::ListAttentionItemsForWorkItem { work_item_id } => {
+            let attention = |id: &str, status: &str| WorkAttentionItem {
+                id: id.to_owned(),
+                body_markdown: "The restart guard parked this item.".to_owned(),
+                created_at: "1800000003".to_owned(),
+                kind: "churn_guard_parked".to_owned(),
+                status: status.to_owned(),
+                title: "Parked by the restart guard".to_owned(),
+                execution_id: Some("exec_parity_1".to_owned()),
+                resolved_at: None,
+                work_item_id: Some(work_item_id.clone()),
+                converted_task_id: None,
+            };
             FrontendEvent::AttentionItemsForWorkItemList {
                 work_item_id: work_item_id.clone(),
-                items: Vec::new(),
+                items: vec![attention("attn_open", "open"), attention("attn_done", "resolved")],
             }
         }
         FrontendRequest::WorkerPoolSummary => FrontendEvent::WorkerPoolSummaryResult {

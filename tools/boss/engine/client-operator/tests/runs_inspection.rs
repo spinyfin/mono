@@ -15,9 +15,9 @@ use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
     CoordinatorAccess, DispatcherStatsReport, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendRequest,
     HostedPaneState, HostedPaneStatus, LaunchPromptState, LaunchPromptSummary, LiveStatusDebugReport,
-    LiveStatusSlotDebug, LiveWorkerState, ProbeDeliveryState, ProbeResumeEvidence, TaskRuntime, TmuxAdoptionState,
-    TmuxWorkerStatus, WorkExecution, WorkRun, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry,
-    WorkspacePoolEntry,
+    LiveStatusSlotDebug, LiveWorkerState, ProbeDeliveryState, ProbeResumeEvidence, Task, TaskKind, TaskRuntime,
+    TaskStatus, TmuxAdoptionState, TmuxWorkerStatus, WorkAttentionItem, WorkExecution, WorkItem, WorkRun,
+    WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use boss_protocol_client::v1::ListAttachmentsResponse;
@@ -25,13 +25,14 @@ use boss_protocol_client_convert::{
     hosted_pane_status_from_proto, launch_prompt_state_from_proto, launch_prompt_summary_from_proto,
     live_status_debug_report_from_proto, live_worker_state_from_proto, probe_delivery_state_from_proto,
     probe_resume_evidence_from_proto, task_runtime_from_proto, tmux_worker_status_from_proto,
-    work_execution_from_proto, work_run_from_proto, worker_pool_entry_from_proto, workspace_pool_entry_from_proto,
+    work_execution_from_proto, work_item_attention_item_from_proto, work_item_from_proto, work_run_from_proto,
+    worker_pool_entry_from_proto, workspace_pool_entry_from_proto,
 };
 use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
 use boss_protocol_client_operator::v1::{
     GetExecutionRequest, GetLaunchPromptRequest, GetLiveStatusDiagnosticsRequest, GetPoolSummariesRequest,
-    GetProbeStatusRequest, GetRunRequest, GetTaskRuntimeRequest, ListLiveWorkersRequest, ListRunsRequest,
-    ListWorkerPanesRequest,
+    GetProbeStatusRequest, GetRunRequest, GetTaskRuntimeRequest, GetWorkItemDetailRequest, ListLiveWorkersRequest,
+    ListRunsRequest, ListWorkItemAttentionItemsRequest, ListWorkerPanesRequest,
 };
 use boss_work_db::WorkDb;
 use hyper_util::rt::TokioIo;
@@ -51,6 +52,8 @@ struct InspectionData {
     workspace: WorkspacePoolEntry,
     launch: LaunchPromptSummary,
     debug_report: LiveStatusDebugReport,
+    work_item: WorkItem,
+    attention: WorkAttentionItem,
 }
 
 impl InspectionData {
@@ -62,6 +65,32 @@ impl InspectionData {
         live.work_item_id = Some("task_1".to_owned());
         live.live_status = Some("inspecting".to_owned());
         Self {
+            work_item: WorkItem::Task(
+                Task::builder()
+                    .id("task_1")
+                    .product_id("prod_1")
+                    .kind(TaskKind::Task)
+                    .name("Inspect")
+                    .description("details")
+                    .status(TaskStatus::Todo)
+                    .created_at("1800000000")
+                    .updated_at("1800000001")
+                    .dispatch_failed_reason("churn_guard_parked")
+                    .dispatch_failed_error("restarted too often")
+                    .build(),
+            ),
+            attention: WorkAttentionItem {
+                id: "attn_1".to_owned(),
+                body_markdown: "body".to_owned(),
+                created_at: "1800000002".to_owned(),
+                kind: "churn_guard_parked".to_owned(),
+                status: "open".to_owned(),
+                title: "Parked".to_owned(),
+                execution_id: Some("exec_1".to_owned()),
+                resolved_at: None,
+                work_item_id: Some("task_1".to_owned()),
+                converted_task_id: None,
+            },
             live,
             pane: HostedPaneStatus {
                 slot_id: 3,
@@ -255,6 +284,18 @@ impl OperatorRuntime for RecordingRuntime {
             FrontendRequest::GetTaskRuntime { .. } => FrontendEvent::TaskRuntimeResult {
                 runtime: self.data.runtime.clone(),
             },
+            FrontendRequest::GetWorkItem { id } if id == "missing" => FrontendEvent::WorkError {
+                message: "unknown work item: missing".to_owned(),
+            },
+            FrontendRequest::GetWorkItem { .. } => FrontendEvent::WorkItemResult {
+                item: self.data.work_item.clone(),
+            },
+            FrontendRequest::ListAttentionItemsForWorkItem { work_item_id } => {
+                FrontendEvent::AttentionItemsForWorkItemList {
+                    work_item_id,
+                    items: vec![self.data.attention.clone()],
+                }
+            }
             FrontendRequest::WorkerPoolSummary => FrontendEvent::WorkerPoolSummaryResult {
                 pools: vec![self.data.worker_pool.clone()],
             },
@@ -580,6 +621,51 @@ async fn all_inspection_rpcs_round_trip_and_admit_legacy_requests() {
     assert_eq!(
         serde_json::to_value(task_runtime_from_proto(runtime.runtime.unwrap()).unwrap()).unwrap(),
         serde_json::to_value(&sample.runtime).unwrap()
+    );
+
+    let detail = fx
+        .local
+        .get_work_item_detail(req(
+            GetWorkItemDetailRequest {
+                work_item: "T1".to_owned(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        serde_json::to_value(work_item_from_proto(detail.work_item.unwrap()).unwrap()).unwrap(),
+        serde_json::to_value(&sample.work_item).unwrap()
+    );
+    let missing_item = fx
+        .local
+        .get_work_item_detail(req(
+            GetWorkItemDetailRequest {
+                work_item: "missing".to_owned(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_item.code(), Code::FailedPrecondition);
+    assert!(missing_item.message().contains("unknown work item: missing"));
+
+    let attention = fx
+        .local
+        .list_work_item_attention_items(req(
+            ListWorkItemAttentionItemsRequest {
+                work_item_id: "task_1".to_owned(),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(attention.work_item_id, "task_1");
+    assert_eq!(
+        serde_json::to_value(work_item_attention_item_from_proto(attention.items[0].clone())).unwrap(),
+        serde_json::to_value(&sample.attention).unwrap()
     );
 
     let pools = fx

@@ -11,7 +11,7 @@ use super::*;
 
 use boss_client::RpcCallError;
 
-use crate::runs_api::{InspectionClient, InspectionError};
+use crate::runs_api::{InspectionClient, InspectionError, resolve_work_item_for_inspection};
 
 /// `println!` into a `String`, so a report can be built and asserted on.
 macro_rules! outln {
@@ -151,39 +151,51 @@ fn work_item_fallback_eligible(reference: &str) -> bool {
 /// "no such work item". Ambiguity still hard-errors — it must never
 /// fall through to the first-product-match path.
 pub(crate) async fn resolve_work_item_ref(client: &mut BossClient, reference: &str) -> Result<Option<WorkItem>> {
-    let looks_like_work_item =
-        boss_protocol::is_friendly_work_item_selector(reference) || boss_protocol::is_typed_work_item_id(reference);
-    if !looks_like_work_item {
+    let Some(wire_id) = work_item_wire_id(reference) else {
         return Ok(None);
-    }
-    // Normalize bare/hash short ids to the T{n} wire form so GetWorkItem
-    // hits the shared engine choke point uniformly.
-    let wire_id = match boss_protocol::parse_work_item_selector(reference) {
-        boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
-        _ => reference.to_owned(),
     };
     match client.call(rpc::GetWorkItem { id: wire_id }).await {
         Ok(reply) => Ok(Some(reply.item)),
         Err(RpcCallError::Transport(error)) => Err(error).context("resolving work item"),
         Err(RpcCallError::Reply(event)) => match *event {
             FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                // Discriminate via protocol markers (not free-form English) so
-                // a reworded engine message cannot silently flip this back to
-                // "pick the first product". Ambiguity must surface; not-found
-                // falls through to no_worker_matches_error.
-                if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
-                    bail!("{message}");
-                }
-                if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-                    return Ok(None);
-                }
-                // Unknown error class from the engine — surface it rather
-                // than swallow.
-                bail!("{message}");
+                work_item_lookup_refused(message)
             }
             _ => Ok(None),
         },
     }
+}
+
+/// The id to look `reference` up by, or `None` when it is not a work-item
+/// selector form.
+pub(crate) fn work_item_wire_id(reference: &str) -> Option<String> {
+    let looks_like_work_item =
+        boss_protocol::is_friendly_work_item_selector(reference) || boss_protocol::is_typed_work_item_id(reference);
+    if !looks_like_work_item {
+        return None;
+    }
+    // Normalize bare/hash short ids to the T{n} wire form so the lookup
+    // hits the shared engine choke point uniformly.
+    Some(match boss_protocol::parse_work_item_selector(reference) {
+        boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
+        _ => reference.to_owned(),
+    })
+}
+
+/// What the engine's refusal of a work-item lookup means for the caller.
+pub(crate) fn work_item_lookup_refused(message: String) -> Result<Option<WorkItem>> {
+    // Discriminate via protocol markers (not free-form English) so a reworded
+    // engine message cannot silently flip this back to "pick the first
+    // product". Ambiguity must surface; not-found falls through to
+    // no_worker_matches_error.
+    if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
+        bail!("{message}");
+    }
+    if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+        return Ok(None);
+    }
+    // Unknown error class from the engine — surface it rather than swallow.
+    bail!("{message}");
 }
 
 /// If `selector` looks like a typed friendly work-item id (a letter
@@ -199,8 +211,13 @@ async fn resolve_tnnn_to_live_worker<'a>(
     let Some(item) = resolve_work_item_ref(client, selector).await? else {
         return Ok(None);
     };
+    Ok(live_worker_for_item(&item, states))
+}
+
+/// The live worker running `item`, if any.
+pub(crate) fn live_worker_for_item<'a>(item: &WorkItem, states: &'a [LiveWorkerState]) -> Option<&'a LiveWorkerState> {
     let primary_id = item.primary_id();
-    Ok(states.iter().find(|s| s.work_item_id.as_deref() == Some(primary_id)))
+    states.iter().find(|s| s.work_item_id.as_deref() == Some(primary_id))
 }
 
 /// Resolve `reference` to a live worker's run id.
@@ -458,15 +475,8 @@ async fn status_report_for_reference(
     // churn guard: there is no live worker and (if it never got far enough
     // to spawn one) no `work_runs` row either, so the `GetRun` fallback
     // would just error with "no such run".
-    let looks_like_work_item =
-        boss_protocol::is_friendly_work_item_selector(agent) || boss_protocol::is_typed_work_item_id(agent);
-    if looks_like_work_item && let Some(work_item) = resolve_work_item_ref(client.legacy_client().await?, agent).await?
-    {
-        let primary_id = work_item.primary_id().to_owned();
-        if let Some(state) = states
-            .iter()
-            .find(|s| s.work_item_id.as_deref() == Some(primary_id.as_str()))
-        {
+    if let Some(work_item) = resolve_work_item_for_inspection(client, agent).await? {
+        if let Some(state) = live_worker_for_item(&work_item, states) {
             return Ok(Some(live_state_report(client, json, state).await));
         }
         return Ok(Some(parked_work_item_status(client, json, &work_item).await?));
@@ -522,19 +532,10 @@ async fn parked_work_item_status(client: &mut InspectionClient, json: bool, work
         Some(execution) => fetch_latest_run(client, &execution.id).await,
         None => None,
     };
-    let attention_items = match client
-        .legacy_client()
-        .await?
-        .call(rpc::ListAttentionItemsForWorkItem {
-            work_item_id: primary_id.clone(),
-        })
-        .await
-    {
-        Ok(reply) => reply.items,
-        Err(RpcCallError::Transport(error)) => {
-            return Err(error).context("sending ListAttentionItemsForWorkItem");
-        }
-        Err(RpcCallError::Reply(_)) => Vec::new(),
+    let attention_items = match client.list_work_item_attention_items(&primary_id).await {
+        Ok(items) => items,
+        Err(InspectionError::Transport(error)) => return Err(error).context("sending ListAttentionItemsForWorkItem"),
+        Err(InspectionError::Reply(_)) => Vec::new(),
     };
     let open_attention_items: Vec<_> = attention_items
         .into_iter()

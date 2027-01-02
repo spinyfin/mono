@@ -386,11 +386,9 @@ async fn resolve_execution_id(
             if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
                 return Ok(pane.run_id.clone());
             }
-            let looks_like_work_item =
-                boss_protocol::is_friendly_work_item_selector(agent) || boss_protocol::is_typed_work_item_id(agent);
             if work_item_fallback_eligible(agent)
-                && looks_like_work_item
-                && let Some(state) = resolve_tnnn_to_live_worker(client.legacy_client().await?, agent, states).await?
+                && let Some(item) = resolve_work_item_for_inspection(client, agent).await?
+                && let Some(state) = live_worker_for_item(&item, states)
             {
                 return Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone()));
             }

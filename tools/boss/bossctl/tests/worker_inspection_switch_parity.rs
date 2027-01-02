@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{FrontendEvent, FrontendRequestEnvelope};
 use boss_work_db::WorkDb;
-use bossctl_test_support::engine::{Engine, PARKED_WORK_ITEM_ID, bossctl};
+use bossctl_test_support::engine::{
+    AMBIGUOUS_SELECTOR, Engine, LIVE_SELECTOR, PARKED_SELECTOR, PARKED_WORK_ITEM_ID, UNKNOWN_SELECTOR, bossctl,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_stream::wrappers::UnixListenerStream;
 
@@ -149,52 +151,68 @@ async fn worker_inspection_commands_match_with_switch_on_and_off() {
     engine.stop().await;
 }
 
-/// `agents status` on a work item with no live worker. The work-item lookup
-/// and attention read have no API method yet, so they use the older socket
-/// even with the switch on; the runtime read must follow the switch.
+/// `agents status` and `agents prompt` given a work-item selector: the lookup
+/// and the attention read follow the switch like every other inspection read.
 #[tokio::test]
-async fn parked_work_item_status_follows_the_switch_for_task_runtime() {
+async fn work_item_selector_commands_match_with_switch_on_and_off() {
     let dir = tempfile::tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let engine = Engine::start(dir.path(), db).await;
-    let command = ["agents", "status", PARKED_WORK_ITEM_ID];
     let served = |log: &[String], request: &str| log.iter().any(|entry| entry.starts_with(request));
+    // Command, whether it succeeds, and text its combined output must carry.
+    let cases: &[(&str, &str, bool, &str)] = &[
+        ("status", PARKED_WORK_ITEM_ID, true, "Parked by the restart guard"),
+        ("status", PARKED_SELECTOR, true, "restarted too often"),
+        ("status", LIVE_SELECTOR, true, "exec_parity_1"),
+        ("status", "task_parity_1", true, "exec_parity_1"),
+        ("status", UNKNOWN_SELECTOR, false, "unknown run"),
+        ("status", AMBIGUOUS_SELECTOR, false, "matches task_a, task_b"),
+        ("prompt", LIVE_SELECTOR, true, "codex"),
+        ("prompt", "task_parity_1", true, "codex"),
+        ("prompt", PARKED_SELECTOR, false, PARKED_SELECTOR),
+        ("prompt", UNKNOWN_SELECTOR, false, UNKNOWN_SELECTOR),
+        ("prompt", AMBIGUOUS_SELECTOR, false, "matches task_a, task_b"),
+    ];
 
-    for json in [false, true] {
-        engine.flags.set(CLIENT_OPERATOR_API_FLAG, true).unwrap();
-        let on_out = run_cmd(&engine.frontend, &command, json).await;
-        let on_api = engine.take_api_inspection_requests();
-        let on_legacy = engine.take_legacy_inspection_requests();
-        assert!(
-            on_out.status.success(),
-            "json={json} stderr: {}",
-            String::from_utf8_lossy(&on_out.stderr)
-        );
-        assert!(served(&on_api, "GetTaskRuntime"), "json={json}: {on_api:?}");
-        assert_eq!(on_legacy.len(), 2, "json={json}: {on_legacy:?}");
-        assert!(served(&on_legacy, "GetWorkItem"), "json={json}: {on_legacy:?}");
-        assert!(
-            served(&on_legacy, "ListAttentionItemsForWorkItem"),
-            "json={json}: {on_legacy:?}"
-        );
+    for &(verb, selector, succeeds, expected) in cases {
+        let command = ["agents", verb, selector];
+        for json in [false, true] {
+            let case = format!("{command:?} (json={json})");
+            engine.flags.set(CLIENT_OPERATOR_API_FLAG, true).unwrap();
+            let on_out = run_cmd(&engine.frontend, &command, json).await;
+            let on_api = engine.take_api_inspection_requests();
+            let on_legacy = engine.take_legacy_inspection_requests();
+            assert!(on_legacy.is_empty(), "{case}: {on_legacy:?}");
+            assert!(served(&on_api, "GetWorkItem"), "{case}: {on_api:?}");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&on_out.stdout),
+                String::from_utf8_lossy(&on_out.stderr)
+            );
+            assert_eq!(on_out.status.success(), succeeds, "{case}: {text}");
+            assert!(text.contains(expected), "{case}: {text}");
+            if verb == "status" && (selector == PARKED_WORK_ITEM_ID || selector == PARKED_SELECTOR) {
+                assert!(served(&on_api, "ListAttentionItemsForWorkItem"), "{case}: {on_api:?}");
+            }
 
-        engine.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
-        let off_out = run_cmd(&engine.frontend, &command, json).await;
-        let off_api = engine.take_api_inspection_requests();
-        let off_legacy = engine.take_legacy_inspection_requests();
-        assert!(off_api.is_empty(), "json={json}: {off_api:?}");
-        assert!(served(&off_legacy, "GetTaskRuntime"), "json={json}: {off_legacy:?}");
-        assert_eq!(off_out.status.code(), on_out.status.code(), "json={json}");
-        assert_eq!(
-            String::from_utf8_lossy(&off_out.stdout),
-            String::from_utf8_lossy(&on_out.stdout),
-            "json={json}"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&off_out.stderr),
-            String::from_utf8_lossy(&on_out.stderr),
-            "json={json}"
-        );
+            engine.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
+            let off_out = run_cmd(&engine.frontend, &command, json).await;
+            let off_api = engine.take_api_inspection_requests();
+            let off_legacy = engine.take_legacy_inspection_requests();
+            assert!(off_api.is_empty(), "{case}: {off_api:?}");
+            assert!(served(&off_legacy, "GetWorkItem"), "{case}: {off_legacy:?}");
+            assert_eq!(off_out.status.code(), on_out.status.code(), "{case}");
+            assert_eq!(
+                String::from_utf8_lossy(&off_out.stdout),
+                String::from_utf8_lossy(&on_out.stdout),
+                "{case}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&off_out.stderr),
+                String::from_utf8_lossy(&on_out.stderr),
+                "{case}"
+            );
+        }
     }
 
     engine.stop().await;
