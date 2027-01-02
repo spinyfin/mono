@@ -232,10 +232,8 @@ fn quiet_time_counts_from_a_manual_reopen() {
 fn the_lifecycle_switch_leaves_threads_alone() {
     let chat = follow_up();
 
-    for config in [PassConfig::new(false, 72, 0)] {
-        let pass = run_pass(&chat.db, START + INACTIVITY + DAY, config).unwrap();
-        assert!(pass.finished.is_empty());
-    }
+    let pass = run_pass(&chat.db, START + INACTIVITY + DAY, PassConfig::new(false, 72, 0)).unwrap();
+    assert!(pass.finished.is_empty());
     assert_eq!(chat.status("thr_talk"), Status::Active);
 }
 
