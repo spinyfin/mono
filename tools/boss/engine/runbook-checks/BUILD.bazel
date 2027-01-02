@@ -8,6 +8,7 @@ exports_files(["Cargo.toml"])
 DEPS = [
     "//lib/rust/http_retry",
     "//tools/boss/engine/live-status-redact",
+    "//tools/boss/engine/single-flight",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
@@ -54,6 +55,19 @@ rust_test(
     name = "adapters_and_poller_test",
     size = "small",
     srcs = ["tests/adapters_and_poller_test.rs"],
+    aliases = TEST_ALIASES,
+    edition = "2024",
+    deps = [":runbook-checks"] + TEST_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "review_fixes_test",
+    size = "small",
+    srcs = ["tests/review_fixes_test.rs"],
     aliases = TEST_ALIASES,
     edition = "2024",
     deps = [":runbook-checks"] + TEST_DEPS + all_crate_deps(

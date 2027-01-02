@@ -1,13 +1,16 @@
 //! Orchestrates read-only runbook check evaluations with safety limits.
 //!
 //! Enforces:
-//! - `RUNBOOK_SURFACE` shutoff before any external call or poll tick.
-//! - Single-flighted execution per `(run_id, step_id)`.
-//! - Concurrency limit of 3 checks per run.
+//! - `RUNBOOK_SURFACE` shutoff before every external call, poll tick, and write.
+//! - Cancellation-safe single-flighted execution per `(run_id, step_id, fingerprint)`
+//!   via [`boss_single_flight::AsyncFlights`].
+//! - Concurrency limit of at most 3 checks per run across every evaluation path.
 //! - 15s default / 60s max per-check timeouts (with tighter per-kind bounds).
-//! - 30s freshness cache strictly for `CheckTriggerReason::OnOpen`.
+//! - 30s freshness cache strictly for `CheckTriggerReason::OnOpen`, fenced by fingerprint.
+//! - Transient transport errors, timeouts, 429, and 5xx classified as `unavailable`
+//!   without mutating step state or cancelling armed polls.
 //! - Trigger-reason policy: only `Explicit` and `PostAction` turn
-//!   `NotYetPresent` into `FAILED`.
+//!   `NotYetPresent` into `FAILED`, including when joining an in-flight passive check.
 //! - Secret/token/PEM/base64 scrubbing before persistence.
 //! - S7 two-stage direct build-number verification and persistence.
 //! - Event-driven wake for `engine_state: paired_device_connected` (S8).
@@ -18,13 +21,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use boss_engine_storage_values::runbook::{
-    CheckOutcome, LocalSigningFacts, RunbookCheckResult, RunbookRun, RunbookStepState, StepEvidenceDetail,
+    CheckOutcome, CheckReason, LocalSigningFacts, RunbookCheckResult, RunbookRun, RunbookStepState, StepEvidenceDetail,
     VerifiedBuild,
 };
 use boss_runbook_format::{CheckKind, CheckSpec, Runbook, Step};
+use boss_single_flight::AsyncFlights;
 use boss_work_db::WorkDb;
+use futures::stream::{self, StreamExt};
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 
 use crate::apple_signing::{AppleSigningEvaluator, DEFAULT_APPLE_SIGNING_TIMEOUT, MAX_APPLE_SIGNING_TIMEOUT};
@@ -32,7 +37,10 @@ use crate::asc_api::{AscApiAdapter, AscClient, DEFAULT_ASC_TIMEOUT, MAX_ASC_TIME
 use crate::buildkite_api::{BuildkiteApiAdapter, BuildkiteClient, DEFAULT_BUILDKITE_TIMEOUT, MAX_BUILDKITE_TIMEOUT};
 use crate::engine_state::{DEFAULT_ENGINE_STATE_TIMEOUT, EngineStateAdapter, MAX_ENGINE_STATE_TIMEOUT};
 use crate::poller::ActiveBuildPoller;
-use crate::{CheckEvaluation, CheckTriggerReason, PollHint, clamp_timeout, extract_pinned_build_number, redact};
+use crate::{
+    CheckEvaluation, CheckTriggerReason, CheckUnavailableError, PollHint, RunbookSurfaceDisabled, SurfaceGuard,
+    clamp_timeout, extract_pinned_build_number, redact,
+};
 
 /// Default per-check timeout when a check spec omits an explicit limit.
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -87,6 +95,8 @@ pub struct RunCheckResponse {
     pub skipped_fresh: bool,
     pub skipped_disabled: bool,
     pub skipped_uncheckable: bool,
+    #[builder(default)]
+    pub unavailable: bool,
     pub outcome: Option<CheckOutcome>,
     pub summary: Option<String>,
     pub poll_hints: Vec<PollHint>,
@@ -100,6 +110,7 @@ impl RunCheckResponse {
             skipped_fresh: false,
             skipped_disabled: true,
             skipped_uncheckable: false,
+            unavailable: false,
             outcome: None,
             summary: None,
             poll_hints: Vec::new(),
@@ -113,6 +124,7 @@ impl RunCheckResponse {
             skipped_fresh: true,
             skipped_disabled: false,
             skipped_uncheckable: false,
+            unavailable: false,
             outcome: None,
             summary,
             poll_hints: Vec::new(),
@@ -126,8 +138,23 @@ impl RunCheckResponse {
             skipped_fresh: false,
             skipped_disabled: false,
             skipped_uncheckable: true,
+            unavailable: false,
             outcome: None,
             summary: None,
+            poll_hints: Vec::new(),
+        }
+    }
+
+    fn unavailable(run_id: &str, step_id: &str, summary: String) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            step_id: step_id.to_owned(),
+            skipped_fresh: false,
+            skipped_disabled: false,
+            skipped_uncheckable: false,
+            unavailable: true,
+            outcome: None,
+            summary: Some(summary),
             poll_hints: Vec::new(),
         }
     }
@@ -137,16 +164,40 @@ impl RunCheckResponse {
 struct StepKey {
     run_id: String,
     step_id: String,
+    check_fingerprint_sha256: String,
 }
 
-struct InFlightSlot {
-    notify: Arc<Notify>,
-    result: Mutex<Option<RunCheckResponse>>,
+#[derive(Debug, Clone)]
+enum SharedEvalOutcome {
+    Evaluated(CheckEvaluation),
+    Unavailable(String),
+    Disabled,
+}
+
+#[derive(Debug, Clone)]
+struct SharedEvalRecord {
+    outcome: SharedEvalOutcome,
+    owner_reason: CheckTriggerReason,
+    owner_summary: String,
 }
 
 struct RegisteredRun {
     work_item_id: String,
     definition: Arc<Runbook>,
+}
+
+fn step_definition_fingerprint<'a>(step_def: &'a Step, step_state: &'a RunbookStepState) -> &'a str {
+    step_def
+        .check_fingerprint_sha256
+        .as_deref()
+        .unwrap_or(&step_state.check_fingerprint_sha256)
+}
+
+fn is_stronger_reason(candidate: CheckReason, than: CheckReason) -> bool {
+    matches!(
+        (candidate, than),
+        (CheckReason::Explicit | CheckReason::PostAction, CheckReason::Passive)
+    )
 }
 
 /// Evaluates runbook checks against read-only adapters and persists results to `WorkDb`.
@@ -164,7 +215,7 @@ pub struct CheckRunner {
     #[builder(default)]
     poller: ActiveBuildPoller,
     #[builder(skip)]
-    in_flight: Mutex<HashMap<StepKey, Arc<InFlightSlot>>>,
+    in_flight: AsyncFlights<StepKey, std::result::Result<SharedEvalRecord, String>>,
     #[builder(skip)]
     run_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
     #[builder(skip)]
@@ -181,19 +232,40 @@ impl CheckRunner {
         buildkite_client: Option<Arc<dyn BuildkiteClient>>,
         poller: ActiveBuildPoller,
     ) -> Self {
+        let guard: SurfaceGuard = {
+            let db = work_db.clone();
+            Arc::new(move || db.require_runbook_surface().is_ok())
+        };
         Self {
             work_db,
             config,
             engine_state: EngineStateAdapter,
             apple_signing: AppleSigningEvaluator,
-            asc: asc_client.map(AscApiAdapter::new),
-            buildkite: buildkite_client.map(BuildkiteApiAdapter::new),
+            asc: asc_client.map(|c| AscApiAdapter::new(c).with_surface_guard(guard.clone())),
+            buildkite: buildkite_client.map(|c| BuildkiteApiAdapter::new(c).with_surface_guard(guard)),
             poller,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: AsyncFlights::default(),
             run_semaphores: Mutex::new(HashMap::new()),
             last_checked: Mutex::new(HashMap::new()),
             registered_runs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn surface_guard(&self) -> SurfaceGuard {
+        let db = self.work_db.clone();
+        Arc::new(move || db.require_runbook_surface().is_ok())
+    }
+
+    fn asc_adapter(&self) -> Option<AscApiAdapter> {
+        self.asc
+            .as_ref()
+            .map(|a| a.clone().with_surface_guard(self.surface_guard()))
+    }
+
+    fn buildkite_adapter(&self) -> Option<BuildkiteApiAdapter> {
+        self.buildkite
+            .as_ref()
+            .map(|b| b.clone().with_surface_guard(self.surface_guard()))
     }
 
     /// Access the runner's active-build poller.
@@ -214,6 +286,11 @@ impl CheckRunner {
         );
     }
 
+    /// Remove a previously registered runbook definition (e.g. when a run is closed or deleted).
+    pub async fn unregister_run(&self, work_item_id: &str) {
+        self.registered_runs.lock().await.remove(work_item_id);
+    }
+
     /// Check whether `RUNBOOK_SURFACE` is currently enabled. Cancels all armed polls when off.
     async fn is_surface_enabled(&self) -> bool {
         let enabled = self.work_db.require_runbook_surface().is_ok();
@@ -227,7 +304,8 @@ impl CheckRunner {
     /// `RedeemPairingToken` updates `paired_clients`.
     ///
     /// Evaluates every active `engine_state: paired_device_connected` step across
-    /// registered runbooks with zero polling.
+    /// registered runbooks with zero polling. Automatically drops stale registrations
+    /// whose run no longer exists and isolates per-step errors.
     pub async fn notify_paired_device_event(&self) -> Result<Vec<RunCheckResponse>> {
         if !self.is_surface_enabled().await {
             return Ok(Vec::new());
@@ -254,26 +332,60 @@ impl CheckRunner {
         };
 
         let mut responses = Vec::new();
+        let mut stale_ids = Vec::new();
         for (work_item_id, definition, step_id) in targets {
+            match self.work_db.get_runbook(&work_item_id) {
+                Ok(None) => {
+                    stale_ids.push(work_item_id);
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %work_item_id,
+                        step_id = %step_id,
+                        error = %err,
+                        "failed to load runbook during paired-device wake"
+                    );
+                    continue;
+                }
+                Ok(Some(_)) => {}
+            }
             // A paired-device handshake is a passive wake (bypasses the 30s on-open
             // freshness cache, keeps NotYetPresent in READY so cable-installed or
             // older builds leave S8 unticked with quiet diagnostic evidence).
-            let resp = self
+            match self
                 .run_step(
                     &definition,
                     RunCheckRequest::builder()
-                        .work_item_id(work_item_id)
-                        .step_id(step_id)
+                        .work_item_id(&work_item_id)
+                        .step_id(&step_id)
                         .reason(CheckTriggerReason::Refocus)
                         .build(),
                 )
-                .await?;
-            responses.push(resp);
+                .await
+            {
+                Ok(resp) => responses.push(resp),
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %work_item_id,
+                        step_id = %step_id,
+                        error = %err,
+                        "paired-device wake check failed; continuing to remaining steps"
+                    );
+                }
+            }
+        }
+        if !stale_ids.is_empty() {
+            let mut runs = self.registered_runs.lock().await;
+            for id in stale_ids {
+                runs.remove(&id);
+            }
         }
         Ok(responses)
     }
 
     /// Evaluate all active checkable steps in `definition` with bounded concurrency (max 3).
+    /// Continues past individual step errors so sibling checks complete.
     pub async fn run_all(
         &self,
         definition: &Runbook,
@@ -300,32 +412,40 @@ impl CheckRunner {
             .map(|s| s.id.clone())
             .collect();
 
-        let semaphore = self.semaphore_for_run(&run.id).await;
-        let mut handles = Vec::with_capacity(step_ids.len());
+        let concurrency = self.effective_concurrency_limit();
         let def = Arc::new(definition.clone());
-        let runner_ref = self;
-        for step_id in step_ids {
-            let sem = semaphore.clone();
-            let def = def.clone();
-            let fut = async move {
-                let _permit = sem.acquire_owned().await.context("semaphore closed")?;
-                runner_ref
-                    .run_step(
-                        &def,
-                        RunCheckRequest::builder()
-                            .work_item_id(work_item_id)
-                            .step_id(step_id)
-                            .reason(reason)
-                            .build(),
-                    )
-                    .await
-            };
-            handles.push(fut);
-        }
-        let mut results = Vec::with_capacity(handles.len());
-        // Drive checks concurrently up to the per-run semaphore cap.
-        let mut pending = futures_batch_exec(handles, self.config.max_concurrent_per_run).await?;
-        results.append(&mut pending);
+        let results: Vec<RunCheckResponse> = stream::iter(step_ids)
+            .map(|step_id| {
+                let def = def.clone();
+                async move {
+                    match self
+                        .run_step(
+                            &def,
+                            RunCheckRequest::builder()
+                                .work_item_id(work_item_id)
+                                .step_id(&step_id)
+                                .reason(reason)
+                                .build(),
+                        )
+                        .await
+                    {
+                        Ok(resp) => Some(resp),
+                        Err(err) => {
+                            tracing::warn!(
+                                work_item_id = %work_item_id,
+                                step_id = %step_id,
+                                error = %err,
+                                "runbook check failed during run_all; continuing to remaining steps"
+                            );
+                            None
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
         Ok(results)
     }
 
@@ -366,13 +486,22 @@ impl CheckRunner {
             return Ok(RunCheckResponse::uncheckable(&run.id, &step_id));
         }
 
+        // Fence against stale in-memory definitions after a reconciliation.
+        let eval_fp = step_definition_fingerprint(step_def, step_state).to_owned();
+        if eval_fp != step_state.check_fingerprint_sha256 {
+            anyhow::bail!(
+                "check definition changed for step `{step_id}`: supplied definition fingerprint does not match active stored definition"
+            );
+        }
+
         let key = StepKey {
             run_id: run.id.clone(),
             step_id: step_id.clone(),
+            check_fingerprint_sha256: eval_fp.clone(),
         };
 
-        // 30s freshness cache applies ONLY to OnOpen checks (and never to poll ticks).
-        if allow_freshness_cache {
+        // 30s freshness cache applies ONLY to OnOpen checks (never to poll ticks or stale steps).
+        if allow_freshness_cache && !step_state.check_stale {
             let last = self.last_checked.lock().await.get(&key).copied();
             if let Some(last_at) = last
                 && last_at.elapsed() < self.config.freshness_window
@@ -385,50 +514,144 @@ impl CheckRunner {
             }
         }
 
-        // Single-flight per (run_id, step_id): waiters share the owner's result.
-        let (slot, is_owner) = {
-            let mut map = self.in_flight.lock().await;
-            if let Some(existing) = map.get(&key) {
-                (existing.clone(), false)
-            } else {
-                let slot = Arc::new(InFlightSlot {
-                    notify: Arc::new(Notify::new()),
-                    result: Mutex::new(None),
-                });
-                map.insert(key.clone(), slot.clone());
-                (slot, true)
-            }
+        // A PostAction check must never be satisfied by an observation that started
+        // before the completed action, so bypass joining an existing flight.
+        let record = if request.reason == CheckTriggerReason::PostAction {
+            self.run_owned_evaluation(step_id.as_str(), &eval_fp, check_spec, &run, step_state, &request)
+                .await?
+        } else {
+            self.in_flight
+                .run(key.clone(), || async {
+                    self.run_owned_evaluation(step_id.as_str(), &eval_fp, check_spec, &run, step_state, &request)
+                        .await
+                        .map_err(|err| err.to_string())
+                })
+                .await
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?
         };
 
-        if !is_owner {
-            loop {
-                let notified = slot.notify.notified();
-                if let Some(res) = slot.result.lock().await.clone() {
-                    return Ok(res);
+        // Apply each caller's own persistence policy and action_triggered flag.
+        match record.outcome {
+            SharedEvalOutcome::Disabled => Ok(RunCheckResponse::disabled(&step_id)),
+            SharedEvalOutcome::Unavailable(summary) => Ok(RunCheckResponse::unavailable(&run.id, &step_id, summary)),
+            SharedEvalOutcome::Evaluated(eval) => {
+                if request.action_triggered && !eval.poll_hints.is_empty() {
+                    self.poller
+                        .arm(&request.work_item_id, &run.id, &step_id, true, Instant::now())
+                        .await;
                 }
-                notified.await;
+                let summary =
+                    if is_stronger_reason(request.reason.storage_reason(), record.owner_reason.storage_reason()) {
+                        // Re-record under the waiter's stronger reason (e.g. Explicit joining OnOpen).
+                        self.persist_evaluation(&run.id, &step_id, &eval_fp, &eval, &request)?
+                    } else {
+                        record.owner_summary
+                    };
+                Ok(RunCheckResponse {
+                    run_id: run.id,
+                    step_id,
+                    skipped_fresh: false,
+                    skipped_disabled: false,
+                    skipped_uncheckable: false,
+                    unavailable: false,
+                    outcome: Some(eval.outcome),
+                    summary: Some(summary),
+                    poll_hints: eval.poll_hints,
+                })
             }
         }
+    }
 
-        let eval_result = self
-            .execute_single_step(definition, step_def, check_spec, &run, step_state, &request)
-            .await;
+    async fn run_owned_evaluation(
+        &self,
+        step_id: &str,
+        eval_fingerprint: &str,
+        check_spec: &CheckSpec,
+        run: &RunbookRun,
+        step_state: &RunbookStepState,
+        request: &RunCheckRequest,
+    ) -> Result<SharedEvalRecord> {
+        let semaphore = self.semaphore_for_run(&run.id).await;
+        let _permit = semaphore.acquire_owned().await.context("semaphore closed")?;
 
-        if let Ok(ref resp) = eval_result
-            && !resp.skipped_disabled
-        {
-            self.last_checked.lock().await.insert(key.clone(), Instant::now());
-        }
+        let outcome = self.execute_single_step(check_spec, run, step_state).await?;
+        let owner_summary = match &outcome {
+            SharedEvalOutcome::Disabled => String::new(),
+            SharedEvalOutcome::Unavailable(msg) => msg.clone(),
+            SharedEvalOutcome::Evaluated(eval) => {
+                let summary = self.persist_evaluation(&run.id, step_id, eval_fingerprint, eval, request)?;
+                self.update_poller_for_eval(
+                    &request.work_item_id,
+                    &run.id,
+                    step_id,
+                    &eval.poll_hints,
+                    request.action_triggered,
+                )
+                .await;
+                self.last_checked.lock().await.insert(
+                    StepKey {
+                        run_id: run.id.clone(),
+                        step_id: step_id.to_owned(),
+                        check_fingerprint_sha256: eval_fingerprint.to_owned(),
+                    },
+                    Instant::now(),
+                );
+                summary
+            }
+        };
+        Ok(SharedEvalRecord {
+            outcome,
+            owner_reason: request.reason,
+            owner_summary,
+        })
+    }
 
-        {
-            let mut map = self.in_flight.lock().await;
-            map.remove(&key);
+    fn persist_evaluation(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        eval_fingerprint: &str,
+        eval: &CheckEvaluation,
+        request: &RunCheckRequest,
+    ) -> Result<String> {
+        let summary_text =
+            if eval.outcome == CheckOutcome::NotYetPresent && request.reason.storage_reason() == CheckReason::Passive {
+                format!("{} · {}", eval.summary, request.reason.passive_suffix())
+            } else {
+                eval.summary.clone()
+            };
+        let scrubbed_summary = redact::scrub(&summary_text);
+
+        let check_result = RunbookCheckResult::builder()
+            .check_fingerprint_sha256(eval_fingerprint.to_owned())
+            .outcome(eval.outcome)
+            .reason(request.reason.storage_reason())
+            .summary(scrubbed_summary.clone())
+            .maybe_detail(eval.detail.clone())
+            .build();
+        self.work_db.record_runbook_check(run_id, step_id, &check_result)?;
+
+        // Spawn/update poller state only after DB persistence succeeded.
+        // We update poller state asynchronously in caller context via a small helper or block_in_place?
+        // Actually persist_evaluation is called from async functions, so make it async!
+        Ok(scrubbed_summary)
+    }
+
+    async fn update_poller_for_eval(
+        &self,
+        work_item_id: &str,
+        run_id: &str,
+        step_id: &str,
+        poll_hints: &[PollHint],
+        action_triggered: bool,
+    ) {
+        if poll_hints.is_empty() {
+            self.poller.cancel(run_id, step_id).await;
+        } else {
+            self.poller
+                .arm(work_item_id, run_id, step_id, action_triggered, Instant::now())
+                .await;
         }
-        if let Ok(ref resp) = eval_result {
-            *slot.result.lock().await = Some(resp.clone());
-        }
-        slot.notify.notify_waiters();
-        eval_result
     }
 
     /// Evaluate and persist newly extracted non-secret signing facts (Step S3).
@@ -459,10 +682,16 @@ impl CheckRunner {
         let Some(step_state) = run.steps.iter().find(|s| s.active && s.step_id == step_id) else {
             anyhow::bail!("step `{step_id}` is not active in run `{}`", run.id);
         };
+        let eval_fp = step_definition_fingerprint(step_def, step_state).to_owned();
+        if eval_fp != step_state.check_fingerprint_sha256 {
+            anyhow::bail!(
+                "check definition changed for step `{step_id}`: supplied definition fingerprint does not match active stored definition"
+            );
+        }
         let raw_eval = self.apple_signing.evaluate(check_spec, Some(&facts), now_ms);
         let scrubbed_summary = redact::scrub(&raw_eval.summary);
         let result = RunbookCheckResult::builder()
-            .check_fingerprint_sha256(step_state.check_fingerprint_sha256.clone())
+            .check_fingerprint_sha256(eval_fp.clone())
             .outcome(raw_eval.outcome)
             .reason(CheckTriggerReason::PostAction.storage_reason())
             .summary(scrubbed_summary.clone())
@@ -473,6 +702,7 @@ impl CheckRunner {
             StepKey {
                 run_id: run.id.clone(),
                 step_id: step_id.to_owned(),
+                check_fingerprint_sha256: eval_fp,
             },
             Instant::now(),
         );
@@ -482,6 +712,7 @@ impl CheckRunner {
             skipped_fresh: false,
             skipped_disabled: false,
             skipped_uncheckable: false,
+            unavailable: false,
             outcome: Some(raw_eval.outcome),
             summary: Some(scrubbed_summary),
             poll_hints: Vec::new(),
@@ -489,6 +720,7 @@ impl CheckRunner {
     }
 
     /// Execute one round of due active-build polls at `now`.
+    /// Continues past individual target errors so remaining polls still execute.
     pub async fn tick_poller(&self, now: Instant) -> Result<Vec<RunCheckResponse>> {
         if !self.is_surface_enabled().await {
             return Ok(Vec::new());
@@ -504,7 +736,7 @@ impl CheckRunner {
                 self.poller.cancel(&target.key.run_id, &target.key.step_id).await;
                 continue;
             };
-            let resp = self
+            match self
                 .run_step_with_freshness(
                     &def,
                     RunCheckRequest::builder()
@@ -515,116 +747,74 @@ impl CheckRunner {
                         .build(),
                     false,
                 )
-                .await?;
-            responses.push(resp);
+                .await
+            {
+                Ok(resp) => responses.push(resp),
+                Err(err) => {
+                    tracing::warn!(
+                        work_item_id = %target.work_item_id,
+                        step_id = %target.key.step_id,
+                        error = %err,
+                        "active-build poll tick failed; continuing to remaining targets"
+                    );
+                }
+            }
         }
         Ok(responses)
     }
 
     async fn execute_single_step(
         &self,
-        definition: &Runbook,
-        step_def: &Step,
         check_spec: &CheckSpec,
         run: &RunbookRun,
         step_state: &RunbookStepState,
-        request: &RunCheckRequest,
-    ) -> Result<RunCheckResponse> {
-        let _ = definition;
+    ) -> Result<SharedEvalOutcome> {
         let timeout = self.timeout_for_spec(check_spec);
-        let eval_future = self.dispatch_check(run, step_def, step_state, check_spec);
+        let eval_future = self.dispatch_check(run, step_state, check_spec);
         let raw_eval = match tokio::time::timeout(timeout, eval_future).await {
             Ok(Ok(eval)) => eval,
+            Ok(Err(err)) if err.downcast_ref::<RunbookSurfaceDisabled>().is_some() => {
+                self.poller.cancel_all().await;
+                return Ok(SharedEvalOutcome::Disabled);
+            }
+            Ok(Err(err)) if err.downcast_ref::<CheckUnavailableError>().is_some() => {
+                if !self.is_surface_enabled().await {
+                    return Ok(SharedEvalOutcome::Disabled);
+                }
+                return Ok(SharedEvalOutcome::Unavailable(redact::scrub(&err.to_string())));
+            }
             Ok(Err(err)) => CheckEvaluation::fail_malformed(format!("Check error: {err}")),
-            Err(_) => CheckEvaluation::fail_malformed(format!("Check timed out after {}s", timeout.as_secs())),
+            Err(_) => {
+                if !self.is_surface_enabled().await {
+                    return Ok(SharedEvalOutcome::Disabled);
+                }
+                return Ok(SharedEvalOutcome::Unavailable(format!(
+                    "Check timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
         };
 
         // Re-check RUNBOOK_SURFACE before writing results or arming polls.
         if !self.is_surface_enabled().await {
-            return Ok(RunCheckResponse::disabled(&step_def.id));
+            return Ok(SharedEvalOutcome::Disabled);
         }
 
-        let summary_text = if raw_eval.outcome == CheckOutcome::NotYetPresent
-            && request.reason.storage_reason() == boss_engine_storage_values::runbook::CheckReason::Passive
-        {
-            format!("{} · {}", raw_eval.summary, request.reason.passive_suffix())
-        } else {
-            raw_eval.summary
-        };
-        let scrubbed_summary = redact::scrub(&summary_text);
-
-        let check_result = RunbookCheckResult::builder()
-            .check_fingerprint_sha256(step_state.check_fingerprint_sha256.clone())
-            .outcome(raw_eval.outcome)
-            .reason(request.reason.storage_reason())
-            .summary(scrubbed_summary.clone())
-            .maybe_detail(raw_eval.detail)
-            .build();
-        self.work_db
-            .record_runbook_check(&run.id, &step_def.id, &check_result)?;
-
-        if raw_eval.poll_hints.is_empty() {
-            self.poller.cancel(&run.id, &step_def.id).await;
-        } else {
-            self.poller
-                .arm(
-                    &request.work_item_id,
-                    &run.id,
-                    &step_def.id,
-                    request.action_triggered,
-                    Instant::now(),
-                )
-                .await;
-        }
-
-        Ok(RunCheckResponse {
-            run_id: run.id.clone(),
-            step_id: step_def.id.clone(),
-            skipped_fresh: false,
-            skipped_disabled: false,
-            skipped_uncheckable: false,
-            outcome: Some(raw_eval.outcome),
-            summary: Some(scrubbed_summary),
-            poll_hints: raw_eval.poll_hints,
-        })
+        Ok(SharedEvalOutcome::Evaluated(raw_eval))
     }
 
     async fn dispatch_check(
         &self,
         run: &RunbookRun,
-        step_def: &Step,
         step_state: &RunbookStepState,
         spec: &CheckSpec,
     ) -> Result<CheckEvaluation> {
-        let _ = step_def;
-        match spec.kind {
-            CheckKind::EngineState => self.engine_state.evaluate(&self.work_db, run, spec),
-            CheckKind::AppleSigningFiles => {
-                let existing_facts = step_state.evidence_detail.as_ref().and_then(|d| d.signing.as_ref());
-                let now_ms = boss_engine_utils::epoch_time::now_epoch_ms() as i64;
-                Ok(self.apple_signing.evaluate(spec, existing_facts, now_ms))
-            }
-            CheckKind::AscApi => {
-                let Some(asc) = &self.asc else {
-                    return Ok(CheckEvaluation::not_yet_present(
-                        "App Store Connect credentials are not configured",
-                    ));
-                };
-                asc.evaluate(spec).await
-            }
-            CheckKind::BuildkiteApi => {
-                let Some(bk) = &self.buildkite else {
-                    return Ok(CheckEvaluation::not_yet_present(
-                        "Buildkite API token is not configured",
-                    ));
-                };
-                bk.evaluate(spec).await
-            }
-            CheckKind::Composite => self.evaluate_composite(run, step_state, spec).await,
-            CheckKind::None => Ok(CheckEvaluation::not_yet_present(
+        if spec.kind == CheckKind::None {
+            return Ok(CheckEvaluation::not_yet_present(
                 spec.reason.as_deref().unwrap_or("No automatic check configured"),
-            )),
+            ));
         }
+        self.dispatch_check_leaf(run, step_state, spec).await
     }
 
     /// Evaluate `composite` checks, including S7's direct build-number verification
@@ -635,6 +825,9 @@ impl CheckRunner {
         step_state: &RunbookStepState,
         spec: &CheckSpec,
     ) -> Result<CheckEvaluation> {
+        if !self.is_surface_enabled().await {
+            return Err(RunbookSurfaceDisabled.into());
+        }
         if spec.parameters.get("mode").and_then(Value::as_str) == Some("testflight_release")
             || spec.parameters.contains_key("bundle_id")
         {
@@ -646,6 +839,9 @@ impl CheckRunner {
         let mut merged_detail: Option<StepEvidenceDetail> = None;
 
         for (idx, child) in spec.all_of.iter().enumerate() {
+            if !self.is_surface_enabled().await {
+                return Err(RunbookSurfaceDisabled.into());
+            }
             let child_eval = Box::pin(self.dispatch_check_leaf(run, step_state, child)).await?;
             poll_hints.extend(child_eval.poll_hints);
             if let Some(detail) = child_eval.detail {
@@ -687,13 +883,13 @@ impl CheckRunner {
                 let now_ms = boss_engine_utils::epoch_time::now_epoch_ms() as i64;
                 Ok(self.apple_signing.evaluate(spec, existing_facts, now_ms))
             }
-            CheckKind::AscApi => match &self.asc {
+            CheckKind::AscApi => match self.asc_adapter() {
                 Some(asc) => asc.evaluate(spec).await,
                 None => Ok(CheckEvaluation::not_yet_present(
                     "App Store Connect credentials are not configured",
                 )),
             },
-            CheckKind::BuildkiteApi => match &self.buildkite {
+            CheckKind::BuildkiteApi => match self.buildkite_adapter() {
                 Some(bk) => bk.evaluate(spec).await,
                 None => Ok(CheckEvaluation::not_yet_present(
                     "Buildkite API token is not configured",
@@ -716,12 +912,12 @@ impl CheckRunner {
     ///      the first `passed + VALID + !expired` match `#N` is found.
     /// 4. Persist `VerifiedBuild { marketing_version, buildkite_build_number: N, ... }` on match.
     async fn evaluate_s7_release(&self, step_state: &RunbookStepState, spec: &CheckSpec) -> Result<CheckEvaluation> {
-        let Some(bk) = &self.buildkite else {
+        let Some(bk) = self.buildkite_adapter() else {
             return Ok(CheckEvaluation::not_yet_present(
                 "Buildkite API token is not configured",
             ));
         };
-        let Some(asc) = &self.asc else {
+        let Some(asc) = self.asc_adapter() else {
             return Ok(CheckEvaluation::not_yet_present(
                 "App Store Connect credentials are not configured",
             ));
@@ -782,7 +978,7 @@ impl CheckRunner {
         {
             let verified_num = verified.buildkite_build_number;
             let (eval, is_expired) = self
-                .verify_direct_build(bk, asc, org, pipeline, &app_id, marketing_version, verified_num)
+                .verify_direct_build(&bk, &asc, org, pipeline, &app_id, marketing_version, verified_num)
                 .await?;
             if eval.outcome == CheckOutcome::Pass || !eval.poll_hints.is_empty() {
                 return Ok(eval);
@@ -792,8 +988,8 @@ impl CheckRunner {
             if is_expired
                 && let Some(replacement) = self
                     .find_recent_matching_build(
-                        bk,
-                        asc,
+                        &bk,
+                        &asc,
                         org,
                         pipeline,
                         branch,
@@ -815,14 +1011,14 @@ impl CheckRunner {
             .and_then(|c| extract_pinned_build_number(&c.note))
         {
             let (eval, _) = self
-                .verify_direct_build(bk, asc, org, pipeline, &app_id, marketing_version, pinned)
+                .verify_direct_build(&bk, &asc, org, pipeline, &app_id, marketing_version, pinned)
                 .await?;
             return Ok(eval);
         }
 
         // Path (2b): Manually started build uses per_page=25 search only until first match.
         match self
-            .find_recent_matching_build(bk, asc, org, pipeline, branch, &app_id, marketing_version, None)
+            .find_recent_matching_build(&bk, &asc, org, pipeline, branch, &app_id, marketing_version, None)
             .await?
         {
             Some(found) => Ok(found),
@@ -1008,37 +1204,17 @@ impl CheckRunner {
         clamp_timeout(requested, default, max.min(self.config.max_timeout))
     }
 
+    fn effective_concurrency_limit(&self) -> usize {
+        self.config
+            .max_concurrent_per_run
+            .clamp(1, MAX_CONCURRENT_CHECKS_PER_RUN)
+    }
+
     async fn semaphore_for_run(&self, run_id: &str) -> Arc<Semaphore> {
+        let limit = self.effective_concurrency_limit();
         let mut map = self.run_semaphores.lock().await;
         map.entry(run_id.to_owned())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_concurrent_per_run.max(1))))
+            .or_insert_with(|| Arc::new(Semaphore::new(limit)))
             .clone()
     }
-}
-
-/// Drive a batch of futures concurrently (bounded by the per-run semaphore inside each future).
-async fn futures_batch_exec<F>(futures: Vec<F>, _concurrency: usize) -> Result<Vec<RunCheckResponse>>
-where
-    F: std::future::Future<Output = Result<RunCheckResponse>>,
-{
-    let mut pending: Vec<std::pin::Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
-    let mut out = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let mut ready_idx = None;
-        std::future::poll_fn(|cx| {
-            for (idx, fut) in pending.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(val) = fut.as_mut().poll(cx) {
-                    ready_idx = Some((idx, val));
-                    return std::task::Poll::Ready(());
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        if let Some((idx, val)) = ready_idx {
-            pending.remove(idx);
-            out.push(val?);
-        }
-    }
-    Ok(out)
 }

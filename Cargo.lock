@@ -3113,9 +3113,11 @@ dependencies = [
  "boss-engine-storage-values",
  "boss-engine-utils",
  "boss-runbook-format",
+ "boss-single-flight",
  "boss-work-db",
  "boss-work-db-test-support",
  "chrono",
+ "futures",
  "regex",
  "reqwest",
  "serde",
@@ -3178,6 +3180,9 @@ version = "0.1.0"
 [[package]]
 name = "boss-single-flight"
 version = "0.1.0"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "boss-spawn-setup-probe"

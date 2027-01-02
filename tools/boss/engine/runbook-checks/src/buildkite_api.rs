@@ -17,7 +17,10 @@ use boss_runbook_format::CheckSpec;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{CheckEvaluation, PollHint, join_api_url};
+use crate::{
+    CheckEvaluation, CheckUnavailableError, PollHint, RunbookSurfaceDisabled, SurfaceGuard, is_unavailable_http_status,
+    join_api_url,
+};
 
 /// Production Buildkite REST API base URL.
 pub const DEFAULT_BUILDKITE_API_BASE: &str = "https://api.buildkite.com";
@@ -143,10 +146,11 @@ pub enum SecretPolicyStatus {
 
 /// Evaluate whether a Buildkite cluster secret's YAML `policy` admits `pipeline_slug`.
 ///
-/// Matches exact `pipeline_slug: <slug>` rules (ignoring surrounding whitespace).
-/// If a rule specifies `branch:`, it must not exclude `main`. Empty or missing
-/// policies are treated as [`SecretPolicyStatus::NotAdmitted`] so S5 verifies
-/// explicit scoping to `mono-boss-ios-release`.
+/// Matches exact `pipeline_slug: <slug>` rules (string or list of strings,
+/// ignoring surrounding whitespace). If a rule specifies `build_branch:`, it
+/// must admit `main` (empty, `*`, or `main` as string or in a list). Empty or
+/// missing policies are treated as [`SecretPolicyStatus::NotAdmitted`] so S5
+/// verifies explicit scoping to `mono-boss-ios-release`.
 pub fn secret_policy_admits_pipeline(policy_yaml: Option<&str>, pipeline_slug: &str) -> SecretPolicyStatus {
     let Some(raw) = policy_yaml.map(str::trim).filter(|s| !s.is_empty()) else {
         return SecretPolicyStatus::NotAdmitted;
@@ -158,32 +162,63 @@ pub fn secret_policy_admits_pipeline(policy_yaml: Option<&str>, pipeline_slug: &
         let Some(map) = rule.as_object() else {
             continue;
         };
-        let Some(slug) = map.get("pipeline_slug").and_then(Value::as_str) else {
+        let Some(slug_claim) = map.get("pipeline_slug") else {
             continue;
         };
-        if slug.trim() != pipeline_slug {
+        if !claim_matches(slug_claim, |s| s == pipeline_slug) {
             continue;
         }
-        if let Some(branch) = map.get("branch").and_then(Value::as_str) {
-            let trimmed = branch.trim();
-            if !trimmed.is_empty() && trimmed != "*" && trimmed != "main" {
-                continue;
-            }
+        if let Some(branch_claim) = map.get("build_branch")
+            && !claim_matches(branch_claim, |b| b.is_empty() || b == "*" || b == "main")
+        {
+            continue;
         }
         return SecretPolicyStatus::Admitted;
     }
     SecretPolicyStatus::NotAdmitted
 }
 
+fn claim_matches(value: &Value, predicate: impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(s) => predicate(s.trim()),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).any(|s| predicate(s.trim())),
+        _ => false,
+    }
+}
+
+const BUILDKITE_LIST_PER_PAGE: usize = 100;
+const BUILDKITE_MAX_PAGES: usize = 100;
+
 /// Read-only adapter implementing `buildkite_api` checks and S7 build lookups.
 #[derive(Clone)]
 pub struct BuildkiteApiAdapter {
     client: Arc<dyn BuildkiteClient>,
+    surface_guard: Option<SurfaceGuard>,
 }
 
 impl BuildkiteApiAdapter {
     pub fn new(client: Arc<dyn BuildkiteClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            surface_guard: None,
+        }
+    }
+
+    pub fn with_surface_guard(mut self, guard: SurfaceGuard) -> Self {
+        self.surface_guard = Some(guard);
+        self
+    }
+
+    async fn get_checked(&self, path_and_query: &str) -> Result<BuildkiteResponse> {
+        if let Some(guard) = &self.surface_guard
+            && !guard()
+        {
+            return Err(RunbookSurfaceDisabled.into());
+        }
+        self.client
+            .get(path_and_query)
+            .await
+            .map_err(|err| CheckUnavailableError(format!("Buildkite transport error: {err}")).into())
     }
 
     pub async fn evaluate(&self, spec: &CheckSpec) -> Result<CheckEvaluation> {
@@ -212,18 +247,36 @@ impl BuildkiteApiAdapter {
         ))
     }
 
-    /// Resolve a cluster id via REST `GET /v2/organizations/{org}/clusters`.
+    /// Resolve a cluster id via REST `GET /v2/organizations/{org}/clusters` (paginated).
     pub async fn resolve_cluster_id(&self, org: &str, preferred_name: Option<&str>) -> Result<Option<String>> {
-        let path = format!("/v2/organizations/{org}/clusters");
-        let resp = self.client.get(&path).await?;
-        if resp.status == 404 {
-            return Ok(None);
+        let mut clusters: Vec<ClusterSummary> = Vec::new();
+        for page in 1..=BUILDKITE_MAX_PAGES {
+            let path = format!("/v2/organizations/{org}/clusters?per_page={BUILDKITE_LIST_PER_PAGE}&page={page}");
+            let resp = self.get_checked(&path).await?;
+            if resp.status == 404 {
+                if page == 1 {
+                    return Ok(None);
+                }
+                break;
+            }
+            if is_unavailable_http_status(resp.status) {
+                return Err(CheckUnavailableError(format!(
+                    "Buildkite HTTP {} reading clusters for {org}",
+                    resp.status
+                ))
+                .into());
+            }
+            if resp.status >= 400 {
+                bail!("Buildkite HTTP {} reading clusters for {org}", resp.status);
+            }
+            let page_items: Vec<ClusterSummary> =
+                serde_json::from_str(&resp.body).context("invalid Buildkite clusters response")?;
+            let count = page_items.len();
+            clusters.extend(page_items);
+            if count < BUILDKITE_LIST_PER_PAGE {
+                break;
+            }
         }
-        if resp.status >= 400 {
-            bail!("Buildkite HTTP {} reading clusters for {org}", resp.status);
-        }
-        let clusters: Vec<ClusterSummary> =
-            serde_json::from_str(&resp.body).context("invalid Buildkite clusters response")?;
         if let Some(want) = preferred_name {
             return Ok(clusters
                 .into_iter()
@@ -256,21 +309,39 @@ impl BuildkiteApiAdapter {
                 "No Buildkite cluster found in organization {org}"
             )));
         };
-        let path = format!("/v2/organizations/{org}/clusters/{cluster_id}/secrets");
-        let resp = self.client.get(&path).await?;
-        if resp.status == 404 {
-            return Ok(CheckEvaluation::not_yet_present(format!(
-                "Cluster secrets endpoint not found for cluster {cluster_id}"
-            )));
+        let mut secrets: Vec<ClusterSecretMetadata> = Vec::new();
+        for page in 1..=BUILDKITE_MAX_PAGES {
+            let path = format!(
+                "/v2/organizations/{org}/clusters/{cluster_id}/secrets?per_page={BUILDKITE_LIST_PER_PAGE}&page={page}"
+            );
+            let resp = self.get_checked(&path).await?;
+            if resp.status == 404 {
+                if page == 1 {
+                    return Ok(CheckEvaluation::not_yet_present(format!(
+                        "Cluster secrets endpoint not found for cluster {cluster_id}"
+                    )));
+                }
+                break;
+            }
+            if is_unavailable_http_status(resp.status) {
+                return Err(
+                    CheckUnavailableError(format!("Buildkite HTTP {} listing cluster secrets", resp.status)).into(),
+                );
+            }
+            if resp.status >= 400 {
+                return Ok(CheckEvaluation::fail_malformed(format!(
+                    "Buildkite HTTP {} listing cluster secrets (check read_secrets_details scope)",
+                    resp.status
+                )));
+            }
+            let page_items: Vec<ClusterSecretMetadata> =
+                serde_json::from_str(&resp.body).context("invalid Buildkite cluster secrets response")?;
+            let count = page_items.len();
+            secrets.extend(page_items);
+            if count < BUILDKITE_LIST_PER_PAGE {
+                break;
+            }
         }
-        if resp.status >= 400 {
-            return Ok(CheckEvaluation::fail_malformed(format!(
-                "Buildkite HTTP {} listing cluster secrets (check read_secrets_details scope)",
-                resp.status
-            )));
-        }
-        let secrets: Vec<ClusterSecretMetadata> =
-            serde_json::from_str(&resp.body).context("invalid Buildkite cluster secrets response")?;
         let by_key: BTreeMap<&str, Option<&str>> =
             secrets.iter().map(|s| (s.key.as_str(), s.policy.as_deref())).collect();
 
@@ -316,9 +387,16 @@ impl BuildkiteApiAdapter {
     /// Fetch a pipeline's JSON metadata (`GET /v2/organizations/{org}/pipelines/{pipeline}`).
     pub async fn get_pipeline(&self, org: &str, pipeline: &str) -> Result<Option<Value>> {
         let path = format!("/v2/organizations/{org}/pipelines/{pipeline}");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
         if resp.status == 404 {
             return Ok(None);
+        }
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format!(
+                "Buildkite HTTP {} reading pipeline {org}/{pipeline}",
+                resp.status
+            ))
+            .into());
         }
         if resp.status >= 400 {
             bail!("Buildkite HTTP {} reading pipeline {org}/{pipeline}", resp.status);
@@ -330,9 +408,16 @@ impl BuildkiteApiAdapter {
     /// Fetch a single build directly by number (`GET .../builds/{number}`).
     pub async fn get_build(&self, org: &str, pipeline: &str, number: u64) -> Result<Option<BuildkiteBuildSummary>> {
         let path = format!("/v2/organizations/{org}/pipelines/{pipeline}/builds/{number}");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
         if resp.status == 404 {
             return Ok(None);
+        }
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format!(
+                "Buildkite HTTP {} reading build #{number} of {org}/{pipeline}",
+                resp.status
+            ))
+            .into());
         }
         if resp.status >= 400 {
             bail!(
@@ -355,9 +440,16 @@ impl BuildkiteApiAdapter {
     ) -> Result<Vec<BuildkiteBuildSummary>> {
         let per_page = per_page.clamp(1, 25);
         let path = format!("/v2/organizations/{org}/pipelines/{pipeline}/builds?branch={branch}&per_page={per_page}");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
         if resp.status == 404 {
             return Ok(Vec::new());
+        }
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format!(
+                "Buildkite HTTP {} listing builds of {org}/{pipeline}",
+                resp.status
+            ))
+            .into());
         }
         if resp.status >= 400 {
             bail!("Buildkite HTTP {} listing builds of {org}/{pipeline}", resp.status);
@@ -457,7 +549,14 @@ impl BuildkiteApiAdapter {
         }
         if let Some(want_cron) = spec.parameters.get("expect_schedule_cron").and_then(Value::as_str) {
             let path = format!("/v2/organizations/{org}/pipelines/{pipeline}/schedules");
-            let resp = self.client.get(&path).await?;
+            let resp = self.get_checked(&path).await?;
+            if is_unavailable_http_status(resp.status) {
+                return Err(CheckUnavailableError(format!(
+                    "Buildkite HTTP {} reading schedules for {org}/{pipeline}",
+                    resp.status
+                ))
+                .into());
+            }
             if resp.status >= 400 {
                 return Ok(CheckEvaluation::fail_malformed(format!(
                     "Buildkite HTTP {} reading schedules for {org}/{pipeline}",

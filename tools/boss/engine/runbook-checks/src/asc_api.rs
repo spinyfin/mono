@@ -16,7 +16,10 @@ use serde_json::Value;
 use testflight::{APP_STORE_CONNECT_API, AppStoreConnectCredentials, DEFAULT_JWT_REFRESH_AFTER, ProcessCommandRunner};
 use tokio::sync::Mutex;
 
-use crate::{CheckEvaluation, PollHint, join_api_url};
+use crate::{
+    CheckEvaluation, CheckUnavailableError, PollHint, RunbookSurfaceDisabled, SurfaceGuard, is_unavailable_http_status,
+    join_api_url,
+};
 
 /// Default timeout for `asc_api` checks.
 pub const DEFAULT_ASC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -244,11 +247,32 @@ fn is_pla_agreement_error(status: u16, body: &str) -> bool {
 #[derive(Clone)]
 pub struct AscApiAdapter {
     client: Arc<dyn AscClient>,
+    surface_guard: Option<SurfaceGuard>,
 }
 
 impl AscApiAdapter {
     pub fn new(client: Arc<dyn AscClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            surface_guard: None,
+        }
+    }
+
+    pub fn with_surface_guard(mut self, guard: SurfaceGuard) -> Self {
+        self.surface_guard = Some(guard);
+        self
+    }
+
+    async fn get_checked(&self, path_and_query: &str) -> Result<AscResponse> {
+        if let Some(guard) = &self.surface_guard
+            && !guard()
+        {
+            return Err(RunbookSurfaceDisabled.into());
+        }
+        self.client
+            .get(path_and_query)
+            .await
+            .map_err(|err| CheckUnavailableError(format!("ASC transport error: {err}")).into())
     }
 
     pub async fn evaluate(&self, spec: &CheckSpec) -> Result<CheckEvaluation> {
@@ -269,9 +293,12 @@ impl AscApiAdapter {
     /// Resolve an App Store Connect numeric app id by exact `bundleId` match.
     pub async fn resolve_app_id(&self, bundle_id: &str) -> Result<Option<String>> {
         let path = format!("/apps?filter[bundleId]={bundle_id}&limit=200");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
         if resp.status == 404 {
             return Ok(None);
+        }
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format_asc_error(resp.status, &resp.body)).into());
         }
         if resp.status >= 400 {
             bail!("{}", format_asc_error(resp.status, &resp.body));
@@ -297,9 +324,12 @@ impl AscApiAdapter {
     /// Fetch a single build directly by its build number (`filter[version]={N}`).
     pub async fn lookup_build_by_number(&self, app_id: &str, build_number: u64) -> Result<Option<AscBuildSummary>> {
         let path = format!("/builds?filter[app]={app_id}&filter[version]={build_number}&limit=1");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
         if resp.status == 404 {
             return Ok(None);
+        }
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format_asc_error(resp.status, &resp.body)).into());
         }
         if resp.status >= 400 {
             bail!("{}", format_asc_error(resp.status, &resp.body));
@@ -313,7 +343,10 @@ impl AscApiAdapter {
     pub async fn list_recent_builds(&self, app_id: &str, limit: usize) -> Result<Vec<AscBuildSummary>> {
         let limit = limit.clamp(1, 25);
         let path = format!("/builds?filter[app]={app_id}&sort=-uploadedDate&limit={limit}");
-        let resp = self.client.get(&path).await?;
+        let resp = self.get_checked(&path).await?;
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format_asc_error(resp.status, &resp.body)).into());
+        }
         if resp.status >= 400 {
             bail!("{}", format_asc_error(resp.status, &resp.body));
         }
@@ -368,7 +401,7 @@ impl AscApiAdapter {
     ) -> Result<(CheckEvaluation, Option<String>)> {
         // Accept either `/v1/profiles?limit=1` or `/profiles?limit=1`.
         let path = endpoint.strip_prefix("/v1").unwrap_or(endpoint);
-        let resp = self.client.get(path).await?;
+        let resp = self.get_checked(path).await?;
 
         let pla_gate = path.starts_with("/profiles")
             || expect
@@ -384,6 +417,9 @@ impl AscApiAdapter {
             ));
         }
 
+        if is_unavailable_http_status(resp.status) {
+            return Err(CheckUnavailableError(format_asc_error(resp.status, &resp.body)).into());
+        }
         if resp.status == 404 {
             return Ok((
                 CheckEvaluation::not_yet_present(format!("App Store Connect resource not found at {path}")),
@@ -414,7 +450,7 @@ impl AscApiAdapter {
             }
         };
 
-        let Some(expect_obj) = expect else {
+        let Some(expect_val) = expect else {
             return Ok((
                 CheckEvaluation::pass(evidence_template.unwrap_or("App Store Connect check passed (HTTP 200)")),
                 json.get("data")
@@ -426,13 +462,49 @@ impl AscApiAdapter {
             ));
         };
 
-        if expect_obj.get("http_status").and_then(Value::as_u64) == Some(u64::from(resp.status))
-            && expect_obj.get("exact_field").is_none()
-        {
-            let summary = evidence_template.unwrap_or(
-                "Provisioning & ASC API unblocked (HTTP 200; Paid Apps tax schedules not exposed by Apple API)",
-            );
-            return Ok((CheckEvaluation::pass(summary), None));
+        let Some(expect_obj) = expect_val.as_object() else {
+            return Ok((
+                CheckEvaluation::fail_malformed("asc_api expect must be an object"),
+                None,
+            ));
+        };
+        if expect_obj.is_empty() {
+            return Ok((
+                CheckEvaluation::fail_malformed("asc_api expect must not be empty"),
+                None,
+            ));
+        }
+        for key in expect_obj.keys() {
+            if !matches!(key.as_str(), "http_status" | "exact_field" | "pla_gate") {
+                return Ok((
+                    CheckEvaluation::fail_malformed(format!("asc_api expect contains unknown key `{key}`")),
+                    None,
+                ));
+            }
+        }
+
+        if let Some(status_val) = expect_obj.get("http_status") {
+            let Some(expected_status) = status_val.as_u64() else {
+                return Ok((
+                    CheckEvaluation::fail_malformed("asc_api expect.http_status must be an integer"),
+                    None,
+                ));
+            };
+            if u64::from(resp.status) != expected_status {
+                return Ok((
+                    CheckEvaluation::fail_malformed(format!(
+                        "App Store Connect HTTP {} did not match expected status {expected_status}",
+                        resp.status
+                    )),
+                    None,
+                ));
+            }
+            if expect_obj.get("exact_field").is_none() {
+                let summary = evidence_template.unwrap_or(
+                    "Provisioning & ASC API unblocked (HTTP 200; Paid Apps tax schedules not exposed by Apple API)",
+                );
+                return Ok((CheckEvaluation::pass(summary), None));
+            }
         }
 
         if let Some(exact) = expect_obj.get("exact_field") {
@@ -473,14 +545,16 @@ impl AscApiAdapter {
             return Ok((CheckEvaluation::pass(summary), id));
         }
 
+        if expect_obj.get("pla_gate").and_then(Value::as_bool) == Some(true) {
+            let summary = evidence_template.unwrap_or(
+                "Provisioning & ASC API unblocked (HTTP 200; Paid Apps tax schedules not exposed by Apple API)",
+            );
+            return Ok((CheckEvaluation::pass(summary), None));
+        }
+
         Ok((
-            CheckEvaluation::pass(evidence_template.unwrap_or("App Store Connect check passed")),
-            json.get("data")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|item| item.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            CheckEvaluation::fail_malformed("asc_api expect specifies no verifiable condition"),
+            None,
         ))
     }
 }
@@ -488,8 +562,8 @@ impl AscApiAdapter {
 fn substitute_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = input.to_owned();
     for (k, v) in vars {
-        out = out.replace(&format!("{{{k}}}"), v);
         out = out.replace(&format!("{{{{{k}}}}}"), v);
+        out = out.replace(&format!("{{{k}}}"), v);
     }
     out
 }

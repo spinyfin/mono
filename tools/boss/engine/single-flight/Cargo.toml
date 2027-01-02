@@ -3,3 +3,9 @@ name = "boss-single-flight"
 version.workspace = true
 edition.workspace = true
 workspace = "../../../.."
+
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }

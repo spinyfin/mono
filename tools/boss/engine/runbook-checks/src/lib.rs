@@ -164,6 +164,41 @@ pub fn clamp_timeout(requested: Option<Duration>, default: Duration, max: Durati
     requested.unwrap_or(default).max(Duration::from_millis(1)).min(max)
 }
 
+/// Returned by adapters when `RUNBOOK_SURFACE` is turned off before an external request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunbookSurfaceDisabled;
+
+impl std::fmt::Display for RunbookSurfaceDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RUNBOOK_SURFACE is disabled")
+    }
+}
+
+impl std::error::Error for RunbookSurfaceDisabled {}
+
+/// Returned when a transient transport error, timeout, 429, or 5xx prevents checking.
+///
+/// Unavailable checks must never be recorded as step failures or regressions and
+/// must not cancel armed active-build polls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckUnavailableError(pub String);
+
+impl std::fmt::Display for CheckUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CheckUnavailableError {}
+
+/// HTTP statuses that represent transient service unavailability rather than a failed check.
+pub fn is_unavailable_http_status(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+/// Optional predicate checked by adapters immediately before issuing each external HTTP request.
+pub type SurfaceGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Validate that a `buildkite` or `asc` URL uses the hardcoded HTTPS origin.
 /// Custom origins are permitted only via explicit client configuration in tests.
 pub(crate) fn join_api_url(base: &str, path_and_query: &str) -> anyhow::Result<String> {
