@@ -195,8 +195,8 @@ struct CoordinatorChatAgentRow: View {
                             .lineLimit(2, reservesSpace: true)
                         if agent.status == .running {
                             if usesStatusClock {
-                                CoordinatorChatStatusClock { date in
-                                    statusLine(at: date)
+                                CoordinatorChatStatusClockLabel { date in
+                                    statusLineText(at: date)
                                 }
                             } else {
                                 TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -256,8 +256,12 @@ struct CoordinatorChatAgentRow: View {
         }
     }
 
+    private func statusLineText(at date: Date) -> String {
+        agent.statusText(elapsed: elapsed(at: date), toolCallCount: toolCount)
+    }
+
     private func statusLine(at date: Date) -> some View {
-        Text(agent.statusText(elapsed: elapsed(at: date), toolCallCount: toolCount))
+        Text(statusLineText(at: date))
             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
             .lineLimit(1)
     }

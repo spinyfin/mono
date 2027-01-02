@@ -43,6 +43,12 @@ struct AppIdleTypingSample: Sendable {
     let host: String
     let processors: Int
     let loadAverage: (Double, Double, Double)
+    var chatLayouts: Int = 0
+    var chatLayoutMaxMs: Double = 0
+    var chatLayoutMaxCpuMs: Double = 0
+    var chatLayoutsPerEvent: [Int] = []
+    var chatLayoutMaxMsPerEvent: [Double] = []
+    var counters: [String: Double] = [:]
 
     var failureDetails: String { ([line] + stalls).joined(separator: "\n") }
 
@@ -55,6 +61,7 @@ struct AppIdleTypingSample: Sendable {
     var workMaxMs: Double { workMs.max() ?? 0 }
     var workCpuP95Ms: Double { Self.percentile(workCpuMs, 95) }
     var workCpuMaxMs: Double { workCpuMs.max() ?? -1 }
+    var maxChatLayoutsPerEvent: Int { chatLayoutsPerEvent.max() ?? 0 }
 
     /// Same nearest-rank index the idle budget has always used.
     static func percentile(_ values: [Double], _ percent: Int) -> Double {
@@ -82,12 +89,16 @@ struct AppIdleTypingSample: Sendable {
             "work_max_ms": workMaxMs,
             "work_cpu_p95_ms": workCpuP95Ms,
             "work_cpu_max_ms": workCpuMaxMs,
+            "chat_layouts": Double(chatLayouts),
+            "chat_layout_max_ms": chatLayoutMaxMs,
+            "chat_layout_max_cpu_ms": chatLayoutMaxCpuMs,
+            "event_chat_layouts_max": Double(maxChatLayoutsPerEvent),
         ]
     }
 
     var line: String {
         let latencies = latenciesMs.map(Self.field).joined(separator: ",")
-        return [
+        var fields = [
             "APPIDLE_TYPING_SAMPLE",
             "p95_ms=\(Self.field(p95Ms))",
             "max_ms=\(Self.field(maxMs))",
@@ -111,7 +122,15 @@ struct AppIdleTypingSample: Sendable {
             "work_max_ms=\(Self.field(workMaxMs))",
             "work_cpu_p95_ms=\(Self.field(workCpuP95Ms))",
             "work_cpu_max_ms=\(Self.field(workCpuMaxMs))",
-        ].joined(separator: " ")
+            "chat_layouts=\(chatLayouts)",
+            "chat_layout_max_ms=\(Self.field(chatLayoutMaxMs))",
+            "chat_layout_max_cpu_ms=\(Self.field(chatLayoutMaxCpuMs))",
+        ]
+        if !chatLayoutsPerEvent.isEmpty {
+            fields.append("event_chat_layouts=\(chatLayoutsPerEvent.map(String.init).joined(separator: ","))")
+            fields.append("event_chat_layout_max_ms=\(chatLayoutMaxMsPerEvent.map(Self.field).joined(separator: ","))")
+        }
+        return fields.joined(separator: " ")
     }
 
     private static func field(_ value: Double) -> String {
@@ -127,6 +146,9 @@ final class AppIdleMeasurement {
     static var active: AppIdleMeasurement?
     var work: [String: Int] = [:]
     var durations: [String: Double] = [:]
+    var maxima: [String: Double] = [:]
+    private(set) var chatLayoutPassesMs: [Double] = []
+    private(set) var chatLayoutPassesCpuMs: [Double] = []
     private var invalidationAddresses: [String: [[UInt]: Int]] = [:]
     var invalidationStacks: [String: [String]] {
         invalidationAddresses.flatMap { surface, stacks in
@@ -134,6 +156,23 @@ final class AppIdleMeasurement {
                 ("\(surface)_\(index)_count_\(entry.value)", MainThreadBacktrace.symbolicatedStrings(entry.key))
             }
         }.reduce(into: [:]) { $0[$1.0] = $1.1 }
+    }
+
+    func recordMaximum(_ key: String, _ value: Double) {
+        if value > maxima[key, default: 0] {
+            maxima[key] = value
+        }
+    }
+
+    func recordChatLayoutPass(wallMs: Double, cpuMs: Double) {
+        chatLayoutPassesMs.append(wallMs)
+        chatLayoutPassesCpuMs.append(cpuMs)
+    }
+
+    func chatLayoutSlice(since startIndex: Int) -> (passes: Int, maxMs: Double) {
+        guard startIndex < chatLayoutPassesMs.count else { return (0, 0) }
+        let slice = chatLayoutPassesMs[startIndex...]
+        return (slice.count, slice.max() ?? 0)
     }
 
     func recordInvalidation(_ key: String) {
@@ -189,6 +228,7 @@ final class AppIdleMeasurement {
         let seconds = now - started
         var result = work.mapValues(Double.init)
         result.merge(durations, uniquingKeysWith: +)
+        for (key, value) in maxima { result[key] = value }
         result["seconds"] = seconds
         result["main_cpu_percent"] = 100 * (try Self.cpuSeconds() - cpuStarted) / seconds
         result["main_awake_percent"] = 100 * awakeSeconds / seconds

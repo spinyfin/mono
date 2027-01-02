@@ -1,9 +1,15 @@
 import SwiftUI
 
+@MainActor
+private final class AnchorScrollRequestState {
+    var generation: UInt64 = 0
+}
+
 /// Keep layout-driven position updates local to the scroll view so a composer
 /// resize does not reevaluate the transcript owner or its message builders.
 struct CoordinatorChatScrollFollowing: ViewModifier {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    @State private var anchorRequestState = AnchorScrollRequestState()
     @State private var pendingMessageTarget: String?
     @State private var position = ScrollPosition(idType: String.self)
     @State private var followsMeasuredEdge = false
@@ -47,9 +53,50 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     requestTarget(trigger: "layout")
                 }
                 follow.positionReadingAnchorRow = { rowID, anchor, offsetY in
-                    wakeLazyAnchorRow(rowID, anchor: anchor, offsetY: offsetY)
+                    anchorRequestState.generation &+= 1
+                    if follow.isInViewOrLayoutPass?() == true {
+                        let gen = anchorRequestState.generation
+                        DispatchQueue.main.async {
+                            guard anchorRequestState.generation == gen else { return }
+                            wakeLazyAnchorRow(rowID, anchor: anchor, offsetY: offsetY)
+                        }
+                    } else {
+                        wakeLazyAnchorRow(rowID, anchor: anchor, offsetY: offsetY)
+                    }
                 }
-                follow.releaseRealizedAnchorRow = { position = ScrollPosition(idType: String.self) }
+                follow.releaseRealizedAnchorRow = {
+                    anchorRequestState.generation &+= 1
+                    let empty = ScrollPosition(idType: String.self)
+                    if follow.isInViewOrLayoutPass?() == true {
+                        let gen = anchorRequestState.generation
+                        DispatchQueue.main.async {
+                            guard anchorRequestState.generation == gen else { return }
+                            if position != empty {
+                                position = empty
+                            }
+                        }
+                    } else if position != empty {
+                        position = empty
+                    }
+                }
+                follow.onContentVersionChanged = { next, nextAppendedTarget, nextJump in
+                    latestContentVersion = next
+                    if let nextJump {
+                        applyJump(nextJump)
+                        return
+                    }
+                    guard follow.shouldFollowLayout else { return }
+                    pendingMessageTarget = nextAppendedTarget
+                    requestTarget(trigger: "content", resetToTarget: true)
+                }
+                follow.onSendVersionChanged = { next in
+                    latestSendVersion = next
+                    requestTarget(trigger: "send", resetToTarget: true)
+                }
+                follow.onPendingJumpChanged = { jump in
+                    guard let jump else { return }
+                    applyJump(jump)
+                }
                 follow.rowFramesDidUpdate?()
                 follow.renderProbe = renderProbe
                 renderProbe?.isFollowing = { follow.isFollowing }
@@ -66,7 +113,25 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                         // Position synchronously on panel remount so the scroll
                         // view never flashes minY = 0 while waiting for async catch-up.
                         position.scrollTo(id: bottomTarget, anchor: .bottom)
+                    } else if let anchor = follow.savedReadingAnchor {
+                        let viewportH = follow.lastViewportHeight ?? 0
+                        let travel = anchor.rowHeightAtCapture - viewportH
+                        if viewportH > 0, abs(travel) > 0.5 {
+                            position.scrollTo(
+                                id: anchor.rowID,
+                                anchor: UnitPoint(x: 0, y: anchor.offsetFromRowTop / travel)
+                            )
+                        } else if let y = follow.savedDetachedOffsetY {
+                            position.scrollTo(y: y)
+                        } else {
+                            position.scrollTo(id: anchor.rowID, anchor: .top)
+                        }
+                    } else if let y = follow.savedDetachedOffsetY {
+                        position.scrollTo(y: y)
                     }
+                } else if follow.shouldFollowLayout {
+                    pendingMessageTarget = appendedMessageTarget
+                    requestTarget(trigger: "appear", resetToTarget: true)
                 }
             }
             .onDisappear {
@@ -74,12 +139,18 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 follow.layoutChanged = nil
                 follow.positionReadingAnchorRow = nil
                 follow.releaseRealizedAnchorRow = nil
+                follow.onContentVersionChanged = nil
+                follow.onSendVersionChanged = nil
+                follow.onPendingJumpChanged = nil
                 follow.renderProbe = nil
                 renderProbe?.isFollowing = nil
                 renderProbe?.scrollToEdge = nil
             }
             .onScrollPhaseChange { _, phase, context in
                 renderProbe?.noteScrollPhase(phase)
+                if follow.isCollapseRestoreActive, !follow.isUserScrollInProgress, phase != .interacting {
+                    return
+                }
                 let beginsUserScroll = (phase == .interacting || phase == .decelerating)
                     && !follow.isUserScrollInProgress
                 follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
@@ -108,10 +179,11 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     pendingEdgeCatchUp = false
                     followsMeasuredEdge = false
                     catchUpAtMeasuredEdge = false
+                    position = ScrollPosition(idType: String.self)
                 }
                 onFollowStateChanged(isFollowing)
             }
-            .onChange(of: contentVersion, initial: true) { _, next in
+            .onChange(of: contentVersion) { _, next in
                 latestContentVersion = next
                 if let pendingJump {
                     applyJump(pendingJump)
@@ -175,6 +247,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             catchUpAtMeasuredEdge = false
         }
         follow.scheduleCatchUpIfNeeded {
+            follow.onFollowCatchUpScroll?()
             renderProbe?.scrollCommands += 1
             if let messageTarget = pendingMessageTarget {
                 // Realize an initial or completed reply before following the

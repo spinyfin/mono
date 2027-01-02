@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 // MARK: - Model
 
@@ -15,7 +16,9 @@ import Foundation
 final class CoordinatorChatModel: ObservableObject {
     static let topic = "coordinator.chat"
     /// Runtime engine kill switch; changing it preserves the open transcript.
-    @Published var reconcilesBottomVisibility = true
+    @Published var reconcilesBottomVisibility = true {
+        didSet { if reconcilesBottomVisibility != oldValue { syncChromeSlice() } }
+    }
     /// Default engine answer when no chat service and no recorded startup error
     /// exist (`NOT_RUNNING` in `engine/app/src/app/coordinator_chat.rs`).
     static let defaultNotRunningReason = "the chat backend is not running"
@@ -31,6 +34,7 @@ final class CoordinatorChatModel: ObservableObject {
                 loggedUnrecognizedSourceIds.removeAll()
                 checkedExternalBoundaryVersions.removeAll()
                 cachedTimelineEntries = nil
+                syncAllViewSlices(bumpTranscript: true)
             }
         }
     }
@@ -40,65 +44,147 @@ final class CoordinatorChatModel: ObservableObject {
                 loggedUnrecognizedSourceIds.removeAll()
                 checkedExternalBoundaryVersions.removeAll()
             }
-            cachedTranscriptItems = nil
-            cachedKnownAgentsByIdentity = nil
-            cachedTimelineEntries = nil
+            if !updatingChildAgentItemOnly {
+                cachedTranscriptItems = nil
+                cachedKnownAgentsByIdentity = nil
+                cachedTimelineEntries = nil
+            }
             if !updatingUnownedItem { syncLiveAgentBoxes() }
-            if hasUncheckedResolvedExternalBoundary() {
+            if !updatingChildAgentItemOnly, hasUncheckedResolvedExternalBoundary() {
                 logUnrecognizedSources(in: transcriptItems)
+            }
+            if !updatingLiveAgentOnly {
+                syncAllViewSlices(bumpTranscript: true)
             }
         }
     }
     /// Archived cross-session history loaded from `FetchHistory` or preserved
     /// from earlier live generations across restarts, resets, rotations, and
     /// driver switches.
-    @Published private(set) var unfilteredHistory = CoordinatorChatHistoryStore() {
-        didSet { invalidateHistoryCaches() }
+    @Published var unfilteredHistory = CoordinatorChatHistoryStore() {
+        didSet {
+            invalidateHistoryCaches()
+            syncAllViewSlices(bumpTranscript: true)
+        }
     }
     var historyItems: [CoordinatorChatHistoricalItem] { unfilteredHistory.items }
     /// Session-boundary provenance keyed by canonical `sessionId`.
-    @Published private(set) var sessionDividersById: [String: CoordinatorChatSessionDivider] = [:] {
+    @Published var sessionDividersById: [String: CoordinatorChatSessionDivider] = [:] {
         didSet {
             cachedTimelineEntries = nil
+            syncAllViewSlices(bumpTranscript: true)
         }
     }
     var historyNextCursor: String? { unfilteredHistory.nextCursor }
     /// True while a top-of-scroll `FetchHistory` page is in flight.
-    @Published private(set) var isLoadingOlderHistory = false
+    @Published private(set) var isLoadingOlderHistory = false {
+        didSet {
+            if isLoadingOlderHistory != oldValue {
+                syncPaginationSlice()
+                syncChromeSlice()
+            }
+        }
+    }
     /// True after the initial recent cross-session `FetchHistory` page settled.
     var hasCompletedInitialHistoryFetch: Bool { unfilteredHistory.hasCompletedInitialFetch }
     /// Inline top-of-list error when loading an older history page failed.
-    @Published private(set) var historyLoadError: String?
+    @Published private(set) var historyLoadError: String? {
+        didSet {
+            if historyLoadError != oldValue {
+                syncPaginationSlice()
+                syncChromeSlice()
+            }
+        }
+    }
     /// Optional product scope for `FetchHistory` (`nil` = full cross-session timeline).
     @Published private(set) var historyProductId: String?
-    @Published var clearState: CoordinatorChatClearState?
+    @Published var clearState: CoordinatorChatClearState? {
+        didSet {
+            if clearState != oldValue {
+                syncStatusSlice()
+                syncPaginationSlice()
+                syncChromeSlice()
+            }
+        }
+    }
     /// Incremented whenever older history entries are prepended above existing
     /// rendered rows so the scroll container preserves viewport anchor offset.
-    @Published private(set) var historyPrependVersion: UInt64 = 0
+    private(set) var historyPrependVersion: UInt64 = 0 {
+        didSet {
+            if historyPrependVersion != oldValue {
+                syncScrollCaptureState()
+            }
+        }
+    }
     /// Thread the timeline is filtered to. `nil` is the unfiltered chat.
-    @Published var activeFilterThreadID: String?
+    @Published var activeFilterThreadID: String? {
+        didSet {
+            if activeFilterThreadID != oldValue {
+                cachedTimelineEntries = nil
+                syncAllViewSlices(bumpTranscript: true)
+            }
+        }
+    }
     /// `FetchHistory { thread_id }` pages for the active filter. The unfiltered
     /// store stays loaded underneath so clearing the filter is instant.
     @Published var filteredHistory = CoordinatorChatHistoryStore() {
-        didSet { invalidateHistoryCaches() }
+        didSet {
+            invalidateHistoryCaches()
+            syncAllViewSlices(bumpTranscript: true)
+        }
     }
     var filteredHistoryItems: [CoordinatorChatHistoricalItem] { filteredHistory.items }
     var filteredHistoryNextCursor: String? { filteredHistory.nextCursor }
     /// Bumped when `item_threads` change so Equatable rows redraw their pills.
-    @Published var threadTagRevision: UInt64 = 0
+    @Published var threadTagRevision: UInt64 = 0 {
+        didSet {
+            if threadTagRevision != oldValue {
+                syncAllViewSlices(bumpTranscript: true)
+            }
+        }
+    }
     /// One-shot instruction for `CoordinatorChatScrollFollowing`.
-    @Published var pendingScrollJump: CoordinatorChatScrollJump?
+    @Published var pendingScrollJump: CoordinatorChatScrollJump? {
+        didSet {
+            if pendingScrollJump != oldValue {
+                syncScrollCaptureState()
+                followState.onPendingJumpChanged?(displayedScrollJump)
+            }
+        }
+    }
     /// Explicit open/closed overrides keyed by durable timeline entry ID.
     /// Kept on the model so row recycling, transcript refreshes, and panel
     /// collapse/expand preserve open/closed state.
-    @Published private(set) var messageExpansionOverrides: [String: Bool] = [:]
+    @Published private(set) var messageExpansionOverrides: [String: Bool] = [:] {
+        didSet {
+            if messageExpansionOverrides != oldValue {
+                viewSlices.bumpTranscript()
+            }
+        }
+    }
     /// Shared scroll-follow state owned by the model so collapsing and
     /// re-expanding the Boss panel preserves follow intent and reading position.
     let followState = CoordinatorChatFollowState()
+    let viewSlices = CoordinatorChatViewSlices()
+    let liveTailBox = CoordinatorChatLiveTailBox()
+    lazy var tailFollowControl = CoordinatorChatTailFollowControl(state: followState)
+    lazy var openURLAction = OpenURLAction { [weak self] url in
+        if let workItemID = CoordinatorChatLinks.workItemID(from: url) {
+            self?.requestRevealWorkItem(workItemID)
+            return .handled
+        }
+        return .systemAction
+    }
     var optimisticFilterItemUidsByThread: [String: Set<String>] = [:]
     var optimisticStreamingTurn: (threadId: String, afterSeq: UInt64)?
     var unfilteredScrollSnapshot: CoordinatorChatUnfilteredScrollSnapshot?
-    var seekingFullChatEntryID: String?
+    var seekingFullChatEntryID: String? {
+        didSet {
+            if seekingFullChatEntryID != oldValue {
+                syncScrollCaptureState()
+            }
+        }
+    }
     var fullChatSeekPagesRemaining = 0
     var isViewportFollowing = true
     /// Set by the hosting view; a collapsed panel is not mounted.
@@ -118,7 +204,7 @@ final class CoordinatorChatModel: ObservableObject {
 
     private var cachedTranscriptItems: [CoordinatorChatItem]?
     private var cachedKnownAgentsByIdentity: [String: CoordinatorChatAgentItem]?
-    private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]? {
+    var cachedTimelineEntries: [CoordinatorChatTimelineEntry]? {
         didSet { cachedDisplayTimeline = nil }
     }
     var cachedDisplayTimeline: CoordinatorChatDisplayTimeline? {
@@ -131,8 +217,10 @@ final class CoordinatorChatModel: ObservableObject {
     let toolRunExpansion = CoordinatorChatToolRunExpansion()
     private let messageSizeCache = CoordinatorChatMessageSizeCache()
     private var updatingUnownedItem = false
-    private var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
-    private var cachedHistoricalKnownAgentsBySession: [String: [String: CoordinatorChatAgentItem]]?
+    private var updatingLiveAgentOnly = false
+    private var updatingChildAgentItemOnly = false
+    var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
+    var cachedHistoricalKnownAgentsBySession: [String: [String: CoordinatorChatAgentItem]]?
     private var liveAgentBoxesByItemId: [String: CoordinatorChatLiveAgentBox] = [:]
     private var loggedUnrecognizedSourceIds: Set<String> = []
     private var checkedExternalBoundaryVersions: [String: UInt64] = [:]
@@ -297,7 +385,7 @@ final class CoordinatorChatModel: ObservableObject {
         return items.last { Self.isTranscriptRoot($0, agentIds: agentIds) }?.id
     }
 
-    private static func isTranscriptRoot(_ item: CoordinatorChatItem, agentIds: Set<String>) -> Bool {
+    static func isTranscriptRoot(_ item: CoordinatorChatItem, agentIds: Set<String>) -> Bool {
         if case .usage = item.kind { return false }
         // Engine control messages are plumbing, not visible transcript rows.
         if case let .message(message) = item.kind, message.hiddenFromChat { return false }
@@ -328,32 +416,94 @@ final class CoordinatorChatModel: ObservableObject {
             }
         }
     }
-    @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial
-    @Published var usesAgentStatusClock = true
-    @Published private(set) var streamingDisplay: CoordinatorChatStreamingDisplay? {
+    @Published private(set) var connectionState: CoordinatorChatConnectionState = .initial {
         didSet {
-            if items.isEmpty && !historyItems.isEmpty && (streamingDisplay == nil) != (oldValue == nil) {
-                cachedTimelineEntries = nil
+            if connectionState != oldValue {
+                let authOrPhaseChanged = connectionState.authState != oldValue.authState
+                    || connectionState.phase != oldValue.phase
+                syncStatusSlice()
+                syncComposerSlice()
+                if authOrPhaseChanged {
+                    syncLiveTailSlice()
+                    syncChromeSlice()
+                    if items.contains(where: { if case .permissionRequest = $0.kind { return true } else { return false } }) {
+                        viewSlices.bumpTranscript()
+                    }
+                }
             }
         }
     }
-    @Published private(set) var failureReason: String?
+    @Published var usesAgentStatusClock = true {
+        didSet { if usesAgentStatusClock != oldValue { syncChromeSlice() } }
+    }
+    private(set) var streamingDisplay: CoordinatorChatStreamingDisplay? {
+        didSet {
+            let presenceChanged = (streamingDisplay == nil) != (oldValue == nil)
+            if items.isEmpty && !historyItems.isEmpty && presenceChanged {
+                cachedTimelineEntries = nil
+            }
+            if presenceChanged {
+                cachedTimelineSegments = nil
+                viewSlices.bumpTranscript()
+            }
+            syncLiveTailSlice()
+            if presenceChanged || streamingDisplay?.itemId != oldValue?.itemId {
+                syncChromeSlice()
+                syncScrollCaptureState()
+            }
+        }
+    }
+    @Published private(set) var failureReason: String? {
+        didSet {
+            if failureReason != oldValue {
+                syncLiveTailSlice()
+                syncChromeSlice()
+                syncComposerSlice()
+                syncScrollCaptureState()
+                if items.contains(where: { if case .permissionRequest = $0.kind { return true } else { return false } }) {
+                    viewSlices.bumpTranscript()
+                }
+            }
+        }
+    }
     @Published private(set) var isBackendActive = false {
         didSet {
-            if isBackendActive != oldValue && items.isEmpty && !historyItems.isEmpty {
-                cachedTimelineEntries = nil
+            if isBackendActive != oldValue {
+                if items.isEmpty && !historyItems.isEmpty {
+                    cachedTimelineEntries = nil
+                }
+                syncAllViewSlices(bumpTranscript: items.isEmpty && !historyItems.isEmpty)
             }
         }
     }
-    @Published private(set) var isSwitchingToTerminal = false
-    @Published var isCodexTarget = false
-    @Published private(set) var isRecoveringDriverFailure = false
-    @Published private(set) var isConnected = true
-    @Published private(set) var isLoadingBacklog = false
-    @Published private(set) var lastSeq: UInt64 = 0
-    @Published private(set) var revealErrorMessage: String?
+    @Published private(set) var isSwitchingToTerminal = false {
+        didSet { if isSwitchingToTerminal != oldValue { syncLiveTailSlice(); syncChromeSlice() } }
+    }
+    @Published var isCodexTarget = false {
+        didSet { if isCodexTarget != oldValue { syncLiveTailSlice(); syncChromeSlice() } }
+    }
+    @Published private(set) var isRecoveringDriverFailure = false {
+        didSet { if isRecoveringDriverFailure != oldValue { syncLiveTailSlice(); syncChromeSlice() } }
+    }
+    @Published private(set) var isConnected = true {
+        didSet {
+            if isConnected != oldValue {
+                let hasPermissions = items.contains { if case .permissionRequest = $0.kind { return true } else { return false } }
+                syncAllViewSlices(bumpTranscript: hasPermissions)
+            }
+        }
+    }
+    @Published private(set) var isLoadingBacklog = false {
+        didSet { if isLoadingBacklog != oldValue { syncChromeSlice() } }
+    }
+    private(set) var lastSeq: UInt64 = 0
+    @Published private(set) var revealErrorMessage: String? {
+        didSet { if revealErrorMessage != oldValue { syncChromeSlice() } }
+    }
     /// Product + title actions when a short id still matches more than one row.
-    @Published private(set) var revealChoices: [WorkItemRevealChoice] = []
+    @Published private(set) var revealChoices: [WorkItemRevealChoice] = [] {
+        didSet { if revealChoices != oldValue { syncChromeSlice() } }
+    }
 
     /// Draft changes notify only the composer, never transcript observers.
     let composerDraft = CoordinatorChatDraft()
@@ -364,11 +514,16 @@ final class CoordinatorChatModel: ObservableObject {
             reportDraftStateIfChanged()
         }
     }
+    func updateDraftFromEditor(_ next: String, heightChanged: Bool) {
+        composerDraft.updateFromEditor(next, heightChanged: heightChanged)
+        reportDraftStateIfChanged()
+    }
     /// Images staged in the composer (paste, drop, or a Stop/Edit restore).
     var draftAttachments: [CoordinatorChatDraftAttachment] {
         get { composerDraft.attachments }
         set {
             composerDraft.attachments = newValue
+            syncComposerSlice()
             reportDraftStateIfChanged()
         }
     }
@@ -377,27 +532,59 @@ final class CoordinatorChatModel: ObservableObject {
     /// appear as ordinary operator items.
     @Published private(set) var outgoing: [CoordinatorChatOutgoingMessage] = [] {
         didSet {
-            if items.isEmpty && !historyItems.isEmpty && outgoing.isEmpty != oldValue.isEmpty {
+            let presenceChanged = outgoing.isEmpty != oldValue.isEmpty
+            if items.isEmpty && !historyItems.isEmpty && presenceChanged {
                 cachedTimelineEntries = nil
             }
+            if presenceChanged {
+                cachedTimelineSegments = nil
+                viewSlices.bumpTranscript()
+            }
+            syncLiveTailSlice()
+            syncStatusSlice()
+            syncChromeSlice()
+            syncScrollCaptureState()
         }
     }
     /// Answers to permission requests that have been sent from this app and
     /// whose resolution has not yet arrived as an item update, keyed by the
     /// permission request id. Absent means the card is unanswered.
-    @Published private(set) var permissionAnswers: [String: CoordinatorChatPermissionAnswerState] = [:]
+    @Published private(set) var permissionAnswers: [String: CoordinatorChatPermissionAnswerState] = [:] {
+        didSet {
+            if permissionAnswers != oldValue {
+                viewSlices.bumpTranscript()
+            }
+        }
+    }
     /// Set while a Stop is on its way to the engine.
-    @Published private(set) var isStopPending = false
+    @Published private(set) var isStopPending = false {
+        didSet { if isStopPending != oldValue { syncStatusSlice() } }
+    }
     /// The last Stop that could not be sent or was refused.
-    @Published private(set) var stopErrorMessage: String?
+    @Published private(set) var stopErrorMessage: String? {
+        didSet { if stopErrorMessage != oldValue { syncStatusSlice() } }
+    }
 
     /// New transcript rows and streaming text request tail-follow. In-place
     /// status updates and replays do not move a resting viewport.
-    @Published private(set) var scrollVersion: UInt64 = 0
+    private(set) var scrollVersion: UInt64 = 0 {
+        didSet {
+            if scrollVersion != oldValue {
+                syncScrollCaptureState()
+                followState.onContentVersionChanged?(scrollVersion, currentAppendedMessageTarget, displayedScrollJump)
+            }
+        }
+    }
 
     /// New outgoing messages request following only while already pinned.
     /// Echoes, reconnect retries and ordinary content updates must not do so.
-    @Published private(set) var sendScrollVersion: UInt64 = 0
+    private(set) var sendScrollVersion: UInt64 = 0 {
+        didSet {
+            if sendScrollVersion != oldValue {
+                followState.onSendVersionChanged?(sendScrollVersion)
+            }
+        }
+    }
 
     /// Wired to `EngineClient` / `ChatViewModel`.
     var subscribe: ([String]) -> Void = { _ in }
@@ -444,7 +631,9 @@ final class CoordinatorChatModel: ObservableObject {
     var attachmentPreparer = CoordinatorChatImagePreparer()
     /// The message whose images are being resized; shown as pending and not yet
     /// in the send ledger, so nothing can transmit the unresized files.
-    private var preparingMessage: CoordinatorChatOutgoingMessage?
+    private(set) var preparingMessage: CoordinatorChatOutgoingMessage? {
+        didSet { syncComposerSlice() }
+    }
     private(set) var attachmentPreparationTask: Task<Void, Never>?
 
     /// True when the composer currently holds non-blank text or staged
@@ -463,7 +652,14 @@ final class CoordinatorChatModel: ObservableObject {
 
     private let clock: RefetchClock
     private let publishInterval: Duration
-    private var isAppRegistered = false
+    private var isAppRegistered = false {
+        didSet {
+            if isAppRegistered != oldValue {
+                syncPaginationSlice()
+                syncComposerSlice()
+            }
+        }
+    }
     private var isSubscribed = false
     private var lastReportedDraftState: Bool?
 
@@ -505,12 +701,12 @@ final class CoordinatorChatModel: ObservableObject {
     private var supersededHistoryFetchRequestIds: Set<String> = []
     /// Synthetic session dividers created client-side on live rollover before
     /// `WorkDb` returns authoritative provenance.
-    private var syntheticSessionDividerIds: Set<String> = []
+    var syntheticSessionDividerIds: Set<String> = []
     /// Tie-breaker ordering for sessions that share timestamps (e.g. unit test
     /// rollovers with `tsMs == 0`): older paged sessions get lower indices,
     /// rolled-over live sessions get higher indices.
     var sessionOrderById: [String: Int] = [:]
-    private var nextForwardSessionOrder = 1
+    var nextForwardSessionOrder = 1
     private var nextBackwardSessionOrder = -1
     /// Generations whose authoritative session divider has been received from
     /// `WorkDb`. A generation is added only when a response actually carried
@@ -540,7 +736,15 @@ final class CoordinatorChatModel: ObservableObject {
     /// resolved item is still in flight.
     private var acknowledgedPermissionAnswers: Set<String> = []
     private var pendingStopRecovery: PendingStopRecovery?
-    private var awaitingPostReconnectFetch = false
+    private var awaitingPostReconnectFetch = false {
+        didSet {
+            if awaitingPostReconnectFetch != oldValue,
+               items.contains(where: { if case .permissionRequest = $0.kind { return true } else { return false } })
+            {
+                viewSlices.bumpTranscript()
+            }
+        }
+    }
     private var sendLedger = CoordinatorChatSendLedger()
     private var messageWithdrawals = CoordinatorChatMessageWithdrawals()
     var withdrawMessage: (String, String) -> String? = { _, _ in nil }
@@ -572,6 +776,7 @@ final class CoordinatorChatModel: ObservableObject {
     ) {
         self.clock = clock
         self.publishInterval = publishInterval
+        syncAllViewSlices(bumpTranscript: false)
     }
 
     deinit {
@@ -1762,6 +1967,7 @@ final class CoordinatorChatModel: ObservableObject {
         self.pendingStopRecovery = nil
         self.rawStreaming = inProgress
         flushStreamingDisplayNow()
+        syncAllViewSlices(bumpTranscript: true)
         bumpScrollVersion()
     }
 
@@ -2088,137 +2294,6 @@ final class CoordinatorChatModel: ObservableObject {
         emptyHistoryPageHops = 0
     }
 
-    private func archiveCurrentLiveGenerationBeforeRollover(into newGeneration: String) {
-        guard let oldGeneration = generation, !oldGeneration.isEmpty, oldGeneration != newGeneration else {
-            return
-        }
-        // Item seqs restart with the generation; a turn cannot span one.
-        optimisticStreamingTurn = nil
-        let oldSessionId = "gen:\(oldGeneration)"
-        let liveToArchive = items.filter { item in
-            if case .usage = item.kind { return false }
-            if case let .message(message) = item.kind, message.hiddenFromChat { return false }
-            return true
-        }
-        if !liveToArchive.isEmpty {
-            if sessionOrderById[oldSessionId] == nil {
-                sessionOrderById[oldSessionId] = nextForwardSessionOrder
-                nextForwardSessionOrder += 1
-            }
-            if sessionDividersById[oldSessionId] == nil {
-                let earliestTs = liveToArchive.map(\.tsMs).min() ?? 0
-                sessionDividersById[oldSessionId] = CoordinatorChatSessionDivider(
-                    sessionId: oldSessionId,
-                    driver: Self.inferredDriver(from: connectionState),
-                    sourceKind: "chat_generation",
-                    startedAtMs: earliestTs,
-                    generationId: oldGeneration
-                )
-                syntheticSessionDividerIds.insert(oldSessionId)
-            }
-            let archived = liveToArchive.map { item in
-                CoordinatorChatHistoricalItem(
-                    itemUid: "\(oldSessionId):\(item.id)",
-                    sessionId: oldSessionId,
-                    // Synthetic rows carry no turn identity; the authoritative
-                    // value arrives from WorkDb and must not be clobbered.
-                    turnUid: "",
-                    compactionBefore: false,
-                    createdAtMs: item.tsMs,
-                    item: item,
-                    itemSeq: item.seq
-                )
-            }
-            // Mark before merging, so the rows archived here do not count as
-            // proof that a later refresh has closed the gap.
-            if activeFilterThreadID != nil {
-                unfilteredHistory.markStale()
-            }
-            unfilteredHistory.items = Self.mergeHistoricalItems(existing: historyItems, incoming: archived)
-            if activeFilterThreadID != nil {
-                let matchingArchived = archived.filter { entry in
-                    let isPermission: Bool
-                    if case .permissionRequest = entry.item.kind {
-                        isPermission = true
-                    } else {
-                        isPermission = false
-                    }
-                    return itemPassesFilter(entry.itemUid, isPermissionRequest: isPermission)
-                }
-                if !matchingArchived.isEmpty {
-                    filteredHistory.items = Self.mergeHistoricalItems(
-                        existing: filteredHistoryItems, incoming: matchingArchived
-                    )
-                }
-            }
-        }
-
-        let newSessionId = "gen:\(newGeneration)"
-        if sessionOrderById[newSessionId] == nil {
-            sessionOrderById[newSessionId] = nextForwardSessionOrder
-            nextForwardSessionOrder += 1
-        }
-        if sessionDividersById[newSessionId] == nil {
-            sessionDividersById[newSessionId] = CoordinatorChatSessionDivider(
-                sessionId: newSessionId,
-                driver: "unknown",
-                sourceKind: "chat_generation",
-                startedAtMs: UInt64(max(0, Date().timeIntervalSince1970 * 1_000)),
-                generationId: newGeneration
-            )
-            syntheticSessionDividerIds.insert(newSessionId)
-        }
-    }
-
-    private func updateSyntheticLiveDividerDriverIfNeeded(forGeneration gen: String, state: CoordinatorChatConnectionState) {
-        guard !gen.isEmpty else { return }
-        let sessionId = "gen:\(gen)"
-        guard syntheticSessionDividerIds.contains(sessionId),
-              var existing = sessionDividersById[sessionId]
-        else { return }
-        let driver = Self.inferredDriver(from: state)
-        if driver != "unknown", existing.driver != driver {
-            existing = CoordinatorChatSessionDivider(
-                sessionId: existing.sessionId,
-                driver: driver,
-                sourceKind: existing.sourceKind,
-                startedAtMs: existing.startedAtMs,
-                endedAtMs: existing.endedAtMs,
-                generationId: existing.generationId,
-                handoffWriteId: existing.handoffWriteId,
-                spawnToken: existing.spawnToken,
-                startReason: existing.startReason
-            )
-            sessionDividersById[sessionId] = existing
-        }
-    }
-
-    private func resolvedLiveSessionDivider(sessionId: String) -> CoordinatorChatSessionDivider {
-        if let existing = sessionDividersById[sessionId] {
-            return existing
-        }
-        return CoordinatorChatSessionDivider(
-            sessionId: sessionId,
-            driver: Self.inferredDriver(from: connectionState),
-            sourceKind: "chat_generation",
-            startedAtMs: items.first?.tsMs ?? 0,
-            generationId: generation
-        )
-    }
-
-    private static func inferredDriver(from state: CoordinatorChatConnectionState) -> String {
-        let candidates = [state.agentName, state.model].compactMap { $0?.lowercased() }
-        for candidate in candidates {
-            if candidate.contains("codex") || candidate.contains("gpt-") || candidate.contains("o3") || candidate.contains("o4") {
-                return "codex"
-            }
-            if candidate.contains("claude") {
-                return "claude"
-            }
-        }
-        return "unknown"
-    }
-
     private func ensureSubscribed() {
         guard isConnected, isAppRegistered, !isSubscribed else { return }
         isSubscribed = true
@@ -2326,13 +2401,15 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func applyItem(_ item: CoordinatorChatItem) {
-        let previousTailID = transcriptTailID
-        let isNew = !items.contains(where: { $0.id == item.id })
+        let knownAgentIds = Set(items.compactMap { $0.agent?.sessionId })
+        let previousTailID = items.last { Self.isTranscriptRoot($0, agentIds: knownAgentIds) }?.id
         var updated = items
+        var existingItem: CoordinatorChatItem?
         var affectsAgents = item.agent != nil || item.owningAgentId != nil
         if let existingIndex = updated.firstIndex(where: { $0.id == item.id }) {
             let existing = updated[existingIndex]
             guard item.updatedSeq >= existing.updatedSeq else { return }
+            existingItem = existing
             affectsAgents = affectsAgents || existing.agent != nil || existing.owningAgentId != nil
             updated[existingIndex] = item
         } else {
@@ -2342,12 +2419,39 @@ final class CoordinatorChatModel: ObservableObject {
                 updated.sort(by: Self.itemOrder)
             }
         }
+        let isNew = existingItem == nil
+        let isChildAgentItemOnly: Bool = {
+            guard item.agent == nil, existingItem?.agent == nil,
+                  let owner = item.owningAgentId, knownAgentIds.contains(owner)
+            else { return false }
+            if let existingOwner = existingItem?.owningAgentId, !knownAgentIds.contains(existingOwner) {
+                return false
+            }
+            return true
+        }()
+        let isInPlaceMountedAgentOnly: Bool = {
+            guard let existingItem,
+                  let oldAgent = existingItem.agent,
+                  let newAgent = item.agent,
+                  liveAgentBoxesByItemId[item.id] != nil
+            else { return false }
+            return oldAgent.sessionId == newAgent.sessionId
+                && oldAgent.status == newAgent.status
+                && oldAgent.launchMode == newAgent.launchMode
+                && oldAgent.parentSessionId == newAgent.parentSessionId
+                && oldAgent.name == newAgent.name
+                && existingItem.owningAgentId == item.owningAgentId
+        }()
         if items != updated {
             // Bulk replacements still synchronize; a single unrelated update
             // cannot change any cached agent or its ownership descendants.
             updatingUnownedItem = !affectsAgents
+            updatingChildAgentItemOnly = isChildAgentItemOnly
+            updatingLiveAgentOnly = isChildAgentItemOnly || isInPlaceMountedAgentOnly
             items = updated
             updatingUnownedItem = false
+            updatingChildAgentItemOnly = false
+            updatingLiveAgentOnly = false
         }
         if item.updatedSeq > lastSeq { lastSeq = item.updatedSeq }
         noteOptimisticFilterTag(for: item)
@@ -2719,206 +2823,5 @@ final class CoordinatorChatModel: ObservableObject {
             trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return trimmed.isEmpty ? "Could not load earlier coordinator messages." : trimmed
-    }
-
-    // MARK: - Cross-Session Timeline Projection
-
-    private func historicalItemsBySession() -> [String: [CoordinatorChatItem]] {
-        if let cachedHistoricalSessionItems { return cachedHistoricalSessionItems }
-        var map: [String: [CoordinatorChatItem]] = [:]
-        for entry in displayedHistoryItems {
-            map[entry.sessionId, default: []].append(entry.item)
-        }
-        cachedHistoricalSessionItems = map
-        return map
-    }
-
-    private func historicalKnownAgents(forSession sessionId: String) -> [String: CoordinatorChatAgentItem] {
-        if let cached = cachedHistoricalKnownAgentsBySession?[sessionId] {
-            return cached
-        }
-        var map: [String: CoordinatorChatAgentItem] = [:]
-        for agent in (historicalItemsBySession()[sessionId] ?? []).compactMap(\.agent) {
-            map[agent.sessionId] = agent
-            if map[agent.name] == nil {
-                map[agent.name] = agent
-            }
-        }
-        if cachedHistoricalKnownAgentsBySession == nil {
-            cachedHistoricalKnownAgentsBySession = [:]
-        }
-        cachedHistoricalKnownAgentsBySession?[sessionId] = map
-        return map
-    }
-
-    private func buildTimelineEntries() -> [CoordinatorChatTimelineEntry] {
-        let liveSessionId = generation.flatMap { $0.isEmpty ? nil : "gen:\($0)" }
-        let liveTranscript = transcriptItems
-        let liveItemIds = Set(items.map(\.id))
-
-        var groupedHistory: [String: [CoordinatorChatHistoricalItem]] = [:]
-        for entry in displayedHistoryItems {
-            if let liveSessionId,
-               entry.sessionId == liveSessionId
-                   || (generation != nil && sessionDividersById[entry.sessionId]?.generationId == generation),
-               hasCompletedInitialFetch || liveItemIds.contains(entry.item.id)
-            {
-                continue
-            }
-            groupedHistory[entry.sessionId, default: []].append(entry)
-        }
-
-        let orderedHistoricalSessionIds = groupedHistory.keys.sorted { lhs, rhs in
-            compareSessions(lhs, rhs, groupedHistory: groupedHistory)
-        }
-
-        var result: [CoordinatorChatTimelineEntry] = []
-        var previousRenderedSessionId: String?
-
-        for sessionId in orderedHistoricalSessionIds {
-            let rawEntries = groupedHistory[sessionId] ?? []
-            let sortedEntries = rawEntries.sorted(by: Self.historicalItemOrder)
-            let rawItems = sortedEntries.map(\.item)
-            let agents = rawItems.compactMap(\.agent)
-            let agentIds = Set(agents.map(\.sessionId))
-            let visibleItems = rawItems.filter { Self.isTranscriptRoot($0, agentIds: agentIds) }
-            let projectedItems = CoordinatorChatTurnSource.transcript(visibleItems, agents: agents)
-            guard !projectedItems.isEmpty else { continue }
-
-            let divider = sessionDividersById[sessionId] ?? CoordinatorChatSessionDivider(
-                sessionId: sessionId,
-                driver: "unknown",
-                sourceKind: "chat_generation",
-                startedAtMs: sortedEntries.first?.createdAtMs ?? 0,
-                generationId: sessionId.hasPrefix("gen:") ? String(sessionId.dropFirst(4)) : nil
-            )
-            let didEmitSessionDivider: Bool
-            if previousRenderedSessionId != nil {
-                result.append(.sessionDivider(divider))
-                didEmitSessionDivider = true
-            } else {
-                didEmitSessionDivider = false
-            }
-
-            var historicalByItemId: [String: CoordinatorChatHistoricalItem] = [:]
-            var compactionTurns = Set<String>()
-            for hist in sortedEntries {
-                historicalByItemId[hist.item.id] = hist
-                if hist.compactionBefore, !hist.turnUid.isEmpty {
-                    compactionTurns.insert(hist.turnUid)
-                }
-            }
-            var emittedCompactionTurns = Set<String>()
-            var isFirstVisibleInSession = true
-            var lastWasCompactionNotice = false
-
-            for item in projectedItems {
-                if isFirstVisibleInSession,
-                   didEmitSessionDivider,
-                   case let .notice(notice) = item.kind,
-                   notice.noticeKind == .sessionStarted
-                {
-                    isFirstVisibleInSession = false
-                    continue
-                }
-                isFirstVisibleInSession = false
-
-                let hist = historicalByItemId[item.id]
-                let entryId = hist?.itemUid ?? "\(sessionId):\(item.id)"
-                let turnUid = hist?.turnUid
-
-                let needsCompactionDivider: Bool
-                if let hist, hist.compactionBefore {
-                    needsCompactionDivider = !lastWasCompactionNotice
-                    emittedCompactionTurns.insert(hist.turnUid)
-                } else if let turnUid, !turnUid.isEmpty, compactionTurns.contains(turnUid), !emittedCompactionTurns.contains(turnUid) {
-                    needsCompactionDivider = !lastWasCompactionNotice
-                    emittedCompactionTurns.insert(turnUid)
-                } else {
-                    needsCompactionDivider = false
-                }
-
-                if needsCompactionDivider {
-                    result.append(.compactionDivider(id: entryId, sessionId: sessionId))
-                }
-
-                result.append(.item(CoordinatorChatTimelineItem(
-                    id: entryId,
-                    sessionId: sessionId,
-                    generationId: divider.generationId,
-                    item: item,
-                    isLive: false
-                )))
-
-                if case let .notice(notice) = item.kind, notice.noticeKind == .compaction {
-                    lastWasCompactionNotice = true
-                } else {
-                    lastWasCompactionNotice = false
-                }
-            }
-            previousRenderedSessionId = sessionId
-        }
-
-        if let liveSessionId {
-            let hasLiveContent: Bool
-            if activeFilterThreadID != nil {
-                hasLiveContent = liveTranscript.contains { item in
-                    let isPermission: Bool
-                    if case .permissionRequest = item.kind {
-                        isPermission = true
-                    } else {
-                        isPermission = false
-                    }
-                    return itemPassesFilter("\(liveSessionId):\(item.id)", isPermissionRequest: isPermission)
-                } || visibleStreamingDisplay != nil || !visibleOutgoing.isEmpty
-            } else {
-                hasLiveContent = !liveTranscript.isEmpty || streamingDisplay != nil || !outgoing.isEmpty || isBackendActive
-            }
-            let shouldShowLiveDivider = previousRenderedSessionId != nil
-                && previousRenderedSessionId != liveSessionId
-                && hasLiveContent
-
-            var didEmitLiveDivider = false
-            if shouldShowLiveDivider {
-                result.append(.sessionDivider(resolvedLiveSessionDivider(sessionId: liveSessionId)))
-                didEmitLiveDivider = true
-            }
-
-            var isFirstLiveItem = true
-            for item in liveTranscript {
-                let entryId = "\(liveSessionId):\(item.id)"
-                if !itemPassesFilter(entryId) { continue }
-                if isFirstLiveItem,
-                   didEmitLiveDivider,
-                   case let .notice(notice) = item.kind,
-                   notice.noticeKind == .sessionStarted
-                {
-                    isFirstLiveItem = false
-                    continue
-                }
-                isFirstLiveItem = false
-
-                result.append(.item(CoordinatorChatTimelineItem(
-                    id: entryId,
-                    sessionId: liveSessionId,
-                    generationId: generation,
-                    item: item,
-                    isLive: true
-                )))
-            }
-        } else if !liveTranscript.isEmpty {
-            for item in liveTranscript {
-                if !itemPassesFilter(item.id) { continue }
-                result.append(.item(CoordinatorChatTimelineItem(
-                    id: item.id,
-                    sessionId: "",
-                    generationId: nil,
-                    item: item,
-                    isLive: true
-                )))
-            }
-        }
-
-        return result
     }
 }

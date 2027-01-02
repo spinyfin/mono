@@ -164,10 +164,11 @@ struct CoordinatorChatStatusSummary: Equatable, Sendable {
 /// One line under the conversation: what the coordinator is doing, how many
 /// messages are queued, context usage, and the Stop control.
 struct CoordinatorChatStatusRow: View {
-    @ObservedObject var model: CoordinatorChatModel
+    let model: CoordinatorChatModel
 
     var body: some View {
-        let summary = model.statusSummary
+        let status = model.viewSlices.status
+        let summary = status.summary
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 activityIndicator(summary.activity)
@@ -217,7 +218,7 @@ struct CoordinatorChatStatusRow: View {
             // state updates never resize the scroll viewport above.
             .frame(minHeight: 22)
 
-            if let retry = model.apiRetryStatus {
+            if let retry = status.apiRetry {
                 Label(retry.title, systemImage: "arrow.clockwise")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -226,7 +227,7 @@ struct CoordinatorChatStatusRow: View {
                     .accessibilityIdentifier("coordinator-chat-api-retry")
             }
 
-            if let stopError = model.stopErrorMessage {
+            if let stopError = status.stopErrorMessage {
                 Label(stopError, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(.orange)

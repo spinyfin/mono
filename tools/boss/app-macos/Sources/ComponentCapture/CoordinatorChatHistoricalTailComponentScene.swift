@@ -52,10 +52,11 @@ enum CoordinatorChatHistoricalTailComponentScene {
                 isSwitchingToTerminal: false, isConnected: true
             ) : nil
         )
+        let liveTailBox = tail.isEmpty ? nil : CoordinatorChatLiveTailBox(state: tail)
         return CoordinatorChatLazySegmentView(
             segmentID: "historical-tail", anchorAtEnd: anchorAtEnd, rowSpacing: 8,
             rows: rows(count: count ?? (state == "single" ? 1 : 20)),
-            liveTail: tail.isEmpty ? nil : tail, actions: actions
+            liveTailBox: liveTailBox, actions: actions
         )
         .padding(12)
         .coordinateSpace(.named(CoordinatorChatRowFrameProbe.coordinateSpace))

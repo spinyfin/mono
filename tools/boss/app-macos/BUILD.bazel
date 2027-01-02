@@ -1375,7 +1375,10 @@ swift_library(
         "Tests/EngineIntegration/AppIdleTests.swift",
     ],
     module_name = "AppIdleTests",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":thrown_error_reporting",
+    ],
 )
 
 # Keep deliberate main-thread blocking separate from the latency budgets.

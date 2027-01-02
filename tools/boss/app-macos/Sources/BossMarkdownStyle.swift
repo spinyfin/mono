@@ -59,6 +59,22 @@ private struct CodeBlockCopyPasteboardKey: EnvironmentKey {
     static let defaultValue: CoordinatorChatCopyPasteboardBox? = nil
 }
 
+/// False for mounted transcript rows that are well outside the scroll viewport
+/// so off-screen tables and code blocks keep their exact measured layout height
+/// without instantiating dozens of nested AppKit `NSScrollView` / `NSHostingView`
+/// / `NSButton` hosts.
+private struct BossMarkdownViewportActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+/// True for top-level coordinator prose/tables/code blocks whose horizontal
+/// container width matches the transcript column (`documentWidth - 24`),
+/// allowing `AvailableWidthReader` to seed its initial pass without a second
+/// full table/code measurement pass. Cleared inside indented containers.
+private struct BossMarkdownUsesCoordinatorColumnWidthKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var markdownCompactHeadings: Bool {
         get { self[MarkdownCompactHeadingsKey.self] }
@@ -93,6 +109,16 @@ extension EnvironmentValues {
     var codeBlockCopyPasteboardBox: CoordinatorChatCopyPasteboardBox? {
         get { self[CodeBlockCopyPasteboardKey.self] }
         set { self[CodeBlockCopyPasteboardKey.self] = newValue }
+    }
+
+    var bossMarkdownViewportActive: Bool {
+        get { self[BossMarkdownViewportActiveKey.self] }
+        set { self[BossMarkdownViewportActiveKey.self] = newValue }
+    }
+
+    var bossMarkdownUsesCoordinatorColumnWidth: Bool {
+        get { self[BossMarkdownUsesCoordinatorColumnWidthKey.self] }
+        set { self[BossMarkdownUsesCoordinatorColumnWidthKey.self] = newValue }
     }
 }
 
@@ -384,7 +410,6 @@ struct BossHeadingStyle: StructuredText.HeadingStyle {
         } else {
             headingLabel(configuration: configuration, level: level)
                 .textual.blockSpacing(MarkdownEditorialMetrics.compactHeadingSpacing)
-                .proseMeasureClamped()
         }
     }
 
@@ -468,7 +493,6 @@ struct BossParagraphStyle: StructuredText.ParagraphStyle {
                 .textual.lineSpacing(.fontScaled(MarkdownEditorialMetrics.bodyLeading(editorial: false)))
                 .modifier(MarkdownTaskDoneStyle())
                 .textual.blockSpacing(.init(top: 0, bottom: 16))
-                .proseMeasureClamped()
         }
     }
 }
@@ -524,7 +548,6 @@ struct BossListItemStyle: StructuredText.ListItemStyle {
                 .proseMeasureClamped()
         } else {
             listRow(configuration: configuration)
-                .proseMeasureClamped()
         }
     }
 
@@ -549,8 +572,10 @@ struct BossListItemStyle: StructuredText.ListItemStyle {
                     .textual.padding(.trailing, .fontScaled(0.5))
                 configuration.block(droppingFirst: task.dropCount)
                     .environment(\.markdownTaskDone, task.checked)
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             } else {
                 configuration.block
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             }
         }
     }
@@ -590,7 +615,6 @@ struct BossThematicBreakStyle: StructuredText.ThematicBreakStyle {
                 .textual.frame(height: .fontScaled(0.25))
                 .overlay(Self.compactBorder)
                 .textual.blockSpacing(.init(top: 24, bottom: 24))
-                .proseMeasureClamped()
         }
     }
 }
@@ -681,9 +705,9 @@ private struct BossCompactCodeBlockView: View {
     }
 
     var body: some View {
+        let gutter = showsCopyButton ? Self.copyButtonGutter : 0
         ZStack(alignment: .topTrailing) {
             AvailableWidthReader { availableWidth in
-                let gutter = showsCopyButton ? Self.copyButtonGutter : 0
                 let hasHorizontalOverflow = availableWidth.map { contentWidth - gutter > $0 + 1 } ?? false
                 Overflow { state in
                     let viewportWidth = state.containerWidth ?? availableWidth
@@ -729,7 +753,6 @@ private struct BossCompactCodeBlockView: View {
             copied = false
         }
         .textual.blockSpacing(.init(top: 0, bottom: 16))
-        .proseMeasureClamped()
     }
 
     private func performCopy() {
@@ -879,8 +902,8 @@ struct BossBlockQuoteStyle: StructuredText.BlockQuoteStyle {
                 configuration.label
                     .foregroundStyle(.secondary)
                     .textual.padding(.horizontal, .fontScaled(1))
+                    .environment(\.bossMarkdownUsesCoordinatorColumnWidth, false)
             }
-            .proseMeasureClamped()
         }
     }
 }
@@ -890,6 +913,27 @@ extension StructuredText.BlockQuoteStyle where Self == BossBlockQuoteStyle {
 }
 
 // MARK: - Table
+
+private struct BossTableContainer<TableContent: View>: View {
+    let editorial: Bool
+    @ViewBuilder let tableContent: () -> TableContent
+
+    var body: some View {
+        AvailableWidthReader { availableWidth in
+            Overflow { state in
+                // `Overflow`'s own container width is authoritative when the
+                // scroll view has reported geometry; `availableWidth` covers
+                // the first layout pass and offscreen hosts, where
+                // `.onScrollGeometryChange` never fires.
+                let viewportWidth = state.containerWidth ?? availableWidth
+                ProposeWidthLayout(width: viewportWidth) {
+                    tableContent()
+                }
+                .frame(minWidth: viewportWidth, alignment: .center)
+            }
+        }
+    }
+}
 
 struct BossTableStyle: StructuredText.TableStyle {
     private static let borderWidth: CGFloat = 0.5
@@ -931,49 +975,39 @@ struct BossTableStyle: StructuredText.TableStyle {
         // resolved width, then the finished, chromed table is centered — so
         // a table narrower than the column sits on the same centered axis as
         // the surrounding prose.
-        AvailableWidthReader { availableWidth in
-            Overflow { state in
-                // `Overflow`'s own container width is authoritative when the
-                // scroll view has reported geometry; `availableWidth` covers
-                // the first layout pass and offscreen hosts, where
-                // `.onScrollGeometryChange` never fires.
-                let viewportWidth = state.containerWidth ?? availableWidth
-                ProposeWidthLayout(width: viewportWidth) {
-                    configuration.label
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textual.tableBackground { layout in
-                            Canvas { context, _ in
-                                guard !editorial else { return }
-                                for bounds in layout.stripedBodyRowBounds() {
-                                    context.fill(Path(bounds.integral), with: .style(Self.compactStripeColor))
-                                }
-                            }
+        BossTableContainer(editorial: editorial) {
+            configuration.label
+                .fixedSize(horizontal: false, vertical: true)
+                .textual.tableBackground { layout in
+                    Canvas { context, _ in
+                        guard !editorial else { return }
+                        for bounds in layout.stripedBodyRowBounds() {
+                            context.fill(Path(bounds.integral), with: .style(Self.compactStripeColor))
                         }
-                        .textual.tableOverlay { layout in
-                            Canvas { context, _ in
-                                if editorial {
-                                    drawEditorialRules(in: layout, context: &context)
-                                } else {
-                                    for divider in layout.dividers() {
-                                        context.fill(
-                                            Path(divider),
-                                            with: .style(Color(nsColor: .separatorColor).opacity(0.4))
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        .padding(editorial ? 1 : Self.borderWidth)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: editorial ? 2 : Self.compactCornerRadius)
-                                .stroke(
-                                    editorial ? BossMarkdownPalette.hairline : DynamicColor(Color(nsColor: .separatorColor)),
-                                    lineWidth: editorial ? 1 : Self.borderWidth
-                                )
-                        )
+                    }
                 }
-                .frame(minWidth: viewportWidth, alignment: .center)
-            }
+                .textual.tableOverlay { layout in
+                    Canvas { context, _ in
+                        if editorial {
+                            drawEditorialRules(in: layout, context: &context)
+                        } else {
+                            for divider in layout.dividers() {
+                                context.fill(
+                                    Path(divider),
+                                    with: .style(Color(nsColor: .separatorColor).opacity(0.4))
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(editorial ? 1 : Self.borderWidth)
+                .overlay(
+                    RoundedRectangle(cornerRadius: editorial ? 2 : Self.compactCornerRadius)
+                        .stroke(
+                            editorial ? BossMarkdownPalette.hairline : DynamicColor(Color(nsColor: .separatorColor)),
+                            lineWidth: editorial ? 1 : Self.borderWidth
+                        )
+                )
         }
         .textual.tableCellSpacing(
             horizontal: Self.borderWidth,
@@ -1051,19 +1085,36 @@ extension StructuredText.TableCellStyle where Self == BossTableCellStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
 }
 
+private final class AvailableWidthSeedTracker {
+    var lastRenderedWidth: CGFloat?
+}
+
 /// Measures the parent's proposal before entering the horizontal scroll view.
 /// Both flexible bounds are explicit so an intrinsically wide table cannot
 /// enlarge the measured viewport and feed that width back into table layout.
 private struct AvailableWidthReader<Content: View>: View {
+    @Environment(\.bossMarkdownUsesCoordinatorColumnWidth) private var usesCoordinatorColumnWidth
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
     @State private var availableWidth: CGFloat?
+    @State private var seedTracker = AvailableWidthSeedTracker()
     @ViewBuilder let content: (CGFloat?) -> Content
 
     var body: some View {
-        content(availableWidth)
+        let seededWidth = usesCoordinatorColumnWidth ? tailFollowControl?.coordinatorColumnWidth : nil
+        let effectiveWidth = availableWidth ?? seededWidth
+        let _ = (seedTracker.lastRenderedWidth = effectiveWidth)
+        content(effectiveWidth)
             .frame(minWidth: 0, maxWidth: .infinity)
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
-                guard width > 0, availableWidth != width else { return }
-                availableWidth = width
+                guard width > 0 else { return }
+                if let current = availableWidth {
+                    guard abs(current - width) > 0.01 else { return }
+                    availableWidth = width
+                } else if let rendered = seedTracker.lastRenderedWidth, abs(rendered - width) <= 0.01 {
+                    return
+                } else {
+                    availableWidth = width
+                }
             }
     }
 }
@@ -1133,35 +1184,47 @@ private struct EditorialInlineCodeBoxDecoration: ViewModifier {
 }
 
 extension InlineStyle {
+    private static let cachedEditorial = InlineStyle()
+        .code(
+            .font(.system(.callout, design: .monospaced)),
+            .foregroundColor(BossMarkdownPalette.ink),
+            .backgroundColor(BossMarkdownPalette.inlineCodeFill),
+            EditorialInlineCodeBoxProperty()
+        )
+        .strong(.fontWeight(.semibold))
+        .link(
+            .foregroundColor(BossMarkdownPalette.accent),
+            .underlineStyle(.single)
+        )
+
+    private static let cachedCompact = InlineStyle()
+        .code(
+            .font(.system(.callout, design: .monospaced)),
+            .backgroundColor(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+        )
+        .strong(.fontWeight(.semibold))
+        .link(.foregroundColor(.accentColor))
+
     static func boss(editorial: Bool) -> InlineStyle {
-        if editorial {
-            InlineStyle()
-                .code(
-                    .font(.system(.callout, design: .monospaced)),
-                    .foregroundColor(BossMarkdownPalette.ink),
-                    .backgroundColor(BossMarkdownPalette.inlineCodeFill),
-                    EditorialInlineCodeBoxProperty()
-                )
-                .strong(.fontWeight(.semibold))
-                .link(
-                    .foregroundColor(BossMarkdownPalette.accent),
-                    .underlineStyle(.single)
-                )
-        } else {
-            InlineStyle()
-                .code(
-                    .font(.system(.callout, design: .monospaced)),
-                    .backgroundColor(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
-                )
-                .strong(.fontWeight(.semibold))
-                .link(.foregroundColor(.accentColor))
-        }
+        editorial ? cachedEditorial : cachedCompact
     }
 }
 
 // MARK: - Bundle style
 
 struct BossStructuredTextStyle: StructuredText.Style {
+    @MainActor private static let cachedCompact = BossStructuredTextStyle(editorial: false, compactHeadings: false)
+    @MainActor private static let cachedEditorial = BossStructuredTextStyle(editorial: true, compactHeadings: false)
+    @MainActor private static let cachedEditorialCompactHeadings = BossStructuredTextStyle(editorial: true, compactHeadings: true)
+
+    @MainActor
+    static func cached(editorial: Bool, compactHeadings: Bool) -> Self {
+        if editorial {
+            return compactHeadings ? cachedEditorialCompactHeadings : cachedEditorial
+        }
+        return cachedCompact
+    }
+
     let inlineStyle: InlineStyle
     let headingStyle: BossHeadingStyle
     let paragraphStyle: BossParagraphStyle
@@ -1191,23 +1254,46 @@ struct BossStructuredTextStyle: StructuredText.Style {
 
 // MARK: - Entry point
 
+private struct AppliedBossMarkdownTheme: Equatable {
+    let editorial: Bool
+    let compactHeadings: Bool
+}
+
+private struct AppliedBossMarkdownThemeKey: EnvironmentKey {
+    static let defaultValue: AppliedBossMarkdownTheme? = nil
+}
+
+private extension EnvironmentValues {
+    var appliedBossMarkdownTheme: AppliedBossMarkdownTheme? {
+        get { self[AppliedBossMarkdownThemeKey.self] }
+        set { self[AppliedBossMarkdownThemeKey.self] = newValue }
+    }
+}
+
 private struct BossMarkdownTheme<Content: View>: View {
     @Environment(\.markdownEditorialStyle) private var isEditorial
     @Environment(\.markdownCompactHeadings) private var compactHeadings
+    @Environment(\.appliedBossMarkdownTheme) private var appliedTheme
     let content: Content
 
     var body: some View {
-        let styled = content
-            .textual.structuredTextStyle(BossStructuredTextStyle(editorial: isEditorial, compactHeadings: compactHeadings))
-            .textual.highlighterTheme(isEditorial ? BossMarkdownHighlighterTheme.editorial : .default)
-            // The gap between items is derived from the same leading the
-            // paragraph style uses, so it is never tighter than the lines
-            // inside one bullet.
-            .textual.listItemSpacing(MarkdownEditorialMetrics.rootListItemSpacing(editorial: isEditorial))
-        if isEditorial {
-            styled.modifier(EditorialInlineCodeBoxDecoration())
+        let target = AppliedBossMarkdownTheme(editorial: isEditorial, compactHeadings: compactHeadings)
+        if appliedTheme == target {
+            content
         } else {
-            styled
+            let styled = content
+                .textual.structuredTextStyle(BossStructuredTextStyle.cached(editorial: isEditorial, compactHeadings: compactHeadings))
+                .textual.highlighterTheme(isEditorial ? BossMarkdownHighlighterTheme.editorial : .default)
+                // The gap between items is derived from the same leading the
+                // paragraph style uses, so it is never tighter than the lines
+                // inside one bullet.
+                .textual.listItemSpacing(MarkdownEditorialMetrics.rootListItemSpacing(editorial: isEditorial))
+                .environment(\.appliedBossMarkdownTheme, target)
+            if isEditorial {
+                styled.modifier(EditorialInlineCodeBoxDecoration())
+            } else {
+                styled
+            }
         }
     }
 }

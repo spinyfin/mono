@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// `CoordinatorChatModel`, not in view state, so it survives the panel being
 /// collapsed (the panel is unmounted then) and the app reconnecting.
 struct CoordinatorChatComposer: View {
-    @ObservedObject var model: CoordinatorChatModel
+    let model: CoordinatorChatModel
     @ObservedObject private var draft: CoordinatorChatDraft
 
     init(model: CoordinatorChatModel) {
@@ -20,7 +20,17 @@ struct CoordinatorChatComposer: View {
 
     private static let placeholder = "Message the coordinator…"
 
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { model.draft },
+            set: { model.draft = $0 }
+        )
+    }
+
     var body: some View {
+        let composerState = model.viewSlices.composer
+        let _ = draft.externalRevision
+        let _ = draft.layoutRevision
         VStack(alignment: .leading, spacing: 0) {
             Divider()
             CoordinatorChatAttachmentChipStrip(attachments: draft.attachments) { id in
@@ -28,7 +38,7 @@ struct CoordinatorChatComposer: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, draft.attachments.isEmpty ? 0 : 8)
-            if let message = model.draftAttachmentLimitMessage ?? model.draftAttachmentOversizeMessage {
+            if let message = composerState.attachmentIssueMessage {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -37,19 +47,18 @@ struct CoordinatorChatComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 CoordinatorChatComposerField(
-                    text: $model.draft,
-                    showsPlaceholder: draft.text.isEmpty,
+                    text: draftBinding,
+                    showsPlaceholder: draft.isEmpty,
                     placeholder: Self.placeholder,
                     onSend: { model.submitDraft() },
                     onStop: { model.requestStop() },
-                    onImages: { model.addDraftAttachments(from: $0) }
+                    onImages: { model.addDraftAttachments(from: $0) },
+                    onEditorTextChange: { next, heightChanged in
+                        model.updateDraftFromEditor(next, heightChanged: heightChanged)
+                    }
                 )
 
-                CoordinatorChatSendButton(iconSize: 24, isEnabled: model.canSubmitDraft) {
-                    model.submitDraft()
-                }
-                .help(sendHelp)
-                .accessibilityIdentifier("coordinator-chat-send")
+                CoordinatorChatComposerSendControl(model: model, draft: draft)
             }
             .padding(10)
         }
@@ -62,12 +71,25 @@ struct CoordinatorChatComposer: View {
             return remaining > 0
         }
     }
+}
 
-    private var sendHelp: String {
-        if let reason = model.sendUnavailableReason {
-            return reason
+private struct CoordinatorChatComposerSendControl: View {
+    let model: CoordinatorChatModel
+    @ObservedObject var draft: CoordinatorChatDraft
+
+    var body: some View {
+        let composer = model.viewSlices.composer
+        let sendHelp = composer.sendUnavailableReason ?? "Send (Return). Shift-Return inserts a newline."
+        let isEnabled = composer.canSend
+            && !composer.hasPreparingMessage
+            && composer.attachmentIssueMessage == nil
+            && !composer.hasConversionFailedAttachment
+            && (draft.hasNonBlankText || !draft.attachments.isEmpty)
+        CoordinatorChatSendButton(iconSize: 24, isEnabled: isEnabled) {
+            model.submitDraft()
         }
-        return "Send (Return). Shift-Return inserts a newline."
+        .help(sendHelp)
+        .accessibilityIdentifier("coordinator-chat-send")
     }
 }
 
@@ -89,6 +111,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     let onStop: () -> Bool
     /// Paste or drop of images; the text view still pastes any accompanying text.
     var onImages: (NSPasteboard) -> Void = { _ in }
+    var onEditorTextChange: ((String, Bool) -> Void)? = nil
     var accessibilityIdentifier = "coordinator-chat-composer"
     var accessibilityLabel = "Message the coordinator"
 
@@ -143,6 +166,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
         if textView.string != text, !context.coordinator.isEditing {
             textView.string = text
             textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            context.coordinator.lastMeasuredHeight = nil
             scrollView.invalidateIntrinsicContentSize()
         }
     }
@@ -150,13 +174,19 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {
         AppIdleMeasurement.active?.work["composer_measure", default: 0] += 1
         let width = max(proposal.width ?? 280, 40)
-        return context.coordinator.measurement.size(for: text, width: width)
+        context.coordinator.lastProposedWidth = width
+        let currentText = (scrollView.documentView as? NSTextView)?.string ?? text
+        let measured = context.coordinator.measurement.size(for: currentText, width: width)
+        context.coordinator.lastMeasuredHeight = measured.height
+        return measured
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CoordinatorChatComposerTextView
         let measurement = CoordinatorChatComposerMeasurement()
+        var lastProposedWidth: CGFloat?
+        var lastMeasuredHeight: CGFloat?
         /// True while a text-view edit is being copied to the binding, so the
         /// resulting update does not write the same string back.
         var isEditing = false
@@ -167,9 +197,20 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
+            let nextText = textView.string
+            let width = max(lastProposedWidth ?? textView.enclosingScrollView?.bounds.width ?? 280, 40)
+            let nextSize = measurement.size(for: nextText, width: width)
+            let heightChanged = lastMeasuredHeight.map { abs(nextSize.height - $0) >= 0.5 } ?? true
+            lastMeasuredHeight = nextSize.height
             isEditing = true
-            parent.text = textView.string
-            textView.enclosingScrollView?.invalidateIntrinsicContentSize()
+            if let onEditorTextChange = parent.onEditorTextChange {
+                onEditorTextChange(nextText, heightChanged)
+            } else {
+                parent.text = nextText
+            }
+            if heightChanged {
+                textView.enclosingScrollView?.invalidateIntrinsicContentSize()
+            }
             isEditing = false
         }
 

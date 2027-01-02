@@ -62,7 +62,7 @@ struct CoordinatorChatRowFrameProbe: ViewModifier {
 
     func body(content: Content) -> some View {
         let tracksSegment = !tracksScrollAnchor && id.hasPrefix("lazy-")
-        if renderProbe != nil || ((tracksScrollAnchor || tracksSegment) && tailFollowControl != nil) {
+        if renderProbe != nil {
             content
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named(Self.coordinateSpace))
@@ -75,10 +75,15 @@ struct CoordinatorChatRowFrameProbe: ViewModifier {
                     }
                 }
                 .background {
-                    if tracksScrollAnchor {
-                        CoordinatorChatNativeRowProbe(id: id, probe: renderProbe, tailControl: tailFollowControl)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
+                    if tracksScrollAnchor || tracksSegment {
+                        CoordinatorChatNativeRowProbe(
+                            id: id,
+                            isSegment: tracksSegment,
+                            probe: renderProbe,
+                            tailControl: tailFollowControl
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     }
                 }
                 .onDisappear {
@@ -88,6 +93,18 @@ struct CoordinatorChatRowFrameProbe: ViewModifier {
                     } else if tracksSegment {
                         tailFollowControl?.noteSegmentFrame(id, frame: nil)
                     }
+                }
+        } else if (tracksScrollAnchor || tracksSegment) && tailFollowControl != nil {
+            content
+                .background {
+                    CoordinatorChatNativeRowProbe(
+                        id: id,
+                        isSegment: tracksSegment,
+                        probe: nil,
+                        tailControl: tailFollowControl
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
         } else {
             content

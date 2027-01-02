@@ -3,6 +3,104 @@ import os
 import SwiftUI
 import UpdateCore
 
+/// Offscreen test window that never orders onto the desktop while supporting
+/// real AppKit key/main/application activation transitions for `NSHostingView`.
+final class IdleTestWindow: NSWindow {
+    private(set) var simulatedActive = false
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        guard place == .out else { return }
+        super.order(place, relativeTo: otherWin)
+    }
+
+    override func orderFront(_ sender: Any?) {}
+    override func orderFrontRegardless() {}
+    override func makeKeyAndOrderFront(_ sender: Any?) {}
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+    override var isKeyWindow: Bool { simulatedActive }
+    override var isMainWindow: Bool { simulatedActive }
+
+    func setWindowActive(_ active: Bool, preservingFirstResponder responder: NSResponder? = nil) {
+        guard simulatedActive != active else {
+            if active, let responder, firstResponder !== responder {
+                _ = makeFirstResponder(responder)
+            }
+            return
+        }
+        let sawKeyNotification = OSAllocatedUnfairLock(initialState: false)
+        let sawMainNotification = OSAllocatedUnfairLock(initialState: false)
+        let keyName = active ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification
+        let mainName = active ? NSWindow.didBecomeMainNotification : NSWindow.didResignMainNotification
+        let keyToken = NotificationCenter.default.addObserver(forName: keyName, object: self, queue: nil) { _ in
+            sawKeyNotification.withLock { $0 = true }
+        }
+        let mainToken = NotificationCenter.default.addObserver(forName: mainName, object: self, queue: nil) { _ in
+            sawMainNotification.withLock { $0 = true }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(keyToken)
+            NotificationCenter.default.removeObserver(mainToken)
+        }
+
+        if active {
+            NotificationCenter.default.post(name: NSApplication.willBecomeActiveNotification, object: NSApp)
+            simulatedActive = true
+            becomeMain()
+            if !sawMainNotification.withLock({ $0 }) {
+                NotificationCenter.default.post(name: mainName, object: self)
+            }
+            becomeKey()
+            if !sawKeyNotification.withLock({ $0 }) {
+                NotificationCenter.default.post(name: keyName, object: self)
+            }
+            if let responder, firstResponder !== responder {
+                _ = makeFirstResponder(responder)
+            }
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        } else {
+            NotificationCenter.default.post(name: NSApplication.willResignActiveNotification, object: NSApp)
+            simulatedActive = false
+            resignKey()
+            if !sawKeyNotification.withLock({ $0 }) {
+                NotificationCenter.default.post(name: keyName, object: self)
+            }
+            resignMain()
+            if !sawMainNotification.withLock({ $0 }) {
+                NotificationCenter.default.post(name: mainName, object: self)
+            }
+            NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        }
+    }
+}
+
+struct AppIdleChatEventSample: Sendable {
+    let name: String
+    let result: [String: Double]
+
+    var chatLayouts: Double { result["chat_layout_count", default: 0] }
+    var chatLayoutMaxMs: Double { result["chat_layout_max_ms", default: 0] }
+    var chatLayoutMaxCpuMs: Double { result["chat_layout_max_cpu_ms", default: 0] }
+    var windowLayouts: Double { result["window_layout", default: 0] }
+    var scrollInLayout: Double { result["chat_scroll_in_layout", default: 0] }
+    var cpuMs: Double { (result["main_cpu_percent"] ?? 0) * (result["seconds"] ?? 0) * 10 }
+
+    var line: String {
+        func f(_ value: Double) -> String { String(format: "%.2f", value) }
+        return [
+            "APPIDLE_CHAT_EVENT",
+            "event=\(name)",
+            "chat_layouts=\(Int(chatLayouts))",
+            "chat_layout_max_ms=\(f(chatLayoutMaxMs))",
+            "chat_layout_max_cpu_ms=\(f(chatLayoutMaxCpuMs))",
+            "chat_scroll_in_layout=\(Int(scrollInLayout))",
+            "window_layouts=\(Int(windowLayouts))",
+            "main_cpu_ms=\(f(cpuMs))",
+        ].joined(separator: " ")
+    }
+}
+
 /// The same full window and replay are used by Instruments and the CI guard.
 /// No engine is launched, and outbound requests never leave this fixture.
 @MainActor
@@ -13,11 +111,13 @@ final class BossIdleScenario {
 
     let model: ChatViewModel
     let window: NSWindow
+    private let idleWindow: IdleTestWindow
     private let defaultsName = "BossIdle.\(UUID().uuidString)"
     private let workers: [WorkerLiveState]
     private let tasks: [WorkTask]
     private let doingSections: [String: DoingSection]
     private var publishedWorkers: [WorkerLiveState] = []
+    private var nextChatSeq: UInt64 = 5_000
 
     init(compositor: Bool = false, hostWindow: Bool = true) {
         let defaults = UserDefaults(suiteName: defaultsName)!
@@ -72,17 +172,16 @@ final class BossIdleScenario {
         model.applyEventForTest(.workerLiveStatesList(states: workers, doingSections: doingSections))
         if compositor { CompositorFixtureData.seed(model) }
         model.coordinatorChat.appSessionRegistered()
-        model.coordinatorChat.loadFixture(items: CoordinatorChatPerformanceFixture.model(historyItems: 500).items)
+        let chatItems = Self.makeLongChatTranscript()
+        nextChatSeq = (chatItems.map(\.updatedSeq).max() ?? 1_000) + 100
+        model.coordinatorChat.loadFixture(items: chatItems)
         model.isBossPanelCollapsed = false
         model.bossPanelWidth = 420
         let rect = NSRect(x: 0, y: 0, width: 1500, height: 900)
-        if compositor {
-            window = CompositorTestWindow(contentRect: rect,
-                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        } else {
-            window = NSWindow(contentRect: rect,
-                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        }
+        let testWindow = IdleTestWindow(contentRect: rect,
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        idleWindow = testWindow
+        window = testWindow
         window.isReleasedWhenClosed = false
         if hostWindow {
             window.contentView = AppIdleHostingView(rootView: ContentView(model: model)
@@ -120,17 +219,100 @@ final class BossIdleScenario {
         let state = signposter.beginInterval("surface", "\(surface.rawValue, privacy: .public) changing=\(String(describing: changing), privacy: .public)")
         producer?.start()
         try await Task.sleep(for: .seconds(seconds))
-        let sent = await producer?.stop() ?? 0
+        let sent = await producer?.stop() ?? (batches: 0, events: 0)
         // Drain outstanding events before recording counters; do not force a
         // layout pass or insert per-frame work while measuring natural idleness.
         try await waitForReplay {
-            UIUpdateCounters.shared.currentCounts().engineEventsMainActor - deliveredBefore == sent * 3
+            UIUpdateCounters.shared.currentCounts().engineEventsMainActor - deliveredBefore == UInt64(sent.events)
         }
         var result = try probe.finish()
-        result["offered_batches"] = Double(sent)
+        result["offered_batches"] = Double(sent.batches)
         result["local_workers"] = Double(model.liveWorkerStates.byRunID.values.filter(\.isLocalMember).count)
         signposter.endInterval("surface", state)
         return result
+    }
+
+    /// Measures per-event chat layout passes and longest single `layout()` for
+    /// real changing chat events and window deactivation/activation transitions.
+    func measureChatLayoutEvents() async throws -> [AppIdleChatEventSample] {
+        guard let host = window.contentView,
+              let input = CoordinatorChatPerformanceFixture.textView(in: host), input.isEditable,
+              model.isConnected, model.coordinatorChat.isConnected else {
+            throw NSError(domain: "IdleReplayMissingComposer", code: 1)
+        }
+        seedActiveBackgroundAgentsIfNeeded()
+        idleWindow.setWindowActive(true, preservingFirstResponder: input)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(400))
+
+        let streamID = "single-event-stream"
+        let streamIntro = "## Live Layout Diagnostics\n\nInspecting mounted transcript segments while background agents report progress.\n\n"
+        model.engine.emitForTesting(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+            generation: "fixture-gen-1",
+            update: .delta(CoordinatorChatMessageDelta(
+                itemId: streamID, seq: allocateChatSeq(), offset: 0, text: streamIntro
+            ))
+        )))
+        try await Task.sleep(for: .milliseconds(350))
+
+        let streamDeltaChunk = Self.markdownTableSection(tag: "delta") + "\n" + Self.fencedCodeSection(tag: "delta")
+        let progressEvents = makeBackgroundAgentProgressEvents(step: 900)
+        let newLargeItem = CoordinatorChatItem(
+            id: "single-event-large-reply",
+            seq: allocateChatSeq(),
+            updatedSeq: allocateChatSeq(),
+            tsMs: Self.baseTimestampMs + 90_000,
+            kind: .message(CoordinatorChatMessageItem(
+                role: .coordinator,
+                text: Self.largeMarkdownMessage(index: 900),
+                clientMessageId: nil,
+                messageId: nil,
+                sender: nil
+            ))
+        )
+
+        let steps: [(String, @MainActor () -> Void)] = [
+            ("stream_delta", {
+                self.model.engine.emitForTesting(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .delta(CoordinatorChatMessageDelta(
+                        itemId: streamID,
+                        seq: self.allocateChatSeq(),
+                        offset: streamIntro.utf8.count,
+                        text: streamDeltaChunk
+                    ))
+                )))
+            }),
+            ("agent_progress", {
+                for event in progressEvents {
+                    self.model.engine.emitForTesting(event)
+                }
+            }),
+            ("new_large_item", {
+                self.model.engine.emitForTesting(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .item(newLargeItem)
+                )))
+            }),
+            ("window_deactivate", {
+                self.idleWindow.setWindowActive(false)
+            }),
+            ("window_activate", {
+                self.idleWindow.setWindowActive(true, preservingFirstResponder: input)
+            }),
+        ]
+
+        var samples: [AppIdleChatEventSample] = []
+        for (name, action) in steps {
+            let probe = try AppIdleMeasurement()
+            action()
+            try await Task.sleep(for: .milliseconds(400))
+            let sample = AppIdleChatEventSample(name: name, result: try probe.finish())
+            print(sample.line)
+            fflush(stdout)
+            samples.append(sample)
+        }
+        return samples
     }
 
     /// `forceQueued` is the reproduction case for a key that arrives together
@@ -143,8 +325,13 @@ final class BossIdleScenario {
               model.isConnected, model.coordinatorChat.isConnected else {
             throw NSError(domain: "IdleReplayMissingComposer", code: 1)
         }
+        seedActiveBackgroundAgentsIfNeeded()
         input.isAutomaticTextCompletionEnabled = false
         input.isContinuousSpellCheckingEnabled = false
+        idleWindow.setWindowActive(true, preservingFirstResponder: input)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+
         let initial = input.string
         let deliveredBefore = UIUpdateCounters.shared.currentCounts().engineEventsMainActor
         var latencies: [Double] = []
@@ -154,11 +341,25 @@ final class BossIdleScenario {
         var workCpuMs: [Double] = []
         var insertMs: [Double] = []
         var layoutMs: [Double] = []
+        var chatLayoutsPerEvent: [Int] = []
+        var chatLayoutMaxMsPerEvent: [Double] = []
         let watchdog = AppIdleTypingWatchdog()
         defer { _ = watchdog.finish() }
         let probe = try AppIdleMeasurement()
+        var recordedLayoutPassCursor = 0
         let mainThread = AppIdleThreadCPU()
-        let insert: @MainActor (UInt64, Double?) -> Void = { sent, cpuSent in
+        let applyActivationCycle: @MainActor (Int) -> Void = { [weak self] batchIndex in
+            guard let self else { return }
+            switch batchIndex {
+            case 10:
+                self.idleWindow.setWindowActive(false)
+            case 11:
+                self.idleWindow.setWindowActive(true, preservingFirstResponder: input)
+            default:
+                break
+            }
+        }
+        let insert: @MainActor (Int, UInt64, UInt64, Double?) -> Void = { _, _, sent, cpuSent in
             let started = DispatchTime.now().uptimeNanoseconds
             let cpuBefore = try? mainThread.seconds()
             let timing = watchdog.measure(key: latencies.count) {
@@ -168,6 +369,10 @@ final class BossIdleScenario {
             }
             let cpuAfter = try? mainThread.seconds()
             let ended = DispatchTime.now().uptimeNanoseconds
+            let slice = probe.chatLayoutSlice(since: recordedLayoutPassCursor)
+            recordedLayoutPassCursor = probe.chatLayoutPassesMs.count
+            chatLayoutsPerEvent.append(slice.passes)
+            chatLayoutMaxMsPerEvent.append(slice.maxMs)
             insertMs.append(timing.insertMs)
             layoutMs.append(timing.layoutMs)
             scheduleMs.append(Double(started - sent) / 1_000_000)
@@ -176,26 +381,38 @@ final class BossIdleScenario {
             workCpuMs.append(AppIdleThreadCPU.milliseconds(from: cpuBefore, to: cpuAfter))
             latencies.append(Double(ended - sent) / 1_000_000)
         }
-        var queuedKeys: UInt64 = 0
-        let insertBehindBatch: @MainActor (UInt64, Double?) -> Void = { sent, cpuSent in
-            queuedKeys += 1
-            Self.whenDelivered(deliveredBefore + queuedKeys * 3) {
+        let insertBehindBatch: @MainActor (Int, UInt64, UInt64, Double?) -> Void = { batchIndex, expectedEvents, sent, cpuSent in
+            Self.whenDelivered(deliveredBefore + expectedEvents) {
                 host.layoutSubtreeIfNeeded()
-                insert(sent, cpuSent)
+                insert(batchIndex, expectedEvents, sent, cpuSent)
             }
         }
-        let producer = replay(changing: true, mainThread: mainThread, emitOnMain: forceQueued,
-                              input: forceQueued ? insertBehindBatch : insert)
+        let producer = BossIdleReplay(
+            engine: model.engine,
+            batches: typingEventBatches(),
+            mainThread: mainThread,
+            emitOnMain: forceQueued,
+            beforeInput: applyActivationCycle,
+            input: forceQueued ? insertBehindBatch : insert
+        )
         producer.start()
         try await Task.sleep(for: .seconds(seconds))
         let offered = await producer.stop()
-        try await waitForReplay {
-            latencies.count == offered
-                && UIUpdateCounters.shared.currentCounts().engineEventsMainActor - deliveredBefore == offered * 3
+        try await waitForReplay(timeout: .seconds(15)) {
+            latencies.count == offered.batches
+                && UIUpdateCounters.shared.currentCounts().engineEventsMainActor - deliveredBefore == UInt64(offered.events)
+        }
+        idleWindow.setWindowActive(true, preservingFirstResponder: input)
+        let trailingSlice = probe.chatLayoutSlice(since: recordedLayoutPassCursor)
+        if trailingSlice.passes > 0, !chatLayoutsPerEvent.isEmpty {
+            let last = chatLayoutsPerEvent.count - 1
+            chatLayoutsPerEvent[last] += trailingSlice.passes
+            chatLayoutMaxMsPerEvent[last] = max(chatLayoutMaxMsPerEvent[last], trailingSlice.maxMs)
         }
         let measured = try probe.finish()
         let environment = AppIdleHostEnvironment.current()
-        guard latencies.count == offered, input.string == initial + String(repeating: "x", count: offered),
+        guard latencies.count == offered.batches,
+              input.string == initial + String(repeating: "x", count: offered.batches),
               model.coordinatorChat.draft == input.string else {
             throw NSError(domain: "IdleReplayLostInput", code: 1)
         }
@@ -215,7 +432,13 @@ final class BossIdleScenario {
             replayedEvents: Int(measured["engine_events"] ?? 0),
             host: environment.host,
             processors: environment.processors,
-            loadAverage: environment.loadAverage
+            loadAverage: environment.loadAverage,
+            chatLayouts: Int(measured["chat_layout_count"] ?? 0),
+            chatLayoutMaxMs: measured["chat_layout_max_ms"] ?? 0,
+            chatLayoutMaxCpuMs: measured["chat_layout_max_cpu_ms"] ?? 0,
+            chatLayoutsPerEvent: chatLayoutsPerEvent,
+            chatLayoutMaxMsPerEvent: chatLayoutMaxMsPerEvent,
+            counters: measured
         )
         print(sample.line)
         fflush(stdout)
@@ -223,9 +446,9 @@ final class BossIdleScenario {
     }
 
     private func replay(changing: Bool, mainThread: AppIdleThreadCPU? = nil, emitOnMain: Bool = false,
-                        input: (@MainActor (UInt64, Double?) -> Void)? = nil) -> BossIdleReplay {
+                        input: (@MainActor (Int, UInt64, UInt64, Double?) -> Void)? = nil) -> BossIdleReplay {
         BossIdleReplay(engine: model.engine, batches: eventBatches(changing: changing), mainThread: mainThread,
-            emitOnMain: emitOnMain, input: input)
+            emitOnMain: emitOnMain, beforeInput: nil, input: input)
     }
 
     /// Re-queues on the main thread until `count` events have been delivered,
@@ -239,8 +462,8 @@ final class BossIdleScenario {
         }
     }
 
-    private func waitForReplay(_ delivered: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(1)
+    private func waitForReplay(timeout: Duration = .seconds(1), _ delivered: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
         while !delivered() {
             guard ContinuousClock.now < deadline else {
                 throw NSError(domain: "IdleReplayDidNotDrain", code: 1)
@@ -314,6 +537,355 @@ final class BossIdleScenario {
         }
     }
 
+    private static let baseTimestampMs: UInt64 = 1_798_750_000_000
+    private static let backgroundAgentIDs = ["idle-bg-agent-0", "idle-bg-agent-1"]
+    private var backgroundAgentCreationSeqs: [String: UInt64] = [:]
+
+    private func allocateChatSeq() -> UInt64 {
+        nextChatSeq += 1
+        return nextChatSeq
+    }
+
+    private func seedActiveBackgroundAgentsIfNeeded() {
+        guard backgroundAgentCreationSeqs.isEmpty else { return }
+        for (offset, agentID) in Self.backgroundAgentIDs.enumerated() {
+            let seq = allocateChatSeq()
+            backgroundAgentCreationSeqs[agentID] = seq
+            let agentItem = CoordinatorChatItem(
+                id: agentID,
+                seq: seq,
+                updatedSeq: seq,
+                tsMs: Self.baseTimestampMs - UInt64((offset + 1) * 90_000),
+                kind: .agent(CoordinatorChatAgentItem(
+                    sessionId: agentID,
+                    name: "Background investigator \(offset + 1)",
+                    status: .running,
+                    parentSessionId: nil,
+                    endedTsMs: nil,
+                    latestActivity: "Starting target verification",
+                    launchMode: .background
+                ))
+            )
+            model.coordinatorChat.apply(CoordinatorChatTopicEvent(
+                generation: "fixture-gen-1",
+                update: .item(agentItem)
+            ))
+        }
+    }
+
+    private func makeBackgroundAgentProgressEvents(step: Int) -> [EngineEvent] {
+        let agentIndex = step % Self.backgroundAgentIDs.count
+        let agentID = Self.backgroundAgentIDs[agentIndex]
+        let createdSeq = backgroundAgentCreationSeqs[agentID] ?? allocateChatSeq()
+        let agentUpdatedSeq = allocateChatSeq()
+        let toolSlot = step / 2
+        let toolID = "\(agentID)-tool-\(toolSlot)"
+        let toolCreatedSeq = UInt64(40_000 + toolSlot * 2 + agentIndex)
+        let toolUpdatedSeq = allocateChatSeq()
+        let isCompletingTool = step % 2 == 1
+
+        let updatedAgent = CoordinatorChatItem(
+            id: agentID,
+            seq: createdSeq,
+            updatedSeq: agentUpdatedSeq,
+            tsMs: Self.baseTimestampMs - UInt64((agentIndex + 1) * 90_000),
+            kind: .agent(CoordinatorChatAgentItem(
+                sessionId: agentID,
+                name: "Background investigator \(agentIndex + 1)",
+                status: .running,
+                parentSessionId: nil,
+                endedTsMs: nil,
+                latestActivity: "Checking layout shard \(step) (\(isCompletingTool ? "completed" : "running"))",
+                launchMode: .background
+            ))
+        )
+        let childTool = CoordinatorChatItem(
+            id: toolID,
+            seq: toolCreatedSeq,
+            updatedSeq: toolUpdatedSeq,
+            tsMs: Self.baseTimestampMs + UInt64(step * 200),
+            kind: .toolCall(CoordinatorChatToolCallItem(
+                toolCallId: toolID,
+                blockedByAutoMode: false,
+                status: isCompletingTool ? .completed : .inProgress,
+                title: "bazel test //tools/boss/app-macos:shard_\(toolSlot)",
+                toolKind: .execute,
+                input: #"{"command":"bazel test //tools/boss/app-macos:shard_\#(toolSlot)"}"#,
+                nonExecutionKind: nil,
+                output: isCompletingTool ? "//tools/boss/app-macos:shard_\(toolSlot) PASSED in 4.2s\n" : "Compiling Swift module...\n",
+                parentToolCallId: nil,
+                toolName: "Bash",
+                agentSessionId: agentID
+            ))
+        )
+        return [
+            .coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                generation: "fixture-gen-1",
+                update: .item(updatedAgent)
+            )),
+            .coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                generation: "fixture-gen-1",
+                update: .item(childTool)
+            )),
+        ]
+    }
+
+    /// Replayed traffic during typing: live worker & task updates alongside
+    /// changing chat traffic (in-place background-agent progress, streaming
+    /// markdown text with tables and code blocks, and new transcript items).
+    private func typingEventBatches() -> [[EngineEvent]] {
+        seedActiveBackgroundAgentsIfNeeded()
+        var streamBuffers: [Int: String] = [:]
+        var streamStartSeqs: [Int: UInt64] = [:]
+
+        return (0..<100).map { index -> [EngineEvent] in
+            var live = workers
+            live[index % live.count] = Self.updated(
+                live[index % live.count],
+                tool: index.isMultiple(of: 2) ? "Read" : "Bash",
+                activity: .working,
+                status: "Inspecting project update \(index)"
+            )
+            var task = tasks[index % 50]
+            task.description = "Review typing traffic result \(index)"
+            task.updatedAt = String(1_797_292_800 + index)
+
+            var events: [EngineEvent] = [
+                .workerLiveStatesList(states: live, doingSections: doingSections),
+                .workItemUpdated(item: .task(task)),
+            ]
+            events += makeBackgroundAgentProgressEvents(step: index)
+
+            let turn = index / 5
+            let phase = index % 5
+            let streamID = "typing-stream-\(turn)"
+
+            switch phase {
+            case 0:
+                let itemSeq = allocateChatSeq()
+                let newItem: CoordinatorChatItem
+                if turn.isMultiple(of: 2) {
+                    newItem = CoordinatorChatItem(
+                        id: "typing-op-\(turn)",
+                        seq: itemSeq,
+                        updatedSeq: itemSeq,
+                        tsMs: Self.baseTimestampMs + UInt64(index * 200),
+                        kind: .message(CoordinatorChatMessageItem(
+                            role: .operator,
+                            text: "Check layout counters, table rendering, and scroll position for turn \(turn).",
+                            clientMessageId: nil,
+                            messageId: nil,
+                            sender: nil
+                        ))
+                    )
+                } else {
+                    newItem = CoordinatorChatItem(
+                        id: "typing-report-\(turn)",
+                        seq: itemSeq,
+                        updatedSeq: itemSeq,
+                        tsMs: Self.baseTimestampMs + UInt64(index * 200),
+                        kind: .message(CoordinatorChatMessageItem(
+                            role: .coordinator,
+                            text: Self.largeMarkdownMessage(index: 500 + turn),
+                            clientMessageId: nil,
+                            messageId: nil,
+                            sender: nil
+                        ))
+                    )
+                }
+                let startChunk = "## Turn \(turn) Verification\n\n"
+                    + "- Measuring main-thread layout passes and scroll reconciliation while typing.\n"
+                    + "- Confirming background agents continue updating their active tool calls in place.\n\n"
+                let deltaSeq = allocateChatSeq()
+                streamStartSeqs[turn] = deltaSeq
+                streamBuffers[turn] = startChunk
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .item(newItem)
+                )))
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .delta(CoordinatorChatMessageDelta(
+                        itemId: streamID,
+                        seq: deltaSeq,
+                        offset: 0,
+                        text: startChunk
+                    ))
+                )))
+
+            case 1:
+                let chunk = Self.proseSection(tag: "stream-\(turn)-a") + "\n"
+                let current = streamBuffers[turn] ?? ""
+                streamBuffers[turn] = current + chunk
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .delta(CoordinatorChatMessageDelta(
+                        itemId: streamID,
+                        seq: allocateChatSeq(),
+                        offset: current.utf8.count,
+                        text: chunk
+                    ))
+                )))
+
+            case 2:
+                let chunk = Self.markdownTableSection(tag: "stream-\(turn)") + "\n"
+                let current = streamBuffers[turn] ?? ""
+                streamBuffers[turn] = current + chunk
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .delta(CoordinatorChatMessageDelta(
+                        itemId: streamID,
+                        seq: allocateChatSeq(),
+                        offset: current.utf8.count,
+                        text: chunk
+                    ))
+                )))
+
+            case 3:
+                let chunk = Self.fencedCodeSection(tag: "stream-\(turn)") + "\n" + Self.proseSection(tag: "stream-\(turn)-b")
+                let current = streamBuffers[turn] ?? ""
+                streamBuffers[turn] = current + chunk
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .delta(CoordinatorChatMessageDelta(
+                        itemId: streamID,
+                        seq: allocateChatSeq(),
+                        offset: current.utf8.count,
+                        text: chunk
+                    ))
+                )))
+
+            default:
+                let finalBody = streamBuffers[turn] ?? Self.largeMarkdownMessage(index: 700 + turn)
+                let startSeq = streamStartSeqs[turn] ?? allocateChatSeq()
+                let doneSeq = allocateChatSeq()
+                let completed = CoordinatorChatItem(
+                    id: streamID,
+                    seq: startSeq,
+                    updatedSeq: doneSeq,
+                    tsMs: Self.baseTimestampMs + UInt64(index * 200),
+                    kind: .message(CoordinatorChatMessageItem(
+                        role: .coordinator,
+                        text: finalBody,
+                        clientMessageId: nil,
+                        messageId: nil,
+                        sender: nil
+                    ))
+                )
+                let boundarySeq = allocateChatSeq()
+                let boundary = CoordinatorChatItem(
+                    id: "typing-boundary-\(turn)",
+                    seq: boundarySeq,
+                    updatedSeq: boundarySeq,
+                    tsMs: Self.baseTimestampMs + UInt64(index * 200 + 10),
+                    kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                        agentInitiated: false,
+                        error: nil,
+                        origin: .human,
+                        stopReason: "end_turn"
+                    ))
+                )
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .item(completed)
+                )))
+                events.append(.coordinatorChatTopicEvent(CoordinatorChatTopicEvent(
+                    generation: "fixture-gen-1",
+                    update: .item(boundary)
+                )))
+            }
+            return events
+        }
+    }
+
+    /// Long transcript with 550+ items including 30 expanded >4 KB markdown
+    /// replies containing tables and fenced code blocks.
+    static func makeLongChatTranscript() -> [CoordinatorChatItem] {
+        var base = CoordinatorChatPerformanceFixture.model(historyItems: 500).items
+        var result: [CoordinatorChatItem] = []
+        result.reserveCapacity(base.count + 30)
+        var seq: UInt64 = 0
+        for (index, item) in base.enumerated() {
+            seq += 1
+            result.append(CoordinatorChatItem(
+                id: item.id,
+                seq: seq,
+                updatedSeq: seq,
+                tsMs: baseTimestampMs - 3_600_000 + seq * 1_000,
+                kind: item.kind
+            ))
+            // Insert 30 expanded >4 KB coordinator messages (prose + table +
+            // code blocks) across both earlier history and the visible tail.
+            if index >= 18 && (index - 18).isMultiple(of: 18) && result.count - index <= 30 {
+                let largeIndex = (index - 18) / 18
+                seq += 1
+                result.append(CoordinatorChatItem(
+                    id: "large-markdown-\(largeIndex)",
+                    seq: seq,
+                    updatedSeq: seq,
+                    tsMs: baseTimestampMs - 3_600_000 + seq * 1_000,
+                    kind: .message(CoordinatorChatMessageItem(
+                        role: .coordinator,
+                        text: largeMarkdownMessage(index: largeIndex),
+                        clientMessageId: nil,
+                        messageId: nil,
+                        sender: nil
+                    ))
+                ))
+            }
+        }
+        base.removeAll()
+        return result
+    }
+
+    /// Builds a ~6.2 KB (< 16 KB / < 300-line collapse threshold, > 4 KB mount
+    /// threshold) markdown message with wrapped prose, a table, and code fences.
+    static func largeMarkdownMessage(index: Int) -> String {
+        let header = "## Detailed Investigation Report \(index)\n\n"
+        let proseA = proseSection(tag: "report-\(index)-overview")
+        let table = markdownTableSection(tag: "report-\(index)")
+        let code = fencedCodeSection(tag: "report-\(index)")
+        let proseB = proseSection(tag: "report-\(index)-verification")
+        let proseC = proseSection(tag: "report-\(index)-next")
+        return [header, proseA, table, code, proseB, proseC].joined(separator: "\n")
+    }
+
+    private static func proseSection(tag: String) -> String {
+        (1...4).map { paragraph in
+            "- **Finding \(paragraph) (`\(tag)`)**: Verified main-thread layout scheduling, scroll clip-view reconciliation, and lazy segment invalidation behavior across multi-kilobyte markdown rows so keystroke delivery remains responsive while background work streams updates."
+        }.joined(separator: "\n") + "\n"
+    }
+
+    private static func markdownTableSection(tag: String) -> String {
+        var lines = [
+            "| Surface | Scenario | Main CPU | Layout Passes | Max Layout | Verdict |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for row in 1...12 {
+            lines.append("| `chat-\(tag)-\(row)` | Active stream + agents | `\(12 + row) ms` | `\(1 + row % 2)` | `\(8 + row) ms` | Within budget |")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func fencedCodeSection(tag: String) -> String {
+        """
+        ```swift
+        @MainActor
+        func reconcileScrollAfterLayout_\(tag.replacingOccurrences(of: "-", with: "_"))(scroll: NSScrollView, document: NSView) {
+            let viewportHeight = scroll.contentView.bounds.height
+            let maxOffset = max(0, document.frame.height + scroll.contentInsets.bottom - viewportHeight)
+            guard abs(maxOffset - scroll.contentView.bounds.origin.y) >= 0.5 else { return }
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: maxOffset))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        ```
+
+        ```sh
+        bazel test //tools/boss/app-macos:AppIdleTests //tools/boss/app-macos:BossTestsCoordinatorChatFollow
+        ```
+        """
+    }
+
     /// Sparse and failure states use the same real card and navigator views,
     /// after performance sampling so changing the fixture cannot skew it.
     func captureStatusVariants(path: String) async throws {
@@ -366,37 +938,46 @@ final class BossIdleScenario {
 private final class BossIdleReplay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "boss-idle-replay")
     private let timer: DispatchSourceTimer
-    private var sent = 0
+    private var sentBatches = 0
+    private var sentEvents = 0
 
     init(engine: EngineClient, batches: [[EngineEvent]], mainThread: AppIdleThreadCPU?,
-         emitOnMain: Bool, input: (@MainActor (UInt64, Double?) -> Void)?) {
+         emitOnMain: Bool, beforeInput: (@MainActor (Int) -> Void)?,
+         input: (@MainActor (Int, UInt64, UInt64, Double?) -> Void)?) {
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let batch = batches[sent % batches.count]
-            sent += 1
+            let batchIndex = sentBatches
+            let batch = batches[batchIndex % batches.count]
+            sentBatches += 1
+            sentEvents += batch.count
+            let expectedEvents = UInt64(sentEvents)
             let cpuSent = try? mainThread?.seconds()
             if emitOnMain, let input {
                 DispatchQueue.main.async {
                     for event in batch { engine.emitForTesting(event) }
-                    input(DispatchTime.now().uptimeNanoseconds, cpuSent)
+                    beforeInput?(batchIndex)
+                    input(batchIndex, expectedEvents, DispatchTime.now().uptimeNanoseconds, cpuSent)
                 }
                 return
             }
             for event in batch { engine.emitForTesting(event) }
+            if let beforeInput {
+                DispatchQueue.main.async { beforeInput(batchIndex) }
+            }
             if let input {
                 let timestamp = DispatchTime.now().uptimeNanoseconds
-                DispatchQueue.main.async { input(timestamp, cpuSent) }
+                DispatchQueue.main.async { input(batchIndex, expectedEvents, timestamp, cpuSent) }
             }
         }
     }
 
     func start() { timer.resume() }
-    func stop() async -> Int {
+    func stop() async -> (batches: Int, events: Int) {
         timer.cancel()
         return await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: self.sent) }
+            queue.async { continuation.resume(returning: (self.sentBatches, self.sentEvents)) }
         }
     }
 }

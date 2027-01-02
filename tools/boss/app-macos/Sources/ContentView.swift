@@ -819,12 +819,13 @@ private struct WindowContentView: View, @MainActor Equatable {
     /// picker pinned at the top whenever active products exist).
     @ViewBuilder
     private var workSidebar: some View {
-        let showsInSidebar = resolvedSwitcherPlacement == .sidebar
-        if model.navigator.mode == .navigator {
-            WorkNavigatorSidebar(model: model, focus: $navigatorFocus, showsSwitcherInSidebar: showsInSidebar).equatable()
-        } else {
-            WorkSidebarView(model: model, showsSwitcherInSidebar: showsInSidebar).equatable()
-        }
+        ParentSizedPanel(content: HostedWorkSidebar(
+            model: model,
+            showsSwitcherInSidebar: resolvedSwitcherPlacement == .sidebar,
+            isNavigator: model.navigator.mode == .navigator,
+            navigatorFocus: $navigatorFocus
+        ))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var workDetail: some View {
@@ -1013,17 +1014,49 @@ private struct WindowContentView: View, @MainActor Equatable {
     }
 
     private func workBoard() -> some View {
-        StyledWorkBoard(model: model)
+        ParentSizedPanel(content: StyledWorkBoard(model: model))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+}
+
+/// Sidebar lists belong in their own layout graph so a window-key invalidation
+/// does not walk every project row inside the window host.
+private struct HostedWorkSidebar: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let showsSwitcherInSidebar: Bool
+    let isNavigator: Bool
+    var navigatorFocus: FocusState<NavigatorFocus?>.Binding
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+            && lhs.showsSwitcherInSidebar == rhs.showsSwitcherInSidebar
+            && lhs.isNavigator == rhs.isNavigator
+    }
+
+    var body: some View {
+        if isNavigator {
+            WorkNavigatorSidebar(
+                model: model,
+                focus: navigatorFocus,
+                showsSwitcherInSidebar: showsSwitcherInSidebar
+            ).equatable()
+        } else {
+            WorkSidebarView(model: model, showsSwitcherInSidebar: showsSwitcherInSidebar).equatable()
+        }
+    }
 }
 
 /// Defaults notifications for board style belong to the board subtree. Keeping
 /// AppStorage here prevents unrelated defaults writes from evaluating window
 /// chrome or the chat host; the equatable board still gates unchanged styles.
-private struct StyledWorkBoard: View {
+private struct StyledWorkBoard: View, @MainActor Equatable {
     let model: ChatViewModel
     @AppStorage(KanbanBoardStyle.storageKey, store: BossDefaults.store) private var style: KanbanBoardStyle = .productDefault
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model
+    }
 
     var body: some View {
         WorkBoardView(model: model, style: style).equatable()
@@ -1164,18 +1197,48 @@ struct HostedCoordinatorChatPanel: View {
     let model: CoordinatorChatModel
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.coordinatorChatDetailsStartExpanded) private var detailsExpanded
+    @State private var chromeHeight: CGFloat?
 
     private var content: HostedCoordinatorChatContent {
-        HostedCoordinatorChatContent(model: model, colorScheme: colorScheme,
-            isEnabled: isEnabled, detailsExpanded: detailsExpanded, renderProbe: renderProbe)
+        HostedCoordinatorChatContent(
+            model: model,
+            colorScheme: colorScheme,
+            detailsExpanded: detailsExpanded,
+            renderProbe: renderProbe
+        )
     }
 
     var body: some View {
-        ParentSizedPanel(content: content)
-            .onAppear { model.notePanelMounted(true) }
-            .onDisappear { model.notePanelMounted(false) }
+        VStack(spacing: 0) {
+            ParentSizedPanel(content: content)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ParentSizedPanel(
+                content: HostedCoordinatorChatChrome(
+                    model: model,
+                    colorScheme: colorScheme,
+                    onHeightChanged: { nextHeight in
+                        if nextHeight.isFinite, nextHeight > 1,
+                           abs(nextHeight - (chromeHeight ?? 0)) >= 0.5
+                        {
+                            DispatchQueue.main.async {
+                                if abs(nextHeight - (chromeHeight ?? 0)) >= 0.5 {
+                                    chromeHeight = nextHeight
+                                }
+                            }
+                        }
+                    }
+                ),
+                intrinsicHeight: true,
+                heightOverride: chromeHeight
+            )
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .onKeyPress(.escape) {
+            model.requestStop() ? .handled : .ignored
+        }
+        .onAppear { model.notePanelMounted(true) }
+        .onDisappear { model.notePanelMounted(false) }
     }
 }
 
@@ -1183,17 +1246,22 @@ struct HostedCoordinatorChatPanel: View {
 /// boundary for Agents so status text cannot remeasure sibling surfaces.
 struct ParentSizedPanel<Content: View & Equatable>: NSViewRepresentable {
     let content: Content
+    var intrinsicHeight = false
+    var heightOverride: CGFloat? = nil
     @Environment(\.compositorPolicy) private var compositorPolicy
     @Environment(\.compositorSurfaceVisible) private var surfaceVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compositorReduceMotion) private var inheritedReduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
 
     private var root: ParentSizedPanelContent<Content> {
-        ParentSizedPanelContent(content: content, colorScheme: colorScheme,
-            isEnabled: isEnabled, compositorPolicy: compositorPolicy, surfaceVisible: surfaceVisible,
-            reduceMotion: reduceMotion || inheritedReduceMotion)
+        ParentSizedPanelContent(
+            content: content,
+            colorScheme: colorScheme,
+            compositorPolicy: compositorPolicy,
+            surfaceVisible: surfaceVisible,
+            reduceMotion: reduceMotion || inheritedReduceMotion
+        )
     }
 
     func makeNSView(context: Context) -> AppIdleHostingView<ParentSizedPanelContent<Content>> {
@@ -1203,10 +1271,25 @@ struct ParentSizedPanel<Content: View & Equatable>: NSViewRepresentable {
     }
 
     func updateNSView(_ host: AppIdleHostingView<ParentSizedPanelContent<Content>>, context: Context) {
+        if let heightOverride, heightOverride > 1 {
+            host.lastReportedHeight = heightOverride
+        }
         if host.rootView != root { host.rootView = root }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: AppIdleHostingView<ParentSizedPanelContent<Content>>, context: Context) -> CGSize? {
+        if intrinsicHeight {
+            guard let width = proposal.width, width.isFinite else { return nil }
+            if let heightOverride, heightOverride > 1 {
+                nsView.lastReportedHeight = heightOverride
+                return CGSize(width: width, height: heightOverride)
+            }
+            if nsView.lastReportedHeight <= 1 {
+                let measured = nsView.fittingSize.height
+                nsView.lastReportedHeight = measured.isFinite && measured > 1 ? measured : 104
+            }
+            return CGSize(width: width, height: nsView.lastReportedHeight)
+        }
         guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
         return CGSize(width: width, height: height)
     }
@@ -1215,37 +1298,62 @@ struct ParentSizedPanel<Content: View & Equatable>: NSViewRepresentable {
 struct ParentSizedPanelContent<Content: View & Equatable>: View, @MainActor Equatable {
     let content: Content
     let colorScheme: ColorScheme
-    let isEnabled: Bool
     var compositorPolicy = CompositorPolicy()
     var surfaceVisible = true
     var reduceMotion = false
 
     var body: some View {
-        content.environment(\.colorScheme, colorScheme).environment(\.isEnabled, isEnabled)
+        content.environment(\.colorScheme, colorScheme)
             .compositorPolicy(compositorPolicy)
             .environment(\.compositorSurfaceVisible, surfaceVisible)
             .environment(\.compositorReduceMotion, reduceMotion)
     }
 }
 
+/// Composer and status live in their own hosting view so a window-key
+/// invalidation does not remeasure the transcript, and typing does not
+/// remeasure the board, transcript, or window chrome.
+struct HostedCoordinatorChatChrome: View, @MainActor Equatable {
+    let model: CoordinatorChatModel
+    let colorScheme: ColorScheme
+    var onHeightChanged: (CGFloat) -> Void = { _ in }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.colorScheme == rhs.colorScheme
+    }
+
+    var body: some View {
+        CoordinatorChatInputChrome(model: model, onHeightChanged: onHeightChanged)
+            .environment(\.coordinatorChatTailFollowControl, model.tailFollowControl)
+            .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
+            .environment(\.openURL, model.openURLAction)
+            .environment(\.coordinatorChatAgentStatusClock, model.viewSlices.chrome.usesAgentStatusClock)
+            .environment(\.colorScheme, colorScheme)
+            .bossMarkdown()
+    }
+}
+
 struct HostedCoordinatorChatContent: View, @MainActor Equatable {
     let model: CoordinatorChatModel
     let colorScheme: ColorScheme
-    let isEnabled: Bool
     let detailsExpanded: Bool
     var renderProbe: CoordinatorChatRenderProbe? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.colorScheme == rhs.colorScheme
-            && lhs.isEnabled == rhs.isEnabled && lhs.detailsExpanded == rhs.detailsExpanded
+            && lhs.detailsExpanded == rhs.detailsExpanded
             && lhs.renderProbe === rhs.renderProbe
     }
 
     var body: some View {
-        CoordinatorChatPanel(model: model)
+        CoordinatorChatPanelContent(model: model)
             .environment(\.coordinatorChatRenderProbe, renderProbe)
+            .environment(\.coordinatorChatTailFollowControl, model.tailFollowControl)
+            .environment(\.coordinatorChatToolRunExpansion, model.toolRunExpansion)
+            .environment(\.openURL, model.openURLAction)
             .environment(\.colorScheme, colorScheme)
-            .environment(\.isEnabled, isEnabled)
             .environment(\.coordinatorChatDetailsStartExpanded, detailsExpanded)
+            .bossMarkdown()
+            .background(Color(nsColor: .textBackgroundColor))
     }
 }

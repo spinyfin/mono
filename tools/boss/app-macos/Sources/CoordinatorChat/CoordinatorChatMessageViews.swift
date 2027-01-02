@@ -292,21 +292,29 @@ private struct CoordinatorChatMessageCard: View {
     var onSelectThread: (String) -> Void = { _ in }
     var onShowInFullChat: () -> Void = {}
 
-    @State private var localIsExpanded = false
+    @State private var localIsExpanded: Bool? = nil
 
     private var resolvedIsExpanded: Bool {
-        isExpanded ?? localIsExpanded
+        localIsExpanded ?? isExpanded ?? false
     }
 
     private func setExpanded(_ next: Bool) {
         setCoordinatorChatMessageExpanded(next, current: resolvedIsExpanded, entryID: entryID, control: tailFollowControl) { value in
+            localIsExpanded = value
             onSetExpanded?(value)
-            if isExpanded == nil { localIsExpanded = value }
         }
     }
 
     var body: some View {
         let _ = renderProbe.map { $0.messageEvaluations += 1 }
+        cardContent
+            .onChange(of: isExpanded) { _, next in
+                localIsExpanded = next
+            }
+    }
+
+    @ViewBuilder
+    private var cardContent: some View {
         switch message.role {
         case .operator:
             VStack(alignment: .leading, spacing: 6) {
@@ -463,32 +471,45 @@ struct CoordinatorChatCollapsibleMessageBody: View {
     var onSetExpanded: ((Bool) -> Void)? = nil
 
     @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
-    @State private var localIsExpanded = false
+    @State private var localIsExpanded: Bool? = nil
 
     private var resolvedIsExpanded: Bool {
-        isExpanded ?? localIsExpanded
+        localIsExpanded ?? isExpanded ?? false
     }
 
     private func setExpanded(_ next: Bool) {
         setCoordinatorChatMessageExpanded(next, current: resolvedIsExpanded, entryID: entryID, control: tailFollowControl) { value in
+            localIsExpanded = value
             onSetExpanded?(value)
-            if isExpanded == nil { localIsExpanded = value }
         }
     }
 
     var body: some View {
+        collapsibleContent
+            .onChange(of: isExpanded) { _, next in
+                localIsExpanded = next
+            }
+    }
+
+    @ViewBuilder
+    private var collapsibleContent: some View {
         let presentation = CoordinatorChatLargeMessagePresentation(text: rawText, role: role)
         let expanded = resolvedIsExpanded
+        let usesCoordWidth = role == .coordinator
         if !presentation.isCollapsible {
-            CoordinatorChatMarkdownBlockView(markdown: formattedMarkdown(rawText))
-                .equatable()
+            CoordinatorChatMarkdownBlockView(
+                markdown: formattedMarkdown(rawText),
+                usesCoordinatorColumnWidth: usesCoordWidth
+            )
+            .equatable()
         } else {
             let displayed = expanded ? rawText : presentation.previewText
             VStack(alignment: .leading, spacing: 8) {
                 if !displayed.isEmpty {
                     CoordinatorChatMarkdownBlockView(
                         markdown: formattedMarkdown(displayed),
-                        allowCodeBlockCopy: expanded
+                        allowCodeBlockCopy: expanded,
+                        usesCoordinatorColumnWidth: usesCoordWidth
                     )
                     .equatable()
                 }
@@ -557,16 +578,115 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
             }
 
             ForEach(display.settledBlocks) { block in
-                CoordinatorChatMarkdownBlockView(markdown: block.markdown)
-                    .equatable()
+                CoordinatorChatMarkdownBlockView(
+                    markdown: block.markdown,
+                    usesCoordinatorColumnWidth: true
+                )
+                .equatable()
             }
 
             if !display.activeTail.isEmpty {
-                CoordinatorChatMarkdownBlockView(markdown: display.activeTail)
+                CoordinatorChatMarkdownBlockView(
+                    markdown: display.activeTail,
+                    usesCoordinatorColumnWidth: true
+                )
             }
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Empty leaf layout used for an off-screen always-mounted markdown block once
+/// every segment has parsed and recorded its exact height at the current column width.
+private struct CoordinatorChatFrozenMarkdownLayout: Layout {
+    let cache: CoordinatorChatMarkdownSizeCache
+    let entryID: String?
+    let blockMarkdown: String
+    let allowCodeBlockCopy: Bool
+    let dynamicTypeSize: DynamicTypeSize
+    let segmentSources: [String]
+    let spacing: CGFloat
+    let expectedHalfWidth: Int
+    let frozenHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let fallbackWidth = CGFloat(expectedHalfWidth) / 2.0
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite else {
+            return CGSize(width: fallbackWidth, height: frozenHeight)
+        }
+        if proposedWidth <= 1 {
+            return CGSize(width: max(0, proposedWidth), height: frozenHeight)
+        }
+        let actualHalfWidth = CoordinatorChatMarkdownSizeCache.halfPointWidth(proposedWidth)
+        guard actualHalfWidth > 2 else {
+            return CGSize(width: proposedWidth, height: frozenHeight)
+        }
+        if actualHalfWidth == expectedHalfWidth {
+            return CGSize(width: proposedWidth, height: frozenHeight)
+        }
+        if let existing = cache.totalHeightAndAdoptWidth(
+            blockMarkdown: blockMarkdown,
+            segmentSources: segmentSources,
+            allowCodeBlockCopy: allowCodeBlockCopy,
+            dynamicTypeSize: dynamicTypeSize,
+            halfPointWidth: actualHalfWidth,
+            spacing: spacing
+        ) {
+            return CGSize(width: proposedWidth, height: existing)
+        }
+        cache.noteFrozenWidthMismatch(entryID: entryID)
+        let scale = min(1.6, max(0.5, CGFloat(expectedHalfWidth) / CGFloat(actualHalfWidth)))
+        return CGSize(width: proposedWidth, height: frozenHeight * scale)
+    }
+
+    func placeSubviews(in _: CGRect, proposal _: ProposedViewSize, subviews _: Subviews, cache _: inout ()) {}
+}
+
+/// Records each parsed segment's exact placed height once per layout pass
+/// without `.onGeometryChange` or `PreferenceKey` feedback passes.
+private struct CoordinatorChatMeasuredMarkdownLayout: Layout {
+    let cache: CoordinatorChatMarkdownSizeCache?
+    let entryID: String?
+    let segmentSource: String
+    let allSegmentSources: [String]
+    let spacing: CGFloat
+    let blockMarkdown: String
+    let allowCodeBlockCopy: Bool
+    let dynamicTypeSize: DynamicTypeSize
+    let isOffscreen: Bool
+    let hasSeededColumnWidth: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(proposal) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        guard let subview = subviews.first else { return }
+        if let cache,
+           bounds.width.isFinite,
+           bounds.width > 1,
+           bounds.height.isFinite
+        {
+            cache.recordSegment(
+                entryID: entryID,
+                height: bounds.height,
+                segmentSource: segmentSource,
+                allSegmentSources: allSegmentSources,
+                spacing: spacing,
+                blockMarkdown: blockMarkdown,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                proposedWidth: bounds.width,
+                isOffscreen: isOffscreen,
+                hasSeededColumnWidth: hasSeededColumnWidth
+            )
+        }
+        subview.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: proposal.height)
+        )
     }
 }
 
@@ -579,24 +699,106 @@ struct CoordinatorChatStreamingRow: View, @MainActor Equatable {
 /// text. Reference definitions from the original message are prepended onto
 /// prose segments so they keep resolving across a split.
 struct CoordinatorChatMarkdownBlockView: View, @MainActor Equatable {
+    private static let segmentSpacing: CGFloat = 8
+
+    @Environment(\.bossMarkdownViewportActive) private var viewportActive
+    @Environment(\.coordinatorChatAllowOffscreenFreeze) private var allowOffscreenFreeze
+    @Environment(\.coordinatorChatOffscreenFreezeRevision) private var offscreenFreezeRevision
+    @Environment(\.coordinatorChatFreezeEntryID) private var freezeEntryID
+    @Environment(\.coordinatorChatTailFollowControl) private var tailFollowControl
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let markdown: String
     var allowCodeBlockCopy = true
+    var usesCoordinatorColumnWidth = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.markdown == rhs.markdown && lhs.allowCodeBlockCopy == rhs.allowCodeBlockCopy
+        lhs.markdown == rhs.markdown
+            && lhs.allowCodeBlockCopy == rhs.allowCodeBlockCopy
+            && lhs.usesCoordinatorColumnWidth == rhs.usesCoordinatorColumnWidth
     }
 
     var body: some View {
+        let _ = offscreenFreezeRevision
         let segments = CoordinatorChatMarkdownSegments.split(markdown)
-        if segments.count == 1 {
-            segmentView(segments[0], definitions: "")
+        let definitions = segments.count > 1 ? CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown) : ""
+        let sources = segments.map { Self.segmentSource($0, definitions: definitions) }
+        if !viewportActive,
+           allowOffscreenFreeze,
+           let sizeCache = tailFollowControl?.markdownSizeCache,
+           let frozen = sizeCache.frozenBlockSize(
+               entryID: freezeEntryID,
+               markdown: markdown,
+               allowCodeBlockCopy: allowCodeBlockCopy,
+               dynamicTypeSize: dynamicTypeSize,
+               segmentSources: sources,
+               spacing: Self.segmentSpacing
+           ),
+           frozen.halfPointWidth > 2,
+           frozen.height.isFinite
+        {
+            let _ = sizeCache.noteEntryFrozen(freezeEntryID, docHalfWidth: frozen.docHalfWidth)
+            CoordinatorChatFrozenMarkdownLayout(
+                cache: sizeCache,
+                entryID: freezeEntryID,
+                blockMarkdown: markdown,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                segmentSources: sources,
+                spacing: Self.segmentSpacing,
+                expectedHalfWidth: frozen.halfPointWidth,
+                frozenHeight: frozen.height
+            ) {}
+        } else if segments.count == 1 {
+            measuredSegmentView(segments[0], source: sources[0], allSources: sources, definitions: "")
+                .environment(\.bossMarkdownUsesCoordinatorColumnWidth, usesCoordinatorColumnWidth)
         } else {
-            let definitions = CoordinatorChatMarkdownSegments.linkReferenceDefinitions(in: markdown)
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                    segmentView(segment, definitions: definitions)
+            VStack(alignment: .leading, spacing: Self.segmentSpacing) {
+                ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                    measuredSegmentView(segment, source: sources[index], allSources: sources, definitions: definitions)
                 }
             }
+            .environment(\.bossMarkdownUsesCoordinatorColumnWidth, usesCoordinatorColumnWidth)
+        }
+    }
+
+    private static func segmentSource(_ segment: CoordinatorChatMarkdownSegment, definitions: String) -> String {
+        switch segment {
+        case let .markdown(prose):
+            return "m:" + CoordinatorChatMarkdownSegments.proseByInsertingReferenceDefinitions(
+                prose,
+                definitions: definitions
+            )
+        case let .codeBlock(block):
+            return "c:" + block.fenceMarkdown
+        }
+    }
+
+    @ViewBuilder
+    private func measuredSegmentView(
+        _ segment: CoordinatorChatMarkdownSegment,
+        source: String,
+        allSources: [String],
+        definitions: String
+    ) -> some View {
+        if let entryID = freezeEntryID {
+            let sizeCache = tailFollowControl?.markdownSizeCache
+            CoordinatorChatMeasuredMarkdownLayout(
+                cache: sizeCache,
+                entryID: entryID,
+                segmentSource: source,
+                allSegmentSources: allSources,
+                spacing: Self.segmentSpacing,
+                blockMarkdown: markdown,
+                allowCodeBlockCopy: allowCodeBlockCopy,
+                dynamicTypeSize: dynamicTypeSize,
+                isOffscreen: !viewportActive,
+                hasSeededColumnWidth: usesCoordinatorColumnWidth && (sizeCache?.coordinatorColumnWidth != nil)
+            ) {
+                segmentView(segment, definitions: definitions)
+            }
+        } else {
+            segmentView(segment, definitions: definitions)
         }
     }
 
