@@ -24,6 +24,11 @@ fn read_sysctl(name: &mut [c_int], buffer: &mut [u8]) -> Option<usize> {
 
 #[cfg(target_os = "macos")]
 pub fn arguments(pid: u32) -> Option<Vec<String>> {
+    read_procargs2(pid, parse_arguments)
+}
+
+#[cfg(target_os = "macos")]
+fn read_procargs2<T>(pid: u32, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     // `kern.argmax` is fixed for the life of the boot; read it once rather
     // than once per process of an enumeration.
     static ARGMAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -37,7 +42,7 @@ pub fn arguments(pid: u32) -> Option<Vec<String>> {
             &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?],
             buffer,
         )?;
-        parse_arguments(&buffer[..len])
+        parse(&buffer[..len])
     })
 }
 
@@ -114,10 +119,10 @@ mod tests {
     #[test]
     fn command_excludes_environment_and_preserves_arguments() {
         let mut buffer = 3_i32.to_ne_bytes().to_vec();
-        buffer.extend_from_slice(b"/bin/sh\0\0\0/bin/sh\0-c\0engine argument\0ENV=ignored\0");
+        buffer.extend_from_slice(b"/bin/sh\0\0\0/bin/sh\0-c\0BOSS_RUN_ID=in_argv\0ENV=ignored\0BOSS_RUN_ID=exec_42\0");
         assert_eq!(
             parse_arguments(&buffer).unwrap(),
-            vec!["/bin/sh", "-c", "engine argument"]
+            vec!["/bin/sh", "-c", "BOSS_RUN_ID=in_argv"]
         );
         buffer.truncate(8);
         assert!(parse_arguments(&buffer).is_none());

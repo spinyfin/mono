@@ -51,5 +51,6 @@ pub fn process_snapshot(_pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
     ))
 }
 
+pub use workspace_procs;
 #[cfg(target_os = "macos")]
 pub use workspace_procs::darwin;

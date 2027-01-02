@@ -2021,7 +2021,9 @@ async fn spawn_stamps_identity_last_and_keeps_settings_out_of_the_workspace() {
     // Other spawn tests reclaim their homes concurrently. Keep this
     // delivery-marker fixture in its own run home.
     let run_id = root.path().file_name().unwrap().to_str().unwrap().replace('.', "_");
+    let spawn_token = format!("token-{run_id}");
     command.run.as_mut().unwrap().run_id = run_id.clone();
+    command.run.as_mut().unwrap().spawn_token = spawn_token.clone();
     *fake.delivered_home.lock().unwrap() =
         Some(boss_engine_driver::codex::codex_home_for_run(&format!("claude-{run_id}")).unwrap());
     if let Some(command::Body::Spawn(spawn)) = &mut command.body {
@@ -2046,8 +2048,14 @@ async fn spawn_stamps_identity_last_and_keeps_settings_out_of_the_workspace() {
     let workspace = root.path().join("worker");
     let result = supervisor.execute(&command, false, 1).await;
     assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
-    let envs = fake.envs.lock().unwrap().get(&session_name("token")).cloned().unwrap();
-    assert!(envs.contains(&"BOSS_SPAWN_TOKEN=token".to_owned()), "{envs:?}");
+    let envs = fake
+        .envs
+        .lock()
+        .unwrap()
+        .get(&session_name(&spawn_token))
+        .cloned()
+        .unwrap();
+    assert!(envs.contains(&format!("BOSS_SPAWN_TOKEN={spawn_token}")), "{envs:?}");
     assert!(envs.contains(&"BOSS_RUN_ID=exec_test".to_owned()), "{envs:?}");
     assert!(
         envs.contains(&format!("BOSS_SESSION_SCHEMA={SESSION_SCHEMA}")),
