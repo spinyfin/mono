@@ -266,27 +266,47 @@ enum ChatKeyboardSendProbe {
     }
 }
 
-/// Opt-in Simulator probe that invokes the timeline's `@Environment(\.openURL)`
-/// inside `ChatStableScrollView`'s `UIHostingController` and records whether
-/// the detail sheet opens.
+/// Opt-in Simulator probe for task links in the chat timeline. It invokes the
+/// `openURL` action as the hosted timeline content sees it, inside
+/// `ChatStableScrollView`'s `UIHostingController`, and succeeds only if the
+/// detail sheet for the requested task appears.
 /// Run with --capture-scene tabs-chat --capture-task-link-probe.
 @MainActor
 enum ChatTaskLinkProbe {
+    /// The `slug/T<n>` of the last detail sheet presented from a chat link.
+    static var presentedTask: String?
+
     static func run(openURL: OpenURLAction, url: URL) async {
+        presentedTask = nil
         var resultName = "unknown"
         openURL(url) { accepted in
             resultName = accepted ? "handled" : "systemAction"
         }
         try? await Task.sleep(for: .seconds(2))
-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        let sheetPresented = windows.contains { $0.rootViewController?.presentedViewController != nil }
+        let requested = ChatTaskDestination.taskReference(from: url)
         let report: [String: Any] = [
             "url": url.absoluteString,
             "openURLCallbackResult": resultName,
-            "sheetPresented": sheetPresented,
+            "presentedTask": presentedTask ?? "",
+            "requestedTaskSheetPresented": requested != nil && presentedTask == requested,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL.documentsDirectory.appending(path: "chat-task-link-probe.json"))
+        }
+    }
+}
+
+/// Reads `openURL` from wherever it is applied, so the probe sees the action
+/// that links rendered at that point receive, not an enclosing view's.
+struct ChatTaskLinkProbeModifier: ViewModifier {
+    @Environment(\.openURL) private var openURL
+
+    func body(content: Content) -> some View {
+        content.task {
+            guard ProcessInfo.processInfo.arguments.contains("--capture-task-link-probe") else { return }
+            try? await Task.sleep(for: .seconds(2))
+            await ChatTaskLinkProbe.run(
+                openURL: openURL, url: URL(string: "boss-work-item://reveal/mono/T" + "1609")!)
         }
     }
 }

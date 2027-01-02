@@ -69,6 +69,12 @@ struct IOSCoordinatorChatView: View {
                     linkedCard = nil
                     onAskCoordinator(prompt)
                 })
+                #if targetEnvironment(simulator)
+                .onAppear {
+                    let slug = products.first(where: { $0.productID == card.productID })?.slug ?? ""
+                    ChatTaskLinkProbe.presentedTask = "\(slug)/T\(card.shortID)"
+                }
+                #endif
             }
         }
         .alert("Can't open item", isPresented: Binding(
@@ -143,9 +149,6 @@ private struct ChatTimelineView: View {
     @State private var newestRequest = 0
     @State private var metrics = ChatContentMetrics()
     @State private var imageViewport = ChatImageViewport()
-    #if targetEnvironment(simulator)
-    @Environment(\.openURL) private var timelineOpenURL
-    #endif
 
     var body: some View {
         scroller
@@ -213,13 +216,7 @@ private struct ChatTimelineView: View {
             metrics.update(height: height)
         }
         #if targetEnvironment(simulator)
-        .task {
-            if ProcessInfo.processInfo.arguments.contains("--capture-task-link-probe") {
-                try? await Task.sleep(for: .seconds(2))
-                let url = URL(string: "boss-work-item://reveal/mono/T" + "1609")!
-                await ChatTaskLinkProbe.run(openURL: timelineOpenURL, url: url)
-            }
-        }
+        .modifier(ChatTaskLinkProbeModifier())
         #endif
     }
 
