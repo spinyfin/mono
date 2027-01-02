@@ -1,5 +1,6 @@
 //! Explicit review admission and actionable focus diagnostics across CLI/RPC.
 use super::*;
+use crate::app::tests::zero_share_spawn_streak::spawn_isolated_engine;
 use boss_protocol::{DispatchFocus, DispatchFocusTargetKind};
 
 fn focused_state() -> (Arc<ServerState>, tempfile::TempDir) {
@@ -186,24 +187,6 @@ async fn cli(args: &[&str]) -> std::process::Output {
     .expect("CLI did not complete its request")
 }
 
-/// Serve `handle_frontend_connection` without building its future on the
-/// caller thread. Linux CI's sandbox stack overflows when that future is
-/// constructed inline in a `#[tokio::test]` current-thread runtime.
-fn spawn_test_frontend(
-    listener: tokio::net::UnixListener,
-    server_state: Arc<ServerState>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let server_state = server_state.clone();
-            tokio::spawn(boss_engine_utils::heap_future::on_heap(move || {
-                super::super::super::handle_frontend_connection(stream, server_state, None)
-            }));
-        }
-    })
-}
-
 #[tokio::test]
 async fn diagnosed_bypass_and_guide_refusal_commands_pass_cli_and_engine() {
     for diagnose_guide in [true, false] {
@@ -232,8 +215,7 @@ async fn diagnosed_bypass_and_guide_refusal_commands_pass_cli_and_engine() {
             )
             .unwrap();
         let socket = dir.path().join("frontend.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let server = spawn_test_frontend(listener, state.clone());
+        let (server, _client_api) = spawn_isolated_engine(&socket, state.clone()).await;
         for id in [&comparison, &guide.id] {
             let output = cli(&["--socket-path", socket.to_str().unwrap(), "agents", "launch", id]).await;
             assert!(!output.status.success());
@@ -337,8 +319,7 @@ async fn never_admitted_review_recovery_command_starts_both_reviewers() {
     let diagnosed = String::from_utf8(output.stdout).unwrap();
     assert_eq!(advertised(&diagnosed), command, "{diagnosed}");
     let socket = dir.path().join("never-admitted.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = spawn_test_frontend(listener, state.clone());
+    let (server, _client_api) = spawn_isolated_engine(&socket, state.clone()).await;
     let output = cli(&["--socket-path", socket.to_str().unwrap(), "agents", "launch", &guide.id]).await;
     assert!(!output.status.success());
     assert_eq!(advertised(&String::from_utf8(output.stderr).unwrap()), command);
@@ -405,8 +386,7 @@ async fn held_answer_agent_launch_flow(
     execution_id: String,
 ) {
     let socket = dir.path().join("frontend.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = spawn_test_frontend(listener, state.clone());
+    let (server, _client_api) = spawn_isolated_engine(&socket, state.clone()).await;
     let expected = format!("bossctl agents launch {comment_id}");
     let output = cli(&[
         "dispatch",
