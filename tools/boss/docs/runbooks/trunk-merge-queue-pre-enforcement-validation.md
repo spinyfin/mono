@@ -1,12 +1,12 @@
 # Trunk merge queue: pre-enforcement validation
 
-This runbook covers the operator-run exercise required before flipping
-flunge to queue-only branch-protection enforcement: one real merge and one
+This runbook is the operator-run post-enforcement exercise for flunge's
+queue-only branch protection (flipped on 2026-07-22): one real merge and one
 deliberate eviction through the full Trunk-queue-backed path, with Boss
-already wired end to end (design items 1–9 are merged). It intentionally
-stops short of the enforcement flip itself — see
-[the design's flag-day section](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#misconfiguration-detection-and-enforcement-flag-day)
-for that, once this checklist is green.
+already wired end to end (design items 1–9 are merged). The enforcement
+flip itself is recorded in
+[the design's flag-day section](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#misconfiguration-detection-and-enforcement-flag-day);
+the remaining work here is the outstanding Step 2 scratch-PR eviction.
 
 See [`tools/boss/docs/designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md`](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md)
 for the architecture and rationale.
@@ -87,11 +87,8 @@ intent are a documented no-op).
 
 ## Recording the result
 
-This checklist is the gate for
-[design item 10](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#proposed-implementation-task-breakdown)'s
-enforcement flip. Do not proceed to branch-protection changes on
-`brianduff/flunge` until every step above is confirmed green. The enforcement
-flip itself was executed on 2026-07-22 (flunge `main` has been queue-only since
-then); the deliberate scratch-PR eviction in Step 2 is still outstanding. See
+The enforcement flip itself was executed on 2026-07-22 (flunge `main` has been
+queue-only since then). The remaining work is the deliberate scratch-PR
+eviction in Step 2, a post-enforcement exercise. See
 [the design's flag-day section](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#misconfiguration-detection-and-enforcement-flag-day)
 for details.
