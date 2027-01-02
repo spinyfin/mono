@@ -65,8 +65,8 @@ final class MergeRepairReviewTests: XCTestCase {
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
         }
-        XCTAssertLessThanOrEqual(abs(heights[2] - heights[1]), 40, "twenty items add only the remaining-count row")
-        XCTAssertLessThan(heights[3], heights[1], "a huge item cannot become a text wall")
+        XCTAssertEqual(heights[2], heights[1], "collapsed evidence does not change popover height")
+        XCTAssertEqual(heights[3], heights[1], "oversized evidence stays collapsed")
     }
     func testFileLinksPointAtSpecificDiffsInThePullRequest() throws {
         let item = WorkMergeRepairReview.Item(file: "src/feature.rs", description: "Changes enrollment")
@@ -128,14 +128,14 @@ final class MergeRepairReviewTests: XCTestCase {
             ["file": "tools/boss/b.rs", "description": "Changed since approval"],
         ], concern: "The patches are too large to compare automatically.")
         XCTAssertEqual(legacy.summary, "Merge: review needed")
-        XCTAssertTrue(legacy.detail.contains("too large to compare automatically"))
+        XCTAssertFalse(legacy.detail.contains("too large to compare automatically"))
         XCTAssertFalse(legacy.detail.localizedCaseInsensitiveContains("changes above"))
         XCTAssertEqual(legacy.repairReview?.items.count, 2)
 
         let missing = try decodedReviewStatus(items: [], concern:
             "Automatic merge review paused before per-file difference details were recorded.")
         XCTAssertEqual(missing.summary, "Merge: review needed")
-        XCTAssertTrue(missing.detail.contains("before per-file difference details were recorded"))
+        XCTAssertFalse(missing.detail.contains("before per-file difference details were recorded"))
         XCTAssertFalse(missing.detail.contains("Inspect the file differences below."))
         XCTAssertFalse(missing.detail.localizedCaseInsensitiveContains("changes above"))
         XCTAssertEqual(missing.repairReview?.items.count, 0)
@@ -158,7 +158,15 @@ final class MergeRepairReviewTests: XCTestCase {
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
             let labels = accessibilityText(in: host)
-            XCTAssertEqual(labels.contains("Open changed files"), variant.repairReview?.items.isEmpty == true)
+            XCTAssertTrue(labels.contains("Details"))
+            XCTAssertFalse(labels.contains("Open changed files"))
+            XCTAssertFalse(labels.contains(try XCTUnwrap(variant.repairReview?.primaryConcern)))
+            let expandedHost = NSHostingView(rootView: WorkCardStatusPopoverContent(status: variant, detailsExpanded: true))
+            window.contentView = expandedHost
+            expandedHost.layoutSubtreeIfNeeded()
+            let expanded = accessibilityText(in: expandedHost)
+            XCTAssertTrue(expanded.contains(try XCTUnwrap(variant.repairReview?.primaryConcern)))
+            XCTAssertEqual(expanded.contains("Open changed files"), variant.repairReview?.items.isEmpty == true)
         }
 
         let missingDetailWindow = MergeRepairReviewWindow.makeWindow(
@@ -186,7 +194,7 @@ final class MergeRepairReviewTests: XCTestCase {
             "description": "", "status": "in_review", "created_at": "", "updated_at": "",
             "pr_url": "https://github.com/spinyfin/mono/pull/4494",
             "merge_popover_status": [
-                "summary": "Merge: review needed", "detail": concern, "tone": "attention",
+                "summary": "Merge: review needed", "detail": "Open the pull request to inspect the repair.", "tone": "attention",
                 "repair_review": ["summary": "Review the automatic repair.", "primary_concern": concern,
                                   "detail": concern, "items": items],
             ],

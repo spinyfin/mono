@@ -61,6 +61,7 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
         "mergeIntent",
         "mergeBlockingState",
         "mergePopoverStatus",
+        "backgroundReviewState",
         "fileCountAllowance",
         "prMergeableState",
         "conflictResolutionDeferred",
@@ -1014,6 +1015,16 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
                     t.mergePopoverStatus = WorkMergePopoverStatus(
                         summary: "Merge: resolving conflicts", detail: "Boss is fixing the conflict.", tone: "progress"
                     )
+                    return t
+                }
+            ),
+            Case(
+                name: "backgroundReviewState",
+                context: review,
+                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/4") },
+                mutate: {
+                    var t = $0
+                    t.backgroundReviewState = "evaluating"
                     return t
                 }
             ),

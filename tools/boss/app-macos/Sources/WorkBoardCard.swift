@@ -164,38 +164,18 @@ struct WorkBoardCardItem: View {
         }
         // Each step the merge popover can offer is served by the action the
         // card already has for it; a step this card cannot serve has none.
-        let parkedProjectID = task.isParkedViaProject ? task.parkedVia.map { String($0.dropFirst("project:".count)) } : nil
-        let mergeActions = WorkMergeActionHandlers(
-            workItemID: task.id,
-            startReview: task.prURL.flatMap { url in
-                guard let identity = parseGitHubPRURL(url), let prNumber = Int(identity.number) else {
-                    return nil
-                }
-                return {
-                    model.startAIReview(
-                        target: WorkCardStatus.StartAIReviewTarget(
-                            workItemID: task.id,
-                            prNumber: prNumber,
-                            repo: "\(identity.org)/\(identity.repo)"
-                        )
-                    )
-                }
-            },
-            requestMerge: onMergeWhenReady
-                ?? (task.offersMergeRetryInMerging ? { model.mergeWhenReady(for: task, origin: .board) } : nil),
-            requestMergeWithConsent: onMergeWhenReadyWithConsent
+        let mergeActions: WorkMergeActionHandlers = {
+            var actions = popover.mergeActions
+            actions.requestMerge = onMergeWhenReady
+                ?? (task.offersMergeRetryInMerging ? { model.mergeWhenReady(for: task, origin: .board) } : nil)
+            actions.requestMergeWithConsent = onMergeWhenReadyWithConsent
                 ?? (task.offersMergeRetryInMerging
                     ? { captured in model.mergeWhenReady(for: task, origin: .board, consent: .captured(captured)) }
-                    : nil),
-            designPlanSignoff: task.designPlanSignoff,
-            willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
-            openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
-            openRunningRevision: revealRunningRevision,
-            readReviewFindings: popover.onRevealFindings,
-            unpark: task.hasOwnParkStamp && !task.isParkedViaProject ? { model.unpark(id: task.id) } : nil,
-            unparkProject: parkedProjectID.map { projectID in { model.unpark(id: projectID) } },
-            resumeDispatch: { model.resumeDispatch() }
-        )
+                    : nil)
+            actions.openRevision = task.hasInProgressRevision ? revealActiveRevision : nil
+            actions.openRunningRevision = revealRunningRevision
+            return actions
+        }()
 
         let selectCard: () -> Void = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {

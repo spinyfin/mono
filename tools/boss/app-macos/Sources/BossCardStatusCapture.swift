@@ -214,6 +214,10 @@ enum BossCardStatusCapture {
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        if let page = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-status-rules=") }) {
+            BossStatusRulesCapture.start(path: path, kind: String(page.dropFirst("--capture-status-rules=".count)))
+            return
+        }
         let view = VStack(alignment: .leading, spacing: 20) {
             Text("Kanban card states").font(.title2.bold())
             ForEach(0..<4) { row in
@@ -644,6 +648,7 @@ enum BossCardStatusCapture {
                         deletedAt: nil, createdAt: "", updatedAt: ""
                     )
                     task.mergePopoverStatus = status
+                    task.backgroundReviewState = row["background_review_state"] as? String
                     return (status.summary, WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review)))
                 }
             } catch {
