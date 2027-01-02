@@ -378,35 +378,25 @@ pub const WORKER_PAGE_SIZE: usize = 8;
 
 /// Number of interactive-worker pages. Page 0 is the home page the
 /// dispatcher fills first; later pages are strict spillover pages claimed
-/// only once every lower page is occupied. Bumping this is the single
-/// knob that adds another page of capacity — but a main index above 16 needs
-/// a legacy slot in the codec (`boss_protocol::worker_identity`), so growing
-/// past 4 pages also needs a new slot range there.
+/// only once every lower page is occupied. Follows from the pool ceiling.
 ///
 /// Every page after the first is also where automation may spill when the
 /// automation pool is full, and where a mainline item can reclaim a slot by
 /// preempting such a spill — page 0 is never touched by either mechanism.
 /// See `boss_engine::dispatch_spillover`.
-pub const WORKER_PAGE_COUNT: usize = 4;
+pub const WORKER_PAGE_COUNT: usize = MAX_WORKER_POOL_SIZE.div_ceil(WORKER_PAGE_SIZE);
 
 /// Hard cap on the interactive/main worker pool. The runtime config can
 /// request a smaller pool, but values above this are clamped (with a
-/// warning). Derived from the page geometry: `WORKER_PAGE_SIZE *
-/// WORKER_PAGE_COUNT` (currently 32 = four pages of 8). Pool-namespace
-/// derivations (`worker_id_for_slot`, `slot_id_from_worker_id`, and the app's
-/// mirrored `interactivePoolSize`) must agree with it so the interactive,
-/// automation, review and progression ranges stay disjoint and engine/app
-/// agree on the slot namespace. Main indexes 1..=16 use legacy slots 1..=16
-/// and 17..=32 use legacy slots 45..=60 (see `boss_protocol::worker_identity`),
-/// with explicit overflow indexes 33..=40 in slots 61..=68, so the other
-/// pools' slot numbers never moved.
-pub const MAX_WORKER_POOL_SIZE: usize = WORKER_PAGE_SIZE * WORKER_PAGE_COUNT;
+/// warning). The slot layout (`tools/boss/worker-slot-layout`, through
+/// `boss_protocol::worker_identity`) defines it.
+pub const MAX_WORKER_POOL_SIZE: usize = boss_protocol::worker_identity::MAIN_WORKER_CAPACITY;
 
 /// Hard cap on the automation worker pool. The runtime config can request a
 /// smaller pool via `BOSS_AUTOMATION_POOL_SIZE`, but values above this are
-/// clamped. Sized at 8 because automation demand regularly exceeds a smaller
-/// pool.
-pub const MAX_AUTOMATION_POOL_SIZE: usize = 8;
+/// clamped. The slot layout sizes it generously because automation demand
+/// regularly exceeds a smaller pool.
+pub const MAX_AUTOMATION_POOL_SIZE: usize = boss_protocol::worker_identity::AUTOMATION_WORKER_CAPACITY;
 
 pub use boss_engine_storage_values::pool_policy::{
     DEFAULT_REVIEW_POOL_SIZE, MAX_PROGRESSION_POOL_SIZE, MAX_REVIEW_POOL_SIZE,
@@ -737,6 +727,22 @@ fn log_pool_claim(worker_id: &str, execution_id: &str, selection: &str) {
     tracing::info!(worker_id, execution_id, selection, "worker_pool_claim worker claimed");
 }
 
+fn dispatch_pool_for_prefix(prefix: &'static str) -> boss_protocol::DispatchPool {
+    match prefix {
+        "worker-" => boss_protocol::DispatchPool::Main,
+        AUTOMATION_WORKER_ID_PREFIX => boss_protocol::DispatchPool::Automation,
+        REVIEW_WORKER_ID_PREFIX => boss_protocol::DispatchPool::Review,
+        PROGRESSION_WORKER_ID_PREFIX => boss_protocol::DispatchPool::Progression,
+        _ => unreachable!("unknown worker-pool prefix {prefix}"),
+    }
+}
+
+fn worker_id_for_ordinal(prefix: &'static str, ordinal: usize) -> String {
+    let index = boss_protocol::worker_identity::index_for_ordinal(dispatch_pool_for_prefix(prefix), ordinal)
+        .unwrap_or_else(|| panic!("{prefix} ordinal {ordinal} is outside the slot layout"));
+    format!("{prefix}{index}")
+}
+
 impl WorkerPool {
     pub fn new(size: usize) -> Self {
         Self::new_with_prefix(size, "worker-", MAX_WORKER_POOL_SIZE, true)
@@ -777,8 +783,8 @@ impl WorkerPool {
             size
         };
         let workers = (0..clamped)
-            .map(|index| WorkerSlot {
-                worker_id: format!("{}{}", prefix, index + 1),
+            .map(|ordinal| WorkerSlot {
+                worker_id: worker_id_for_ordinal(prefix, ordinal),
                 execution_id: None,
                 last_workspace_id: None,
                 working: false,
@@ -957,7 +963,7 @@ impl WorkerPool {
         }
         let new_index = inner.workers.len();
         let worker = WorkerSlot {
-            worker_id: format!("{}{}", self.prefix, new_index + 1),
+            worker_id: worker_id_for_ordinal(self.prefix, new_index),
             execution_id: Some(execution_id.to_owned()),
             last_workspace_id: None,
             working: false,
@@ -995,14 +1001,15 @@ impl WorkerPool {
         // their canonical identity before adopting a surviving pane in that slot.
         if self.allows_overflow {
             let index = worker_id.strip_prefix(self.prefix).and_then(|suffix| {
-                let index = suffix.parse::<usize>().ok()?;
+                let index = suffix.parse::<u32>().ok()?;
                 (suffix == index.to_string()).then_some(index)
             });
-            if let Some(index) = index.filter(|&index| {
-                index > self.hard_cap && index <= self.hard_cap + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
-            }) {
-                while inner.workers.len() < index {
-                    let worker_id = format!("{}{}", self.prefix, inner.workers.len() + 1);
+            if let Some(ordinal) = index.and_then(boss_protocol::worker_identity::ordinal_for_main_index)
+                && ordinal >= self.hard_cap
+                && ordinal < self.hard_cap + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
+            {
+                while inner.workers.len() <= ordinal {
+                    let worker_id = worker_id_for_ordinal(self.prefix, inner.workers.len());
                     inner.workers.push(WorkerSlot {
                         worker_id,
                         execution_id: None,
@@ -1974,11 +1981,6 @@ mod tests {
 
     const PAGE: usize = 8;
 
-    /// Legacy slots 1..=16 are the lower half of the main pool; automation,
-    /// review and progression follow them, and the upper half of the main
-    /// pool (indexes 17..=32) sits above progression at slots 45..=60.
-    const LOWER_MAIN_SLOTS: u8 = 16;
-
     fn slots(occupied: &[bool]) -> Vec<SlotView> {
         occupied
             .iter()
@@ -2038,287 +2040,34 @@ mod tests {
         assert_eq!(fallback, w_a);
     }
 
-    /// `worker-{N}` and slot N must round-trip 1:1. The
-    /// engine-owns-slots refactor depends on this — the runner
-    /// derives the pane slot it sends to the app from the worker
-    /// id the coordinator handed it. A regression in either format
-    /// or parse would silently re-introduce two independent
-    /// numbering systems.
-    #[test]
-    fn worker_id_and_slot_id_round_trip() {
-        // Covers the full 32-slot interactive pool. Indexes 1..=16 map
-        // to the same legacy slot; 17..=32 map to slots 45..=60.
-        for index in 1u8..=MAX_WORKER_POOL_SIZE as u8 {
-            let slot = if index <= LOWER_MAIN_SLOTS { index } else { index + 28 };
-            let worker_id = worker_id_for_slot(slot);
-            assert_eq!(worker_id, format!("worker-{index}"));
-            assert_eq!(slot_id_from_worker_id(&worker_id), Some(slot));
+    #[tokio::test]
+    async fn worker_pool_mints_main_ids_from_layout_ordinals() {
+        let pool = WorkerPool::new(MAX_WORKER_POOL_SIZE);
+        for ordinal in 0..MAX_WORKER_POOL_SIZE {
+            let worker = pool.claim_worker(&format!("exec-{ordinal}"), None).await.unwrap();
+            let index = boss_protocol::worker_identity::main_index_for_ordinal(ordinal).unwrap();
+            assert_eq!(worker, format!("worker-{index}"));
         }
+        assert!(pool.claim_worker("overflow", None).await.is_none());
     }
 
+    /// Wrappers must match the protocol codec. Allocation, uniqueness and
+    /// rejection live in the protocol tests; these keep a few persisted
+    /// identities so a slot remap cannot slip through the helper layer.
     #[test]
-    fn a_full_main_pool_round_trips_through_worker_ids_and_slots() {
-        let pool_ids: Vec<String> = (1..=MAX_WORKER_POOL_SIZE).map(|n| format!("worker-{n}")).collect();
-        assert_eq!(pool_ids.len(), 32);
-        let slots: Vec<u8> = pool_ids.iter().map(|id| slot_id_from_worker_id(id).unwrap()).collect();
-        let mut unique = slots.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), 32, "every main worker gets its own slot");
-        for (id, slot) in pool_ids.iter().zip(&slots) {
-            assert_eq!(&worker_id_for_slot(*slot), id);
-            assert!(
-                (1..=16).contains(slot) || (45..=60).contains(slot),
-                "main slot {slot} outside the main ranges"
-            );
-        }
-        // The non-main pools keep their slots and are not main slots.
-        for slot in 17u8..=44 {
-            assert!(!worker_id_for_slot(slot).starts_with("worker-"), "slot {slot}");
-            assert_eq!(worker_page_label(slot), None, "slot {slot}");
-        }
-    }
+    fn worker_id_helpers_delegate_to_the_protocol_codec() {
+        use boss_protocol::worker_identity::WorkerSlotIdentity;
 
-    #[test]
-    fn slot_id_from_worker_id_accepts_automation_pool_format() {
-        // Automation-pool ordinals are offset by the lower main range (16) so the
-        // two pools occupy disjoint slot ranges: interactive 1..=16, automation 17..=24.
-        for ordinal in 1u8..=MAX_AUTOMATION_POOL_SIZE as u8 {
-            let auto_worker_id = format!("auto-worker-{ordinal}");
-            let expected_slot = ordinal + LOWER_MAIN_SLOTS;
-            assert_eq!(
-                slot_id_from_worker_id(&auto_worker_id),
-                Some(expected_slot),
-                "expected Some({expected_slot}) for {auto_worker_id:?}"
-            );
-        }
-        assert_eq!(slot_id_from_worker_id("auto-worker-0"), None);
-        assert_eq!(slot_id_from_worker_id("auto-worker-"), None);
-        assert_eq!(slot_id_from_worker_id("auto-worker-abc"), None);
-    }
-
-    #[test]
-    fn worker_id_for_slot_round_trips_with_slot_id_from_worker_id() {
-        // Interactive pool: slots 1..=16 → "worker-N" → back to the same slot,
-        // and slots 45..=60 → "worker-17..=32".
-        for slot in 1u8..=LOWER_MAIN_SLOTS {
-            let wid = worker_id_for_slot(slot);
-            assert_eq!(wid, format!("worker-{slot}"));
-            assert_eq!(slot_id_from_worker_id(&wid), Some(slot));
-        }
-        for slot in 45u8..=60 {
-            let wid = worker_id_for_slot(slot);
-            assert_eq!(wid, format!("worker-{}", slot - 28));
-            assert_eq!(slot_id_from_worker_id(&wid), Some(slot));
-        }
-        // Automation pool: slots 17..=24 → "auto-worker-M" → back to the same slot.
-        let automation_end = LOWER_MAIN_SLOTS + MAX_AUTOMATION_POOL_SIZE as u8;
-        for slot in (LOWER_MAIN_SLOTS + 1)..=automation_end {
-            let wid = worker_id_for_slot(slot);
-            let expected_ordinal = slot as usize - LOWER_MAIN_SLOTS as usize;
-            assert_eq!(wid, format!("auto-worker-{expected_ordinal}"));
-            assert_eq!(slot_id_from_worker_id(&wid), Some(slot));
-        }
-        // Review pool: slots 25..=40 → "review-M" → back to the same slot.
-        for slot in (automation_end + 1)..=(automation_end + MAX_REVIEW_POOL_SIZE as u8) {
-            let wid = worker_id_for_slot(slot);
-            let expected_ordinal = slot as usize - LOWER_MAIN_SLOTS as usize - MAX_AUTOMATION_POOL_SIZE;
-            assert_eq!(wid, format!("review-{expected_ordinal}"));
-            assert_eq!(slot_id_from_worker_id(&wid), Some(slot));
-        }
-    }
-
-    #[test]
-    fn slot_id_from_worker_id_accepts_review_pool_format() {
-        // Review-pool ordinals are offset past both the interactive (16) and
-        // automation (8) ranges, so they occupy slots 25..=40 — disjoint
-        // from every other pool.
-        for ordinal in 1u8..=MAX_REVIEW_POOL_SIZE as u8 {
-            let review_worker_id = format!("review-{ordinal}");
-            let expected_slot = ordinal + LOWER_MAIN_SLOTS + MAX_AUTOMATION_POOL_SIZE as u8;
-            assert_eq!(
-                slot_id_from_worker_id(&review_worker_id),
-                Some(expected_slot),
-                "expected Some({expected_slot}) for {review_worker_id:?}"
-            );
-        }
-        assert_eq!(slot_id_from_worker_id("review-0"), None);
-        assert_eq!(slot_id_from_worker_id("review-"), None);
-        assert_eq!(slot_id_from_worker_id("review-abc"), None);
-    }
-
-    #[test]
-    fn review_pool_slots_are_disjoint_from_other_pools() {
-        // The slot IDs produced by review-N (25..=40) must not overlap
-        // with any interactive-pool (1..=16) or automation-pool (17..=24) slot.
-        let automation_ceiling = LOWER_MAIN_SLOTS as usize + MAX_AUTOMATION_POOL_SIZE;
-        for ordinal in 1u8..=MAX_REVIEW_POOL_SIZE as u8 {
-            let review_wid = format!("review-{ordinal}");
-            let slot = slot_id_from_worker_id(&review_wid).unwrap();
-            assert!(
-                slot as usize > automation_ceiling,
-                "review-{ordinal} must map to slot > {automation_ceiling}, got {slot}"
-            );
-            // Verify the reverse also works: the slot maps back to a review- id.
-            let back = worker_id_for_slot(slot);
-            assert!(
-                back.starts_with(REVIEW_WORKER_ID_PREFIX),
-                "slot {slot} must produce a review-pool worker_id, got {back:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn progression_pool_slots_follow_the_review_range_and_round_trip() {
-        // progression-N maps past the interactive (16), automation (8) and
-        // review (16) ranges, so it never collides with another pool.
-        let review_ceiling = LOWER_MAIN_SLOTS as usize + MAX_AUTOMATION_POOL_SIZE + MAX_REVIEW_POOL_SIZE;
-        for ordinal in 1u8..=MAX_PROGRESSION_POOL_SIZE as u8 {
-            let wid = format!("progression-{ordinal}");
-            let slot = slot_id_from_worker_id(&wid).unwrap();
-            assert_eq!(slot as usize, review_ceiling + ordinal as usize);
-            assert_eq!(worker_id_for_slot(slot), wid);
-            assert_eq!(
-                worker_page_label(slot),
-                None,
-                "no interactive page for a progression slot"
-            );
-            assert_eq!(pool_dispatch_policy_for_worker_id(&wid), None);
-        }
-        assert_eq!(slot_id_from_worker_id("progression-0"), None);
-        assert_eq!(slot_id_from_worker_id("progression-"), None);
-        assert_eq!(slot_id_from_worker_id("progression-abc"), None);
-        // The last review slot is still a review slot.
-        assert_eq!(
-            worker_id_for_slot(review_ceiling as u8),
-            format!("review-{MAX_REVIEW_POOL_SIZE}")
-        );
-    }
-
-    #[test]
-    fn automation_pool_slots_are_disjoint_from_regular_pool() {
-        // The slot IDs produced by auto-worker-N (17..=24) must not
-        // overlap with any interactive-pool slot (1..=16).
-        for ordinal in 1u8..=MAX_AUTOMATION_POOL_SIZE as u8 {
-            let auto_wid = format!("auto-worker-{ordinal}");
-            let slot = slot_id_from_worker_id(&auto_wid).unwrap();
-            assert!(
-                slot > LOWER_MAIN_SLOTS,
-                "auto-worker-{ordinal} must map to slot > {LOWER_MAIN_SLOTS}, got {slot}"
-            );
-            // Verify the reverse also works: the slot maps back to an auto-worker- id.
-            let back = worker_id_for_slot(slot);
-            assert!(
-                back.starts_with(AUTOMATION_WORKER_ID_PREFIX),
-                "slot {slot} must produce an automation-pool worker_id, got {back:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn shared_legacy_codec_preserves_remote_slots_and_rejects_pool_overflow() {
-        for slot in 200..=255 {
-            let id = format!("worker-{slot}");
-            assert_eq!(worker_id_for_slot(slot), id);
-            assert_eq!(slot_id_from_worker_id(&id), Some(slot));
-        }
-        for id in ["worker-41", "worker-199", "auto-worker-9", "review-17", "progression-5"] {
-            assert_eq!(slot_id_from_worker_id(id), None);
-        }
-    }
-
-    #[test]
-    fn try_worker_id_for_slot_handles_invalid_and_valid_slots() {
-        assert_eq!(try_worker_id_for_slot(0), None);
-        for slot in 69..=199 {
-            assert_eq!(try_worker_id_for_slot(slot), None, "slot {slot} must be unallocated");
+        for slot in 0..=u8::MAX {
+            let expected =
+                WorkerSlotIdentity::from_legacy_slot(slot).and_then(|identity| identity.to_legacy_worker_id());
+            assert_eq!(try_worker_id_for_slot(slot), expected, "slot {slot}");
+            if let Some(id) = try_worker_id_for_slot(slot) {
+                assert_eq!(slot_id_from_worker_id(&id), Some(slot), "{id}");
+                assert_eq!(worker_id_for_slot(slot), id);
+            }
         }
         assert_eq!(try_worker_id_for_slot(45).as_deref(), Some("worker-17"));
-        assert_eq!(try_worker_id_for_slot(60).as_deref(), Some("worker-32"));
-        assert_eq!(try_worker_id_for_slot(1).as_deref(), Some("worker-1"));
-        assert_eq!(try_worker_id_for_slot(16).as_deref(), Some("worker-16"));
-        assert_eq!(try_worker_id_for_slot(17).as_deref(), Some("auto-worker-1"));
-        assert_eq!(try_worker_id_for_slot(25).as_deref(), Some("review-1"));
-        assert_eq!(try_worker_id_for_slot(41).as_deref(), Some("progression-1"));
-        assert_eq!(try_worker_id_for_slot(200).as_deref(), Some("worker-200"));
-        assert_eq!(try_worker_id_for_slot(255).as_deref(), Some("worker-255"));
-    }
-
-    #[test]
-    fn legacy_codec_boundaries_match_pool_size_constants() {
-        use boss_protocol::DispatchPool;
-        use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool};
-
-        let main_end = LOWER_MAIN_SLOTS;
-        let upper_main_count = MAX_WORKER_POOL_SIZE as u8 - LOWER_MAIN_SLOTS;
-        let auto_end = main_end + MAX_AUTOMATION_POOL_SIZE as u8;
-        let review_end = auto_end + MAX_REVIEW_POOL_SIZE as u8;
-        let progression_end = review_end + MAX_PROGRESSION_POOL_SIZE as u8;
-
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(main_end),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), LOWER_MAIN_SLOTS as u32)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(main_end + 1),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Automation), 1)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(auto_end),
-            WorkerSlotIdentity::new(
-                WorkerSlotPool::Local(DispatchPool::Automation),
-                MAX_AUTOMATION_POOL_SIZE as u32
-            )
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(auto_end + 1),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Review), 1)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(review_end),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Review), MAX_REVIEW_POOL_SIZE as u32)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(review_end + 1),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Progression), 1)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(progression_end),
-            WorkerSlotIdentity::new(
-                WorkerSlotPool::Local(DispatchPool::Progression),
-                MAX_PROGRESSION_POOL_SIZE as u32
-            )
-        );
-        // The upper half of the main pool (indexes 17..=MAX_WORKER_POOL_SIZE)
-        // follows the progression range, so no other pool's slots moved.
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(progression_end + 1),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), LOWER_MAIN_SLOTS as u32 + 1)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(progression_end + upper_main_count),
-            WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), MAX_WORKER_POOL_SIZE as u32)
-        );
-        assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(
-                progression_end + upper_main_count + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW as u8 + 1
-            ),
-            None
-        );
-        // Every main index up to the pool ceiling encodes; the next does not.
-        for index in 1..=MAX_WORKER_POOL_SIZE as u32 {
-            let identity = WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), index).unwrap();
-            assert!(identity.to_legacy_slot().is_some(), "main index {index}");
-        }
-        assert_eq!(
-            WorkerSlotIdentity::new(
-                WorkerSlotPool::Local(DispatchPool::Main),
-                (MAX_WORKER_POOL_SIZE + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW) as u32 + 1
-            )
-            .unwrap()
-            .to_legacy_slot(),
-            None
-        );
     }
 
     #[test]
@@ -2496,9 +2245,9 @@ mod tests {
         assert_eq!(select_spill_claim_index(&s, None, PAGE), None);
     }
 
-    /// A 32-slot pool: `bridge_busy` of page 0 and `rest_busy` slots of pages
-    /// 1..=3 occupied, each filled from the low index.
-    fn paged_32(bridge_busy: usize, rest_busy: usize) -> Vec<SlotView> {
+    /// A full-capacity pool: `bridge_busy` of page 0 and `rest_busy` slots
+    /// after page 0 occupied, each filled from the low index.
+    fn paged_full_capacity(bridge_busy: usize, rest_busy: usize) -> Vec<SlotView> {
         let flags: Vec<bool> = (0..MAX_WORKER_POOL_SIZE)
             .map(|i| {
                 if i < PAGE {
@@ -2515,29 +2264,42 @@ mod tests {
     fn spill_continues_onto_every_page_after_the_first() {
         // Lower Decks (page 1) is full; spill moves on to page 2, then page 3,
         // and Bridge Crew stays untouched throughout.
-        assert_eq!(select_spill_claim_index(&paged_32(0, 0), None, PAGE), Some(8));
-        assert_eq!(select_spill_claim_index(&paged_32(0, 8), None, PAGE), Some(16));
-        assert_eq!(select_spill_claim_index(&paged_32(8, 20), None, PAGE), Some(28));
-        assert_eq!(select_spill_claim_index(&paged_32(0, 24), None, PAGE), None);
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, 0), None, PAGE),
+            Some(8)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, 8), None, PAGE),
+            Some(16)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(8, 20), None, PAGE),
+            Some(28)
+        );
+        assert_eq!(
+            select_spill_claim_index(&paged_full_capacity(0, MAX_WORKER_POOL_SIZE - PAGE), None, PAGE),
+            None
+        );
     }
 
     #[test]
     fn spill_affinity_can_pick_a_later_page_but_never_bridge_crew() {
-        let mut s = paged_32(0, 0);
+        let mut s = paged_full_capacity(0, 0);
         s[20].last_workspace_id = Some("ws-warm".to_owned());
         assert_eq!(select_spill_claim_index(&s, Some("ws-warm"), PAGE), Some(20));
-        let mut s = paged_32(0, 0);
+        let mut s = paged_full_capacity(0, 0);
         s[2].last_workspace_id = Some("ws-warm".to_owned());
         assert_eq!(select_spill_claim_index(&s, Some("ws-warm"), PAGE), Some(8));
     }
 
     #[tokio::test]
-    async fn a_full_32_slot_pool_claims_every_slot_in_order_then_refuses() {
+    async fn a_full_pool_claims_every_slot_in_order_then_refuses() {
         let pool = WorkerPool::new(MAX_WORKER_POOL_SIZE);
-        assert_eq!(pool.capacity().await, 32);
-        for n in 1..=MAX_WORKER_POOL_SIZE {
-            let claimed = pool.claim_worker(&format!("e-{n}"), None).await.unwrap();
-            assert_eq!(claimed, format!("worker-{n}"));
+        assert_eq!(pool.capacity().await, MAX_WORKER_POOL_SIZE);
+        for ordinal in 0..MAX_WORKER_POOL_SIZE {
+            let claimed = pool.claim_worker(&format!("e-{ordinal}"), None).await.unwrap();
+            let index = boss_protocol::worker_identity::main_index_for_ordinal(ordinal).unwrap();
+            assert_eq!(claimed, format!("worker-{index}"));
             assert!(slot_id_from_worker_id(&claimed).is_some());
         }
         assert!(pool.claim_worker("overflow", None).await.is_none());

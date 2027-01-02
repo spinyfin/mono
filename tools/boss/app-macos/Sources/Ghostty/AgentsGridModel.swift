@@ -49,7 +49,7 @@ final class AgentsGridModel: ObservableObject {
     private var lastCell = PaneSize(width: 0, height: 0)
     private var quietTask: Task<Void, Never>?
 
-    static let defaultPoolStrip = "Interactive 0/\(WorkersWorkspaceModel.workerSlotCount) · Automation 0/8 · Review 0/16"
+    static let defaultPoolStrip = "Interactive 0/\(WorkersWorkspaceModel.workerSlotCount) · Automation 0/\(WorkersWorkspaceModel.automationSlotCount) · Review 0/\(WorkersWorkspaceModel.maxReviewSlotCount)"
 
     /// Provisional metrics for the fixed 10pt worker font. Membership can
     /// arrive without any attached viewer, so pagination must not depend on

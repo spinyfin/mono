@@ -1,0 +1,39 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# The one authoritative local worker-slot layout: the slot codec, the app's
+# generated Swift declarations and the coordinator instructions all derive
+# from it. Deliberately dependency-free so the Swift generator stays cheap to
+# build in the exec configuration.
+rust_library(
+    name = "worker-slot-layout",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "boss_worker_slot_layout",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/coordinator-prompt:__pkg__",
+        "//tools/boss/protocol:__pkg__",
+    ],
+)
+
+# Prints the app's Swift declarations to stdout.
+rust_binary(
+    name = "swift_generator",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+    deps = [":worker-slot-layout"],
+)
+
+rust_test(
+    name = "worker-slot-layout_test",
+    size = "small",
+    crate = ":worker-slot-layout",
+    edition = "2024",
+)

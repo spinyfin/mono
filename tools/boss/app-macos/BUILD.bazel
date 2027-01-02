@@ -95,8 +95,8 @@ swift_library(
     # (matching Package.swift's `exclude:`); leaving it in the glob would give
     # the app a second, shadowing copy of the type it imports.
     #
-    # Sources/EngineBinaryName.swift, DriverRoutingLabels.swift, and
-    # CoordinatorClassificationRules.swift are excluded too: they are
+    # Sources/EngineBinaryName.swift, DriverRoutingLabels.swift,
+    # WorkerSlotLayout.swift and the coordinator files are excluded too: they are
     # checked-in copies of genrule outputs below, kept in the tree only so
     # SwiftPM/Xcode (which never see bazel genrules) can compile them. Bazel
     # itself keeps compiling the genrule outputs as the source of truth; the
@@ -111,12 +111,14 @@ swift_library(
             "Sources/CoordinatorPermissionsPolicy.swift",
             "Sources/DriverRoutingLabels.swift",
             "Sources/EngineBinaryName.swift",
+            "Sources/WorkerSlotLayout.swift",
         ],
     ) + [
         ":coordinator_classification_rules_swift",
         ":coordinator_permissions_policy_swift",
         ":driver_routing_labels_swift",
         ":engine_binary_name_swift",
+        ":worker_slot_layout_swift",
     ],
     copts = [
         # Mirror the swiftSettings define in Package.swift so @inlinable
@@ -1345,6 +1347,31 @@ sh_test(
     data = [
         "Sources/CoordinatorPermissionsPolicy.swift",
         ":coordinator_permissions_policy_swift",
+    ],
+)
+
+# Worker slot membership, capacity and coordinator slot wording come from the
+# Rust layout; SwiftPM/Xcode compile the checked-in copy.
+genrule(
+    name = "worker_slot_layout_swift",
+    outs = ["WorkerSlotLayout.swift"],
+    cmd = "$(location //tools/boss/worker-slot-layout:swift_generator) > $@",
+    tools = ["//tools/boss/worker-slot-layout:swift_generator"],
+)
+
+sh_test(
+    name = "worker_slot_layout_swift_up_to_date_test",
+    size = "small",
+    srcs = ["swift_source_up_to_date_test.sh"],
+    args = [
+        "$(location Sources/WorkerSlotLayout.swift)",
+        "$(location :worker_slot_layout_swift)",
+        "//tools/boss/app-macos:worker_slot_layout_swift",
+        "tools/boss/app-macos/Sources/WorkerSlotLayout.swift",
+    ],
+    data = [
+        "Sources/WorkerSlotLayout.swift",
+        ":worker_slot_layout_swift",
     ],
 )
 

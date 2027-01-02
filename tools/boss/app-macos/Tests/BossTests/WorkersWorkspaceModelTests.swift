@@ -579,18 +579,11 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
         )
     }
 
-    func testInteractivePoolCapacityAndAutomationBaseStayPinned() {
+    func testInitialPoolSizesComeFromTheLayout() {
         let model = WorkersWorkspaceModel()
-        XCTAssertEqual(WorkersWorkspaceModel.workerSlotCount, 32)
-        // The automation, review and progression slot ids must not move when
-        // the main pool grows past 16.
-        XCTAssertEqual(WorkersWorkspaceModel.automationSlotBase, 17)
-        XCTAssertEqual(WorkersWorkspaceModel.reviewSlotBase, 25)
-        XCTAssertEqual(WorkersWorkspaceModel.progressionSlotBase, 41)
-        XCTAssertEqual(WorkersWorkspaceModel.progressionSlotRange, 41...44)
-        XCTAssertEqual(model.interactivePoolSize, 32)
-        XCTAssertEqual(model.automationPoolSize, 8)
-        XCTAssertEqual(model.reviewSlotCount, 16)
+        XCTAssertEqual(model.interactivePoolSize, WorkerSlotLayout.mainSlotRanges.map(\.count).reduce(0, +))
+        XCTAssertEqual(model.automationPoolSize, WorkerSlotLayout.automationSlotRange.count)
+        XCTAssertEqual(model.reviewSlotCount, WorkerSlotLayout.reviewSlotRange.count)
     }
 
     func testAttachIntoInteractiveSpilloverSlotSucceeds() {
@@ -614,7 +607,8 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
         XCTAssertEqual(model.viewersByRunId["run-ld8"]?.slotId, 16)
     }
 
-    func testUpperMainSlotsAreAcceptedAndOtherGapsRejected() {
+    /// Slots already persisted in session names must stay attachable.
+    func testPersistedSlotsAreAcceptedAndUnallocatedSlotsRejected() {
         let model = WorkersWorkspaceModel()
         for (index, slot) in [16, 17, 24, 25, 40, 41, 44, 45, 52, 53, 60, 61, 68].enumerated() {
             let result = model.attachWorkerPane(makeAttachRequest(slot: slot, runId: "run-ok-\(index)"))
@@ -623,7 +617,9 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
                 return
             }
         }
-        for (index, slot) in [0, 69, 100, 199].enumerated() {
+        let allocated = allocatedRanges
+        let pastTheEnd = allocated.map(\.upperBound).max()! + 1
+        for (index, slot) in [0, pastTheEnd].enumerated() {
             let result = model.attachWorkerPane(makeAttachRequest(slot: slot, runId: "run-bad-\(index)"))
             guard case .failure(.internalFailure) = result else {
                 XCTFail("expected .internalFailure attaching slot \(slot), got \(result)")
@@ -632,10 +628,21 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
         }
     }
 
-    func testIsMainSlotCoversRegularAndOverflowRanges() {
+    func testPoolsNeverShareASlotAndOnlyMainAndOverflowAreMain() {
+        let allocated = allocatedRanges
+        XCTAssertEqual(Set(allocated.joined()).count, allocated.map(\.count).reduce(0, +))
         let main = (0...255).filter { WorkersWorkspaceModel.isMainSlot($0) }
-        XCTAssertEqual(main, Array(1...16) + Array(45...68))
-        XCTAssertEqual(main.count, WorkersWorkspaceModel.workerSlotCount + 8)
+        let expected = (WorkerSlotLayout.mainSlotRanges + [WorkerSlotLayout.overflowSlotRange]).joined()
+        XCTAssertEqual(main, expected.sorted())
+    }
+
+    private var allocatedRanges: [ClosedRange<Int>] {
+        WorkerSlotLayout.mainSlotRanges + [
+            WorkerSlotLayout.overflowSlotRange,
+            WorkerSlotLayout.automationSlotRange,
+            WorkerSlotLayout.reviewSlotRange,
+            WorkerSlotLayout.progressionSlotRange,
+        ]
     }
 
     func testConfigureSlotsPublishesEnginePoolSizes() {

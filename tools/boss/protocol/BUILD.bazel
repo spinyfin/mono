@@ -21,7 +21,7 @@ rust_library(
     visibility = [
         "//tools/boss:__subpackages__",
     ],
-    deps = all_crate_deps(
+    deps = ["//tools/boss/worker-slot-layout"] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -33,7 +33,7 @@ rust_test(
     crate = ":protocol",
     edition = "2024",
     proc_macro_deps = ["//tools/boss/protocol-macros:protocol_macros"],
-    deps = all_crate_deps(
+    deps = ["//tools/boss/worker-slot-layout"] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
