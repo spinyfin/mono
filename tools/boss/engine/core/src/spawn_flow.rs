@@ -1139,8 +1139,9 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
     );
 
     // 4. Stamp the initial LiveWorkerState so bossctl/UI immediately
-    //    see "Spawning" with the launch-default model — no more
-    //    "Claude Unknown" while we wait for SessionStart to fire.
+    //    see "Spawning" with the launch-requested model and driver.
+    //    `observed_model` stays unset until the driver or harness
+    //    confirms one; the pane header shows only the driver until then.
     if let Some(live_states) = spawner.live_worker_state_registry() {
         // Ask the resolved driver, rather than assume: this derives the
         // capability from the actual driver's declared capabilities and
@@ -1159,6 +1160,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
             // placeholder still surface it on the wire. Pool may be
             // `None` for tests that never set `StartWorkerInput.pool`.
             crate::live_worker_state::LiveSpawnRouting::new_with_hosting(input.pool, input.execution_kind, true)
+                .with_driver(Some(input.driver.descriptor().name))
                 .with_metadata(boss_protocol::LiveWorkerMetadata {
                     // The driver being launched is known here; the durable
                     // record the metadata resolver reads may not be yet.

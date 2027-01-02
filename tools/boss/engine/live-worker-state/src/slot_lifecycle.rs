@@ -173,6 +173,7 @@ impl LiveWorkerStateRegistry {
             routing.tmux_hosted,
         );
         state.apply_metadata(routing.metadata);
+        state.driver = routing.driver;
         // Persona DB work stays outside the registry lock: dispatch holds the
         // DB connection while calling `is_run_live`, so the reverse order
         // could deadlock.
@@ -375,6 +376,7 @@ impl LiveWorkerStateRegistry {
                         state.owning_work_item_title.take().or(supplied.owning_work_item_title);
                     state.work_item_short_id = state.work_item_short_id.take().or(supplied.work_item_short_id);
                     state.pr_url = state.pr_url.take().or(supplied.pr_url);
+                    state.driver = state.driver.take().or(routing.driver.clone());
                     let repaired_shell_pid = (shell_pid > 0 && shell_pid != entry.state.shell_pid).then(|| {
                         let previous_shell_pid = entry.state.shell_pid;
                         entry.state.shell_pid = shell_pid;

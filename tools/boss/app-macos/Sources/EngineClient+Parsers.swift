@@ -626,18 +626,19 @@ extension EngineClient {
         guard
             let slotId = (payload["slot_id"] as? NSNumber)?.intValue,
             let runId = payload["run_id"] as? String,
-            let model = payload["model"] as? String,
             let activityRaw = payload["activity"] as? String,
             let activity = WorkerActivity(rawValue: activityRaw)
         else {
             return nil
         }
+        let model = payload["model"] as? String ?? ""
         let shellPid = (payload["shell_pid"] as? NSNumber)?.int32Value ?? 0
         return WorkerLiveState(
             name: payload["name"] as? String,
             slotId: slotId,
             runId: runId,
             model: model,
+            observedModel: payload["observed_model"] as? String,
             shellPid: shellPid,
             lastEventAt: payload["last_event_at"] as? String,
             currentTool: payload["current_tool"] as? String,
@@ -668,6 +669,7 @@ extension EngineClient {
             productId: payload["product_id"] as? String,
             productName: payload["product_name"] as? String,
             prURL: payload["pr_url"] as? String,
+            driver: payload["driver"] as? String,
             experiments: WorkerExperiments.parse(payload["experiments"]),
             conversationFeed: (payload["conversation_feed"] as? NSNumber)?.boolValue ?? false
         )

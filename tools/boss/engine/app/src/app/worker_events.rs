@@ -1391,10 +1391,7 @@ async fn register_remote_worker_slot(server_state: &Arc<ServerState>, run_id: &s
             work_item_name: boss_execution_runner::work_item_name(item).to_owned(),
             execution_id: run_id.to_owned(),
         });
-        let model = work_item
-            .as_ref()
-            .and_then(remote_worker_model_override)
-            .unwrap_or_else(|| "claude".to_owned());
+        let model = remote_registration_model(work_item.as_ref());
         // Attributed pool + execution kind, same stamps the local spawn
         // path writes via `StartWorkerInput` — remote workers never go
         // through `start_worker`, so this registration is the only
@@ -1410,11 +1407,10 @@ async fn register_remote_worker_slot(server_state: &Arc<ServerState>, run_id: &s
         // local pid, so 0 (the live state stores it but the value is
         // only meaningful for the local ancestor-walk correlation that
         // remote runs bypass via the `_boss_run_id` token).
-        // Remote workers are Claude-only today (the `model` fallback above
-        // is the literal label `"claude"` — see the driver-abstraction
-        // design doc's "Remote/SSH driver-awareness" future task), so this
-        // mirrors the local spawn path's derivation, passing the capability
-        // straight into registration rather than a follow-up setter call.
+        // Remote workers are Claude-only today. The launch model stays
+        // empty unless the work item recorded an override; a hook later
+        // fills `observed_model`. The driver slug still falls back to
+        // `"claude"` so the header can name the driver.
         server_state.live_worker_states.register_spawn_with_capabilities(
             slot_id,
             run_id,
@@ -1422,14 +1418,20 @@ async fn register_remote_worker_slot(server_state: &Arc<ServerState>, run_id: &s
             0,
             binding,
             ClaudeDriver.capabilities().provides(Capability::AwaitingInputSignal),
-            boss_engine_live_worker_state::LiveSpawnRouting::new(pool, execution.kind.as_str()).with_metadata(
-                boss_engine_runtime::live_worker_metadata::resolve_with_automation(
+            boss_engine_live_worker_state::LiveSpawnRouting::new(pool, execution.kind.as_str())
+                .with_driver(Some(
+                    execution
+                        .driver
+                        .clone()
+                        .filter(|slug| !slug.trim().is_empty())
+                        .unwrap_or_else(|| "claude".to_owned()),
+                ))
+                .with_metadata(boss_engine_runtime::live_worker_metadata::resolve_with_automation(
                     &server_state.work_db,
                     &execution,
                     &host,
                     has_source_automation,
-                ),
-            ),
+                )),
         );
         tracing::info!(
             run_id,
@@ -1518,6 +1520,22 @@ fn remote_worker_model_override(item: &boss_protocol::WorkItem) -> Option<String
     match item {
         WorkItem::Task(t) | WorkItem::Chore(t) => t.model_override.clone(),
         WorkItem::Product(_) | WorkItem::Project(_) => None,
+    }
+}
+
+/// Launch model stamped on a remote worker. Empty when none is recorded so
+/// the header shows only the driver until a hook confirms an observed model.
+fn remote_registration_model(item: Option<&boss_protocol::WorkItem>) -> String {
+    item.and_then(remote_worker_model_override).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod remote_registration_model_tests {
+    use super::remote_registration_model;
+
+    #[test]
+    fn remote_worker_with_no_model_leaves_launch_model_empty() {
+        assert_eq!(remote_registration_model(None), "");
     }
 }
 

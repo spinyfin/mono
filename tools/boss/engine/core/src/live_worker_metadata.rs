@@ -30,10 +30,11 @@ pub(crate) use boss_engine_completion::driver_transcript::guide_launch_config;
 /// Shared identity for both restart registration paths, with the execution
 /// stamp taking precedence over the pre-spawn guide configuration.
 ///
-/// ACP workers never report a model themselves, so what is returned here stays
-/// on display for the rest of the run: a driver label would pass for a model.
-/// They fall back to the model recorded in launch evidence (written before
-/// spawn, unlike the execution stamp), then to `unknown`.
+/// The returned string is the launch / requested model stamped onto
+/// [`boss_protocol::LiveWorkerState::model`]. It is never an observed
+/// confirmation: when no launch value is recorded, this is empty rather than
+/// a driver label or `unknown`, so the header can show only the driver until
+/// a harness report fills `observed_model`.
 pub fn adopted_identity(
     work_db: &WorkDb,
     execution: &WorkExecution,
@@ -45,17 +46,7 @@ pub fn adopted_identity(
         .clone()
         .or_else(|| acp.then(|| launch_evidence_model(work_db, &execution.id)).flatten())
         .or_else(|| guide_launch_config(work_db, execution).map(|(_, model)| model))
-        .unwrap_or_else(|| match driver {
-            Some(_) if acp => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    "adoption: launched model unavailable; reporting unknown"
-                );
-                "unknown".to_owned()
-            }
-            Some(driver) => driver.descriptor().label.to_owned(),
-            None => "Unknown driver".to_owned(),
-        });
+        .unwrap_or_default();
     let awaiting_input_capable = driver.is_some_and(|driver| {
         driver
             .capabilities()

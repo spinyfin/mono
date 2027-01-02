@@ -2,23 +2,71 @@
 
 use std::{
     collections::BTreeMap,
-    io::BufRead,
+    io::{BufRead, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use boss_acp_client::journal::{Direction, WireRecord};
+use boss_acp_client::{
+    extract_model_from_config_options,
+    journal::{Direction, WireRecord},
+};
 use boss_protocol::{NormalizeError, SessionStartSource, StopReason, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{ProgressSessionConfig, ProgressSessionNormalizer};
 
+const MODEL_CONFIG_ID: &str = "model";
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct JournalState {
     pub root: Option<String>,
     requests: BTreeMap<String, Value>,
     calls: BTreeMap<String, Value>,
+    /// Last model confirmed from `session/new`, `session/set_config_option`,
+    /// or a root-session `usage.jsonl` record. Restored with the journal so
+    /// adoption can re-confirm without promoting the launch fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_model: Option<String>,
+    /// Byte offset into the sibling `usage.jsonl` already consumed while
+    /// draining the sidecar from the journal directory. Discovery attaches
+    /// only to `acp-journal.jsonl`; this is how later plugin model ids land.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    usage_bytes: u64,
+}
+
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn extract_model_from_set_config_request(request: &Value) -> Option<String> {
+    let params = request.get("params")?;
+    if params.get("configId").and_then(Value::as_str) != Some(MODEL_CONFIG_ID) {
+        return None;
+    }
+    let trimmed = params
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some(trimmed.to_owned())
+}
+
+fn confirm_observed_model(state: &mut JournalState, model: String) -> Option<WorkerEvent> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if state.observed_model.as_deref() == Some(trimmed) {
+        return None;
+    }
+    state.observed_model = Some(trimmed.to_owned());
+    Some(WorkerEvent::SessionStart {
+        session_id: state.root.clone()?,
+        source: SessionStartSource::Resume,
+        model: Some(trimmed.to_owned()),
+    })
 }
 
 pub(super) fn frame(raw: &Value) -> Result<Value, NormalizeError> {
@@ -80,7 +128,7 @@ impl JournalState {
         let method = frame["method"].as_str().unwrap_or_default();
         let id = frame["id"].to_string();
         if dir == Direction::ToAgent {
-            if matches!(method, "session/new" | "session/prompt") {
+            if matches!(method, "session/new" | "session/prompt" | "session/set_config_option") {
                 if self.requests.len() >= 1024 {
                     return Err(NormalizeError::Malformed("too many pending ACP requests".into()));
                 }
@@ -108,14 +156,26 @@ impl JournalState {
                     return Err(NormalizeError::Malformed("ACP root session changed".into()));
                 }
                 self.root = Some(root.to_owned());
+                let model = extract_model_from_config_options(frame["result"].get("configOptions"))
+                    .or_else(|| self.observed_model.clone());
+                if let Some(model) = model.as_ref() {
+                    self.observed_model = Some(model.clone());
+                }
                 return Ok(vec![WorkerEvent::SessionStart {
                     session_id: root.to_owned(),
                     source: SessionStartSource::Startup,
-                    // One decoder serves every ACP provider and the journal
-                    // names no model, so live state keeps the model seeded
-                    // from the run's launch data.
-                    model: None,
+                    model,
                 }]);
+            }
+            if request["method"] == "session/set_config_option" {
+                let model = extract_model_from_config_options(frame["result"].get("configOptions"))
+                    .or_else(|| extract_model_from_set_config_request(&request));
+                if let Some(model) = model
+                    && let Some(event) = confirm_observed_model(self, model)
+                {
+                    return Ok(vec![event]);
+                }
+                return Ok(vec![]);
             }
             if request["method"] == "session/prompt"
                 && let Some(root) = &self.root
@@ -217,6 +277,9 @@ pub struct OpencodeProgress {
     config: ProgressSessionConfig,
     subagent: bool,
     last_text_progress: BTreeMap<String, Instant>,
+    /// Not persisted. After restore, emit the stored observed model once so
+    /// adoption can confirm it without promoting a launch fallback.
+    emitted_live_model: bool,
 }
 
 impl OpencodeProgress {
@@ -226,7 +289,122 @@ impl OpencodeProgress {
             config: config.clone(),
             subagent: false,
             last_text_progress: BTreeMap::new(),
+            emitted_live_model: false,
         }
+    }
+
+    fn take_restored_model_event(&mut self) -> Option<WorkerEvent> {
+        if self.emitted_live_model {
+            return None;
+        }
+        self.emitted_live_model = true;
+        let model = self.state.observed_model.as_ref()?;
+        let root = self.state.root.as_ref()?;
+        Some(WorkerEvent::SessionStart {
+            session_id: root.clone(),
+            source: SessionStartSource::Resume,
+            model: Some(model.clone()),
+        })
+    }
+
+    fn prepend_restored_model(&mut self, mut events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
+        if let Some(restored) = self.take_restored_model_event() {
+            let already = events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::SessionStart { model: Some(_), .. }));
+            if !already {
+                events.insert(0, restored);
+            }
+        }
+        events
+    }
+
+    /// Sidecar lines (`usage.jsonl`, throttle telemetry) are not ACP journal
+    /// records. Confirm the observed model from root-session, non-subagent,
+    /// non-compaction usage; ignore everything else.
+    fn decode_usage_sidecar(&mut self, raw: &Value) -> Option<Vec<WorkerEvent>> {
+        if raw.get("dir").is_some() || raw.get("line").is_some() {
+            return None;
+        }
+        let Some(session_id) = raw.get("session_id").and_then(Value::as_str) else {
+            return Some(Vec::new());
+        };
+        let is_subagent = raw.get("is_subagent").and_then(Value::as_bool).unwrap_or(false);
+        let is_compaction = raw.get("is_compaction").and_then(Value::as_bool).unwrap_or(false);
+        if is_subagent || is_compaction {
+            return Some(Vec::new());
+        }
+        let Some(root) = self.state.root.as_deref() else {
+            return Some(Vec::new());
+        };
+        if session_id != root {
+            return Some(Vec::new());
+        }
+        let Some(model) = raw
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Some(Vec::new());
+        };
+        Some(
+            confirm_observed_model(&mut self.state, model.to_owned())
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// Discovery attaches only to `acp-journal.jsonl`. Plugin `usage.jsonl`
+    /// sits beside it; drain unread complete lines whenever the journal
+    /// moves so a mid-run model id still reaches live state.
+    fn drain_usage_sidecar(&mut self) -> Vec<WorkerEvent> {
+        // Usage records name a `session_id`; until `session/new` stamps the
+        // root, every line would be skipped while still advancing the offset.
+        if self.state.root.is_none() {
+            return Vec::new();
+        }
+        let Some(journal) = self.config.transcript_path.as_ref() else {
+            return Vec::new();
+        };
+        if journal.file_name().is_some_and(|name| name == "usage.jsonl") {
+            return Vec::new();
+        }
+        let path = journal.with_file_name("usage.jsonl");
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+            return Vec::new();
+        };
+        if len < self.state.usage_bytes {
+            self.state.usage_bytes = 0;
+        }
+        let mut file = file;
+        if file.seek(SeekFrom::Start(self.state.usage_bytes)).is_err() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) if !line.ends_with('\n') => break,
+                Ok(_) => {
+                    self.state.usage_bytes += line.len() as u64;
+                    let Ok(raw) = serde_json::from_str::<Value>(line.trim_end()) else {
+                        continue;
+                    };
+                    if let Some(batch) = self.decode_usage_sidecar(&raw) {
+                        events.extend(batch);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        events
     }
 }
 
@@ -275,22 +453,28 @@ pub struct JournalBinding {
 
 impl crate::ProgressFileBinding for JournalBinding {
     fn session_for_file(&self, path: &Path) -> anyhow::Result<Option<String>> {
-        if std::fs::canonicalize(path)? != std::fs::canonicalize(&self.journal)? {
-            return Ok(None);
-        }
-        let mut state = JournalState::default();
-        for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
-            let raw: Value = match serde_json::from_str(&line?) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            let _ = state.decode(&raw)?;
-            if state.root.is_some() {
-                return Ok(state.root);
-            }
+        let path = std::fs::canonicalize(path)?;
+        let journal = std::fs::canonicalize(&self.journal).ok();
+        if journal.as_ref() == Some(&path) {
+            return root_from_journal(&path);
         }
         Ok(None)
     }
+}
+
+fn root_from_journal(journal: &Path) -> anyhow::Result<Option<String>> {
+    let mut state = JournalState::default();
+    for line in std::io::BufReader::new(std::fs::File::open(journal)?).lines() {
+        let raw: Value = match serde_json::from_str(&line?) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let _ = state.decode(&raw)?;
+        if state.root.is_some() {
+            return Ok(state.root);
+        }
+    }
+    Ok(None)
 }
 
 impl OpencodeProgress {
@@ -340,10 +524,13 @@ impl OpencodeProgress {
                 .get(&session)
                 .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(1))
             {
-                return Ok(Vec::new());
+                let drained = self.drain_usage_sidecar();
+                return Ok(self.prepend_restored_model(drained));
             }
             self.last_text_progress.insert(session, now);
         }
-        Ok(events)
+        let mut events = events;
+        events.extend(self.drain_usage_sidecar());
+        Ok(self.prepend_restored_model(events))
     }
 }

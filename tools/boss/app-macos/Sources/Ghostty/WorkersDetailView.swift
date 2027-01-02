@@ -558,8 +558,8 @@ struct WorkerSlotView: View, @MainActor Equatable {
 
                 slotSubtitle
 
-                if let links = snapshot.headerWorkLinks {
-                    slotWorkLinks(links)
+                if snapshot.hasHeaderMetadataLine {
+                    slotMetadataLine
                 }
             }
 
@@ -603,7 +603,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, snapshot.headerWorkLinks == nil ? 6 : 4)
+        .padding(.vertical, snapshot.hasHeaderMetadataLine ? 4 : 6)
         .help(slotTooltip)
     }
 
@@ -614,65 +614,85 @@ struct WorkerSlotView: View, @MainActor Equatable {
             .layoutPriority(2)
     }
 
-    /// Compact third header line: product · project · `T<n>` · `repo#n`.
-    /// Single line; the project truncates before the task or PR. Omitted
-    /// entirely when the pane has no work item.
+    /// Compact third header line: product · project · `T<n>` · `repo#n`,
+    /// followed by the running driver and confirmed model (`OpenRouter · Ergo 1.0`).
+    /// Single line; the project truncates first, then a long model id
+    /// (middle ellipsis), then the work id and PR. Omitted entirely when
+    /// the pane has neither work links nor a worker identity.
     @ViewBuilder
-    private func slotWorkLinks(_ links: WorkerHeaderWorkLinks) -> some View {
+    private var slotMetadataLine: some View {
+        let links = snapshot.headerWorkLinks
+        let identity = snapshot.workerIdentity
         HStack(spacing: 4) {
-            // Product first (short ids are unique only within a product), then
-            // the project, which gives way first when the row is too long.
-            if let productName = links.productName {
-                Text(productName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                    .accessibilityLabel("Product \(productName)")
-                headerSeparator
-            }
-            if let projectName = links.projectName {
-                Text(projectName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(0)
-                    .accessibilityLabel("Project \(projectName)")
-                headerSeparator
-            }
-            Button {
-                if let productId = links.productId {
-                    onRevealWorkItem?(links.workItemId, productId)
+            if let links {
+                // Product first (short ids are unique only within a product),
+                // then the project, which gives way first when the row is too
+                // long.
+                if let productName = links.productName {
+                    Text(productName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .accessibilityLabel("Product \(productName)")
+                    headerSeparator
                 }
-            } label: {
-                Text(links.shortIdLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-            .pointerStyle(.link)
-            .disabled(links.productId == nil)
-            .layoutPriority(2)
-            .help(links.title)
-            .accessibilityLabel("ID \(links.shortIdLabel)")
-
-            if let prURL = links.prURL, let prLabel = links.prLabel {
-                headerSeparator
-                if let url = URL(string: prURL) {
-                    Link(destination: url) {
-                        Text(prLabel)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                if let projectName = links.projectName {
+                    Text(projectName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(0)
+                        .accessibilityLabel("Project \(projectName)")
+                    headerSeparator
+                }
+                Button {
+                    if let productId = links.productId {
+                        onRevealWorkItem?(links.workItemId, productId)
                     }
-                    .buttonStyle(.plain)
-                    .pointerStyle(.link)
-                    .layoutPriority(2)
-                    .help(prURL)
-                    .accessibilityLabel(prLabel)
+                } label: {
+                    Text(links.shortIdLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                .buttonStyle(.plain)
+                .pointerStyle(.link)
+                .disabled(links.productId == nil)
+                .layoutPriority(3)
+                .help(links.title)
+                .accessibilityLabel("ID \(links.shortIdLabel)")
+
+                if let prURL = links.prURL, let prLabel = links.prLabel {
+                    headerSeparator
+                    if let url = URL(string: prURL) {
+                        Link(destination: url) {
+                            Text(prLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .pointerStyle(.link)
+                        .layoutPriority(3)
+                        .help(prURL)
+                        .accessibilityLabel(prLabel)
+                    }
+                }
+                if identity != nil {
+                    headerSeparator
+                }
+            }
+            if let identity, let text = identity.displayText {
+                Text(text)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(2)
+                    .help(identity.tooltip ?? text)
+                    .accessibilityLabel(identity.accessibilityLabel ?? text)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -706,6 +726,11 @@ struct WorkerSlotView: View, @MainActor Equatable {
             parts.append(project)
         } else if snapshot.runId != nil {
             parts.append("Unfiled")
+        }
+        if let identity = snapshot.workerIdentity,
+           let modelID = identity.exactModelID,
+           identity.modelDisplayName != nil {
+            parts.append("model \(modelID)")
         }
         return parts.joined(separator: " · ")
     }

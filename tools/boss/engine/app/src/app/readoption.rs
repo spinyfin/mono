@@ -547,6 +547,12 @@ impl ServerState {
                     restored.kind.as_str(),
                     tmux_hosted,
                 )
+                .with_driver(
+                    driver
+                        .as_ref()
+                        .map(|driver| driver.descriptor().name.to_owned())
+                        .or_else(|| self.work_db.launched_driver_slug(run_id).ok().flatten()),
+                )
                 .with_metadata(boss_engine_runtime::live_worker_metadata::resolve_with_automation(
                     &self.work_db,
                     &restored,

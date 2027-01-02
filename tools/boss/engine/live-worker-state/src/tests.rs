@@ -60,6 +60,7 @@ fn register_spawn_creates_entry_with_spawning_activity() {
     assert_eq!(state.slot_id, 2);
     assert_eq!(state.run_id, "run-1");
     assert_eq!(state.model, "claude-opus-4-7");
+    assert_eq!(state.observed_model, None);
     assert_eq!(state.shell_pid, 12345);
     assert_eq!(state.activity, WorkerActivity::Spawning);
     assert!(state.work_item_id.is_none());
@@ -136,6 +137,56 @@ fn register_spawn_with_capabilities_stamps_pool_and_kind() {
     let state = reg.get(2).unwrap();
     assert_eq!(state.pool.as_deref(), Some("automation"));
     assert_eq!(state.kind.as_deref(), Some("chore_implementation"));
+}
+
+#[test]
+fn register_spawn_stamps_routing_driver() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn_with_capabilities(
+        1,
+        "run-1",
+        "opus",
+        1,
+        None,
+        false,
+        LiveSpawnRouting::none().with_driver(Some("openrouter")),
+    );
+    assert_eq!(reg.get(1).unwrap().driver.as_deref(), Some("openrouter"));
+}
+
+#[test]
+fn same_run_readoption_fills_missing_driver_without_replacing() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn_with_capabilities(1, "run-1", "opus", 1, None, false, LiveSpawnRouting::none());
+    assert_eq!(reg.get(1).unwrap().driver, None);
+
+    reg.register_readoption(
+        1,
+        "run-1",
+        "opus",
+        1,
+        None,
+        false,
+        LiveSpawnRouting::none().with_driver(Some("bedrock")),
+        ReadoptionEvidence::LiveShellPid,
+    );
+    assert_eq!(reg.get(1).unwrap().driver.as_deref(), Some("bedrock"));
+
+    reg.register_readoption(
+        1,
+        "run-1",
+        "opus",
+        1,
+        None,
+        false,
+        LiveSpawnRouting::none().with_driver(Some("openrouter")),
+        ReadoptionEvidence::LiveShellPid,
+    );
+    assert_eq!(
+        reg.get(1).unwrap().driver.as_deref(),
+        Some("bedrock"),
+        "same-run readoption must not replace an existing driver"
+    );
 }
 
 #[test]
@@ -1118,6 +1169,7 @@ fn session_start_model_overwrites_launch_default() {
     let reg = LiveWorkerStateRegistry::new();
     reg.register_spawn(1, "run-1", "opus", 1, None);
     assert_eq!(reg.get(1).unwrap().model, "opus");
+    assert_eq!(reg.get(1).unwrap().observed_model, None);
 
     reg.apply_event(
         1,
@@ -1127,11 +1179,9 @@ fn session_start_model_overwrites_launch_default() {
             model: Some("claude-opus-4-7".into()),
         },
     );
-    assert_eq!(
-        reg.get(1).unwrap().model,
-        "claude-opus-4-7",
-        "SessionStart model is authoritative over the launch default",
-    );
+    let state = reg.get(1).unwrap();
+    assert_eq!(state.model, "claude-opus-4-7");
+    assert_eq!(state.observed_model.as_deref(), Some("claude-opus-4-7"));
 }
 
 #[test]
@@ -1146,16 +1196,17 @@ fn session_start_without_model_keeps_launch_default() {
             model: None,
         },
     );
+    let state = reg.get(1).unwrap();
+    assert_eq!(state.model, "opus", "absent model must not wipe the launch default",);
     assert_eq!(
-        reg.get(1).unwrap().model,
-        "opus",
-        "absent model must not wipe the launch default",
+        state.observed_model, None,
+        "absent SessionStart model must not promote the launch fallback",
     );
 }
 
 #[test]
 fn session_start_resume_stamps_model_but_leaves_spawning() {
-    // Resume is the reattach proof-of-life path: stamp model + last_event_at
+    // Resume is the reattach proof-of-life path: stamp observed model + last_event_at
     // without claiming the worker is past spawn. The stale-activity timer
     // then downgrades Spawning → Idle once last_event_at ages out.
     let reg = LiveWorkerStateRegistry::new();
@@ -1170,8 +1221,42 @@ fn session_start_resume_stamps_model_but_leaves_spawning() {
     );
     let state = reg.get(1).unwrap();
     assert_eq!(state.model, "claude-sonnet-4-6");
+    assert_eq!(state.observed_model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(state.activity, WorkerActivity::Spawning);
     assert!(state.last_event_at.is_some());
+}
+
+#[test]
+fn session_start_mid_run_updates_observed_model() {
+    let reg = LiveWorkerStateRegistry::new();
+    reg.register_spawn(1, "run-1", "opus", 1, None);
+    reg.apply_event(
+        1,
+        &WorkerEvent::SessionStart {
+            session_id: "s".into(),
+            source: SessionStartSource::Startup,
+            model: Some("claude-opus-4-7".into()),
+        },
+    );
+    reg.apply_event(
+        1,
+        &WorkerEvent::UserPromptSubmit {
+            session_id: "s".into(),
+            prompt: "go".into(),
+        },
+    );
+    reg.apply_event(
+        1,
+        &WorkerEvent::SessionStart {
+            session_id: "s".into(),
+            source: SessionStartSource::Resume,
+            model: Some("amazon/ergo-1.0".into()),
+        },
+    );
+    let state = reg.get(1).unwrap();
+    assert_eq!(state.model, "amazon/ergo-1.0");
+    assert_eq!(state.observed_model.as_deref(), Some("amazon/ergo-1.0"));
+    assert_eq!(state.activity, WorkerActivity::Working);
 }
 
 #[test]

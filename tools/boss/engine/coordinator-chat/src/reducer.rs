@@ -1020,7 +1020,7 @@ impl ConversationReducer {
             }
             "session/set_config_option" => {
                 if let Some(result) = message.get("result")
-                    && let Some(model) = extract_model_from_config_options(result.get("configOptions"))
+                    && let Some(model) = boss_acp_client::extract_model_from_config_options(result.get("configOptions"))
                 {
                     self.state.model = Some(self.redactor.redact_str(&model));
                 }
@@ -1079,7 +1079,7 @@ impl ConversationReducer {
             if let Some(mode) = result.pointer("/modes/currentModeId").and_then(Value::as_str) {
                 self.state.mode = Some(self.redactor.redact_str(mode));
             }
-            if let Some(model) = extract_model_from_config_options(result.get("configOptions")) {
+            if let Some(model) = boss_acp_client::extract_model_from_config_options(result.get("configOptions")) {
                 self.state.model = Some(self.redactor.redact_str(&model));
             }
             self.push_notice(
@@ -2307,18 +2307,6 @@ fn build_compaction_notice(
         post_tokens,
         trigger,
     }
-}
-
-fn extract_model_from_config_options(options: Option<&Value>) -> Option<String> {
-    let options = options?.as_array()?;
-    for option in options {
-        if option.get("id").and_then(Value::as_str) == Some("model")
-            && let Some(value) = option.get("currentValue").and_then(Value::as_str)
-        {
-            return Some(value.to_owned());
-        }
-    }
-    None
 }
 
 fn extract_model_from_typed_options(options: &[boss_acp_client::schema::SessionConfigOption]) -> Option<String> {
