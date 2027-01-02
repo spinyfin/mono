@@ -1,5 +1,4 @@
 use anyhow::Result;
-use boss_client::BossClient;
 use boss_protocol::{CreateProductInput, CreateProjectInput, CreateTaskInput, SetProjectDesignDocInput, WorkItemPatch};
 use boss_work_db_fixtures::WorkDbFixtures;
 use common::{run_boss, run_boss_expect_failure, run_boss_human};
@@ -8,20 +7,6 @@ use harness::TestEngine;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
     let engine = TestEngine::spawn().await?;
-    // `boss project postmortem` works with the sweep flag disabled.
-    // This also keeps the background sweep from racing the explicit start.
-    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
-    let response = client
-        .send_request(&boss_protocol::FrontendRequest::SetFeatureFlag {
-            name: "project_postmortem_sweep".into(),
-            enabled: false,
-            source: None,
-        })
-        .await?;
-    assert!(
-        matches!(response, boss_protocol::FrontendEvent::FeatureFlagSet { .. }),
-        "{response:?}"
-    );
     let db = engine.db()?;
     let product = db.create_product(
         CreateProductInput::builder()
@@ -36,6 +21,9 @@ async fn postmortem_command_refuses_open_work_then_starts_once() -> Result<()> {
             .no_design_task(true)
             .build(),
     )?;
+    // Parking suppresses automatic scheduling while leaving explicit postmortems
+    // available, so the command's creation assertions cannot race the sweep.
+    db.park_work_item_as_actor(&project.id, true, Some("manual postmortem test"), "human")?;
     db.set_project_design_doc(SetProjectDesignDocInput {
         project_id: project.id.clone(),
         design_doc_path: Some("docs/design.md".into()),

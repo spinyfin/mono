@@ -2,7 +2,6 @@
 use super::*;
 
 const PR: &str = "https://github.com/spinyfin/mono/pull/826";
-const FLAG: &str = "completion_respects_declared_wait";
 
 fn staged_harness(db: Arc<WorkDb>, execution_id: &str) -> TestHarness {
     let mut harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
@@ -27,7 +26,6 @@ async fn staged_revision_wait_survives_stop_and_periodic_recheck_until_expiry() 
     let workspace = tempdir().unwrap();
     let (_dir, db, _, revision, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
     let harness = staged_harness(db.clone(), &execution_id);
-    assert!(harness.handler.feature_flags.is_enabled(FLAG));
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     declare_wait(&harness.handler, &execution_id, 1800, now);
 
@@ -81,36 +79,6 @@ async fn staged_revision_without_wait_still_finalizes_at_stop() {
         ExecutionStatus::Completed
     );
     assert_eq!(harness.cube.release_calls.lock().await.as_slice(), ["lease-1"]);
-}
-
-#[tokio::test]
-async fn disabling_wait_guard_restores_staged_stop_completion_immediately() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
-    let mut harness = staged_harness(db.clone(), &execution_id);
-    harness.handler.feature_flags = Arc::new(
-        harness
-            .handler
-            .feature_flags
-            .with_path(workspace.path().join("feature-flags.toml")),
-    );
-    declare_wait(
-        &harness.handler,
-        &execution_id,
-        1800,
-        boss_engine_utils::epoch_time::now_epoch_secs(),
-    );
-    assert!(matches!(
-        harness.handler.on_stop(&execution_id).await,
-        StopOutcome::WorkerWaitPending { .. }
-    ));
-    harness.handler.feature_flags.set(FLAG, false).unwrap();
-    let outcome = harness.handler.on_stop(&execution_id).await;
-    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-    assert_eq!(
-        db.get_execution(&execution_id).unwrap().status,
-        ExecutionStatus::Completed
-    );
 }
 
 #[tokio::test]

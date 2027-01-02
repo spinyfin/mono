@@ -209,7 +209,7 @@ tests). The file is a flat `flag_name = bool` mapping; flags that are
 absent fall back to the registry default. Example:
 
 ```toml
-detect_pr_cold_fallback = false
+example_kill_switch = false
 ```
 
 Writes use a temp-then-rename, so a concurrent reader either sees the

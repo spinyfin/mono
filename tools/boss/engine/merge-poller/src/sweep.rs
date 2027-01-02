@@ -1110,19 +1110,17 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
                  the underlying detector classification)",
             );
         }
-        // These six are genuinely silent — the execution moved on
+        // These outcomes are genuinely silent — the execution moved on
         // between `list` and `recheck` (raced with on-Stop / manual
         // intervention), hit a transient DB error, the running-
         // status gate (AI #6) skipped the fallback because the worker
-        // is still alive, or the human flipped the
-        // `detect_pr_cold_fallback` feature flag OFF (AI #5). No log
+        // is still alive. No log
         // on these: they're not stuck-worker indicators.
         StopOutcome::WaitingPrerequisites | StopOutcome::AlreadyTerminal
         | StopOutcome::UnknownExecution
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace
         | StopOutcome::RunningNoStagedPr
-        | StopOutcome::FallbackDisabledByFlag
         // `recheck_for_pr` never parks via the breaker (only the on-Stop
         // path nudges); covered here for exhaustiveness. SignalAlreadyCleared
         // is also only reachable via on-Stop, not recheck_for_pr.
@@ -1258,7 +1256,6 @@ pub(crate) async fn sweep_late_pr(
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace
         | StopOutcome::RunningNoStagedPr
-        | StopOutcome::FallbackDisabledByFlag
         // `recheck_for_pr_late` never parks via the breaker; covered for
         // exhaustiveness. SignalAlreadyCleared is only reachable via on-Stop.
         | StopOutcome::NudgeBreakerParked { .. }

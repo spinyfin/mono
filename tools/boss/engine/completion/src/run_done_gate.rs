@@ -12,9 +12,6 @@ impl WorkerCompletionHandler {
         if let Some(wait) = self.wait_registry.active(execution_id, now) {
             return Ok(Some(wait));
         }
-        if !self.feature_flags.is_enabled("completion_respects_declared_wait") {
-            return Ok(None);
-        }
         let waits = self.work_db.list_durable_waits_for_execution(execution_id)?;
         for wait in waits.into_iter().rev() {
             if wait.state != boss_work_db::DurableWaitState::Active {
@@ -52,15 +49,11 @@ impl WorkerCompletionHandler {
     ) -> StopOutcome {
         let eligible = || {
             self.pending_expired_wait(execution_id).is_ok_and(|wait| wait.is_none())
-                && (!self.feature_flags.is_enabled("completion_respects_declared_wait")
-                    || self
-                        .active_completion_wait(execution_id)
-                        .is_ok_and(|wait| wait.is_none()))
+                && self
+                    .active_completion_wait(execution_id)
+                    .is_ok_and(|wait| wait.is_none())
         };
-        let guard = (self.feature_flags.is_enabled("completion_respects_declared_wait")
-            || self.feature_flags.is_enabled("declared_wait_resume"))
-        .then_some(&eligible as &(dyn Fn() -> bool + Send + Sync));
-        self.finalize_pr_transition_guarded(execution_id, pr_url, target, source, guard)
+        self.finalize_pr_transition_guarded(execution_id, pr_url, target, source, Some(&eligible))
             .await
     }
 

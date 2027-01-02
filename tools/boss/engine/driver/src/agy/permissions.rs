@@ -686,11 +686,7 @@ pub fn render_settings_for_input(input: &PermissionInput) -> anyhow::Result<Sess
     let hooks_dir = hooks_dir_for_run(&input.run_id)?;
     let rules_path = super::home::agent_rules_path_for_run(&input.run_id)?;
     let rules_root = rules_path.parent().context("rules root")?;
-    let reads_own_output = input.feature_flags_path.as_ref().is_none_or(|path| {
-        boss_feature_flags::FeatureFlagsStore::new(path.clone())
-            .peek_enabled(boss_feature_flags::AGY_OVERFLOW_OUTPUT_READS_FLAG)
-    });
-    let own_sessions_dir = if reads_own_output && boss_data_dir.is_some() {
+    let own_sessions_dir = if boss_data_dir.is_some() {
         Some(super::home::sessions_dir_for_run(&input.run_id)?)
     } else {
         None

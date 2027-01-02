@@ -1386,7 +1386,7 @@ fn native_read_denies(fx: &Fixture, kind: WorkerKind, data_dir: &Path, path: &Pa
 /// `agy` keeps a truncated output under the Boss data directory, so no native
 /// rule may cover this run's copy, while the database stays natively denied.
 #[test]
-fn native_rules_leave_own_overflow_output_readable_unless_switched_off() {
+fn native_rules_leave_own_overflow_output_readable() {
     let fx = Fixture::new("run-overflow-rules");
     seed_conversation(&fx);
     let spill = fs::canonicalize(conversation_dir(&fx).join(".system_generated/steps/3/output.txt")).unwrap();
@@ -1399,13 +1399,6 @@ fn native_rules_leave_own_overflow_output_readable_unless_switched_off() {
         assert_eq!(covering, Vec::<String>::new(), "{kind:?}");
         assert!(!native_read_denies(&fx, kind, &data_dir, &data_dir.join("state.db")).is_empty());
     }
-
-    let flags = fx.tmp.path().join("boss-data/feature-flags.toml");
-    fs::create_dir_all(flags.parent().unwrap()).unwrap();
-    boss_feature_flags::FeatureFlagsStore::new(flags)
-        .set(boss_feature_flags::AGY_OVERFLOW_OUTPUT_READS_FLAG, false)
-        .unwrap();
-    assert!(!native_read_denies(&fx, WorkerKind::Standard, &data_dir, &spill).is_empty());
 }
 
 #[test]

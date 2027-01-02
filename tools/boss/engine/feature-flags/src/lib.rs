@@ -5,9 +5,7 @@
 //! action item #5. Any engine behaviour that is optional-for-correctness
 //! and carries non-trivial blast radius when wrong should be gated by a
 //! flag the human can flip from a debug pane without rebuilding the
-//! engine. The first such flag is `detect_pr_cold_fallback`, which
-//! gates the `detect_pr` fallback that mis-attributed sibling-worker
-//! PRs in the incident.
+//! engine.
 //!
 //! ## Adding a flag
 //!
@@ -23,7 +21,7 @@
 //! key-value pair per flag, with the key being the flag name:
 //!
 //! ```toml
-//! detect_pr_cold_fallback = true
+//! example_kill_switch = true
 //! ```
 //!
 //! Writes go through a temp-then-rename so a partial write is never

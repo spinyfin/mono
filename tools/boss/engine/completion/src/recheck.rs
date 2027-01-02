@@ -63,9 +63,7 @@ impl WorkerCompletionHandler {
         }
         // PR publication is progress, not completion: an accepted wait must
         // hold before proposal, staged-URL, or SHA-delta inference can close us.
-        if self.feature_flags.is_enabled("completion_respects_declared_wait")
-            && let Some(outcome) =
-                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        if let Some(outcome) = self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
         {
             return outcome;
         }
@@ -446,17 +444,6 @@ impl WorkerCompletionHandler {
                 // No bound PR or snapshot unavailable — fall through to the
                 // cold-path branch-keyed detector.
             }
-        }
-
-        // Feature-flag gate mirror (AI #5): the merge-poller's sweep
-        // runs on the same cold-path fallback `on_stop_inner` does,
-        // so the human's debug-pane toggle must take effect here too.
-        if !self.feature_flags.is_enabled("detect_pr_cold_fallback") {
-            tracing::debug!(
-                execution_id,
-                "pr-recheck: detect_pr_cold_fallback flag is OFF — skipping fallback",
-            );
-            return StopOutcome::FallbackDisabledByFlag;
         }
 
         // A `revision_implementation` execution pushes to the CHAIN ROOT's

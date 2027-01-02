@@ -24,26 +24,6 @@ use crate::work::{PendingMergeCheck, WorkDb};
 /// main-red items, auto-redispatching waiting revisions and unblocking held
 /// parent PRs as soon as a later `main` build passes the waited-on check.
 pub async fn check_main_red_waits(work_db: &WorkDb, main_probe: &dyn MainCiProbe, publisher: &dyn ExecutionPublisher) {
-    if !publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG) {
-        match work_db.abandon_active_main_red_waits(None, None, "ci_fix_main_red_wait disabled", false) {
-            Ok(wakes) if !wakes.is_empty() => {
-                publish_abandoned_wakes(publisher, &wakes, "main_ci_wait_abandoned").await;
-                publisher.kick_scheduler();
-                tracing::info!(
-                    count = wakes.len(),
-                    "merge poller: ci_fix_main_red_wait disabled; restored waiting items to ordinary CI-failure handling",
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "merge poller: failed to abandon main-red waits after kill switch off"
-                );
-            }
-        }
-        return;
-    }
     let active = match work_db.list_active_main_red_waits() {
         Ok(rows) => rows,
         Err(err) => {
@@ -243,7 +223,7 @@ async fn maybe_abandon_unreadable(
     reason: &str,
 ) {
     match work_db.note_main_ci_unreadable(repo_slug, check_name, is_error) {
-        Ok(true) => match work_db.abandon_active_main_red_waits(Some(repo_slug), Some(check_name), reason, true) {
+        Ok(true) => match work_db.abandon_active_main_red_waits(repo_slug, check_name, reason) {
             Ok(wakes) if !wakes.is_empty() => {
                 publish_abandoned_wakes(publisher, &wakes, "main_ci_unreadable_fallback").await;
                 publisher.kick_scheduler();
@@ -318,7 +298,7 @@ pub async fn try_defer_for_active_main_red(
     candidate: &PendingMergeCheck,
     failures: &[RequiredCheckFailure],
 ) -> Option<bool> {
-    if !publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG) || failures.is_empty() {
+    if failures.is_empty() {
         return None;
     }
     let repo_slug = boss_github::pr_url::repo_from_pr_url(&candidate.pr_url)?.to_ascii_lowercase();
@@ -409,7 +389,7 @@ pub async fn try_defer_for_active_main_red(
 #[cfg(test)]
 mod tests {
     use boss_work_db::WorkDbTestCreators;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use boss_github::check_runs::{LeafVerdict, MainCheckSnapshot, MainCiProbe, MainCommitCheckLeaf, MainCommitChecks};
@@ -429,7 +409,6 @@ mod tests {
     struct StubMainCiProbe {
         snapshot: std::sync::Mutex<Option<anyhow::Result<MainCheckSnapshot>>>,
         sticky_err: Option<String>,
-        sticky_ok: std::sync::Mutex<Option<MainCheckSnapshot>>,
     }
 
     impl StubMainCiProbe {
@@ -437,28 +416,18 @@ mod tests {
             Self {
                 snapshot: std::sync::Mutex::new(Some(Ok(snapshot))),
                 sticky_err: None,
-                sticky_ok: std::sync::Mutex::new(None),
             }
         }
         fn err(msg: &str) -> Self {
             Self {
                 snapshot: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("{msg}")))),
                 sticky_err: None,
-                sticky_ok: std::sync::Mutex::new(None),
             }
         }
         fn always_err(msg: &str) -> Self {
             Self {
                 snapshot: std::sync::Mutex::new(None),
                 sticky_err: Some(msg.to_owned()),
-                sticky_ok: std::sync::Mutex::new(None),
-            }
-        }
-        fn sticky_ok(snapshot: MainCheckSnapshot) -> Self {
-            Self {
-                snapshot: std::sync::Mutex::new(None),
-                sticky_err: None,
-                sticky_ok: std::sync::Mutex::new(Some(snapshot)),
             }
         }
     }
@@ -469,9 +438,7 @@ mod tests {
             if let Some(msg) = &self.sticky_err {
                 return Err(anyhow::anyhow!("{msg}"));
             }
-            if let Some(snapshot) = self.sticky_ok.lock().unwrap().clone() {
-                return Ok(snapshot);
-            }
+
             self.snapshot
                 .lock()
                 .unwrap()
@@ -480,25 +447,20 @@ mod tests {
         }
     }
 
-    struct FlagAwarePublisher {
+    struct TrackingPublisher {
         inner: RecordingPublisher,
-        enabled: AtomicBool,
         kicks: AtomicUsize,
     }
 
-    impl FlagAwarePublisher {
-        fn new(enabled: bool) -> Self {
+    impl TrackingPublisher {
+        fn new() -> Self {
             Self {
                 inner: RecordingPublisher::default(),
-                enabled: AtomicBool::new(enabled),
                 kicks: AtomicUsize::new(0),
             }
         }
         fn scheduler_kicks(&self) -> usize {
             self.kicks.load(Ordering::Relaxed)
-        }
-        fn set_enabled(&self, enabled: bool) {
-            self.enabled.store(enabled, Ordering::Relaxed);
         }
     }
 
@@ -510,7 +472,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ExecutionPublisher for FlagAwarePublisher {
+    impl ExecutionPublisher for TrackingPublisher {
         async fn publish(&self, execution_id: &str, work_item_id: &str, status: &str, reason: &str) {
             self.inner.publish(execution_id, work_item_id, status, reason).await;
         }
@@ -525,13 +487,6 @@ mod tests {
         fn kick_scheduler(&self) {
             self.kicks.fetch_add(1, Ordering::Relaxed);
             self.inner.kick_scheduler();
-        }
-        fn feature_flag_enabled(&self, flag: &str) -> bool {
-            if flag == boss_feature_flags::CI_FIX_MAIN_RED_WAIT_FLAG {
-                self.enabled.load(Ordering::Relaxed)
-            } else {
-                false
-            }
         }
     }
 
@@ -621,7 +576,7 @@ mod tests {
     async fn main_green_auto_redispatches_waiting_revision_and_kicks_scheduler() {
         let db = WorkDb::open_in_memory().unwrap();
         let (_product_id, _parent_id, rev_id) = seed_waiting_revision(&db);
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let probe = StubMainCiProbe::ok(MainCheckSnapshot {
             default_branch: "main".to_owned(),
             commits: vec![MainCommitChecks {
@@ -651,7 +606,7 @@ mod tests {
     async fn unreadable_main_ci_does_not_falsely_redispatch() {
         let db = WorkDb::open_in_memory().unwrap();
         let (_product_id, _parent_id, rev_id) = seed_waiting_revision(&db);
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let probe = StubMainCiProbe::err("GitHub 503");
 
         check_main_red_waits(&db, &probe, &publisher).await;
@@ -717,7 +672,7 @@ mod tests {
             .review(boss_observation_contracts::PrReviewState::Unknown)
             .raw_merge_state_status("UNSTABLE")
             .build();
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let checker = FakePrStateChecker::always(PrOpenState::Open);
 
         let changed =
@@ -778,7 +733,7 @@ mod tests {
                 .provider(CiProvider::Buildkite)
                 .build(),
         ];
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         assert!(
             try_defer_for_active_main_red(&db, &publisher, &candidate, &failures)
                 .await
@@ -801,7 +756,7 @@ mod tests {
         let (_product_id, _parent_id, rev_id) = seed_waiting_revision(&db);
         let failing_sha = "98d12bff94ab1234567890abcdef1234567890ab";
         let older_sha = "1111111111111111111111111111111111111111";
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let probe = StubMainCiProbe::ok(MainCheckSnapshot {
             default_branch: "main".to_owned(),
             commits: vec![
@@ -830,7 +785,7 @@ mod tests {
     async fn persistent_unreadable_main_ci_falls_back_to_owner_question() {
         let db = WorkDb::open_in_memory().unwrap();
         let (_product_id, parent_id, rev_id) = seed_waiting_revision(&db);
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let probe = StubMainCiProbe::always_err("GitHub 503");
 
         check_main_red_waits(&db, &probe, &publisher).await;
@@ -848,43 +803,6 @@ mod tests {
         assert!(db.list_active_main_red_waits().unwrap().is_empty());
         assert!(db.main_red_admit_blocked("spinyfin/mono", "bazel-build-test").unwrap());
         assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn disabling_kill_switch_restores_ordinary_failure_handling() {
-        let db = WorkDb::open_in_memory().unwrap();
-        let (_product_id, parent_id, rev_id) = seed_waiting_revision(&db);
-        let publisher = FlagAwarePublisher::new(true);
-        let probe = StubMainCiProbe::sticky_ok(MainCheckSnapshot {
-            default_branch: "main".to_owned(),
-            commits: vec![MainCommitChecks {
-                oid: "98d12bff94ab1234567890abcdef1234567890ab".to_owned(),
-                checks: vec![check_leaf(
-                    LeafVerdict::Fail {
-                        conclusion: "FAILURE".to_owned(),
-                    },
-                    "36089",
-                )],
-                contexts_truncated: false,
-            }],
-        });
-        check_main_red_waits(&db, &probe, &publisher).await;
-        assert_eq!(
-            task_row(&db, &rev_id).blocked_reason.as_deref(),
-            Some(BLOCKED_REASON_WAITING_MAIN_CI)
-        );
-
-        publisher.set_enabled(false);
-        check_main_red_waits(&db, &probe, &publisher).await;
-        let rev = task_row(&db, &rev_id);
-        assert_eq!(rev.status, TaskStatus::Blocked);
-        assert_eq!(rev.blocked_reason.as_deref(), Some("worker_failed"));
-        assert!(db.list_active_main_red_waits().unwrap().is_empty());
-        assert_eq!(db.get_ci_attempts_used(&parent_id).unwrap(), 1);
-
-        publisher.set_enabled(true);
-        check_main_red_waits(&db, &probe, &publisher).await;
-        assert_eq!(task_row(&db, &rev_id).blocked_reason.as_deref(), Some("worker_failed"));
     }
 
     #[tokio::test]
@@ -943,7 +861,7 @@ mod tests {
             .review(boss_observation_contracts::PrReviewState::Unknown)
             .raw_merge_state_status("CLEAN")
             .build();
-        let publisher = FlagAwarePublisher::new(true);
+        let publisher = TrackingPublisher::new();
         let mut outcome = crate::SweepOutcome::default();
         crate::maybe_clear_blocked(
             &db,

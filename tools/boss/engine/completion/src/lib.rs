@@ -1787,12 +1787,7 @@ pub struct WorkerCompletionHandler {
     /// which refuses the worker's no-op claim when this is non-empty for the
     /// execution. See [`crate::codex_unobserved_command`].
     staged_unobserved_commands: Arc<crate::codex_unobserved_command::UnobservedCommandTracker>,
-    /// Toggleable feature flags (incident 001 AI #5). Consulted by
-    /// `on_stop_inner` and `recheck_for_pr` to decide whether the
-    /// cold-path PR fallback is permitted to run. Defaults to a
-    /// store whose only state is the registry defaults — tests that
-    /// don't wire one in get the historical behaviour
-    /// (`detect_pr_cold_fallback` defaults ON).
+    /// Runtime feature flags; unwired tests use registry defaults.
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     /// Layer-2 defence-in-depth verifier. Before a staged PR URL drives
     /// the in_review transition, the verifier fetches the PR's

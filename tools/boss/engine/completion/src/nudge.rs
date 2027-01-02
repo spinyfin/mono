@@ -620,7 +620,6 @@ impl WorkerCompletionHandler {
             | StopOutcome::NoWorkspace
             | StopOutcome::DetectorFailed
             | StopOutcome::RunningNoStagedPr
-            | StopOutcome::FallbackDisabledByFlag
             | StopOutcome::PrDetected { .. }
             | StopOutcome::PrMerged { .. }
             | StopOutcome::NudgeBreakerParked { .. }
