@@ -383,6 +383,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: churn_split_exemption::migrate,
         },
         Migration {
+            id: execution::verified_pushes::MIGRATION_ID.into(),
+            apply: execution::verified_pushes::migrate,
+        },
+        Migration {
             id: explicit_start_requester::MIGRATION_ID.into(),
             apply: explicit_start_requester::migrate,
         },
@@ -609,6 +613,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(applied, 1, "the upgrade must record the named migration");
+        drop(dir);
+    }
+
+    #[test]
+    fn execution_verified_pushes_migration_creates_table_and_index_on_upgrade() {
+        let id = super::super::execution::verified_pushes::MIGRATION_ID;
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            assert!(super::super::table_exists(&conn, "execution_verified_pushes").unwrap());
+            conn.execute_batch(&format!(
+                "DROP TABLE execution_verified_pushes;
+                 DELETE FROM schema_migrations WHERE id = '{id}';"
+            ))
+            .unwrap();
+            assert!(!super::super::table_exists(&conn, "execution_verified_pushes").unwrap());
+        }
+        drop(db);
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(super::super::table_exists(&conn, "execution_verified_pushes").unwrap());
+        let applied: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(applied, 1);
         drop(dir);
     }
 

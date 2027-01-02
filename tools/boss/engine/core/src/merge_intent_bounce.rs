@@ -88,9 +88,9 @@ pub(super) async fn reconcile(
     };
     if reason == MergeHeadBounceReason::HumanOrUnknownChanges {
         let mut detail = bounce.explanation();
-        if let Some(gap) = db.merge_intent_repair_evidence_gap(intent, head)? {
+        if let Some(sentence) = log_and_describe_broken_repair_chain(db, intent, head) {
             detail.push('\n');
-            detail.push_str(&gap.sentence(head));
+            detail.push_str(&sentence);
         }
         detail.push_str("\nDecide whether these changes should be included, then request the merge again.");
         let end = MergeIntentEnd {

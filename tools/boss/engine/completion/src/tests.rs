@@ -1501,6 +1501,8 @@ mod t16;
 #[cfg(test)]
 mod t17;
 #[cfg(test)]
+mod verified_push;
+#[cfg(test)]
 mod workspace_no_op;
 
 #[cfg(test)]

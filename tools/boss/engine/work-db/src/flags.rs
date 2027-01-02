@@ -1,5 +1,14 @@
 //! Typed flags owned by work-db.
 boss_feature_flags::declare_flags! {
+    /// Accept durable engine-verified push evidence from repair runs that later failed.
+    pub const MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "merge_intent_failed_repair_push_evidence",
+        category: "merge",
+        description: "Accept durable engine-verified push records from automatic repair runs when deciding whether a merge request's PR head is accounted for, even if the repair run later failed. DEFAULT ON. Turn off to stop push verification and its GitHub reads, ignore stored push evidence in completion and nudges, restore completed-only merge accounting, and restore the previous moot-revision retirement order. Repair blockers always remain binding.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+    };
     /// Treat runs that end with an owner question as neutral instead of failed.
     pub const OWNER_QUESTION_NEUTRAL_RUN: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "owner_question_neutral_run",
@@ -23,7 +32,21 @@ pub(crate) fn enabled(conn: &crate::Connection) -> crate::Result<bool> {
     crate::placement_switch::enabled(conn, RUNBOOK_SURFACE.name)
 }
 
+pub(crate) fn merge_intent_failed_repair_push_evidence_enabled(conn: &crate::Connection) -> crate::Result<bool> {
+    crate::placement_switch::enabled(conn, MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE.name)
+}
+
 impl crate::WorkDb {
+    /// Called at startup and on runtime flag changes; invalidates board snapshots.
+    pub fn set_merge_intent_failed_repair_push_evidence(&self, enabled: bool) -> crate::Result<()> {
+        crate::placement_switch::set(self, MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE.name, enabled)
+    }
+
+    pub fn merge_intent_failed_repair_push_evidence_enabled(&self) -> crate::Result<bool> {
+        let conn = self.connect()?;
+        merge_intent_failed_repair_push_evidence_enabled(&conn)
+    }
+
     /// Called at startup and on runtime flag changes; invalidates board snapshots.
     pub fn set_runbook_surface(&self, enabled: bool) -> crate::Result<()> {
         crate::placement_switch::set(self, RUNBOOK_SURFACE.name, enabled)

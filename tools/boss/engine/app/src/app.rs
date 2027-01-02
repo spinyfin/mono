@@ -1484,6 +1484,9 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_runbook_surface(feature_flags.is_enabled(&boss_work_db::flags::RUNBOOK_SURFACE))?;
+        work_db.set_merge_intent_failed_repair_push_evidence(
+            feature_flags.is_enabled(&boss_work_db::flags::MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE),
+        )?;
         work_db.set_metadata(
             boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name,
             &feature_flags

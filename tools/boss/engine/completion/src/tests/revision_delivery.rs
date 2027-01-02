@@ -930,3 +930,196 @@ async fn conflict_revision_and_flag_off_recheck_authority_before_recording_head(
         );
     }
 }
+
+#[tokio::test]
+async fn verify_and_record_push_after_capture_requires_both_remote_and_workspace_proof() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let head_0 = "1111111111111111111111111111111111111111";
+    let head_1 = "2222222222222222222222222222222222222222";
+    let head_2 = "3333333333333333333333333333333333333333";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, head_0);
+
+    // A commit on GitHub that is absent from this worker's leased workspace
+    // (for example, pushed by a person from another checkout) must not record.
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_fresh_head_oid(Ok(head_1.into())).await;
+    let outside_handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier.clone())
+        .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::without_pushed_commit());
+    assert!(
+        outside_handler
+            .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
+            .await
+            .is_none()
+    );
+    assert!(!db.execution_has_verified_push(&execution_id).unwrap());
+
+    // An announced SHA that disagrees with GitHub's live PR head must not record.
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier.clone())
+        .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty());
+    assert!(
+        handler
+            .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr), Some(head_1))
+            .await
+            .is_none()
+    );
+    assert!(!db.execution_has_verified_push(&execution_id).unwrap());
+
+    // When both GitHub and the leased workspace confirm the push, durable push
+    // evidence is recorded and chains cleanly across multiple pushes.
+    let first = handler
+        .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
+        .await
+        .expect("first verified push recorded");
+    assert_eq!(first.head_before.as_deref(), Some(head_0));
+    assert_eq!(first.head_after, head_1);
+
+    verifier.set_fresh_head_oid(Ok(head_2.into())).await;
+    let second = handler
+        .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr), Some(head_1))
+        .await
+        .expect("second verified push recorded");
+    assert_eq!(second.head_before.as_deref(), Some(head_1));
+    assert_eq!(second.head_after, head_2);
+}
+
+#[tokio::test]
+async fn ordinary_revision_delivered_does_not_fail_after_verified_push_and_absorbed_baseline() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let head_0 = "1111111111111111111111111111111111111111";
+    let head_1 = "2222222222222222222222222222222222222222";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, head_0);
+
+    db.record_verified_execution_ref_update(&execution_id, pr, head_0, head_1)
+        .unwrap()
+        .unwrap();
+    // Simulate an intermediate turn having absorbed `pr_head_before` onto the
+    // pushed commit before the worker declared `done --outcome delivered`.
+    db.set_execution_pr_head_before(&execution_id, head_1).unwrap();
+    db.mark_execution_pr_head_baseline_absorbed(&execution_id).unwrap();
+
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok(head_1.into())).await;
+    verifier.set_fresh_head_oid(Ok(head_1.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Clean,
+            }),
+            head_1,
+        ));
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed,
+        "pushed revision must not be failed as DeliveredWithoutPr: {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn pre_push_revision_nudge_retires_after_verified_push_instead_of_replaying_nocontribution() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let head_0 = "1111111111111111111111111111111111111111";
+    let head_1 = "2222222222222222222222222222222222222222";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, head_0);
+
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_fresh_head_oid(Ok(head_1.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty());
+
+    handler.background_children_tracker.record_intent(
+        &execution_id,
+        crate::BackgroundNudgeIntent {
+            probe_text: "push your fix".into(),
+            fingerprint: format!("nocontribution:{pr}"),
+            bound_pr_url: Some(pr.into()),
+            proceed_outcome: StopOutcome::AwaitingInput,
+            activity_watermark: None,
+            hold: crate::NudgeHold::Debounced,
+            recovery: false,
+        },
+    );
+
+    handler
+        .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
+        .await
+        .expect("verified push recorded");
+    assert!(
+        handler.background_children_tracker.intent(&execution_id).is_none(),
+        "verified push must retire stale pre-push nocontribution intent"
+    );
+}
+
+#[tokio::test]
+async fn repair_blocker_holds_even_after_verified_push() {
+    for (blocked_at, enabled) in [(100, false), (300, false), (100, true), (300, true)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let head_0 = "1111111111111111111111111111111111111111";
+        let head_1 = "2222222222222222222222222222222222222222";
+        let (_dir, db, _, revision_id, execution_id) = revision_fixture(workspace.path(), pr, head_0);
+
+        let store = super::harness_feature_flags(workspace.path().join("signal-flags.toml"));
+        store
+            .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, true)
+            .unwrap();
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(Arc::new(store));
+
+        let blocked = db
+            .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: boss_protocol::ProposalKind::Blocked,
+                idempotency_key: "blk-1",
+                payload_json: r#"{"reason":"transient remote glitch"}"#,
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE worker_proposals SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![blocked.id, blocked_at.to_string()],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_attention_items SET created_at = ?2 WHERE execution_id = ?1",
+                rusqlite::params![execution_id, blocked_at.to_string()],
+            )
+            .unwrap();
+
+        // Publication is not evidence that the reported blocker was resolved.
+        db.record_verified_execution_ref_update(&execution_id, pr, head_0, head_1)
+            .unwrap()
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE execution_verified_pushes SET recorded_at = 200 WHERE execution_id = ?1",
+                rusqlite::params![execution_id],
+            )
+            .unwrap();
+        db.set_merge_intent_failed_repair_push_evidence(enabled).unwrap();
+        let execution = db.get_execution(&execution_id).unwrap();
+        assert!(handler.settle_worker_signal(&execution, true).await.is_some());
+        assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    }
+}

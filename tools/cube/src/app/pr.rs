@@ -38,9 +38,7 @@ pub(super) struct PrContext {
 /// remote — which may be that local mirror — silently updating a ref that
 /// never reaches GitHub. We push to the github.com remote by name to avoid
 /// that trap.
-fn resolve_pr_context(branch_arg: Option<String>, runner: &dyn CommandRunner) -> Result<PrContext> {
-    let cwd = std::env::current_dir().map_err(CubeError::Io)?;
-
+fn resolve_pr_context(cwd: PathBuf, branch_arg: Option<String>, runner: &dyn CommandRunner) -> Result<PrContext> {
     let remote_output = runner
         .run(&RealCommandRunner::invocation(&cwd, "jj", &["git", "remote", "list"]))
         .map_err(|e| CubeError::InvalidArgument(format!("failed to list jj remotes (is this a jj workspace?): {e}")))?;
@@ -164,8 +162,14 @@ fn push_branch_to_github_with(
             super::fix_history::ProtectedPublish::Appended => {
                 return verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch);
             }
-            super::fix_history::ProtectedPublish::RewriteAuthorized => {
+            super::fix_history::ProtectedPublish::RewriteAuthorized { before, head } => {
                 before_rewrite_push()?;
+                if let Some(receipt) =
+                    super::fix_history::push_rewrite(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &before, &head)?
+                {
+                    eprintln!("{receipt}");
+                }
+                return verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch);
             }
         }
     }
@@ -410,7 +414,8 @@ fn create_and_report(
 /// then uses `gh pr create -R <owner/repo>` — no `GIT_DIR` guess needed, works
 /// from both primary and secondary cube workspaces.
 pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Result<RunResult> {
-    let ctx = resolve_pr_context(args.branch.clone(), runner)?;
+    let cwd = std::env::current_dir().map_err(CubeError::Io)?;
+    let ctx = resolve_pr_context(cwd, args.branch.clone(), runner)?;
 
     // Already created by a prior invocation of this same command — treat as
     // success rather than a hard error so retries after a caller-side
@@ -537,10 +542,21 @@ pub(super) fn pr_update_with(
     runner: &dyn CommandRunner,
     confirm: ConfirmSettings,
 ) -> Result<RunResult> {
+    let cwd = std::env::current_dir().map_err(CubeError::Io)?;
+    pr_update_in(cwd, args, runner, confirm)
+}
+
+/// [`pr_update_with`] against the workspace at `cwd`.
+pub(super) fn pr_update_in(
+    cwd: PathBuf,
+    args: PrUpdateArgs,
+    runner: &dyn CommandRunner,
+    confirm: ConfirmSettings,
+) -> Result<RunResult> {
     // Read the body inputs first: stdin can only be consumed once, and a bad
     // flag should fail before any network or push side effect.
     let body_edit = BodyEdit::from_args(&args)?;
-    let ctx = resolve_pr_context(args.branch, runner)?;
+    let ctx = resolve_pr_context(cwd, args.branch, runner)?;
 
     if !args.allow_detached_push {
         assert_working_copy_matches_branch(&ctx, runner)?;

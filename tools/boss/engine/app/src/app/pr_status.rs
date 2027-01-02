@@ -754,7 +754,13 @@ pub fn publication_pushed_nothing(output: &str) -> bool {
         .filter(|(start, end)| end > start)
         .and_then(|(start, end)| serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok());
     let action = json.as_ref().and_then(|value| value.get("action")?.as_str());
-    matches!(action, Some("already_exists" | "noop")) || trimmed.lines().any(|line| line.trim() == "nothing pushed")
+    matches!(action, Some("already_exists" | "noop"))
+        || trimmed.lines().any(|line| {
+            matches!(
+                line.trim(),
+                "nothing pushed" | "Nothing changed." | "Everything up-to-date"
+            )
+        })
 }
 
 /// Announce a publication's head for the PR it actually published. Ignores

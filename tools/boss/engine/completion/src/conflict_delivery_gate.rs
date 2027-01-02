@@ -416,6 +416,23 @@ impl WorkerCompletionHandler {
         if self.worker_signalled_no_op(&execution.id) {
             return None;
         }
+        match self
+            .verified_push_evidence_enabled()
+            .then(|| self.work_db.execution_has_verified_push(&execution.id))
+            .transpose()
+            .map(|value| value.unwrap_or(false))
+        {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: verified_push read failed; \
+                     continuing other evidence checks",
+                );
+            }
+        }
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();

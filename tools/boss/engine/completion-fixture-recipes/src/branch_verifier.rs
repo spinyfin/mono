@@ -37,6 +37,10 @@ macro_rules! stub_branch_verifier {
             /// read fail as well.
             #[builder(default = Mutex::new(Ok("oid_unknown".to_owned())))]
             pub fresh_head_oid_result: Mutex<Result<String, String>>,
+            #[builder(default = Mutex::new(std::collections::VecDeque::new()))]
+            pub fresh_head_sequence: Mutex<std::collections::VecDeque<Result<String, String>>>,
+            #[builder(default = std::sync::atomic::AtomicUsize::new(0))]
+            pub fresh_head_calls: std::sync::atomic::AtomicUsize,
             pub fresh_head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
             /// Line count returned by `fetch_diff_line_count`. Defaults to
             /// `999` (non-trivial) so tests that don't exercise the skip gate
@@ -255,6 +259,11 @@ macro_rules! stub_branch_verifier {
             }
 
             async fn fetch_pr_head_oid_fresh(&self, _repo_slug: &str, _pr_number: u64) -> Result<String> {
+                self.fresh_head_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(result) = self.fresh_head_sequence.lock().await.pop_front() {
+                    return result.map_err(|msg| anyhow::anyhow!(msg));
+                }
                 if let Some((entered, release)) = &self.fresh_head_gate {
                     entered.notify_one();
                     release.notified().await;

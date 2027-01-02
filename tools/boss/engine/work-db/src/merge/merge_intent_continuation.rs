@@ -2096,7 +2096,21 @@ pub(crate) fn merge_intent_review_fix_head_accounted_in(
     intent: &MergeIntent,
     head: &str,
 ) -> Result<bool> {
-    Ok(conn.query_row(
+    let mut visiting = std::collections::HashSet::from([head.trim().to_owned()]);
+    review_fix_head_connected_in(conn, intent, head, &mut visiting)
+}
+
+pub(crate) fn review_fix_head_connected_in(
+    conn: &Connection,
+    intent: &MergeIntent,
+    head: &str,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<bool> {
+    let head = head.trim();
+    if head.is_empty() {
+        return Ok(false);
+    }
+    let completed: bool = conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM tasks t
                  JOIN work_executions e ON e.work_item_id = t.id
@@ -2111,7 +2125,42 @@ pub(crate) fn merge_intent_review_fix_head_accounted_in(
         ),
         params![intent.work_item_id, intent.requested_at, head, intent.id],
         |row| row.get::<_, bool>(0),
-    )?)
+    )?;
+    if completed {
+        return Ok(true);
+    }
+    if !crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)? {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(&format!(
+        "SELECT NULLIF(TRIM(p.head_before), '')
+           FROM tasks t
+           JOIN work_executions e ON e.work_item_id = t.id
+           JOIN execution_verified_pushes p ON p.execution_id = e.id
+          WHERE {findings}
+            AND e.kind = 'revision_implementation'
+            AND e.status NOT IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')
+            AND p.pr_url = ?5
+            AND p.start_replaced = 0
+            AND p.recorded_at >= CAST(?2 AS INTEGER)
+            AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
+                AND mi.last_dequeue_at IS NOT NULL
+                AND p.recorded_at < mi.last_dequeue_at)
+            AND TRIM(p.head_after) = ?3",
+        findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
+    ))?;
+    let starts: Vec<Option<String>> = stmt
+        .query_map(
+            params![intent.work_item_id, intent.requested_at, head, intent.id, intent.pr_url],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    for start in starts.into_iter().flatten() {
+        if start != head && crate::merge_intent_repair_evidence::connected(conn, intent, &start, visiting)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
@@ -2205,44 +2254,65 @@ pub(crate) fn active_merge_remediation_review_scope_in(
 
     let producer = producing_work_item_id.map(str::trim).filter(|s| !s.is_empty());
 
+    let verified_push_clause = if crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)? {
+        "OR EXISTS(SELECT 1 FROM execution_verified_pushes p
+                   WHERE p.execution_id = e.id
+                     AND p.pr_url = ?2
+                     AND TRIM(p.head_after) = ?5)"
+    } else {
+        ""
+    };
     let conflict_accounted: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM conflict_resolutions a
-            WHERE a.work_item_id = ?1 AND a.pr_url = ?2
-              AND a.status NOT IN ('deferred', 'predicted', 'failed')
-              AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                   OR NULLIF(TRIM(a.head_sha_before), '') = ?4)
-              AND (NULLIF(TRIM(a.head_sha_after), '') = ?5
-                   OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
-                       AND (a.revision_task_id = COALESCE(?6, '')
-                            OR EXISTS(SELECT 1 FROM work_executions e
-                                      WHERE e.work_item_id = a.revision_task_id
-                                        AND NULLIF(TRIM(e.pr_head_after), '') = ?5))))
-        )",
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM conflict_resolutions a
+                WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+                  AND a.status NOT IN ('deferred', 'predicted')
+                  AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                       OR NULLIF(TRIM(a.head_sha_before), '') = ?4)
+                  AND ((a.status != 'failed' AND NULLIF(TRIM(a.head_sha_after), '') = ?5)
+                       OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
+                           AND ((a.status != 'failed' AND a.revision_task_id = COALESCE(?6, ''))
+                                OR EXISTS(SELECT 1 FROM work_executions e
+                                          WHERE e.work_item_id = a.revision_task_id
+                                            AND ((a.status != 'failed' AND NULLIF(TRIM(e.pr_head_after), '') = ?5)
+                                                 {verified_push_clause})))))
+            )"
+        ),
         params![cycle_root_id, pr_url, intent.requested_at, approved, target, producer,],
         |row| row.get(0),
     )?;
 
     let ci_accounted: bool = !conflict_accounted
         && conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM ci_remediations a
-                WHERE a.work_item_id = ?1 AND a.pr_url = ?2
-                  AND a.status != 'failed'
-                  AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                       OR NULLIF(TRIM(a.before_commit_sha), '') = ?4
-                       OR NULLIF(TRIM(a.head_sha_at_trigger), '') = ?4)
-                  AND (NULLIF(TRIM(a.head_sha_after), '') = ?5
-                       OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
-                           AND (a.revision_task_id = COALESCE(?6, '')
-                                OR EXISTS(SELECT 1 FROM work_executions e
-                                          WHERE e.work_item_id = a.revision_task_id
-                                            AND NULLIF(TRIM(e.pr_head_after), '') = ?5))))
-            )",
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM ci_remediations a
+                    WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+                      AND (CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+                           OR NULLIF(TRIM(a.before_commit_sha), '') = ?4
+                           OR NULLIF(TRIM(a.head_sha_at_trigger), '') = ?4)
+                      AND ((a.status != 'failed' AND NULLIF(TRIM(a.head_sha_after), '') = ?5)
+                           OR (NULLIF(TRIM(a.revision_task_id), '') IS NOT NULL
+                               AND ((a.status != 'failed' AND a.revision_task_id = COALESCE(?6, ''))
+                                    OR EXISTS(SELECT 1 FROM work_executions e
+                                              WHERE e.work_item_id = a.revision_task_id
+                                                AND ((a.status != 'failed' AND NULLIF(TRIM(e.pr_head_after), '') = ?5)
+                                                     {verified_push_clause})))))
+                )"
+            ),
             params![cycle_root_id, pr_url, intent.requested_at, approved, target, producer,],
             |row| row.get(0),
         )?;
 
+    let revision_verified_clause = if crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)? {
+        "OR EXISTS(SELECT 1 FROM execution_verified_pushes p
+                   WHERE p.execution_id = e.id
+                     AND p.pr_url = ?6
+                     AND TRIM(p.head_after) = ?4)"
+    } else {
+        "OR (?6 IS NULL AND 0)"
+    };
     let revision_accounted: bool = !conflict_accounted
         && !ci_accounted
         && conn.query_row(
@@ -2260,12 +2330,13 @@ pub(crate) fn active_merge_remediation_review_scope_in(
                       AND (t.id = COALESCE(?5, '')
                            OR EXISTS(SELECT 1 FROM work_executions e
                                      WHERE e.work_item_id = t.id
-                                       AND NULLIF(TRIM(e.pr_head_after), '') = ?4))
+                                       AND (NULLIF(TRIM(e.pr_head_after), '') = ?4
+                                            {revision_verified_clause})))
                 )",
                 conflict = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
                 ci = boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
             ),
-            params![cycle_root_id, intent.requested_at, approved, target, producer],
+            params![cycle_root_id, intent.requested_at, approved, target, producer, pr_url],
             |row| row.get(0),
         )?;
 

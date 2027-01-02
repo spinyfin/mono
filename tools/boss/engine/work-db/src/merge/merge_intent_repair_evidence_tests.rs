@@ -201,6 +201,16 @@ impl Fixture {
         run
     }
 
+    /// The run's transport reports `before` → `after`, recorded at `at`.
+    fn push_at(&self, run: &str, before: &str, after: &str, at: i64) -> Result<Option<ExecutionVerifiedPush>> {
+        let push = self.db.record_verified_execution_ref_update(run, PR, before, after)?;
+        self.db.connect()?.execute(
+            "UPDATE execution_verified_pushes SET recorded_at = ?3 WHERE execution_id = ?1 AND head_after = ?2",
+            rusqlite::params![run, after, at],
+        )?;
+        Ok(push)
+    }
+
     /// The run publishes `after` and completes.
     fn complete(&self, run: &str, after: &str) {
         self.db
@@ -644,4 +654,205 @@ fn a_findings_revision_links_the_automatic_repair_chain() {
         "a later CI repair walks through the findings revision"
     );
     assert_eq!(f.gap(FIX_3), None);
+}
+
+#[test]
+fn a_failed_repair_run_with_verified_pushes_accounts_for_its_multi_push_chain() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    let requested: i64 = f.intent.requested_at.parse().unwrap();
+
+    // First verified push happens before any Stop baseline absorption.
+    let first = f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
+    assert_eq!(first.head_before.as_deref(), Some(APPROVED));
+    assert!(!first.start_replaced);
+
+    // Even if Stop later overwrites `pr_head_before` with the run's own push,
+    // subsequent verified pushes chain from the run's prior verified push.
+    f.db.set_execution_pr_head_before(&run, FIX_1).unwrap();
+    f.db.mark_execution_pr_head_baseline_absorbed(&run).unwrap();
+    let second = f.push_at(&run, FIX_1, FIX_2, requested + 10).unwrap().unwrap();
+    assert_eq!(second.head_before.as_deref(), Some(FIX_1));
+    assert!(!second.start_replaced);
+
+    let third = f.push_at(&run, FIX_2, FIX_3, requested + 15).unwrap().unwrap();
+    assert_eq!(third.head_before.as_deref(), Some(FIX_2));
+    assert!(!third.start_replaced);
+
+    f.retire_on(&fix, FIX_1);
+    f.db.record_worker_failure(&run, "marked failed after pushing").unwrap();
+
+    assert!(f.accounts_for(FIX_3));
+    assert_eq!(f.gap(FIX_3), None);
+
+    // Turning the kill switch off restores the completed-only requirement.
+    f.db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
+    assert!(!f.accounts_for(FIX_3));
+    assert!(f.gap(FIX_3).is_some());
+
+    f.db.set_merge_intent_failed_repair_push_evidence(true).unwrap();
+    assert!(f.accounts_for(FIX_3));
+}
+
+/// A conflict repair has to rebase, so the head it pushes does not descend from
+/// the one it replaces.
+#[test]
+fn a_failed_conflict_repair_accounts_for_the_head_its_rewrite_push_reported() {
+    let f = fixture();
+    let fix = f.conflict_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    f.db.record_verified_execution_ref_update(&run, PR, APPROVED, RESOLVED)
+        .unwrap()
+        .unwrap();
+    f.db.mark_conflict_resolution_failed(&fix.attempt, "worker_failed")
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&run, "failed after the rewrite push")
+        .unwrap();
+
+    assert!(f.accounts_for(RESOLVED));
+    assert_eq!(f.gap(RESOLVED), None);
+    assert!(!f.accounts_for(OUTSIDE));
+}
+
+#[test]
+fn a_person_push_after_a_verified_failed_repair_is_not_accounted_for() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    let requested: i64 = f.intent.requested_at.parse().unwrap();
+    f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
+    f.db.mark_ci_remediation_failed(&fix.attempt, "worker_failed")
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&run, "crashed after pushing").unwrap();
+
+    assert!(f.accounts_for(FIX_1));
+    assert!(!f.accounts_for(OUTSIDE));
+    assert_eq!(
+        f.gap(OUTSIDE),
+        Some(Gap::Unrecorded {
+            last_recorded: Some(FIX_1.into()),
+            runs_without_commit: 0,
+        })
+    );
+}
+
+#[test]
+fn a_verified_push_older_than_queue_departure_is_outdated() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    let requested: i64 = f.intent.requested_at.parse().unwrap();
+    f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
+    f.db.mark_ci_remediation_failed(&fix.attempt, "worker_failed")
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&run, "failed after push").unwrap();
+    f.db.note_merge_intent_left_queue_at_head(&f.task, PR, "failed_checks", requested + 20, None)
+        .unwrap();
+
+    assert!(!f.accounts_for(FIX_1));
+    assert_eq!(f.gap(FIX_1), Some(Gap::RecordOutdated));
+}
+
+#[test]
+fn broken_chain_identifies_the_failed_run_id_status_and_missing_record() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let failed_run = f.start(&fix, Some(APPROVED));
+    f.db.record_execution_pr_head_after(&failed_run, FIX_1).unwrap();
+    f.db.mark_ci_remediation_failed(&fix.attempt, "worker_failed")
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&failed_run, "failed without verified push")
+        .unwrap();
+
+    let direct =
+        f.db.merge_intent_broken_repair_chain(&f.intent, FIX_1)
+            .unwrap()
+            .unwrap();
+    assert_eq!(direct.gap, Gap::RunNotCompleted);
+    assert_eq!(direct.broken_link_gap, Gap::RunNotCompleted);
+    assert_eq!(direct.run_id.as_deref(), Some(failed_run.as_str()));
+    assert_eq!(direct.run_status.as_deref(), Some("failed"));
+    assert_eq!(direct.broken_at_head, FIX_1);
+
+    // When a later completed run starts from FIX_1 and pushes FIX_2, the chain
+    // breaks at `failed_run`'s unverified link at FIX_1.
+    let _later_run = f.run(&fix, FIX_1, FIX_2);
+    let chained =
+        f.db.merge_intent_broken_repair_chain(&f.intent, FIX_2)
+            .unwrap()
+            .unwrap();
+    assert_eq!(chained.gap, Gap::RunStartUnaccounted { start: FIX_1.into() });
+    assert_eq!(chained.broken_link_gap, Gap::RunNotCompleted);
+    assert_eq!(chained.run_id.as_deref(), Some(failed_run.as_str()));
+    assert_eq!(chained.run_status.as_deref(), Some("failed"));
+    assert_eq!(chained.broken_at_head, FIX_1);
+}
+
+#[test]
+fn cyclic_failed_findings_pushes_terminate_without_an_approved_start() {
+    let f = fixture();
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = NULL WHERE id = ?1", [&f.task])
+        .unwrap();
+    let revision = f.revision(format!("{CREATED_VIA_PR_REVIEW_PREFIX}cycle"));
+    let run =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    f.db.set_execution_pr_head_before(&run, FIX_1).unwrap();
+    let at = f.intent.requested_at.parse::<i64>().unwrap() + 5;
+    f.push_at(&run, FIX_1, FIX_2, at).unwrap().unwrap();
+    f.push_at(&run, FIX_2, FIX_1, at + 1).unwrap().unwrap();
+    f.db.record_worker_failure(&run, "failed after reverting push").unwrap();
+    assert!(!f.db.merge_intent_review_fix_head_accounted(&f.intent, FIX_1).unwrap());
+    assert!(!f.accounts_for(FIX_2));
+}
+
+#[test]
+fn review_scope_revision_fallback_is_valid_with_push_evidence_disabled() {
+    let f = fixture();
+    f.db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
+    assert!(
+        f.db.active_merge_remediation_review_scope(&f.task, PR, OUTSIDE, None)
+            .unwrap()
+            .is_none()
+    );
+    let revision = f.revision(format!("{CREATED_VIA_CI_FIX_PREFIX}scope"));
+    let scope =
+        f.db.active_merge_remediation_review_scope(&f.task, PR, OUTSIDE, Some(&revision))
+            .unwrap();
+    assert!(scope.is_some());
+}
+
+#[test]
+fn transport_before_is_preserved_when_the_root_observation_invalidates_the_chain() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1", [&f.task, OUTSIDE])
+        .unwrap();
+    let push =
+        f.db.record_verified_execution_ref_update(&run, PR, APPROVED, FIX_1)
+            .unwrap()
+            .unwrap();
+    assert_eq!(push.head_before.as_deref(), Some(APPROVED));
+    assert_eq!(push.head_after, FIX_1);
+    assert!(push.start_replaced);
+    f.db.record_worker_failure(&run, "outside observation invalidates the chain")
+        .unwrap();
+    assert!(!f.accounts_for(FIX_1));
 }

@@ -1721,6 +1721,20 @@ pub fn default_command_outcome_feed(
     })
 }
 
+/// Whether a completed tool observation carries no sign of failure: neither
+/// the normalizer's `is_error` failure shape, nor an interruption, nor a
+/// non-zero structured exit code.
+///
+/// Unlike [`default_command_outcome_feed`] this does not need an exit code,
+/// which some drivers never send. It is therefore not evidence of success on
+/// its own; callers pair it with proof that the command did its work.
+pub fn tool_response_reports_success(tool_response: &serde_json::Value) -> bool {
+    let flagged = |key: &str| tool_response.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    !flagged("is_error")
+        && !flagged("interrupted")
+        && boss_engine_codex_rollout::extract_structured_exit_code(tool_response).is_none_or(|code| code == 0)
+}
+
 /// Inputs for [`AgentDriver::structured_output_wiring`]
 /// ([`Capability::StructuredOutput`]).
 ///
