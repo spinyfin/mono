@@ -76,6 +76,16 @@ class ConfigReleaseMixin:
         # config.py renders hub.env and validates the hub rollout.
         self.assertEqual(selection.select([selection.PREFIX + "release/config.py"]), "binary")
 
+    def test_hub_inventory_changes_select_binary_release(self):
+        # hub.env is rendered from worker membership, and only the binary pipeline offers a hub rollout.
+        paths = [selection.INVENTORY]
+        before = {"hosts": [{"name": "one", "slots": 1}]}
+        for after, mode in (
+                ({"hosts": [{"name": "one", "slots": 2}]}, "config"),
+                ({"hosts": [{"name": "one", "slots": 1}, {"name": "two", "slots": 1}]}, "binary"),
+                ({**before, "ephemeral_hosts": [{"name": "spot"}]}, "binary")):
+            self.assertEqual(selection.select(paths, [json.dumps(before), json.dumps(after)]), mode)
+
     def test_slots_only_selects_config_and_only_changed_host(self):
         self.assertEqual(selection.select([selection.PREFIX + "release/hosts.json"]), "config")
         source = Path(config.__file__).parent.parent
@@ -101,7 +111,7 @@ class ConfigReleaseMixin:
         releases = {name: i.release for name, i in instances.items()}
         with patch.object(controller, "fleet_ready") as ready:
             controller.rollout(hosts, releases, transport, Mock(), "ABCDE12345",
-                               self.root / "pending.json", "config")
+                               self.root / "pending.json", mode="config")
         self.assertEqual([(c.args[0]["name"], c.args[1]) for c in transport.install.call_args_list],
                          [("headcrash", "preflight"), ("headcrash", "deploy")])
         self.assertTrue(all(c.args[1] == hosts for c in ready.call_args_list))
@@ -112,7 +122,7 @@ class ConfigReleaseMixin:
         transport.reset_mock()
         with patch.object(controller, "fleet_ready"):
             controller.rollout(hosts, releases, transport, Mock(), "ABCDE12345",
-                               self.root / "pending.json", mode)
+                               self.root / "pending.json", mode=mode)
         transport.config_changed.assert_not_called()
         self.assertEqual(len(transport.install.call_args_list), len(hosts) * 2)
 
@@ -195,6 +205,8 @@ class ConfigReleaseMixin:
         self.assertIn('block: "Roll out NativeLink config', pipeline)
         self.assertIn('depends_on:\n      - "nativelink-approve"', pipeline)
         self.assertIn('nativelink-release.sh deploy config', pipeline)
+        # The block above is the approval, so the deploy counts as a manual rollout.
+        self.assertIn('NATIVELINK_WORKER_AUTO_ROLLOUT: "0"', pipeline)
         self.assertIn('concurrency_group: "mono-nativelink-workers"', pipeline)
         self.assertNotIn('nativelink-release.sh build', pipeline)
 
@@ -369,7 +381,9 @@ class ConfigReleaseMixin:
             "git": "echo " + "a" * 40,
             "hostname": "echo headcrash",
             "buildkite-agent": "exit 99",
-            "python3": "exec " + shlex.join([sys.executable, "-c", record]) + ' "$@"',
+            # deploy re-enters the script through worker_policy.py; run that inner command.
+            "python3": '[[ "$1" != */worker_policy.py ]] || exec "${@:2}"\n'
+                       "exec " + shlex.join([sys.executable, "-c", record]) + ' "$@"',
         }
         for name, body in stubs.items():
             path = commands / name
