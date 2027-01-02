@@ -7,7 +7,6 @@ use boss_work_db::ProposalApplyFlags;
 /// Read every flag proposal application depends on.
 pub fn proposal_apply_flags(flags: &FeatureFlagsStore) -> ProposalApplyFlags {
     ProposalApplyFlags {
-        candidate_tasks: flags.is_enabled("candidate_tasks"),
         // The shared terminal policy, or the legacy master AND seam on
         // rollback, as at the prompt-composition call site. See
         // `proposal_apply::apply_pr_created` for why it is gated.

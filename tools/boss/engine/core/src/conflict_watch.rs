@@ -66,7 +66,6 @@ use crate::work::{
 };
 use boss_engine_merge_poller::QueueConflictHandoff;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::ConflictDeferralArm;
 
 /// Decide whether the unified `auto_pr_maintenance_enabled` opt-out
 /// (per-product flag or per-PR label), or the row being parked, suppresses this
@@ -229,16 +228,7 @@ pub async fn on_conflict_detected(
         },
         None => ConflictRemediationMode::Disabled,
     };
-    on_conflict_detected_with(
-        work_db,
-        publisher,
-        mode,
-        pr_checker,
-        candidate,
-        probe,
-        ConflictDeferralArm::Off,
-    )
-    .await
+    resolve_conflict_now(work_db, publisher, mode, pr_checker, candidate, probe).await
 }
 
 /// Outcome of running the existing mechanical rebase rung for a Merge click on
@@ -581,14 +571,7 @@ pub enum ConflictRemediationMode<'a> {
     Deferred(&'a ConflictRemediationQueue),
 }
 
-/// [`on_conflict_detected`] with explicit control over how the escalation
-/// ladder is run — see [`ConflictRemediationMode`] — and over whether this
-/// PR's conflicts are resolved on detection or just in time.
-///
-/// `deferral` is whether just-in-time resolution is on. When it is, a
-/// conflict on a PR nobody has asked to merge is recorded in the ledger and
-/// this returns without resolving anything; see [`crate::conflict_deferral`]
-/// for when it is held and when it is released.
+/// Record an unrequested conflict, or resolve it once a merge is requested.
 pub async fn on_conflict_detected_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -596,7 +579,38 @@ pub async fn on_conflict_detected_with(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    deferral: ConflictDeferralArm,
+) -> bool {
+    if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
+        return false;
+    }
+    if let conflict_deferral::Gate::Hold { recorded } =
+        conflict_deferral::gate(work_db, publisher, candidate, probe).await
+    {
+        return recorded;
+    }
+    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+}
+
+/// Resolve an explicitly requested conflict through the ordinary escalation ladder.
+pub async fn resolve_conflict_now(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    remediation: ConflictRemediationMode<'_>,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
+    if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
+        return false;
+    }
+    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+}
+
+async fn prepare_conflict_resolution(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
 ) -> bool {
     // Phase 6 #18 / Q7: the unified opt-out gates the entire flow.
     // Check it first so opted-out products never even probe the
@@ -642,16 +656,17 @@ pub async fn on_conflict_detected_with(
             return false;
         }
     }
-    // Just-in-time resolution: with deferral on, a conflict on a PR that
-    // nobody has asked to merge is recorded and held here. `Proceed` covers
-    // everything else, including a held conflict being released on this
-    // pass, and falls through to the unchanged resolution path below — a
-    // released conflict is never resolved by a shortcut.
-    if let conflict_deferral::Gate::Hold { recorded } =
-        conflict_deferral::gate(work_db, publisher, candidate, probe, deferral).await
-    {
-        return recorded;
-    }
+    true
+}
+
+async fn resolve_prepared_conflict(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    remediation: ConflictRemediationMode<'_>,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
     if let Ok(Some(active)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
         && active.pr_url == candidate.pr_url
         && !work_db
@@ -1368,7 +1383,7 @@ pub async fn on_conflict_detected_with(
                     "conflict_watch: failed to persist observed_base_sha on new conflict attempt",
                 );
             }
-            conflict_deferral::label_attempt(work_db, &a, deferral);
+            conflict_deferral::label_attempt(work_db, &a);
             Some(a)
         }
         Ok(None) => {
@@ -2646,10 +2661,7 @@ const MAINTENANCE_OFF_REASON: &str = "automatic PR maintenance is turned off for
 /// What says that a PR conflicts.
 pub enum ConflictSignal<'a> {
     /// GitHub reads the PR as conflicting with its base branch.
-    Mergeability {
-        remediation: ConflictRemediationMode<'a>,
-        deferral: ConflictDeferralArm,
-    },
+    Mergeability { remediation: ConflictRemediationMode<'a> },
     /// A merge queue or a refused merge. GitHub may still read the PR as
     /// mergeable, so its reading is not consulted.
     Verdict {
@@ -2700,11 +2712,10 @@ pub async fn resolve_conflict(
     signal: ConflictSignal<'_>,
 ) -> ConflictStart {
     match signal {
-        ConflictSignal::Mergeability { remediation, deferral } => {
+        ConflictSignal::Mergeability { remediation } => {
             explain_disabled_maintenance(work_db, publisher, pr_checker, candidate, probe).await;
             let changed =
-                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe, deferral)
-                    .await;
+                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe).await;
             ConflictStart::Ladder { changed }
         }
         ConflictSignal::Verdict { source, colliding_pr } => {

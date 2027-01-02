@@ -23,19 +23,11 @@ fn setup_postmortem(db: &WorkDb) -> (String, String, String) {
 
 #[tokio::test]
 async fn missing_artifact_is_a_real_error_not_a_silent_noop() {
-    let (dir, db) = open_db();
+    let (_dir, db) = open_db();
     let (product_id, project_id, postmortem_id) = setup_postmortem(&db);
 
-    let outcome = reconcile_postmortem_followups(
-        &db,
-        &postmortem_id,
-        &product_id,
-        &project_id,
-        "exec_missing",
-        None,
-        &flags(dir.path(), false, false),
-    )
-    .await;
+    let outcome =
+        reconcile_postmortem_followups(&db, &postmortem_id, &product_id, &project_id, "exec_missing", None).await;
 
     assert_eq!(outcome.tasks_created, 0);
     assert!(
@@ -68,7 +60,6 @@ async fn malformed_artifact_is_a_real_error() {
         &project_id,
         "exec_bad",
         Some(&out_dir),
-        &flags(dir.path(), false, false),
     )
     .await;
 
@@ -91,7 +82,6 @@ async fn explicit_empty_array_is_not_an_error_and_creates_nothing() {
         &project_id,
         "exec_empty",
         Some(&out_dir),
-        &flags(dir.path(), false, false),
     )
     .await;
 
@@ -121,7 +111,6 @@ async fn valid_entries_create_project_tasks_in_the_same_project() {
         &project_id,
         "exec_hit",
         Some(&out_dir),
-        &flags(dir.path(), false, false),
     )
     .await;
 
@@ -163,7 +152,6 @@ async fn reprocessing_the_same_postmortem_is_a_noop() {
         &project_id,
         "exec_hit",
         Some(&out_dir),
-        &flags(dir.path(), false, false),
     )
     .await;
     assert_eq!(first.tasks_created, 1);
@@ -177,7 +165,6 @@ async fn reprocessing_the_same_postmortem_is_a_noop() {
         &project_id,
         "exec_hit",
         Some(&out_dir),
-        &flags(dir.path(), false, false),
     )
     .await;
     assert_eq!(second.tasks_created, 0);
@@ -189,148 +176,4 @@ async fn reprocessing_the_same_postmortem_is_a_noop() {
         1,
         "must not double-file the same follow-up on a re-run"
     );
-}
-
-fn flags(path: &Path, candidates: bool, reviewer: bool) -> crate::feature_flags::FeatureFlagsStore {
-    let flags = crate::feature_flags::FeatureFlagsStore::new(path.join("flags.json"));
-    flags.set("candidate_tasks", candidates).unwrap();
-    flags.set("background_coordinator", reviewer).unwrap();
-    flags
-}
-
-#[tokio::test]
-async fn candidate_intake_preserves_origin_and_reviews_only_when_enabled() {
-    for (reviewer, existing) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (dir, db) = open_db();
-        let (product, project, postmortem) = setup_postmortem(&db);
-        let pr = "https://github.com/example/repo/pull/42";
-        db.reconciler_attach_pr_url(&postmortem, pr).unwrap();
-        let flags = flags(dir.path(), true, reviewer);
-        if existing {
-            db.intake_candidate(
-                &CandidateIntake::builder()
-                    .source_key("earlier-proposal")
-                    .work_item_id(&postmortem)
-                    .name("Wire the frontend field")
-                    .description("Backend shipped the field but no UI consumes it.")
-                    .rationale("PR #42 added the field.")
-                    .build(),
-            )
-            .unwrap();
-        }
-        let out_dir = dir.path().join("structured-output");
-        let path = crate::structured_output::prepare(&out_dir, "exec_candidate", PostmortemKind).unwrap();
-        std::fs::write(path, r#"[{"name":"Wire the frontend field","description":"Backend shipped the field but no UI consumes it.","evidence":"PR #42 added the field."}]"#).unwrap();
-        let before = db.list_tasks(&product, Some(&project), None, false).unwrap();
-        let result = reconcile_postmortem_followups(
-            &db,
-            &postmortem,
-            &product,
-            &project,
-            "exec_candidate",
-            Some(&out_dir),
-            &flags,
-        )
-        .await;
-        assert_eq!(result.candidates_stored, 1);
-        assert_eq!(result.tasks_created, 0);
-        assert_eq!(result.error, None);
-        assert_eq!(
-            db.list_tasks(&product, Some(&project), None, false).unwrap().len(),
-            before.len()
-        );
-        let candidates = db.list_candidates(&product).unwrap();
-        let candidate = &candidates[0];
-        assert_eq!(candidate.name, "Wire the frontend field");
-        assert_eq!(
-            candidate.description,
-            "Backend shipped the field but no UI consumes it."
-        );
-        assert_eq!(candidate.rationale, "PR #42 added the field.");
-        assert_eq!(candidate.project_id.as_deref(), Some(project.as_str()));
-        let origins = db.candidate_origins(&candidate.id).unwrap();
-        assert_eq!(origins.len(), if existing { 2 } else { 1 });
-        assert_eq!(origins[0].work_item_id, postmortem);
-        assert_eq!(origins[0].pr_url.as_deref(), Some(pr));
-        assert_eq!(origins[0].rationale, candidate.rationale);
-        let events = db.list_gatekeeper_events_for_item(&postmortem).unwrap();
-        assert_eq!(events.len(), usize::from(reviewer));
-        if reviewer {
-            assert_eq!(
-                events[0].trigger_kind,
-                boss_protocol::GatekeeperTriggerKind::CandidateReview
-            );
-            assert_eq!(events[0].execution_id, "exec_candidate");
-        }
-        let again = reconcile_postmortem_followups(
-            &db,
-            &postmortem,
-            &product,
-            &project,
-            "exec_candidate",
-            Some(&out_dir),
-            &flags,
-        )
-        .await;
-        assert!(again.already_processed);
-        assert_eq!(again.candidates_stored, 0);
-        assert_eq!(db.list_candidates(&product).unwrap().len(), 1);
-        assert_eq!(db.candidate_origins(&candidate.id).unwrap().len(), origins.len());
-        assert_eq!(
-            db.list_gatekeeper_events_for_item(&postmortem).unwrap().len(),
-            events.len()
-        );
-    }
-}
-
-#[tokio::test]
-async fn candidate_intake_deduplicates_open_tasks() {
-    let (dir, db) = open_db();
-    let (product, project, postmortem) = setup_postmortem(&db);
-    let flags = flags(dir.path(), true, true);
-    db.create_task(
-        CreateTaskInput::builder()
-            .product_id(&product)
-            .project_id(&project)
-            .name("Wire the frontend field")
-            .description("Backend shipped the field but no UI consumes it.")
-            .build(),
-    )
-    .unwrap();
-    let out_dir = dir.path().join("structured-output");
-    let path = crate::structured_output::prepare(&out_dir, "exec_duplicate", PostmortemKind).unwrap();
-    std::fs::write(path, r#"[{"name":"Wire the frontend field","description":"Backend shipped the field but no UI consumes it.","evidence":"PR #42"}]"#).unwrap();
-    let result = reconcile_postmortem_followups(
-        &db,
-        &postmortem,
-        &product,
-        &project,
-        "exec_duplicate",
-        Some(&out_dir),
-        &flags,
-    )
-    .await;
-    assert_eq!(result.error, None);
-    assert_eq!(result.tasks_created, 0);
-    assert_eq!(result.candidates_stored, 0);
-    assert!(db.list_candidates(&product).unwrap().is_empty());
-    assert!(db.list_gatekeeper_events_for_item(&postmortem).unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn malformed_candidate_artifact_still_records_error_on_postmortem() {
-    let (dir, db) = open_db();
-    let (product, project, postmortem) = setup_postmortem(&db);
-    let flags = flags(dir.path(), true, true);
-    let out_dir = dir.path().join("structured-output");
-    let path = crate::structured_output::prepare(&out_dir, "exec_bad", PostmortemKind).unwrap();
-    std::fs::write(path, r#"[{"name":"Missing evidence","description":"desc"}]"#).unwrap();
-    let result =
-        reconcile_postmortem_followups(&db, &postmortem, &product, &project, "exec_bad", Some(&out_dir), &flags).await;
-    assert!(result.error.is_some());
-    let WorkItem::Task(task) = db.get_work_item(&postmortem).unwrap() else {
-        panic!("expected task")
-    };
-    assert!(task.description.contains("ERROR"));
-    assert!(db.list_candidates(&product).unwrap().is_empty());
 }

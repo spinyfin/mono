@@ -155,6 +155,7 @@ async fn blocked_remediation_does_not_delay_detection_of_an_unrelated_pr() {
     let conflicting_pr = "https://github.com/foo/bar/pull/2309";
     let merged_pr = "https://github.com/foo/bar/pull/2346";
     let (product, conflicted_chore) = make_chore_in_review(&db, "conflicted", conflicting_pr);
+    db.record_merge_intent(&conflicted_chore, conflicting_pr, None).unwrap();
     let merged_chore = chore_in_review_for_product(&db, &product, "merged-meanwhile", merged_pr);
 
     probe.set_with_base_head(
@@ -238,7 +239,8 @@ async fn repeat_passes_do_not_stack_ladder_runs_on_the_same_pr() {
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
     let pr = "https://github.com/foo/bar/pull/2309";
-    make_chore_in_review(&db, "conflicted", pr);
+    let (_, chore) = make_chore_in_review(&db, "conflicted", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     probe.set_with_base_head(
         pr,
         PrLifecycleState::Open(OpenPrStatus::conflict_only()),
@@ -306,6 +308,17 @@ async fn a_declined_enqueue_is_retried_by_a_later_pass_rather_than_stranding_the
         "base-1",
         "head-1",
     );
+
+    // A GitHub merge request releases the conflict without a local merge wait.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .get_mut(pr)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .auto_merge_enabled = true;
 
     let handler = completion_handler(db.clone(), publisher.clone());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));

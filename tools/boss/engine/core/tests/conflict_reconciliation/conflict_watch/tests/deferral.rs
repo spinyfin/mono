@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_engine_merge_poller::{ConflictHandling, ConflictResponse};
 
 use super::helpers::*;
-use crate::feature_flags::{CONFLICT_RESOLUTION_DEFERRAL_FLAG, ConflictDeferralArm, FeatureFlagsStore};
 use crate::merge_poller_adapters::CoreSweepHost;
 use crate::work::{CONFLICT_STATUS_DEFERRAL_ENDED, CONFLICT_STATUS_DEFERRED, ConflictResolution};
 
@@ -15,14 +14,13 @@ fn conflicting(pr: &str) -> PrLifecycleProbe {
     probe(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()))
 }
 
-/// One detection pass, worker-only (no mechanical ladder), in `arm`.
+/// One detection pass, worker-only (no mechanical ladder).
 async fn detect(
     db: &WorkDb,
     publisher: &RecordingPublisher,
     product: &str,
     chore: &str,
     probe: &PrLifecycleProbe,
-    arm: ConflictDeferralArm,
 ) -> bool {
     on_conflict_detected_with(
         db,
@@ -31,7 +29,6 @@ async fn detect(
         &open_checker(),
         &candidate(product, chore, &probe.url),
         probe,
-        arm,
     )
     .await
 }
@@ -86,15 +83,7 @@ async fn a_conflicted_pr_nobody_asked_to_merge_is_recorded_but_not_resolved() {
     let publisher = RecordingPublisher::default();
     poller_records_mergeability(&db, &chore, "mergeable");
 
-    let recorded = detect(
-        &db,
-        &publisher,
-        &product,
-        &chore,
-        &conflicting(pr),
-        ConflictDeferralArm::Deferred,
-    )
-    .await;
+    let recorded = detect(&db, &publisher, &product, &chore, &conflicting(pr)).await;
     assert!(recorded, "the pass that records the deferral reports a change");
     poller_records_mergeability(&db, &chore, "conflicting");
 
@@ -129,7 +118,6 @@ async fn a_conflicted_pr_nobody_asked_to_merge_is_recorded_but_not_resolved() {
             &product,
             &chore,
             &probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), head),
-            ConflictDeferralArm::Deferred,
         )
         .await;
         assert!(!again, "a repeat probe of a deferred conflict is not a change");
@@ -159,17 +147,7 @@ async fn a_deferred_conflict_is_resolved_when_a_merge_is_requested() {
         let (product, chore) = make_in_review(&db, &format!("C-ready-{signal}"), pr);
         let publisher = RecordingPublisher::default();
 
-        assert!(
-            detect(
-                &db,
-                &publisher,
-                &product,
-                &chore,
-                &conflicting(pr),
-                ConflictDeferralArm::Deferred
-            )
-            .await
-        );
+        assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
         poller_records_mergeability(&db, &chore, "conflicting");
         assert_eq!(revisions_of(&db, &chore), 0, "{signal}: still deferred");
 
@@ -214,7 +192,7 @@ async fn a_deferred_conflict_is_resolved_when_a_merge_is_requested() {
                 .unwrap();
             }
         }
-        let resolved = detect(&db, &publisher, &product, &chore, &ready, ConflictDeferralArm::Deferred).await;
+        let resolved = detect(&db, &publisher, &product, &chore, &ready).await;
         assert!(resolved, "{signal}: the ready pass starts the resolution");
 
         // The ledger shows the deferral, why it ended, and the attempt that followed.
@@ -309,7 +287,6 @@ async fn a_released_conflict_goes_through_the_escalation_ladder() {
                 &open_checker(),
                 &candidate,
                 &probe,
-                ConflictDeferralArm::Deferred,
             )
             .await
         }
@@ -349,17 +326,7 @@ async fn a_human_request_releases_a_deferred_conflict() {
     let (product, chore) = make_in_review(&db, "C-human", pr);
     let publisher = RecordingPublisher::default();
 
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
     poller_records_mergeability(&db, &chore, "conflicting");
     let deferral = db.open_conflict_deferral(&chore).unwrap().unwrap();
 
@@ -367,19 +334,9 @@ async fn a_human_request_releases_a_deferred_conflict() {
     assert_eq!(released.deferral_end_reason.as_deref(), Some("human_request"));
     assert_eq!(revisions_of(&db, &chore), 0, "the request alone starts nothing");
 
-    // Still no merge request and still the deferring arm, but the conflict
+    // Still no merge request, but the conflict
     // has been asked for, so the next pass resolves it.
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
     let rows = ledger(&db, &chore);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1].status, "pending");
@@ -387,17 +344,7 @@ async fn a_human_request_releases_a_deferred_conflict() {
     assert!(db.open_conflict_deferral(&chore).unwrap().is_none());
 
     // And it is not deferred again while that resolution is in flight.
-    assert!(
-        !detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    assert!(!detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
     assert_eq!(ledger(&db, &chore).len(), 2);
 }
 
@@ -412,34 +359,14 @@ async fn an_unknown_poll_after_a_human_request_does_not_defer_the_conflict_again
     let (product, chore) = make_in_review(&db, "C-unknown", pr);
     let publisher = RecordingPublisher::default();
 
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
     poller_records_mergeability(&db, &chore, "conflicting");
     let deferral = db.open_conflict_deferral(&chore).unwrap().unwrap();
     db.retry_conflict_resolution(&deferral.id).unwrap().unwrap();
 
     // The next poll is inconclusive, then the PR probes conflicting again.
     poller_records_mergeability(&db, &chore, "unknown");
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr)).await);
     let rows = ledger(&db, &chore);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1].status, "pending", "an attempt starts, not a second deferral");
@@ -458,8 +385,18 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     let publisher = RecordingPublisher::default();
     let stuck = || probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-stuck");
 
-    // An attempt with deferral off "succeeds" without the head advancing.
-    assert!(detect(&db, &publisher, &product, &chore, &stuck(), ConflictDeferralArm::Off).await);
+    // An explicitly requested attempt "succeeds" without the head advancing.
+    assert!(
+        on_conflict_detected(
+            &db,
+            &publisher,
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &stuck()
+        )
+        .await
+    );
     let first = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
     db.mark_conflict_resolution_succeeded(&first.id, None).unwrap();
     db.connect()
@@ -479,18 +416,8 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     db.clear_merge_conflict_signal_only(&chore).unwrap();
     poller_records_mergeability(&db, &chore, "conflicting");
 
-    // Same base and head conflict again with deferral on: deferred.
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &stuck(),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
+    // Same base and head conflict again without a merge request: deferred.
+    assert!(detect(&db, &publisher, &product, &chore, &stuck()).await);
     let deferral = db
         .open_conflict_deferral(&chore)
         .unwrap()
@@ -499,15 +426,7 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
 
     // Repeated detection after the release starts a fresh attempt.
     for _ in 0..3 {
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &stuck(),
-            ConflictDeferralArm::Deferred,
-        )
-        .await;
+        detect(&db, &publisher, &product, &chore, &stuck()).await;
     }
     let active = db
         .active_conflict_resolution_for_work_item(&chore)
@@ -516,73 +435,6 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     assert_ne!(active.id, first.id);
     let stale = db.get_conflict_resolution(&first.id).unwrap().unwrap();
     assert_ne!(stale.status, "succeeded", "the stale success freed its key");
-}
-
-/// Kill switch: with deferral off a conflict is resolved on detection, and
-/// one deferred earlier is released.
-#[tokio::test]
-async fn deferral_off_resolves_on_detection() {
-    let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-    let pr = "https://github.com/foo/bar/pull/3559";
-    let (product, chore) = make_in_review(&db, "C-Off", pr);
-    let publisher = RecordingPublisher::default();
-
-    // Deferred while deferral was on …
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Deferred
-        )
-        .await
-    );
-    poller_records_mergeability(&db, &chore, "conflicting");
-
-    // … and released on the first pass after it is switched off.
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Off
-        )
-        .await
-    );
-    let rows = ledger(&db, &chore);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].status, CONFLICT_STATUS_DEFERRAL_ENDED);
-    assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("deferral_disabled"));
-    assert_eq!(rows[1].status, "pending");
-    assert!(rows[1].revision_task_id.is_some());
-    assert_eq!(rows[1].deferral_arm.as_deref(), None);
-
-    // A PR that was never deferred behaves exactly as before.
-    let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-    let pr = "https://github.com/foo/bar/pull/3560";
-    let (product, chore) = make_in_review(&db, "C-fresh-Off", pr);
-    let publisher = RecordingPublisher::default();
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Off
-        )
-        .await
-    );
-    let rows = ledger(&db, &chore);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].status, "pending");
-    assert_eq!(rows[0].deferral_arm.as_deref(), None);
 }
 
 /// A fix that is already running is never pulled back into a deferral, and a
@@ -595,42 +447,28 @@ async fn a_conflict_already_being_resolved_is_not_deferred() {
     let (product, chore) = make_in_review(&db, "C-in-flight", pr);
     let publisher = RecordingPublisher::default();
 
-    // Resolution started before deferral was switched on.
+    // Resolution was explicitly requested.
     assert!(
-        detect(
+        on_conflict_detected(
             &db,
             &publisher,
-            &product,
-            &chore,
-            &conflicting(pr),
-            ConflictDeferralArm::Off
+            None,
+            &open_checker(),
+            &candidate(&product, &chore, pr),
+            &conflicting(pr)
         )
         .await
     );
     poller_records_mergeability(&db, &chore, "conflicting");
     let attempt = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
 
-    let changed = detect(
-        &db,
-        &publisher,
-        &product,
-        &chore,
-        &conflicting(pr),
-        ConflictDeferralArm::Deferred,
-    )
-    .await;
+    let changed = detect(&db, &publisher, &product, &chore, &conflicting(pr)).await;
     assert!(!changed, "an in-flight revision makes the probe an idempotent no-op");
     let rows = ledger(&db, &chore);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].id, attempt.id);
     assert_eq!(rows[0].status, "pending");
     assert!(db.open_conflict_deferral(&chore).unwrap().is_none());
-}
-
-fn flags(dir: &tempfile::TempDir, deferral: bool) -> Arc<FeatureFlagsStore> {
-    let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
-    store.set(CONFLICT_RESOLUTION_DEFERRAL_FLAG, deferral).unwrap();
-    Arc::new(store)
 }
 
 async fn host_detects(host: &CoreSweepHost, db: &WorkDb, product: &str, chore: &str, pr: &str) -> bool {
@@ -645,36 +483,16 @@ async fn host_detects(host: &CoreSweepHost, db: &WorkDb, product: &str, chore: &
     .await
 }
 
-/// The production sweep host reads the flag on every detection: with it on
-/// every PR is deferred whatever its number, and with it off (or with no
-/// flags) nothing is deferred.
+/// The production sweep host always defers unrequested conflicts.
 #[tokio::test]
-async fn the_sweep_host_defers_every_pr_when_enabled() {
-    let odd = "https://github.com/foo/bar/pull/3559";
-    let even = "https://github.com/foo/bar/pull/3560";
-    for (deferral, pr, expected) in [
-        (true, odd, CONFLICT_STATUS_DEFERRED),
-        (true, even, CONFLICT_STATUS_DEFERRED),
-        (false, even, "pending"),
-    ] {
-        let dir = tempdir().unwrap();
-        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-        let (product, chore) = make_in_review(&db, "C-sweep", pr);
-        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, deferral));
-        assert!(host_detects(&host, &db, &product, &chore, pr).await);
-        let rows = ledger(&db, &chore);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].status, expected, "deferral={deferral} pr={pr}");
-        if deferral {
-            assert_eq!(rows[0].deferral_arm.as_deref(), Some("deferred"));
-            assert_eq!(revisions_of(&db, &chore), 0);
-        }
-    }
+async fn the_sweep_host_defers_unrequested_conflicts_without_flags() {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-    let (product, chore) = make_in_review(&db, "C-no-flags", odd);
-    assert!(host_detects(&CoreSweepHost::with_remediation(None), &db, &product, &chore, odd).await);
-    assert_eq!(ledger(&db, &chore)[0].status, "pending");
+    let pr = "https://github.com/foo/bar/pull/3559";
+    let (product, chore) = make_in_review(&db, "C-sweep", pr);
+    assert!(host_detects(&CoreSweepHost::with_remediation(None), &db, &product, &chore, pr).await);
+    assert_eq!(ledger(&db, &chore)[0].status, CONFLICT_STATUS_DEFERRED);
+    assert_eq!(revisions_of(&db, &chore), 0);
 }
 
 /// A deferred conflict that goes away on its own is closed without a
@@ -685,7 +503,7 @@ async fn a_deferred_conflict_that_clears_on_its_own_is_closed_without_a_resoluti
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-cleared", pr);
-    let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, true));
+    let host = CoreSweepHost::with_remediation(None);
 
     assert!(host_detects(&host, &db, &product, &chore, pr).await);
     poller_records_mergeability(&db, &chore, "conflicting");

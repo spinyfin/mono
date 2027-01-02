@@ -1550,7 +1550,7 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
     db.set_bg_coordinator_available(true).unwrap();
 
     let intake = |source_key: &str, origin_id: &str, name: &str| match db
-        .intake_candidate(
+        .intake_candidate_with_review(
             &crate::CandidateIntake::builder()
                 .source_key(source_key)
                 .work_item_id(origin_id)
@@ -1558,6 +1558,8 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
                 .description(format!("Description for {name}"))
                 .rationale("Found during work")
                 .build(),
+            true,
+            None,
         )
         .unwrap()
     {
@@ -1569,8 +1571,6 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
     let cand_accepted = intake("followup:e2e-accept", &origin_accept.id, "Accept after reject");
     let cand_rej_keep = intake("followup:e2e-rej-keep", &origin_reject_keep.id, "Reject after keep");
     let cand_acc_keep = intake("followup:e2e-acc-keep", &origin_accept_keep.id, "Accept after keep");
-
-    db.enqueue_candidate_reviews().unwrap();
 
     let resolve_review = |origin_id: &str, verdict: CandidateReviewVerdict, reason: Option<CandidateRejectReason>| {
         let event = db.get_active_gatekeeper_event_for_item(origin_id).unwrap().unwrap();

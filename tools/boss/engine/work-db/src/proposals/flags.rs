@@ -3,8 +3,6 @@
 #[builder(on(String, into))]
 pub struct ProposalApplyFlags {
     #[builder(default)]
-    pub candidate_tasks: bool,
-    #[builder(default)]
     pub pr_created_proposals_seam: bool,
     #[builder(default)]
     pub background_coordinator: bool,

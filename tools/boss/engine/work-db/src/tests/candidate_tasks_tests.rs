@@ -166,7 +166,7 @@ fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and
         db.intake_candidate(&input(&origin, "deferred-scope:kept-restore"))
             .unwrap(),
     );
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let event = db.get_active_gatekeeper_event_for_item(&origin.id).unwrap().unwrap();
     db.mark_gatekeeper_event_evaluating(&event.id, Some("tok-keep"))
         .unwrap()
@@ -580,22 +580,21 @@ fn candidate_intake_suppresses_open_tasks_and_recent_rejections() {
 }
 
 #[test]
-fn candidate_proposal_flag_preserves_legacy_intake_when_off() {
-    for enabled in [false, true] {
-        let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-flag")).unwrap();
-        let product = create_test_product(&db);
-        let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(&origin.id)
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .repo_remote_url(TEST_REPO_REMOTE_URL)
-                    .build(),
-            )
-            .unwrap();
-        let submit = || {
-            db.submit_worker_proposal_with_apply_flags(
+fn ordinary_followup_proposals_remain_human_gated() {
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-flag")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&origin.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url(TEST_REPO_REMOTE_URL)
+                .build(),
+        )
+        .unwrap();
+    let submit = || {
+        db.submit_worker_proposal_with_apply_flags(
             SubmitWorkerProposalInput {
                 execution_id: &execution.id,
                 work_item_id: &origin.id,
@@ -603,24 +602,15 @@ fn candidate_proposal_flag_preserves_legacy_intake_when_off() {
                 payload_json: r#"{"proposed_name":"Repair widget parser","proposed_description":"Drops final record","rationale":"Reproduced data loss"}"#,
                 idempotency_key: "followup",
             },
-            ProposalApplyFlags { candidate_tasks: enabled, ..Default::default() },
+            ProposalApplyFlags::default(),
         ).unwrap().unwrap()
-        };
-        let outcome = submit();
-        assert_eq!(outcome.staged_followup.is_none(), enabled);
-        let candidates = db.list_candidates(&product.id).unwrap();
-        assert_eq!(candidates.is_empty(), !enabled);
-        if enabled {
-            assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(candidates[0].id.as_str()));
-            assert_eq!(candidates[0].state, "unreviewed");
-            assert_eq!(
-                db.candidate_origins(&candidates[0].id).unwrap()[0].work_item_id,
-                origin.id
-            );
-        }
-        assert!(submit().already_submitted);
-        assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
-    }
+    };
+    let outcome = submit();
+    assert!(outcome.staged_followup.is_some());
+    let candidates = db.list_candidates(&product.id).unwrap();
+    assert!(candidates.is_empty());
+    assert!(submit().already_submitted);
+    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
 }
 
 #[test]
@@ -1324,10 +1314,18 @@ fn retiring_a_raised_candidate_withdraws_the_owner_card_and_records_dismissal() 
                 .build(),
         )
         .unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "merge",
+        "engine",
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [&origin.id],
+    )
+    .unwrap();
     let payload = serde_json::json!({
-        "proposed_name": "Repair widget parser",
-        "proposed_description": "Widget parser drops the final record",
-        "rationale": "Reproduced a dropped record",
+        "category": "later",
+        "summary": "Repair widget parser",
+        "reason": "Reproduced a dropped record",
     })
     .to_string();
     let outcome = db
@@ -1335,12 +1333,11 @@ fn retiring_a_raised_candidate_withdraws_the_owner_card_and_records_dismissal() 
             SubmitWorkerProposalInput {
                 execution_id: &execution.id,
                 work_item_id: &origin.id,
-                kind: boss_protocol::ProposalKind::FollowupTask,
+                kind: boss_protocol::ProposalKind::DeferredScope,
                 payload_json: &payload,
                 idempotency_key: "raise-retire-1",
             },
             ProposalApplyFlags {
-                candidate_tasks: true,
                 background_coordinator: true,
                 ..Default::default()
             },

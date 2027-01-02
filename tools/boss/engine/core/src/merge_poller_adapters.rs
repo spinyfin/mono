@@ -21,7 +21,7 @@ use boss_engine_merge_poller::{
 };
 use boss_engine_pr_publication::DraftPrPublisher;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::{ConflictDeferralArm, FeatureFlagsStore};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_github::gh_runner::{CommandGhRunner, GhRunner};
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 
@@ -555,7 +555,7 @@ impl CoreSweepHost {
         self
     }
 
-    /// Read the conflict-deferral and merge-intent lockfile-verification flags
+    /// Read the merge-intent lockfile-verification flag
     /// from `feature_flags`, so runtime flag changes take effect on the next
     /// probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
@@ -591,14 +591,8 @@ impl ConflictHandling for CoreSweepHost {
             (true, None, Some(cube)) => ConflictRemediationMode::Inline { cube, carry_policy },
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
-        let deferral = self
-            .feature_flags
-            .as_deref()
-            .map_or(ConflictDeferralArm::Off, |flags| flags.conflict_deferral_arm());
-        let signal = ConflictSignal::Mergeability {
-            remediation: mode,
-            deferral,
-        };
+
+        let signal = ConflictSignal::Mergeability { remediation: mode };
         conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
             .await
             .changed()
