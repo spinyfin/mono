@@ -24,7 +24,6 @@ use boss_acp_client::schema::RequestId;
 use boss_protocol::{
     CoordinatorChatConnectionPhase, CoordinatorChatConnectionState, CoordinatorChatFetchOutcome,
     CoordinatorChatItemKind, CoordinatorChatPermissionResolution, CoordinatorChatReturnedDraft,
-    CoordinatorChatTopicUpdate,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -1156,15 +1155,7 @@ impl Actor {
     /// intent failure notices have no wire cursor, so always include them;
     /// clients deduplicate their stable item ids.
     fn fetch(&self, after_seq: u64) -> CoordinatorChatFetchOutcome {
-        let suppress = self
-            .wiring
-            .tuning
-            .codex_launch_mode_gate
-            .suppress(self.convo.reducer.state().agent_name.as_deref());
-        let mut state = self.convo.reducer.state().clone();
-        if suppress {
-            state.supports_native_subagent_launch_mode = false;
-        }
+        let state = self.convo.reducer.state().clone();
         CoordinatorChatFetchOutcome {
             // The app filters what was cleared and fills this in.
             clear: None,
@@ -1199,7 +1190,7 @@ impl Actor {
                         || item.id.starts_with("intent-image-error-")
                         || item.id.starts_with("intent-notice-")
                 })
-                .map(|item| super::launch_mode::project_item(item.clone(), suppress))
+                .cloned()
                 .collect(),
             last_seq: self.convo.reducer.last_wire_seq(),
             state,
@@ -1226,11 +1217,6 @@ impl Actor {
     }
 
     fn agent_lifecycle(&self) -> Vec<AgentLifecycleEntry> {
-        let suppress = self
-            .wiring
-            .tuning
-            .codex_launch_mode_gate
-            .suppress(self.convo.reducer.state().agent_name.as_deref());
         self.convo
             .reducer
             .items()
@@ -1241,13 +1227,7 @@ impl Actor {
                     seq: item.seq,
                     updated_seq: item.updated_seq,
                     ts_ms: item.ts_ms,
-                    agent: {
-                        let mut agent = agent.clone();
-                        if suppress {
-                            agent.launch_mode = boss_protocol::CoordinatorChatAgentLaunchMode::Unknown;
-                        }
-                        agent
-                    },
+                    agent: agent.clone(),
                 }),
                 _ => None,
             })
@@ -1711,10 +1691,8 @@ impl Actor {
             };
             self.convo.reducer.apply_intent_record(&record);
             let mut wire_text = match &next.thread_filter {
-                Some(filter) if self.wiring.tuning.thread_filter_gate.enabled() => {
-                    format!("{}\n{}", filter.wire_header(), next.text())
-                }
-                _ => next.text().to_owned(),
+                Some(filter) => format!("{}\n{}", filter.wire_header(), next.text()),
+                None => next.text().to_owned(),
             };
             if next.origin == PromptOrigin::Operator
                 && !next.text().trim_start().starts_with('/')
@@ -1862,23 +1840,7 @@ impl Actor {
     }
 
     fn flush(&mut self) {
-        let suppress = self
-            .wiring
-            .tuning
-            .codex_launch_mode_gate
-            .suppress(self.convo.reducer.state().agent_name.as_deref());
-        for mut update in self.publish.queue.take() {
-            match &mut update {
-                CoordinatorChatTopicUpdate::Item { item } if suppress => {
-                    if let CoordinatorChatItemKind::Agent(agent) = &mut item.kind {
-                        agent.launch_mode = boss_protocol::CoordinatorChatAgentLaunchMode::Unknown;
-                    }
-                }
-                CoordinatorChatTopicUpdate::State { state } if suppress => {
-                    state.supports_native_subagent_launch_mode = false;
-                }
-                _ => {}
-            }
+        for update in self.publish.queue.take() {
             // Nobody subscribed is not an error: the app fetches when it attaches.
             let _ = self.publish.pushes.send(ChatPush {
                 generation: self.wiring.generation.id().to_owned(),

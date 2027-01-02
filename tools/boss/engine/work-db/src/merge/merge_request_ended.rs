@@ -89,13 +89,13 @@ fn release_submissions_in_tx(conn: &Connection, pending: &mut PendingEvents, int
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Whether a person may withdraw `work_item_id`'s standing merge request by
-    /// dragging its card back to Review. Off with the `merge_intent_board`
-    /// switch, which restores the plain refusal.
+    /// dragging its card back to Review.
     pub fn merge_request_withdrawable(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
-        Ok(crate::merge_intent_board::enabled(&conn)?
-            && crate::merge_intent::query_intent(&conn, "work_item_id = ?1 AND status = 'active'", [work_item_id])?
-                .is_some())
+        Ok(
+            crate::merge_intent::query_intent(&conn, "work_item_id = ?1 AND status = 'active'", [work_item_id])?
+                .is_some(),
+        )
     }
 
     /// End the standing merge request at the user's request, calling off any

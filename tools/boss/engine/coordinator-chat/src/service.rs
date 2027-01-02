@@ -28,9 +28,7 @@
 
 mod actor;
 mod cancellation;
-mod launch_mode;
 mod lines;
-pub use launch_mode::CodexLaunchModeGate;
 mod push;
 
 use std::collections::{HashMap, HashSet};
@@ -55,7 +53,7 @@ use crate::retention::Generation;
 use crate::snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, SnapshotLoadStatus, UnsentDispatchPolicy, recover_from_files,
 };
-use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings, ThreadFilterGate};
+use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 
 /// Lightweight lifecycle snapshot of one native agent item, used to compute
@@ -96,9 +94,6 @@ pub struct ServiceTuning {
     /// Runtime emergency off switch for individual operator withdrawal.
     #[builder(default)]
     pub withdrawal_gate: crate::turns::RuntimeGate,
-    /// Show supported native Codex child launch modes; evaluated at publication time.
-    #[builder(default)]
-    pub codex_launch_mode_gate: CodexLaunchModeGate,
     /// Default-on runtime gate for acknowledged input into an active Codex turn.
     #[builder(default)]
     pub steering_gate: crate::turns::RuntimeGate,
@@ -113,9 +108,6 @@ pub struct ServiceTuning {
     /// Optional test hook invoked when shutdown starts waiting for the host's
     /// takeover boundary; `None` in production.
     pub takeover_drain_hook: Option<TakeoverDrainHook>,
-    /// Whether queued thread filters are shown to the agent at dispatch.
-    #[builder(default)]
-    pub thread_filter_gate: ThreadFilterGate,
     /// Refuse a reused `client_message_id` when the retry payload differs.
     /// Default on; disable to restore accept-duplicate behaviour.
     #[builder(default)]
@@ -961,7 +953,7 @@ impl ChatService {
     }
 
     /// Lightweight lifecycle snapshot of every native agent item in the live
-    /// conversation, respecting `codex_launch_mode_gate`.
+    /// conversation.
     pub async fn agent_lifecycle(&self) -> Result<Vec<AgentLifecycleEntry>, ChatError> {
         self.ask(|reply| Command::AgentLifecycle { reply }).await
     }

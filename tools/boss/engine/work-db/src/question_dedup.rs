@@ -1314,9 +1314,7 @@ pub(super) fn apply_item_answer_in_tx(
             effect.minted_execution = restart.minted;
             effect.dispatch_work_item_id = restart.dispatch_work_item_id;
         }
-        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNoWait { name, brief })
-            if crate::human_prerequisite::enabled(tx)? =>
-        {
+        (OperatorAnswer::YesNo { value: false }, OperatorAnswerType::YesNoWait { name, brief }) => {
             let linked = if ctx.is_canonical {
                 crate::prerequisite_question::approve_in_tx(
                     pending,

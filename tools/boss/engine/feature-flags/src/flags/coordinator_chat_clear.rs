@@ -5,7 +5,7 @@ use crate::FeatureFlagSpec;
 /// Stable key for the coordinator chat "Clear chat" action.
 pub const COORDINATOR_CHAT_CLEAR_FLAG: &str = "coordinator_chat_clear";
 
-/// Debug-pane position: after `coordinator_persistent_history` (462).
+/// Debug-pane position.
 pub const RANK: u32 = 463;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {

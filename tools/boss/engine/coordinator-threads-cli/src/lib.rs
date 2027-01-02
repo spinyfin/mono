@@ -47,7 +47,6 @@ pub fn execute_operation(
     operation: CoordinatorThreadsOperation,
     selected_product: Option<&str>,
     live_turn: LiveTurn,
-    threads_enabled: bool,
     now_ms: i64,
 ) -> Result<(CoordinatorThreadsOutcome, PublishPayload)> {
     match operation {
@@ -73,7 +72,7 @@ pub fn execute_operation(
             Ok((
                 CoordinatorThreadsOutcome::List {
                     threads,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 None,
             ))
@@ -148,7 +147,7 @@ pub fn execute_operation(
                     fenced_text,
                     total_items,
                     truncated,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 None,
             ))
@@ -253,7 +252,7 @@ pub fn execute_operation(
                     thread: Box::new(thread.clone()),
                     tagged_items,
                     untagged_items: 0,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 Some((vec![thread], item_threads)),
             ))
@@ -286,7 +285,7 @@ pub fn execute_operation(
                     thread: Box::new(thread.clone()),
                     tagged_items: 0,
                     untagged_items,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 Some((vec![thread], item_threads)),
             ))
@@ -303,7 +302,7 @@ pub fn execute_operation(
                     thread: Box::new(updated.clone()),
                     tagged_items: 0,
                     untagged_items: 0,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 Some((vec![updated], Vec::new())),
             ))
@@ -316,7 +315,7 @@ pub fn execute_operation(
                     thread: Box::new(updated.clone()),
                     tagged_items: 0,
                     untagged_items: 0,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 Some((vec![updated], Vec::new())),
             ))
@@ -329,7 +328,7 @@ pub fn execute_operation(
                     thread: Box::new(updated.clone()),
                     tagged_items: 0,
                     untagged_items: 0,
-                    threads_enabled,
+                    threads_enabled: true,
                 },
                 Some((vec![updated], Vec::new())),
             ))

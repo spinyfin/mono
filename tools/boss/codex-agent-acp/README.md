@@ -42,9 +42,6 @@ child turns and history's supported start/interact generations also report
 background mode. Unsupported or missing activity signals without a correlated
 spawn, including terminal-only history, retain unknown mode. Explicit waits
 remain ordinary tool calls and do not relabel the launch as foreground.
-The default-on engine flag `codex_child_launch_mode` restores unknown Codex
-modes on subsequent chat fetches and pushes without changing execution,
-approval policy, or Claude reporting.
 
 The steering extension advertises `_meta.steering.acknowledgedInput`.
 Boss sends `_session/steering` with `expectedTurnId`,

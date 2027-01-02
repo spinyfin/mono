@@ -38,11 +38,10 @@ pub enum HandoffWriteForm {
 }
 
 impl HandoffWriteForm {
-    /// The form for a session of `driver`. `inline_enabled` is the
-    /// `codex_coordinator_inline_handoff_write` kill switch; the Claude
-    /// driver always uses stdin.
-    pub fn for_driver(driver: CoordinatorDriver, inline_enabled: bool) -> Self {
-        if driver == CoordinatorDriver::Codex && inline_enabled {
+    /// The form for a session of `driver`. Codex uses the inline form; Claude
+    /// always uses stdin.
+    pub fn for_driver(driver: CoordinatorDriver) -> Self {
+        if driver == CoordinatorDriver::Codex {
             Self::InlineText
         } else {
             Self::Stdin
@@ -118,17 +117,13 @@ mod tests {
     }
 
     #[test]
-    fn form_follows_driver_and_kill_switch() {
+    fn form_follows_driver() {
         assert_eq!(
-            HandoffWriteForm::for_driver(CoordinatorDriver::Codex, true),
+            HandoffWriteForm::for_driver(CoordinatorDriver::Codex),
             HandoffWriteForm::InlineText
         );
         assert_eq!(
-            HandoffWriteForm::for_driver(CoordinatorDriver::Codex, false),
-            HandoffWriteForm::Stdin
-        );
-        assert_eq!(
-            HandoffWriteForm::for_driver(CoordinatorDriver::Claude, true),
+            HandoffWriteForm::for_driver(CoordinatorDriver::Claude),
             HandoffWriteForm::Stdin
         );
         assert_eq!(

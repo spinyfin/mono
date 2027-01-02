@@ -6,12 +6,11 @@
 //! board may have tens of seconds of writing left.
 //!
 //! The app's session can therefore interleave. Once the app has registered
-//! [`boss_frame_lanes::CAPABILITY`] and while the `interleaved_app_frames` flag
-//! is on, a bulk frame is written in fragments, and control pushes and small
-//! replies go between them. The same frames also go out while a bulk frame is
-//! being serialized, and while the app has asked for the bulk lane to be held.
-//! Every other session, and the app's with the flag off, gets whole frames in
-//! queue order.
+//! [`boss_frame_lanes::CAPABILITY`], a bulk frame is written in fragments, and
+//! control pushes and small replies go between them. The same frames also go
+//! out while a bulk frame is being serialized, and while the app has asked for
+//! the bulk lane to be held. Every other session gets whole frames in queue
+//! order.
 
 use super::session_end::SessionEndReason;
 use super::session_write::{EnvelopeSummary, log_write_started};

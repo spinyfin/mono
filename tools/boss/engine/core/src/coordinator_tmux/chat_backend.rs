@@ -186,17 +186,10 @@ pub struct ChatLaunchContext {
     /// Internal selection; the app continues to select Claude by default.
     #[builder(default)]
     pub driver: CoordinatorDriver,
-    /// Runtime value of the default-on `codex_coordinator_inline_handoff_write`
-    /// kill switch: a Codex session's start brief names the inline write.
-    #[builder(default = true)]
-    pub codex_inline_handoff_write: bool,
     /// Runtime value of the default-on `codex_single_process_guard_chain`
     /// kill switch for a newly provisioned Codex generation.
     #[builder(default = true)]
     pub codex_single_process_guard_chain: bool,
-    /// Runtime policy snapshot for a newly provisioned Codex generation only.
-    #[builder(default = true)]
-    pub codex_routine_access: bool,
     /// Runtime `coordinator_codex_auto_review` snapshot for a newly provisioned Codex generation.
     #[builder(default)]
     pub codex_auto_review: bool,

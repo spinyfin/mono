@@ -164,9 +164,6 @@ impl fmt::Debug for RuntimeGate {
     }
 }
 
-/// Runtime switch for thread-filter headers.
-pub type ThreadFilterGate = RuntimeGate;
-
 /// What a turn span was started by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnKind {

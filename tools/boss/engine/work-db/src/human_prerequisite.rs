@@ -1,61 +1,6 @@
-//! Runtime policy for structurally declared human-confirmation prerequisites.
+//! Human-confirmation prerequisites for structurally declared questions.
+#[cfg(test)]
 use super::*;
-
-const FLAG: &str = "human_prerequisite_answers";
-
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key = ?1", [FLAG], |row| row.get(0))
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
-/// Project the effective answer policy without changing the durable question.
-pub(crate) fn present_task_question(conn: &Connection, task: &mut Task) -> Result<()> {
-    if let Some(view) = &mut task.operator_question
-        && matches!(view.answer_type, boss_protocol::OperatorAnswerType::YesNoWait { .. })
-        && !enabled(conn)?
-    {
-        view.answer_type = boss_protocol::OperatorAnswerType::YesNo;
-        let mut in_no = false;
-        let mut replaced = false;
-        let mut lines = Vec::new();
-        for line in view.explanation.lines() {
-            if line.trim() == "No:" && !replaced {
-                replaced = true;
-                lines.push(line);
-                lines.push("Human confirmation tasks are disabled. No restarts the worker with your answer; it does not create a task or wait for a person.");
-                in_no = true;
-            } else if in_no && line.trim() != "Recommendation:" {
-                continue;
-            } else {
-                in_no = false;
-                lines.push(line);
-            }
-        }
-        view.explanation = lines.join("\n");
-    }
-    Ok(())
-}
-
-impl WorkDb {
-    /// Answer-time policy: toggling affects open questions, but never removes
-    /// dependencies created by an earlier answer. OFF restores No -> restart.
-    pub fn set_human_prerequisite_answers(&self, enabled: bool) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
-            params![FLAG, enabled.to_string()],
-        )?;
-        if changed != 0 {
-            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -131,30 +76,6 @@ mod tests {
     }
 
     #[test]
-    fn open_card_tracks_policy_toggles_without_changing_the_stored_question() {
-        let (_dir, db, task, _) = fixture(&question());
-        for enabled in [false, true] {
-            db.set_human_prerequisite_answers(enabled).unwrap();
-            let item = db.get_work_item(&task.id).unwrap();
-            let boss_protocol::WorkItem::Task(projected) = item else {
-                panic!("expected task")
-            };
-            let question = projected.operator_question.unwrap();
-            if !enabled {
-                assert!(question.explanation.contains("No restarts the worker"));
-                assert!(!question.explanation.contains("No:\nWait for a person"));
-            }
-            let answer_type = question.answer_type;
-            assert_eq!(matches!(answer_type, OperatorAnswerType::YesNoWait { .. }), enabled);
-            let stored = query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap();
-            assert!(matches!(
-                stored.operator_question.unwrap().answer_type,
-                OperatorAnswerType::YesNoWait { .. }
-            ));
-        }
-    }
-
-    #[test]
     fn no_creates_human_gate_and_completion_releases_normal_dependency() {
         let (_dir, db, task, id) = fixture(&question());
         let outcome = db
@@ -197,8 +118,7 @@ mod tests {
             db.latest_execution_for_work_item(&task.id).unwrap().unwrap().status,
             ExecutionStatus::WaitingDependency
         );
-        // Replays cannot create a second item, including after a flag toggle.
-        db.set_human_prerequisite_answers(false).unwrap();
+        // Replays cannot create a second item.
         assert!(
             !db.answer_operator_question(&id, OperatorAnswer::YesNo { value: false })
                 .unwrap()
@@ -243,26 +163,6 @@ mod tests {
                 db.latest_execution_for_work_item(&task.id).unwrap().unwrap().status,
                 ExecutionStatus::WaitingDependency
             );
-        }
-    }
-
-    #[test]
-    fn flag_is_evaluated_when_open_question_is_answered() {
-        for enabled_at_answer in [false, true] {
-            let (_dir, db, task, id) = fixture(&question());
-            db.set_human_prerequisite_answers(!enabled_at_answer).unwrap();
-            db.set_human_prerequisite_answers(enabled_at_answer).unwrap();
-            db.answer_operator_question(&id, OperatorAnswer::YesNo { value: false })
-                .unwrap();
-            let after = query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap();
-            if enabled_at_answer {
-                assert_eq!(after.blocked_reason.as_deref(), Some("dependency"));
-                assert_eq!(gates(&db).len(), 1);
-            } else {
-                assert!(after.blocked_reason.is_none());
-                assert!(gates(&db).is_empty());
-                assert!(after.description.contains("declined"));
-            }
         }
     }
 
@@ -370,7 +270,6 @@ mod tests {
                 db.latest_execution_for_work_item(dependent_id).unwrap().unwrap().status,
                 ExecutionStatus::WaitingDependency
             );
-            db.set_human_prerequisite_answers(false).unwrap();
             let error = db
                 .answer_attention(&attention.id, Some("no".into()), false, false)
                 .unwrap_err();
@@ -399,28 +298,25 @@ mod tests {
     }
 
     #[test]
-    fn fallback_yes_and_flag_off_no_resolve_without_human_gate() {
-        for (enabled, answer) in [(true, "yes"), (false, "no")] {
-            let (_dir, db, _source, attention, group) = fallback_fixture(true);
-            db.set_human_prerequisite_answers(enabled).unwrap();
-            db.answer_attention(&attention.id, Some(answer.into()), false, false)
-                .unwrap();
-            let result = db
-                .action_attention_group(
-                    &group.id,
-                    false,
-                    &Default::default(),
-                    &crate::pr_state::FakePrStateChecker::always(crate::pr_state::PrOpenState::Open),
-                )
-                .unwrap();
-            assert_eq!(result.group.state, "actioned");
-            assert_eq!(result.produced_work_item_ids.len(), 1);
-            assert!(gates(&db).is_empty());
-            let successor = query_task(&db.connect().unwrap(), &result.produced_work_item_ids[0])
-                .unwrap()
-                .unwrap();
-            assert!(successor.blocked_reason.is_none());
-        }
+    fn fallback_yes_resolves_without_human_gate() {
+        let (_dir, db, _source, attention, group) = fallback_fixture(true);
+        db.answer_attention(&attention.id, Some("yes".into()), false, false)
+            .unwrap();
+        let result = db
+            .action_attention_group(
+                &group.id,
+                false,
+                &Default::default(),
+                &crate::pr_state::FakePrStateChecker::always(crate::pr_state::PrOpenState::Open),
+            )
+            .unwrap();
+        assert_eq!(result.group.state, "actioned");
+        assert_eq!(result.produced_work_item_ids.len(), 1);
+        assert!(gates(&db).is_empty());
+        let successor = query_task(&db.connect().unwrap(), &result.produced_work_item_ids[0])
+            .unwrap()
+            .unwrap();
+        assert!(successor.blocked_reason.is_none());
     }
 
     #[test]

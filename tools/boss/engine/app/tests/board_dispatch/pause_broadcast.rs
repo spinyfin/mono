@@ -53,34 +53,6 @@ async fn next_health_report(sink: &SessionSink) -> boss_protocol::EngineHealthRe
     }
 }
 
-#[tokio::test]
-async fn intentional_outcomes_set_and_unset_push_health_without_terminal_events() {
-    let (state, _dir) = test_server_state();
-    let health_sink = subscribed_health_session(&state).await;
-    let reply_sink = make_session_sink();
-    let dispatch = |request_id: &str| state.dispatch_ctx(&reply_sink, "caller", request_id);
-    let name = boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG;
-    route(
-        dispatch("set"),
-        FrontendRequest::SetFeatureFlag {
-            name: name.into(),
-            enabled: false,
-            source: None,
-        },
-    )
-    .await;
-    let _ = next_health_report(&health_sink).await;
-    route(
-        dispatch("unset"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: name.into(),
-            source: None,
-        },
-    )
-    .await;
-    let _ = next_health_report(&health_sink).await;
-}
-
 /// The `dispatch_paused` issue from a report, if present. This is the entry
 /// `EngineHealthBanner` keys its headline and its Unpause button off.
 fn dispatch_paused_issue(report: &boss_protocol::EngineHealthReport) -> Option<&boss_protocol::EngineHealthIssue> {

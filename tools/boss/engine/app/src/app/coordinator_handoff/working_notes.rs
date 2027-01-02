@@ -137,11 +137,6 @@ pub(in crate::app) async fn prepare_device_recreate<'a>(
             .require_fresh(true)
             .idle_reap(false)
             .instance_id(instance_id)
-            .codex_inline_handoff_write(
-                server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
-            )
             .structured_handoff_enabled(true)
             .build(),
     )
@@ -185,10 +180,7 @@ pub(in crate::app) async fn prepare_device_recreate<'a>(
     }
     let needs_brief = prep
         .as_ref()
-        .is_some_and(|prep| !written || prep.interrupted_turn || !prep.interrupted_agents.is_empty())
-        && server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_REPLACEMENT_RECOVERY_FLAG);
+        .is_some_and(|prep| !written || prep.interrupted_turn || !prep.interrupted_agents.is_empty());
     if needs_brief {
         let built = crate::app::sessions::persist_switch_recovery_brief(
             server_state,

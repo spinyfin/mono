@@ -445,7 +445,6 @@ pub(super) fn apply_typed_answer_in_tx(
         .any(|m| m.answer_state == "answered" && m.answer.as_deref() == Some("no"))
         && let Some(record) = stored_question(conn, group)?
         && let OperatorAnswerType::YesNoWait { name, brief } = &record.question.answer_type
-        && crate::human_prerequisite::enabled(conn)?
     {
         let now = now_string();
         let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)

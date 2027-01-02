@@ -51,18 +51,9 @@ mod session_sink_queue;
 mod session_snapshot_queue;
 
 #[test]
-fn negotiated_interleaving_samples_runtime_switch_after_connection() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn negotiated_interleaving_is_active_after_connection() {
     let interleave = session_flow::Interleave::default();
     assert!(!interleave.active());
-    let enabled = Arc::new(AtomicBool::new(true));
-    interleave.negotiate({
-        let enabled = enabled.clone();
-        move || enabled.load(Ordering::Relaxed)
-    });
-    assert!(interleave.active());
-    enabled.store(false, Ordering::Relaxed);
-    assert!(!interleave.active());
-    enabled.store(true, Ordering::Relaxed);
+    interleave.negotiate();
     assert!(interleave.active());
 }

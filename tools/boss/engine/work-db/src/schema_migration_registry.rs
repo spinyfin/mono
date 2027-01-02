@@ -419,6 +419,30 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_intent_review_runs::migrate,
         },
         Migration {
+            id: "20270101_1304_merge_intents_clear_dequeue_on_end_drop_flag".into(),
+            apply: |conn| {
+                if !table_exists(conn, "merge_intents")? || !table_exists(conn, "tasks")? {
+                    return Ok(());
+                }
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;
+                     CREATE TRIGGER merge_intents_clear_dequeue_on_end
+                     AFTER UPDATE OF status ON merge_intents
+                     WHEN OLD.status = 'active' AND NEW.status != 'active'
+                     BEGIN
+                         UPDATE tasks
+                         SET github_dequeue_reason = NULL,
+                             github_dequeue_pr_url = NULL,
+                             github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+                         WHERE id = NEW.work_item_id
+                           AND github_dequeue_reason = 'merge_conflict'
+                           AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = NEW.pr_url);
+                     END;",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: crate::merge::merge_priority_label::MIGRATION_ID.into(),
             apply: crate::merge::merge_priority_label::migrate,
         },
@@ -552,6 +576,69 @@ pub(super) fn all() -> Vec<Migration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merge_intents_clear_dequeue_on_end_upgrade_ignores_retired_flag() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS merge_intents_clear_dequeue_on_end;
+                 CREATE TRIGGER merge_intents_clear_dequeue_on_end
+                 AFTER UPDATE OF status ON merge_intents
+                 WHEN OLD.status = 'active' AND NEW.status != 'active'
+                 BEGIN
+                     UPDATE tasks
+                     SET github_dequeue_reason = NULL,
+                         github_dequeue_pr_url = NULL,
+                         github_dequeue_at = NULL, github_dequeue_head_sha = NULL
+                     WHERE id = NEW.work_item_id
+                       AND github_dequeue_reason = 'merge_conflict'
+                       AND COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'merge_intent_end_reconciliation'), 1)
+                       AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = NEW.pr_url);
+                 END;
+                 INSERT OR REPLACE INTO metadata (key, value) VALUES ('merge_intent_end_reconciliation', 'false');
+                 DELETE FROM schema_migrations WHERE id = '20270101_1304_merge_intents_clear_dequeue_on_end_drop_flag';
+                 INSERT INTO products (id, name, slug, status, created_at, updated_at)
+                     VALUES ('p', 'p', 'p', 'active', '1', '1');
+                 INSERT INTO tasks (id, product_id, kind, name, status, pr_url, github_dequeue_reason, github_dequeue_pr_url, github_dequeue_at, github_dequeue_head_sha, created_at, updated_at)
+                     VALUES ('t', 'p', 'chore', 't', 'in_review', 'https://github.com/o/r/pull/1', 'merge_conflict', 'https://github.com/o/r/pull/1', '1', 'abc', '1', '1');
+                 INSERT INTO merge_intents (id, work_item_id, pr_url, status, origin, approved_head_sha, created_at)
+                     VALUES ('mi', 't', 'https://github.com/o/r/pull/1', 'active', 'human', 'abc', '1');",
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
+        let conn = reopened.connect().unwrap();
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20270101_1304_merge_intents_clear_dequeue_on_end_drop_flag'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+
+        conn.execute(
+            "UPDATE merge_intents SET status = 'cancelled', ended_at = '2' WHERE id = 'mi'",
+            [],
+        )
+        .unwrap();
+        let reason: Option<String> = conn
+            .query_row("SELECT github_dequeue_reason FROM tasks WHERE id = 't'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            reason, None,
+            "ending the intent must clear merge_conflict dequeue state even when the retired metadata key is 'false'"
+        );
+        drop(conn);
+        drop(dir);
+    }
+
     #[test]
     fn drop_boothby_migration_removes_legacy_tables_and_is_repeatable() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();

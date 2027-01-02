@@ -7,13 +7,8 @@ use std::collections::{HashMap, HashSet};
 /// Projection-only queue state. It is never persisted or sent to GitHub.
 pub(crate) const REQUESTED: &str = "merge_requested";
 
-/// Metadata mirrors of the runtime switches. Both default to on.
-const BOARD_SWITCH: &str = "merge_intent_board";
+/// Metadata mirror of the runtime running-repair card switch.
 const RUNNING_REPAIR_CARDS_SWITCH: &str = "merge_running_repair_cards";
-
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    switch_on(conn, BOARD_SWITCH)
-}
 
 fn switch_on(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
@@ -47,7 +42,7 @@ pub(crate) fn is_running_repair(kind: &TaskKind, status: &TaskStatus, source: &s
 /// rather than on its own. A queued repair is; one with a running worker shows
 /// in Doing like any other running revision.
 pub(crate) fn folds_repair(conn: &Connection, revision_id: &str) -> Result<bool> {
-    Ok(enabled(conn)? && !(switch_on(conn, RUNNING_REPAIR_CARDS_SWITCH)? && has_running_worker(conn, revision_id)?))
+    Ok(!(switch_on(conn, RUNNING_REPAIR_CARDS_SWITCH)? && has_running_worker(conn, revision_id)?))
 }
 
 /// Whether this kind of execution writes code. Review, answer, automation and
@@ -117,10 +112,7 @@ pub(crate) fn fold_repairs(conn: &Connection, tasks: &mut [Task], chores: &mut [
 
 /// The repair each original card's "Show running revision" leads to, keyed by
 /// the original. Folded or not, a repair under a standing request belongs to it.
-pub(crate) fn running_repairs(conn: &Connection, tasks: &[Task], chores: &[Task]) -> HashMap<String, String> {
-    if !enabled(conn).unwrap_or(false) {
-        return HashMap::new();
-    }
+pub(crate) fn running_repairs(tasks: &[Task], chores: &[Task]) -> HashMap<String, String> {
     let parents = lane_holders(tasks, chores);
     let mut repairs: Vec<&Task> = tasks
         .iter()
@@ -150,14 +142,8 @@ pub(crate) fn running_repairs(conn: &Connection, tasks: &[Task], chores: &[Task]
 
 #[work_db_boundary::instrument]
 impl crate::WorkDb {
-    /// Mirror the runtime switch and invalidate affected card families so cached
-    /// boards change lanes and folding without waiting for another PR event.
-    pub fn set_merge_intent_board(&self, value: bool) -> Result<()> {
-        self.set_merge_board_switch(BOARD_SWITCH, value)
-    }
-
-    /// Like [`Self::set_merge_intent_board`], for whether a running repair has
-    /// its own Doing card.
+    /// Mirror the runtime switch for whether a running repair has its own
+    /// Doing card.
     pub fn set_merge_running_repair_cards(&self, value: bool) -> Result<()> {
         self.set_merge_board_switch(RUNNING_REPAIR_CARDS_SWITCH, value)
     }

@@ -105,39 +105,6 @@ fn with_head_bounce(json: String) -> String {
     json.replacen("'requested_at'", "'head_bounce', json(head_bounce), 'requested_at'", 1)
 }
 
-/// Metadata key mirroring `merge_intent_end_reconciliation` for SQL readers
-/// (including the end trigger, which cannot call the flag store).
-pub(crate) const END_RECONCILIATION_METADATA_KEY: &str = "merge_intent_end_reconciliation";
-
-/// SQL boolean for the `merge_intent_end_reconciliation` kill switch. Missing
-/// metadata keeps it enabled (the default-on flag's behavior).
-pub(crate) const END_RECONCILIATION_ENABLED_SQL: &str =
-    "COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'merge_intent_end_reconciliation'), 1)";
-
-/// Whether end-of-intent conflict reconciliation is enabled in this
-/// transaction. Reads the same metadata projection as
-/// [`END_RECONCILIATION_ENABLED_SQL`], which the trigger uses.
-pub(crate) fn end_reconciliation_enabled(conn: &Connection) -> Result<bool> {
-    Ok(
-        conn.query_row(&format!("SELECT {END_RECONCILIATION_ENABLED_SQL}"), [], |row| {
-            row.get(0)
-        })?,
-    )
-}
-
-#[work_db_boundary::instrument]
-impl WorkDb {
-    /// Mirror the runtime flag at boot and whenever its override changes.
-    pub fn set_merge_intent_end_reconciliation(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![END_RECONCILIATION_METADATA_KEY, if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-}
-
 /// Whether `created_via` names an automatic pre-merge PR review-finding
 /// revision (excluding scope-gate decisions/revisions and post-merge follow-ups).
 pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool {
@@ -1307,13 +1274,8 @@ impl WorkDb {
             // of an event the ended request already handled (or that predates
             // `ended_at`, covering backfill without a watermark) must not
             // restore `github_dequeue_*`. Other reasons, including
-            // `failed_checks`, still persist. With the end-reconciliation
-            // kill switch off, the trigger no longer clears the columns, so
-            // replay suppression is disabled too and the previous behaviour
-            // is restored.
-            let reconciliation_enabled = end_reconciliation_enabled(&tx)?;
+            // `failed_checks`, still persist.
             let persist = reason != "merge_conflict"
-                || !reconciliation_enabled
                 || !ended_intent_already_handled_conflict_dequeue(&tx, work_item_id, pr_url, event_created_at)?;
             if persist {
                 crate::merge_blocking::persist_github_queue_departure(

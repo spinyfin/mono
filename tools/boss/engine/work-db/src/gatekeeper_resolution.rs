@@ -50,14 +50,9 @@ fn all_plain_resume_options(answer_type: &OperatorAnswerType) -> bool {
 /// Only the *chosen* option's effect class matters: resume-type answers (rebase
 /// and fix, retry, continue) are allowed; park, archive, discard, and
 /// remove-dependency stay refused.
-fn owner_disposition_requires_human(
-    conn: &Connection,
-    answer_type: &OperatorAnswerType,
-    answer: &OperatorAnswer,
-) -> Result<bool> {
+fn owner_disposition_requires_human(answer_type: &OperatorAnswerType, answer: &OperatorAnswer) -> Result<bool> {
     if matches!(answer_type, OperatorAnswerType::YesNoWait { .. })
         && matches!(answer, OperatorAnswer::YesNo { value: false })
-        && crate::human_prerequisite::enabled(conn)?
     {
         return Ok(true);
     }
@@ -1583,7 +1578,8 @@ impl WorkDb {
                         explanation: record.question.explanation.clone(),
                         answer_type: answer_type.clone(),
                     });
-                    let disposition_requires_human = owner_disposition_requires_human(tx, answer_type, &answer)?;
+                    let disposition_requires_human =
+                        owner_disposition_requires_human(answer_type, &answer)?;
                     if answer_type.file_count_bypass().is_some()
                         || record.complete_item_on_yes
                         || record.ci_rerun_on_yes.is_some()

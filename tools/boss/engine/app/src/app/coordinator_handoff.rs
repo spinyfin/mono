@@ -607,9 +607,6 @@ pub(super) async fn deliver_authorization_for_instance(
                 &delivery_id,
                 boss_engine_runtime::coordinator_tmux::handoff_write_recipe::HandoffWriteForm::for_driver(
                     record.driver,
-                    state
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
                 ),
             ),
             guard,

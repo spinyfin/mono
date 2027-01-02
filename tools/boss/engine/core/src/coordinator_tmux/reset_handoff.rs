@@ -260,10 +260,6 @@ pub struct HandoffRequest<'a> {
     require_fresh: bool,
     #[builder(default = CoordinatorRecreateReason::OperatorReset)]
     reason: CoordinatorRecreateReason,
-    /// The `codex_coordinator_inline_handoff_write` kill switch. A Codex
-    /// session is asked to write its handoff inline; Claude always uses stdin.
-    #[builder(default = true)]
-    codex_inline_handoff_write: bool,
     /// Idle secondary reaping asks for a handoff before stopping the session,
     /// rather than for a reset/replacement.
     #[builder(default)]
@@ -291,7 +287,6 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
         delivery,
         require_fresh,
         reason,
-        codex_inline_handoff_write,
         idle_reap,
         structured_handoff_enabled,
     } = request;
@@ -383,7 +378,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
         idle_reap_handoff_request_prompt(
             &pending.0,
             &authorization,
-            HandoffWriteForm::for_driver(record.driver, codex_inline_handoff_write),
+            HandoffWriteForm::for_driver(record.driver),
             structured_handoff_enabled,
         )
     } else {
@@ -391,7 +386,7 @@ pub async fn request_and_wait(request: HandoffRequest<'_>) -> Result<HandoffWait
             &pending.0,
             &authorization,
             reason,
-            HandoffWriteForm::for_driver(record.driver, codex_inline_handoff_write),
+            HandoffWriteForm::for_driver(record.driver),
             false,
             structured_handoff_enabled,
         )

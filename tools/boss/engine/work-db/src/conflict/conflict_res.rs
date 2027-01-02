@@ -1843,9 +1843,7 @@ pub(crate) fn copy_revision_produced_commit_onto_ended_attempts(
 /// literals from those callers (never user input); `attempt_filter` may
 /// reference the attempt row as `a`.
 ///
-/// The `in_review` arm is conflict-fix reconciliation and is gated by the
-/// `merge_intent_end_reconciliation` kill switch; with it off, only
-/// `todo`/`active`/`blocked` rows are returned as before.
+/// The `in_review` arm is conflict-fix reconciliation.
 pub(crate) fn open_revisions_of_ended_attempts(
     conn: &Connection,
     table: &str,
@@ -1863,12 +1861,11 @@ pub(crate) fn open_revisions_of_ended_attempts(
             AND t.kind = 'revision'
             AND t.created_via LIKE ?2 || '%'
             AND (t.status IN ('todo', 'active', 'blocked')
-                 OR (t.status = 'in_review' AND {reconciliation_enabled} AND {undelivered}))
+                 OR (t.status = 'in_review' AND {undelivered}))
             AND NOT {delivered_ci_revision}
             AND t.deleted_at IS NULL
           ORDER BY t.id",
         undelivered = undelivered_conflict_revision_sql("t.id"),
-        reconciliation_enabled = crate::merge_intent::END_RECONCILIATION_ENABLED_SQL,
         delivered_ci_revision = crate::ci_continuation::delivered_revision_sql("t.id"),
     ))?;
     let rows = stmt.query_map(params![work_item_id, created_via_prefix], |row| row.get::<_, String>(0))?;
@@ -2074,8 +2071,7 @@ pub(crate) fn close_moot_revision_task_in_tx(
         || (rev.status == TaskStatus::InReview
             && !conn.query_row(
                 &format!(
-                    "SELECT {reconciliation_enabled} AND ({undelivered})",
-                    reconciliation_enabled = crate::merge_intent::END_RECONCILIATION_ENABLED_SQL,
+                    "SELECT {undelivered}",
                     undelivered = undelivered_conflict_revision_sql("?1"),
                 ),
                 [revision_task_id],

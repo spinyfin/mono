@@ -42,10 +42,8 @@ pub enum CodexLaunchPolicy {
 }
 
 impl CodexLaunchPolicy {
-    pub fn from_flags(routine_access: bool, auto_review: bool) -> Self {
-        if !routine_access {
-            Self::ReadOnly
-        } else if auto_review {
+    pub fn from_auto_review(auto_review: bool) -> Self {
+        if auto_review {
             Self::RoutineAutoReview
         } else {
             Self::RoutineAccess
@@ -129,9 +127,9 @@ mod tests {
             );
             toml::from_str::<toml::Value>(&body).unwrap()
         };
-        let routine = render(CodexLaunchPolicy::from_flags(true, true));
-        let manual_routine = render(CodexLaunchPolicy::from_flags(true, false));
-        let legacy = render(CodexLaunchPolicy::from_flags(false, true));
+        let routine = render(CodexLaunchPolicy::from_auto_review(true));
+        let manual_routine = render(CodexLaunchPolicy::from_auto_review(false));
+        let legacy = render(CodexLaunchPolicy::ReadOnly);
         assert_eq!(
             routine["permissions"]["boss-coordinator"]["filesystem"]["/tmp/coordinator-home/auth.json"].as_str(),
             Some("deny")

@@ -94,9 +94,6 @@ fn github_dequeue_is(reason: Option<&str>, expected: &str) -> bool {
 /// Keep same-head queue conflicts: they can involve another queued PR even
 /// when this PR merges cleanly with main. Unknown heads need a recorded repair.
 pub(crate) fn reconcile_conflict_dequeue(conn: &Connection, id: &str) -> Result<bool> {
-    if !crate::merge_intent::end_reconciliation_enabled(conn)? {
-        return Ok(false);
-    }
     let task_changed = conn.execute(
         "UPDATE tasks SET github_dequeue_reason = NULL, github_dequeue_pr_url = NULL,
              github_dequeue_at = NULL, github_dequeue_head_sha = NULL

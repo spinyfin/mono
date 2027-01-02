@@ -34,7 +34,7 @@ If the outgoing coordinator cannot write a fresh handoff before the grace window
 
 ### Codex handoff write shows a permission card or a here-document error
 
-A Codex coordinator writes its handoff with `boss handoff write --authorization <credential> --text '...'`, the form the engine names beside the credential. If a session instead used a heredoc or pipe, Codex ran it in the read-only sandbox: zsh fails with `can't create temp file for here document`, and a retry asks for approval with the handoff on the card. Decline the card; the session should rewrite with the `--text` form. If the inline form itself misbehaves, turn off `codex_coordinator_inline_handoff_write` (default on) to make the engine name the stdin form again. See [Codex write form](../coordinator-session-handoff.md#codex-write-form).
+A Codex coordinator writes its handoff with `boss handoff write --authorization <credential> --text '...'`, the form the engine names beside the credential. If a session instead used a heredoc or pipe, Codex ran it in the read-only sandbox: zsh fails with `can't create temp file for here document`, and a retry asks for approval with the handoff on the card. Decline the card; the session should rewrite with the `--text` form. See [Codex write form](../coordinator-session-handoff.md#codex-write-form).
 
 ### Target startup failure after teardown
 

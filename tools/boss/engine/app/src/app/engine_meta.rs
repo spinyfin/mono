@@ -523,20 +523,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_human_prerequisite_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_INTENT_BOARD_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_board(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -546,13 +534,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG {
-                if let Err(err) = server_state.work_db.set_post_start_streak_intentional_outcomes(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.broadcast_engine_health().await;
             }
             if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
@@ -571,12 +552,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && let Err(err) = server_state
                     .work_db
                     .set_review_fix_hold_withdraws_trunk_submission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_end_reconciliation(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -705,9 +680,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             server_state.reconcile_zero_share_pre_start_streaks().await;
             push_app_consumed_flag(&server_state, &name).await;
-            if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
-                super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
-            }
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
                 super::coordinator_threads::publish_seed_threads(&server_state).await;
             }
@@ -897,20 +869,8 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_human_prerequisite_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_INTENT_BOARD_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_board(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -920,13 +880,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG {
-                if let Err(err) = server_state.work_db.set_post_start_streak_intentional_outcomes(enabled) {
-                    send_work_error(&sink, &request_id, &err);
-                    return;
-                }
-                server_state.broadcast_engine_health().await;
             }
             if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
@@ -945,12 +898,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 && let Err(err) = server_state
                     .work_db
                     .set_review_fix_hold_withdraws_trunk_submission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_end_reconciliation(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1167,9 +1114,7 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: rpc::Regist
     } = ctx;
     let rpc::RegisterCapabilities { capability_ids } = req;
     if capability_ids.iter().any(|id| id == boss_frame_lanes::CAPABILITY) {
-        let flags = server_state.feature_flags.clone();
-        sink.interleave
-            .negotiate(move || flags.is_enabled(boss_feature_flags::INTERLEAVED_APP_FRAMES_FLAG));
+        sink.interleave.negotiate();
     }
     server_state.capability_registry.replace_all(capability_ids);
     let flags = feature_flags_snapshot_to_wire(&server_state);

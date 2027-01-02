@@ -303,7 +303,7 @@ pub(crate) fn attach(
             Vec::new()
         })
     };
-    let running_repairs = super::merge_intent_board::running_repairs(conn, tasks, chores);
+    let running_repairs = super::merge_intent_board::running_repairs(tasks, chores);
     let repairs_with_their_own_card: std::collections::HashSet<&str> = running_repairs
         .values()
         .map(String::as_str)

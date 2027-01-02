@@ -983,17 +983,9 @@ impl ServerState {
             });
         let mut ctx = ChatLaunchContext::builder()
             .driver(self.effective_coordinator_driver())
-            .codex_inline_handoff_write(
-                self.feature_flags
-                    .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
-            )
             .codex_single_process_guard_chain(
                 self.feature_flags
                     .is_enabled(boss_engine_driver::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name),
-            )
-            .codex_routine_access(
-                self.feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG),
             )
             .codex_auto_review(
                 self.feature_flags
@@ -1046,15 +1038,6 @@ impl ServerState {
             boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
                 flags.is_enabled(boss_feature_flags::COORDINATOR_SHUTDOWN_TAKEOVER_DRAIN_FLAG)
             });
-        let flags = self.feature_flags.clone();
-        ctx.service_tuning.thread_filter_gate = boss_engine_coordinator_chat::ThreadFilterGate::new(move || {
-            flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
-                && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-        });
-        let flags = self.feature_flags.clone();
-        ctx.service_tuning.codex_launch_mode_gate = boss_engine_coordinator_chat::CodexLaunchModeGate::new(move || {
-            flags.is_enabled(boss_feature_flags::CODEX_CHILD_LAUNCH_MODE_FLAG)
-        });
         let flags = self.feature_flags.clone();
         ctx.service_tuning.accepted_send_receipt_cap =
             boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
@@ -1370,7 +1353,7 @@ pub(super) async fn forward_chat_service_events_for_instance(
                             history_archiver.provider_session_id(state.session_id.clone());
                             if last_phase.as_ref() != Some(&state.phase) {
                                 last_phase = Some(state.phase.clone());
-                                attribution_stale |= super::coordinator_threads::enabled(&server_state);
+                                attribution_stale = true;
                             }
                         }
                         let archived_item = match &push.update {
@@ -1389,8 +1372,7 @@ pub(super) async fn forward_chat_service_events_for_instance(
                             {
                                 record_prompt_bindings(&service, &mut history_archiver).await;
                             }
-                            attribution_stale |=
-                                super::coordinator_threads::enabled(&server_state) && is_attribution_boundary(&item);
+                            attribution_stale |= is_attribution_boundary(&item);
                             history_archiver.upsert_item(item);
                         }
                         // One snapshot per burst, not per pushed item.
@@ -1466,16 +1448,12 @@ fn is_attribution_boundary(item: &boss_protocol::CoordinatorChatItem) -> bool {
     }
 }
 
-/// The full attribution projection when coordinator threads are on, otherwise
-/// only the prompt bindings.
+/// The full attribution projection for coordinator threads.
 async fn record_thread_bindings(
     server_state: &ServerState,
     service: &ChatService,
     archiver: &mut super::coordinator_history::LiveHistoryArchiver,
 ) {
-    if !super::coordinator_threads::enabled(server_state) {
-        return record_prompt_bindings(service, archiver).await;
-    }
     archiver.completion_gate(
         server_state
             .feature_flags

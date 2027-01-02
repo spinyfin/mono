@@ -126,10 +126,6 @@ pub struct CoordinatorSpawn<'a> {
     /// is on.
     #[builder(default)]
     pub(crate) direct_developer_mode: bool,
-    /// Whether the `coordinator_threads` feature flag is enabled. Controls
-    /// whether the session-start brief injects `## Active coordinator threads`.
-    #[builder(default = true)]
-    pub(crate) threads_enabled: bool,
     /// Whether the `coordinator_structured_handoff` feature flag is enabled.
     #[builder(default = true)]
     pub(crate) structured_handoff_enabled: bool,

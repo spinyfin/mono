@@ -6,16 +6,13 @@
 //! - Interactive `PeerClass::Coordinator` and human terminal (`PeerClass::Other`)
 //!   callers only; `Worker`, `Progression`, and `BackgroundCoordinator` are
 //!   refused with `FrontendEvent::WorkerTierDenied`.
-//! - Kill-switch feature flag `coordinator_threads` (disables mutations and
-//!   returns empty `list` with `threads_enabled: false` while leaving durable
-//!   `show` reads inspectable).
 //! - Fail-closed redaction via `server_state.conversation_redactor()` and
 //!   `CredentialRedactor` on every cross-session `show` excerpt read from
 //!   perpetual `WorkDb` history.
 
 use boss_coordinator_threads_cli::{LiveTurn, execute_operation};
 use boss_engine_coordinator_chat::TurnKind;
-use boss_protocol::{CoordinatorThreadsOperation, CoordinatorThreadsOutcome};
+use boss_protocol::CoordinatorThreadsOperation;
 
 use super::*;
 
@@ -65,37 +62,6 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: rpc::Coordina
         return;
     }
 
-    let threads_enabled = coordinator_threads::enabled(&server_state);
-    if !threads_enabled {
-        match &operation {
-            CoordinatorThreadsOperation::List { .. } => {
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::CoordinatorThreadsResult {
-                        outcome: CoordinatorThreadsOutcome::List {
-                            threads: Vec::new(),
-                            threads_enabled: false,
-                        },
-                    },
-                );
-                return;
-            }
-            CoordinatorThreadsOperation::Show { .. } => {
-                // Durable history reads remain available when the switch is off;
-                // proceed below and report `threads_enabled: false`.
-            }
-            CoordinatorThreadsOperation::Tag { .. }
-            | CoordinatorThreadsOperation::Untag { .. }
-            | CoordinatorThreadsOperation::Rename { .. }
-            | CoordinatorThreadsOperation::Close { .. }
-            | CoordinatorThreadsOperation::Reopen { .. } => {
-                send_work_error(&sink, &request_id, "coordinator threads are disabled");
-                return;
-            }
-        }
-    }
-
     let selected_product = server_state
         .selected_product_state()
         .await
@@ -125,7 +91,6 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: rpc::Coordina
             operation,
             selected_product.as_deref(),
             live_turn,
-            threads_enabled,
             now_ms,
         )
     })

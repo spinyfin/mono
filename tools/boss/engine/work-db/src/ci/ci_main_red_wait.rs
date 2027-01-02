@@ -1254,16 +1254,6 @@ mod tests {
             db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
             5
         );
-        db.set_post_start_streak_intentional_outcomes(false).unwrap();
-        assert_eq!(
-            db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-            22
-        );
-        db.set_post_start_streak_intentional_outcomes(true).unwrap();
-        assert_eq!(
-            db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-            5
-        );
     }
 
     #[test]

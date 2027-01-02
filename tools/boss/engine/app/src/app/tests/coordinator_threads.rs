@@ -690,48 +690,6 @@ async fn coordinator_threads_rpc_enforces_tier_confinement_and_full_lifecycle() 
     };
     assert_eq!(untagged_items, 1);
     assert!(thread.links.is_empty());
-
-    // 3. Kill switch off: `list` returns empty with `threads_enabled: false`,
-    //    mutations return `WorkError`, durable `show` still reads with `threads_enabled: false`.
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
-        .unwrap();
-    let disabled_list = send_threads_rpc(
-        &state,
-        Some(self_pid),
-        Op::List {
-            product_id: None,
-            all_products: true,
-            include_closed: true,
-            search: None,
-        },
-    )
-    .await;
-    assert_eq!(disabled_list["outcome"]["threads_enabled"], false);
-    assert!(disabled_list["outcome"]["threads"].as_array().unwrap().is_empty());
-
-    let disabled_close = send_threads_rpc(
-        &state,
-        Some(self_pid),
-        Op::Close {
-            thread_id: thread_id.clone(),
-        },
-    )
-    .await;
-    assert_eq!(disabled_close["type"], "work_error", "{disabled_close}");
-
-    let durable_show = send_threads_rpc(
-        &state,
-        Some(self_pid),
-        Op::Show {
-            selector: thread_id,
-            limit: None,
-        },
-    )
-    .await;
-    assert_eq!(durable_show["outcome"]["threads_enabled"], false);
-    assert_eq!(durable_show["outcome"]["excerpts"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

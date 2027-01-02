@@ -29,7 +29,7 @@ pub(crate) fn operator_question_lines(record: &OperatorQuestionRecord) -> Vec<St
     if let OperatorAnswerType::YesNoWait { name, brief } = &q.answer_type {
         lines.push(format!("  Human prerequisite on No: {name}"));
         lines.extend(brief.lines().map(|line| format!("    {line}")));
-        lines.push("  Yes proceeds now. No waits for human completion when human_prerequisite_answers is on (default); off restores restart on No.".into());
+        lines.push("  Yes proceeds now. No waits for human completion.".into());
     }
     if let OperatorAnswerType::CreatePrerequisiteTask { name, brief, .. } = &q.answer_type {
         lines.push(format!("  Proposed prerequisite task: {name}"));

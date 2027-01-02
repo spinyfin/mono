@@ -104,7 +104,6 @@ fn exec(
         operation,
         selected_product,
         live_turn,
-        true,
         1_700_000_000_000,
     )
 }

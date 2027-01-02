@@ -2,7 +2,7 @@
 //! once, and absent from everything the app reads back.
 
 use super::*;
-use boss_engine_coordinator_chat::{ActiveThreadFilter, ThreadFilterGate};
+use boss_engine_coordinator_chat::ActiveThreadFilter;
 
 #[tokio::test]
 async fn keyed_notice_is_zero_token_and_idempotent_after_replay() {
@@ -83,27 +83,16 @@ async fn send(service: &ChatService, thread_id: &str) {
         .unwrap();
 }
 
-async fn queued_send_survives_restart(headers_enabled: bool) {
-    let wire_text = if headers_enabled {
-        format!("{}\nhello", filter("thread-a").wire_header())
-    } else {
-        "hello".to_owned()
-    };
+#[tokio::test]
+async fn a_queued_filtered_send_recovers_and_dispatches_with_one_header() {
+    let wire_text = format!("{}\nhello", filter("thread-a").wire_header());
     let mut script = session_setup();
     script.extend([
         expects(prompt_request(3, &wire_text)),
         says(prompt_response(3, "end_turn")),
     ]);
     let harness = Harness::start(&script, &[]).await;
-    let config = || {
-        harness.config_with(
-            harness.host_pid(),
-            ServiceTuning {
-                thread_filter_gate: ThreadFilterGate::new(move || headers_enabled),
-                ..tuning()
-            },
-        )
-    };
+    let config = || harness.config_with(harness.host_pid(), tuning());
 
     // No session yet, so the send stays queued.
     let first = ChatService::start(config()).await.unwrap();
@@ -145,16 +134,6 @@ async fn queued_send_survives_restart(headers_enabled: bool) {
         .count();
     assert_eq!(queued, 1);
     third_diag.shutdown(&third).await;
-}
-
-#[tokio::test]
-async fn a_queued_filtered_send_recovers_and_dispatches_with_one_header() {
-    queued_send_survives_restart(true).await;
-}
-
-#[tokio::test]
-async fn disabling_threads_drops_the_header_from_an_already_queued_send() {
-    queued_send_survives_restart(false).await;
 }
 
 #[tokio::test]

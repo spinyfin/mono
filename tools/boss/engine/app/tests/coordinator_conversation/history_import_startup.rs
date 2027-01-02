@@ -136,7 +136,6 @@ async fn launch_does_not_wait_for_a_held_history_import_but_retention_does() {
             .skip_live_generation_id(replacement.id())
             .build(),
         None,
-        &|| true,
     )
     .unwrap();
     assert_eq!(report.sessions_imported, 1);
@@ -266,7 +265,7 @@ async fn a_source_whose_import_did_not_complete_is_read_again() {
     generation_with_reply(&GenerationStore::new(&root), "journal-session", "reply worth keeping");
     let sources = || HistoryImportSources::builder().generation_store_root(&root).build();
     let import = |redactor: &dyn ConversationRedactor| {
-        import_sources_blocking(&state.work_db, redactor, sources(), None, &|| true).unwrap()
+        import_sources_blocking(&state.work_db, redactor, sources(), None).unwrap()
     };
 
     assert_eq!(import(&RejectingRedactor).skipped_errors, 1);
@@ -293,7 +292,6 @@ async fn a_source_mentioning_nonexistent_work_ids_is_marked_imported() {
             redactor.as_ref(),
             HistoryImportSources::builder().generation_store_root(&root).build(),
             None,
-            &|| true,
         )
         .unwrap()
     };
@@ -346,7 +344,6 @@ async fn a_failed_attribution_lookup_leaves_the_source_unmarked_until_it_succeed
             redactor.as_ref(),
             HistoryImportSources::builder().generation_store_root(&root).build(),
             None,
-            &|| true,
         )
         .unwrap()
     };

@@ -109,9 +109,8 @@ seconds per hold. Without this the app would have to stop reading the socket,
 which stops both lanes.
 
 The engine does this only for a client that registered the
-`interleaved_frames_v1` capability, and only while the `interleaved_app_frames`
-feature flag is on. Other clients, and older apps, get whole frames. The flag is
-read for each frame, so it can be changed while the app is connected.
+`interleaved_frames_v1` capability. Other clients, and older apps, get whole
+frames.
 
 A second socket for large frames was the alternative. It would need its own
 registration and trust check and a second reconnect path, and events that must

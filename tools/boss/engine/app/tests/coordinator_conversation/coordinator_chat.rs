@@ -539,52 +539,6 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
     };
     assert_eq!(fetch.threads[0].id, thread.id);
     assert_eq!(fetch.item_threads[0].thread_ids, vec![thread.id]);
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
-        .unwrap();
-    let FrontendEvent::CoordinatorChatResult {
-        outcome: CoordinatorChatOutcome::Fetch(fetch),
-    } = ask(&state, "session-app", CoordinatorChatOperation::Fetch { after_seq: 0 }).await
-    else {
-        panic!("expected fetch");
-    };
-    assert!(fetch.threads.is_empty() && fetch.item_threads.is_empty());
-    let FrontendEvent::CoordinatorChatResult {
-        outcome: CoordinatorChatOutcome::History(page),
-    } = ask(
-        &state,
-        "session-app",
-        CoordinatorChatOperation::FetchHistory {
-            before_cursor: None,
-            product_id: None,
-            thread_id: Some("thr_test".into()),
-            limit: 50,
-        },
-    )
-    .await
-    else {
-        panic!("expected history");
-    };
-    assert!(page.items.is_empty());
-    let FrontendEvent::CoordinatorChatResult {
-        outcome: CoordinatorChatOutcome::History(page),
-    } = ask(
-        &state,
-        "session-app",
-        CoordinatorChatOperation::FetchHistory {
-            before_cursor: None,
-            product_id: None,
-            thread_id: None,
-            limit: 50,
-        },
-    )
-    .await
-    else {
-        panic!("expected history");
-    };
-    assert_eq!(page.items.len(), 2);
-    assert!(page.item_threads.is_empty());
 }
 
 #[tokio::test]
@@ -632,7 +586,7 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reach
 }
 
 #[tokio::test]
-async fn coordinator_thread_socket_rpcs_serve_without_backend_publish_and_enforce_kill_switch() {
+async fn coordinator_thread_socket_rpcs_serve_without_backend_publish() {
     let (state, _dir) = test_server_state();
     let thread = seed_thread(&state.work_db);
     let (engine, client) = tokio::net::UnixStream::pair().unwrap();
@@ -714,31 +668,6 @@ async fn coordinator_thread_socket_rpcs_serve_without_backend_publish_and_enforc
     )
     .await;
     assert_eq!(missing["type"], "error");
-    let (_, pushed) = thread_socket_request(&mut reader, &mut writer, "disable", serde_json::json!({"type": "set_feature_flag", "name": boss_feature_flags::COORDINATOR_THREADS_FLAG, "enabled": false})).await;
-    assert!(
-        pushed.iter().any(|p| p["event"]["update"]["threads_enabled"] == false),
-        "{pushed:?}"
-    );
-    let (disabled, _) = thread_socket_request(&mut reader, &mut writer, "disabled-list", list).await;
-    assert_eq!(disabled["outcome"]["threads_enabled"], false);
-    assert!(disabled["outcome"]["threads"].as_array().unwrap().is_empty());
-    let (refused, _) = thread_socket_request(
-        &mut reader,
-        &mut writer,
-        "disabled-close",
-        serde_json::json!({"type": "coordinator_chat", "op": "close_thread", "thread_id": thread.id}),
-    )
-    .await;
-    assert_eq!(refused["type"], "error");
-    assert_eq!(
-        state
-            .work_db
-            .get_coordinator_thread(&thread.id)
-            .unwrap()
-            .unwrap()
-            .status,
-        boss_protocol::CoordinatorThreadStatus::Active
-    );
     drop(writer);
     tokio::time::timeout(std::time::Duration::from_secs(5), connection)
         .await
@@ -812,7 +741,7 @@ async fn disabling_hide_until_named_pushes_seed_threads_to_connected_app() {
 }
 
 #[tokio::test]
-async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
+async fn coordinator_send_resolves_filter_context() {
     let backend = FakeBackend::answering(Box::new(|_| Err(ChatError::Rejected("upgrade in progress".into()))));
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
     let thread = seed_thread(&state.work_db);
@@ -831,60 +760,6 @@ async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
     let filter = filters[0].as_ref().expect("filter context");
     assert_eq!(filter.thread_id, thread.id);
     assert_eq!(filter.title, thread.title);
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_THREADS_FLAG, false)
-        .unwrap();
-    ask(&state, "session-app", send).await;
-    assert!(matches!(
-        backend.asked().last(),
-        Some(CoordinatorChatOperation::Send {
-            active_thread_id: None,
-            queue_only: false,
-            ..
-        })
-    ));
-    assert_eq!(backend.filters.lock().unwrap().last(), Some(&None));
-}
-
-#[tokio::test]
-async fn coordinator_disabled_history_sends_without_filter() {
-    let backend = FakeBackend::answering(Box::new(|op| {
-        let CoordinatorChatOperation::Send {
-            client_message_id,
-            active_thread_id,
-            ..
-        } = op
-        else {
-            unreachable!()
-        };
-        assert!(active_thread_id.is_none());
-        Ok(CoordinatorChatOutcome::Sent {
-            client_message_id: client_message_id.clone(),
-        })
-    }));
-    let (state, _dir) = app_state_with(Some(backend)).await;
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
-        .unwrap();
-    assert!(matches!(
-        ask(
-            &state,
-            "session-app",
-            CoordinatorChatOperation::Send {
-                text: "hello".into(),
-                client_message_id: "disabled-history".into(),
-                attachments: Vec::new(),
-                active_thread_id: Some("stale".into()),
-                queue_only: false,
-            }
-        )
-        .await,
-        FrontendEvent::CoordinatorChatResult {
-            outcome: CoordinatorChatOutcome::Sent { .. }
-        }
-    ));
 }
 
 #[tokio::test]
