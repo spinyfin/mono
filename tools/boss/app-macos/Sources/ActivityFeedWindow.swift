@@ -8,6 +8,8 @@ struct ActivityFeedWindow: View {
     @EnvironmentObject private var chatModel: ChatViewModel
     /// Off for static captures, which preset the state and must not read.
     var loadsOnAppear = true
+    /// Capture-only: expand this row so the Agents field is visible.
+    var initiallyExpandedEventID: String? = nil
     /// Reports each row's top edge in the list's visible area, for hosted tests.
     var rowPositionProbe: ((String, CGFloat) -> Void)?
 
@@ -16,10 +18,15 @@ struct ActivityFeedWindow: View {
             model: chatModel,
             identity: ActivityFeedWindowIdentity(
                 loadsOnAppear: loadsOnAppear,
+                initiallyExpandedEventID: initiallyExpandedEventID,
                 hasRowProbe: rowPositionProbe != nil
             )
         ) {
-            ActivityFeedWindowContent(loadsOnAppear: loadsOnAppear, rowPositionProbe: rowPositionProbe)
+            ActivityFeedWindowContent(
+                loadsOnAppear: loadsOnAppear,
+                initiallyExpandedEventID: initiallyExpandedEventID,
+                rowPositionProbe: rowPositionProbe
+            )
         }
         .equatable()
     }
@@ -27,6 +34,7 @@ struct ActivityFeedWindow: View {
 
 private struct ActivityFeedWindowIdentity: Equatable {
     let loadsOnAppear: Bool
+    let initiallyExpandedEventID: String?
     let hasRowProbe: Bool
 }
 
