@@ -460,21 +460,30 @@ fn record_push_from_execution(
     // Compare against the moving Stop/nudge baseline, not the immutable
     // launch snapshot. An absorbed outside head lives on the nudge
     // baseline; treating it as this run's push would charge the attempt.
-    let comparison_head: Option<String> = conn
+    let (comparison_head, baseline_absorbed): (Option<String>, bool) = conn
         .query_row(
-            "SELECT COALESCE(pr_head_nudge_baseline, pr_head_before) FROM work_executions WHERE id = ?1",
+            "SELECT COALESCE(pr_head_nudge_baseline, pr_head_before), COALESCE(pr_head_baseline_absorbed, 0)
+               FROM work_executions WHERE id = ?1",
             [&execution.id],
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .optional()?
-        .flatten();
-    let no_push = repair_head.is_none()
-        || original_head.as_deref() == repair_head
-        || comparison_head
-            .as_deref()
-            .map(str::trim)
-            .filter(|head| !head.is_empty())
-            == repair_head;
+        .unwrap_or((None, false));
+    let comparison_head = comparison_head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty());
+    let no_push = repair_head.is_none() || original_head.as_deref() == repair_head || comparison_head == repair_head;
+    // Completing at a head another writer pushed is not a repair
+    // contribution, so release the attempt's budget charge immediately at
+    // completion rather than waiting for supersession. Other no-push
+    // outcomes (unchanged launch head) keep the existing convention and
+    // stay charged until the attempt is superseded.
+    let absorbed_outside_head = no_push
+        && baseline_absorbed
+        && repair_head.is_some()
+        && repair_head != original_head.as_deref()
+        && comparison_head == repair_head;
     record_push_in_tx(
         conn,
         &CiRepairPush {
@@ -494,6 +503,15 @@ fn record_push_from_execution(
     )?;
     if no_push {
         mark_exclusion_with_head_in_tx(conn, &attempt.id, CiRepairExclusion::NoPush, &attempt, repair_head)?;
+    }
+    if absorbed_outside_head {
+        crate::ci_failure_classifications::refund_ci_attempt_by_id_in_tx(
+            conn,
+            &attempt.work_item_id,
+            &attempt.id,
+            "absorbed_outside_head",
+            CiRepairExclusion::NoPush,
+        )?;
     }
     Ok(())
 }

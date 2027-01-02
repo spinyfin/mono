@@ -1296,10 +1296,23 @@ async fn dispatch_live_worker_state_outcome_inner(
                 && boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
             {
                 let execution_id = run_id;
+                let pushed_head = pushed_ref_sha_from_push_output(&feed.output_text);
                 match server_state.work_db.get_execution(execution_id) {
                     Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
-                        server_state.background.staged_revision_pushes.record(execution_id);
-                        tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
+                        if let Some(head) = pushed_head.as_deref() {
+                            server_state
+                                .background
+                                .staged_revision_pushes
+                                .record_head(execution_id, head);
+                            tracing::info!(
+                                execution_id,
+                                pushed_head = %head,
+                                "revision_push_capture: staged pushed head evidence for revision",
+                            );
+                        } else {
+                            server_state.background.staged_revision_pushes.record(execution_id);
+                            tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
+                        }
                     }
                     _ => {}
                 }
@@ -1796,6 +1809,45 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
             && !line_lower.contains("(deleted)")
             && (line.contains("..") || line_lower.contains("[new branch]"))
     })
+}
+
+/// The new ref SHA named by a push command's output, when one is readable.
+///
+/// `cube pr create|update` prints the GitHub-verified head (`head <sha>` or
+/// the JSON `head` field). Direct `git push` prints the updated ref as
+/// `<old>..<new>  <ref> -> <ref>`, and `jj git push` prints
+/// `Move forward bookmark <name> from <old> to <new>`. The pushed SHA is the
+/// publication evidence a finishing head is compared against; when the
+/// output names no commit the caller records only that a push was observed.
+fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
+    if let Some(head) = pr_status::parse_published_head(output) {
+        return Some(head);
+    }
+    let as_sha = |value: &str| -> Option<String> {
+        let sha = value.trim();
+        (6..=64)
+            .contains(&sha.len())
+            .then_some(sha)
+            .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+    };
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if (lower.starts_with("move forward bookmark ") || lower.starts_with("move sideways bookmark "))
+            && let Some((_, new_ref)) = line.rsplit_once(" to ")
+            && let Some(sha) = as_sha(new_ref)
+        {
+            return Some(sha);
+        }
+        if line.contains(" -> ")
+            && let Some((_, rest)) = line.split_once("..")
+            && let Some(sha) = rest.split_whitespace().next().and_then(as_sha)
+        {
+            return Some(sha);
+        }
+    }
+    None
 }
 
 /// Resolve the driver's PR-URL capture feed for a completed tool observation.

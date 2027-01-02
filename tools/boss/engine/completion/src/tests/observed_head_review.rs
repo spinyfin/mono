@@ -438,7 +438,7 @@ async fn delivering_a_review_fix_admits_a_review_only_in_the_control_arm() {
                 .with_enable_revision_triggered_reviews(true)
                 .with_feature_flags(arm_flags(flags_dir.path(), treatment))
                 .with_branch_verifier(verifier)
-                .with_staged_revision_pushes(staged_revision_push(&execution))
+                .with_staged_revision_pushes(staged_revision_push(&execution, "new"))
                 .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
             if declared {
@@ -547,7 +547,7 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
             .with_max_review_cycles(3)
             .with_feature_flags(arm_flags(flags_dir.path(), true))
             .with_branch_verifier(verifier)
-            .with_staged_revision_pushes(staged_revision_push(&execution))
+            .with_staged_revision_pushes(staged_revision_push(&execution, "new"))
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
         if declared {

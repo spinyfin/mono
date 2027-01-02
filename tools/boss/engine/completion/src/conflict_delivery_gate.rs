@@ -193,7 +193,7 @@ impl WorkerCompletionHandler {
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         let delivered_head = match self
-            .recheck_and_record_delivered_head(execution, pr_url, observed_head.clone(), &mode)
+            .recheck_and_record_delivered_head(execution, pr_url, observed_head.clone(), &mode, false)
             .await
         {
             Ok(head) => head,
@@ -287,12 +287,71 @@ impl WorkerCompletionHandler {
         pr_url: &str,
         observed_head: Option<String>,
         mode: &ConflictDeliveryMode<'_>,
+        attribute_declared_publication: bool,
     ) -> Result<Option<String>, ConflictDeliveryDecision> {
         let delivered_head = if mode.is_no_op {
             observed_head
         } else {
             self.delivered_revision_head(execution, pr_url, observed_head).await
         };
+        // A declared ordinary-revision delivery reaches this funnel without
+        // any earlier Stop attribution. Establish publication evidence before
+        // the head is stamped or recorded: an unmatched moved head is absorbed
+        // into the nudge baseline, so the unpublished-delivery refusal below
+        // sees it unchanged and refuses. An unreadable head is retryable.
+        if !mode.is_no_op
+            && attribute_declared_publication
+            && self
+                .feature_flags
+                .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+            && let Some(head) = delivered_head.as_deref()
+        {
+            let push_heads = self.staged_revision_pushes.heads(&execution.id);
+            let retained_head = match self.retained_revision_contributed_head(&execution.id) {
+                Ok(head) => head,
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "declared delivery: could not read durable push evidence",
+                    );
+                    return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed));
+                }
+            };
+            match self
+                .attribute_revision_head_to_known_publication(
+                    &execution.id,
+                    execution,
+                    head,
+                    &push_heads,
+                    retained_head.as_deref(),
+                )
+                .await
+            {
+                crate::revision_head_attribution::RevisionHeadAttribution::OwnPush => {
+                    if let Err(err) = self.work_db.set_revision_stop_contributed_head(&execution.id, head) {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            ?err,
+                            "declared delivery: failed to stamp revision_stop_contributed_head",
+                        );
+                    }
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::Absorbed => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        head,
+                        "declared delivery: live head is not this run's publication; absorbed",
+                    );
+                    return Ok(Some(head.to_owned()));
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::Unchanged => {}
+                crate::revision_head_attribution::RevisionHeadAttribution::Unread => {
+                    return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed));
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::LegacyProceed => {}
+            }
+        }
         // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
         // Declared delivery uses the unguarded entry points and must keep
         // writing after GitHub IO even when the worker is still live or the
@@ -344,7 +403,7 @@ impl WorkerCompletionHandler {
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         let delivered_head = match self
-            .recheck_and_record_delivered_head(execution, pr_url, observed_head, mode)
+            .recheck_and_record_delivered_head(execution, pr_url, observed_head, mode, !mode.recheck_authority)
             .await
         {
             Ok(head) => head,

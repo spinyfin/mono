@@ -65,7 +65,7 @@ async fn staged_design_requires_plan(revision: bool) {
         .with_staged_pr_urls(staged)
         .with_branch_verifier(verifier);
     if revision {
-        handler = handler.with_staged_revision_pushes(staged_revision_push(&execution));
+        handler = handler.with_staged_revision_pushes(staged_revision_push(&execution, "after"));
     }
     if revision {
         let outcome = handler

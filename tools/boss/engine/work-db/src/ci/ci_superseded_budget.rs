@@ -333,7 +333,10 @@ mod tests {
         assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
         assert_eq!(outcome.original_head.as_deref(), Some("trigger-a"));
         assert_eq!(outcome.repair_head.as_deref(), Some("outside-h"));
-        assert_eq!(db.get_ci_attempts_used(&root.id).unwrap(), 1);
+        // Completing at the absorbed outside head releases the budget charge
+        // immediately, before any later abandonment.
+        assert_eq!(db.get_ci_attempts_used(&root.id).unwrap(), 0);
+        assert_eq!(db.get_ci_remediation(&a.id).unwrap().unwrap().consumes_budget, 0);
 
         db.mark_ci_remediation_abandoned(&a.id, "new_head_sha_inflight")
             .unwrap();

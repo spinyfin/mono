@@ -15,7 +15,7 @@ async fn own_push_survives_repeated_stops_and_handler_restart() {
         db.pin_execution_pr_head_before(&run).unwrap();
         db.set_execution_stop_seen(&run).unwrap();
         let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
-        pushes.record(&run);
+        pushes.record_head(&run, PUSHED);
         let verifier = StubBranchVerifier::ok("boss/parent");
         verifier.set_head_oid(Ok(PUSHED.into())).await;
         verifier.set_fresh_head_oid(Ok(PUSHED.into())).await;
@@ -145,7 +145,7 @@ async fn a_url_less_push_after_a_first_stop_is_credited_to_the_run() {
 
     verifier.set_head_oid(Ok(PUSHED.into())).await;
     verifier.set_fresh_head_oid(Ok(PUSHED.into())).await;
-    pushes.record(&run);
+    pushes.record_head(&run, PUSHED);
     let outcome = handler.on_stop(&run).await;
     assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
     assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
@@ -212,4 +212,218 @@ async fn ordinary_revision_delivery_refuses_when_nudge_baseline_read_fails() {
         detail.contains("baseline could not be read"),
         "unexpected refusal detail: {detail}"
     );
+}
+
+const OWN_PUSH: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+/// C1: a declared delivery with no prior Stop must not credit an outside head
+/// merely because it differs from the starting baseline.
+#[tokio::test]
+async fn declared_delivery_does_not_credit_an_outside_head_without_a_prior_stop() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: boss_observation_contracts::OpenPrMergeability::Clean,
+        }))
+        .with_feature_flags(legacy_inference_flags(workspace.path()));
+
+    report_pr_created(&db, &run, PR);
+    crate::test_support::declare_delivered(&db, &run);
+    let outcome = handler
+        .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&run).unwrap().status, ExecutionStatus::Failed);
+    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+}
+
+/// C2: the run pushes P, then another party moves the PR head to H before
+/// Stop. The staged push SHA proves P only, so H is absorbed on every Stop
+/// route instead of being stamped as this run's contribution.
+#[tokio::test]
+async fn an_outside_push_after_the_runs_own_push_is_absorbed_on_every_stop_route() {
+    for route in ["sha_delta", "staged_url", "proposal_url"] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+        db.pin_execution_pr_head_before(&run).unwrap();
+        let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
+        pushes.record_head(&run, OWN_PUSH);
+        let staged_urls = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+        if route == "staged_url" {
+            staged_urls.record_if_unset(&run, PR);
+        }
+        if route == "proposal_url" {
+            report_pr_created(&db, &run, PR);
+        }
+        let verifier = StubBranchVerifier::ok("boss/parent");
+        verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+        verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_staged_pr_urls(staged_urls)
+            .with_staged_revision_pushes(pushes)
+            .with_merge_probe(Arc::new(MergeableInFlightProbe))
+            .with_feature_flags(legacy_inference_flags(workspace.path()));
+        assert_eq!(handler.on_stop(&run).await, StopOutcome::AwaitingInput, "{route}");
+        assert_eq!(db.get_execution(&run).unwrap().pr_head_before.as_deref(), Some(START));
+        assert_eq!(
+            db.execution_pr_nudge_baseline(&run).unwrap().as_deref(),
+            Some(OUTSIDE),
+            "{route}"
+        );
+        assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap(), "{route}");
+        assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None, "{route}");
+    }
+}
+
+fn jj_commit_id(workspace: &std::path::Path, revset: &str) -> String {
+    boss_engine_test_git::jj::JjRepo::run(workspace, &["log", "-r", revset, "--no-graph", "-T", "commit_id"])
+        .trim()
+        .to_owned()
+}
+
+/// C3/C6: a workspace commit the run published is credited through the local
+/// jj lookup when the captured pushed ref is abbreviated; a merely checked-out
+/// outside parent (`@-`) is never credited.
+#[tokio::test]
+async fn a_published_workspace_commit_is_credited() {
+    let root = tempdir().unwrap();
+    let repo = boss_engine_test_git::jj::JjRepo::new(root.path());
+    std::fs::write(repo.worker.join("fix.txt"), "fix\n").unwrap();
+    boss_engine_test_git::jj::JjRepo::run(&repo.worker, &["describe", "-m", "Revision fix"]);
+    let published = jj_commit_id(&repo.worker, "@");
+    assert_ne!(published, START);
+    let abbreviated = &published[..7];
+
+    let (_dir, db, _, _, run) = revision_fixture(&repo.worker, PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
+    pushes.record_head(&run, abbreviated);
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(published.clone())).await;
+    verifier.set_fresh_head_oid(Ok(published.clone())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(pushes)
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_feature_flags(legacy_inference_flags(root.path()));
+    let outcome = handler.on_stop(&run).await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(
+        db.get_revision_stop_contributed_head(&run).unwrap().as_deref(),
+        Some(published.as_str())
+    );
+    assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+}
+
+#[tokio::test]
+async fn a_checked_out_outside_parent_head_is_absorbed() {
+    let root = tempdir().unwrap();
+    let repo = boss_engine_test_git::jj::JjRepo::new(root.path());
+    std::fs::write(repo.worker.join("outside.txt"), "outside\n").unwrap();
+    boss_engine_test_git::jj::JjRepo::run(&repo.worker, &["describe", "-m", "Outside head"]);
+    let outside = jj_commit_id(&repo.worker, "@");
+    boss_engine_test_git::jj::JjRepo::run(&repo.worker, &["new"]);
+    assert_eq!(jj_commit_id(&repo.worker, "@-"), outside);
+    assert_ne!(outside, START);
+
+    let (_dir, db, _, _, run) = revision_fixture(&repo.worker, PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
+    pushes.record_head(&run, OWN_PUSH);
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(outside.clone())).await;
+    verifier.set_fresh_head_oid(Ok(outside.clone())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(pushes)
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_feature_flags(legacy_inference_flags(root.path()));
+    assert_eq!(handler.on_stop(&run).await, StopOutcome::AwaitingInput);
+    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+    assert_eq!(
+        db.execution_pr_nudge_baseline(&run).unwrap().as_deref(),
+        Some(outside.as_str())
+    );
+    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+}
+
+/// C6: with the attribution kill switch off, the first Stop auto-credits the
+/// live head exactly as before.
+#[tokio::test]
+async fn attribution_flag_off_restores_legacy_first_stop_credit() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let flags = legacy_inference_flags(workspace.path());
+    flags
+        .set(crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION.name, false)
+        .unwrap();
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_feature_flags(flags);
+    let outcome = handler.on_stop(&run).await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(
+        db.get_revision_stop_contributed_head(&run).unwrap().as_deref(),
+        Some(OUTSIDE)
+    );
+    assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+}
+
+/// C5: with the switch on an unreadable staged-URL head is retryable; with the
+/// switch off finalization proceeds as it did before the switch existed.
+#[tokio::test]
+async fn staged_url_unreadable_head_is_retryable_when_flag_on_and_legacy_when_off() {
+    for attribution_on in [true, false] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+        db.pin_execution_pr_head_before(&run).unwrap();
+        let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+        staged.record_if_unset(&run, PR);
+        let flags = legacy_inference_flags(workspace.path());
+        flags
+            .set(
+                crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION.name,
+                attribution_on,
+            )
+            .unwrap();
+        let verifier = StubBranchVerifier::ok("boss/parent");
+        verifier.set_head_oid(Err("head read failed".into())).await;
+        verifier.set_fresh_head_oid(Err("head read failed".into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_staged_pr_urls(staged)
+            .with_merge_probe(Arc::new(MergeableInFlightProbe))
+            .with_feature_flags(flags);
+        let outcome = handler.on_stop(&run).await;
+        if attribution_on {
+            assert_eq!(outcome, StopOutcome::DetectorFailed);
+            assert!(db.get_execution(&run).unwrap().status.is_live());
+        } else {
+            assert_ne!(outcome, StopOutcome::DetectorFailed);
+            assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+        }
+    }
 }

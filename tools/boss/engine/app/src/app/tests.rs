@@ -1679,6 +1679,55 @@ async fn url_printing_cube_pr_update_is_staged_when_retain_flag_is_off() {
 }
 
 #[tokio::test]
+async fn revision_push_capture_records_the_pushed_commit_sha() {
+    for (command, stdout, expected) in [
+        (
+            "cube pr update --branch fix",
+            "https://github.com/example/repo/pull/42\nhead deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        ),
+        (
+            "git push origin fix",
+            "To github.com:example/repo.git\n   abcdef1..1234567  fix -> fix\n",
+            "1234567",
+        ),
+        (
+            "jj git push",
+            "Changes to push to origin:\n  Move forward bookmark fix from abcdef1 to 1234567\n",
+            "1234567",
+        ),
+    ] {
+        let (server_state, _dir) = test_server_state_with_fakes();
+        let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+        server_state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET kind = 'revision_implementation' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": command }),
+                tool_response: serde_json::json!({ "stdout": stdout }),
+            },
+            Some(execution_id.clone()),
+            None,
+        );
+        dispatch_worker_event_fanout(&server_state, &event).await;
+        assert_eq!(
+            server_state.background.staged_revision_pushes.heads(&execution_id),
+            vec![expected.to_owned()],
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn url_less_push_requires_positive_ref_update_output() {
     let (server_state, _dir) = test_server_state_with_fakes();
     let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);

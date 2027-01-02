@@ -33,7 +33,7 @@ async fn repair_stops(f: &Fixture, revision: &Task, before: &str, pushed: &str, 
     f.db.pin_execution_pr_head_before(&run.id).unwrap();
     f.db.set_execution_stop_seen(&run.id).unwrap();
     let pushes = Arc::new(StagedRevisionPushCache::new());
-    pushes.record(&run.id);
+    pushes.record_head(&run.id, pushed);
     let verifier = StubBranchVerifier::ok("feature");
     verifier.set_head_oid(Ok(pushed.into())).await;
     verifier.set_fresh_head_oid(Ok(pushed.into())).await;

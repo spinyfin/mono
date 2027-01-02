@@ -24,7 +24,7 @@ const PUSHED: &str = "pushed-head";
 const LATER: &str = "later-head";
 
 #[tokio::test]
-async fn delivery_retry_requires_a_current_head_after_another_push() {
+async fn delivery_retry_refuses_another_partys_head_and_keeps_no_stale_hold() {
     for read in [Err("GitHub unavailable"), Ok(LATER)] {
         let workspace = tempdir().unwrap();
         let scene = scene(workspace.path());
@@ -49,10 +49,17 @@ async fn delivery_retry_requires_a_current_head_after_another_push() {
                 "a prior gate's head cannot own the hold after another push"
             );
         } else {
-            assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-            assert_eq!(scene.run().status, ExecutionStatus::Completed);
-            assert_eq!(scene.run().pr_head_after.as_deref(), Some(LATER));
-            assert_eq!(scene.awaited_head().as_deref(), Some(LATER));
+            assert!(
+                matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+                "another party's push must not be credited to this run: {outcome:?}"
+            );
+            assert_eq!(scene.run().status, ExecutionStatus::Failed);
+            assert_eq!(scene.run().pr_head_after.as_deref(), Some(PUSHED));
+            assert_eq!(
+                scene.awaited_head(),
+                None,
+                "a prior gate's head cannot own the hold after another push"
+            );
         }
     }
 }
@@ -205,6 +212,7 @@ impl Scene {
             .with_enable_revision_triggered_reviews(true)
             .with_feature_flags(self.flags.clone())
             .with_branch_verifier(verifier)
+            .with_staged_revision_pushes(staged_revision_push(&self.execution_id, PUSHED))
             .with_merge_probe(Arc::new(probe))
             .with_review_batch_enqueuer(enqueuer)
     }

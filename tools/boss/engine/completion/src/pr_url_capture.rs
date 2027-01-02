@@ -64,7 +64,7 @@
 //! **Not** a GitHub branch→PR poll: that is a different mechanism with
 //! different failure modes and must not mask a broken extraction path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -122,19 +122,29 @@ pub fn extract_pr_url_from_bash_response(tool_response: &serde_json::Value) -> O
     scan("stdout").or_else(|| scan("stderr"))
 }
 
-/// In-memory `execution_id` set tracking revision workers that ran a push
-/// command (`cube pr update`, or a legacy direct `jj git push`) since the
-/// last Stop event. Populated by the `PostToolUse` hook dispatcher; consumed
-/// (and cleared) by `WorkerCompletionHandler::on_stop_inner`'s SHA-delta
-/// gate.
+/// Push evidence staged for one revision execution since the last Stop event.
+#[derive(Debug, Default, Clone)]
+struct StagedRevisionPush {
+    /// Whether the run ran a push command whose output confirmed an update.
+    observed: bool,
+    /// The pushed ref SHAs parsed from the run's push output. Empty when the
+    /// output carried no readable ref (legacy/unknown-head push).
+    heads: Vec<String>,
+}
+
+/// In-memory map tracking revision workers that ran a push command
+/// (`cube pr update`, or a legacy direct `jj git push`) since the last Stop
+/// event, together with the pushed commit SHAs parsed from the command's
+/// output. Populated by the `PostToolUse` hook dispatcher; consumed (and
+/// cleared) by `WorkerCompletionHandler::on_stop_inner`'s SHA-delta gate.
 ///
 /// A revision worker that pushed is far more likely to be the source of a
-/// SHA delta than the concurrently-active parent worker. `take` returns
-/// `true` and clears the flag so the evidence is consumed at the Stop
-/// boundary that acted on it.
+/// SHA delta than the concurrently-active parent worker, but only the pushed
+/// SHA itself proves which commit it published: an outside push after the
+/// worker's own push must not be credited to it.
 #[derive(Debug, Default)]
 pub struct StagedRevisionPushCache {
-    inner: Mutex<HashSet<String>>,
+    inner: Mutex<HashMap<String, StagedRevisionPush>>,
 }
 
 impl StagedRevisionPushCache {
@@ -142,22 +152,55 @@ impl StagedRevisionPushCache {
         Self::default()
     }
 
-    /// Record that the revision execution `execution_id` ran a push command.
-    /// Idempotent — calling twice for the same id is a no-op.
+    /// Record that the revision execution `execution_id` ran a push command
+    /// whose pushed ref SHA could not be read. Keeps any head already
+    /// recorded, and marks the push observed for the legacy flag-off path.
     pub fn record(&self, execution_id: &str) {
         self.inner
             .lock()
             .expect("StagedRevisionPushCache mutex poisoned")
-            .insert(execution_id.to_owned());
+            .entry(execution_id.to_owned())
+            .or_default()
+            .observed = true;
+    }
+
+    /// Record that the revision execution `execution_id` pushed `head`, the
+    /// new ref SHA parsed from its push output.
+    pub fn record_head(&self, execution_id: &str, head: &str) {
+        let head = head.trim();
+        let mut inner = self.inner.lock().expect("StagedRevisionPushCache mutex poisoned");
+        let entry = inner.entry(execution_id.to_owned()).or_default();
+        entry.observed = true;
+        if !head.is_empty() && !entry.heads.iter().any(|existing| existing == head) {
+            entry.heads.push(head.to_owned());
+        }
     }
 
     /// Check whether a push was staged for `execution_id` and clear it.
     /// Returns `true` if a push was recorded; `false` otherwise.
     pub fn take(&self, execution_id: &str) -> bool {
+        self.take_entry(execution_id).0
+    }
+
+    /// Remove the staged evidence for `execution_id`, returning whether a
+    /// push was observed and the pushed ref SHAs read from its output.
+    pub fn take_entry(&self, execution_id: &str) -> (bool, Vec<String>) {
         self.inner
             .lock()
             .expect("StagedRevisionPushCache mutex poisoned")
             .remove(execution_id)
+            .map(|entry| (entry.observed, entry.heads))
+            .unwrap_or_default()
+    }
+
+    /// The pushed ref SHAs staged for `execution_id`, without consuming them.
+    pub fn heads(&self, execution_id: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .expect("StagedRevisionPushCache mutex poisoned")
+            .get(execution_id)
+            .map(|entry| entry.heads.clone())
+            .unwrap_or_default()
     }
 
     /// Whether a push is currently staged for `execution_id`, without consuming it.
@@ -165,7 +208,7 @@ impl StagedRevisionPushCache {
         self.inner
             .lock()
             .expect("StagedRevisionPushCache mutex poisoned")
-            .contains(execution_id)
+            .contains_key(execution_id)
     }
 }
 

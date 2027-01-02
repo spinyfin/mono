@@ -18,7 +18,7 @@ fn staged_harness_with_own_push(db: Arc<WorkDb>, execution_id: &str) -> TestHarn
     let mut harness = staged_harness(db, execution_id);
     harness.handler = harness
         .handler
-        .with_staged_revision_pushes(staged_revision_push(execution_id));
+        .with_staged_revision_pushes(staged_revision_push(execution_id, "oid_unknown"));
     harness
 }
 
@@ -93,7 +93,7 @@ async fn staged_revision_without_wait_still_finalizes_at_stop() {
 async fn explicit_done_can_complete_a_revision_during_its_wait() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
-    let harness = staged_harness(db.clone(), &execution_id);
+    let harness = staged_harness_with_own_push(db.clone(), &execution_id);
     declare_wait(
         &harness.handler,
         &execution_id,
