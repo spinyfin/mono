@@ -292,13 +292,11 @@ pub(super) fn build_validated_disclosures(
             "--size-reason requires --size-signoff.",
         ));
     }
-    if !size_signoff && cleaned_decisions.is_empty() {
-        if in_scope_human_steps(plan).is_empty() {
-            return Err(refuse(
-                GatekeeperRefusal::InvalidResolution,
-                "merge-signoff requires --size-signoff, at least one --scope-decision, or a plan with an in-scope human_step; use --verdict approve when none applies.",
-            ));
-        }
+    if !size_signoff && cleaned_decisions.is_empty() && in_scope_human_steps(plan).is_empty() {
+        return Err(refuse(
+            GatekeeperRefusal::InvalidResolution,
+            "merge-signoff requires --size-signoff, at least one --scope-decision, or a plan with an in-scope human_step; use --verdict approve when none applies.",
+        ));
     }
     let Some(pr_url) = pr_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(refuse(
