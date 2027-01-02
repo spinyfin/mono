@@ -760,23 +760,22 @@ struct MergeWhenReadyBottomBarView: View {
                 if let button = viewState.button {
                     VStack(alignment: .leading, spacing: 4) {
                         Button(action: onTapMerge) {
-                            Group {
-                                if button.isSubmitting {
-                                    HStack(spacing: 8) {
-                                        ProgressView().controlSize(.small)
-                                        Text(button.title)
-                                    }
-                                } else {
-                                    Label(button.title, systemImage: "arrow.triangle.merge")
-                                        .drawingGroup()
-                                }
-                            }
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                            buttonLabel(button)
+                                .opacity(button.isEnabled ? 1 : 0)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .disabled(!button.isEnabled)
+                        .overlay {
+                            if !button.isEnabled {
+                                // The system disabled style can erase the label in dark mode.
+                                // Draw it outside that style while retaining the disabled button.
+                                buttonLabel(button)
+                                    .foregroundStyle(.primary)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
 
                         if let summary = Self.disabledSummary(for: viewState) {
                             Text(summary)
@@ -792,6 +791,19 @@ struct MergeWhenReadyBottomBarView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(.bar)
+    }
+
+    private func buttonLabel(_ button: MergeWhenReadyController.ButtonState) -> some View {
+        HStack(spacing: 8) {
+            if button.isSubmitting {
+                ProgressView().controlSize(.small).tint(.primary)
+            } else {
+                Image(systemName: "arrow.triangle.merge")
+            }
+            Text(button.title)
+        }
+        .font(.body.weight(.semibold))
+        .frame(maxWidth: .infinity)
     }
 }
 
