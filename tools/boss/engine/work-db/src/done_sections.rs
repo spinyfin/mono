@@ -179,6 +179,18 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
     let status_raw: String = row.get(3)?;
     let kind = parse_text_column::<TaskKind>(2, &kind_raw)?;
     let status = parse_text_column::<TaskStatus>(3, &status_raw)?;
+    let blocked_reason: Option<String> = row.get(8)?;
+    let running_repair_parent_intent = row.get::<_, bool>(16)?
+        && crate::merge_intent_board::is_running_repair(
+            &kind,
+            &status,
+            blocked_reason.as_deref(),
+            &row.get::<_, String>(15)?,
+            row.get::<_, Option<String>>(9)?.is_some()
+                || row
+                    .get::<_, Option<String>>(17)?
+                    .is_some_and(|reason| !reason.is_empty()),
+        );
     Ok(LightRow {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -193,20 +205,11 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
             parked_at: row.get(9)?,
             merging: LightRowMerging {
                 merge_queue_state: row.get(7)?,
-                blocked_reason: row.get(8)?,
+                blocked_reason,
                 pr_url: row.get(10)?,
                 pr_mergeable_state: row.get(11)?,
                 has_active_merge_intent: row.get(12)?,
-                running_repair_parent_intent: row.get::<_, bool>(16)?
-                    && crate::merge_intent_board::is_running_repair(
-                        &kind,
-                        &status,
-                        &row.get::<_, String>(15)?,
-                        row.get::<_, Option<String>>(9)?.is_some()
-                            || row
-                                .get::<_, Option<String>>(17)?
-                                .is_some_and(|reason| !reason.is_empty()),
-                    ),
+                running_repair_parent_intent,
             },
         },
     })

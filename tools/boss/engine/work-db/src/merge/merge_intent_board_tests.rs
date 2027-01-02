@@ -809,3 +809,192 @@ fn warm_board_follows_a_repair_worker_and_the_kill_switch() {
     db.mark_execution_orphaned(&execution, "worker pane died").unwrap();
     assert_state(true, "dead worker", false);
 }
+
+fn mark_waiting_on_dependency(db: &WorkDb, prerequisite_id: &str, revision_id: &str) -> String {
+    let execution = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(revision_id)
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(crate::ExecutionStatus::WaitingDependency)
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO work_item_dependencies(dependent_id, prerequisite_id, relation, created_at)
+         VALUES (?1, ?2, 'blocks', '1')",
+        [revision_id, prerequisite_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency' WHERE id = ?1",
+        [revision_id],
+    )
+    .unwrap();
+    execution.id
+}
+
+#[test]
+fn dependency_waiting_repairs_fold_under_active_parent_intent_across_reads() {
+    for source in ["ci-fix:repair", "pr_review:repair"] {
+        let (db, product, parent_id, revision_id, intent_id) = requested_merge_with_repair(source);
+        let prerequisite = crate::test_support::create_test_chore_manual(&db, product.clone(), "Prerequisite task");
+        let execution_id = mark_waiting_on_dependency(&db, &prerequisite.id, &revision_id);
+
+        assert_folded(&db, &product, &revision_id, true);
+
+        let rev_card = single(&db, &revision_id);
+        assert_eq!(rev_card.status, TaskStatus::Blocked, "{source}: stays blocked");
+        assert_eq!(
+            rev_card.blocked_reason.as_deref(),
+            Some("dependency"),
+            "{source}: preserves dependency reason"
+        );
+        let exec_status: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM work_executions WHERE id = ?1",
+                [&execution_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exec_status, "waiting_dependency", "{source}: stays gated");
+
+        for read in [card(&db, &product, &parent_id), single(&db, &parent_id)] {
+            assert_eq!(
+                read.merge_popover_status.unwrap().running_revision_id.as_deref(),
+                Some(revision_id.as_str()),
+                "{source}: parent keeps link to grouped dependency-waiting repair"
+            );
+        }
+
+        // Warm selective board projection agrees with cold reads.
+        let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+        let mut cached = None;
+        let caches = crate::board_caches::BoardCaches::default();
+        let (tree, _) = db
+            .refresh_board_projection_for_selection(
+                &product,
+                &mut cached,
+                &mut boss_metrics::population_timing::PopulationTrace::disabled(),
+                &caches,
+                1_800_000_000,
+                Some(&selection),
+            )
+            .unwrap();
+        assert!(
+            tree.tasks.iter().all(|task| task.id != revision_id),
+            "{source}: collapsed board omits folded dependency-waiting repair"
+        );
+
+        // Withdrawing the parent intent ungroups the repair across all reads.
+        end_intent(&db, &intent_id);
+        assert_folded(&db, &product, &revision_id, false);
+        assert_merging(&db, &product, &parent_id, false, "intent withdrawn");
+    }
+}
+
+#[test]
+fn parent_repair_link_prefers_runnable_todo_repair_over_dependency_waiting_repair() {
+    let (db, product, parent_id, earlier_todo, _) = requested_merge_with_repair("ci-fix:first");
+    let later_waiting = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&parent_id)
+                .description("Follow-up CI repair")
+                .created_via("ci-fix:second")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    set_revision_status(&db, &earlier_todo, "todo");
+    mark_waiting_on_dependency(&db, &earlier_todo, &later_waiting.id);
+
+    assert_folded(&db, &product, &earlier_todo, true);
+    assert_folded(&db, &product, &later_waiting.id, true);
+    for read in [card(&db, &product, &parent_id), single(&db, &parent_id)] {
+        assert_eq!(
+            read.merge_popover_status.unwrap().running_revision_id.as_deref(),
+            Some(earlier_todo.as_str()),
+            "runnable queued repair stays preferred in FIFO order"
+        );
+    }
+}
+
+#[test]
+fn genuine_halt_and_owner_question_repairs_keep_their_own_card() {
+    // Dispatched-failed and parked dependency-waiting repairs keep their card.
+    {
+        let (db, product, parent_id, revision_id, _) = requested_merge_with_repair("ci-fix:repair");
+        let prerequisite = crate::test_support::create_test_chore_manual(&db, product.clone(), "Prerequisite task");
+        mark_waiting_on_dependency(&db, &prerequisite.id, &revision_id);
+        assert_folded(&db, &product, &revision_id, true);
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET dispatch_failed_reason = 'cube_workspace_lease_failed' WHERE id = ?1",
+                [&revision_id],
+            )
+            .unwrap();
+        assert_halted_repair_is_visible(&db, &product, &parent_id, &revision_id);
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET dispatch_failed_reason = NULL, parked_at = '1' WHERE id = ?1",
+                [&revision_id],
+            )
+            .unwrap();
+        assert_halted_repair_is_visible(&db, &product, &parent_id, &revision_id);
+    }
+
+    // Non-dependency blocked reasons keep their card.
+    for reason in ["worker_failed", "awaiting_operator_answer"] {
+        let (db, product, parent_id, revision_id, _) = requested_merge_with_repair("pr_review:repair");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+                [revision_id.as_str(), reason],
+            )
+            .unwrap();
+        assert_halted_repair_is_visible(&db, &product, &parent_id, &revision_id);
+    }
+
+    // Open owner questions on either dependency-waiting or todo repairs keep their card.
+    for wait_on_dep in [true, false] {
+        let (db, product, parent_id, revision_id, _) = requested_merge_with_repair("ci-fix:repair");
+        let execution_id = if wait_on_dep {
+            let prerequisite = crate::test_support::create_test_chore_manual(&db, product.clone(), "Prerequisite task");
+            mark_waiting_on_dependency(&db, &prerequisite.id, &revision_id)
+        } else {
+            set_revision_status(&db, &revision_id, "todo");
+            db.create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&revision_id)
+                    .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                    .status(crate::ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap()
+            .id
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO operator_questions(id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+                 VALUES (?1, ?2, ?3, 'prop', ?4, 'open', '50')",
+                rusqlite::params![
+                    format!("oq-repair-{wait_on_dep}"),
+                    &revision_id,
+                    &execution_id,
+                    r#"{"text":"Proceed?","answer_type":{"kind":"yes_no"},"explanation":"needs owner input"}"#
+                ],
+            )
+            .unwrap();
+        assert_halted_repair_is_visible(&db, &product, &parent_id, &revision_id);
+    }
+}

@@ -21,21 +21,42 @@ pub(crate) fn holds_lane(status: &TaskStatus, active: bool) -> bool {
     active && !status.is_terminal()
 }
 
-/// `halted` is a parked repair or one whose dispatch failed. Both are stored as
-/// `todo` but nothing is running, so they keep their own card and its banner.
-/// A revision that is parked or whose dispatch failed: nothing is running it,
-/// whatever its status says.
+/// `halted` is a parked repair or one whose dispatch failed. Nothing is running
+/// it, whatever its status says, so it keeps its own card and its banner.
 pub(crate) fn is_halted(task: &Task) -> bool {
     task.dispatch_failed_reason.is_some() || task.is_parked()
 }
 
-pub(crate) fn is_running_repair(kind: &TaskKind, status: &TaskStatus, source: &str, halted: bool) -> bool {
+/// A revision parked strictly on an unresolved dependency gate. Unlike failed,
+/// parked, or owner-blocked revisions, it is queued behind a prerequisite and
+/// stays folded under an active parent merge request without becoming runnable.
+pub(crate) fn is_waiting_on_dependency(status: &TaskStatus, blocked_reason: Option<&str>) -> bool {
+    *status == TaskStatus::Blocked && blocked_reason == Some("dependency")
+}
+
+pub(crate) fn is_running_repair(
+    kind: &TaskKind,
+    status: &TaskStatus,
+    blocked_reason: Option<&str>,
+    source: &str,
+    halted: bool,
+) -> bool {
     !halted
         && *kind == TaskKind::Revision
-        && matches!(status, TaskStatus::Todo | TaskStatus::Active)
+        && (matches!(status, TaskStatus::Todo | TaskStatus::Active) || is_waiting_on_dependency(status, blocked_reason))
         && (source.starts_with(boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX)
             || source.starts_with(boss_protocol::CREATED_VIA_CI_FIX_PREFIX)
             || super::merge_intent::is_automatic_pr_review_revision_source(source))
+}
+
+fn is_grouped_repair(task: &Task) -> bool {
+    is_running_repair(
+        &task.kind,
+        &task.status,
+        task.blocked_reason.as_deref(),
+        &task.created_via,
+        is_halted(task) || task.operator_question.is_some(),
+    )
 }
 
 /// Whether a repair under a standing request is drawn on the original card
@@ -99,9 +120,7 @@ fn lane_holders<'a>(tasks: &'a [Task], chores: &'a [Task]) -> HashSet<&'a str> {
 pub(crate) fn fold_repairs(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
     let parents: HashSet<String> = lane_holders(tasks, chores).into_iter().map(str::to_owned).collect();
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        if is_running_repair(&task.kind, &task.status, &task.created_via, is_halted(task))
-            && task.parent_task_id.as_ref().is_some_and(|id| parents.contains(id))
-        {
+        if is_grouped_repair(task) && task.parent_task_id.as_ref().is_some_and(|id| parents.contains(id)) {
             task.board_folded_revision = folds_repair(conn, &task.id).unwrap_or_else(|err| {
                 tracing::warn!(?err, task_id = %task.id, "repair card placement lookup failed; folding");
                 true
@@ -117,14 +136,16 @@ pub(crate) fn running_repairs(tasks: &[Task], chores: &[Task]) -> HashMap<String
     let mut repairs: Vec<&Task> = tasks
         .iter()
         .chain(chores.iter())
-        .filter(|task| is_running_repair(&task.kind, &task.status, &task.created_via, is_halted(task)))
+        .filter(|task| is_grouped_repair(task))
         .collect();
     // Prefer a repair with its own card, then an active writer to a queued one,
-    // with stable ordering across board snapshots and single-item reads.
+    // then a runnable todo repair to a dependency-waiting one, with stable
+    // FIFO ordering across board snapshots and single-item reads.
     repairs.sort_by_key(|task| {
         (
             task.board_folded_revision,
             task.status != TaskStatus::Active,
+            task.status == TaskStatus::Blocked,
             task.revision_seq,
             &task.id,
         )
