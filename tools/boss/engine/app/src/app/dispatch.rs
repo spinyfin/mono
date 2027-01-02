@@ -349,6 +349,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         SetCiBudget => |r| on_heap(|| ci_remediation::handle_set_ci_budget(ctx, r)),
         SetCodexSolPercentage => |r| on_heap(|| engine_meta::handle_set_codex_sol_percentage(ctx, r)),
         SetCoordinatorHandoff => |r| on_heap(|| coordinator_handoff::handle_set_coordinator_handoff(ctx, r)),
+        SetDescriptionChecklistItem => |r| on_heap(|| description_checklist::handle(ctx, r)),
         SetDispatchConcurrency => |r| on_heap(|| engine_meta::handle_set_dispatch_concurrency(ctx, r)),
         SetDispatchPaused => |r| on_heap(|| engine_meta::handle_set_dispatch_paused(ctx, r)),
         SetDriverPacingOverride => |r| on_heap(|| engine_meta::handle_set_driver_pacing_override(ctx, r)),

@@ -1,0 +1,8 @@
+[package]
+name = "boss-task-checklist"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+pulldown-cmark = { workspace = true }

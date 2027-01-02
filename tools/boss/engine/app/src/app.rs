@@ -117,6 +117,7 @@ mod cost_runtime;
 mod critical_requests;
 mod decision_notifications;
 mod decisions;
+mod description_checklist;
 #[cfg(test)]
 mod design_doc_socket_tests;
 mod dispatch;

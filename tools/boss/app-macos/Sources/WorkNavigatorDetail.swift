@@ -336,6 +336,9 @@ struct NavigatorFallbackDetail: View {
                 Text("Current ask: \(ask.name)").font(.headline)
                 EngineText(ask.description).textSelection(.enabled).lineLimit(6)
             }
+            ChecklistStatusBar(
+                task: context.root, source: context.root.description, model: context.model,
+                isReadOnly: context.isReadOnly)
             MarkdownDocumentChrome(
                 title: "Original brief",
                 source: context.root.description,
@@ -344,7 +347,8 @@ struct NavigatorFallbackDetail: View {
                 collapsedByDefaultHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(
                     in: context.root.description
                 ),
-                localizesDates: true
+                localizesDates: true,
+                onToggleTask: context.isReadOnly ? nil : context.model.checklistToggle(for: context.root)
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

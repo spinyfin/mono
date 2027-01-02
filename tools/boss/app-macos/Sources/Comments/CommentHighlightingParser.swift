@@ -53,7 +53,7 @@ struct HighlightingMarkdownParser: MarkupParser {
     }
 
     func attributedString(for input: String) throws -> AttributedString {
-        var result = try parsedContent ?? AttributedStringMarkdownParser.markdown(baseURL: baseURL).attributedString(for: input)
+        var result = try parsedContent ?? CommentProjection.parsed(for: input, baseURL: baseURL)
         let plain = String(result.characters)
 
         highlightLog.debug(

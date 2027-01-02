@@ -750,6 +750,15 @@ final class ChatViewModel: ObservableObject {
     /// Envelope id of an in-flight `set_review_drivers`. `nil` when idle.
     var pendingReviewDriversRequestId: String?
 
+    /// Why the engine refused the last checklist tick on a task, shown beside
+    /// that task's checklist.
+    @Published var checklistNoticeByTaskID: [String: String] = [:]
+    /// Checklist ticks sent, by envelope id, so a refusal finds its task.
+    var checklistRequestTaskIDs: [String: String] = [:]
+    /// Open description viewer consumers, by view instance token, so a task
+    /// from another product stays subscribed and refreshes on invalidation.
+    var openDescriptionConsumersByToken: [UUID: (taskID: String, productID: String)] = [:]
+
     /// Per-driver provider quota usage, sourced from
     /// `driver_quota_usage_result`. Starts empty (`neverChecked`), which the
     /// Engine settings pane renders as "not checked yet" — deliberately not

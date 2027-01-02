@@ -838,6 +838,7 @@ pub mod deferred_scope_owner_gate;
 mod deferred_scope_tracking;
 pub mod deferred_scope_triage;
 mod dep_helpers;
+mod description_checklist;
 mod description_guard;
 mod design_postmortem;
 mod dispatch;

@@ -185,6 +185,8 @@ struct WorkCardSnapshot: Equatable {
     let reasoning: String?
     let deferred: Bool
     let humanDriven: Bool
+    /// Set on a person's task whose description holds a checklist.
+    let checklistProgress: MarkdownTaskProgress?
     let shortID: Int?
     let prURL: String?
     let originPrUrl: String?
@@ -528,6 +530,7 @@ struct WorkCardSnapshot: Equatable {
             reasoning: task.reasoning,
             deferred: task.deferred,
             humanDriven: task.humanDriven,
+            checklistProgress: task.humanDriven ? MarkdownTaskItems.progress(of: task.description) : nil,
             shortID: task.shortID,
             prURL: task.prURL,
             originPrUrl: originPrUrl,

@@ -35,6 +35,15 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: FlagDate::new(2026, 12, 31),
     };
+
+    pub const DESCRIPTION_CHECKLIST_TICKING: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "description_checklist_ticking",
+        category: "app",
+        description: "Let a checklist item in a task description be ticked, changing only its `[ ]` to `[x]`. OFF refuses the tick and leaves the description to ordinary edits.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
 }
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[

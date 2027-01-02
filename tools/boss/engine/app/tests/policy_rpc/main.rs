@@ -13,6 +13,7 @@ mod cases {
     mod approval_prompt;
     mod automation_payloads;
     mod blocking_dialog;
+    mod description_checklist;
     mod driver_traffic_split;
     mod experiment_eligibility;
     mod feature_flags;

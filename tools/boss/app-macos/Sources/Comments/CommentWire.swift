@@ -354,16 +354,24 @@ enum CommentProjection {
     /// Bump this whenever the projection algorithm changes so the engine can
     /// re-anchor everything once on a renderer upgrade (design § "Risks":
     /// "projection algorithm version"). Sent as `plain_text_projection_version`.
-    static let version = 1
+    static let version = 2
+
+    /// The parse whose characters are the projection. Checklist markers are
+    /// drawn as boxes, so they are not part of it.
+    @MainActor
+    static func parsed(for source: String, baseURL: URL? = nil) throws -> AttributedString {
+        let parsed = try AttributedStringMarkdownParser(
+            baseURL: baseURL, options: .init(appliesSourcePositionAttributes: true)
+        ).attributedString(for: source)
+        return MarkdownTaskItems.annotate(parsed, source: source)
+    }
 
     /// Flatten `source` to the rendered plain text the user selects on. Falls
     /// back to the raw source if the Textual parse throws (degenerate but never
     /// crashes the viewer).
     @MainActor
     static func plainText(for source: String, baseURL: URL? = nil) -> String {
-        if let attributed = try? AttributedStringMarkdownParser
-            .markdown(baseURL: baseURL)
-            .attributedString(for: source) {
+        if let attributed = try? parsed(for: source, baseURL: baseURL) {
             return String(attributed.characters)
         }
         return source

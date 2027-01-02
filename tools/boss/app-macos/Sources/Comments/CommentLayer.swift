@@ -790,8 +790,7 @@ final class CommentLayer: NSObject, ObservableObject {
             }
         }
         if localizesDates,
-           let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
-               .attributedString(for: source)
+           let parsed = try? CommentProjection.parsed(for: source, baseURL: baseURL)
         {
             return Self.captureAnchor(
                 quoted: quoted, occurrenceIndex: pendingOccurrenceIndex,

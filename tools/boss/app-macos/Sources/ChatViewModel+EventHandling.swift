@@ -246,6 +246,9 @@ extension ChatViewModel {
                 itemIDs: itemIDs,
                 invalidationClass: invalidationClass
             )
+            if !onBoard {
+                refreshOpenDescriptionIfInvalidated(productID: productId, itemIDs: itemIDs)
+            }
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
             if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID, revision: revision, isComplete: isComplete) {
                 return
@@ -354,6 +357,12 @@ extension ChatViewModel {
         case .workItemsCreated(let items):
             handleCreatedWorkItemsBatch(items)
         case .workItemUpdated(let item, let revision):
+            switch item {
+            case .task(let task), .chore(let task):
+                clearChecklistRequests(for: task.id)
+            case .product, .project:
+                break
+            }
             noteBoardRevision(revision, item: item)
             executionLabelsInvalidatedHandler?()
             handleUpdatedWorkItem(item)
@@ -408,6 +417,7 @@ extension ChatViewModel {
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
+            if settleChecklistWorkError(message: message, requestId: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return

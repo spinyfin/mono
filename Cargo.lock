@@ -3435,6 +3435,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-task-checklist"
+version = "0.1.0"
+dependencies = [
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "boss-task-scope"
 version = "0.1.0"
 dependencies = [
@@ -3597,6 +3604,7 @@ dependencies = [
  "boss-review-guide",
  "boss-runbook-format",
  "boss-shell-quote",
+ "boss-task-checklist",
  "boss-task-scope",
  "boss-usage-report",
  "boss-work-db-fixtures",

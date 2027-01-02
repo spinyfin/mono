@@ -913,6 +913,10 @@ struct WorkItemBriefEditor: View {
     var isLoadingPreview: Bool = false
     /// Reports whether the editor (rather than the preview) is showing.
     var onEditorVisibilityChange: (Bool) -> Void = { _ in }
+    /// Ticks a checklist item of the stored description from the preview.
+    /// Not offered while there is an unsaved draft: the preview then shows text
+    /// the engine does not hold.
+    var onToggleTask: MarkdownTaskToggleHandler? = nil
     var onEdit: () -> Void
     var onCancel: () -> Void
     var onSave: () -> Void
@@ -1006,7 +1010,8 @@ struct WorkItemBriefEditor: View {
                     collapsedByDefaultHeadings: preparedDocument?.key.collapsedHeadings ?? collapsedHeadings,
                     compact: true,
                     preparedDocument: preparedDocument,
-                    localizesDates: true
+                    localizesDates: true,
+                    onToggleTask: !isEditing && draft == source ? onToggleTask : nil
                 )
                 .id(documentID)
                 .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
