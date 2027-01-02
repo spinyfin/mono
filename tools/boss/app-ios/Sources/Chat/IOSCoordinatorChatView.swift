@@ -1,3 +1,4 @@
+import BossChatPresentation
 import BossClientKit
 import BossClientProtocol
 import SwiftUI
@@ -6,6 +7,11 @@ import SwiftUI
 struct IOSCoordinatorChatView: View {
     let chat: CoordinatorChatViewModel
     let products: [Boss_Client_V1_ProductSummary]
+    var board: WorkBoardViewModel?
+    var onAskCoordinator: (String) -> Void = { _ in }
+    @State private var taskReference: String?
+    @State private var linkedCard: Boss_Client_V1_NavigatorCard?
+    @State private var linkMessage: String?
     @State private var preview: ChatImagePreview?
     @State private var showsBackgroundAgents = false
     @Environment(\.simulatorCaptureFlags) private var captureFlags
@@ -50,15 +56,65 @@ struct IOSCoordinatorChatView: View {
             Divider()
             ChatComposerView(chat: chat)
         }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let id = CoordinatorChatLinks.workItemID(from: url), id.contains("/T") else {
+                return .systemAction
+            }
+            taskReference = id
+            return .handled
+        })
+        .sheet(item: $linkedCard) { card in
+            if let board {
+                WorkItemDetailSheet(card: card, board: board, onAskCoordinator: { prompt in
+                    linkedCard = nil
+                    onAskCoordinator(prompt)
+                })
+            }
+        }
+        .alert("Can't open item", isPresented: Binding(
+            get: { linkMessage != nil }, set: { if !$0 { linkMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { linkMessage = nil }
+        } message: {
+            Text(linkMessage ?? "")
+        }
+        .task(id: taskReference) {
+            guard let taskReference else { return }
+            await openTask(taskReference)
+            if self.taskReference == taskReference { self.taskReference = nil }
+        }
         .chatImagePreview($preview)
         .sheet(isPresented: $showsBackgroundAgents) {
             ChatBackgroundAgentsSheet(items: chat.store.projection.items, state: chat.store.projection.state)
         }
         .task {
             chat.activate()
+            if let id = captureFlags.chatTaskReference {
+                try? await Task.sleep(for: .seconds(1))
+                taskReference = id
+            }
             if captureFlags.presentBackgroundAgentsSheet {
                 showsBackgroundAgents = true
             }
+        }
+    }
+
+    private func openTask(_ id: String) async {
+        guard let slug = id.split(separator: "/").first,
+              let product = products.first(where: { !$0.slug.isEmpty && $0.slug == slug }) else {
+            linkMessage = "Unknown product."
+            return
+        }
+        do {
+            let cards = try await board?.chatNavigatorCards(productID: product.productID) ?? []
+            try Task.checkCancellation()
+            switch ChatTaskDestination.resolve(id, products: products, cards: cards) {
+            case .card(let card): linkedCard = card
+            case .unavailable: linkMessage = "This item isn't available on the phone yet."
+            case .unknownProduct: linkMessage = "Unknown product."
+            }
+        } catch {
+            if !Task.isCancelled { linkMessage = "Couldn't load this item. Please try again." }
         }
     }
 }

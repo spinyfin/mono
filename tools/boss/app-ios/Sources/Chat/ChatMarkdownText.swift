@@ -1,3 +1,4 @@
+import BossChatPresentation
 import BossQuestionExplanation
 import BossTableLayout
 import Foundation
@@ -17,10 +18,13 @@ struct ChatMarkdownText: View, Equatable {
     /// Question text keeps a single newline as a line break rather than
     /// Markdown's joining space.
     var preservesLineBreaks: Bool = false
+    var linksTasks: Bool = false
 
     var body: some View {
         StructuredText(
-            Self.displayedMarkdown(text, replaceUnservedImages: replaceUnservedImages),
+            Self.displayedMarkdown(
+                linksTasks ? CoordinatorChatLinks.linkify(text, qualifiedTasksOnly: true) : text,
+                replaceUnservedImages: replaceUnservedImages),
             parser: PhoneMarkdownParser(
                 plainTextUnopenableLinks: plainTextUnopenableLinks,
                 preservesLineBreaks: preservesLineBreaks)

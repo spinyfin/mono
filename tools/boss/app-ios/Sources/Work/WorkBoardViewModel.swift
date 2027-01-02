@@ -203,6 +203,17 @@ final class WorkBoardViewModel {
         tearDownStore()
     }
 
+    func chatNavigatorCards(productID: String) async throws -> [Boss_Client_V1_NavigatorCard] {
+        let cards = try await transport.chatNavigatorCards(
+            productID: productID,
+            sections: BoardNavigatorSections.workTabs
+        )
+        // The detail sheet hides owner questions until the board knows the
+        // engine capability, and chat can open a task before any work tab.
+        await refreshCapabilities()
+        return cards
+    }
+
     /// Loads full read-only details for a work item from `BoardService.GetWorkItem`.
     func loadWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
         try await transport.getWorkItem(workItemID: workItemID)
@@ -406,8 +417,10 @@ final class WorkBoardViewModel {
     }
 
     private func subscribe(to productID: String) {
-        let sections: [Boss_Client_V1_NavigatorSection] = [.working, .ready, .needsAttention]
-        let next = transport.navigator(productID: productID, sections: sections)
+        let next = transport.navigator(
+            productID: productID,
+            sections: BoardNavigatorSections.workTabs
+        )
         store = next
         run(next)
     }

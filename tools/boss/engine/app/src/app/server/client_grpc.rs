@@ -989,6 +989,7 @@ async fn snapshot(state: &Arc<ServerState>) -> EngineStatus {
             .map(|product| ProductSummary {
                 product_id: product.id,
                 name: product.name,
+                slug: product.slug,
             })
             .collect(),
         Ok(Err(error)) => {

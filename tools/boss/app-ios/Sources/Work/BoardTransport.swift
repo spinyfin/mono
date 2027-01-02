@@ -113,9 +113,18 @@ struct WorkItemDocumentAssembly {
     }
 }
 
+/// Navigator sections the phone requests for its work lists and chat task lookup.
+enum BoardNavigatorSections {
+    static let workTabs: [Boss_Client_V1_NavigatorSection] = [.working, .ready, .needsAttention]
+}
+
 /// The read-only board calls the In Progress and Ready to Merge tabs make.
 /// A protocol so tests and Simulator fixtures can stand in for a paired engine.
 protocol BoardTransport: Sendable {
+    func chatNavigatorCards(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection]
+    ) async throws -> [Boss_Client_V1_NavigatorCard]
     @MainActor func navigator(
         productID: String,
         sections: [Boss_Client_V1_NavigatorSection]
@@ -142,6 +151,14 @@ protocol BoardTransport: Sendable {
 }
 
 extension BoardTransport {
+    func chatNavigatorCards(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection]
+    ) async throws -> [Boss_Client_V1_NavigatorCard] {
+        let _ = (productID, sections)
+        throw RPCError(code: .unimplemented, message: "Navigator lookup is unavailable")
+    }
+
     func hasCapability(_ name: String) async -> Bool {
         let _ = name
         return false
@@ -201,6 +218,26 @@ struct LiveBoardTransport: BoardTransport {
         sections: [Boss_Client_V1_NavigatorSection]
     ) -> NavigatorStreamStore {
         NavigatorStreamStore(productID: productID, sections: sections, channel: channel)
+    }
+
+    func chatNavigatorCards(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection]
+    ) async throws -> [Boss_Client_V1_NavigatorCard] {
+        var request = Boss_Client_V1_WatchNavigatorRequest()
+        request.productID = productID
+        request.sections = sections
+        var options = CallOptions.defaults
+        options.timeout = .seconds(10)
+        return try await channel.call(retry: .interactive) { [request, options] client in
+            try await Boss_Client_V1_BoardService.Client(wrapping: client)
+                .watchNavigator(request, options: options) { response in
+                    for try await frame in response.messages {
+                        if case .snapshot(let snapshot) = frame.body { return snapshot.cards }
+                    }
+                    throw RPCError(code: .unavailable, message: "Navigator snapshot unavailable")
+                }
+        }
     }
 
     func getWorkItem(workItemID: String) async throws -> Boss_Client_V1_WorkItem {
