@@ -2090,3 +2090,27 @@ fn brief_not_delivered_is_distinct_from_a_generic_exit() {
     assert!(is_brief_not_delivered(Some(64), None, None));
     assert!(!is_brief_not_delivered(Some(1), None, None));
 }
+
+#[test]
+fn spoke_spawn_auto_compact_window_reaches_launch_options() {
+    let design = Spawn {
+        auto_compact_window: Some("400k".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        launch_options_from_spawn(&design).auto_compact_window,
+        boss_engine_driver::CLAUDE_DESIGN_WORKER_AUTO_COMPACT_WINDOW
+    );
+    let implementation = Spawn {
+        auto_compact_window: Some("200k".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        launch_options_from_spawn(&implementation).auto_compact_window,
+        boss_engine_driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW
+    );
+    assert_eq!(
+        launch_options_from_spawn(&Spawn::default()).auto_compact_window,
+        boss_engine_driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW
+    );
+}

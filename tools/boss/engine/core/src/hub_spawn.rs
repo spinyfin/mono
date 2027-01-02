@@ -287,6 +287,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         pr_url_output,
         permission_mode: settings_input.worker_kind.forced_permission_mode().map(str::to_owned),
         agent_rules: Some(remote_rules),
+        auto_compact_window: Some(launch_options.auto_compact_window.to_owned()),
         ..Default::default()
     };
     require_launch_inputs(&mut spawn);
@@ -441,7 +442,10 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
-    let remote_launch_options = crate::driver::LaunchOptions::default();
+    let remote_launch_options = crate::driver::LaunchOptions {
+        auto_compact_window: crate::driver::claude_auto_compact_window_for(&execution.kind),
+        ..crate::driver::LaunchOptions::default()
+    };
     let settings_json =
         render_remote_settings_json_with_options(&settings_input, driver.as_ref(), &remote_launch_options);
 
@@ -1022,6 +1026,10 @@ mod tests {
         assert_eq!(spawn.lease_id, "lease-1");
         assert_eq!(spawn.workspace_id, "ws-1");
         assert_eq!(spawn.driver_id, "claude");
+        assert_eq!(
+            spawn.auto_compact_window.as_deref(),
+            Some(crate::driver::CLAUDE_WORKER_AUTO_COMPACT_WINDOW)
+        );
         assert_eq!(spawn.effort.as_deref(), Some("medium"));
         assert_eq!(spawn.structured_output_kind.as_deref(), Some("followups"));
         assert!(spawn.pr_url_output);

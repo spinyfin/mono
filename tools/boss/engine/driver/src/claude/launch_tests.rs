@@ -64,6 +64,39 @@ fn spawn_invocation_disallows_ask_user_question() {
 }
 
 #[test]
+fn spawn_invocation_uses_launch_options_auto_compact_window() {
+    let design = LaunchOptions {
+        auto_compact_window: crate::CLAUDE_DESIGN_WORKER_AUTO_COMPACT_WINDOW,
+        ..LaunchOptions::default()
+    };
+    let cmd = ClaudeDriver
+        .spawn_invocation_with_options(spawn_request("sonnet"), &design)
+        .command;
+    assert!(
+        cmd.contains("--autocompact 400k"),
+        "design launch options must pass --autocompact 400k; got: {cmd}"
+    );
+    assert!(!cmd.contains("--autocompact 200k"), "got: {cmd}");
+
+    for options in [
+        LaunchOptions::default(),
+        LaunchOptions {
+            auto_compact_window: crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW,
+            ..LaunchOptions::default()
+        },
+    ] {
+        let cmd = ClaudeDriver
+            .spawn_invocation_with_options(spawn_request("sonnet"), &options)
+            .command;
+        assert!(
+            cmd.contains("--autocompact 200k"),
+            "non-design launch options must pass --autocompact 200k; got: {cmd}"
+        );
+        assert!(!cmd.contains("--autocompact 400k"), "got: {cmd}");
+    }
+}
+
+#[test]
 fn spawn_invocation_always_passes_autocompact_with_no_flag() {
     let plan = ClaudeDriver.spawn_invocation(spawn_request("sonnet"));
     assert!(
