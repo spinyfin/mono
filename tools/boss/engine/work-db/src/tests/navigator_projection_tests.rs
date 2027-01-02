@@ -800,8 +800,8 @@ fn typed_question_attentions_reach_the_owning_family_until_actioned_or_dismissed
                 .build(),
         )
         .unwrap();
-    // Attention groups are in the full-snapshot invalidation class.
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    // Attention groups journal the card they are associated with.
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     let asked = row(&model, &root);
     assert_eq!(asked.section, NavigatorSection::NeedsAttention);
     assert_eq!(
@@ -819,7 +819,7 @@ fn typed_question_attentions_reach_the_owning_family_until_actioned_or_dismissed
     // Saving an answer is not actioning the group: it stays the person's turn.
     db.answer_attention(&attention.id, Some("yes".to_owned()), false, false)
         .unwrap();
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     assert_eq!(
         actions(&model, &root),
         [(NavigatorHumanAction::Question, revision.clone())]
@@ -827,7 +827,7 @@ fn typed_question_attentions_reach_the_owning_family_until_actioned_or_dismissed
     assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention);
 
     db.dismiss_attention(&group.id, None).unwrap();
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     assert!(actions(&model, &root).is_empty(), "a dismissed group is history");
     assert_eq!(row(&model, &root).section, NavigatorSection::Backlog);
 }
@@ -855,7 +855,7 @@ fn typed_followup_attentions_reach_the_owning_family_until_actioned_or_dismissed
                 .build(),
         )
         .unwrap();
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     let asked = row(&model, &root);
     assert_eq!(asked.section, NavigatorSection::NeedsAttention);
     assert_eq!(
@@ -880,7 +880,7 @@ fn typed_followup_attentions_reach_the_owning_family_until_actioned_or_dismissed
     assert_eq!(attention_ids, [group.id.as_str()]);
 
     db.dismiss_attention(&group.id, None).unwrap();
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     assert!(actions(&model, &root).is_empty(), "a dismissed follow-up is history");
     assert_eq!(row(&model, &root).section, NavigatorSection::Backlog);
 }
@@ -1160,7 +1160,7 @@ fn project_worker_question_reaches_task_but_design_question_does_not() {
     )
     .unwrap()
     .expect("live worker failure");
-    assert_eq!(step(&db, &product, &mut model), Refresh::Snapshot("broad_input"));
+    assert!(matches!(step(&db, &product, &mut model), Refresh::Incremental(_)));
     assert_eq!(row(&model, &task.id).section, NavigatorSection::NeedsAttention);
     assert_eq!(
         actions(&model, &task.id),

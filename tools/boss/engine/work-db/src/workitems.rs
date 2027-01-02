@@ -184,6 +184,19 @@ pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
     Ok(())
 }
 
+/// A product's projects in the order the board lists them.
+pub(crate) fn read_board_projects(conn: &Connection, product_id: &str) -> Result<Vec<Project>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
+                design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
+         FROM projects
+         WHERE product_id = ?1
+         ORDER BY created_at ASC, name COLLATE NOCASE ASC",
+    )?;
+    let rows = stmt.query_map([product_id], map_project)?;
+    collect_rows(rows)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn create_attention_item(&self, input: CreateAttentionItemInput) -> Result<WorkAttentionItem> {
@@ -1268,17 +1281,7 @@ impl WorkDb {
 
         trace.enter_stage(segment::DB_PROJECTS);
         let t = Instant::now();
-        let projects = {
-            let mut stmt = conn.prepare(
-                "SELECT id, product_id, name, slug, description, goal, status, priority, created_at, updated_at, last_status_actor,
-                        design_doc_repo_remote_url, design_doc_branch, design_doc_path, short_id, status_basis, parked_at, parked_by, parked_reason, parked_via
-                 FROM projects
-                 WHERE product_id = ?1
-                 ORDER BY created_at ASC, name COLLATE NOCASE ASC",
-            )?;
-            let rows = stmt.query_map([product_id], map_project)?;
-            collect_rows(rows)?
-        };
+        let projects = read_board_projects(conn, product_id)?;
         trace.record_query(segment::DB_PROJECTS, elapsed_ms(t), projects.len());
 
         let (tasks, mut chores, done_sections, selective_index) = if let Some(selection) = done_sections_selection {

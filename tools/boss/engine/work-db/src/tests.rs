@@ -766,8 +766,11 @@ mod design_doc_contention_tests;
 
 mod board_projection_scale;
 mod board_projection_tests;
+mod board_refresh_scale;
+mod board_refresh_scope_tests;
 mod navigator_projection_tests;
 mod reconcile_scale_read_budget;
+mod wait_scale_payload;
 
 mod task_status_audit_tests;
 

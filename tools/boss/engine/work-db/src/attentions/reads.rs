@@ -72,9 +72,13 @@ impl WorkDb {
 /// Other kinds retain direct associations for the tracker-sync banner.
 pub fn list_items(conn: &Connection, work_item_id: &str) -> Result<Vec<WorkAttentionItem>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT_ATTENTION_ITEM} WHERE work_item_id = ?1 OR (
-             kind = 'deferred_scope_candidate_notice' AND status = 'open' AND work_item_id IN (
-                 SELECT id FROM tasks WHERE product_id = ?1 AND deleted_at IS NULL
+        "{SELECT_ATTENTION_ITEM} WHERE id IN (
+             SELECT id FROM work_attention_items WHERE work_item_id = ?1
+             UNION ALL
+             SELECT notice.id FROM work_attention_items notice
+             WHERE notice.kind = 'deferred_scope_candidate_notice' AND notice.status = 'open' AND EXISTS (
+                 SELECT 1 FROM tasks t
+                 WHERE t.id = notice.work_item_id AND t.product_id = ?1 AND t.deleted_at IS NULL
              )
          )
          ORDER BY created_at ASC, id ASC"

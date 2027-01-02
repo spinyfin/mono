@@ -803,6 +803,7 @@ mod blocked_handling;
 mod blocked_workspace;
 mod blocking;
 pub mod board_caches;
+mod board_journal_scope;
 mod board_notifications;
 mod board_patch;
 pub mod board_projection;

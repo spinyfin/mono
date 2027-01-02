@@ -1486,3 +1486,26 @@ async fn opencode_text_progress_batching_switch_reaches_an_existing_session() {
     let _ = session.normalize_progress_events(&chunk()).unwrap();
     assert!(session.normalize_progress_events(&chunk()).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn scoped_board_refresh_flag_set_and_unset_reach_storage() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let flag = boss_work_db::flags::SCOPED_BOARD_REFRESH.name;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+    set(&state, &sink, "board-refresh-off", flag, false, Some("bossctl")).await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "board-refresh-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "board-refresh-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+}

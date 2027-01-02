@@ -152,7 +152,8 @@ fn work_tree_read_budget_refresh() {
                 assert_eq!(tree.tasks.len() + tree.chores.len(), BOARD_CARDS);
             }
             if pass > 0 {
-                assert_eq!(refresh, crate::board_projection::Refresh::Incremental(80));
+                // All 80 waits are worked out again; none changed, so no card is read.
+                assert_eq!(refresh, crate::board_projection::Refresh::Incremental(0));
             }
             let actual = serde_json::to_value(&tree).unwrap();
             if let Some(expected) = &expected {
@@ -219,7 +220,7 @@ fn work_tree_read_budget_wait_statements_do_not_grow() {
             )
             .unwrap()
         });
-        assert_eq!(refresh, crate::board_projection::Refresh::Incremental(waiting));
+        assert_eq!(refresh, crate::board_projection::Refresh::Incremental(0));
         println!(
             "incremental waiting={waiting} statements={} pages={}",
             reads.statements, reads.pages

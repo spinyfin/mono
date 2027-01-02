@@ -314,7 +314,7 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
     let mut model = None;
     check(&db, &product, &mut model, 100);
     db.connect().unwrap().execute("INSERT INTO work_item_dependencies(dependent_id, prerequisite_id, relation, created_at) VALUES (?1,?2,'blocks','1')", params![dependent, prerequisite]).unwrap();
-    assert_eq!(check(&db, &product, &mut model, 100), Refresh::Snapshot("broad_input"));
+    assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
     assert_eq!(
         model.as_ref().unwrap().tree().task_runtimes[0]
             .dispatch_wait_reason
@@ -377,7 +377,7 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
             [&dependent],
         )
         .unwrap();
-    assert_eq!(check(&db, &product, &mut model, 100), Refresh::Snapshot("broad_input"));
+    assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn board_projection_review_evidence_and_metadata_sequences_match_complete_projec
     db.connect().unwrap().execute("INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at) VALUES ('projection-batch',?1,'base','{}','1','pre_merge',7,'https://github.com/spinyfin/mono/pull/7','collecting','head','1')", [&root]).unwrap();
     db.connect().unwrap().execute("INSERT INTO pr_review_batch_members(id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id) VALUES ('projection-member','projection-batch',1,'1','medium','claude','synthetic','supervisor','pending','1',?1)", [&execution.id]).unwrap();
     // Batch creation changes wait classification throughout its cycle family.
-    assert_eq!(check(&db, &product, &mut model, 100), Refresh::Snapshot("broad_input"));
+    assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
     assert_eq!(
         model
             .as_ref()
@@ -463,9 +463,9 @@ fn board_projection_review_evidence_and_metadata_sequences_match_complete_projec
         .execute("DELETE FROM pr_review_verdicts WHERE id = 'verdict'", [])
         .unwrap();
     check(&db, &product, &mut model, 100);
-    // Non-card state is recovered too, including product alert membership.
+    // Non-card state is replaced too, including product alert membership.
     db.connect().unwrap().execute("INSERT INTO work_attention_items(id,work_item_id,kind,status,title,body_markdown,created_at) VALUES ('alert',?1,'test','open','alert','body','1')", [&product]).unwrap();
-    assert_eq!(check(&db, &product, &mut model, 100), Refresh::Snapshot("broad_input"));
+    assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
     assert_eq!(model.as_ref().unwrap().tree().attention_items.len(), 1);
     db.connect()
         .unwrap()
