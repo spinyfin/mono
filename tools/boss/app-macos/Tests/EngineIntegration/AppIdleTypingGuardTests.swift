@@ -57,7 +57,7 @@ final class AppIdleTypingGuardTests: XCTestCase {
     /// per processor: the contention that failed it before.
     private func measure(
         _ scenario: BossIdleScenario, contended: Bool,
-        extraKeyWork: (@MainActor (Int) -> Void)? = nil
+        extraKeyWork: (@MainActor @Sendable (Int) -> Void)? = nil
     ) async throws -> AppIdleTypingSample {
         let hogs = CPUHogs(count: contended ? ProcessInfo.processInfo.activeProcessorCount : 0)
         defer { hogs.stop() }
