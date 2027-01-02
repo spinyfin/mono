@@ -944,7 +944,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                     }
                 }
 
-last_run_at
+                last_run_at
             };
 
             // Wait for the periodic full-sweep interval, an activation
