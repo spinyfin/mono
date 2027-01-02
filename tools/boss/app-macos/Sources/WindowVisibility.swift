@@ -3,8 +3,7 @@ import Combine
 import SwiftUI
 
 /// Whether a window's SwiftUI content should keep drawing: not closed, hidden,
-/// minimised, or entirely covered. Capture and hosted tests that set
-/// `alphaValue` to 0 keep drawing even when AppKit reports them covered.
+/// minimised, or entirely covered.
 enum WindowVisibility {
     /// Hosted tests that cannot hide the real app or cover the window set these
     /// and post a visibility notification so probes re-evaluate.
@@ -24,7 +23,7 @@ enum WindowVisibility {
         return !appHidden
             && window.isVisible
             && !window.isMiniaturized
-            && (occlusionVisible || window.alphaValue == 0)
+            && occlusionVisible
     }
 
     /// Ask every probe on `window` to re-read visibility after a test override.
@@ -146,7 +145,6 @@ final class WindowScopedModel: ObservableObject {
     let model: ChatViewModel
     private var subscriptions: [AnyCancellable] = []
     private var isVisible = true
-    private var pending = false
 
     init(model: ChatViewModel) {
         self.model = model
@@ -176,7 +174,6 @@ final class WindowScopedModel: ObservableObject {
     func setWindowVisible(_ visible: Bool) {
         guard visible != isVisible else { return }
         isVisible = visible
-        if visible { pending = false }
         // Publish on hide so TimelineViews unmount, and on show so catch-up
         // handlers run even when no model value changed while covered.
         objectWillChange.send()
@@ -185,8 +182,6 @@ final class WindowScopedModel: ObservableObject {
     private func sourceChanged() {
         if isVisible {
             objectWillChange.send()
-        } else {
-            pending = true
         }
     }
 }

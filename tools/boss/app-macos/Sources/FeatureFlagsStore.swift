@@ -19,7 +19,6 @@ final class FeatureFlagsStore: ObservableObject {
     var now: Date { nowStorage }
     private var subscriptions: Set<AnyCancellable> = []
     private var isVisible: Bool
-    private var pending = false
     private var clockTimer: Timer?
     private var dayChangeToken: NSObjectProtocol?
     private let clockEnabled: Bool
@@ -66,8 +65,6 @@ final class FeatureFlagsStore: ObservableObject {
     private func flagStateChanged() {
         if isVisible {
             objectWillChange.send()
-        } else {
-            pending = true
         }
     }
 
@@ -79,7 +76,6 @@ final class FeatureFlagsStore: ObservableObject {
                 nowStorage = Date()
                 startClock()
             }
-            pending = false
             objectWillChange.send()
         } else {
             stopClock()

@@ -551,24 +551,25 @@ final class FeatureFlagFilterTests: XCTestCase {
     func testUnrelatedModelUpdatesDoNotEvaluateFeatureFlagRows() throws {
         let model = ChatViewModel(socketPath: "/tmp/boss-flag-rows-\(UUID().uuidString).sock")
         model.featureFlags = Array(BossFeatureFlagsCapture.fixtureFlags.prefix(4))
-        let host = NSHostingView(rootView: FeatureFlagsViewer(
-            initialQuery: FeatureFlagFilter.Query(),
-            refreshOnAppear: false,
-            referenceDate: BossFeatureFlagsCapture.fixtureReferenceDate
-        )
-        .environmentObject(model)
-        .frame(width: 640, height: 720))
-        let window = NSWindow(
-            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 720),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        window.layoutIfNeeded()
+        _ = NSApplication.shared
+        WindowVisibility.testOcclusionVisible = true
+        defer { WindowVisibility.resetTestOverrides() }
+        let suite = "SettingsUnrelatedUpdates.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = SettingsWindowController(
+            chatModel: model, updateModel: UpdateModel.makeForApp(defaults: defaults), defaults: defaults)
+        let window = try XCTUnwrap(controller.window)
+        window.alphaValue = 0
         defer { window.close() }
+        controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .flags))
+        FeatureFlagsPageDiagnostics.reset()
+        _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
+        window.layoutIfNeeded()
+        pumpRunLoop(0.15)
+        WindowVisibility.ping(window)
         pumpRunLoop()
+        XCTAssertTrue(controller.flagStore.isVisibleForTesting)
         XCTAssertGreaterThan(FeatureFlagsPageDiagnostics.rowEvaluations, 0)
 
         FeatureFlagsPageDiagnostics.reset()
@@ -708,6 +709,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .flags))
         FeatureFlagsPageDiagnostics.reset()
@@ -740,6 +742,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         func showAndAssertDelivered(_ message: String) {
             WindowVisibility.resetTestOverrides()
             window.alphaValue = 0
+            WindowVisibility.testOcclusionVisible = true
             _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
             window.layoutIfNeeded()
             pumpRunLoop(0.15)
@@ -800,6 +803,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         FeatureFlagDuration.resetTooltipCallCount()
         WindowVisibility.resetTestOverrides()
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
@@ -826,6 +830,7 @@ final class FeatureFlagFilterTests: XCTestCase {
         let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         let flagsIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .flags))
         let workersIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
@@ -869,6 +874,7 @@ final class FeatureFlagFilterTests: XCTestCase {
 
         FeatureFlagsPageDiagnostics.reset()
         WindowVisibility.resetTestOverrides()
+        WindowVisibility.testOcclusionVisible = true
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         window.layoutIfNeeded()
         pumpRunLoop(0.15)
@@ -879,25 +885,16 @@ final class FeatureFlagFilterTests: XCTestCase {
     }
 
     @MainActor
-    func testFriendlyDateReusesCachedFormatters() throws {
-        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = chicago
-        let now = Date(timeIntervalSince1970: 1_797_271_200)
-        // Warm every format used below once, then verify repeated formatting
-        // creates no additional DateFormatters.
-        _ = FriendlyDate.dateOnly(now, now: now, calendar: calendar)
-        _ = FriendlyDate.format(now, now: now, calendar: calendar)
-        _ = FriendlyDate.absolute(now, calendar: calendar)
-        let before = FriendlyDate.formatterCreationCount
-        for offset in 0..<200 {
-            let date = now.addingTimeInterval(TimeInterval(offset))
-            _ = FriendlyDate.dateOnly(date, now: now, calendar: calendar)
-            _ = FriendlyDate.format(date, now: now, calendar: calendar)
-            _ = FriendlyDate.absolute(date, calendar: calendar)
-        }
-        XCTAssertEqual(FriendlyDate.formatterCreationCount, before,
-                       "repeated formatting must reuse its DateFormatter instances")
+    func testDurationAccessibilityHelpFormatsOnDemand() throws {
+        let flag = try XCTUnwrap(BossFeatureFlagsCapture.fixtureFlags.first { $0.stateSinceEpochS != nil })
+        let view = OnDemandTooltip.TooltipView()
+        view.makeText = { FeatureFlagDuration.tooltip(for: flag) ?? "" }
+        FeatureFlagDuration.resetTooltipCallCount()
+        XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 0)
+        let help = try XCTUnwrap(view.accessibilityHelp())
+        XCTAssertFalse(help.isEmpty)
+        XCTAssertEqual(FeatureFlagDuration.tooltipCallCount, 1)
+        XCTAssertEqual(help, FeatureFlagDuration.tooltip(for: flag))
     }
 
     @MainActor

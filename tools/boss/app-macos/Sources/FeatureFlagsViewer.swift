@@ -574,7 +574,12 @@ private struct FeatureFlagRow: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .background {
-                    OnDemandTooltip {
+                    OnDemandTooltip(label: label) {
+                        FeatureFlagDuration.tooltip(for: flag) ?? ""
+                    }
+                }
+                .accessibilityRepresentation {
+                    OnDemandTooltip(label: label) {
                         FeatureFlagDuration.tooltip(for: flag) ?? ""
                     }
                 }
@@ -582,23 +587,32 @@ private struct FeatureFlagRow: View {
     }
 }
 
-/// Formats a tooltip only when AppKit asks for it (hover), not when the
+/// Formats detail only when AppKit asks for hover or accessibility help, not when the
 /// SwiftUI row body is evaluated.
-private struct OnDemandTooltip: NSViewRepresentable {
+struct OnDemandTooltip: NSViewRepresentable {
+    let label: String
     let makeText: () -> String
 
     func makeNSView(context: Context) -> TooltipView {
         let view = TooltipView()
         view.makeText = makeText
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.staticText)
+        view.setAccessibilityLabel(label)
         return view
     }
 
     func updateNSView(_ view: TooltipView, context: Context) {
         view.makeText = makeText
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.staticText)
+        view.setAccessibilityLabel(label)
     }
 
     final class TooltipView: NSView, NSViewToolTipOwner {
         var makeText: () -> String = { "" }
+        override func accessibilityHelp() -> String? { makeText() }
+
         private var tooltipTag: NSView.ToolTipTag?
 
         override func setFrameSize(_ newSize: NSSize) {

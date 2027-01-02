@@ -6,6 +6,11 @@ import XCTest
 
 @MainActor
 final class SettingsWindowConfiguratorTests: XCTestCase {
+    override func tearDown() {
+        WindowVisibility.resetTestOverrides()
+        super.tearDown()
+    }
+
     func testRealSettingsControllerResizesEveryTabAndRestoresSize() async throws {
         let suite = "SettingsWindowTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -79,10 +84,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
     }
 
     func testShowWindowBringsExistingWindowToFrontAfterCloseOrOrderOut() throws {
-        let app = NSApplication.shared
-        let oldPolicy = app.activationPolicy()
-        _ = app.setActivationPolicy(.regular)
-        defer { _ = app.setActivationPolicy(oldPolicy) }
+        _ = NSApplication.shared
         let suite = "SettingsShowWindowTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -91,6 +93,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
 
         let openSettings = NSSelectorFromString("showWindow:")
@@ -114,7 +117,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         XCTAssertTrue(controller.window === window,
                       "close must keep the cached Settings window object")
         XCTAssertNotNil(window.contentViewController,
-                        "close must keep the tab hosts mounted, which is how Feature Flags kept drawing while the window was gone")
+                        "close must keep the tab hosts mounted")
         XCTAssertTrue(controller.tabs.tabViewItems.first?.viewController === workersHost,
                       "close must not replace Settings tab hosts")
         _ = controller.perform(openSettings, with: nil)
@@ -139,6 +142,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
@@ -165,6 +169,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         WindowVisibility.testAppHidden = false
         WindowVisibility.ping(window)
         WindowVisibility.resetTestOverrides()
+        WindowVisibility.testOcclusionVisible = true
         _ = controller.perform(NSSelectorFromString("showWindow:"), with: nil)
         WindowVisibility.ping(window)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -190,6 +195,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         let controller = SettingsWindowController(chatModel: model, updateModel: updates, defaults: defaults)
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .workers))
         SettingsPaneDiagnostics.reset()
@@ -258,6 +264,7 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
         )
         let window = try XCTUnwrap(controller.window)
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         defer { window.close() }
         controller.tabs.selectedTabViewItemIndex = try XCTUnwrap(SettingsTab.allCases.firstIndex(of: .engine))
         SettingsPaneDiagnostics.reset()
@@ -411,42 +418,12 @@ final class SettingsWindowConfiguratorTests: XCTestCase {
     }
 
     private func axTextField(in window: NSWindow, identifier: String) -> NSTextField? {
-        guard let node = findAXIdentifier(identifier, in: window) else { return nil }
+        guard let node = AccessibilityTestHelpers.findIdentifier(identifier, in: window) else { return nil }
         if let field = node as? NSTextField { return field }
         if let view = node as? NSView {
             return firstView(in: view, as: NSTextField.self)
         }
         return nil
-    }
-
-    private func findAXIdentifier(_ identifier: String, in element: Any) -> NSObject? {
-        guard let node = element as? NSObject else { return nil }
-        if axIdentifier(of: node) == identifier { return node }
-        for child in accessibilityChildren(of: node) {
-            if let match = findAXIdentifier(identifier, in: child) { return match }
-        }
-        return nil
-    }
-
-    private func axIdentifier(of node: NSObject) -> String? {
-        if let view = node as? NSView {
-            let value = view.accessibilityIdentifier()
-            if !value.isEmpty { return value }
-        }
-        let selector = NSSelectorFromString("accessibilityIdentifier")
-        guard node.responds(to: selector) else { return nil }
-        let value = node.perform(selector)?.takeUnretainedValue() as? String
-        if let value, !value.isEmpty { return value }
-        return nil
-    }
-
-    private func accessibilityChildren(of node: NSObject) -> [Any] {
-        if let accessible = node as? any NSAccessibilityProtocol {
-            return accessible.accessibilityChildren() ?? []
-        }
-        let selector = NSSelectorFromString("accessibilityChildren")
-        guard node.responds(to: selector) else { return [] }
-        return node.perform(selector)?.takeUnretainedValue() as? [Any] ?? []
     }
 
     private func accessibilityIdentifiers(in window: NSWindow) -> [String] {
