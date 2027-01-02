@@ -918,17 +918,28 @@ pub(crate) use super::spawn_launch_limits::{check_arg_max_budget, local_arg_max}
 ///
 /// Returns `None` if the directory or shell environment could not be written.
 /// The caller aborts spawn rather than falling back to host tool resolution.
-fn ensure_worker_bin_dir(settings_dir: &Path, workspace_path: &Path, single_registration: bool) -> Option<PathBuf> {
+#[cfg(test)]
+fn ensure_worker_bin_dir(settings_dir: &Path, workspace_path: &Path) -> Option<PathBuf> {
     let engine_path = std::env::current_exe().unwrap_or_default();
-    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, &engine_path, single_registration)
+    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, &engine_path, true)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn ensure_worker_bin_dir_for_engine(
     settings_dir: &Path,
     workspace_path: &Path,
     engine_path: &Path,
 ) -> Option<PathBuf> {
     ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, engine_path, true)
+}
+
+fn ensure_worker_bin_dir_with_options(
+    settings_dir: &Path,
+    workspace_path: &Path,
+    single_registration: bool,
+) -> Option<PathBuf> {
+    let engine_path = std::env::current_exe().unwrap_or_default();
+    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, &engine_path, single_registration)
 }
 
 fn ensure_worker_bin_dir_for_engine_with_options(
@@ -1645,7 +1656,7 @@ impl PaneSpawnRunner {
         let single_registration = self
             .feature_flags
             .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG);
-        let worker_bin_dir = ensure_worker_bin_dir(&settings_dir, workspace_path, single_registration)
+        let worker_bin_dir = ensure_worker_bin_dir_with_options(&settings_dir, workspace_path, single_registration)
             .context("materializing the worker tool environment")?;
         let priority_clause = spawner.throttle_clause(&self.work_db)?;
         let assembled_command = assemble_worker_command(priority_clause, &worker_bin_dir, &spawn_plan);
