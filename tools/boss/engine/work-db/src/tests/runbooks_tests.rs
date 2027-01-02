@@ -17,9 +17,11 @@ fn runbooks_explicit_nonpass_keeps_action_and_proposal() {
         },
     )
     .unwrap();
+    let mut attempt_id = None;
     for running in [false, true] {
         if running {
-            db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            attempt_id = db
+                .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
                 .unwrap();
         }
         for outcome in [CheckOutcome::NotYetPresent, CheckOutcome::FailMalformed] {
@@ -49,8 +51,15 @@ fn runbooks_explicit_nonpass_keeps_action_and_proposal() {
             );
         }
     }
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
-        .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Finished {
+            attempt_id: attempt_id.unwrap(),
+        },
+    )
+    .unwrap();
     let mut check = result(&db, &id, "check", CheckOutcome::NotYetPresent);
     db.record_runbook_check(&run, "check", &check).unwrap();
     assert_eq!(state(&db, &id, "check").state, StepState::Checking);
@@ -70,7 +79,9 @@ fn runbooks_prose_edit_preserves_handback_and_running_can_cancel() {
     let source = checked_step("check");
     let run = db.reconcile_runbook(&id, &source, None).unwrap();
     let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+    let attempt_id = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
     db.reconcile_runbook(&id, &source.replace("Setup", "Updated instructions"), None)
         .unwrap();
@@ -80,6 +91,7 @@ fn runbooks_prose_edit_preserves_handback_and_running_can_cancel() {
         "check",
         &digest,
         &RunbookActionUpdate::Failed {
+            attempt_id: attempt_id.clone(),
             handback_json: handback.into(),
         },
     )
@@ -100,25 +112,205 @@ fn runbooks_prose_edit_preserves_handback_and_running_can_cancel() {
         },
     )
     .unwrap();
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+    let retry_attempt = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Cancelled)
-        .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Cancelled {
+            attempt_id: Some(retry_attempt.clone()),
+        },
+    )
+    .unwrap();
     assert_eq!(state(&db, &id, "check").state, StepState::Ready);
     assert!(
-        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
-            .is_err()
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::Finished {
+                attempt_id: retry_attempt,
+            },
+        )
+        .is_err()
     );
 }
 
 #[test]
-fn runbooks_passing_check_keeps_late_action_outcomes_in_audit() {
-    for update in [
-        RunbookActionUpdate::Finished,
+fn runbooks_action_claim_does_not_shadow_running_contract() {
+    for terminal in ["finished", "failed", "cancelled"] {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
+            .unwrap();
+        db.record_runbook_claim(
+            &run,
+            "check",
+            &StepClaim {
+                actor: "action".into(),
+                at: "100".into(),
+                note: "Action claim".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+                .is_err()
+        );
+        let update = match terminal {
+            "finished" => RunbookActionUpdate::Finished { attempt_id },
+            "failed" => RunbookActionUpdate::Failed {
+                attempt_id,
+                handback_json: "{}".into(),
+            },
+            _ => RunbookActionUpdate::Cancelled {
+                attempt_id: Some(attempt_id),
+            },
+        };
+        db.record_runbook_action(&run, "check", &digest, &update).unwrap();
+        assert_ne!(state(&db, &id, "check").state, StepState::AgentRunning);
+    }
+}
+
+#[test]
+fn runbooks_cancelled_attempt_late_report_cannot_close_retry() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    let first = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
+        .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Cancelled {
+            attempt_id: Some(first.clone()),
+        },
+    )
+    .unwrap();
+    let second = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first, second);
+    for late in [
+        RunbookActionUpdate::Finished {
+            attempt_id: first.clone(),
+        },
         RunbookActionUpdate::Failed {
-            handback_json: r#"{"error":"late failure"}"#.into(),
+            attempt_id: first.clone(),
+            handback_json: "{}".into(),
+        },
+        RunbookActionUpdate::Cancelled {
+            attempt_id: Some(first.clone()),
         },
     ] {
+        assert!(db.record_runbook_action(&run, "check", &digest, &late).is_err());
+    }
+    assert_eq!(state(&db, &id, "check").state, StepState::AgentRunning);
+    assert!(
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .is_err()
+    );
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Finished { attempt_id: second },
+    )
+    .unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Checking);
+}
+
+#[test]
+fn runbooks_running_action_cancels_with_current_digest_after_prose_edit() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = checked_step("check");
+    let run = db.reconcile_runbook(&id, &source, None).unwrap();
+    let started = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    let attempt_id = db
+        .record_runbook_action(&run, "check", &started, &RunbookActionUpdate::Running)
+        .unwrap()
+        .unwrap();
+    db.reconcile_runbook(&id, &source.replace("Setup", "Updated instructions"), None)
+        .unwrap();
+    let current = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    assert_ne!(started, current);
+    db.record_runbook_action(
+        &run,
+        "check",
+        &current,
+        &RunbookActionUpdate::Cancelled {
+            attempt_id: Some(attempt_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Ready);
+}
+
+#[test]
+fn runbooks_cancelling_running_action_preserves_regression_and_failure() {
+    {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
+            .unwrap();
+        db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
+            .unwrap();
+        db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::NotYetPresent))
+            .unwrap();
+        assert_eq!(state(&db, &id, "check").state, StepState::Regressed);
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::Cancelled {
+                attempt_id: Some(attempt_id),
+            },
+        )
+        .unwrap();
+        assert_eq!(state(&db, &id, "check").state, StepState::Regressed);
+    }
+    {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
+            .unwrap();
+        let mut failed = result(&db, &id, "check", CheckOutcome::NotYetPresent);
+        failed.reason = CheckReason::PostAction;
+        db.record_runbook_check(&run, "check", &failed).unwrap();
+        assert_eq!(state(&db, &id, "check").state, StepState::Failed);
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::Cancelled {
+                attempt_id: Some(attempt_id),
+            },
+        )
+        .unwrap();
+        assert_eq!(state(&db, &id, "check").state, StepState::Failed);
+    }
+    {
         let (_dir, db) = open_db();
         let id = task(&db);
         let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
@@ -127,7 +319,68 @@ fn runbooks_passing_check_keeps_late_action_outcomes_in_audit() {
             .unwrap();
         db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
             .unwrap();
+        db.reconcile_runbook(
+            &id,
+            &checked_step("check").replace("query: ready", "query: changed"),
+            None,
+        )
+        .unwrap();
+        db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::NotYetPresent))
+            .unwrap();
+        let regressed = state(&db, &id, "check");
+        assert_eq!(regressed.state, StepState::Regressed);
+        assert!(regressed.satisfied_at.is_some());
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::AwaitingApproval {
+                proposal_json: "{}".into(),
+            },
+        )
+        .unwrap();
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
+            .unwrap();
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::Cancelled {
+                attempt_id: Some(attempt_id),
+            },
+        )
+        .unwrap();
+        let cancelled = state(&db, &id, "check");
+        assert_eq!(cancelled.state, StepState::Regressed);
+        assert_eq!(cancelled.satisfied_at, regressed.satisfied_at);
+    }
+}
+
+#[test]
+fn runbooks_passing_check_keeps_late_action_outcomes_in_audit() {
+    for failed in [false, true] {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
+            .unwrap();
+        db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
+            .unwrap();
         let before = state(&db, &id, "check");
+        let update = if failed {
+            RunbookActionUpdate::Failed {
+                attempt_id,
+                handback_json: r#"{"error":"late failure"}"#.into(),
+            }
+        } else {
+            RunbookActionUpdate::Finished { attempt_id }
+        };
         db.record_runbook_action(&run, "check", &digest, &update).unwrap();
         let after = state(&db, &id, "check");
         assert_eq!(after.state, StepState::Checked);
@@ -137,7 +390,7 @@ fn runbooks_passing_check_keeps_late_action_outcomes_in_audit() {
         assert_eq!(
             events.last().unwrap().event_kind,
             match update {
-                RunbookActionUpdate::Finished => "action_finished",
+                RunbookActionUpdate::Finished { .. } => "action_finished",
                 _ => "action_failed",
             }
         );
@@ -152,9 +405,11 @@ fn runbooks_manual_action_returns_to_owner_confirmation() {
     let source = manual_step() + "\n  ```runbook-act\n  kind: buildkite.upsert_pipeline\n  target: release\n  ```\n";
     let run = db.reconcile_runbook(&id, &source, None).unwrap();
     let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
-    db.record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Running)
+    let attempt_id = db
+        .record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
-    db.record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Finished)
+    db.record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Finished { attempt_id })
         .unwrap();
     assert_eq!(state(&db, &id, "cable").state, StepState::Ready);
     db.mark_unverifiable_step_done(&run, "cable", true).unwrap();
@@ -184,7 +439,9 @@ fn runbooks_changed_action_contract_rejects_old_handback() {
             checked_step("check") + "\n  ```runbook-act\n  kind: buildkite.upsert_pipeline\n  target: release\n  ```\n";
         let run = db.reconcile_runbook(&id, &source, None).unwrap();
         let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
-        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        let attempt_id = db
+            .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap()
             .unwrap();
         db.reconcile_runbook(&id, &source.replace(from, to), None).unwrap();
         assert!(
@@ -193,6 +450,7 @@ fn runbooks_changed_action_contract_rejects_old_handback() {
                 "check",
                 &digest,
                 &RunbookActionUpdate::Failed {
+                    attempt_id,
                     handback_json: "{}".into(),
                 }
             )
@@ -210,7 +468,9 @@ fn runbooks_regression_after_mid_action_pass_does_not_permit_duplicate_action() 
         .reconcile_runbook(&id, &(checked_step("check") + &manual_step()), None)
         .unwrap();
     let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+    let attempt_id = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
     db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
         .unwrap();
@@ -233,6 +493,7 @@ fn runbooks_regression_after_mid_action_pass_does_not_permit_duplicate_action() 
         "check",
         &digest,
         &RunbookActionUpdate::Failed {
+            attempt_id,
             handback_json: "{}".into(),
         },
     )
@@ -701,7 +962,9 @@ fn runbooks_passive_nonpass_preserves_in_flight_approvals_and_actions() {
     assert_eq!(awaiting.state, StepState::AwaitingApproval);
     assert_eq!(awaiting.pending_proposal_json.as_deref(), Some(proposal));
     assert_eq!(projection(&db, &id).unwrap().awaiting_approval, 1);
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+    let attempt_id = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
     db.record_runbook_check(&run, "check", &absent).unwrap();
     let running = state(&db, &id, "check");
@@ -712,6 +975,7 @@ fn runbooks_passive_nonpass_preserves_in_flight_approvals_and_actions() {
         "check",
         &digest,
         &RunbookActionUpdate::Failed {
+            attempt_id,
             handback_json: r#"{"error":"failed"}"#.into(),
         },
     )
@@ -729,8 +993,13 @@ fn runbooks_passive_nonpass_preserves_in_flight_approvals_and_actions() {
     .unwrap();
     db.record_runbook_check(&run, "check", &absent).unwrap();
     assert_eq!(state(&db, &id, "check").state, StepState::AwaitingApproval);
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Cancelled)
-        .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Cancelled { attempt_id: None },
+    )
+    .unwrap();
     assert_eq!(state(&db, &id, "check").state, StepState::Ready);
     assert!(state(&db, &id, "check").pending_proposal_json.is_none());
     assert_eq!(projection(&db, &id).unwrap().awaiting_approval, 0);
@@ -836,18 +1105,29 @@ fn runbooks_action_finish_enters_checking_for_projection() {
     let id = task(&db);
     let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
     let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+    let attempt_id = db
+        .record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap()
         .unwrap();
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
-        .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Finished {
+            attempt_id: attempt_id.clone(),
+        },
+    )
+    .unwrap();
     assert_eq!(state(&db, &id, "check").state, StepState::Checking);
     let projected = projection(&db, &id).unwrap();
     assert_eq!(projected.active_actions, 0);
     assert_eq!(projected.awaiting_approval, 0);
     assert_eq!(projected.checked, 0);
     assert_eq!(projected.applicable_total, 1);
-    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
-        .unwrap_err();
+    assert!(
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished { attempt_id },)
+            .is_err()
+    );
 }
 
 #[test]

@@ -83,6 +83,7 @@ pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor:
         EventProposal {
             sha256: None,
             pending_proposal: None,
+            attempt_id: None,
         },
     )
 }
@@ -92,6 +93,7 @@ pub(crate) fn event(conn: &Connection, run: &str, step: &str, kind: &str, actor:
 pub(crate) struct EventProposal<'a> {
     pub sha256: Option<&'a str>,
     pub pending_proposal: Option<&'a str>,
+    pub attempt_id: Option<&'a str>,
 }
 
 /// Records an audit event, optionally binding the approved proposal and
@@ -114,7 +116,7 @@ pub(crate) fn event_with_proposal(
             'definition_sha256', (SELECT definition_sha256 FROM runbook_runs WHERE id = ?2),
             'check_stale', check_stale, 'evidence_detail', json(evidence_detail_json),
             'pending_proposal', json(COALESCE(?9, pending_proposal_json)),
-            'handback', json(handback_json))
+            'handback', json(handback_json), 'attempt_id', ?10)
         FROM runbook_step_states WHERE run_id = ?2 AND step_id = ?3",
         params![
             next_id("rbe"),
@@ -125,7 +127,8 @@ pub(crate) fn event_with_proposal(
             summary,
             now_string(),
             proposal.sha256,
-            proposal.pending_proposal
+            proposal.pending_proposal,
+            proposal.attempt_id
         ],
     )?;
     Ok(())
