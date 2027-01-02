@@ -13,14 +13,14 @@ pub(super) struct RevisionHistoryPolicy {
 }
 
 /// Outcome of [`publish_protected`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProtectedPublish {
     /// Pushed fast-forward via `git push --no-force`.
     Appended,
     /// Non-fast-forward rewrite was justified by `--rewrite-reason` in the
     /// effective PR description; caller should publish any pending body update
-    /// first, then run the lease-protected replacement push.
-    RewriteAuthorized,
+    /// first, then run [`push_rewrite`] to replace `before` with `head`.
+    RewriteAuthorized { before: String, head: String },
 }
 
 /// Enforce append-only publication for ordinary fix commits, or validate
@@ -44,8 +44,8 @@ pub(super) fn publish_protected(
     if !ancestor.trim().is_empty() {
         validate_outgoing_commits(runner, &ctx.cwd, before, &head)?;
         let output = push_append(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &head)?;
-        if transport_updated_ref(&output, &ctx.branch, before, &head) {
-            eprintln!("cube ref-update {before} {head}");
+        if let Some(receipt) = transport_receipt(&output, &ctx.branch, before, &head) {
+            eprintln!("{receipt}");
         }
         return Ok(ProtectedPublish::Appended);
     }
@@ -65,11 +65,32 @@ pub(super) fn publish_protected(
         }
     };
     validate_rewrite_reason(rewrite_reason, body)?;
+    // Refuse, as `jj git push` does, to replace commits this workspace has never
+    // fetched. Checked before the caller publishes anything.
+    let tracked = super::pr::jj_commit_id(
+        runner,
+        &ctx.cwd,
+        &format!(
+            "remote_bookmarks(exact:\"{}\", exact:\"{}\")",
+            ctx.branch, ctx.github_remote
+        ),
+    )?;
+    if tracked.trim() != before {
+        return Err(CubeError::InvalidArgument(format!(
+            "refusing to rewrite `{}`: GitHub is at {before}, which is not the head last fetched from `{}`; \
+             run `jj git fetch` and rebase onto what is there",
+            ctx.branch, ctx.github_remote
+        )));
+    }
+    validate_outgoing_commits(runner, &ctx.cwd, before, &head)?;
     eprintln!(
         "cube: unavoidable PR history rewrite {before} -> {head}: {}",
         rewrite_reason.unwrap_or_default()
     );
-    Ok(ProtectedPublish::RewriteAuthorized)
+    Ok(ProtectedPublish::RewriteAuthorized {
+        before: before.to_owned(),
+        head,
+    })
 }
 
 pub(super) fn history_policy(runner: &dyn CommandRunner, cwd: &Path) -> Result<RevisionHistoryPolicy> {
@@ -200,6 +221,27 @@ pub(super) fn validate_outgoing_commits(
     )))
 }
 
+/// The line a Boss engine reads to learn which ref a push replaced.
+fn transport_receipt(output: &str, branch: &str, before: &str, head: &str) -> Option<String> {
+    transport_updated_ref(output, branch, before, head).then(|| format!("cube ref-update {before} {head}"))
+}
+
+/// Replace `before` with `head` for an authorised history rewrite. The explicit
+/// lease makes the server refuse unless the branch is still at `before`.
+/// Returns the receipt when Git reports that the ref moved.
+pub(super) fn push_rewrite(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    remote: &str,
+    branch: &str,
+    before: &str,
+    head: &str,
+) -> Result<Option<String>> {
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{before}");
+    let output = push_porcelain(runner, cwd, remote, branch, head, &lease)?;
+    Ok(transport_receipt(&output, branch, before, head))
+}
+
 /// Git itself enforces fast-forward at the server, including a concurrent push
 /// after the caller's ancestry check. jj's bookmark replacement can force-push.
 ///
@@ -212,6 +254,17 @@ pub(super) fn push_append(
     remote: &str,
     branch: &str,
     head: &str,
+) -> Result<String> {
+    push_porcelain(runner, cwd, remote, branch, head, "--no-force")
+}
+
+fn push_porcelain(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    remote: &str,
+    branch: &str,
+    head: &str,
+    force_mode: &str,
 ) -> Result<String> {
     let git_dir = super::pr_head::store_git_dir(cwd)?;
     let git_dir_str = git_dir.display().to_string();
@@ -227,7 +280,7 @@ pub(super) fn push_append(
                     &git_dir_str,
                     "push",
                     "--porcelain",
-                    "--no-force",
+                    force_mode,
                     remote,
                     &refspec,
                 ],
@@ -244,9 +297,13 @@ pub(super) fn push_append(
 pub(super) fn transport_updated_ref(output: &str, branch: &str, before: &str, after: &str) -> bool {
     output.lines().any(|line| {
         let mut fields = line.split('\t');
-        if fields.next() != Some(" ") {
-            return false;
-        }
+        // Porcelain separates a fast-forward range with two dots and a forced
+        // one with three.
+        let range = match fields.next() {
+            Some(" ") => "..",
+            Some("+") => "...",
+            _ => return false,
+        };
         let Some(refs) = fields.next() else {
             return false;
         };
@@ -256,7 +313,7 @@ pub(super) fn transport_updated_ref(output: &str, branch: &str, before: &str, af
         let Some((old, new)) = fields
             .next()
             .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.split_once(".."))
+            .and_then(|s| s.split_once(range))
         else {
             return false;
         };

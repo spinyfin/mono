@@ -63,7 +63,7 @@ async fn progress_result_records_only_successful_attributed_ref_updates() {
                 .unwrap();
         }
         if case == "disabled" {
-            db.record_verified_execution_push(&fx.execution_id, &fx.pr_url, OUTSIDE)
+            db.record_verified_execution_ref_update(&fx.execution_id, &fx.pr_url, BEFORE, OUTSIDE)
                 .unwrap()
                 .unwrap();
             db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
@@ -79,12 +79,19 @@ async fn progress_result_records_only_successful_attributed_ref_updates() {
             "remote_no_sha" => fx.pr_url.clone(),
             _ => format!("cube ref-update {BEFORE} {AFTER}\n{}\nhead {AFTER}", fx.pr_url),
         };
+        // The shapes a Claude Bash hook really produces: no exit code on
+        // success, and the normalizer's failure shape otherwise.
+        let tool_response = if case == "failed" {
+            json!({"is_error":true,"error":output,"terminal_hook":"PostToolUseFailure"})
+        } else {
+            json!({"stdout":output,"stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false})
+        };
         let event = boss_engine_app_fixtures::hook_event(
             boss_protocol::WorkerEvent::PostToolUse {
                 session_id: "sess".into(),
                 tool_name: "Bash".into(),
                 tool_input: json!({"command":"cube pr update --branch my-feature"}),
-                tool_response: json!({"stdout":output,"stderr":"","exit_code": if case == "failed" {1} else {0}}),
+                tool_response,
             },
             Some(fx.execution_id.clone()),
             None,

@@ -25,7 +25,9 @@ fn disabled_push_evidence_preserves_moot_revision_and_ci_budget_on_a_noop_probe(
         )
         .unwrap();
     db.set_execution_pr_head_before(&run.id, "old").unwrap();
-    db.record_verified_execution_push(&run.id, pr, "new").unwrap().unwrap();
+    db.record_verified_execution_ref_update(&run.id, pr, "old", "new")
+        .unwrap()
+        .unwrap();
     let attempt = db
         .insert_ci_remediation(CiRemediationInsertInput {
             product_id: product.id.clone(),

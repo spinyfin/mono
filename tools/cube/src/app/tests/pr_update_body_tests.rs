@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use super::checkleft_tests::CheckleftEnvGuard;
 use super::support::{ENV_MUTEX, ExpectedCommand, FakeRunner};
 use crate::app::errors::RunResult;
-use crate::app::pr::pr_update_with;
+use crate::app::pr::{pr_update_in, pr_update_with};
 use crate::app::pr_confirm::ConfirmSettings;
 use crate::cli::{Cli, Command, PrCommand};
 
@@ -439,7 +439,67 @@ fn rewrite_probe(cwd: &Path) -> Vec<ExpectedCommand> {
             ],
             "",
         ),
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "jj",
+            &[
+                "log",
+                "-r",
+                "remote_bookmarks(exact:\"my-feature\", exact:\"origin\")",
+                "--no-graph",
+                "-T",
+                "commit_id",
+            ],
+            &format!("{old_sha}\n"),
+        ),
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "jj",
+            &[
+                "log",
+                "-r",
+                &format!("({old_sha}..abc123) & (conflicts() | description(exact:\"\"))"),
+                "--no-graph",
+                "-T",
+                r#"commit_id.short() ++ "\t" ++ change_id.short() ++ "\t" ++ if(conflict, "conflict", "") ++ "\t" ++ if(description, "", "empty-description") ++ "\n""#,
+            ],
+            "",
+        ),
     ]
+}
+
+/// The lease-protected push of an authorised rewrite, issued from a directory
+/// holding just enough of a jj workspace to name its Git store.
+fn rewrite_push(workspace: &Path) -> Vec<ExpectedCommand> {
+    let store = workspace.join(".jj/repo/store");
+    std::fs::create_dir_all(store.join("git")).unwrap();
+    std::fs::write(store.join("git_target"), "git").unwrap();
+    let git_dir = std::fs::canonicalize(store.join("git")).unwrap().display().to_string();
+    let mut commands = vec![
+        ExpectedCommand::ok(
+            workspace.to_path_buf(),
+            "git",
+            &[
+                "--git-dir",
+                &git_dir,
+                "push",
+                "--porcelain",
+                "--force-with-lease=refs/heads/my-feature:0000000000000000000000000000000000000001",
+                "origin",
+                "abc123:refs/heads/my-feature",
+            ],
+            "",
+        ),
+        ExpectedCommand::ok(
+            workspace.to_path_buf(),
+            "jj",
+            &["git", "import", "--ignore-working-copy"],
+            "",
+        ),
+    ];
+    // The verification that follows is the same as after an ordinary push.
+    commands.extend(push(workspace).into_iter().skip(1));
+    commands
 }
 
 #[test]
@@ -448,18 +508,24 @@ fn protected_rewrite_with_body_file_introducing_reason_patches_before_push() {
     let reason = "Rebased onto main to resolve merge conflicts";
     let new_body = format!("## Summary\n\nFix.\n\n## Rewrite\n\n{reason}\n");
     let file = write(&dir, "body.md", &new_body);
-    let cwd = std::env::current_dir().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let cwd = workspace.path().to_path_buf();
     let mut cmds = lookup(&cwd, "## Summary\n\nFix.\n");
     cmds.extend(rewrite_probe(&cwd));
     // Authorizing body edit must be published BEFORE the non-fast-forward push,
     // and must not be PATCHed a second time afterward.
     cmds.push(patch_body(&cwd, &new_body));
-    cmds.extend(push(&cwd));
+    cmds.extend(rewrite_push(&cwd));
     cmds.push(pr_read(&cwd, SETTLED));
     let runner = FakeRunner::new(cmds).in_worker_session();
 
-    let result = run_protected(&runner, &["--body-file", &file, "--rewrite-reason", reason], quick())
-        .expect("body edit introducing rewrite reason should authorize and publish");
+    let args = update_args(&["--body-file", &file, "--rewrite-reason", reason]);
+    let result = {
+        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+        pr_update_in(cwd.clone(), args, &runner, quick())
+    }
+    .expect("body edit introducing rewrite reason should authorize and publish");
     runner.assert_exhausted();
     assert_eq!(result.payload["body_updated"], true);
 }
@@ -511,7 +577,8 @@ fn protected_rewrite_rejects_body_edit_that_removes_existing_reason() {
     let file = write(&dir, "body.md", stripped_body);
     let cwd = std::env::current_dir().unwrap();
     let mut cmds = lookup(&cwd, &old_body);
-    cmds.extend(rewrite_probe(&cwd));
+    // The missing reason stops the probe before the rewrite-only checks.
+    cmds.extend(rewrite_probe(&cwd).into_iter().take(4));
     // Neither PATCH nor push should be attempted when the resulting body omits the reason.
     let runner = FakeRunner::new(cmds).in_worker_session();
 

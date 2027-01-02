@@ -60,40 +60,16 @@ fn map_verified_push(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionVerif
 }
 
 impl WorkDb {
-    /// Record a durable engine-verified push of `head_after` to `pr_url` by
-    /// `execution_id` at the current UTC epoch timestamp.
-    pub fn record_verified_execution_push(
-        &self,
-        execution_id: &str,
-        pr_url: &str,
-        head_after: &str,
-    ) -> Result<Option<ExecutionVerifiedPush>> {
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        self.record_verified_execution_push_at(execution_id, pr_url, head_after, now)
-    }
-
-    /// Record a durable engine-verified push at `recorded_at` (Unix epoch
-    /// seconds).
-    ///
-    /// Chains multi-push runs from the execution's own latest prior verified
-    /// push when one exists, falling back to `work_executions.pr_head_before`.
-    /// Refuses (`Ok(None)`) when the execution is missing or `head_after` did
-    /// not move from the preceding head. If an unrelated commit was already
-    /// observed on the root PR task (`tasks.pr_head_sha`) or absorbed onto the
-    /// execution baseline before any verified push covered it, marks
-    /// `start_replaced = true` so repair-chain accounting rejects the gap.
-    pub fn record_verified_execution_push_at(
-        &self,
-        execution_id: &str,
-        pr_url: &str,
-        head_after: &str,
-        recorded_at: i64,
-    ) -> Result<Option<ExecutionVerifiedPush>> {
-        self.record_verified_push_in(execution_id, pr_url, head_after, recorded_at, None)
-    }
-
     /// Record the exact ref transition reported by a successful transport.
-    /// Refuse gaps even when the root task has not observed the outside push yet.
+    ///
+    /// `before` must be the execution's own latest verified push, or
+    /// `work_executions.pr_head_before` for its first one. Refuses
+    /// (`Ok(None)`) gaps even when the root task has not observed the outside
+    /// push yet, a missing execution, a head that did not move, and everything
+    /// while the evidence kill switch is off. If an unrelated commit was
+    /// already observed on the root PR task (`tasks.pr_head_sha`) or absorbed
+    /// onto the execution baseline, marks `start_replaced = true` so
+    /// repair-chain accounting rejects the gap.
     pub fn record_verified_execution_ref_update(
         &self,
         execution_id: &str,
@@ -101,33 +77,17 @@ impl WorkDb {
         before: &str,
         after: &str,
     ) -> Result<Option<ExecutionVerifiedPush>> {
-        self.record_verified_push_in(
-            execution_id,
-            pr_url,
-            after,
-            boss_engine_utils::epoch_time::now_epoch_secs(),
-            Some(before),
-        )
-    }
-
-    fn record_verified_push_in(
-        &self,
-        execution_id: &str,
-        pr_url: &str,
-        head_after: &str,
-        recorded_at: i64,
-        replaced_head: Option<&str>,
-    ) -> Result<Option<ExecutionVerifiedPush>> {
+        let recorded_at = boss_engine_utils::epoch_time::now_epoch_secs();
         let execution_id = execution_id.trim();
         let pr_url = pr_url.trim();
-        let head_after = head_after.trim();
+        let head_after = after.trim();
         if execution_id.is_empty() || pr_url.is_empty() || head_after.is_empty() {
             return Ok(None);
         }
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if replaced_head.is_some() && !crate::flags::merge_intent_failed_repair_push_evidence_enabled(&tx)? {
+        if !crate::flags::merge_intent_failed_repair_push_evidence_enabled(&tx)? {
             return Ok(None);
         }
 
@@ -169,13 +129,11 @@ impl WorkDb {
             )
             .optional()?;
 
-        if let Some(replaced) = replaced_head
-            && prior_verified_after.as_deref().or(pr_head_before.as_deref()) != Some(replaced)
-        {
+        if prior_verified_after.as_deref().or(pr_head_before.as_deref()) != Some(before) {
             return Ok(None);
         }
 
-        let (mut head_before, mut start_replaced) = match prior_verified_after {
+        let (head_before, mut start_replaced) = match prior_verified_after {
             Some(prior) => (Some(prior), false),
             None => (pr_head_before.clone(), baseline_absorbed),
         };
@@ -207,11 +165,8 @@ impl WorkDb {
                 |row| row.get(0),
             )?;
             if !known_to_execution {
-                // A transport receipt remains the source of the actual ref
-                // transition even when the root observation invalidates its chain.
-                if replaced_head.is_none() {
-                    head_before = Some(observed);
-                }
+                // `head_before` stays the transport's replaced ref even though
+                // this observation invalidates the chain.
                 start_replaced = true;
             }
         }

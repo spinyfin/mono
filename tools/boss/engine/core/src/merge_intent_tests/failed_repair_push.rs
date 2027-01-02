@@ -16,9 +16,16 @@ fn setup_failed_ci_repair(f: &Fixture, proven_push: bool) -> FailedRepairSetup {
 
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     if proven_push {
-        f.db.record_verified_execution_push_at(&execution.id, PR, FIXED, now + 5)
+        f.db.record_verified_execution_ref_update(&execution.id, PR, APPROVED, FIXED)
             .unwrap()
             .expect("verified push recorded");
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE execution_verified_pushes SET recorded_at = ?2 WHERE execution_id = ?1",
+                rusqlite::params![&execution.id, now + 5],
+            )
+            .unwrap();
     } else {
         // Record only the unverified execution head field so `RunNotCompleted`
         // is tested directly without proven push evidence.

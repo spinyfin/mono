@@ -1101,9 +1101,10 @@ async fn dispatch_live_worker_state_outcome_inner(
         if let Some(feed) =
             pr_url_capture_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
         {
-            let succeeded = !stale_event
-                && command_outcome_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
-                    .is_some_and(|outcome| outcome.command == feed.command && outcome.exit_code == 0);
+            // Claude reports no exit code: a failed command arrives as the
+            // normalizer's `is_error` shape instead. The transport receipt
+            // required below is what proves a ref actually moved.
+            let succeeded = !stale_event && boss_engine_driver::tool_response_reports_success(tool_response);
             if boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command)
                 && let Some(published) = pr_status::parse_published_announcement(&feed.output_text)
                 && let Some(pr_url) = published.pr_url.as_deref()

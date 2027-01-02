@@ -78,7 +78,9 @@ async fn stale_or_failed_github_reads_retry_until_the_transport_head_is_visible(
 async fn switch_off_ignores_existing_push_rows_and_never_reads_github() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, BEFORE);
-    db.record_verified_execution_push(&run, PR, AFTER).unwrap().unwrap();
+    db.record_verified_execution_ref_update(&run, PR, BEFORE, AFTER)
+        .unwrap()
+        .unwrap();
     db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
     let verifier = StubBranchVerifier::ok("my-feature");
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
@@ -121,7 +123,9 @@ async fn absorbed_baseline_without_a_push_still_refuses_delivery() {
         let workspace = tempdir().unwrap();
         let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, BEFORE);
         if stored_push {
-            db.record_verified_execution_push(&run, PR, AFTER).unwrap().unwrap();
+            db.record_verified_execution_ref_update(&run, PR, BEFORE, AFTER)
+                .unwrap()
+                .unwrap();
             db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
         }
         db.set_execution_pr_head_before(&run, AFTER).unwrap();

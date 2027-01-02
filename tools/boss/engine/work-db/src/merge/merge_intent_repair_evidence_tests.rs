@@ -201,6 +201,16 @@ impl Fixture {
         run
     }
 
+    /// The run's transport reports `before` → `after`, recorded at `at`.
+    fn push_at(&self, run: &str, before: &str, after: &str, at: i64) -> Result<Option<ExecutionVerifiedPush>> {
+        let push = self.db.record_verified_execution_ref_update(run, PR, before, after)?;
+        self.db.connect()?.execute(
+            "UPDATE execution_verified_pushes SET recorded_at = ?3 WHERE execution_id = ?1 AND head_after = ?2",
+            rusqlite::params![run, after, at],
+        )?;
+        Ok(push)
+    }
+
     /// The run publishes `after` and completes.
     fn complete(&self, run: &str, after: &str) {
         self.db
@@ -654,10 +664,7 @@ fn a_failed_repair_run_with_verified_pushes_accounts_for_its_multi_push_chain() 
     let requested: i64 = f.intent.requested_at.parse().unwrap();
 
     // First verified push happens before any Stop baseline absorption.
-    let first =
-        f.db.record_verified_execution_push_at(&run, PR, FIX_1, requested + 5)
-            .unwrap()
-            .unwrap();
+    let first = f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
     assert_eq!(first.head_before.as_deref(), Some(APPROVED));
     assert!(!first.start_replaced);
 
@@ -665,17 +672,11 @@ fn a_failed_repair_run_with_verified_pushes_accounts_for_its_multi_push_chain() 
     // subsequent verified pushes chain from the run's prior verified push.
     f.db.set_execution_pr_head_before(&run, FIX_1).unwrap();
     f.db.mark_execution_pr_head_baseline_absorbed(&run).unwrap();
-    let second =
-        f.db.record_verified_execution_push_at(&run, PR, FIX_2, requested + 10)
-            .unwrap()
-            .unwrap();
+    let second = f.push_at(&run, FIX_1, FIX_2, requested + 10).unwrap().unwrap();
     assert_eq!(second.head_before.as_deref(), Some(FIX_1));
     assert!(!second.start_replaced);
 
-    let third =
-        f.db.record_verified_execution_push_at(&run, PR, FIX_3, requested + 15)
-            .unwrap()
-            .unwrap();
+    let third = f.push_at(&run, FIX_2, FIX_3, requested + 15).unwrap().unwrap();
     assert_eq!(third.head_before.as_deref(), Some(FIX_2));
     assert!(!third.start_replaced);
 
@@ -694,15 +695,34 @@ fn a_failed_repair_run_with_verified_pushes_accounts_for_its_multi_push_chain() 
     assert!(f.accounts_for(FIX_3));
 }
 
+/// A conflict repair has to rebase, so the head it pushes does not descend from
+/// the one it replaces.
+#[test]
+fn a_failed_conflict_repair_accounts_for_the_head_its_rewrite_push_reported() {
+    let f = fixture();
+    let fix = f.conflict_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    f.db.record_verified_execution_ref_update(&run, PR, APPROVED, RESOLVED)
+        .unwrap()
+        .unwrap();
+    f.db.mark_conflict_resolution_failed(&fix.attempt, "worker_failed")
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&run, "failed after the rewrite push")
+        .unwrap();
+
+    assert!(f.accounts_for(RESOLVED));
+    assert_eq!(f.gap(RESOLVED), None);
+    assert!(!f.accounts_for(OUTSIDE));
+}
+
 #[test]
 fn a_person_push_after_a_verified_failed_repair_is_not_accounted_for() {
     let f = fixture();
     let fix = f.ci_fix(APPROVED);
     let run = f.start(&fix, Some(APPROVED));
     let requested: i64 = f.intent.requested_at.parse().unwrap();
-    f.db.record_verified_execution_push_at(&run, PR, FIX_1, requested + 5)
-        .unwrap()
-        .unwrap();
+    f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
     f.db.mark_ci_remediation_failed(&fix.attempt, "worker_failed")
         .unwrap()
         .unwrap();
@@ -725,9 +745,7 @@ fn a_verified_push_older_than_queue_departure_is_outdated() {
     let fix = f.ci_fix(APPROVED);
     let run = f.start(&fix, Some(APPROVED));
     let requested: i64 = f.intent.requested_at.parse().unwrap();
-    f.db.record_verified_execution_push_at(&run, PR, FIX_1, requested + 5)
-        .unwrap()
-        .unwrap();
+    f.push_at(&run, APPROVED, FIX_1, requested + 5).unwrap().unwrap();
     f.db.mark_ci_remediation_failed(&fix.attempt, "worker_failed")
         .unwrap()
         .unwrap();
@@ -795,12 +813,8 @@ fn cyclic_failed_findings_pushes_terminate_without_an_approved_start() {
         .id;
     f.db.set_execution_pr_head_before(&run, FIX_1).unwrap();
     let at = f.intent.requested_at.parse::<i64>().unwrap() + 5;
-    f.db.record_verified_execution_push_at(&run, PR, FIX_2, at)
-        .unwrap()
-        .unwrap();
-    f.db.record_verified_execution_push_at(&run, PR, FIX_1, at + 1)
-        .unwrap()
-        .unwrap();
+    f.push_at(&run, FIX_1, FIX_2, at).unwrap().unwrap();
+    f.push_at(&run, FIX_2, FIX_1, at + 1).unwrap().unwrap();
     f.db.record_worker_failure(&run, "failed after reverting push").unwrap();
     assert!(!f.db.merge_intent_review_fix_head_accounted(&f.intent, FIX_1).unwrap());
     assert!(!f.accounts_for(FIX_2));

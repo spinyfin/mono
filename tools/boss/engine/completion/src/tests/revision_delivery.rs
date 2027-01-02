@@ -995,7 +995,7 @@ async fn ordinary_revision_delivered_does_not_fail_after_verified_push_and_absor
     let head_1 = "2222222222222222222222222222222222222222";
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, head_0);
 
-    db.record_verified_execution_push(&execution_id, pr, head_1)
+    db.record_verified_execution_ref_update(&execution_id, pr, head_0, head_1)
         .unwrap()
         .unwrap();
     // Simulate an intermediate turn having absorbed `pr_head_before` onto the
@@ -1107,8 +1107,15 @@ async fn repair_blocker_holds_even_after_verified_push() {
             .unwrap();
 
         // Publication is not evidence that the reported blocker was resolved.
-        db.record_verified_execution_push_at(&execution_id, pr, head_1, 200)
+        db.record_verified_execution_ref_update(&execution_id, pr, head_0, head_1)
             .unwrap()
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE execution_verified_pushes SET recorded_at = 200 WHERE execution_id = ?1",
+                rusqlite::params![execution_id],
+            )
             .unwrap();
         db.set_merge_intent_failed_repair_push_evidence(enabled).unwrap();
         let execution = db.get_execution(&execution_id).unwrap();

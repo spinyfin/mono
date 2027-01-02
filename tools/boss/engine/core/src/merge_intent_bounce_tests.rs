@@ -1269,9 +1269,16 @@ fn publish_failed_repair(f: &DeltaReviewScene, before: &str, after: &str, verifi
     drop(conn);
     if verified_push {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        f.db.record_verified_execution_push_at(&execution_id, PR, after, now + 1)
+        f.db.record_verified_execution_ref_update(&execution_id, PR, before, after)
             .unwrap()
             .expect("verified push recorded");
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE execution_verified_pushes SET recorded_at = ?2 WHERE execution_id = ?1",
+                rusqlite::params![&execution_id, now + 1],
+            )
+            .unwrap();
     }
     let conn = f.db.connect().unwrap();
     conn.execute(

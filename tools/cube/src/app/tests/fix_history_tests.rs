@@ -4,8 +4,8 @@ use std::time::Duration;
 use super::*;
 use crate::app::errors::CubeError;
 use crate::app::fix_history::{
-    ProtectedPublish, RevisionHistoryPolicy, publish_protected, push_append, read_create_draft, read_policy,
-    validate_rewrite_reason,
+    ProtectedPublish, RevisionHistoryPolicy, publish_protected, push_append, push_rewrite, read_create_draft,
+    read_policy, validate_rewrite_reason,
 };
 use crate::app::pr::PrContext;
 use crate::app::tests::support::{ExpectedCommand, FakeRunner};
@@ -437,7 +437,14 @@ fn transport_receipt_requires_an_actual_update_of_the_expected_ref() {
         before,
         after
     ));
+    assert!(transport_updated_ref(
+        "+\tlocal:refs/heads/fix\t1111111...2222222 (forced update)\n",
+        "fix",
+        before,
+        after
+    ));
     for output in [
+        "+\tlocal:refs/heads/fix\t3333333...2222222 (forced update)",
         "=\tlocal:refs/heads/fix\t[up to date]",
         "!\tlocal:refs/heads/fix\t[rejected]",
         " \tlocal:refs/heads/fix\t3333333..2222222",
@@ -446,4 +453,70 @@ fn transport_receipt_requires_an_actual_update_of_the_expected_ref() {
     ] {
         assert!(!transport_updated_ref(output, "fix", before, after), "{output}");
     }
+}
+
+#[test]
+fn an_authorised_rewrite_push_reports_the_head_it_replaced_and_a_rejected_one_does_not() {
+    let f = Fixture::new();
+    let remote = f._dir.path().join("remote.git");
+    let remote = remote.to_str().unwrap();
+    let git = |args: &[&str]| {
+        RealCommandRunner
+            .run(&RealCommandRunner::invocation(f._dir.path(), "git", args))
+            .unwrap()
+    };
+    git(&["init", "--bare", remote]);
+    let commit_id = |revision: &str| {
+        f.jj(&f.ws, &["log", "-r", revision, "--no-graph", "-T", "commit_id"])
+            .trim()
+            .to_string()
+    };
+    f.jj(&f.ws, &["git", "remote", "add", "hub", remote]);
+    let original = commit_id("feat");
+    push_append(&f.runner, &f.ws, "hub", "feat", &original).unwrap();
+    let ctx = PrContext {
+        cwd: f.ws.clone(),
+        github_remote: "hub".to_string(),
+        owner_repo: "spinyfin/mono".to_string(),
+        branch: "feat".to_string(),
+    };
+    let reason = "Rebased to resolve merge conflicts";
+    let rewrite = |message: &str| {
+        f.jj(&f.ws, &["new", "main", "-m", message]);
+        std::fs::write(f.ws.join("rebased.txt"), message).unwrap();
+        f.jj(&f.ws, &["bookmark", "set", "feat", "-r", "@", "--allow-backwards"]);
+        commit_id("@")
+    };
+    let remote_head = || {
+        git(&["--git-dir", remote, "rev-parse", "refs/heads/feat"])
+            .trim()
+            .to_string()
+    };
+
+    let rebased = rewrite("Rebased work");
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let outcome = publish_protected(&runner, &ctx, Some(reason), Some(reason)).unwrap();
+    assert_eq!(
+        outcome,
+        ProtectedPublish::RewriteAuthorized {
+            before: original.clone(),
+            head: rebased.clone(),
+        }
+    );
+    let receipt = push_rewrite(&f.runner, &f.ws, "hub", "feat", &original, &rebased).unwrap();
+    assert_eq!(receipt, Some(format!("cube ref-update {original} {rebased}")));
+    assert_eq!(remote_head(), rebased);
+
+    // Someone else moves the branch after the head it should replace was read.
+    git(&["--git-dir", remote, "update-ref", "refs/heads/feat", &original]);
+    let again = rewrite("Rebased again");
+    push_rewrite(&f.runner, &f.ws, "hub", "feat", &rebased, &again)
+        .expect_err("a stale lease must not overwrite the branch or yield a receipt");
+    assert_eq!(remote_head(), original);
+
+    // A head this workspace never fetched is refused before anything is pushed.
+    let runner = ProtectedPublishRunner::new(&f.runner, "3".repeat(40));
+    let error = publish_protected(&runner, &ctx, Some(reason), Some(reason)).unwrap_err();
+    assert!(error.to_string().contains("jj git fetch"), "{error}");
+    assert!(runner.git_calls.borrow().is_empty());
 }
