@@ -1,6 +1,7 @@
 use super::*;
 use boss_engine_completion::tests::{MergeableInFlightProbe, StubBranchVerifier, StubPrDetector, TestHarness};
-use boss_engine_completion::{MergeProbe, StopOutcome, pr_url_capture::StagedRevisionPushCache};
+use boss_engine_completion::{StopOutcome, pr_url_capture::StagedRevisionPushCache};
+use boss_observation_contracts::MergeProbe;
 use std::sync::Arc;
 
 struct RepairHeadProbe(String);
