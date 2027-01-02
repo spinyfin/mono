@@ -824,9 +824,48 @@ async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
         }
     }
 
-    // One worker comes up: exactly one held row starts, with no further prod.
-    runner.gate.add_permits(1);
+    // An explicit launch joins after the drain has a backlog. Its registration
+    // must win even when a release kicks the drain before its next poll.
+    let explicit = execution_ids
+        .iter()
+        .find(|id| db.get_execution(id).unwrap().status == ExecutionStatus::Ready)
+        .unwrap()
+        .clone();
+    db.clear_dispatch_wait_reason(&explicit).unwrap();
+    let launch_coordinator = coordinator.clone();
+    let launch_id = explicit.clone();
+    let launch = tokio::spawn(async move {
+        launch_coordinator
+            .force_dispatch(&launch_id, DispatchAdmission::OperatorForced)
+            .await
+    });
+    wait_for_execution_status(&db, &explicit, ExecutionStatus::Claimed).await;
+    for _ in 0..500 {
+        if db.get_execution(&explicit).unwrap().dispatch_wait_reason.as_deref()
+            == Some(WAITING_FOR_WORKER_STARTS_REASON)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        db.get_execution(&explicit).unwrap().dispatch_wait_reason.as_deref(),
+        Some(WAITING_FOR_WORKER_STARTS_REASON)
+    );
     wait_for_ready_rows(&db, &execution_ids, HELD - 1).await;
+    runner.gate.add_permits(1);
+    coordinator.drain_ready_queue_for_test().await;
+    wait_for_execution_status(&db, &explicit, ExecutionStatus::Running).await;
+    launch.await.unwrap().unwrap();
+    let still_ready = execution_ids
+        .iter()
+        .filter(|id| db.get_execution(id).unwrap().status == ExecutionStatus::Ready)
+        .count();
+    assert_eq!(
+        still_ready,
+        HELD - 1,
+        "the explicit launch takes the next start ahead of the backlog"
+    );
 
     runner.gate.add_permits(execution_ids.len());
     wait_for_ready_rows(&db, &execution_ids, 0).await;
@@ -860,21 +899,32 @@ async fn explicit_launch_start_headroom(board: bool) {
         gate: Semaphore::new(0),
         inner: FakeExecutionRunner::default(),
     });
-    let coordinator = Arc::new(
-        ExecutionCoordinator::with_publisher(
-            db.clone(),
-            WorkerPool::new(MAX_WORKER_POOL_SIZE),
-            Arc::new(FakeCubeClient::default()),
-            runner.clone(),
-            Arc::new(RecordingPublisher::with_enabled_flag("worker_start_pacing")),
-        )
-        .with_max_concurrent_leases_per_repo(ids.len()),
+    let mut coordinator = ExecutionCoordinator::with_publisher(
+        db.clone(),
+        WorkerPool::new(MAX_WORKER_POOL_SIZE),
+        Arc::new(FakeCubeClient::default()),
+        runner.clone(),
+        Arc::new(RecordingPublisher::with_enabled_flag("worker_start_pacing")),
     );
+    coordinator.set_review_pool(WorkerPool::new_review(1));
+    let coordinator = Arc::new(coordinator);
+    // CLI launches bypass an operator pause; automatic main pickup must not
+    // steal their later rows when a released lease kicks the drain. Board
+    // launches reuse a row the drain picked up and respect an operator pause.
+    // Reviews remain eligible through this pause.
+    if !board {
+        coordinator.pause_dispatch(
+            1_786_385_816,
+            DispatchPauseOrigin::Operator,
+            boss_protocol::PauseReason::new("test: reserve rows for explicit launch").unwrap(),
+        );
+    }
     let mut launches = Vec::new();
     for id in &ids {
         let coordinator = coordinator.clone();
         let id = id.clone();
         let item = db.get_execution(&id).unwrap().work_item_id;
+        let waiting_id = id.clone();
         launches.push((
             id.clone(),
             tokio::spawn(async move {
@@ -894,6 +944,17 @@ async fn explicit_launch_start_headroom(board: bool) {
                 }
             }),
         ));
+        // Let this lease finish or this launch enter the pacing wait before
+        // submitting another, while retaining the default two-lease bound.
+        for _ in 0..500 {
+            let row = db.get_execution(&waiting_id).unwrap();
+            if row.status == ExecutionStatus::Running
+                || row.dispatch_wait_reason.as_deref() == Some(WAITING_FOR_WORKER_STARTS_REASON)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
     }
     for _ in 0..500 {
         if ids
@@ -917,14 +978,44 @@ async fn explicit_launch_start_headroom(board: bool) {
             .count(),
         2
     );
-    runner.gate.add_permits(1);
+    let repo = db.get_execution(&ids[0]).unwrap().repo_remote_url;
+    assert_eq!(
+        coordinator.repo_lease_limiter().in_flight(&repo),
+        0,
+        "paced launches must hold no repo lease permits"
+    );
+    let (_, review_item) = make_pr_review_fixture(&db, Some("https://github.com/spinyfin/mono/pull/99"));
+    let review = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(review_item)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(review.repo_remote_url, repo);
+    coordinator.drain_ready_queue_for_test().await;
+    wait_for_execution_status(&db, &review.id, ExecutionStatus::Running).await;
     for _ in 0..500 {
         if runner.entered.load(Ordering::SeqCst) == bound + 1 {
             break;
         }
         sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(runner.entered.load(Ordering::SeqCst), bound + 1);
+    assert_eq!(
+        runner.entered.load(Ordering::SeqCst),
+        bound + 1,
+        "a same-repo review must start while explicit main launches wait"
+    );
+    runner.gate.add_permits(1);
+    for _ in 0..500 {
+        if runner.entered.load(Ordering::SeqCst) == bound + 2 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runner.entered.load(Ordering::SeqCst), bound + 2);
     let cancelled = ids
         .iter()
         .find(|id| {
@@ -945,11 +1036,11 @@ async fn explicit_launch_start_headroom(board: bool) {
         }
     }
     for _ in 0..500 {
-        if runner.inner.calls.lock().await.len() == ids.len() - 1 {
+        if runner.inner.calls.lock().await.len() == ids.len() {
             break;
         }
         sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(runner.entered.load(Ordering::SeqCst), ids.len() - 1);
+    assert_eq!(runner.entered.load(Ordering::SeqCst), ids.len());
     assert!(!runner.inner.calls.lock().await.iter().any(|call| call.1 == cancelled));
 }

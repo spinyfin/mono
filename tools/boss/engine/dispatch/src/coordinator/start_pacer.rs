@@ -7,7 +7,7 @@
 //! Queue drains take a permit before claiming a slot. Explicit launches keep
 //! their admission and slot claims while waiting, and record the startup wait
 //! reason until a permit becomes available.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +33,25 @@ struct State {
     /// frees a permit, so the scheduler is only re-kicked when a row waited.
     denied: bool,
     next_token: u64,
+    waiters: VecDeque<Waiter>,
+}
+
+struct Waiter {
+    token: u64,
+    pool: DispatchPool,
+}
+
+impl State {
+    fn has_room(&self, max: usize, pool: DispatchPool) -> bool {
+        self.held.len() < max
+            && (pool != DispatchPool::Main
+                || self
+                    .held
+                    .values()
+                    .filter(|held| held.pool == DispatchPool::Main)
+                    .count()
+                    < max.saturating_sub(RESERVED_NON_MAIN_STARTS).max(1))
+    }
 }
 
 struct Held {
@@ -81,6 +100,29 @@ pub(super) struct StartGuard {
     armed: bool,
 }
 
+/// FIFO registration for an explicit launch. Dropping it cancels the wait.
+pub(super) struct StartWaiter {
+    inner: Arc<Inner>,
+    token: u64,
+    coordinator: Option<Arc<ExecutionCoordinator>>,
+}
+
+impl StartWaiter {
+    pub(super) fn with_kick(mut self, coordinator: Arc<ExecutionCoordinator>) -> Self {
+        self.coordinator = Some(coordinator);
+        self
+    }
+}
+
+impl Drop for StartWaiter {
+    fn drop(&mut self) {
+        self.inner.lock().waiters.retain(|waiter| waiter.token != self.token);
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.kick();
+        }
+    }
+}
+
 impl StartPacer {
     pub(super) fn new(max: usize, max_hold: Duration) -> Self {
         Self {
@@ -95,6 +137,31 @@ impl StartPacer {
     /// Take a permit for `execution_id`. `None` means the bound is sat (or the
     /// execution is already starting); the caller must not claim a slot.
     pub(super) fn try_begin(&self, execution_id: &str, pool: DispatchPool) -> Option<StartGuard> {
+        self.try_begin_inner(execution_id, pool, None)
+    }
+
+    pub(super) fn register_explicit(&self, pool: DispatchPool) -> StartWaiter {
+        let mut state = self.inner.lock();
+        state.next_token += 1;
+        let token = state.next_token;
+        state.waiters.push_back(Waiter { token, pool });
+        StartWaiter {
+            inner: Arc::clone(&self.inner),
+            token,
+            coordinator: None,
+        }
+    }
+
+    pub(super) fn try_begin_explicit(
+        &self,
+        execution_id: &str,
+        pool: DispatchPool,
+        waiter: &StartWaiter,
+    ) -> Option<StartGuard> {
+        self.try_begin_inner(execution_id, pool, Some(waiter.token))
+    }
+
+    fn try_begin_inner(&self, execution_id: &str, pool: DispatchPool, waiter_token: Option<u64>) -> Option<StartGuard> {
         let now = Instant::now();
         let mut state = self.inner.lock();
         state.held.retain(|held_id, held| {
@@ -111,18 +178,18 @@ impl StartPacer {
         if state.held.contains_key(execution_id) {
             return None;
         }
-        // Keep two startup positions available to the other pools even when
-        // main has a large backlog. The total bound still applies to all pools.
-        let main_full = pool == DispatchPool::Main
-            && state
-                .held
-                .values()
-                .filter(|held| held.pool == DispatchPool::Main)
-                .count()
-                >= self.inner.max.saturating_sub(RESERVED_NON_MAIN_STARTS).max(1);
-        if state.held.len() >= self.inner.max || main_full {
+        // Main waiters at their pool bound must not block reserved positions.
+        let first_eligible = state
+            .waiters
+            .iter()
+            .find(|waiter| state.has_room(self.inner.max, waiter.pool))
+            .map(|waiter| waiter.token);
+        if !state.has_room(self.inner.max, pool) || first_eligible.is_some_and(|token| Some(token) != waiter_token) {
             state.denied = true;
             return None;
+        }
+        if let Some(token) = waiter_token {
+            state.waiters.retain(|waiter| waiter.token != token);
         }
         state.next_token += 1;
         let token = state.next_token;
@@ -187,6 +254,61 @@ mod tests {
     use super::*;
 
     const HOLD: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn explicit_waiters_take_the_next_permit_before_a_ready_backlog() {
+        let pacer = StartPacer::new(2, HOLD);
+        let first = pacer.try_begin("starting-a", DispatchPool::Review).unwrap();
+        let _second = pacer.try_begin("starting-b", DispatchPool::Review).unwrap();
+        let explicit = pacer.register_explicit(DispatchPool::Review);
+        let later = pacer.register_explicit(DispatchPool::Review);
+        assert!(
+            pacer
+                .try_begin_explicit("explicit", DispatchPool::Review, &explicit)
+                .is_none()
+        );
+        drop(first);
+        // A drain can run immediately on release, ahead of the launch's next poll.
+        for id in ["ready-a", "ready-b", "ready-c"] {
+            assert!(pacer.try_begin(id, DispatchPool::Review).is_none());
+        }
+        assert!(
+            pacer
+                .try_begin_explicit("later", DispatchPool::Review, &later)
+                .is_none()
+        );
+        let _start = pacer
+            .try_begin_explicit("explicit", DispatchPool::Review, &explicit)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_explicit_waiter_unblocks_the_next_launch_and_drain() {
+        let pacer = StartPacer::new(1, HOLD);
+        let starting = pacer.try_begin("starting", DispatchPool::Review).unwrap();
+        let cancelled = pacer.register_explicit(DispatchPool::Review);
+        let next = pacer.register_explicit(DispatchPool::Review);
+        drop(starting);
+        assert!(pacer.try_begin_explicit("next", DispatchPool::Review, &next).is_none());
+        drop(cancelled);
+        let start = pacer.try_begin_explicit("next", DispatchPool::Review, &next).unwrap();
+        drop(next);
+        drop(start);
+        let cancelled = pacer.register_explicit(DispatchPool::Review);
+        assert!(pacer.try_begin("ready", DispatchPool::Review).is_none());
+        drop(cancelled);
+        assert!(pacer.try_begin("ready", DispatchPool::Review).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_ineligible_main_waiter_leaves_reserved_capacity_available() {
+        let pacer = StartPacer::new(MAX_CONCURRENT_WORKER_STARTS, HOLD);
+        let _main: Vec<_> = (0..MAX_CONCURRENT_WORKER_STARTS - RESERVED_NON_MAIN_STARTS)
+            .map(|i| pacer.try_begin(&format!("main-{i}"), DispatchPool::Main).unwrap())
+            .collect();
+        let _waiter = pacer.register_explicit(DispatchPool::Main);
+        assert!(pacer.try_begin("review", DispatchPool::Review).is_some());
+    }
 
     #[tokio::test]
     async fn main_backlog_leaves_room_for_other_pools() {

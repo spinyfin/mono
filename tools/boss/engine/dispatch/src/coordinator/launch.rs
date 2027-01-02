@@ -585,6 +585,7 @@ impl ExecutionCoordinator {
         }
         // Explicit launches keep their slot/admission semantics, but share
         // startup headroom with the drain across repositories and entry points.
+        let mut start_waiter = None;
         let start = loop {
             if let Some(finish) = self
                 .abort_if_no_longer_claimed(execution, worker_id, &mut spawn_claim)
@@ -598,11 +599,16 @@ impl ExecutionCoordinator {
             {
                 break None;
             }
-            if let Some(start) = self
-                .start_pacer
-                .try_begin(&execution.id, self.dispatch_pool_for(execution))
-            {
+            let pool = self.dispatch_pool_for(execution);
+            let waiter = start_waiter
+                .get_or_insert_with(|| self.start_pacer.register_explicit(pool).with_kick(Arc::clone(self)));
+            if let Some(start) = self.start_pacer.try_begin_explicit(&execution.id, pool, waiter) {
                 break Some(start.with_kick(Arc::clone(self)));
+            }
+            // No lease is attempted while startup is paced. Free the repo's
+            // headroom for other pools and later explicit launches.
+            if claim.lease_attempt.take().is_some() {
+                self.kick();
             }
             if let Some(updated) = self.record_dispatch_wait_reason(execution, WAITING_FOR_WORKER_STARTS_REASON, None) {
                 self.publish_dispatch_runtime_changed(&[updated], "explicit_launch_start_wait")
@@ -610,6 +616,7 @@ impl ExecutionCoordinator {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        drop(start_waiter);
         if claim.lease_attempt.is_none() && !self.spoke_lease_retry_skips_repo_bound(execution) {
             if let Some(guard) = self
                 .repo_lease_limiter
@@ -656,7 +663,9 @@ impl ExecutionCoordinator {
             self.recover_failed_dispatch(execution, worker_id, &err).await;
             return Err(err);
         }
-        if let Some(start) = start {
+        if let Some(start) = start
+            && self.is_driving_run(&execution.id)
+        {
             start.detach();
         }
         spawn_claim.disarm();
