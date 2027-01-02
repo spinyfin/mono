@@ -301,8 +301,9 @@ pub struct DriverAllocationWait {
     /// hold: Bedrock's share is unchanged.
     #[builder(default)]
     pub bedrock_concurrency: bool,
-    /// OpenRouter is at its stored worker maximum. Unlike the other caps this
-    /// never overflows to another driver: the work waits.
+    /// OpenRouter is at its stored worker maximum and no other eligible driver
+    /// remains (or the row is explicitly pinned to OpenRouter). Distinct from a
+    /// quota hold: OpenRouter's share is unchanged.
     #[builder(default)]
     pub openrouter_concurrency: bool,
     /// Reason Bedrock is held by its monthly dollar limit (or fail-closed when

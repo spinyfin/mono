@@ -37,6 +37,17 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
     };
+
+    /// Unpinned OpenRouter work over the worker maximum overflows onto remaining
+    /// eligible drivers. Off restores waiting at the OpenRouter maximum.
+    pub const OPENROUTER_CONCURRENCY_OVERFLOW: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "openrouter_concurrency_overflow",
+        category: "dispatch",
+        description: "Overflow unpinned OpenRouter work onto remaining eligible drivers when OpenRouter is at its worker maximum. DEFAULT ON. Turn off to restore waiting at the OpenRouter maximum; Kiro and Bedrock overflow, caps, budgets and traffic shares are unchanged.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
 }
 
 pub(crate) fn enabled(conn: &crate::Connection) -> crate::Result<bool> {
@@ -55,5 +66,11 @@ impl crate::WorkDb {
         let conn = self.connect()?;
         anyhow::ensure!(enabled(&conn)?, "runbook surface is disabled");
         Ok(())
+    }
+
+    /// Mirror of `openrouter_concurrency_overflow`. Off restores waiting at the
+    /// OpenRouter worker maximum for unpinned work.
+    pub fn set_openrouter_concurrency_overflow(&self, enabled: bool) -> crate::Result<()> {
+        self.set_metadata(OPENROUTER_CONCURRENCY_OVERFLOW.name, &enabled.to_string())
     }
 }

@@ -18,7 +18,7 @@ fn render(setting: &OpenRouterMaxWorkersSetting, json: bool) -> Result<String> {
         return Ok(serde_json::to_string(setting)?);
     }
     Ok(format!(
-        "{}\nWork over the maximum waits. Lowering it stops no running worker.",
+        "{}\nUnpinned work over the maximum overflows onto remaining eligible drivers; pinned work waits. Lowering it stops no running worker.",
         maximum_line(setting)
     ))
 }

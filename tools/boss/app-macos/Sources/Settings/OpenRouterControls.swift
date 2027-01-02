@@ -93,7 +93,7 @@ private struct OpenRouterWorkersControl: View {
             }
             .accessibilityLabel("OpenRouter maximum workers")
             .accessibilityValue("\(setting.maxWorkers)")
-            Text("OpenRouter work over the maximum waits for a free slot.")
+            Text("Unpinned work over the maximum moves to another eligible provider; pinned work waits.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

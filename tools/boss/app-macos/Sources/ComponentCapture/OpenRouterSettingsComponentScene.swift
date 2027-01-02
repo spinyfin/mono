@@ -11,7 +11,7 @@ enum OpenRouterSettingsComponentScene {
         name: "openrouter-settings",
         summary: "Engine Settings OpenRouter share, weekly limit, workers and quota row",
         defaultSize: CGSize(width: columnWidth * 2, height: 1100),
-        states: ["share-on", "limits", "limits-other", "quota"],
+        states: ["share-on", "limits", "limits-other", "quota", "workers"],
         makeView: { context in AnyView(makeView(state: context.state ?? "share-on", size: context.size)) }
     )
 
@@ -122,6 +122,7 @@ enum OpenRouterSettingsComponentScene {
             case "limits": controlColumns(limitVariants)
             case "limits-other": controlColumns(otherVariants)
             case "quota": quotaColumns()
+            case "workers": workersColumn()
             default: shareColumns()
             }
         }
@@ -139,6 +140,15 @@ enum OpenRouterSettingsComponentScene {
                 .environmentObject(model)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// The maximum-workers stepper and its overflow caption, isolated.
+    private static func workersColumn() -> some View {
+        column("Maximum workers", model: model(okay)) {
+            Section("Driver Traffic") {
+                OpenRouterControls()
+            }
+        }
     }
 
     /// Both Driver Traffic views with OpenRouter taking a share.

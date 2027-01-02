@@ -650,8 +650,10 @@ enum DispatchAction {
         set: Option<u32>,
     },
     /// Get or set the largest number of concurrent OpenRouter workers (1-8,
-    /// default 1). Work over the maximum waits. Lowering it stops no running
-    /// worker. With no `--set`, prints the maximum.
+    /// default 1). Unpinned work over the maximum overflows onto remaining
+    /// eligible drivers; pinned work (or unpinned work with no eligible
+    /// alternative) waits. Lowering it stops no running worker. With no `--set`,
+    /// prints the maximum.
     OpenrouterConcurrency {
         /// Set the maximum; the engine refuses values outside its bounds.
         #[arg(long)]
