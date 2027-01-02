@@ -1625,7 +1625,7 @@ fn apply_pr_created(
     tx: &Transaction<'_>,
     execution_id: &str,
     payload_json: &str,
-    flags: ProposalApplyFlags,
+    _flags: ProposalApplyFlags,
 ) -> Result<ApplyDecision> {
     let payload: PrCreatedProposalPayload =
         serde_json::from_str(payload_json).context("pr_created proposal payload_json did not deserialize")?;
