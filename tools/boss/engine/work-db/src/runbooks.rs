@@ -272,9 +272,11 @@ impl WorkDb {
         let replacement_release =
             already_checked && matches!((old_build, new_build), (Some(old), Some(new)) if old != new);
         let update_satisfied_at = state == "CHECKED" && (!already_checked || replacement_release);
+        let clear_stale = result.outcome != CheckOutcome::InProgress;
         let now = now_string();
         tx.execute(
-            "UPDATE runbook_step_states SET state = ?3, check_stale = 0, last_checked_at = ?4,
+            "UPDATE runbook_step_states SET state = ?3,
+            check_stale = CASE WHEN ?9 THEN 0 ELSE check_stale END, last_checked_at = ?4,
             satisfied_at = CASE WHEN ?7 THEN ?4 ELSE satisfied_at END,
             regressed_at = CASE WHEN ?3 = 'REGRESSED' THEN COALESCE(regressed_at, ?4) ELSE NULL END,
             evidence_summary = ?5, evidence_detail_json = COALESCE(?6, evidence_detail_json),
@@ -289,7 +291,8 @@ impl WorkDb {
                 result.summary,
                 result.detail.as_ref().map(serde_json::to_string).transpose()?,
                 update_satisfied_at,
-                preserve_in_flight
+                preserve_in_flight,
+                clear_stale
             ],
         )?;
         event(&tx, run, step, state, "check", &result.summary)?;

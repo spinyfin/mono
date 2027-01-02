@@ -1025,13 +1025,19 @@ impl CheckRunner {
             }
             // If #N expired after TestFlight's 90-day window, try adopting a newer
             // passed + VALID + unexpired release build before reporting regression.
+            // While a replacement is still building, keep reporting the expired build
+            // as a failure but carry its poll hints so polling continues.
             if is_expired
                 && let Some(replacement) = self
                     .find_recent_matching_build(&context, branch, Some(verified_num))
                     .await?
-                && replacement.outcome == CheckOutcome::Pass
             {
-                return Ok(replacement);
+                if replacement.outcome == CheckOutcome::Pass {
+                    return Ok(replacement);
+                }
+                if replacement.outcome == CheckOutcome::InProgress {
+                    return Ok(eval.with_poll_hints(replacement.poll_hints));
+                }
             }
             return Ok(eval);
         }
@@ -1222,8 +1228,11 @@ impl CheckRunner {
             CheckKind::BuildkiteApi => (DEFAULT_BUILDKITE_TIMEOUT, MAX_BUILDKITE_TIMEOUT),
             CheckKind::AppleSigningFiles => (DEFAULT_APPLE_SIGNING_TIMEOUT, MAX_APPLE_SIGNING_TIMEOUT),
             CheckKind::Composite => {
+                let release_form = spec.parameters.get("mode").and_then(Value::as_str) == Some("testflight_release");
                 let sum: Duration = spec.all_of.iter().map(|child| self.timeout_for_spec(child)).sum();
-                let default = if sum.is_zero() {
+                let default = if release_form {
+                    (DEFAULT_BUILDKITE_TIMEOUT + DEFAULT_ASC_TIMEOUT).min(self.config.max_timeout)
+                } else if sum.is_zero() {
                     self.config.default_timeout
                 } else {
                     sum.min(self.config.max_timeout)

@@ -620,6 +620,42 @@ fn in_progress_preserves_verified_truth_and_active_action_states() {
 }
 
 #[test]
+fn runbooks_in_progress_after_definition_change_keeps_stale_and_does_not_unlock_dependents() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = checked_step("setup") + &checked_step("release").replace("after=none", "after=setup");
+    let run = db.reconcile_runbook(&id, &source, None).unwrap();
+    db.record_runbook_check(&run, "setup", &result(&db, &id, "setup", CheckOutcome::Pass))
+        .unwrap();
+    assert_eq!(state(&db, &id, "setup").state, StepState::Checked);
+    assert_eq!(state(&db, &id, "release").state, StepState::Ready);
+
+    let changed = checked_step("setup").replace("query: ready", "query: new_contract")
+        + &checked_step("release").replace("after=none", "after=setup");
+    db.reconcile_runbook(&id, &changed, None).unwrap();
+    assert!(state(&db, &id, "setup").check_stale);
+    assert_eq!(state(&db, &id, "release").state, StepState::Blocked);
+
+    db.record_runbook_check(&run, "setup", &result(&db, &id, "setup", CheckOutcome::InProgress))
+        .unwrap();
+    let stale_in_progress = state(&db, &id, "setup");
+    assert_eq!(stale_in_progress.state, StepState::Checked);
+    assert!(stale_in_progress.check_stale);
+    assert_eq!(state(&db, &id, "release").state, StepState::Blocked);
+    assert_ne!(
+        db.get_task_including_deleted(&id).unwrap().unwrap().status,
+        TaskStatus::Done
+    );
+
+    db.record_runbook_check(&run, "setup", &result(&db, &id, "setup", CheckOutcome::Pass))
+        .unwrap();
+    let reverified = state(&db, &id, "setup");
+    assert_eq!(reverified.state, StepState::Checked);
+    assert!(!reverified.check_stale);
+    assert_eq!(state(&db, &id, "release").state, StepState::Ready);
+}
+
+#[test]
 fn runbooks_reconcile_preserves_truth_and_claims_are_not_truth() {
     let (_dir, db) = open_db();
     let id = task(&db);
