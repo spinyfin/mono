@@ -15,6 +15,9 @@ package final class DiffCanvasView: NSView {
     var theme = DiffTheme.system
     var layoutModel: DiffLayout? {
         didSet {
+            if layoutModel == nil {
+                hideInlineContentForMissingLayout()
+            }
             if layoutModel?.picksLines != oldValue?.picksLines { updateTrackingAreas() }
         }
     }
@@ -124,7 +127,6 @@ package final class DiffCanvasView: NSView {
     /// Hosted views, kept after they leave the screen so editing state is not
     /// thrown away. `layout()` positions them and hides only what has no row.
     var inlineViews: [String: DiffInlineContentHostView] = [:]
-    var inlineMeasured: [String: (height: CGFloat, natural: CGFloat)] = [:]
     var onInlineMeasurements: (([DiffInlineMeasurement]) -> Void)?
     /// A hosted view changed size and asked for a layout pass.
     package var inlineLayoutPending = false
