@@ -1241,11 +1241,21 @@ async fn broken_main_exception_block_renders_when_remediation_diff_review_is_off
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
             .max_embed_diff_lines(500)
-            .feature_flags(flags)
+            .feature_flags(flags.clone())
             .build(),
     )
     .await
     .unwrap();
+    assert!(
+        !composed.prompt_text.contains("HARD BOUNDARY"),
+        "{}",
+        composed.prompt_text
+    );
+    assert!(
+        !composed.prompt_text.contains("embedded diff and file list are scoped"),
+        "{}",
+        composed.prompt_text
+    );
     assert!(
         composed
             .prompt_text
@@ -1268,6 +1278,72 @@ async fn broken_main_exception_block_renders_when_remediation_diff_review_is_off
             .prompt_text
             .contains("do **not** add `broken_main_test_fix_approved`"),
         "leaf prompt must use ReviewerReport output instruction:\n{}",
+        composed.prompt_text
+    );
+    let batch_id = db
+        .review_batch_member_for_execution(&execs[0].id)
+        .unwrap()
+        .unwrap()
+        .batch_id;
+    for exec in &execs {
+        let payload = ReviewReportProposalPayload {
+            batch_id: batch_id.clone(),
+            target_sha: repaired_head.to_owned(),
+            report: serde_json::json!({
+                "batch_id": batch_id, "pr_url": pr_url, "target_sha": repaired_head,
+                "phase": "pre_merge", "summary": "Only repairs the broken-main test.",
+                "coverage": { "files_inspected": ["tools/boss/engine/other/src/lib.rs"], "files_omitted": [], "limitations": [] },
+                "findings": []
+            }),
+        };
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &exec.id,
+            work_item_id: &chore.id,
+            kind: ProposalKind::ReviewReport,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: &format!("unscoped-report-{}", exec.id),
+        })
+        .unwrap()
+        .unwrap();
+    }
+    let supervisor = db
+        .review_batch_members(&batch_id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == ReviewBatchMemberRole::Supervisor)
+        .and_then(|m| m.execution_id)
+        .expect("supervisor execution");
+    let supervisor = db.get_execution(&supervisor).unwrap();
+    let composed = compose_worker_spawn(
+        &db,
+        "review-1",
+        &supervisor,
+        &root_work_item,
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .max_embed_diff_lines(500)
+            .feature_flags(flags)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        composed
+            .prompt_text
+            .contains("## Broken-main test-fix exception check — REQUIRED"),
+        "{}",
+        composed.prompt_text
+    );
+    assert!(
+        composed.prompt_text.contains("broken_main_test_fix_approved"),
+        "{}",
+        composed.prompt_text
+    );
+    assert!(
+        !composed.prompt_text.contains("HARD BOUNDARY"),
+        "{}",
         composed.prompt_text
     );
 }

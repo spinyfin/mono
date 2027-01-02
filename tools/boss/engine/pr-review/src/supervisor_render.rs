@@ -116,7 +116,15 @@ pub fn render_supervisor_initial_prompt(
     configured_roles: &[SupervisorSourceRole],
     repo_slug: &str,
 ) -> String {
-    render_supervisor_initial_prompt_with_remediation(brief, destination, reports, configured_roles, repo_slug, None)
+    render_supervisor_initial_prompt_with_remediation(
+        brief,
+        destination,
+        reports,
+        configured_roles,
+        repo_slug,
+        None,
+        None,
+    )
 }
 
 /// Like [`render_supervisor_initial_prompt`], optionally scoping consolidation
@@ -129,6 +137,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
     configured_roles: &[SupervisorSourceRole],
     repo_slug: &str,
     remediation_review: Option<&crate::types::RemediationReviewContext>,
+    broken_main_exception: Option<&crate::types::BrokenMainTestExceptionContext>,
 ) -> String {
     let reported_roles: Vec<SupervisorSourceRole> = reports.iter().map(|r| r.role).collect();
     let missing_roles: Vec<&'static str> = configured_roles
@@ -169,7 +178,21 @@ pub fn render_supervisor_initial_prompt_with_remediation(
     let remediation_scope_block = remediation_review
         .map(crate::delta_render::render_supervisor_remediation_scope_block)
         .unwrap_or_default();
-    let broken_main_schema_tail = if remediation_review.is_some_and(|r| r.broken_main_test_exception.is_some()) {
+    let independent_exception_block = if remediation_review.is_none() {
+        broken_main_exception
+            .map(|exc| {
+                crate::delta_render::render_broken_main_test_exception_block_for_role(
+                    exc,
+                    crate::delta_render::BrokenMainPromptRole::Verdict,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let broken_main_schema_tail = if broken_main_exception.is_some()
+        || remediation_review.is_some_and(|r| r.broken_main_test_exception.is_some())
+    {
         ",\n  \"broken_main_test_fix_approved\": false"
     } else {
         ""
@@ -196,7 +219,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
          {brief_block}\
          **PR:** {pr_url}\n\
          \n\
-         {remediation_scope_block}\
+         {remediation_scope_block}{independent_exception_block}\
          {brief_conformance}\
          {repo_rule_precedence}\
          {supervisor_repo_rule_drop}\

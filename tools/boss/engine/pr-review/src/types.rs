@@ -72,6 +72,8 @@ pub struct PrReviewContext {
     /// stands for an approved commit and an automatic remediation (conflict
     /// resolution, rebase, or CI fix) produced this head.
     pub remediation_review: Option<RemediationReviewContext>,
+    /// Exception verification does not imply remediation-only review scope.
+    pub broken_main_test_exception: Option<BrokenMainTestExceptionContext>,
 }
 
 /// Evidence and scope details when an automatic repair's out-of-scope edits are

@@ -45,6 +45,7 @@ pub(super) async fn assess_review_fix(
             settle: SettleOptions::default(),
             remediation_diff_review: false,
             broken_main_test_exception: false,
+            broken_main_probe: None,
         },
     )
     .await
@@ -357,11 +358,26 @@ async fn assess_comparison(
                         )
                     });
                     if options.broken_main_test_exception
+                        && escalation.broken_main_exception_eligible
                         && note.reason == boss_protocol::MergeRequestEndReason::OutsideScope
                         && !note.files.is_empty()
-                        && let Some(assessment) =
-                            broken_main::try_start_broken_main_exception(db, intent, head, delta_review, &mut note)
+                        && let Some(assessment) = match options.broken_main_probe {
+                            Some(probe) => {
+                                broken_main::try_start_broken_main_exception_with_probe(
+                                    db,
+                                    intent,
+                                    head,
+                                    delta_review,
+                                    &mut note,
+                                    probe,
+                                )
                                 .await?
+                            }
+                            None => {
+                                broken_main::try_start_broken_main_exception(db, intent, head, delta_review, &mut note)
+                                    .await?
+                            }
+                        }
                     {
                         return Ok(assessment);
                     }

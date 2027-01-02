@@ -12,6 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Runtime flag shared by broken-main exception admission and approval.
+pub const MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG: &str = "merge_intent_broken_main_test_exception";
+
 /// The request stands: a merge attempt is in flight, or the engine is
 /// fixing whatever ended the last one.
 pub const MERGE_INTENT_ACTIVE: &str = "active";

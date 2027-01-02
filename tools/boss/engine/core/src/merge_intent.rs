@@ -50,13 +50,15 @@ pub struct SettleOptions {
 /// Runtime options pairing [`SettleOptions`] with the
 /// `merge_intent_remediation_diff_review` and
 /// `merge_intent_broken_main_test_exception` kill-switch states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct RemediationSettleOptions {
     pub settle: SettleOptions,
     /// Whether `merge_intent_remediation_diff_review` is enabled.
     pub remediation_diff_review: bool,
     /// Whether `merge_intent_broken_main_test_exception` is enabled.
     pub broken_main_test_exception: bool,
+    /// Override the live evidence probe for deterministic settlement tests.
+    pub broken_main_probe: Option<&'static dyn boss_engine_merge_intent_review::broken_main::MainTestEvidenceProbe>,
 }
 
 /// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
@@ -540,6 +542,7 @@ pub async fn settle_after_clean_probe_with_options(
             settle: options,
             remediation_diff_review: true,
             broken_main_test_exception: true,
+            broken_main_probe: None,
         },
     )
     .await;
@@ -733,6 +736,7 @@ async fn settle_with_delta_options(
             settle: options,
             remediation_diff_review: true,
             broken_main_test_exception: true,
+            broken_main_probe: None,
         },
         false,
     )
@@ -1316,6 +1320,7 @@ async fn settle_with_remediation_options(
                                 settle: options,
                                 remediation_diff_review,
                                 broken_main_test_exception,
+                                broken_main_probe: full_options.broken_main_probe,
                             },
                         )
                         .await?

@@ -7,7 +7,7 @@
 use boss_engine_merge_intent_review::broken_main::{
     BrokenMainEligibility, BrokenMainEvaluationInput, BrokenMainEvidenceKind, BrokenMainEvidenceRecord,
     CandidateMainWait, CandidateRemediation, EVIDENCE_WINDOW_SECS, LiveMainTestEvidenceProbe, MainTestEvidenceProbe,
-    evaluate_broken_main_evidence,
+    evaluate_broken_main_evidence, format_list,
 };
 use boss_protocol::{MergeIntent, MergeRequestEndReason, MergeRequestEnded};
 use boss_work_db::{
@@ -16,10 +16,6 @@ use boss_work_db::{
 };
 
 use super::{DeltaReviewDispatcher, continuation};
-
-fn format_list(items: &[String]) -> String {
-    items.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
-}
 
 fn ending_with_reason(mut note: MergeRequestEnded, condition_detail: String) -> MergeRequestEnded {
     note.reason = MergeRequestEndReason::OutsideScope;

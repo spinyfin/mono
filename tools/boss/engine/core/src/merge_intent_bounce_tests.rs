@@ -1105,6 +1105,7 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
     let review = BounceDecisionReview::repair(
         MergeHeadBounceReason::ReviewedCommitsRewritten,
         Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             reason: note.detail.clone(),
             detail: note.detail.clone(),
             review: None,

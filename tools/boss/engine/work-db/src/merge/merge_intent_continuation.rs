@@ -2068,6 +2068,22 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     };
     let intent = crate::merge_intent::query_intent(tx, "id = ?1", [&intent_id])?
         .expect("active intent selected in this transaction");
+    if let Some(exc) = crate::broken_main_test_exception::awaiting_exception_in(tx, &intent_id, head)? {
+        let enabled: bool = tx.query_row(
+            "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
+            [boss_protocol::MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG],
+            |row| row.get(0),
+        )?;
+        if !enabled {
+            crate::broken_main_test_exception::reject_and_end_in_tx(
+                tx,
+                pending,
+                &exc,
+                "The automatic fix made changes outside the approved PR's scope beyond conflict reconciliation. Review these changes before requesting the merge again.",
+            )?;
+            return Ok(false);
+        }
+    }
     let findings_head = merge_intent_review_fix_head_accounted_in(tx, &intent, head)?;
     let repair_head = merge_intent_repaired_head_in(tx, &intent, head)?;
     // A new repair must first pass the scope/owner-decision comparison.

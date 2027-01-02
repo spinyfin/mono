@@ -96,6 +96,10 @@ pub struct RepairReviewContext {
 /// requires, or reverses an explicit owner decision recorded on the item).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerJudgementEscalation {
+    /// Whether owner-decision validation permits considering the exception.
+    /// Absent fields in older recorded decisions fail closed.
+    #[serde(default)]
+    pub broken_main_exception_eligible: bool,
     pub ending: Option<Box<boss_protocol::MergeRequestEnded>>,
     /// Concrete plain-language context explaining what changed and why it needs
     /// the owner's call.
@@ -410,23 +414,27 @@ impl LiveRepairReview {
         if let Some(ending) = ending::missing_main(&comparison, renames, main_aware) {
             return Ok(ending);
         }
-        if let Some(ending) = ending::outside_scope(&comparison) {
-            // Evaluate recorded owner decisions before returning OutsideScope
-            // so a broken-main test-fix exception can never bypass an
-            // unconditional ReversedOwnerDecision ending.
-            if !context.owner_decisions.is_empty()
-                && let Ok(decision) =
-                    assess_comparison_with_context_and_main_aware(&comparison, reviewer, context, renames, main_aware)
-                        .await
-                && matches!(
-                    &decision,
-                    Decision::NeedsOwnerJudgement(esc)
-                        if esc.ending.as_deref().is_some_and(|note| {
-                            note.reason == boss_protocol::MergeRequestEndReason::ReversedOwnerDecision
-                        })
-                )
-            {
-                return Ok(decision);
+        if let Some(mut ending) = ending::outside_scope(&comparison) {
+            if !context.owner_decisions.is_empty() {
+                let checked = ValidatedReviewer {
+                    inner: reviewer,
+                    validated: std::sync::atomic::AtomicBool::new(false),
+                };
+                let decision =
+                    assess_comparison_with_context_and_main_aware(&comparison, &checked, context, renames, main_aware)
+                        .await;
+                if let Ok(decision) = decision
+                    && matches!(&decision, Decision::NeedsOwnerJudgement(esc)
+                        if esc.ending.as_deref().is_some_and(|note|
+                            note.reason == boss_protocol::MergeRequestEndReason::ReversedOwnerDecision))
+                {
+                    return Ok(decision);
+                }
+                if !checked.validated.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Decision::NeedsOwnerJudgement(ref mut escalation) = ending
+                {
+                    escalation.broken_main_exception_eligible = false;
+                }
             }
             return Ok(ending);
         }
@@ -679,6 +687,33 @@ trait SemanticReviewer: Send + Sync {
     /// that validates its answer against that comparison itself.
     async fn review_submission(&self, prompt: String, _submission: &Submission<'_>) -> StructuredCallOutcome<Reply> {
         self.review(prompt).await
+    }
+}
+
+/// Tracks a successfully parsed model verdict, excluding early deterministic
+/// holds, transport failures and malformed model replies.
+struct ValidatedReviewer<'a> {
+    inner: &'a dyn SemanticReviewer,
+    validated: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SemanticReviewer for ValidatedReviewer<'_> {
+    async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply> {
+        self.inner.review(prompt).await
+    }
+
+    async fn review_submission(&self, prompt: String, submission: &Submission<'_>) -> StructuredCallOutcome<Reply> {
+        let outcome = self.inner.review_submission(prompt, submission).await;
+        if let StructuredCallOutcome::Success(reply) = &outcome
+            && submission
+                .kind
+                .parse(reply, submission.comparison, submission.rename_comparison_enabled)
+                .is_ok()
+        {
+            self.validated.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        outcome
     }
 }
 
@@ -1013,12 +1048,14 @@ fn maybe_escalate_out_of_scope(decision: Decision, comparison: &RangeDiff, main_
     );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             ending: Some(Box::new(ending.clone())),
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{}", review.detail),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             ending: Some(Box::new(ending.clone())),
             reason,
             detail: format!("Out-of-scope files: {files_list}\n\n{detail}"),
@@ -1482,12 +1519,14 @@ fn maybe_escalate_reversed_owner_decision(
     );
     match decision {
         Decision::StructuredNeedsReview(review) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             ending: Some(Box::new(ending.clone())),
             reason,
             detail: review.detail.clone(),
             review: Some(review),
         }),
         Decision::NeedsReview(detail) => Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             ending: Some(Box::new(ending.clone())),
             reason,
             detail,

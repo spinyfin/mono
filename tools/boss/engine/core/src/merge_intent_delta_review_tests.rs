@@ -63,6 +63,7 @@ fn ended_note(reason: boss_protocol::MergeRequestEndReason, count: usize) -> bos
 
 fn ending_review(note: boss_protocol::MergeRequestEnded) -> FixedDecisionReview {
     FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         reason: note.detail.clone(),
         detail: note.detail.clone(),
         review: None,
@@ -1368,6 +1369,7 @@ async fn recovered_parked_item_still_ends_on_owner_judgement() {
     assert_eq!(f.open_decision_chores().len(), 1);
 
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         ending: None,
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
@@ -1472,6 +1474,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, REVISED, false);
     assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         ending: None,
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),

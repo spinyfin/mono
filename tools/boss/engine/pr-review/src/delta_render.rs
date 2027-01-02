@@ -131,6 +131,15 @@ pub fn render_delta_rereviewer_initial_prompt(
             repo_slug,
         );
     }
+    let independent_exception_block = ctx
+        .and_then(|c| c.broken_main_test_exception.as_ref())
+        .map(|exc| render_broken_main_test_exception_block_for_role(exc, BrokenMainPromptRole::Verdict))
+        .unwrap_or_default();
+    let broken_main_schema_tail = if ctx.is_some_and(|c| c.broken_main_test_exception.is_some()) {
+        ",\n  \"broken_main_test_fix_approved\": false"
+    } else {
+        ""
+    };
     let prior_findings_block = render_prior_findings_block(delta.prior_round.as_ref(), delta.history_rewritten);
     let (delta_diff_step, embedded_delta_diff_section) = render_delta_diff_sections(
         delta.delta_diff_content.as_deref(),
@@ -263,6 +272,7 @@ pub fn render_delta_rereviewer_initial_prompt(
          {brief_block}\
          **PR:** {pr_url}\n\
          {pr_metadata_block}\n\
+         {independent_exception_block}\
          {prior_findings_block}\
          {scope_section}\n\
          \n\
@@ -331,7 +341,7 @@ pub fn render_delta_rereviewer_initial_prompt(
                // set `required_resolution`: \"scope_disposition\" and `resolution_rationale` only when the finding accepts a recorded disposition instead of a code change\n\
              }}\n\
            ],\n\
-           \"contradictions\": []\n\
+           \"contradictions\": []{broken_main_schema_tail}\n\
          }}\n\
          ```\n\
          \n\
@@ -903,6 +913,15 @@ fn render_remediation_rubric_section(scope: &ReviewScope) -> String {
              - Confirm the remediation did not drop approved content or corrupt markdown structure.\n"
         ),
     }
+}
+
+/// Render exception verification for a full-PR leaf review without changing
+/// its review scope.
+pub(crate) fn render_unscoped_exception_block(ctx: Option<&PrReviewContext>) -> String {
+    ctx.filter(|c| c.remediation_review.is_none())
+        .and_then(|c| c.broken_main_test_exception.as_ref())
+        .map(|exc| render_broken_main_test_exception_block_for_role(exc, BrokenMainPromptRole::Leaf))
+        .unwrap_or_default()
 }
 
 /// Scope block injected into batch leaf / legacy reviewer prompts when reviewing

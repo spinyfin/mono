@@ -709,6 +709,7 @@ impl ConflictHandling for CoreSweepHost {
             self.merge.review.as_ref(),
             Some(self.merge.delta_review.as_ref()),
             crate::merge_intent::RemediationSettleOptions {
+                broken_main_probe: None,
                 settle: crate::merge_intent::SettleOptions {
                     auto_review_bounce: self
                         .feature_flags

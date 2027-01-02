@@ -1714,3 +1714,56 @@ async fn remediation_loader_pins_main_to_the_repaired_merge_base_after_main_adva
     assert!(result.contains_finding("src/feature.rs", Some("L31")));
     assert!(!result.contains_finding("src/feature.rs", Some("L80")));
 }
+
+#[tokio::test]
+async fn outside_scope_without_valid_owner_verdict_is_ineligible_for_exception() {
+    // Both transient transport failures and exhausted malformed replies must
+    // preserve the scope ending without granting exception eligibility.
+    let fetcher = ReadyTestFetcher {
+        before_diff: files_diff("base", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
+        after_diff: files_diff(
+            "base",
+            &[
+                ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
+                ("src/other_test.rs", "@@ -1 +1 @@\n-x\n+y"),
+            ],
+        ),
+        main_diff: Ok(files_diff("base", &[])),
+        main_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    for outcome in [
+        StructuredCallOutcome::Transport("reviewer unavailable".into()),
+        StructuredCallOutcome::InvalidOutput("malformed verdict".into()),
+    ] {
+        let model = Reviewer {
+            outcome,
+            prompts: Mutex::new(Vec::new()),
+        };
+        let review = LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
+            .with_lockfile_verification_enabled(|| false)
+            .with_main_snapshot_recovery_enabled(|| false);
+        let ctx = RepairReviewContext {
+            owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
+        };
+        let decision = review
+            .assess_for_ready_with_reviewer(
+                &fetcher,
+                &model,
+                "https://github.com/acme/widget/pull/1",
+                "approved",
+                "repaired",
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let Decision::NeedsOwnerJudgement(escalation) = decision else {
+            panic!("expected OutsideScope escalation, got {decision:?}");
+        };
+        assert!(!escalation.broken_main_exception_eligible);
+        assert_eq!(
+            escalation.ending.unwrap().reason,
+            boss_protocol::MergeRequestEndReason::OutsideScope
+        );
+    }
+}

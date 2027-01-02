@@ -130,9 +130,15 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
 /// `BUILD_ERROR`.
 pub fn extract_failing_test_targets(log: &str) -> Vec<String> {
     let cleaned = super::transient::clean_buildkite_log(log);
+    let flaky: std::collections::HashSet<String> = cleaned
+        .lines()
+        .filter_map(target_from_line)
+        .filter(|(status, _)| status == "FLAKY")
+        .map(|(_, label)| label)
+        .collect();
     let mut labels = Vec::new();
     for (status, label) in cleaned.lines().filter_map(target_from_line) {
-        if matches!(status.as_str(), "FAIL" | "TIMEOUT") && !labels.contains(&label) {
+        if matches!(status.as_str(), "FAIL" | "TIMEOUT") && !flaky.contains(&label) && !labels.contains(&label) {
             labels.push(label);
         }
     }
@@ -844,3 +850,18 @@ esac
 #[cfg(test)]
 #[path = "failure_detail_evidence_tests.rs"]
 mod evidence_tests;
+
+#[cfg(test)]
+mod retry_target_tests {
+    #[test]
+    fn fail_then_flaky_is_not_a_failure() {
+        assert!(
+            super::extract_failing_test_targets("FAIL: //x:test (Exit 1)\n//x:test FLAKY, failed in 1 out of 2")
+                .is_empty()
+        );
+        assert_eq!(
+            super::extract_failing_test_targets("FAIL: //x:test (Exit 1)\n//y:test TIMEOUT"),
+            vec!["//x:test", "//y:test"]
+        );
+    }
+}

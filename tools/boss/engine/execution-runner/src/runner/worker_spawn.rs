@@ -278,6 +278,7 @@ async fn fetch_pr_review_context(pr_url: &str) -> Option<crate::pr_review::PrRev
         merged_parent_deletions: Vec::new(),
         boss_construct_refs,
         remediation_review: None,
+        broken_main_test_exception: None,
     })
 }
 
@@ -650,7 +651,15 @@ pub fn render_batch_supervisor_prompt(
     destination: &crate::pr_review::ReviewerReportDestination,
     repo_slug: &str,
 ) -> anyhow::Result<String> {
-    render_batch_supervisor_prompt_with_remediation(work_db, cycle_root_id, review_brief, destination, repo_slug, None)
+    render_batch_supervisor_prompt_with_remediation(
+        work_db,
+        cycle_root_id,
+        review_brief,
+        destination,
+        repo_slug,
+        None,
+        None,
+    )
 }
 
 fn render_batch_supervisor_prompt_with_remediation(
@@ -660,6 +669,7 @@ fn render_batch_supervisor_prompt_with_remediation(
     destination: &crate::pr_review::ReviewerReportDestination,
     repo_slug: &str,
     remediation_review: Option<&crate::pr_review::RemediationReviewContext>,
+    broken_main_exception: Option<&crate::pr_review::BrokenMainTestExceptionContext>,
 ) -> anyhow::Result<String> {
     let reports = load_batch_leaf_reports(work_db, cycle_root_id, &destination.batch_id)
         .context("loading accepted leaf reports for supervisor prompt")?;
@@ -676,6 +686,7 @@ fn render_batch_supervisor_prompt_with_remediation(
         &configured_roles,
         repo_slug,
         remediation_review,
+        broken_main_exception,
     ))
 }
 
@@ -1670,20 +1681,8 @@ pub async fn compose_worker_spawn(
                     .evidence(exc.evidence.iter().map(|e| e.display_citation()).collect::<Vec<_>>())
                     .build()
             });
-            if remediation_review_scope.is_none()
-                && let Some(ref exc_record) = broken_main_exception_record
-                && let Some(ref exc_ctx) = broken_main_exception_ctx
-            {
-                let rem_ctx = crate::pr_review::RemediationReviewContext::builder()
-                    .approved_head_sha(exc_record.approved_head_sha.clone())
-                    .target_sha(exc_record.head_sha.clone())
-                    .diff_computed(false)
-                    .broken_main_test_exception(exc_ctx.clone())
-                    .build();
-                if let Some(ref mut ctx) = pr_review_context {
-                    ctx.remediation_review = Some(rem_ctx.clone());
-                }
-                remediation_review_ctx = Some(rem_ctx);
+            if let Some(ref mut ctx) = pr_review_context {
+                ctx.broken_main_test_exception = broken_main_exception_ctx.clone();
             }
             if let Some(ref rem_scope) = remediation_review_scope {
                 let fetched_rem_diff = match delta_diff_source.as_deref() {
@@ -1966,6 +1965,7 @@ pub async fn compose_worker_spawn(
                         destination,
                         &reviewer_repo_slug,
                         remediation_review_ctx.as_ref(),
+                        broken_main_exception_ctx.as_ref(),
                     )?
                 }
                 Some((ReviewBatchMemberRole::PostMergeReviewer, _, destination)) => {

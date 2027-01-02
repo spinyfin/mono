@@ -118,12 +118,17 @@ pub trait MainTestEvidenceProbe: Send + Sync {
 
     /// Return:
     /// - `Some(false)` when engine-owned ancestry proves neither commit is an
-    ///   ancestor of the other (diverged / independent PRs).
+    ///   ancestor of the other (diverged; patch evidence is required separately).
     /// - `Some(true)` when one commit contains the other (stacked child or
     ///   parent, or identical).
     /// - `None` when the relationship cannot be determined (caller must fail
     ///   closed and ignore the candidate PR).
     async fn commits_share_pr_lineage(&self, repo_slug: &str, self_head: &str, other_head: &str) -> Option<bool>;
+    /// Positive patch-level independence evidence. Unknown evidence fails closed,
+    /// including a child carrying an earlier rewritten version of this PR.
+    async fn patches_are_independent(&self, _pr: &str, _other: &CandidateRemediation, _heads: &[&str]) -> Option<bool> {
+        None
+    }
 }
 
 /// Production probe using `boss_ci_log_reader` and `boss_github::compare`.
@@ -249,6 +254,81 @@ impl MainTestEvidenceProbe for LiveMainTestEvidenceProbe {
             _ => None,
         }
     }
+    async fn patches_are_independent(&self, pr: &str, other: &CandidateRemediation, heads: &[&str]) -> Option<bool> {
+        if cfg!(test) {
+            return None;
+        }
+        tokio::time::timeout(PROVIDER_CALL_TIMEOUT, independent_patch_files(pr, other, heads))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// Require a default-branch PR at the exact failed head and disjoint authored
+/// file sets from the same immutable default-branch snapshot. GitHub caps compare
+/// inventories at 300 files; reaching the cap is unknown, never independence.
+async fn independent_patch_files(pr: &str, other: &CandidateRemediation, heads: &[&str]) -> Option<bool> {
+    let repo = same_repo(pr, &other.pr_url)?;
+    let endpoint = format!("repos/{repo}");
+    let default_branch = boss_github::gh_runner::run_gh(
+        &["api", &endpoint, "--jq", ".default_branch"],
+        "read repository default branch",
+    )
+    .await
+    .ok()?;
+    let default_branch = default_branch.trim();
+    if default_branch.is_empty() || default_branch == "null" {
+        return None;
+    }
+    let metadata = boss_github::pr_files::fetch_pr_view_json(&other.pr_url, "baseRefName,headRefOid")
+        .await
+        .ok()?;
+    if metadata.get("baseRefName")?.as_str()? != default_branch
+        || metadata.get("headRefOid")?.as_str()? != normalize_trigger_sha(&other.head_sha_at_trigger)
+    {
+        return Some(false);
+    }
+    let branch_endpoint = format!("repos/{repo}/branches/{default_branch}");
+    let main_sha = boss_github::gh_runner::run_gh(
+        &["api", &branch_endpoint, "--jq", ".commit.sha"],
+        "read default branch head",
+    )
+    .await
+    .ok()?;
+    let main_sha = main_sha.trim();
+    if main_sha.is_empty() || main_sha == "null" {
+        return None;
+    }
+    let other_files = contribution_files(&repo, main_sha, normalize_trigger_sha(&other.head_sha_at_trigger)).await?;
+    if heads.is_empty() {
+        return None;
+    }
+    for head in heads {
+        let files = contribution_files(&repo, main_sha, head).await?;
+        if !files.is_disjoint(&other_files) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+async fn contribution_files(repo: &str, main: &str, head: &str) -> Option<BTreeSet<String>> {
+    let raw = boss_github::compare::gh_compare_jq(repo, main, head, ".files")
+        .await
+        .ok()?;
+    let files: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    if files.len() >= 300 {
+        return None;
+    }
+    let mut paths = BTreeSet::new();
+    for file in files {
+        paths.insert(file.get("filename")?.as_str()?.to_owned());
+        if let Some(previous) = file.get("previous_filename") {
+            paths.insert(previous.as_str()?.to_owned());
+        }
+    }
+    Some(paths)
 }
 
 /// Strip merge-queue / trunk trigger prefixes from a remediation trigger head.
@@ -301,7 +381,8 @@ fn check_names_from_json(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn format_list(items: &[String]) -> String {
+/// Render names as a comma-separated list of inline-code spans.
+pub fn format_list(items: &[String]) -> String {
     items.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")
 }
 
@@ -400,7 +481,7 @@ pub async fn evaluate_broken_main_evidence(
                 }
             }
         }
-        if !independent {
+        if !independent || probe.patches_are_independent(input.pr_url, rem, &self_heads).await != Some(true) {
             continue;
         }
         let short_sha = other_sha.get(..7).unwrap_or(other_sha);
@@ -570,6 +651,7 @@ mod tests {
     struct RecordingProbe {
         main_results: Vec<MainTargetFailure>,
         lineage: Option<bool>,
+        patches_independent: Option<bool>,
         probed_urls: Mutex<Vec<String>>,
     }
 
@@ -578,6 +660,7 @@ mod tests {
             Self {
                 main_results,
                 lineage,
+                patches_independent: Some(true),
                 probed_urls: Mutex::new(Vec::new()),
             }
         }
@@ -603,6 +686,14 @@ mod tests {
 
         async fn commits_share_pr_lineage(&self, _repo: &str, _a: &str, _b: &str) -> Option<bool> {
             self.lineage
+        }
+        async fn patches_are_independent(
+            &self,
+            _pr: &str,
+            _other: &CandidateRemediation,
+            _heads: &[&str],
+        ) -> Option<bool> {
+            self.patches_independent
         }
     }
 
@@ -643,6 +734,17 @@ mod tests {
             evaluate_broken_main_evidence(&foreign_input, &probe).await,
             BrokenMainEligibility::NotMet { .. }
         ));
+
+        // A child stacked on an earlier rewritten head is diverged at both
+        // current heads, but its patch still overlaps this PR's contribution.
+        for patches_independent in [Some(false), None] {
+            let mut probe = RecordingProbe::new(vec![], Some(false));
+            probe.patches_independent = patches_independent;
+            let BrokenMainEligibility::NotMet { detail } = evaluate_broken_main_evidence(&input, &probe).await else {
+                panic!("rewritten stacked child must not qualify");
+            };
+            assert!(detail.contains("Condition 1 not met"), "{detail}");
+        }
 
         // Independent same-repo PR qualifies.
         let probe = RecordingProbe::new(vec![], Some(false));

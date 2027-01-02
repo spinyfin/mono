@@ -82,6 +82,14 @@ impl MainTestEvidenceProbe for StubMainProbe {
     async fn commits_share_pr_lineage(&self, _repo_slug: &str, _self_head: &str, _other_head: &str) -> Option<bool> {
         self.lineage
     }
+    async fn patches_are_independent(
+        &self,
+        _pr: &str,
+        _other: &boss_engine_merge_intent_review::broken_main::CandidateRemediation,
+        _heads: &[&str],
+    ) -> Option<bool> {
+        Some(true)
+    }
 }
 
 struct AcceptingMergeExecutor {
@@ -1081,6 +1089,7 @@ async fn kill_switch_off_before_and_during_exception_restores_outside_scope_endi
     let original_detail = note.detail.clone();
     let review = StaticReview(Decision::NeedsOwnerJudgement(
         boss_engine_merge_intent_review::OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
             reason: note.detail.clone(),
             detail: note.detail.clone(),
             review: None,
@@ -1097,6 +1106,7 @@ async fn kill_switch_off_before_and_during_exception_restores_outside_scope_endi
             settle: SettleOptions::default(),
             remediation_diff_review: true,
             broken_main_test_exception: false,
+            broken_main_probe: None,
         },
         false,
     )
@@ -1147,6 +1157,7 @@ async fn kill_switch_off_before_and_during_exception_restores_outside_scope_endi
             settle: SettleOptions::default(),
             remediation_diff_review: true,
             broken_main_test_exception: false,
+            broken_main_probe: None,
         },
         false,
     )
@@ -1254,6 +1265,11 @@ async fn dispatch_error_and_already_reviewed_exhaustion_end_exception_naming_con
 
 #[tokio::test]
 async fn verdict_apply_continues_and_rejects_broken_main_exception() {
+    assert_verdict_apply_broken_main_exception(false).await;
+    assert_verdict_apply_broken_main_exception(true).await;
+}
+
+async fn assert_verdict_apply_broken_main_exception(disable_before_verdict: bool) {
     // Continuing path via production apply_observed_review_verdict_proposal_reporting.
     let f = Scene::new(APPROVED, FIXED);
     f.seed_ci_remediation(
@@ -1263,20 +1279,47 @@ async fn verdict_apply_continues_and_rejects_broken_main_exception() {
         "bazel-build-test",
     );
     f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
-    let mut note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    static PROBE: StubMainProbe = StubMainProbe {
+        evidence: Vec::new(),
+        lineage: Some(false),
+    };
+    let note = Scene::outside_scope_note(APPROVED, FIXED, &[TEST_FILE]);
+    let review = StaticReview(Decision::NeedsOwnerJudgement(
+        boss_engine_merge_intent_review::OwnerJudgementEscalation {
+            broken_main_exception_eligible: true,
+            reason: note.detail.clone(),
+            detail: note.detail.clone(),
+            ending: Some(Box::new(note)),
+            review: None,
+        },
+    ));
+    let _ = settle_with_remediation_options(
+        &f.db,
+        &f.candidate,
+        f.executor.as_ref(),
+        &review,
+        Some(f.dispatcher.as_ref()),
+        RemediationSettleOptions {
+            settle: SettleOptions::default(),
+            remediation_diff_review: true,
+            broken_main_test_exception: true,
+            broken_main_probe: Some(&PROBE),
+        },
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
-        try_start_broken_main_exception_with_probe(
-            &f.db,
-            &f.intent,
-            FIXED,
-            Some(f.dispatcher.as_ref()),
-            &mut note,
-            &StubMainProbe::empty(),
-        )
-        .await
-        .unwrap()
-        .is_some()
+        f.db.awaiting_broken_main_test_exception(&f.intent.id, FIXED)
+            .unwrap()
+            .is_some()
     );
+    if disable_before_verdict {
+        f.db.connect().unwrap().execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, 'false') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [boss_protocol::MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG],
+        ).unwrap();
+    }
     let batch_id: String = f
         .db
         .connect()
@@ -1366,6 +1409,21 @@ async fn verdict_apply_continues_and_rejects_broken_main_exception() {
     let _app =
         f.db.apply_observed_review_verdict_proposal_reporting(&proposal_id, &checker, obs)
             .unwrap();
+    if disable_before_verdict {
+        assert!(f.active_intent().is_none());
+        let ended = f.card().merge_intent.unwrap();
+        assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
+        assert_eq!(ended.approved_head_sha.as_deref(), Some(APPROVED));
+        assert!(f.executor.merges().is_empty());
+        assert_eq!(
+            f.db.broken_main_test_exception(&f.intent.id, FIXED)
+                .unwrap()
+                .unwrap()
+                .status,
+            "rejected"
+        );
+        return;
+    }
     let after = f.active_intent().expect("request must stay active after approval");
     assert_eq!(after.approved_head_sha.as_deref(), Some(FIXED));
     {
@@ -1581,4 +1639,123 @@ async fn verdict_apply_continues_and_rejects_broken_main_exception() {
     assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
     assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_REPAIR_OUTSIDE_SCOPE));
     assert!(f2.executor.merges().is_empty());
+}
+
+#[tokio::test]
+async fn unavailable_owner_verdict_ends_without_broken_main_exception() {
+    static PROBE: StubMainProbe = StubMainProbe {
+        evidence: Vec::new(),
+        lineage: Some(false),
+    };
+    let f = Scene::new(APPROVED, FIXED);
+    f.seed_ci_remediation(
+        (&f.candidate.work_item_id, PR, 5738),
+        (APPROVED, Some(FIXED)),
+        Some(BROKEN_TEST),
+        "bazel-build-test",
+    );
+    f.seed_other_pr_failure(Some(BROKEN_TEST), "bazel-build-test");
+    struct FailingOwnerReview;
+    #[async_trait]
+    impl boss_engine_merge_intent_review::SourceFetcher for FailingOwnerReview {
+        async fn metadata(
+            &self,
+            _: &str,
+        ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
+            Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+                .number(5738)
+                .title("Repair")
+                .base_repository("spinyfin/mono")
+                .head_repository("spinyfin/mono")
+                .head_ref_name("repair")
+                .base_sha("base")
+                .head_sha(FIXED)
+                .changed_files(2)
+                .build())
+        }
+        async fn compare(
+            &self,
+            _: &str,
+            _: &str,
+            head: &str,
+        ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
+            let mut files = vec![serde_json::json!({
+                "filename": "src/feature.rs", "status": "modified", "additions": 1, "deletions": 1,
+                "patch": "@@ -1 +1 @@\n-before\n+approved"
+            })];
+            if head == FIXED {
+                files.push(serde_json::json!({
+                    "filename": TEST_FILE, "status": "modified", "additions": 1, "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-broken\n+fixed"
+                }));
+            }
+            Ok(serde_json::json!({"merge_base_commit": {"sha": "base"}, "files": files}))
+        }
+    }
+    #[async_trait]
+    impl boss_engine_merge_intent_review::RepairReviewAgent for FailingOwnerReview {
+        fn enabled(&self) -> bool {
+            true
+        }
+        async fn review(
+            &self,
+            request: boss_engine_merge_intent_review::RepairReviewRequest,
+        ) -> Result<boss_engine_merge_intent_review::AcceptedReview, String> {
+            assert!(request.user_prompt.contains("Keep exponential backoff"));
+            Err("reviewer unavailable".into())
+        }
+    }
+    #[async_trait]
+    impl RepairReview for FailingOwnerReview {
+        async fn assess_for_ready(
+            &self,
+            pr: &str,
+            approved: &str,
+            head: &str,
+            _: &RepairReviewContext,
+        ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+            let decision = boss_engine_merge_intent_review::LiveRepairReview::new()
+                .with_workspace_snapshots_enabled(|| false)
+                .with_main_snapshot_recovery_enabled(|| false)
+                .with_lockfile_verification_enabled(|| false)
+                .with_main_aware_enabled(|| false)
+                .with_repair_review_agent(Arc::new(FailingOwnerReview))
+                .assess_for_ready_with(
+                    self,
+                    pr,
+                    approved,
+                    head,
+                    &RepairReviewContext {
+                        owner_decisions: vec!["Keep exponential backoff".into()],
+                    },
+                )
+                .await?;
+            assert!(
+                matches!(&decision, Decision::NeedsOwnerJudgement(escalation)
+                if !escalation.broken_main_exception_eligible),
+                "{decision:?}"
+            );
+            Ok(decision)
+        }
+    }
+    let review = FailingOwnerReview;
+    settle_with_remediation_options(
+        &f.db,
+        &f.candidate,
+        f.executor.as_ref(),
+        &review,
+        Some(f.dispatcher.as_ref()),
+        RemediationSettleOptions {
+            settle: SettleOptions::default(),
+            remediation_diff_review: true,
+            broken_main_test_exception: true,
+            broken_main_probe: Some(&PROBE),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(f.active_intent().is_none());
+    assert!(f.db.broken_main_test_exception(&f.intent.id, FIXED).unwrap().is_none());
+    assert!(f.executor.merges().is_empty());
 }
