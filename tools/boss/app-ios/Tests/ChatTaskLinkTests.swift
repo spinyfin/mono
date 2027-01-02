@@ -4,6 +4,7 @@ import XCTest
 @testable import BossIOS
 
 final class ChatTaskLinkTests: XCTestCase {
+    @MainActor
     func testMarkdownLinks() {
         let id = "boss/T" + "42"
         let url = "boss-work-item://reveal/" + id
