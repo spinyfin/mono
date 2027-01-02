@@ -118,7 +118,7 @@ extension WorkCardStatus {
         case .workerQuestionHeld:
             result.summary = "Worker: background reviewer"
             result.tone = .progress
-            result.nextStep = "The background reviewer is evaluating the worker's question. Nothing is needed from you."
+            result.nextStep = "The background reviewer is evaluating why this work stopped. Nothing is needed from you."
         case .revisionHuman:
             result.waitsOnPerson = true
             result.nextStep = task.inProgressRevisionStatus?.nextStep

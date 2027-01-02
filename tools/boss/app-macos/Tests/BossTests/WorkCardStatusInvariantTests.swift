@@ -176,7 +176,7 @@ final class WorkCardStatusInvariantTests: XCTestCase {
             for status in WorkCardStatus.build(task: task, context: .init(column: .review)) {
                 if state == "awaiting_gatekeeper" && status.id == .worker {
                     XCTAssertEqual(status.presentationState(task: task, context: .init(column: .review)), .workerQuestionHeld)
-                    XCTAssertTrue(status.nextStep?.contains("evaluating the worker's question") == true)
+                    XCTAssertTrue(status.nextStep?.contains("evaluating why this work stopped") == true)
                     XCTAssertFalse(status.waitsOnPerson)
                 } else {
                     let before = try XCTUnwrap(baseline.first { $0.id == status.id })

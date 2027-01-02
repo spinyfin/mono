@@ -1195,7 +1195,7 @@ fn waiting_on_ci_running_and_merge_queue_say_nothing_needed_from_you() {
             Some(if rev_status.next_actor.as_deref() == Some("boss") {
                 "Waiting on Boss. Nothing is needed from you."
             } else {
-                "Waiting on the revision's dispatch hold. Nothing is needed from you."
+                "Waiting on the other change. Nothing is needed from you."
             })
         );
         assert_eq!(merge_popover.blockers, rev_status.blockers);

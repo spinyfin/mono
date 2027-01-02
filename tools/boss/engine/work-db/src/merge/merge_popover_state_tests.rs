@@ -83,6 +83,12 @@ fn fixture(state: Presentation) -> (Task, Option<boss_protocol::MergeRequestEnde
                     .work_item_id("dependency").product_id("product").kind("task").title("Dependency")
                     .status("active").build()]).build()));
         }
+        WaitingForRevision => {
+            task.has_in_progress_revision = true;
+            task.in_revision_blocked_only = true;
+            task.in_progress_revision_status = Some(Box::new(boss_protocol::StatusReasonSummary::builder()
+                .tone("pending").summary("Waiting for main checks").next_actor(NEXT_ACTOR_EXTERNAL).build()));
+        }
         ChangesNeedAttention => {
             task.has_in_progress_revision = true;
             task.in_revision_blocked_only = true;

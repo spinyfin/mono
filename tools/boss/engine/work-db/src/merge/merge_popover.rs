@@ -272,7 +272,7 @@ pub(crate) fn attach(
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) {
-    attach_background_review(conn, tasks, chores);
+    let review_triggers = attach_background_review(conn, tasks, chores);
     let scoped_reviewer =
         crate::placement_switch::enabled(conn, crate::flags::SCOPED_MERGE_REVIEWER_STATUS.name).unwrap_or(true);
     let heads = load_current_heads(conn, tasks, chores).unwrap_or_else(|error| {
@@ -335,6 +335,7 @@ pub(crate) fn attach(
                 admissions.iter().any(|candidate| candidate.task_id == card.id),
                 ended_note,
                 scoped_reviewer,
+                review_triggers.get(&card.id).copied(),
             );
             if let Some(repair) = running_repairs.get(&card.id)
                 && (status.running_revision_id.is_none() || repairs_with_their_own_card.contains(repair.as_str()))
@@ -448,8 +449,12 @@ pub(crate) fn attach(
 /// Reuse the active-event index in one batch over the displayed cards. This
 /// projection runs on the response copy, including incremental board reads,
 /// so a resolved event cannot leave a cached card waiting for the reviewer.
-fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], chores: &mut [Task]) {
-    let load = || -> anyhow::Result<HashMap<String, boss_protocol::GatekeeperEventState>> {
+fn attach_background_review(
+    conn: &rusqlite::Connection,
+    tasks: &mut [Task],
+    chores: &mut [Task],
+) -> HashMap<String, boss_protocol::GatekeeperTriggerKind> {
+    let load = || -> anyhow::Result<HashMap<String, (boss_protocol::GatekeeperEventState, boss_protocol::GatekeeperTriggerKind)>> {
         if !crate::schema_init::table_exists(conn, "gatekeeper_events")? {
             return Ok(HashMap::new());
         }
@@ -460,17 +465,21 @@ fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], cho
             .map(|card| &card.id)
             .collect();
         let mut stmt = conn.prepare(
-            "SELECT e.work_item_id, e.state FROM json_each(?1) wanted
+            "SELECT e.work_item_id, e.state, e.trigger_kind FROM json_each(?1) wanted
              JOIN gatekeeper_events e ON e.work_item_id = wanted.value
              WHERE e.state IN ('queued', 'evaluating')",
         )?;
         let rows = stmt.query_map([serde_json::to_string(&ids)?], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
         })?;
         let mut states = HashMap::new();
         for row in rows {
-            let (id, state) = row?;
-            states.insert(id, state.parse().map_err(anyhow::Error::msg)?);
+            let (id, state, trigger) = row?;
+            let trigger: boss_protocol::GatekeeperTriggerKind = trigger.parse().map_err(anyhow::Error::msg)?;
+            // A blocking CI judgement must survive unrelated queued triage.
+            if !states.get(&id).is_some_and(|(_, kind): &(_, boss_protocol::GatekeeperTriggerKind)| kind.is_ci_judgement()) {
+                states.insert(id, (state.parse().map_err(anyhow::Error::msg)?, trigger));
+            }
         }
         Ok(states)
     };
@@ -479,8 +488,9 @@ fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], cho
         HashMap::new()
     });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
-        card.background_review_state = states.get(&card.id).copied();
+        card.background_review_state = states.get(&card.id).map(|(state, _)| *state);
     }
+    states.into_iter().map(|(id, (_, trigger))| (id, trigger)).collect()
 }
 
 // Keep this head source identical to merge_blocking::load_signals:
@@ -752,7 +762,15 @@ fn resolve_with_admission_and_note(
     admission_pending: bool,
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
-    resolve_with_reviewer_scope(task, review_hold, current_head, admission_pending, ended_note, true)
+    resolve_with_reviewer_scope(
+        task,
+        review_hold,
+        current_head,
+        admission_pending,
+        ended_note,
+        true,
+        None,
+    )
 }
 
 fn resolve_with_reviewer_scope(
@@ -762,22 +780,31 @@ fn resolve_with_reviewer_scope(
     admission_pending: bool,
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
     scoped_reviewer: bool,
+    review_trigger: Option<boss_protocol::GatekeeperTriggerKind>,
 ) -> MergePopoverStatus {
     let status =
         |summary: Presentation, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
-    // Only a held card lets the reviewer replace its merge story. Active
-    // events also include follow-up triage, which never holds the origin.
+    // Held work and CI judgements own the next step. Follow-up triage
+    // and other non-blocking events leave the underlying merge story intact.
     // The background reviewer's line replaces the held card's merge story, except
     // that a failed auto-merge disarm and an already-merged pull request outrank
     // it when a pull request exists: the owner must act on the former and the
     // latter is final. Without a pull request the reviewer line stands.
+    let judging_failed_checks = scoped_reviewer
+        && task.ci_required_state.as_deref() == Some("fail")
+        && review_trigger.is_some_and(|trigger| trigger.is_ci_judgement());
     let reviewer_active = !task.status.is_terminal()
-        && (task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+        && (judging_failed_checks
+            || task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
             || (!scoped_reviewer && task.background_review_state.is_some_and(|state| state.is_active())));
     let reviewer_line = || {
         status(
             Presentation::AwaitingBackgroundReview,
-            "The background reviewer is evaluating. Boss will continue after the review.",
+            if judging_failed_checks {
+                "The background reviewer is deciding how to handle the failed checks. Nothing is needed from you."
+            } else {
+                "The background reviewer is evaluating. Boss will continue after the review."
+            },
             "progress",
             MergeStep::Boss,
         )
@@ -1008,7 +1035,13 @@ fn resolve_with_reviewer_scope(
         } else if actor == Some(NEXT_ACTOR_HUMAN) || (task.in_revision_blocked_only && actor.is_none()) {
             MergeStep::Human(MERGE_POPOVER_ACTION_OPEN_REVISION)
         } else if actor == Some(NEXT_ACTOR_EXTERNAL) {
-            MergeStep::External("the revision's dispatch hold")
+            MergeStep::External(if reason.is_some() {
+                "the revision's dispatch hold"
+            } else if summary.is_some_and(|s| !s.blockers.is_empty()) {
+                "the other change"
+            } else {
+                "an external dependency"
+            })
         } else {
             MergeStep::Boss
         };
@@ -1028,6 +1061,9 @@ fn resolve_with_reviewer_scope(
                     }
                     parts.join("\n")
                 }
+                None if !matches!(next, MergeStep::Human(_)) => summary
+                    .map(|s| s.summary.clone())
+                    .unwrap_or_else(|| "The revision is waiting.".to_owned()),
                 None => "Work on the requested changes is blocked. Open the blocked revision to inspect its status."
                     .to_owned(),
             }
@@ -1044,6 +1080,8 @@ fn resolve_with_reviewer_scope(
                 Presentation::WaitingOnAnotherChange
             } else if matches!(next, MergeStep::Human(_)) {
                 Presentation::ChangesNeedAttention
+            } else if task.in_revision_blocked_only {
+                Presentation::WaitingForRevision
             } else if held_for_review_fix {
                 Presentation::HeldForReviewFix
             } else {
@@ -2288,3 +2326,7 @@ mod invariant_tests;
 #[cfg(test)]
 #[path = "merge_popover_state_tests.rs"]
 mod state_tests;
+
+#[cfg(test)]
+#[path = "merge_popover_reviewer_wait_tests.rs"]
+mod reviewer_wait_tests;

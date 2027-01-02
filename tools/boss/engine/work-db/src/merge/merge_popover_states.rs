@@ -40,6 +40,7 @@ presentations! {
     ConflictFixFailed => (Ended, "Merge: conflict fix failed"),
     ConflictNeedsAttention => (Ended, "Merge: conflict needs attention"),
     WaitingOnAnotherChange => (Revision, "Merge: waiting on another change"),
+    WaitingForRevision => (Revision, "Merge: waiting for revision"),
     ChangesNeedAttention => (Ended, "Merge: changes need attention"),
     HeldForReviewFix => (Revision, "Merge: held for review fix"),
     UpdatingThePullRequest => (BaseUpdate, "Merge: updating the pull request"),

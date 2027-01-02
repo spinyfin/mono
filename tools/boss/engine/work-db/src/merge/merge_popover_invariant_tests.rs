@@ -1215,7 +1215,9 @@ fn capture_reviewer_projection(name: &str, task: &Task) {
     if let Ok(output) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
         for (prefix, scoped) in [("before", false), ("after", true)] {
             let mut task = task.clone();
-            task.merge_popover_status = Some(resolve_with_reviewer_scope(&task, None, None, false, None, scoped));
+            task.merge_popover_status = Some(resolve_with_reviewer_scope(
+                &task, None, None, false, None, scoped, None,
+            ));
             std::fs::write(
                 std::path::Path::new(&output).join(format!("reviewer-{prefix}-{name}.json")),
                 serde_json::to_vec_pretty(
@@ -1232,7 +1234,7 @@ fn capture_reviewer_projection(name: &str, task: &Task) {
 fn reviewer_scope_kill_switch_restores_the_legacy_override() {
     let mut task = card();
     task.background_review_state = Some(boss_protocol::GatekeeperEventState::Queued);
-    let legacy = resolve_with_reviewer_scope(&task, None, None, false, None, false);
+    let legacy = resolve_with_reviewer_scope(&task, None, None, false, None, false, None);
     assert!(legacy.detail.contains("background reviewer"));
     assert_eq!(legacy.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert!(legacy.action.is_none());
@@ -1270,13 +1272,16 @@ fn active_background_review_never_masks_a_failed_disarm_or_a_merged_pull_request
 #[test]
 fn background_review_projection_drops_resolved_events() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT);")
+    conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT, trigger_kind TEXT);")
         .unwrap();
     let mut tasks = vec![card()];
     for state in boss_protocol::GatekeeperEventState::ALL {
         conn.execute("DELETE FROM gatekeeper_events", []).unwrap();
-        conn.execute("INSERT INTO gatekeeper_events VALUES ('card', ?1)", [state.as_str()])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events VALUES ('card', ?1, 'followup_proposals')",
+            [state.as_str()],
+        )
+        .unwrap();
         attach_background_review(&conn, &mut tasks, &mut []);
         assert_eq!(tasks[0].background_review_state, state.is_active().then_some(*state));
         assert_someone_acts_next(&tasks[0], None, &resolve(&tasks[0], None));
