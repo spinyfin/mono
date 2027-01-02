@@ -124,7 +124,7 @@ fn an_inactive_thread_expires_and_item_progress_is_not_activity() {
         .unwrap();
     chat.move_item(&task, "active");
 
-    let config = PassConfig::new(true, true, 1, 0);
+    let config = PassConfig::new(true, 1, 0);
     let finished = run_pass(&chat.db, START + 4 * MINUTE + HOUR, config).unwrap().finished;
 
     assert_eq!(finished.len(), 1);
@@ -229,10 +229,10 @@ fn quiet_time_counts_from_a_manual_reopen() {
 }
 
 #[test]
-fn the_kill_switches_leave_threads_alone() {
+fn the_lifecycle_switch_leaves_threads_alone() {
     let chat = follow_up();
 
-    for config in [PassConfig::new(false, true, 72, 0), PassConfig::new(true, false, 72, 0)] {
+    for config in [PassConfig::new(false, 72, 0)] {
         let pass = run_pass(&chat.db, START + INACTIVITY + DAY, config).unwrap();
         assert!(pass.finished.is_empty());
     }

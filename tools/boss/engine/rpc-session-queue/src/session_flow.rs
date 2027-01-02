@@ -12,18 +12,16 @@ pub const MAX_BULK_HOLD: Duration = Duration::from_secs(30);
 
 /// Whether this session interleaves its frames.
 #[derive(Default)]
-pub struct Interleave(OnceLock<Box<dyn Fn() -> bool + Send + Sync>>);
+pub struct Interleave(OnceLock<()>);
 
 impl Interleave {
     /// The client can read interleaved frames.
-    pub fn negotiate(&self, enabled: impl Fn() -> bool + Send + Sync + 'static) {
-        let _ = self.0.set(Box::new(enabled));
+    pub fn negotiate(&self) {
+        let _ = self.0.set(());
     }
 
-    /// Read for every frame, so turning the flag off applies to a connection
-    /// that is already open.
     pub fn active(&self) -> bool {
-        self.0.get().is_some_and(|enabled| enabled())
+        self.0.get().is_some()
     }
 }
 

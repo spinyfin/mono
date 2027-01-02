@@ -840,14 +840,9 @@ async fn reset_request_names_the_write_form_for_the_session_driver() {
             bail!("refused")
         }
     }
-    for (driver, inline_enabled, expected) in [
-        (
-            crate::work::CoordinatorDriver::Codex,
-            true,
-            HandoffWriteForm::InlineText,
-        ),
-        (crate::work::CoordinatorDriver::Codex, false, HandoffWriteForm::Stdin),
-        (crate::work::CoordinatorDriver::Claude, true, HandoffWriteForm::Stdin),
+    for (driver, expected) in [
+        (crate::work::CoordinatorDriver::Codex, HandoffWriteForm::InlineText),
+        (crate::work::CoordinatorDriver::Claude, HandoffWriteForm::Stdin),
     ] {
         let (db, tmux, _server, _dir) = fixture(FakeTmux::new(vec![COORDINATOR_SESSION_NAME], Some("token"), "0"));
         db.record_coordinator_tmux_spawn_intent_with_driver(
@@ -872,7 +867,6 @@ async fn reset_request_names_the_write_form_for_the_session_driver() {
                 .force(false)
                 .timeout(Duration::from_millis(30))
                 .delivery(&delivery)
-                .codex_inline_handoff_write(inline_enabled)
                 .build(),
         )
         .await;
@@ -881,7 +875,7 @@ async fn reset_request_names_the_write_form_for_the_session_driver() {
         let authorization = db.coordinator_handoff_authorization().unwrap().unwrap();
         assert!(
             prompt.contains(&format!("`{}`, then stop.", expected.command(&authorization))),
-            "{driver:?} inline={inline_enabled}: {prompt}"
+            "{driver:?}: {prompt}"
         );
         assert_eq!(
             prompt.contains(HandoffWriteForm::InlineText.instructions()),

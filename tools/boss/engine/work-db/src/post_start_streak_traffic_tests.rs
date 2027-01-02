@@ -3,7 +3,7 @@ use super::*;
 use boss_protocol::DriverTrafficSplit;
 
 #[test]
-fn restored_traffic_and_flag_replay_preserve_reset_boundaries() {
+fn restored_traffic_preserves_reset_boundaries() {
     let fx = fx();
     let items = [fx.stuck_chore("First"), fx.stuck_chore("Second")];
     for n in 0..6 {
@@ -35,10 +35,7 @@ fn restored_traffic_and_flag_replay_preserve_reset_boundaries() {
             now(),
         );
     }
-    for enabled in [false, true, false, true] {
-        fx.db.set_post_start_streak_intentional_outcomes(enabled).unwrap();
-        assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
-    }
+    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
     fx.post_start_run(
         &items[0],
         ExecutionKind::TaskImplementation,

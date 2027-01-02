@@ -9,35 +9,26 @@ use boss_protocol::{
     CoordinatorChatTopicUpdate, CoordinatorThreadSummary, TopicEventPayload,
 };
 
-pub(super) fn enabled(state: &ServerState) -> bool {
-    state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
-}
-
 /// Whether duplicate threads of one topic are combined.
 pub(super) fn topic_grouping_enabled(state: &ServerState) -> bool {
-    enabled(state)
-        && state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
+    state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
 }
 
 /// Whether each request's thread resolves once its work is filed.
 pub(super) fn filing_resolution_enabled(state: &ServerState) -> bool {
-    enabled(state)
-        && state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
+    state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
 }
 
 /// Whether unsettled `seed` threads are withheld from clients until naming
 /// settles them as `utility_refined` or `work_item`.
 pub(super) fn hide_until_named_enabled(state: &ServerState) -> bool {
-    enabled(state)
-        && state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG)
+    state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG)
 }
 
 /// Clear finished and inactive threads, and trim history, once a minute.
@@ -81,9 +72,6 @@ pub(super) async fn publish_changes(state: &ServerState, changes: Changes) {
 /// `coordinator_thread_hide_until_named` off immediately reveals previously
 /// hidden threads in connected apps.
 pub(super) async fn publish_seed_threads(state: &ServerState) {
-    if !enabled(state) {
-        return;
-    }
     let db = state.work_db.clone();
     let threads = tokio::task::spawn_blocking(move || -> Result<Vec<CoordinatorThreadSummary>> {
         let mut rows = Vec::new();
@@ -111,20 +99,17 @@ pub(super) async fn publish_seed_threads(state: &ServerState) {
 /// from the pushed list until naming settles them so clients never display a
 /// placeholder name and archival never waits on a model call.
 async fn push(state: &ServerState, mut changes: Changes) {
-    let threads_enabled = enabled(state);
-    if threads_enabled {
-        let seed_ids = changes
-            .threads
-            .iter()
-            .filter(|thread| thread.title_source == "seed")
-            .map(|thread| thread.id.clone())
-            .collect::<Vec<_>>();
-        if !seed_ids.is_empty() {
-            super::coordinator_thread_followup::queue_seed_titles(state, seed_ids);
-        }
-        if hide_until_named_enabled(state) {
-            changes.threads.retain(|thread| thread.title_source != "seed");
-        }
+    let seed_ids = changes
+        .threads
+        .iter()
+        .filter(|thread| thread.title_source == "seed")
+        .map(|thread| thread.id.clone())
+        .collect::<Vec<_>>();
+    if !seed_ids.is_empty() {
+        super::coordinator_thread_followup::queue_seed_titles(state, seed_ids);
+    }
+    if hide_until_named_enabled(state) {
+        changes.threads.retain(|thread| thread.title_source != "seed");
     }
     let generation = state
         .coordinator
@@ -148,15 +133,11 @@ async fn push(state: &ServerState, mut changes: Changes) {
         .publish_coordinator_chat_payload(TopicEventPayload::CoordinatorChat {
             generation,
             update: CoordinatorChatTopicUpdate::Threads {
-                upserted: if threads_enabled { changes.threads } else { Vec::new() },
-                removed_ids: if threads_enabled { changes.removed } else { Vec::new() },
-                merged_ids: if threads_enabled {
-                    merged_ids
-                } else {
-                    Default::default()
-                },
-                item_threads: if threads_enabled { changes.tags } else { Vec::new() },
-                threads_enabled,
+                upserted: changes.threads,
+                removed_ids: changes.removed,
+                merged_ids,
+                item_threads: changes.tags,
+                threads_enabled: true,
             },
         })
         .await;
@@ -187,24 +168,11 @@ pub(super) async fn handle(state: &Arc<ServerState>, operation: &CoordinatorChat
     ) {
         return None;
     }
-    let threads_enabled = enabled(state);
-    if !threads_enabled {
-        return Some(match operation {
-            Op::ListThreads { .. } => FrontendEvent::CoordinatorChatResult {
-                outcome: CoordinatorChatOutcome::Threads {
-                    threads: Vec::new(),
-                    threads_enabled,
-                },
-            },
-            _ => error("coordinator threads are disabled"),
-        });
-    }
     let selected = state.selected_product_state().await.product_id().map(str::to_owned);
     let operation = operation.clone();
     let mutation = !matches!(operation, Op::ListThreads { .. });
     let state_for_db = state.clone();
     let result = tokio::task::spawn_blocking(move || {
-        anyhow::ensure!(enabled(&state_for_db), "coordinator threads are disabled");
         let db = &state_for_db.work_db;
         match operation {
             Op::ListThreads {
@@ -239,7 +207,7 @@ pub(super) async fn handle(state: &Arc<ServerState>, operation: &CoordinatorChat
             FrontendEvent::CoordinatorChatResult {
                 outcome: CoordinatorChatOutcome::Threads {
                     threads,
-                    threads_enabled: enabled(state),
+                    threads_enabled: true,
                 },
             }
         }
@@ -254,9 +222,6 @@ pub(super) async fn hydrate(
 ) -> Result<Box<CoordinatorChatFetchOutcome>> {
     fetch.threads.clear();
     fetch.item_threads.clear();
-    if !enabled(state) {
-        return Ok(fetch);
-    }
     let product = state.selected_product_state().await.product_id().map(str::to_owned);
     let state = state.clone();
     let ids = fetch
@@ -265,9 +230,6 @@ pub(super) async fn hydrate(
         .map(|item| format!("gen:{}:{}", fetch.generation, item.id))
         .collect::<Vec<_>>();
     let overlay = tokio::task::spawn_blocking(move || {
-        if !enabled(&state) {
-            return Ok((Vec::new(), Vec::new()));
-        }
         Ok::<_, anyhow::Error>((
             list(
                 &state.work_db,
@@ -308,18 +270,14 @@ pub(super) fn tag_active_turns(
     turns: &[ImportedHistoryTurn],
     bindings: &BTreeMap<String, String>,
 ) -> Result<ActiveTagging> {
-    tag_turns(&state.work_db, &|| enabled(state), turns, bindings)
+    tag_turns(&state.work_db, turns, bindings)
 }
 
 pub(super) fn tag_turns(
     db: &WorkDb,
-    enabled: &dyn Fn() -> bool,
     turns: &[ImportedHistoryTurn],
     bindings: &BTreeMap<String, String>,
 ) -> Result<ActiveTagging> {
-    if !enabled() {
-        return Ok(ActiveTagging::default());
-    }
     let mut recovered =
         db.coordinator_turn_tag_threads_batch(&turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>())?;
     let mut changed_items = Vec::new();
@@ -333,9 +291,6 @@ pub(super) fn tag_turns(
         thread_ids.extend(recovered.remove(&turn.turn_uid).unwrap_or_default());
         let mut changed = false;
         for thread_id in thread_ids {
-            if !enabled() {
-                return Ok(ActiveTagging::default());
-            }
             match db.tag_coordinator_thread_turn(&thread_id, &turn.turn_uid, "active_filter", now_ms()) {
                 Ok(count) => changed |= count > 0,
                 Err(err) => {
@@ -373,17 +328,6 @@ pub(super) async fn prepare_send(
     let CoordinatorChatOperation::Send { active_thread_id, .. } = operation else {
         return Ok(None);
     };
-    if !enabled(state)
-        || !state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        if active_thread_id.is_some() {
-            tracing::warn!("sending without thread attribution because thread history is disabled");
-        }
-        *active_thread_id = None;
-        return Ok(None);
-    }
     let Some(thread_id) = active_thread_id.clone() else {
         return Ok(None);
     };
@@ -419,7 +363,7 @@ pub(super) async fn finish_send(
     thread_id: Option<String>,
     newly_accepted: bool,
 ) -> Result<()> {
-    if !newly_accepted || !enabled(state) {
+    if !newly_accepted {
         return Ok(());
     }
     let Some(thread_id) = thread_id else {
@@ -427,9 +371,6 @@ pub(super) async fn finish_send(
     };
     let state_for_db = state.clone();
     let thread = tokio::task::spawn_blocking(move || {
-        if !enabled(&state_for_db) {
-            return Ok(None);
-        }
         state_for_db
             .work_db
             .set_coordinator_thread_closed(&thread_id, false, now_ms())

@@ -20,7 +20,7 @@ pub(super) async fn observe_rpcs<'a>(
     targets: impl IntoIterator<Item = (&'a str, bool)>,
     operation: &str,
 ) {
-    if !coordinator_threads::enabled(state) || !matches!(state.classify_peer(peer_pid), PeerClass::Coordinator) {
+    if !matches!(state.classify_peer(peer_pid), PeerClass::Coordinator) {
         return;
     }
     let Some(service) = state.live_coordinator_chat_service() else {
@@ -52,9 +52,6 @@ pub(super) async fn observe_rpcs<'a>(
 /// Chat housekeeping must not introduce a scheduling barrier in the mutation
 /// publisher: merge and worker-notice flows own their own publication order.
 pub(super) fn work_changed(state: &ServerState, ids: &[String]) {
-    if !coordinator_threads::enabled(state) {
-        return;
-    }
     {
         let mut pending = state.coordinator.work_change_ids.lock().expect("work_change_ids");
         pending.extend(ids.iter().cloned());
@@ -93,20 +90,10 @@ pub(super) fn work_changed(state: &ServerState, ids: &[String]) {
 }
 
 async fn reconcile_work_change(state: &ServerState, ids: &[String]) {
-    if !coordinator_threads::enabled(state)
-        || !state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return;
-    }
     let db = state.work_db.clone();
     let flags = state.feature_flags.clone();
     let ids = ids.to_vec();
     match tokio::task::spawn_blocking(move || {
-        if !flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG) {
-            return Ok(None);
-        }
         if !db.coordinator_work_reconciliation_needed(&ids)? {
             return Ok(None);
         }
@@ -133,13 +120,6 @@ async fn reconcile_work_change(state: &ServerState, ids: &[String]) {
 }
 
 pub(super) async fn deliver_notices(state: &ServerState) {
-    if !coordinator_threads::enabled(state)
-        || !state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return;
-    }
     let Some(service) = state.live_coordinator_chat_service() else {
         return;
     };
@@ -187,9 +167,6 @@ pub(super) async fn deliver_notices(state: &ServerState) {
         coordinator_threads::publish(state, changes.threads, changes.tags).await;
     }
     for notice in notices {
-        if !coordinator_threads::enabled(state) {
-            break;
-        }
         if let Err(err) = service
             .append_notice_once(notice.id, boss_protocol::CoordinatorChatNoticeKind::Info, notice.text)
             .await

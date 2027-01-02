@@ -83,11 +83,6 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                         .settings
                                         .is_enabled("coordinator.direct_developer_mode"),
                                 )
-                                .threads_enabled(
-                                    coordinator_supervisor_state
-                                        .feature_flags
-                                        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
-                                )
                                 .structured_handoff_enabled(
                                     coordinator_supervisor_state
                                         .feature_flags

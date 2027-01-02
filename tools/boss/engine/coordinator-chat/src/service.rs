@@ -28,9 +28,7 @@
 
 mod actor;
 mod cancellation;
-mod launch_mode;
 mod lines;
-pub use launch_mode::CodexLaunchModeGate;
 mod push;
 
 use std::collections::{HashMap, HashSet};
@@ -96,9 +94,6 @@ pub struct ServiceTuning {
     /// Runtime emergency off switch for individual operator withdrawal.
     #[builder(default)]
     pub withdrawal_gate: crate::turns::RuntimeGate,
-    /// Show supported native Codex child launch modes; evaluated at publication time.
-    #[builder(default)]
-    pub codex_launch_mode_gate: CodexLaunchModeGate,
     /// Default-on runtime gate for acknowledged input into an active Codex turn.
     #[builder(default)]
     pub steering_gate: crate::turns::RuntimeGate,
@@ -961,7 +956,7 @@ impl ChatService {
     }
 
     /// Lightweight lifecycle snapshot of every native agent item in the live
-    /// conversation, respecting `codex_launch_mode_gate`.
+    /// conversation.
     pub async fn agent_lifecycle(&self) -> Result<Vec<AgentLifecycleEntry>, ChatError> {
         self.ask(|reply| Command::AgentLifecycle { reply }).await
     }

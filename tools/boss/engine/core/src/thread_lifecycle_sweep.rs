@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use boss_coordinator_thread_lifecycle::{Pass, PassConfig, remove_media, run_pass};
 use boss_protocol::CoordinatorThreadSummary;
 
-use crate::feature_flags::{COORDINATOR_THREAD_LIFECYCLE_SWEEP_FLAG, COORDINATOR_THREADS_FLAG, FeatureFlagsStore};
+use crate::feature_flags::{COORDINATOR_THREAD_LIFECYCLE_SWEEP_FLAG, FeatureFlagsStore};
 use crate::settings::{
     COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, SettingsStore,
 };
@@ -80,7 +80,6 @@ impl ThreadLifecycleSweep {
         let int = |key, default| self.settings.get_int(key).unwrap_or(default);
         let config = PassConfig::new(
             self.feature_flags.is_enabled(COORDINATOR_THREAD_LIFECYCLE_SWEEP_FLAG),
-            self.feature_flags.is_enabled(COORDINATOR_THREADS_FLAG),
             int(COORDINATOR_THREAD_INACTIVITY_HOURS_SETTING, 72),
             int(COORDINATOR_HISTORY_RETENTION_DAYS_SETTING, 0),
         );

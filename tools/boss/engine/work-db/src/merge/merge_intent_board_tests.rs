@@ -197,10 +197,6 @@ fn running_repairs_fold_only_while_the_parent_intent_is_active() {
             assert_folded(&db, &product.id, &revision.id, true);
             assert_folded(&db, &product.id, &second.id, true);
         }
-        db.set_merge_intent_board(false).unwrap();
-        assert_folded(&db, &product.id, &revision.id, false);
-        assert_merging(&db, &product.id, &task.id, false, "kill switch off");
-        db.set_merge_intent_board(true).unwrap();
         end_intent(&db, &intent.id);
         assert_folded(&db, &product.id, &revision.id, false);
         assert_merging(&db, &product.id, &task.id, false, "intent withdrawn");
@@ -243,7 +239,7 @@ fn merge_request_without_repairs_keeps_current_gate_and_queue_state() {
 }
 
 #[test]
-fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
+fn warm_board_refreshes_keep_merge_intent_lane_and_folded_repairs() {
     let (db, product, id, attempt) = fixture(true);
     record_earlier_intent(&db, &id);
     let revision = hand_off_to_revision(&db, &id, &attempt);
@@ -253,8 +249,7 @@ fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
         .unwrap();
     let mut cached = None;
     let caches = crate::board_caches::BoardCaches::default();
-    for enabled in [true, false, true] {
-        db.set_merge_intent_board(enabled).unwrap();
+    for _ in 0..2 {
         let (tree, _) = db
             .refresh_board_projection(
                 &product,
@@ -265,9 +260,9 @@ fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
             )
             .unwrap();
         let parent = tree.chores.iter().find(|task| task.id == id).unwrap();
-        assert_eq!(parent.merge_queue_state.is_some(), enabled, "warm lane");
+        assert!(parent.merge_queue_state.is_some(), "warm lane");
         let repair = tree.tasks.iter().find(|task| task.id == revision).unwrap();
-        assert_eq!(repair.board_folded_revision, enabled, "warm revision");
+        assert!(repair.board_folded_revision, "warm revision");
     }
 }
 
@@ -275,20 +270,13 @@ fn merge_intent_switch_refreshes_warm_board_lane_and_folded_repairs() {
 fn collapsed_merging_counts_no_card_the_board_presents_as_in_review() {
     let (db, product, id, _attempt) = fixture(true);
     record_earlier_intent(&db, &id);
-    for enabled in [true, false] {
-        db.set_merge_intent_board(enabled).unwrap();
-        if !enabled {
-            db.start_merge_conflict_resolution(&id, PR, "main").unwrap();
-        }
-        assert_eq!(card(&db, &product, &id).status, TaskStatus::InReview);
-        let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
-        let index =
-            crate::done_sections::classify_board(&db.connect().unwrap(), &product, &Default::default(), &selection)
-                .unwrap();
-        let section = &index.done_sections[0];
-        assert_eq!(section.total_count, 1, "enabled={enabled}: card is in Merging");
-        assert_eq!(section.blocked_counts, Default::default(), "enabled={enabled}");
-    }
+    assert_eq!(card(&db, &product, &id).status, TaskStatus::InReview);
+    let selection = boss_protocol::DoneSectionSelection::for_local_day(1_800_000_000, 0, 1, []);
+    let index = crate::done_sections::classify_board(&db.connect().unwrap(), &product, &Default::default(), &selection)
+        .unwrap();
+    let section = &index.done_sections[0];
+    assert_eq!(section.total_count, 1, "card is in Merging");
+    assert_eq!(section.blocked_counts, Default::default());
 }
 
 #[test]
@@ -457,15 +445,6 @@ fn withdrawing_a_request_marks_its_trunk_intent_for_withdrawal() {
     assert!(db.withdraw_merge_request(&id).unwrap());
     let intent = db.get_active_trunk_merge_intent(&id).unwrap().unwrap();
     assert_eq!(intent.last_trunk_state.as_deref(), Some(crate::TRUNK_INTENT_WITHDRAW));
-}
-
-#[test]
-fn switch_off_makes_a_standing_request_not_withdrawable() {
-    let (db, _product, id, _attempt) = fixture(true);
-    record_earlier_intent(&db, &id);
-    assert!(db.merge_request_withdrawable(&id).unwrap());
-    db.set_merge_intent_board(false).unwrap();
-    assert!(!db.merge_request_withdrawable(&id).unwrap());
 }
 
 /// Start a worker on a repair through the dispatch path, which is what flips

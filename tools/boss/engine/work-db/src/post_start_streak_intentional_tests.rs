@@ -109,44 +109,6 @@ fn provider_requeues_neither_increment_nor_reset_genuine_failures() {
     assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
 }
 
-#[test]
-fn upgrade_replay_and_runtime_toggle_reclassify_existing_history() {
-    let fx = fx();
-    let a = fx.stuck_chore("First item");
-    let b = fx.stuck_chore("Second item");
-    fx.db.set_post_start_streak_intentional_outcomes(false).unwrap();
-    for i in 0..6 {
-        let id = fx.post_start_run(
-            if i % 2 == 0 { &a } else { &b },
-            ExecutionKind::TaskImplementation,
-            "kiro",
-            "orphaned",
-            Some("held"),
-            now(),
-        );
-        fx.sql(&format!(
-            "UPDATE work_executions SET terminal_cause = 'provider_limit' WHERE id = '{id}'"
-        ));
-    }
-    assert_eq!(
-        fx.db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-        6
-    );
-    fx.db.set_post_start_streak_intentional_outcomes(true).unwrap();
-    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
-    fx.db.set_post_start_streak_intentional_outcomes(false).unwrap();
-    assert_eq!(
-        fx.db.active_post_start_failure_streaks().unwrap()[0].consecutive_failures,
-        6
-    );
-    fx.sql("DELETE FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'");
-    let conn = fx.db.connect().unwrap();
-    super::super::schema::rebuild_intentional_outcomes(&conn).unwrap();
-    super::super::schema::rebuild_intentional_outcomes(&conn).unwrap();
-    drop(conn);
-    assert!(fx.db.active_post_start_failure_streaks().unwrap().is_empty());
-}
-
 fn owner_question() -> boss_protocol::OperatorQuestion {
     boss_protocol::OperatorQuestion {
         text: "Merge despite the red check?".into(),

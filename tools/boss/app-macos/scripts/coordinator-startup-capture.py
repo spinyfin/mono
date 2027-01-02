@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Capture live coordinator attachment while an isolated history read is stalled.
 
-Pass a Bazel-built, extracted Boss.app and an output directory. Two isolated
-engines use the same surviving idle tmux terminal fixture, with the attach kill
-switch off/on. A FIFO holds history input open until both captures complete;
-this models slow archival deterministically without touching production data.
-The app renders both states in one quiet capture-plan launch.
+Pass a Bazel-built, extracted Boss.app and an output directory. One isolated
+engine uses a surviving idle tmux terminal fixture. A FIFO holds history input
+open until the capture completes; this models slow archival deterministically
+without touching production data. The app renders the state in one quiet
+capture-plan launch.
 """
 
 import argparse
@@ -69,7 +69,7 @@ def main():
     logs = []
     cases = []
     try:
-        for enabled, label in [(False, "before"), (True, "after")]:
+        for label in ["after"]:
             case = root / label
             case.mkdir()
             cases.append(case)
@@ -82,8 +82,6 @@ def main():
             engines.append((engine, case))
             wait_for_socket(engine, address)
             request(address, {"type": "set_feature_flag", "name": "coordinator_native_chat", "enabled": False})
-            request(address, {"type": "set_feature_flag", "name": "coordinator_attach_during_history_import",
-                              "enabled": enabled})
             stop_engine(engine, case)
             # Only this fixture database is opened, with its engine stopped.
             db = case / "engine.db"
@@ -118,11 +116,10 @@ def main():
             engines.append((engine, case))
             wait_for_socket(engine, address)
         plan = {"timeoutSeconds": 180, "captures": [
-            {"output": str(output / f"{label}.png"), "revealState": "coordinator-startup",
-             "appearance": "dark", "after": 65 if label == "before" else 0.6,
-             "arguments": [f"--capture-startup-socket={root / label / 'engine.sock'}",
-                           f"--capture-startup-expect={expected}"]}
-            for label, expected in [("before", "waiting"), ("after", "visible")]
+            {"output": str(output / "after.png"), "revealState": "coordinator-startup",
+             "appearance": "dark", "after": 0.6,
+             "arguments": [f"--capture-startup-socket={root / 'after' / 'engine.sock'}",
+                           "--capture-startup-expect=visible"]}
         ]}
         plan_path = root / "captures.json"
         plan_path.write_text(json.dumps(plan, indent=2))

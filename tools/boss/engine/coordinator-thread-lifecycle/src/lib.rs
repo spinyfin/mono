@@ -70,12 +70,11 @@ pub struct PassConfig {
 }
 
 impl PassConfig {
-    /// `lifecycle_enabled` is the sweep's own kill switch. With threads off no
-    /// thread changes, but history, which is kept either way, is still trimmed.
-    /// `retention_days` of `0` is perpetual.
-    pub fn new(lifecycle_enabled: bool, threads_enabled: bool, inactivity_hours: i64, retention_days: i64) -> Self {
+    /// `lifecycle_enabled` is the sweep's own kill switch. History is trimmed
+    /// only when the sweep is on. `retention_days` of `0` is perpetual.
+    pub fn new(lifecycle_enabled: bool, inactivity_hours: i64, retention_days: i64) -> Self {
         Self {
-            inactivity_ms: (lifecycle_enabled && threads_enabled).then(|| inactivity_hours.saturating_mul(HOUR_MS)),
+            inactivity_ms: lifecycle_enabled.then(|| inactivity_hours.saturating_mul(HOUR_MS)),
             retention_ms: (lifecycle_enabled && retention_days > 0).then(|| retention_days.saturating_mul(DAY_MS)),
         }
     }

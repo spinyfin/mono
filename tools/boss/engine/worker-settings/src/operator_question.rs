@@ -66,9 +66,7 @@ pub fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
          prerequisite in the same project and product, closes the question, and waits without starting a worker. \
          Completing the prerequisite with a summary releases the original through its dependency. Yes proceeds now. \
          Supply the name and description as structured flags: the engine never derives a condition from prose. \
-         Do not use plain yes-no for not-yet decisions, poll, sleep, or repeatedly ask the same question. \
-         The default-on human_prerequisite_answers flag is checked when answered; OFF restores restart on No, \
-         even for open questions, but does not remove gates already created.\n\
+         Do not use plain yes-no for not-yet decisions, poll, sleep, or repeatedly ask the same question.\n\
          \n\
          ### Yes/No decision\n\
          \n\

@@ -15,9 +15,7 @@ fn two_turns() -> Chat {
 }
 
 fn purge(chat: &Chat, now: i64, days: i64) -> CoordinatorHistoryPurge {
-    run_pass(&chat.db, now, PassConfig::new(true, true, 72, days))
-        .unwrap()
-        .purged
+    run_pass(&chat.db, now, PassConfig::new(true, 72, days)).unwrap().purged
 }
 
 #[test]
@@ -51,14 +49,14 @@ fn a_replayed_transcript_does_not_restore_a_deleted_turn() {
 }
 
 #[test]
-fn retention_runs_with_threads_off_but_not_with_the_sweep_off() {
+fn retention_requires_the_sweep() {
     let chat = two_turns();
     let now = START + 10 * DAY + HOUR;
 
-    let off = run_pass(&chat.db, now, PassConfig::new(false, true, 72, 7)).unwrap();
+    let off = run_pass(&chat.db, now, PassConfig::new(false, 72, 7)).unwrap();
     assert_eq!(off.purged.turns, 0);
-    let threads_off = run_pass(&chat.db, now, PassConfig::new(true, false, 72, 7)).unwrap();
-    assert_eq!(threads_off.purged.turns, 1);
+    let on = run_pass(&chat.db, now, PassConfig::new(true, 72, 7)).unwrap();
+    assert_eq!(on.purged.turns, 1);
 }
 
 #[test]

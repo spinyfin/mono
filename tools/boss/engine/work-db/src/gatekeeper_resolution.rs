@@ -57,7 +57,6 @@ fn owner_disposition_requires_human(
 ) -> Result<bool> {
     if matches!(answer_type, OperatorAnswerType::YesNoWait { .. })
         && matches!(answer, OperatorAnswer::YesNo { value: false })
-        && crate::human_prerequisite::enabled(conn)?
     {
         return Ok(true);
     }

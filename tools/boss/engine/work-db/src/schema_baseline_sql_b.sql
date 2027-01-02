@@ -1730,7 +1730,6 @@ CREATE TRIGGER merge_intents_clear_dequeue_on_end
                  github_dequeue_at = NULL, github_dequeue_head_sha = NULL
              WHERE id = NEW.work_item_id
                AND github_dequeue_reason = 'merge_conflict'
-               AND COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'merge_intent_end_reconciliation'), 1)
                AND (github_dequeue_pr_url IS NULL OR github_dequeue_pr_url = NEW.pr_url);
          END;
 
@@ -2622,8 +2621,7 @@ CREATE TRIGGER post_start_terminal_insert AFTER INSERT ON post_start_terminals B
                  (SELECT r.error_text FROM work_runs r
                   WHERE r.execution_id = x.id
                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1), ''))) SELECT 1 FROM _env WHERE _env_err LIKE '%enotfound%' OR _env_err LIKE '%getaddrinfo%' OR _env_err LIKE '%econnrefused%' OR _env_err LIKE '%connection refused%' OR _env_err LIKE '%connectionrefused%' OR _env_err LIKE '%enetunreach%' OR _env_err LIKE '%network is unreachable%' OR _env_err LIKE '%ehostunreach%' OR _env_err LIKE '%no route to host%' OR _env_err LIKE '%temporary failure in name resolution%' OR _env_err LIKE '%can''t reach the api%' OR _env_err LIKE '%cannot reach the api%' OR _env_err LIKE '%cant reach the api%' OR _env_err LIKE '%unable to connect to api%'))))
-         AND (COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites'));
+         AND (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites');
              DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
                  SELECT TRIM(x.driver), CASE x.kind WHEN 'answer_agent' THEN 'answer-agent' WHEN 'automation_triage' THEN 'triage' WHEN 'chore_implementation' THEN 'standard' WHEN 'ci_remediation' THEN 'standard' WHEN 'conflict_resolution' THEN 'standard' WHEN 'investigation_implementation' THEN 'standard' WHEN 'pr_review' THEN 'reviewer' WHEN 'pr_review_guide' THEN 'review-guide' WHEN 'product_design' THEN 'standard' WHEN 'project_design' THEN 'standard' WHEN 'progression' THEN 'progression' WHEN 'revision_implementation' THEN 'standard' WHEN 'task_implementation' THEN 'standard' ELSE x.kind END FROM work_executions x
                  WHERE x.id = NEW.execution_id AND x.status IN ('completed', 'failed', 'orphaned', 'abandoned')
@@ -2634,8 +2632,7 @@ CREATE TRIGGER post_start_terminal_insert AFTER INSERT ON post_start_terminals B
                  (SELECT r.error_text FROM work_runs r
                   WHERE r.execution_id = x.id
                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1), ''))) SELECT 1 FROM _env WHERE _env_err LIKE '%enotfound%' OR _env_err LIKE '%getaddrinfo%' OR _env_err LIKE '%econnrefused%' OR _env_err LIKE '%connection refused%' OR _env_err LIKE '%connectionrefused%' OR _env_err LIKE '%enetunreach%' OR _env_err LIKE '%network is unreachable%' OR _env_err LIKE '%ehostunreach%' OR _env_err LIKE '%no route to host%' OR _env_err LIKE '%temporary failure in name resolution%' OR _env_err LIKE '%can''t reach the api%' OR _env_err LIKE '%cannot reach the api%' OR _env_err LIKE '%cant reach the api%' OR _env_err LIKE '%unable to connect to api%'))))
-         AND (COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites')) AND x.status = 'completed');
+         AND (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites') AND x.status = 'completed');
              DELETE FROM post_start_pairs WHERE (driver, worker_kind) IN (
                  SELECT driver, worker_kind FROM post_start_resets WHERE sequence = NEW.sequence);
          END;
@@ -2665,8 +2662,7 @@ CREATE TRIGGER post_start_execution_classification
                  (SELECT r.error_text FROM work_runs r
                   WHERE r.execution_id = x.id
                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1), ''))) SELECT 1 FROM _env WHERE _env_err LIKE '%enotfound%' OR _env_err LIKE '%getaddrinfo%' OR _env_err LIKE '%econnrefused%' OR _env_err LIKE '%connection refused%' OR _env_err LIKE '%connectionrefused%' OR _env_err LIKE '%enetunreach%' OR _env_err LIKE '%network is unreachable%' OR _env_err LIKE '%ehostunreach%' OR _env_err LIKE '%no route to host%' OR _env_err LIKE '%temporary failure in name resolution%' OR _env_err LIKE '%can''t reach the api%' OR _env_err LIKE '%cannot reach the api%' OR _env_err LIKE '%cant reach the api%' OR _env_err LIKE '%unable to connect to api%'))))
-         AND (COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites')));
+         AND (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites'));
              INSERT OR IGNORE INTO post_start_members(execution_id, sequence, island, work_item_id, finish_epoch)
              SELECT x.id, t.sequence, t.island, x.work_item_id,
                     COALESCE(CAST(x.finished_at AS INTEGER), CAST(x.created_at AS INTEGER))
@@ -2679,8 +2675,7 @@ CREATE TRIGGER post_start_execution_classification
                  (SELECT r.error_text FROM work_runs r
                   WHERE r.execution_id = x.id
                   ORDER BY r.created_at DESC, r.id DESC LIMIT 1), ''))) SELECT 1 FROM _env WHERE _env_err LIKE '%enotfound%' OR _env_err LIKE '%getaddrinfo%' OR _env_err LIKE '%econnrefused%' OR _env_err LIKE '%connection refused%' OR _env_err LIKE '%connectionrefused%' OR _env_err LIKE '%enetunreach%' OR _env_err LIKE '%network is unreachable%' OR _env_err LIKE '%ehostunreach%' OR _env_err LIKE '%no route to host%' OR _env_err LIKE '%temporary failure in name resolution%' OR _env_err LIKE '%can''t reach the api%' OR _env_err LIKE '%cannot reach the api%' OR _env_err LIKE '%cant reach the api%' OR _env_err LIKE '%unable to connect to api%'))))
-         AND (COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites'));
+         AND (x.terminal_cause IS NULL AND COALESCE(x.run_done_outcome, '') <> 'waiting_prerequisites');
          END;
 
 CREATE TRIGGER post_start_run_insert AFTER INSERT ON work_runs BEGIN

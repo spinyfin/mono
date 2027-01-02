@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::app::session_writer::SessionWriter;
-use boss_feature_flags::{FeatureFlagsStore, INTERLEAVED_APP_FRAMES_FLAG};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_frame_lanes::{BulkFlow, Lane, MAX_FRAGMENT_BYTES, MAX_OVERTAKING_BYTES, Reassembler};
 use boss_protocol::work_tree_delta::WorkTreeUpdate;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -55,10 +55,9 @@ fn small_reply(request_id: &str) -> FrontendEventEnvelope {
 /// One session writing to a real Unix socket, and the app's end of it.
 struct Session {
     sink: Arc<SessionSink>,
-    flags: Arc<FeatureFlagsStore>,
     client: BufReader<UnixStream>,
     reassembler: Reassembler,
-    /// Dropped with the session: the flag directory and the shutdown signal.
+    /// Dropped with the session: the temporary directory and shutdown signal.
     _guards: (tempfile::TempDir, oneshot::Receiver<()>),
 }
 
@@ -69,9 +68,7 @@ impl Session {
         let state = tempfile::tempdir().unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(state.path().join("flags.toml")));
         if negotiated {
-            let flags = flags.clone();
-            sink.interleave
-                .negotiate(move || flags.is_enabled(boss_feature_flags::INTERLEAVED_APP_FRAMES_FLAG));
+            sink.interleave.negotiate();
         }
         let (engine, app) = UnixStream::pair().unwrap();
         tokio::spawn(
@@ -87,7 +84,6 @@ impl Session {
         );
         Self {
             sink,
-            flags,
             client: BufReader::with_capacity(MAX_FRAGMENT_BYTES, app),
             reassembler: Reassembler::default(),
             _guards: (state, shutdown),
@@ -239,19 +235,6 @@ async fn a_small_frame_waits_for_at_most_the_fragments_already_buffered() {
 }
 
 #[tokio::test]
-async fn turning_the_flag_off_restores_whole_frames() {
-    let mut session = Session::open(true);
-    session.flags.set(INTERLEAVED_APP_FRAMES_FLAG, false).unwrap();
-    let frames = [board("board", MIB), small_reply("history")];
-    for frame in &frames {
-        session.enqueue(frame.clone());
-    }
-    for frame in frames {
-        assert!(session.unit().await == serde_json::to_vec(&frame).unwrap());
-    }
-}
-
-#[tokio::test]
 async fn a_held_bulk_lane_still_lets_small_frames_through() {
     let mut session = Session::open(true);
     session.sink.set_bulk_flow(BulkFlow::Hold);
@@ -312,9 +295,6 @@ async fn a_hold_has_no_effect_on_a_session_that_does_not_interleave() {
     let session = Session::open(true);
     session.sink.set_bulk_flow(BulkFlow::Hold);
     assert!(hold_is_in_force(&session));
-    session.flags.set(INTERLEAVED_APP_FRAMES_FLAG, false).unwrap();
-    session.enqueue(small_reply("after"));
-    assert!(!hold_is_in_force(&session));
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@
 //! - Startup background import backfills surviving `coordinator-chat/<gen>/`
 //!   directories plus existing Claude (`~/.claude/projects/<encoded-cwd>/*.jsonl`)
 //!   and Codex (`rollout-*.jsonl`) transcripts idempotently behind
-//!   `coordinator_persistent_history`.
+//!   on startup.
 
 mod markers;
 
@@ -191,12 +191,6 @@ pub(super) fn live_session_metadata_for_instance(
 /// Record the app's currently selected product for `client_message_id` at
 /// `CoordinatorChatOperation::Send` time.
 pub(super) async fn capture_send_selected_product(server_state: &ServerState, client_message_id: &str) {
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return;
-    }
     if let SelectedProductState::Selected { product_id, .. } = server_state.selected_product_state().await {
         server_state
             .coordinator
@@ -211,9 +205,7 @@ pub(super) async fn capture_send_selected_product(server_state: &ServerState, cl
 
 /// Serve `CoordinatorChatOperation::FetchHistory { before_cursor, product_id, limit }`.
 ///
-/// Always reads from `WorkDb` (does not require a live `ChatService`). When
-/// `coordinator_persistent_history` is disabled, returns an empty page cleanly
-/// so the app falls back to single-generation `Fetch`.
+/// Always reads from `WorkDb` (does not require a live `ChatService`).
 pub(super) async fn handle_fetch_history(
     server_state: &ServerState,
     work_db: Arc<WorkDb>,
@@ -222,21 +214,6 @@ pub(super) async fn handle_fetch_history(
     thread_id: Option<String>,
     limit: u32,
 ) -> FrontendEvent {
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return FrontendEvent::CoordinatorChatResult {
-            outcome: CoordinatorChatOutcome::History(Box::default()),
-        };
-    }
-
-    let threads_enabled = super::coordinator_threads::enabled(server_state);
-    if thread_id.is_some() && !threads_enabled {
-        return FrontendEvent::CoordinatorChatResult {
-            outcome: CoordinatorChatOutcome::History(Box::default()),
-        };
-    }
     let parsed_cursor = match before_cursor.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match CoordinatorHistoryCursor::parse(raw) {
             Ok(cursor) => Some(cursor),
@@ -251,7 +228,7 @@ pub(super) async fn handle_fetch_history(
 
     let clear = super::coordinator_chat::clear::view(server_state, boss_work_db::MAIN_COORDINATOR_INSTANCE_ID).point;
     match tokio::task::spawn_blocking(move || {
-        let mut page = work_db.fetch_coordinator_history_page_since(
+        let page = work_db.fetch_coordinator_history_page_since(
             parsed_cursor.as_ref(),
             product_id.as_deref(),
             thread_id.as_deref(),
@@ -259,9 +236,6 @@ pub(super) async fn handle_fetch_history(
             clear.as_ref(),
             limit,
         )?;
-        if !threads_enabled {
-            page.item_threads.clear();
-        }
         Ok::<_, anyhow::Error>(page)
     })
     .await
@@ -333,95 +307,85 @@ impl LiveHistoryArchiver {
                         let mut tags = Vec::new();
                         let mut threads = Vec::new();
                         let mut removed = Vec::new();
-                        if state
+                        let archived = match snapshot.archive(&state, &mut progress) {
+                            Ok(changed) => {
+                                tags = changed;
+                                true
+                            }
+                            Err(err) => {
+                                tracing::error!(?err, "coordinator history archival failed");
+                                false
+                            }
+                        };
+                        let archived_ids = progress
+                            .turns
+                            .iter()
+                            .flat_map(|turn| turn.items.iter().map(|item| item.item_uid.clone()))
+                            .collect::<Vec<_>>();
+                        let completion_enabled = state
                             .feature_flags
-                            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
+                            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG);
+                        let provenance_notices = state.feature_flags.is_enabled("coordinator_work_notice_provenance");
+                        if archived
+                            && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
+                                || progress.reconciled_items != archived_ids
+                                || progress.completion_enabled != completion_enabled)
                         {
-                            let archived = match snapshot.archive(&state, &mut progress) {
-                                Ok(changed) => {
-                                    tags = changed;
-                                    true
-                                }
-                                Err(err) => {
-                                    tracing::error!(?err, "coordinator history archival failed");
-                                    false
-                                }
-                            };
-                            let archived_ids = progress
-                                .turns
-                                .iter()
-                                .flat_map(|turn| turn.items.iter().map(|item| item.item_uid.clone()))
-                                .collect::<Vec<_>>();
-                            let completion_enabled = state
-                                .feature_flags
-                                .is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG);
-                            let provenance_notices =
-                                state.feature_flags.is_enabled("coordinator_work_notice_provenance");
-                            if archived
-                                && super::coordinator_threads::enabled(&state)
-                                && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
-                                    || progress.reconciled_items != archived_ids
-                                    || progress.completion_enabled != completion_enabled)
-                            {
-                                progress
-                                    .reconciler
-                                    .set_topic_grouping(super::coordinator_threads::topic_grouping_enabled(&state));
-                                let per_request = super::coordinator_threads::filing_resolution_enabled(&state);
-                                progress.reconciler.set_resolve_on_filing(per_request);
-                                match progress
-                                    .reconciler
-                                    .reconcile(
-                                        &state.work_db,
-                                        snapshot.session.generation_id.as_deref().unwrap_or_default(),
+                            progress
+                                .reconciler
+                                .set_topic_grouping(super::coordinator_threads::topic_grouping_enabled(&state));
+                            let per_request = super::coordinator_threads::filing_resolution_enabled(&state);
+                            progress.reconciler.set_resolve_on_filing(per_request);
+                            match progress
+                                .reconciler
+                                .reconcile(
+                                    &state.work_db,
+                                    snapshot.session.generation_id.as_deref().unwrap_or_default(),
+                                    &snapshot.attribution,
+                                    &progress.turns,
+                                    super::coordinator_threads::now_ms(),
+                                    provenance_notices,
+                                )
+                                .and_then(|mut changes| {
+                                    if completion_enabled {
+                                        let completed = boss_coordinator_thread_reconciler::reconcile_completed_agents(
+                                            &state.work_db,
+                                            snapshot.session.generation_id.as_deref(),
+                                        )?;
+                                        changes
+                                            .threads
+                                            .retain(|thread| !completed.iter().any(|done| done.id == thread.id));
+                                        changes.threads.extend(completed);
+                                    }
+                                    // A reported result can be the last thing
+                                    // a filed request was waiting for.
+                                    if per_request {
+                                        let settled = state
+                                            .work_db
+                                            .settle_coordinator_threads(super::coordinator_threads::now_ms())?;
+                                        changes
+                                            .threads
+                                            .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
+                                        changes.threads.extend(settled);
+                                    }
+                                    Ok(changes)
+                                }) {
+                                Ok(changes) => {
+                                    removed = changes.removed;
+                                    progress.pending_followups = progress.followups.collect(
+                                        &state,
                                         &snapshot.attribution,
                                         &progress.turns,
                                         super::coordinator_threads::now_ms(),
-                                        provenance_notices,
-                                    )
-                                    .and_then(|mut changes| {
-                                        if completion_enabled {
-                                            let completed =
-                                                boss_coordinator_thread_reconciler::reconcile_completed_agents(
-                                                    &state.work_db,
-                                                    snapshot.session.generation_id.as_deref(),
-                                                )?;
-                                            changes
-                                                .threads
-                                                .retain(|thread| !completed.iter().any(|done| done.id == thread.id));
-                                            changes.threads.extend(completed);
-                                        }
-                                        // A reported result can be the last thing
-                                        // a filed request was waiting for.
-                                        if per_request {
-                                            let settled = state
-                                                .work_db
-                                                .settle_coordinator_threads(super::coordinator_threads::now_ms())?;
-                                            changes
-                                                .threads
-                                                .retain(|thread| !settled.iter().any(|done| done.id == thread.id));
-                                            changes.threads.extend(settled);
-                                        }
-                                        Ok(changes)
-                                    }) {
-                                    Ok(changes) => {
-                                        removed = changes.removed;
-                                        progress.pending_followups = progress.followups.collect(
-                                            &state,
-                                            &snapshot.attribution,
-                                            &progress.turns,
-                                            super::coordinator_threads::now_ms(),
-                                        );
-                                        tags.extend(changes.tags);
-                                        threads = changes.threads;
-                                        progress.reconciled_attribution = Some(snapshot.attribution.clone());
-                                        progress.reconciled_items = archived_ids;
-                                        progress.completion_enabled = completion_enabled;
-                                    }
-                                    Err(err) => tracing::warn!(?err, "coordinator thread reconciliation failed"),
+                                    );
+                                    tags.extend(changes.tags);
+                                    threads = changes.threads;
+                                    progress.reconciled_attribution = Some(snapshot.attribution.clone());
+                                    progress.reconciled_items = archived_ids;
+                                    progress.completion_enabled = completion_enabled;
                                 }
+                                Err(err) => tracing::warn!(?err, "coordinator thread reconciliation failed"),
                             }
-                        } else {
-                            progress = ArchiveProgress::default();
                         }
                         let changes = Changes { threads, tags, removed };
                         (progress, changes)
@@ -446,16 +410,11 @@ impl LiveHistoryArchiver {
                     break;
                 }
             }
-            if server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-            {
-                let db = server_state.work_db.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    db.mark_coordinator_history_session_ended(&generation_id, now_epoch_ms())
-                })
-                .await;
-            }
+            let db = server_state.work_db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                db.mark_coordinator_history_session_ended(&generation_id, now_epoch_ms())
+            })
+            .await;
         });
         (
             Self {
@@ -643,13 +602,8 @@ impl ArchiveSnapshot {
                     .is_none_or(|(old_turn, old)| **old_turn != turn.turn_uid || *old != item)
             });
         }
-        let enabled = || {
-            server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-        };
         if changed.is_empty() && progress.session.as_ref() == Some(&self.session) {
-            if changed_turns.is_empty() || !enabled() {
+            if changed_turns.is_empty() {
                 return Ok(Vec::new());
             }
             progress.thread_bindings = self.thread_bindings.clone();
@@ -678,16 +632,12 @@ impl ArchiveSnapshot {
             },
             Some(&products),
             &mut false,
-            &enabled,
         )?;
-        if enabled() {
-            work_db.persist_coordinator_history_session(&self.session, &inputs)?;
-            progress.turns = turns;
-            progress.session = Some(self.session.clone());
-            progress.thread_bindings = self.thread_bindings.clone();
-            return Ok(self.tag_turns(server_state, progress, &changed_turns));
-        }
-        Ok(Vec::new())
+        work_db.persist_coordinator_history_session(&self.session, &inputs)?;
+        progress.turns = turns;
+        progress.session = Some(self.session.clone());
+        progress.thread_bindings = self.thread_bindings.clone();
+        Ok(self.tag_turns(server_state, progress, &changed_turns))
     }
 
     /// Tags `turns`, remembering the ones that fail so the next pass retries them.
@@ -712,26 +662,15 @@ impl ArchiveSnapshot {
 }
 
 pub(super) fn mark_generation_ended_now(server_state: &ServerState, generation_id: String) {
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return;
-    }
     let work_db = server_state.work_db.clone();
     let ended_at_ms = now_epoch_ms();
-    let threads_enabled = super::coordinator_threads::enabled(server_state);
     let weak = server_state._self_weak.clone();
     boss_task_scope::spawn(async move {
         let refreshed = tokio::task::spawn_blocking(move || {
             if let Err(err) = work_db.mark_coordinator_history_session_ended(&generation_id, ended_at_ms) {
                 tracing::warn!(%generation_id, ?err, "failed to mark replaced coordinator history session ended");
             }
-            if threads_enabled {
-                work_db.clear_coordinator_thread_agent_activity_for_generation(&generation_id, ended_at_ms)
-            } else {
-                Ok(Vec::new())
-            }
+            work_db.clear_coordinator_thread_agent_activity_for_generation(&generation_id, ended_at_ms)
         })
         .await;
         match (weak.upgrade(), refreshed) {
@@ -789,7 +728,6 @@ pub fn archive_live_items_blocking(
         },
         Some(send_products),
         &mut false,
-        &|| true,
     )?;
     if turn_inputs.is_empty() && !items.is_empty() {
         // Only skipped/control items so far — still ensure session provenance
@@ -809,14 +747,6 @@ pub(super) async fn spawn_startup_history_import(
     server_state: Arc<ServerState>,
     is_test_fixture: bool,
 ) -> tokio::task::JoinHandle<()> {
-    let legacy_lifecycle = if server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG)
-    {
-        None
-    } else {
-        Some(server_state.coordinator.tmux_lock.clone().lock_owned().await)
-    };
     let history = server_state.coordinator.history_import_lock.clone().lock_owned().await;
     let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_history_import");
     // Listed before returning: whatever the coordinator writes once it has
@@ -824,7 +754,6 @@ pub(super) async fn spawn_startup_history_import(
     let captured = capture_startup_history(&server_state, is_test_fixture).await;
     timing.mark("source_inventory");
     boss_task_scope::spawn(async move {
-        let _legacy_lifecycle = legacy_lifecycle;
         let _history = history;
         let outcome = match captured {
             Ok(Some(captured)) => import_captured_history(&server_state, captured).await,
@@ -861,13 +790,6 @@ struct CapturedHistory {
 /// List the history sources without reading them. `None` when persistent
 /// history is off.
 async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bool) -> Result<Option<CapturedHistory>> {
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-    {
-        return Ok(None);
-    }
-
     let generation_store_root = server_state.coordinator_chat_store_root();
     let live_generation_id = server_state
         .live_coordinator_chat_service()
@@ -887,15 +809,11 @@ async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bo
         resolve_default_transcript_sources(server_state, is_test_fixture)
     };
 
-    let threads_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG);
     let inventory = tokio::task::spawn_blocking(move || {
         capture_history_inventory(&HistoryImportSources {
             generation_store_root: generation_store_root.as_deref(),
             claude_dir: claude_dir.as_deref(),
             codex_homes: &codex_homes,
-            threads_enabled: Some(&|| threads_enabled),
             ..HistoryImportSources::default()
         })
     })
@@ -917,24 +835,18 @@ async fn import_captured_history(server_state: &ServerState, captured: CapturedH
     let media_root = coordinator_chat_media_root(server_state);
     let flags = server_state.feature_flags.clone();
     let (report, changes) = tokio::task::spawn_blocking(move || {
-        let tag_threads = || flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG);
         let report = import_inventory_blocking(
             &work_db,
             redactor.as_ref(),
             inventory,
             HistoryImportSources {
                 skip_live_generation_id: live_generation_id.as_deref(),
-                threads_enabled: Some(&tag_threads),
                 reimport_unchanged: !flags.is_enabled(boss_feature_flags::COORDINATOR_INCREMENTAL_HISTORY_IMPORT_FLAG),
                 ..HistoryImportSources::default()
             },
             media_root.as_deref(),
-            &|| flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG),
         )?;
-        let completed = if tag_threads()
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG)
-        {
+        let completed = if flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_COMPLETION_FLAG) {
             boss_coordinator_thread_reconciler::reconcile_completed_agents(&work_db, None)?
         } else {
             Vec::new()
@@ -943,10 +855,7 @@ async fn import_captured_history(server_state: &ServerState, captured: CapturedH
             threads: completed,
             ..Changes::default()
         };
-        if tag_threads()
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG)
-        {
+        if flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG) {
             let settled = work_db.settle_coordinator_threads(super::coordinator_threads::now_ms())?;
             changes
                 .threads
@@ -954,10 +863,7 @@ async fn import_captured_history(server_state: &ServerState, captured: CapturedH
             changes.threads.extend(settled);
         }
         // Repairs duplicates that were already open before this start.
-        if tag_threads()
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-            && flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG)
-        {
+        if flags.is_enabled(boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG) {
             let combined = boss_coordinator_thread_reconciler::combine_duplicate_threads(
                 &work_db,
                 super::coordinator_threads::now_ms(),
@@ -974,7 +880,7 @@ async fn import_captured_history(server_state: &ServerState, captured: CapturedH
         // restart: rows with no exchanges settle immediately to their fallback
         // name regardless of whether they were already added to `changes.threads`,
         // and rows with exchanges are published so `push` queues naming.
-        if tag_threads() {
+        {
             let now = super::coordinator_threads::now_ms();
             for seed_id in work_db.coordinator_seed_thread_ids()? {
                 let Some(thread) = work_db.get_coordinator_thread(&seed_id)? else {
@@ -1044,8 +950,6 @@ pub struct HistoryImportSources<'a> {
     pub claude_dir: Option<&'a Path>,
     #[builder(default)]
     pub codex_homes: &'a [(PathBuf, Option<PathBuf>)],
-    /// Restores active-filter tags for imported generations when it says so.
-    pub threads_enabled: Option<&'a dyn Fn() -> bool>,
     /// Read every source, including those unchanged since they were stored.
     #[builder(default)]
     pub reimport_unchanged: bool,
@@ -1053,12 +957,13 @@ pub struct HistoryImportSources<'a> {
 
 /// List the sources an import would cover. Reads no file contents.
 fn capture_history_inventory(sources: &HistoryImportSources<'_>) -> HistoryInventory {
-    let threads = sources.threads_enabled.is_some_and(|enabled| enabled());
     HistoryInventory::capture(
         sources.generation_store_root,
         sources.claude_dir,
         sources.codex_homes,
-        &format!("threads={threads}"),
+        // Constant context preserves the fingerprints written while the
+        // coordinator threads kill switch was on.
+        "threads=true",
     )
 }
 
@@ -1069,10 +974,9 @@ pub fn import_sources_blocking(
     redactor: &dyn ConversationRedactor,
     sources: HistoryImportSources<'_>,
     media_root: Option<&Path>,
-    enabled: &dyn Fn() -> bool,
 ) -> Result<HistoryImportReport> {
     let inventory = capture_history_inventory(&sources);
-    import_inventory_blocking(work_db, redactor, inventory, sources, media_root, enabled)
+    import_inventory_blocking(work_db, redactor, inventory, sources, media_root)
 }
 
 /// Store every listed source that changed since it was last stored. The roots
@@ -1083,12 +987,10 @@ fn import_inventory_blocking(
     inventory: HistoryInventory,
     options: HistoryImportSources<'_>,
     media_root: Option<&Path>,
-    enabled: &dyn Fn() -> bool,
 ) -> Result<HistoryImportReport> {
     let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin("coordinator_history_sources");
     let HistoryImportSources {
         skip_live_generation_id,
-        threads_enabled,
         reimport_unchanged,
         ..
     } = options;
@@ -1112,9 +1014,6 @@ fn import_inventory_blocking(
     }
     // Whether everything the session holds is now stored.
     let persist = |mut session: ImportedHistorySession, report: &mut HistoryImportReport| -> Result<bool> {
-        if !enabled() {
-            return Ok(false);
-        }
         drop_purged_turns(work_db, &mut session.turns)?;
         let session_input = CoordinatorHistorySessionInput::builder()
             .session_id(session.session_id.clone())
@@ -1141,7 +1040,6 @@ fn import_inventory_blocking(
             },
             None,
             &mut images_pending,
-            enabled,
         ) {
             Ok(inputs) => inputs,
             Err(err) => {
@@ -1151,9 +1049,6 @@ fn import_inventory_blocking(
             }
         };
         let attribution_failed = index_failed || lookups.take_error();
-        if !enabled() {
-            return Ok(false);
-        }
         match work_db.persist_coordinator_history_session(&session_input, &turn_inputs) {
             Ok(stats) => {
                 if stats.session_inserted {
@@ -1161,19 +1056,12 @@ fn import_inventory_blocking(
                 }
                 report.turns_upserted += stats.turns_upserted;
                 report.items_written += stats.items_written;
-                if let Some(threads_enabled) = threads_enabled {
-                    match super::coordinator_threads::tag_turns(
-                        work_db,
-                        threads_enabled,
-                        &turns_to_tag,
-                        &session.prompt_threads,
-                    ) {
-                        Ok(tagging) if tagging.failed_turns.is_empty() => {}
-                        Ok(_) => return Ok(false),
-                        Err(err) => {
-                            tracing::warn!(source_key = %session.source_key, ?err, "coordinator thread tagging failed after import");
-                            return Ok(false);
-                        }
+                match super::coordinator_threads::tag_turns(work_db, &turns_to_tag, &session.prompt_threads) {
+                    Ok(tagging) if tagging.failed_turns.is_empty() => {}
+                    Ok(_) => return Ok(false),
+                    Err(err) => {
+                        tracing::warn!(source_key = %session.source_key, ?err, "coordinator thread tagging failed after import");
+                        return Ok(false);
                     }
                 }
                 Ok(!images_pending && !attribution_failed)
@@ -1216,9 +1104,6 @@ fn import_inventory_blocking(
     // every generation read this pass was stored.
     let mut generations_stored = true;
     for source in &inventory.generations {
-        if !enabled() {
-            break;
-        }
         let id = source.generation.id();
         let live = skip_live_generation_id == Some(id);
         // Only a generation that yielded a session is ever marked.
@@ -1264,18 +1149,12 @@ fn import_inventory_blocking(
             continue;
         }
         for rollout in &source.rollouts {
-            if !enabled() {
-                break;
-            }
             import_rollout(rollout, &mut report)?;
         }
     }
 
     timing.mark("chat_generations");
     for transcript in &inventory.claude {
-        if !enabled() {
-            break;
-        }
         if markers.is_unchanged(transcript.marker.as_ref()) {
             report.sources_unchanged += 1;
             continue;
@@ -1314,9 +1193,6 @@ fn import_inventory_blocking(
 
     timing.mark("claude_transcripts");
     for rollout in &inventory.codex {
-        if !enabled() {
-            break;
-        }
         import_rollout(rollout, &mut report)?;
     }
 
@@ -1441,13 +1317,9 @@ fn build_turn_inputs(
     image_dirs: ImageDirs<'_>,
     send_products: Option<&HashMap<String, String>>,
     images_pending: &mut bool,
-    enabled: &dyn Fn() -> bool,
 ) -> Result<Vec<CoordinatorHistoryTurnInput>> {
     let mut out = Vec::with_capacity(turns.len());
     for turn in turns {
-        if !enabled() {
-            return Ok(Vec::new());
-        }
         let selected_product_id = turn
             .client_message_id
             .as_deref()
@@ -1578,10 +1450,7 @@ fn build_turn_inputs(
                 && let CoordinatorChatItemKind::Message(ref mut msg) = imported_item.item.kind
             {
                 for image in &mut msg.images {
-                    if !enabled() {
-                        return Ok(Vec::new());
-                    }
-                    *images_pending |= !archive_image_to_durable_media_if(gen_dir, media_dir, image, enabled);
+                    *images_pending |= !archive_image_to_durable_media_if(gen_dir, media_dir, image);
                 }
             }
             let item_json = serde_json::to_string(&imported_item.item)
@@ -1649,7 +1518,6 @@ fn archive_image_to_durable_media_if(
     generation_dir: &Path,
     media_root: &Path,
     image: &mut CoordinatorChatMessageImage,
-    enabled: &dyn Fn() -> bool,
 ) -> bool {
     if image.path.starts_with(&format!("{COORDINATOR_CHAT_MEDIA_DIR_NAME}/")) {
         return true;
@@ -1672,9 +1540,6 @@ fn archive_image_to_durable_media_if(
     let digest = sha256_hex(&bytes);
     let ext = extension_for_mime(&image.mime_type);
     let filename = format!("{digest}.{ext}");
-    if !enabled() {
-        return false;
-    }
     if !media_root.exists()
         && let Err(err) = fs::DirBuilder::new().recursive(true).mode(0o700).create(media_root)
     {
@@ -1682,9 +1547,6 @@ fn archive_image_to_durable_media_if(
         return false;
     }
     let dest = media_root.join(&filename);
-    if !enabled() {
-        return false;
-    }
     if !dest.exists()
         && let Err(err) = write_blob_atomic_with_mode(&dest, &bytes, 0o600)
     {

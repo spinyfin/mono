@@ -523,11 +523,6 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                         .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
                 )
                 .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
-                .threads_enabled(
-                    server_state
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
-                )
                 .structured_handoff_enabled(
                     server_state
                         .feature_flags
@@ -643,15 +638,6 @@ pub(super) async fn request_coordinator_attachment(
     record: boss_work_db::CoordinatorTmuxRecord,
 ) {
     let mut timing = boss_engine_runtime::startup_timing::StartupTimeline::begin_runtime("coordinator_viewer_request");
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_ATTACH_DURING_HISTORY_IMPORT_FLAG)
-    {
-        // Also covers a runtime rollback during an import that started with
-        // concurrent attachment enabled, including supervisor retry requests.
-        let _history = server_state.coordinator.history_import_lock.lock().await;
-    }
-    timing.mark("history_import_barrier");
     refresh_coordinator_pid(&server_state, tmux, &record).await;
     timing.mark("pane_pid");
     let tmux_program = tmux.program().display().to_string();
@@ -1561,11 +1547,6 @@ async fn replace_coordinator_through_handoff(
                         .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
                 )
                 .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
-                .threads_enabled(
-                    server_state
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
-                )
                 .structured_handoff_enabled(
                     server_state
                         .feature_flags
@@ -1604,11 +1585,6 @@ async fn replace_coordinator_through_handoff(
                 .delivery(&delivery)
                 .reason(reason)
                 .require_fresh(auto_upgrade || (is_driver_switch && !force_without_handoff))
-                .codex_inline_handoff_write(
-                    server_state
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
-                )
                 .structured_handoff_enabled(
                     server_state
                         .feature_flags
@@ -1703,10 +1679,7 @@ async fn replace_coordinator_through_handoff(
     // context for driver switches and explicit no-fresh-handoff replacements,
     // then withdraw unsent queued prompts only after recovery succeeds.
     let mut prepared_service = frozen_service;
-    let replacement_recovery_enabled = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::COORDINATOR_REPLACEMENT_RECOVERY_FLAG);
-    if !is_failed_intended_retry && replacement_recovery_enabled && (is_driver_switch || force_without_handoff) {
+    if !is_failed_intended_retry && (is_driver_switch || force_without_handoff) {
         let live_service = server_state.live_coordinator_chat_service();
         let mut prep = if let Some(service) = live_service.as_ref() {
             match service.prepare_for_replacement().await {
@@ -1835,11 +1808,6 @@ async fn replace_coordinator_through_handoff(
                     .is_enabled(boss_feature_flags::ENGINE_COORDINATOR_PROMPT_RENDER_FLAG),
             )
             .direct_developer_mode(server_state.settings.is_enabled("coordinator.direct_developer_mode"))
-            .threads_enabled(
-                server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG),
-            )
             .structured_handoff_enabled(
                 server_state
                     .feature_flags

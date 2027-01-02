@@ -80,10 +80,7 @@ pub(crate) fn unclassified_terminal_cause_sql(prefix: &str) -> String {
 /// Engine-classified intentional outcomes are neutral, including completed holds.
 fn streak_participation_sql(x: &str) -> String {
     let unclassified = unclassified_terminal_cause_sql(&format!("{x}."));
-    format!(
-        "COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true') = 'false'
-              OR ({unclassified} AND COALESCE({x}.run_done_outcome, '') <> 'waiting_prerequisites')"
-    )
+    format!("{unclassified} AND COALESCE({x}.run_done_outcome, '') <> 'waiting_prerequisites'")
 }
 
 #[path = "post_start_streak_schema.rs"]
@@ -106,27 +103,6 @@ pub(crate) fn progression_driver_streak_executions_view_sql() -> String {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the runtime kill switch and rebuild membership only on a toggle.
-    pub fn set_post_start_streak_intentional_outcomes(&self, enabled: bool) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let previous: String = tx.query_row(
-            "SELECT COALESCE((SELECT value FROM metadata WHERE key = 'post_start_streak_intentional_outcomes'), 'true')",
-            [], |row| row.get(0))?;
-        let value = if enabled { "true" } else { "false" };
-        if previous != value {
-            schema::preserve_reset_boundaries(&tx)?;
-            tx.execute(
-                "INSERT INTO metadata(key, value) VALUES ('post_start_streak_intentional_outcomes', ?1)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [value],
-            )?;
-            schema::rebuild_intentional_outcomes(&tx)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Mirror the `owner_question_neutral_run` kill switch and rebuild streak
     /// membership only on a toggle.
     pub fn set_owner_question_neutral_run(&self, enabled: bool) -> Result<()> {

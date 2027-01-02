@@ -225,7 +225,7 @@ impl Chat {
     }
 
     fn sweep(&self, now: i64) -> Vec<CoordinatorThreadSummary> {
-        let config = PassConfig::new(true, true, 72, 0);
+        let config = PassConfig::new(true, 72, 0);
         run_pass(&self.db, now, config).unwrap().finished
     }
 

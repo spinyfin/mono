@@ -127,8 +127,6 @@ pub(super) async fn start_new(
         },
         BriefCredential {
             spawn_token: &spawn_token,
-            codex_inline_handoff_write: chat.is_some_and(|ctx| ctx.codex_inline_handoff_write),
-            threads_enabled: spawn.threads_enabled,
             structured_handoff_enabled: spawn.structured_handoff_enabled,
         },
     );
@@ -341,12 +339,6 @@ pub(super) struct SessionStartGuidance<'a> {
 pub(super) struct BriefCredential<'a> {
     /// Spawn token of the session receiving the brief.
     pub(super) spawn_token: &'a str,
-    /// The `codex_coordinator_inline_handoff_write` kill switch: a Codex
-    /// session is told to write its handoff inline instead of from stdin.
-    pub(super) codex_inline_handoff_write: bool,
-    /// The `coordinator_threads` kill switch: when enabled, injects the
-    /// engine-rendered `## Active coordinator threads` section.
-    pub(super) threads_enabled: bool,
     /// The `coordinator_structured_handoff` kill switch.
     pub(super) structured_handoff_enabled: bool,
 }
@@ -403,8 +395,6 @@ pub(super) fn prepare_session_start_brief_for_instance(
     } = guidance;
     let BriefCredential {
         spawn_token,
-        codex_inline_handoff_write,
-        threads_enabled,
         structured_handoff_enabled,
     } = credential;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -502,7 +492,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
                 (None, Some(format!("{error:#}")))
             }
         };
-    let (active_threads, active_threads_truncated, active_threads_error) = if threads_enabled {
+    let (active_threads, active_threads_truncated, active_threads_error) = {
         let query_limit = coordinator_handoff::START_BRIEF_ACTIVE_THREADS_LIMIT.saturating_add(1);
         match work_db.list_coordinator_threads(None, false, None, query_limit) {
             Ok(mut threads) => {
@@ -521,8 +511,6 @@ pub(super) fn prepare_session_start_brief_for_instance(
                 (None, false, Some(format!("{error:#}")))
             }
         }
-    } else {
-        (None, false, None)
     };
     let active_threads_product_slugs = active_threads
         .as_ref()
@@ -628,7 +616,7 @@ pub(super) fn prepare_session_start_brief_for_instance(
     };
     match work_db.coordinator_handoff_authorization_for_instance(instance_id) {
         Ok(Some(authorization)) => {
-            let form = HandoffWriteForm::for_driver(driver, codex_inline_handoff_write);
+            let form = HandoffWriteForm::for_driver(driver);
             let (command, structured_hint) = if structured_handoff_enabled {
                 (
                     form.notes_command(&authorization),
@@ -680,8 +668,6 @@ mod tests {
             None,
             BriefCredential {
                 spawn_token: "fallback-token",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         );
@@ -724,8 +710,6 @@ mod tests {
             },
             BriefCredential {
                 spawn_token: "fallback-token",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         );
@@ -751,7 +735,7 @@ mod tests {
         db
     }
 
-    fn codex_brief(db: &WorkDb, dir: &Path, codex_inline_handoff_write: bool) -> String {
+    fn codex_brief(db: &WorkDb, dir: &Path) -> String {
         prepare_session_start_brief(
             db,
             dir,
@@ -761,19 +745,17 @@ mod tests {
             None,
             BriefCredential {
                 spawn_token: "codex-token",
-                codex_inline_handoff_write,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         )
     }
 
     #[test]
-    fn codex_brief_names_the_inline_write_unless_switched_off() {
+    fn codex_brief_names_the_inline_write() {
         let dir = tempfile::tempdir().unwrap();
         let db = codex_db();
         let authorization = db.ensure_coordinator_handoff_authorization("codex-token").unwrap();
-        let inline = codex_brief(&db, dir.path(), true);
+        let inline = codex_brief(&db, dir.path());
         assert!(
             inline.contains(&format!(
                 "`{}`",
@@ -786,19 +768,13 @@ mod tests {
             !inline.contains(&format!("`{}`", HandoffWriteForm::Stdin.notes_command(&authorization))),
             "{inline}"
         );
-        let stdin = codex_brief(&db, dir.path(), false);
-        assert!(
-            stdin.contains(&format!("`{}`.", HandoffWriteForm::Stdin.notes_command(&authorization))),
-            "{stdin}"
-        );
-        assert!(!stdin.contains("--text"), "{stdin}");
     }
 
     #[test]
     fn codex_start_brief_does_not_recommend_denied_conversation_command() {
         let dir = tempfile::tempdir().unwrap();
         let db = codex_db();
-        let prompt = codex_brief(&db, dir.path(), true);
+        let prompt = codex_brief(&db, dir.path());
         assert!(
             !prompt.contains("boss coordinator conversation"),
             "Codex brief must not recommend a command the interactive coordinator is denied: {prompt}"
@@ -845,8 +821,6 @@ mod tests {
             None,
             BriefCredential {
                 spawn_token: "codex-token",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         );
@@ -861,25 +835,6 @@ mod tests {
             "{enabled_prompt}"
         );
         assert!(!enabled_prompt.contains("thr_closed"), "{enabled_prompt}");
-
-        let disabled_prompt = prepare_session_start_brief(
-            &db,
-            dir.path(),
-            None,
-            CoordinatorStartReason::FirstCreation,
-            &[],
-            None,
-            BriefCredential {
-                spawn_token: "codex-token",
-                codex_inline_handoff_write: true,
-                threads_enabled: false,
-                structured_handoff_enabled: true,
-            },
-        );
-        assert!(
-            !disabled_prompt.contains("## Active coordinator threads"),
-            "{disabled_prompt}"
-        );
     }
 
     #[test]
@@ -917,8 +872,6 @@ mod tests {
             },
             BriefCredential {
                 spawn_token: "token-new",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: false,
             },
         )
@@ -968,8 +921,6 @@ mod tests {
             },
             BriefCredential {
                 spawn_token: "token-new",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         )
@@ -992,8 +943,6 @@ mod tests {
             },
             BriefCredential {
                 spawn_token: "token-newer",
-                codex_inline_handoff_write: true,
-                threads_enabled: true,
                 structured_handoff_enabled: true,
             },
         )

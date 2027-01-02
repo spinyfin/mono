@@ -123,15 +123,6 @@ async fn fetch_history_enforces_app_session_validates_cursor_and_respects_kill_s
         FrontendEvent::Error { message } => assert!(message.contains("invalid before_cursor"), "{message}"),
         other => panic!("expected invalid cursor error, got {other:?}"),
     }
-
-    // Turning off `coordinator_persistent_history` returns an empty page cleanly.
-    state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
-        .unwrap();
-    let disabled = fetch_history_page(&state, Some("bad-cursor".into()), None, 10).await;
-    assert!(disabled.items.is_empty());
-    assert!(disabled.next_cursor.is_none());
 }
 
 #[tokio::test]
@@ -867,7 +858,6 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
                 ..Default::default()
             },
             None,
-            &|| true,
         )
         .unwrap()
     };
@@ -881,7 +871,6 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
             ..Default::default()
         },
         None,
-        &|| true,
     )
     .unwrap();
     assert_eq!(live.sessions_imported, 1);
@@ -990,59 +979,6 @@ async fn generation_identity_suppresses_matching_claude_transcript_after_pruning
             .len(),
         2
     );
-}
-
-#[test]
-fn disabling_history_mid_import_stops_subsequent_files_and_writes() {
-    use crate::app::coordinator_history::{HistoryImportSources, import_sources_blocking};
-    struct StopRedactor {
-        state: TestServer,
-    }
-    impl ConversationRedactor for StopRedactor {
-        fn redact_message(&self, text: &str, _: &CredentialRedactor) -> Result<Option<String>, RedactionError> {
-            assert_ne!(text, "last", "a disabled import must not parse the next file");
-            if text == "stop import" {
-                self.state
-                    .feature_flags
-                    .set(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG, false)
-                    .unwrap();
-                return Ok(None);
-            }
-            Ok(Some(text.into()))
-        }
-    }
-    let (state, dir) = test_server_state();
-    for (name, text) in [("a.jsonl", "first"), ("b.jsonl", "stop import"), ("c.jsonl", "last")] {
-        fs::write(
-            dir.path().join(name),
-            serde_json::json!({
-                "type":"user","uuid":name,"message":{"content":text}
-            })
-            .to_string(),
-        )
-        .unwrap();
-    }
-    let report = import_sources_blocking(
-        &state.work_db,
-        &StopRedactor { state: state.clone() },
-        HistoryImportSources {
-            claude_dir: Some(dir.path()),
-            ..Default::default()
-        },
-        None,
-        &|| {
-            state
-                .feature_flags
-                .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-        },
-    )
-    .unwrap();
-    assert_eq!(report.sessions_imported, 1);
-    let page = state.work_db.fetch_coordinator_history_page(None, None, 50).unwrap();
-    let json = serde_json::to_string(&page).unwrap();
-    assert!(json.contains("first"));
-    assert!(!json.contains("stop import"));
-    assert!(!json.contains("last"));
 }
 
 #[tokio::test]

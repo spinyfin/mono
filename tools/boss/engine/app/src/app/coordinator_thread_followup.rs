@@ -46,13 +46,9 @@ const TAG_SOURCE: &str = "utility_followup";
 static APPLYING: TitleMutex<()> = TitleMutex::new(());
 
 pub(super) fn enabled(state: &ServerState) -> bool {
-    coordinator_threads::enabled(state)
-        && state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
-        && state
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_THREAD_FOLLOWUP_CLASSIFIER_FLAG)
+    state
+        .feature_flags
+        .is_enabled(boss_feature_flags::COORDINATOR_THREAD_FOLLOWUP_CLASSIFIER_FLAG)
 }
 
 /// One finished owner turn that no thread claimed, or only the thread its own
@@ -245,7 +241,7 @@ pub(super) fn spawn(state: &Arc<ServerState>, work: Work) {
 /// per in-flight attempt across history archival, work reconciliation, notices,
 /// and startup import.
 pub(super) fn queue_seed_titles(state: &ServerState, thread_ids: Vec<String>) {
-    if thread_ids.is_empty() || !coordinator_threads::enabled(state) {
+    if thread_ids.is_empty() {
         return;
     }
     let Some(arc_state) = state._self_weak.upgrade() else {

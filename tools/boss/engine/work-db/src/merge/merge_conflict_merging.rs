@@ -662,9 +662,7 @@ pub(crate) fn is_resolving_with_active_intent(conn: &Connection, candidate: &Mer
 /// Authoritative Merging-section membership predicate shared by card
 /// projection (`project`) and selective Done-section classification.
 pub(crate) fn is_in_merging_section(conn: &Connection, candidate: &MergingCandidate<'_>) -> Result<bool> {
-    if super::merge_intent_board::holds_lane(&candidate.status, candidate.has_active_merge_intent)
-        && super::merge_intent_board::enabled(conn)?
-    {
+    if super::merge_intent_board::holds_lane(&candidate.status, candidate.has_active_merge_intent) {
         return Ok(true);
     }
     if candidate.status == TaskStatus::InReview && candidate.merge_queue_state.is_some() {
@@ -682,15 +680,9 @@ pub(crate) fn is_in_merging_section(conn: &Connection, candidate: &MergingCandid
 /// pushes and checks or review restart. Conflict bookkeeping still determines
 /// the current gate: once a conflict clears, stop saying resolving conflicts,
 /// but show the next gate inside Merging. Persisted status and merge readiness
-/// are unchanged. Disabling the kill switch restores the handoff-only rule.
+/// are unchanged.
 pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
-    let hold_intent = super::merge_intent_board::enabled(conn).unwrap_or_else(|err| {
-        tracing::warn!(?err, "merge intent board flag lookup failed");
-        false
-    });
-    if hold_intent {
-        super::merge_intent_board::fold_repairs(conn, tasks, chores);
-    }
+    super::merge_intent_board::fold_repairs(conn, tasks, chores);
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         // A stopped-merge explanation only describes a card under review. A
         // card that has moved on (for example back to work) must not show it.
@@ -732,8 +724,7 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
         }
         // A stopped fix must not read as resolving; the standing request is
         // what still holds the card in Merging.
-        if hold_intent
-            && task.merge_intent.as_ref().is_some_and(|i| i.is_active())
+        if task.merge_intent.as_ref().is_some_and(|i| i.is_active())
             && task.merge_queue_state.as_deref() == Some(RESOLVING_MERGE_CONFLICT)
             && task.merge_blocking_state.as_ref().is_some_and(|state| {
                 state.popover_title.as_deref() == Some(crate::merge_blocking::HALTED_CONFLICT_FIX_TITLE)
@@ -741,12 +732,10 @@ pub(crate) fn project(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]
         {
             task.merge_queue_state = Some(super::merge_intent_board::REQUESTED.to_owned());
         }
-        if hold_intent
-            && super::merge_intent_board::holds_lane(
-                &task.status,
-                task.merge_intent.as_ref().is_some_and(|i| i.is_active()),
-            )
-        {
+        if super::merge_intent_board::holds_lane(
+            &task.status,
+            task.merge_intent.as_ref().is_some_and(|i| i.is_active()),
+        ) {
             task.status = TaskStatus::InReview;
             task.merge_queue_state
                 .get_or_insert_with(|| super::merge_intent_board::REQUESTED.to_owned());
