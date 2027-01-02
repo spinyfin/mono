@@ -1,3 +1,10 @@
+mod pending_transport;
+
+fn test_flags(path: std::path::PathBuf) -> FeatureFlagsStore {
+    let mut flags = boss_feature_flags::REGISTRY.clone();
+    flags.extend(boss_client_grpc::flags::FLAGS.iter().map(|entry| entry.spec.clone()));
+    FeatureFlagsStore::with_registries(path, flags, boss_feature_flags::EXPERIMENT_REGISTRY.clone())
+}
 use boss_client_auth::{ClientApiConfig, ClientAuthStore};
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::limits::{ClientApiLimits, NAVIGATOR_DELTA_RING_CAPACITY};
@@ -203,6 +210,21 @@ impl TestBoardRuntime {
 
 #[async_trait::async_trait]
 impl BoardRuntime for TestBoardRuntime {
+    async fn list_pending_work(&self, _product_id: &str) -> Result<ListPendingWorkResponse, Box<Status>> {
+        Ok(ListPendingWorkResponse::default())
+    }
+    async fn start_work_item(
+        &self,
+        _caller: BoardWriteCaller,
+        _id: &str,
+    ) -> Result<StartWorkItemResponse, Box<Status>> {
+        Ok(StartWorkItemResponse {
+            outcome: StartWorkOutcome::Queued.into(),
+            reason: "All workers are busy.".into(),
+            execution_id: Some("execution".into()),
+        })
+    }
+
     async fn load_navigator_snapshot(&self, product_id: &str) -> Result<NavigatorProductSnapshot, Box<Status>> {
         *self
             .loading
@@ -399,7 +421,7 @@ impl Fixture {
     async fn start(ring_capacity: Option<usize>) -> Self {
         let (directory, db) = boss_work_db::test_support::open_db();
         let store = ClientAuthStore::open(db).unwrap();
-        let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+        let flags = Arc::new(test_flags(directory.path().join("flags.toml")));
         let (_status, receiver) = watch::channel(EngineStatus {
             health: EngineHealth::Healthy as i32,
             engine_version: "test-engine".into(),
@@ -1877,7 +1899,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
 async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
     let (directory, db) = boss_work_db::test_support::open_db();
     let store = ClientAuthStore::open(db).unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let flags = Arc::new(test_flags(directory.path().join("flags.toml")));
     let (_status, receiver) = watch::channel(EngineStatus {
         health: EngineHealth::Healthy as i32,
         engine_version: "test-engine".into(),
@@ -1905,6 +1927,32 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
     .await
     .unwrap();
     let mut worker_board = BoardServiceClient::new(connect_unix(&server.local_path).await);
+    assert_eq!(
+        worker_board
+            .start_work_item(request(
+                StartWorkItemRequest {
+                    work_item_id: "task-1".into()
+                },
+                None
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        worker_board
+            .list_pending_work(request(
+                ListPendingWorkRequest {
+                    product_id: "prod-1".into()
+                },
+                None
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
     let denied = worker_board
         .merge_when_ready(request(
             MergeWhenReadyRequest {
@@ -2002,7 +2050,7 @@ async fn merge_when_ready_denies_local_worker_peer_and_revoked_device() {
 async fn answer_owner_question_denies_local_worker_peer_and_revoked_device() {
     let (directory, db) = boss_work_db::test_support::open_db();
     let store = ClientAuthStore::open(db).unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let flags = Arc::new(test_flags(directory.path().join("flags.toml")));
     let (_status, receiver) = watch::channel(EngineStatus {
         health: EngineHealth::Healthy as i32,
         engine_version: "test-engine".into(),
@@ -2166,7 +2214,7 @@ async fn set_description_checklist_item_allows_paired_device_and_local_operator(
 async fn set_description_checklist_item_denies_worker_peer_and_revoked_device() {
     let (directory, db) = boss_work_db::test_support::open_db();
     let store = ClientAuthStore::open(db).unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let flags = Arc::new(test_flags(directory.path().join("flags.toml")));
     let (_status, receiver) = watch::channel(EngineStatus {
         health: EngineHealth::Healthy as i32,
         engine_version: "test-engine".into(),

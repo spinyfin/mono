@@ -62,6 +62,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
 #[builder(on(String, into))]
 pub(crate) struct Sessions {
     pub auth: ClientAuthInterceptor,
+    pub(crate) pending_clients: crate::pending_work::PendingWorkClients,
     pub status: watch::Receiver<EngineStatus>,
     pub status_watchers: watch::Sender<usize>,
     pub shutdown: watch::Receiver<bool>,
@@ -86,6 +87,9 @@ impl Drop for WatcherGuard {
 
 pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::FeatureFlagsStore) -> Vec<String> {
     let mut capabilities = Vec::new();
+    if flags.is_enabled(&crate::flags::CLIENT_PENDING_WORK) {
+        capabilities.push(negotiate::PENDING_WORK_CAPABILITY.to_owned());
+    }
     if flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
         capabilities.push(REVIEW_GUIDE_CAPABILITY.to_owned());
     }
@@ -204,6 +208,10 @@ impl session_service_server::SessionService for Sessions {
             _ => None,
         };
         self.touch(&caller, version).await.map_err(|error| *error)?;
+        if matches!(result.outcome, Some(handshake_response::Outcome::Accepted(_))) {
+            self.pending_clients
+                .record(&caller, &request.get_ref().client_capabilities);
+        }
         Ok(Response::new(result))
     }
 

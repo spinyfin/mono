@@ -1916,6 +1916,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         allow_bound_pr_design_restart,
     } = options;
     let RequestExecutionInput {
+        never_restart: _,
         restore_review: _,
         work_item_id,
         priority,

@@ -7,6 +7,12 @@ import "boss/client/v1/common.proto";
 // reads, Merge When Ready requests, and task screenshot evidence. No thread
 // mutation RPCs.
 service BoardService {
+  // Paired devices that negotiated pending-work/1 only. Fetch on open,
+  // refresh, and after a start. Descriptions remain on GetWorkItem.
+  rpc ListPendingWork(ListPendingWorkRequest) returns (ListPendingWorkResponse);
+  // Uses the ordinary owner start path; never overrides admission. Repeating
+  // a start returns the waiting/existing execution, never a second run.
+  rpc StartWorkItem(StartWorkItemRequest) returns (StartWorkItemResponse);
   rpc WatchNavigator(WatchNavigatorRequest) returns (stream NavigatorFrame);
   rpc GetWorkItem(GetWorkItemRequest) returns (WorkItem);
   // Body and typed state of a review guide. Advertised as handshake
@@ -88,6 +94,48 @@ service BoardService {
   // a running worker to re-read. Safe to repeat: setting the same state is a
   // no-op returning the current WorkItem.
   rpc SetDescriptionChecklistItem(SetDescriptionChecklistItemRequest) returns (WorkItem);
+}
+
+message ListPendingWorkRequest { string product_id = 1; }
+message ListPendingWorkResponse { repeated PendingWorkGroup groups = 1; }
+message PendingWorkGroup {
+  // Absent for the ungrouped items, which always appear last.
+  optional string project_id = 1;
+  string name = 2;
+  optional int64 short_id = 3;
+  uint32 can_start_count = 4;
+  repeated PendingWorkItem items = 5;
+}
+enum PendingWorkState {
+  PENDING_WORK_STATE_UNSPECIFIED = 0;
+  PENDING_WORK_STATE_CAN_START = 1;
+  PENDING_WORK_STATE_QUEUED = 2;
+  PENDING_WORK_STATE_WAITING_ON_WORK = 3;
+  PENDING_WORK_STATE_NEEDS_OWNER = 4;
+}
+message PendingWorkItem {
+  string id = 1;
+  optional int64 short_id = 2;
+  string title = 3;
+  string kind = 4;
+  string priority = 5;
+  PendingWorkState state = 6;
+  // Engine-authored sentence, including the names of any prerequisites.
+  string reason = 7;
+  bool human_only = 8;
+}
+message StartWorkItemRequest { string work_item_id = 1; }
+enum StartWorkOutcome {
+  START_WORK_OUTCOME_UNSPECIFIED = 0;
+  START_WORK_OUTCOME_STARTED = 1;
+  START_WORK_OUTCOME_QUEUED = 2;
+  START_WORK_OUTCOME_ALREADY_STARTED = 3;
+  START_WORK_OUTCOME_REFUSED = 4;
+}
+message StartWorkItemResponse {
+  StartWorkOutcome outcome = 1;
+  string reason = 2;
+  optional string execution_id = 3;
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;

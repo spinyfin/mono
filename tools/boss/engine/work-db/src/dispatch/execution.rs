@@ -170,6 +170,20 @@ impl WorkDb {
         is_live: F,
     ) -> Result<WorkExecution> {
         self.with_execution_request_tx(input, |tx, pending, input| {
+            if input.never_restart {
+                let id: Option<String> = tx
+                    .query_row(
+                        "SELECT e.id FROM work_executions e WHERE e.work_item_id = ?1
+                     AND (e.started_at IS NOT NULL OR EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id = e.id))
+                     ORDER BY e.created_at DESC, e.id DESC LIMIT 1",
+                        [&input.work_item_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = id {
+                    return query_execution(tx, &id).require("execution", &id);
+                }
+            }
             let actor = input.audit_actor.clone().unwrap_or_else(|| "engine".to_owned());
             request_execution_in_tx_with_pr_checker(pending, tx, input, is_live, &actor, self.pr_state_checker.as_ref())
         })

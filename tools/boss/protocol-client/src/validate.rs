@@ -48,6 +48,8 @@ macro_rules! required_fields {
 }
 
 required_fields! {
+    ListPendingWorkRequest { product_id },
+    StartWorkItemRequest { work_item_id },
     RedeemPairingTokenRequest { pairing_token, device_name, client_platform, client_version },
     RevokePairedDeviceRequest { device_id },
     CreatePairingInviteRequest { name },

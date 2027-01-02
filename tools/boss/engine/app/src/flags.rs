@@ -66,6 +66,7 @@ boss_feature_flags::declare_flags! {
 }
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
+    boss_client_grpc::flags::FLAG_DECLARATION,
     FLAG_DECLARATION,
     boss_engine_completion::flags::FLAG_DECLARATION,
     boss_engine_merge_poller::FLAG_DECLARATION,

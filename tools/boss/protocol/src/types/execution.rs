@@ -808,6 +808,12 @@ pub struct DispatchAdmission {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct RequestExecutionInput {
+    /// Internal pending-work start: reuse any execution that has already run
+    /// instead of recovering or restarting it. Checked under the request's
+    /// write transaction so a concurrent lost-response retry cannot mint a run.
+    #[serde(skip)]
+    #[builder(default)]
+    pub never_restart: bool,
     /// Internal board intent captured before review preparation restores status.
     #[serde(skip)]
     #[builder(default)]
