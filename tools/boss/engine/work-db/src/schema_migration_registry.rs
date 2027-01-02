@@ -419,10 +419,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge::merge_priority_label::migrate,
         },
         Migration {
-            id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
-            apply: crate::ci::ci_queue_requeues::migrate,
-        },
-        Migration {
             id: "20270101_1304_merge_intents_clear_dequeue_on_end_drop_flag".into(),
             apply: |conn| {
                 if !table_exists(conn, "merge_intents")? || !table_exists(conn, "tasks")? {
@@ -445,6 +441,10 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
+        },
+        Migration {
+            id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
+            apply: crate::ci::ci_queue_requeues::migrate,
         },
         Migration {
             id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
