@@ -194,7 +194,7 @@ fn empty_store_lists_every_fleet_driver_without_windows_or_holds() {
 #[test]
 fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
     let db = open_db();
-    let now = now();
+    let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
     let entry = kiro_plan(now - 30, 20.07, 9326.0, 100.0, "2027-01-01");
     insert(&db, entry.clone());
     snapshot_now(&db, now, vec![entry]);
@@ -221,7 +221,7 @@ fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
 #[test]
 fn kiro_keeps_the_last_usable_plan_reading_after_a_later_failure() {
     let db = open_db();
-    let now = now();
+    let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
     insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
     insert(&db, unavailable(DRIVER_SLUG_KIRO, now - 10));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
@@ -492,7 +492,7 @@ fn shared_gemini_worker_hours_count_agy_3p_as_auxiliary() {
 #[test]
 fn kiro_billing_period_change_marks_the_burn_interval() {
     let db = open_db();
-    let now = now();
+    let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
     insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
     insert(&db, kiro_plan(now - 30, 2597.52, 9326.0, 27.9, "2027-02-01"));
     let fleet = load_fleet_snapshot(&db, now).unwrap();

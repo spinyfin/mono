@@ -334,7 +334,7 @@ fn cli_retry_deadline_uses_the_snapshot_clock() {
 #[test]
 fn included_budget_tracks_cost_window_and_kiro_amounts_separately_from_dispatch_role() {
     let db = open_db();
-    let now = now();
+    let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
     insert(
         &db,
         reading(
