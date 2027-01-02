@@ -1,8 +1,7 @@
-//! Names the affected items in board journal rows that used to carry none.
+//! Records the items each write affects in board journal rows.
 //!
 //! A journal row without an item id means "anything may have changed", so the
-//! board answers it with a complete rebuild. These tables always knew which
-//! item a write belongs to; their triggers just did not say so. Each trigger
+//! board answers it with a complete rebuild. Each trigger
 //! records its own row's id as well, because retained collections and card
 //! provenance refer to it. Ids that are not cards cost the board nothing.
 use super::*;

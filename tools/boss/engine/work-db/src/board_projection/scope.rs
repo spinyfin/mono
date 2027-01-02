@@ -139,8 +139,8 @@ pub(super) fn affected_cards(
     }))
 }
 
-/// The affected set before scoped refreshes existed: every waiting card is
-/// read again on every refresh, and every id counts toward the limit.
+/// The affected set while `scoped_board_refresh` is off: every waiting card
+/// is read on every refresh, and every id counts toward the limit.
 pub(super) fn affected_cards_unscoped(
     conn: &Connection,
     cached: &CachedProjection,

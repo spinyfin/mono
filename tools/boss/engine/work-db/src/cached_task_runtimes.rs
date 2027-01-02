@@ -2,6 +2,9 @@ use super::board_runtime_cache::{BoardRuntimeCache, CachedRuntime};
 use super::db_diagnostics::StatementCounter;
 use super::dispatch_helpers::{RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, compute_board_task_runtime};
 use super::*;
+use boss_engine_storage_values::dispatch_wait::{
+    DISPATCH_WAIT_REASON_INTERACTIVE_CAP, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+};
 use std::time::Instant;
 
 /// [`collect_task_runtimes`] backed by the engine-wide [`BoardRuntimeCache`].
@@ -107,6 +110,22 @@ pub(crate) fn collect_task_runtimes_cached(
             Some(&counter),
         )?
     };
+    // The annotation consults global admission state for these outcomes.
+    // Retain that dependency in the projection without changing the
+    // execution-keyed values stored in the runtime cache.
+    if let Some(validity) = validity.as_mut() {
+        for runtime in &runtimes {
+            if runtime.execution_id.is_none()
+                && matches!(
+                    runtime.dispatch_wait_reason.as_deref(),
+                    Some(DISPATCH_WAIT_REASON_INTERACTIVE_CAP | DISPATCH_WAIT_REASON_UNCLASSIFIED)
+                )
+                && let Some((cacheable, _)) = validity.get_mut(&runtime.work_item_id)
+            {
+                *cacheable = false;
+            }
+        }
+    }
     cache.complete(product_id, lookup.pass, fresh);
     let cost = RuntimePassCost {
         statements: cache_cost.statements + computed.statements + annotation.statements(),

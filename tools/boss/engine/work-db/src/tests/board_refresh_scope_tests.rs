@@ -521,3 +521,65 @@ fn mixed_history(seed: u64) {
         cards_read(check_folded(&db, &product, &mut folded_model, &context), &context);
     }
 }
+
+#[test]
+fn queued_without_executions_tracks_interactive_cap_in_both_modes() {
+    use boss_engine_storage_values::dispatch_wait::{
+        DISPATCH_WAIT_REASON_INTERACTIVE_CAP, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    };
+    for scoped in [false, true] {
+        let (db, product) = board("scope-interactive-cap");
+        db.set_metadata(crate::flags::SCOPED_BOARD_REFRESH.name, &scoped.to_string())
+            .unwrap();
+        db.set_metadata("dispatch_concurrency_limit", "1").unwrap();
+        let queued = create_test_chore(&db, &product, "queued without execution").id;
+        let root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/42");
+        let revision = insert_revision_row(&db, &product, &root);
+        write(&db, &format!("UPDATE tasks SET autostart = 1 WHERE id = '{revision}'"));
+        let occupant = create_test_chore(&db, &product, "occupant").id;
+        let execution = run(&db, &occupant, ExecutionStatus::Running);
+        let mut model = None;
+        for (status, reason) in [
+            ("running", DISPATCH_WAIT_REASON_INTERACTIVE_CAP),
+            ("completed", DISPATCH_WAIT_REASON_UNCLASSIFIED),
+            ("running", DISPATCH_WAIT_REASON_INTERACTIVE_CAP),
+        ] {
+            write(
+                &db,
+                &format!("UPDATE work_executions SET status = '{status}' WHERE id = '{execution}'"),
+            );
+            check(&db, &product, &mut model, NOW);
+            for id in [&queued, &revision] {
+                let runtime = model
+                    .as_ref()
+                    .unwrap()
+                    .tree()
+                    .task_runtimes
+                    .iter()
+                    .find(|r| &r.work_item_id == id)
+                    .unwrap();
+                assert!(runtime.execution_id.is_none());
+                assert_eq!(runtime.dispatch_wait_reason.as_deref(), Some(reason));
+            }
+        }
+        // A large overflow backlog is reclassified as a set. Unchanged waits
+        // do not consume the scoped read limit; the rollback path counts them.
+        for index in 0..260 {
+            create_test_chore(&db, &product, format!("overflow {index}"));
+        }
+        check(&db, &product, &mut model, NOW);
+        write(
+            &db,
+            &format!("UPDATE tasks SET name = 'renamed occupant' WHERE id = '{occupant}'"),
+        );
+        let outcome = check(&db, &product, &mut model, NOW);
+        assert_eq!(
+            outcome,
+            if scoped {
+                Refresh::Incremental(1)
+            } else {
+                Refresh::Snapshot("affected_limit")
+            }
+        );
+    }
+}

@@ -191,6 +191,22 @@ fn measure_mix(board: &str, long_families: bool, scoped: bool) {
     if long_families {
         add_long_families(&db);
     }
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch(&format!("BEGIN; {} COMMIT;", super::wait_scale_payload::PAYLOAD_SQL))
+            .unwrap();
+        // Retained run observations add overflow pages at realistic file scale.
+        // Keep the same row counts with a 100 KB observation per run.
+        conn.execute_batch("UPDATE work_runs SET tmux_pane_observation = printf('%.100000c', 'x'); ANALYZE;")
+            .unwrap();
+        let page_size: u64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+        let page_count: u64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let file_bytes = std::fs::metadata(db.path()).unwrap().len();
+        println!(
+            "board={board} scoped={scoped} page_size={page_size} page_count={page_count} file_bytes={file_bytes} allocated_bytes={}",
+            page_size * page_count
+        );
+    }
     db.set_metadata(
         crate::flags::SCOPED_BOARD_REFRESH.name,
         if scoped { "true" } else { "false" },
