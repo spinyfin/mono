@@ -135,11 +135,17 @@ pub(super) fn fixture_with_pr_merge_executor_and_probe(
             .maybe_trunk_client(trunk_client)
             .build(),
     ));
+    let fx = into_design(fx.running());
+    // The protocol switch used to keep these readers on their legacy
+    // settings; preserve that behaviour with their own switches.
     fx.server_state
         .feature_flags
-        .set("worker_terminal_protocol", false)
+        .set("proposal_only_pr_reports", false)
         .unwrap();
-    let fx = into_design(fx.running());
+    fx.server_state
+        .feature_flags
+        .set("pr_inference_recovery_only", false)
+        .unwrap();
     bind_pr(&fx, Some(PR_URL));
     fx.server_state
         .work_db

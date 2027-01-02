@@ -3,7 +3,7 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 //!
 //! Theme: automation-outcome worker-proposal seam
-//! (`automation_outcome_proposals_seam`). Extracted from `t01.rs` so that
+//! (`automation_outcome` proposal-first finalization). Extracted from `t01.rs` so that
 //! file stays under the repo file-size check. Also covers recovery
 //! ownership for completed reviewer give-ups, and the remote
 //! structured-output collection fail-open/terminalize contract
@@ -375,7 +375,7 @@ fn write_no_marker_transcript(workspace: &Path, execution_id: &str) -> std::path
 
 // -----------------------------------------------------------
 // Worker-proposal seam (worker-proposal-api-replace-fragile-worker-to-engine-seams.md,
-// implementation task 11): `automation_outcome_proposals_seam` makes
+// implementation task 11): `automation_outcome` proposal-first finalization makes
 // `finalize_automation_triage` read the `automation_outcome` proposal row
 // first, demoting the marker parser + `recover_skip_reason` +
 // `find_most_recent_open_task_for_automation` recovery heuristic to a
@@ -434,7 +434,6 @@ async fn automation_outcome_proposals_first_uses_produced_task_proposal_ignoring
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -499,7 +498,6 @@ async fn automation_outcome_proposals_first_resolves_the_friendly_task_id_the_pr
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -555,7 +553,6 @@ async fn automation_outcome_proposals_first_uses_skip_proposal_over_a_conflictin
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -649,7 +646,6 @@ async fn automation_outcome_proposals_first_rejected_produced_task_finalizes_fai
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 
@@ -704,7 +700,6 @@ async fn automation_outcome_proposals_first_falls_back_to_legacy_marker_and_coun
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("automation_outcome_proposals_seam", true).unwrap();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
 

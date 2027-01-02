@@ -142,7 +142,7 @@ macro_rules! completion_test_harness {
                     .iter()
                     .cloned()
                     .map(|mut spec| {
-                        if spec.name == "worker_terminal_protocol" {
+                        if false {
                             spec.default_enabled = false;
                         }
                         spec

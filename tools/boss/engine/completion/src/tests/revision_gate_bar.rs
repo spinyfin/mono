@@ -23,8 +23,7 @@ fn flags_in(dir: &Path) -> Arc<FeatureFlagsStore> {
     .unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
     flags.load().unwrap();
-    // Isolate review policy from live terminal-protocol instructions.
-    flags.set("worker_terminal_protocol", false).unwrap();
+    // Terminal proposal consumers are permanently enabled.
     flags
 }
 

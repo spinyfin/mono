@@ -2011,36 +2011,26 @@ mod tests {
     use async_trait::async_trait;
 
     #[test]
-    fn ssh_preparation_reads_live_terminal_policy_including_rollback() {
+    fn ssh_preparation_uses_the_permanent_terminal_policy() {
         use crate::worker_setup::WorkerTerminalProtocol;
         let dir = tempfile::tempdir().unwrap();
         let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-        for normal in [true, false, true] {
-            flags.set("worker_terminal_protocol", normal).unwrap();
-            let opts = remote_spawn_opts(&flags, 0, None, None);
-            assert_eq!(
-                opts.worker_terminal_protocol,
-                if normal {
-                    WorkerTerminalProtocol::Normal
-                } else {
-                    WorkerTerminalProtocol::Legacy
-                }
-            );
-            let setup = crate::worker_setup::WorkerSetupInput::builder()
-                .run_id("run-terminal-policy")
-                .lease_id("lease-terminal-policy")
-                .workspace_path(PathBuf::from("/tmp/workspace"))
-                .events_socket_path(PathBuf::from("/tmp/events.sock"))
-                .boss_event_path(PathBuf::from("/tmp/boss-event"))
-                .execution_kind("chore_implementation")
-                .worker_terminal_protocol(opts.worker_terminal_protocol)
-                .build();
-            let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
-            assert!(
-                rules.contains("propose done --outcome blocked"),
-                "worker rules must keep the mandatory done declaration when worker_terminal_protocol is {normal}: {rules}"
-            );
-        }
+        let opts = remote_spawn_opts(&flags, 0, None, None);
+        assert_eq!(opts.worker_terminal_protocol, WorkerTerminalProtocol::Normal);
+        let setup = crate::worker_setup::WorkerSetupInput::builder()
+            .run_id("run-terminal-policy")
+            .lease_id("lease-terminal-policy")
+            .workspace_path(PathBuf::from("/tmp/workspace"))
+            .events_socket_path(PathBuf::from("/tmp/events.sock"))
+            .boss_event_path(PathBuf::from("/tmp/boss-event"))
+            .execution_kind("chore_implementation")
+            .worker_terminal_protocol(opts.worker_terminal_protocol)
+            .build();
+        let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
+        assert!(
+            rules.contains("propose done --outcome blocked"),
+            "worker rules must keep the mandatory done declaration: {rules}"
+        );
     }
 
     #[test]
@@ -2057,9 +2047,8 @@ mod tests {
         assert_eq!((opts.review_signal_checks)(owner), expected);
     }
 
-    /// The remote spawn path reads terminal policy but resolves no
-    /// experiment arms: every remote run records an empty set and is never
-    /// treated.
+    /// The remote spawn path resolves no experiment arms: every remote run
+    /// records an empty set and is never treated.
     #[test]
     fn remote_spawn_opts_carry_no_experiment_arms() {
         assert!(

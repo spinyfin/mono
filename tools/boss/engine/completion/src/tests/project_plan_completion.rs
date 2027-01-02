@@ -52,7 +52,8 @@ async fn staged_design_requires_plan(revision: bool) {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("flags.toml"),
     ));
-    flags.set("worker_terminal_protocol", false).unwrap();
+    flags.set("proposal_only_pr_reports", false).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
     let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
     let handler = handler
         .with_enable_revision_triggered_reviews(true)

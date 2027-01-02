@@ -1155,9 +1155,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // Automation outcomes retain their migration gate.
-        let automation_outcome_proposals_seam_enabled =
-            self.feature_flags.is_enabled("automation_outcome_proposals_seam");
+        let automation_outcome_proposals_seam_enabled = true;
         let terminal_policy = self.feature_flags.worker_terminal_policy();
         let worker_terminal_protocol = if terminal_policy.normal_instructions {
             crate::worker_setup::WorkerTerminalProtocol::Normal

@@ -554,58 +554,51 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        for setting in [None, Some(false), Some(true)] {
-            // Leave the protocol switch unset initially to exercise its default.
-            if let Some(enabled) = setting {
-                feature_flags.set("worker_terminal_protocol", enabled).unwrap();
-            }
-            let normal = setting.unwrap_or(true);
-            let composed = Composer {
-                db: db.clone(),
-                hosts: BTreeMap::from([(
-                    "spoke".into(),
-                    HostPaths {
-                        events_socket: hosts["spoke"].events_socket.clone(),
-                        bazel_workspace: hosts["spoke"].bazel_workspace,
-                    },
-                )]),
-                feature_flags: Some(Arc::clone(&feature_flags)),
-            }
-            .compose(
-                SpawnInput::builder()
-                    .worker_id("worker")
-                    .execution(&execution)
-                    .work_item(&item)
-                    .assignment(&assignment)
-                    .workspace(workspace.path())
-                    .build(),
-            )
-            .await
-            .expect("production composer should compose with a feature-flags store");
-            assert_terminal_instructions(composed.spawn.as_ref().expect("ready spawn"), normal);
-            let spawn_config = composed
-                .outcome
-                .spawn_config
-                .expect("spoke composer must return SpawnConfig");
-            assert_eq!(
-                spawn_config.experiment_arms.as_deref(),
-                Some("{}"),
-                "spoke workers must not enrol in running experiments"
-            );
-            assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
-            let replica_toml = composed
-                .spawn
-                .as_ref()
-                .expect("ready spawn")
-                .env
-                .iter()
-                .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
-                .map(|env| env.value.as_str())
-                .expect("replica TOML must still be shipped to the spoke");
-            assert!(
-                replica_toml.contains("shell_noexec_and_literal_for = false"),
-                "persisted guard override must still propagate: {replica_toml:?}"
-            );
+        let composed = Composer {
+            db: db.clone(),
+            hosts: BTreeMap::from([(
+                "spoke".into(),
+                HostPaths {
+                    events_socket: hosts["spoke"].events_socket.clone(),
+                    bazel_workspace: hosts["spoke"].bazel_workspace,
+                },
+            )]),
+            feature_flags: Some(Arc::clone(&feature_flags)),
         }
+        .compose(
+            SpawnInput::builder()
+                .worker_id("worker")
+                .execution(&execution)
+                .work_item(&item)
+                .assignment(&assignment)
+                .workspace(workspace.path())
+                .build(),
+        )
+        .await
+        .expect("production composer should compose with a feature-flags store");
+        assert_terminal_instructions(composed.spawn.as_ref().expect("ready spawn"), true);
+        let spawn_config = composed
+            .outcome
+            .spawn_config
+            .expect("spoke composer must return SpawnConfig");
+        assert_eq!(
+            spawn_config.experiment_arms.as_deref(),
+            Some("{}"),
+            "spoke workers must not enrol in running experiments"
+        );
+        assert_eq!(spawn_config.matched_experiments, Some(Vec::new()));
+        let replica_toml = composed
+            .spawn
+            .as_ref()
+            .expect("ready spawn")
+            .env
+            .iter()
+            .find(|env| env.name == boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV)
+            .map(|env| env.value.as_str())
+            .expect("replica TOML must still be shipped to the spoke");
+        assert!(
+            replica_toml.contains("shell_noexec_and_literal_for = false"),
+            "persisted guard override must still propagate: {replica_toml:?}"
+        );
     }
 }

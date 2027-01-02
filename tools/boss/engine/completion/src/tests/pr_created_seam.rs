@@ -3,8 +3,8 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 //!
 //! Theme: PR-created-declaration worker-proposal consumption. Mirrors the
-//! `automation_outcome_proposals_seam` tests in `t11.rs`, adapted to the
-//! PR-detection ladder's shape: instead of one `finalize_*` entry point,
+//! automation-outcome proposal-first consumption tests in `t11.rs`, adapted
+//! to the PR-detection ladder's shape: instead of one `finalize_*` entry point,
 //! `pr_created_from_proposal` is consulted from both `on_stop_inner` and
 //! `recheck_for_pr`, and every OTHER source that reaches the shared
 //! `finalize_pr_transition` funnel counts as a fallback.
@@ -17,13 +17,12 @@ fn enable_pr_created_seam() -> (Arc<crate::feature_flags::FeatureFlagsStore>, Te
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_terminal_protocol", false).unwrap();
     (flags, flags_dir)
 }
 
 fn enable_pr_created_and_run_done_seams() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
     let (flags, flags_dir) = enable_pr_created_seam();
-    flags.set("worker_terminal_protocol", true).unwrap();
+    // Terminal proposal consumers are permanently enabled.
     (flags, flags_dir)
 }
 
@@ -129,6 +128,7 @@ async fn pr_created_proposals_first_falls_back_to_the_ladder_and_counts_the_hit(
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/12"),

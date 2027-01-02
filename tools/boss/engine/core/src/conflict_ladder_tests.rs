@@ -2597,12 +2597,12 @@ fn draft_carry_policy_comes_from_feature_flags_at_each_entry_point() {
     flags
         .set(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG, false)
         .unwrap();
-    flags.set("worker_terminal_protocol", false).unwrap();
+    flags.set("worker_proposals", false).unwrap();
     let policy = DraftCarryForwardPolicy::from_feature_flags(Some(&flags));
     assert!(!policy.enabled);
     assert!(!policy.declarations_required);
 
-    flags.set("worker_terminal_protocol", true).unwrap();
+    flags.set("worker_proposals", true).unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
     let policy = DraftCarryForwardPolicy::from_feature_flags(Some(&flags));
     assert!(!policy.declarations_required);

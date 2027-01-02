@@ -18,7 +18,6 @@ use boss_engine_completion::tests::finish_run_worker_pane_alive;
 use boss_engine_completion::*;
 use boss_execution_contracts::ExecutionPublisher;
 use boss_host_execution::types::{CubeRepoSummary, CubeWorkspaceStatus};
-use boss_metrics::Registry;
 use boss_observation_contracts::{
     MergeProbe, NoopMergeProbe, OpenPrMergeability, PrPollStateWriter, ReviewBatchEnqueuer,
 };

@@ -256,17 +256,6 @@ crate::register_counter!(
     "recurring sweep advanced a debounced nudge ladder no Stop boundary could have advanced.",
 );
 
-// Worker-proposal seam: fallback-hit counter for `reconcile_task_followups`'s
-// legacy structured-output-artifact scrape (design implementation task 10),
-// incremented only when `followup_proposals_seam` is on and no
-// `worker_proposals` row of kind `followup_task` existed for the execution.
-crate::register_counter!(
-    FOLLOWUP_FALLBACK_HIT,
-    "worker_proposals.fallback_hit.followup_task",
-    "reconcile_task_followups fell back to the legacy structured-output artifact because no \
-     worker_proposals row of kind followup_task existed for the execution \
-     (followup_proposals_seam on).",
-);
 // incident-004 AI-4: a first-class, in-system count of "finalize_pr_transition
 // tore down a producing execution whose live activity was still `working`
 // (mid-turn) rather than idle." Aggregate across every finalize source —
@@ -287,16 +276,14 @@ crate::register_counter!(
 // legacy `automation: task`/`automation: skip` marker parser, `recover_skip_reason`,
 // and the `find_most_recent_open_task_for_automation` open-task recovery
 // heuristic (design implementation task 11 — the worst-failing seam in the
-// design's inventory), incremented only when `automation_outcome_proposals_seam`
-// is on and no `worker_proposals` row of kind `automation_outcome` existed for
-// the execution.
+// design's inventory), incremented only when `worker_proposals` is on and
+// no `worker_proposals` row of kind `automation_outcome` existed for the execution.
 crate::register_counter!(
     AUTOMATION_OUTCOME_FALLBACK_HIT,
     "worker_proposals.fallback_hit.automation_outcome",
     "finalize_automation_triage fell back to the legacy automation: task/skip marker parser, \
      recover_skip_reason, and the find_most_recent_open_task_for_automation recovery heuristic \
-     because no worker_proposals row of kind automation_outcome existed for the execution \
-     (automation_outcome_proposals_seam on).",
+     because no worker_proposals row of kind automation_outcome existed for the execution.",
 );
 crate::register_counter!(
     PR_CREATED_FALLBACK_HIT,
@@ -368,7 +355,6 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PR_RECHECK_STAGED_BRANCH_MISMATCH);
     registry.register_counter(&NUDGE_LADDER_SWEEP_ADVANCED);
     registry.register_counter(&MID_TURN_REAP_TOTAL);
-    registry.register_counter(&FOLLOWUP_FALLBACK_HIT);
     registry.register_counter(&AUTOMATION_OUTCOME_FALLBACK_HIT);
     registry.register_counter(&PR_CREATED_FALLBACK_HIT);
 }

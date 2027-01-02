@@ -569,7 +569,6 @@ async fn question_answer_is_recorded_when_dispatch_cannot_create_an_execution() 
 #[tokio::test]
 async fn question_edit_between_acceptance_and_finalize_is_not_overwritten() {
     let (state, _dir, execution_id, task_id) = live_chore_execution();
-    state.feature_flags.set("worker_terminal_protocol", false).unwrap();
     state
         .work_db
         .connect()

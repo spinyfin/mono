@@ -2112,15 +2112,11 @@ async fn run_declared_delivery_doc_link_detection(
         }
     }
 
-    let proposals_first = feature_flags.is_enabled("followup_proposals_seam");
     if let Some((group, created)) = collaborators
         .attentions_detection
         .reconcile_task_followups(work_db, work_item_id, &execution.id, Some(structured_output_dir))
         .await
     {
-        if proposals_first {
-            tracing::info!(execution_id = %execution.id, count = created.len(), "run_done post-effects: reconciled uncovered follow-up fallback entries");
-        }
         for attention in created {
             publisher
                 .publish_frontend_event_on_product(

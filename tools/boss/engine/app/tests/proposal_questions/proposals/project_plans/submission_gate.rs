@@ -7,10 +7,6 @@ fn design_fixture_with(checker: Arc<dyn boss_work_db::PrStateChecker>) -> Worker
     let fx = WorkerFixture::with_state(test_server_state_with_pr_state_checker(checker));
     fx.server_state
         .feature_flags
-        .set("worker_terminal_protocol", false)
-        .unwrap();
-    fx.server_state
-        .feature_flags
         .set("background_coordinator", true)
         .unwrap();
     into_design(fx.running())
