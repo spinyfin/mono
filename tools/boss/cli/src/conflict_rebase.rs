@@ -45,8 +45,8 @@
 //! id, a copy whose patch is identical and already applied below it is
 //! abandoned, and any other copy gets a fresh change id with its patch
 //! intact. The repair is reported, and kept if the resolution later rolls
-//! back. The `conflict_divergence_repair` kill switch turns it off, which
-//! restores the refusal.
+//! back. When the engine's reply does not enable the repair, the command
+//! refuses a divergent branch without touching it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

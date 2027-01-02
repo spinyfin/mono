@@ -891,48 +891,6 @@ async fn small_overage_revision_growth_past_the_band_takes_the_split_path() {
 }
 
 #[tokio::test]
-async fn small_overage_kill_switch_restores_the_split_path() {
-    let (state, _dir, execution, task_id) = live_chore_execution();
-    prepare_workspace_teardown(&state, &execution);
-    state
-        .feature_flags
-        .set("file_count_small_overage_allowance", false)
-        .unwrap();
-    let (proposal, _) = submitted(
-        call_with_peer(
-            &state,
-            Some(std::process::id() as libc::pid_t),
-            submit_request(
-                &execution,
-                ProposalKind::RunDone,
-                file_count_split_payload_with(31, 30, None),
-            ),
-        )
-        .await,
-    );
-    assert!(
-        !proposal.payload_json.contains("file_count_allowance"),
-        "flag-off payloads must not retain the allowance marker: {}",
-        proposal.payload_json
-    );
-    let task = question_task(&state, &task_id);
-    assert!(task.file_count_allowance.is_none());
-    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
-    assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
-    assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
-    assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
-    let allowance_rows: i64 = state
-        .work_db
-        .connect()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM work_item_file_count_allowances", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(allowance_rows, 0, "the kill switch must write no allowance rows");
-}
-
-#[tokio::test]
 async fn no_coherent_split_asks_whether_to_keep_one_pr() {
     let (state, _dir, _, task_id) = parked_task_with_question(no_coherent_split_payload()).await;
     let task = question_task(&state, &task_id);

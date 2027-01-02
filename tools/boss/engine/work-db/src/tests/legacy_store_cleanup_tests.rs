@@ -224,7 +224,7 @@ fn pushed_heads_come_from_every_recorded_source_as_lowercase_full_commit_ids() {
 }
 
 #[test]
-fn new_archives_on_an_old_closed_chain_survive_until_inspected() {
+fn new_archives_on_an_old_closed_chain_file_one_inspection_item_and_expire() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("legacy-old-chain-archives")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "old closed chain");
@@ -244,11 +244,12 @@ fn new_archives_on_an_old_closed_chain_survive_until_inspected() {
         db.finish_legacy_store_cleanup("local", Path::new("/stores/mono"), &archived)
             .unwrap();
     }
-    assert!(
+    assert_eq!(
         db.list_closed_chain_preserved(CLOSED_CHAIN_RETENTION_SECS, 100, &[])
             .unwrap()
-            .is_empty(),
-        "new inspection archives survive even though the chain closed long ago"
+            .len(),
+        1,
+        "an open inspection item does not hold archives past the retention period"
     );
     let conn = db.connect().unwrap();
     let (count, body): (i64, String) = conn.query_row(
@@ -257,19 +258,6 @@ fn new_archives_on_an_old_closed_chain_survive_until_inspected() {
     ).unwrap();
     assert_eq!(count, 1, "one deduplicated inspection item per execution");
     assert!(body.contains(&archived.archived[0].archive));
-    conn.execute(
-        "UPDATE work_attention_items SET status = 'resolved' WHERE execution_id = ?1",
-        [&execution],
-    )
-    .unwrap();
-    drop(conn);
-    assert_eq!(
-        db.list_closed_chain_preserved(CLOSED_CHAIN_RETENTION_SECS, 100, &[])
-            .unwrap()
-            .len(),
-        1,
-        "human inspection releases the archives"
-    );
 }
 
 #[test]
@@ -295,20 +283,13 @@ fn archives_are_protected_for_as_long_as_the_store_cleanup_is_unfinished() {
     );
     // The cleanup is creating archives and has filed nothing yet: a sweep that
     // selected this long-closed execution earlier must not forget them.
-    assert!(db.preserved_archives_protected(&execution).unwrap());
+    assert!(db.preserved_archives_held(&execution).unwrap());
     assert!(
         db.list_closed_chain_preserved(CLOSED_CHAIN_RETENTION_SECS, 100, &[])
             .unwrap()
             .is_empty()
     );
-    // Completing files the inspection item in the same transaction.
     db.finish_legacy_store_cleanup("local", Path::new("/stores/mono"), &report(&[&execution], 1, 0))
         .unwrap();
-    assert!(db.preserved_archives_protected(&execution).unwrap());
-    sql(
-        &db,
-        "UPDATE work_attention_items SET status = 'resolved' WHERE execution_id = ?1",
-        [&execution],
-    );
-    assert!(!db.preserved_archives_protected(&execution).unwrap());
+    assert!(!db.preserved_archives_held(&execution).unwrap());
 }

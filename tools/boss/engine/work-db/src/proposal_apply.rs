@@ -1261,8 +1261,7 @@ fn apply_deferred_scope(
     let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     let audit_line = crate::deferred_scope::render_audit_line(epoch, &item);
 
-    if flags.major_deferred_scope_owner_gate
-        && payload.category != Some(DeferredScopeCategory::Blocked)
+    if payload.category != Some(DeferredScopeCategory::Blocked)
         && payload.finding.is_none()
         && let Some(detection) =
             crate::deferred_scope_owner_gate::detect_major_deferral(&payload.summary, &payload.reason)
@@ -1918,17 +1917,12 @@ fn apply_run_done(
     } else {
         None
     };
-    let small_overage = if flags.file_count_small_overage_allowance {
-        file_count_observation
-            .as_ref()
-            .filter(|spec| spec.is_within_small_overage())
-    } else {
-        None
-    };
+    let small_overage = file_count_observation
+        .as_ref()
+        .filter(|spec| spec.is_within_small_overage());
     // The marker is engine-managed. Clear it unless this exact submission is
-    // taking the allowance path, so a flag-off declaration retains the old
-    // terminal split/question behaviour (and a stale marker can never skip
-    // run-done teardown).
+    // taking the allowance path, so a stale marker can never skip run-done
+    // teardown.
     if small_overage.is_none() && has_file_count_allowance_marker(payload_json) {
         replace_file_count_allowance_marker(payload_json, None)?;
     }
@@ -2037,9 +2031,7 @@ fn apply_run_done(
     if let Some(spec) = small_overage {
         return acknowledge_small_overage(tx, execution_id, &execution.work_item_id, payload_json, spec);
     }
-    if flags.file_count_small_overage_allowance
-        && let Some(spec) = file_count_observation.as_ref()
-    {
+    if let Some(spec) = file_count_observation.as_ref() {
         // Outside the allowance band this only supersedes an earlier
         // allowance so the UI cannot keep advertising it.
         file_count_pending = record_file_count_observation(tx, &execution.work_item_id, execution_id, spec)?;

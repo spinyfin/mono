@@ -13,13 +13,6 @@ pub async fn handle_get_work_item_history(
         estimate_usd,
     } = req;
 
-    if !services
-        .feature_flags()
-        .is_enabled(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG)
-    {
-        anyhow::bail!("work-item history RPC is disabled (`work_item_history_rpc` is off)");
-    }
-
     let resolved_id = services.resolve_work_item_id(&work_item_id).await?;
 
     let snapshot = work_db.work_item_history_snapshot(&resolved_id)?;
@@ -65,7 +58,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kill_switch_disables_history_rpc_and_rejects_products() {
+    async fn history_rpc_rejects_products() {
         let (state, _dir) = test_services();
         state
             .work_db
@@ -86,22 +79,5 @@ mod tests {
         )
         .await;
         assert!(matches!(err, FrontendEvent::WorkError { .. }));
-
-        state
-            .feature_flags()
-            .set(boss_feature_flags::WORK_ITEM_HISTORY_RPC_FLAG, false)
-            .unwrap();
-        let disabled = run_history_request(
-            &state,
-            FrontendRequest::GetWorkItemHistory {
-                work_item_id: "p1".to_owned(),
-                estimate_usd: false,
-            },
-        )
-        .await;
-        match disabled {
-            FrontendEvent::WorkError { message } => assert!(message.contains("work_item_history_rpc")),
-            other => panic!("expected WorkError when kill switch is off, got {other:?}"),
-        }
     }
 }

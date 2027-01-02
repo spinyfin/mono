@@ -62,13 +62,9 @@ async fn small_overage_counts_are_allowed_and_recorded_without_a_split() {
             )
             .unwrap();
         assert_eq!(recorded_rows, 1, "the allowance must be durable on the work item");
-        state
-            .feature_flags
-            .set("file_count_small_overage_allowance", false)
-            .unwrap();
         assert!(
             crate::app::proposals::Accepted::rederive(&state.inner, &state.work_db, proposal.clone()).is_none(),
-            "restart must not finalize a durable acknowledgement after flag-off"
+            "restart must not finalize a durable acknowledgement"
         );
         let (replayed, duplicate) = submitted(
             call_with_peer(

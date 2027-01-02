@@ -41,9 +41,9 @@ pub struct ConflictRulesView {
     pub recipes: Vec<ConflictRecipeView>,
     #[serde(default)]
     pub keep_both: Vec<KeepBothRuleView>,
-    /// The engine's `expired_bookmark_cleanup` flag: the caller may forget
-    /// temporary rebase bookmarks that interrupted runs left behind. An
-    /// engine that predates the field sends nothing, which means no.
+    /// Whether the caller may forget temporary rebase bookmarks that
+    /// interrupted runs left behind. An engine that predates the field
+    /// sends nothing, which means no.
     #[serde(default)]
     pub forget_leftover_bookmarks: bool,
 }

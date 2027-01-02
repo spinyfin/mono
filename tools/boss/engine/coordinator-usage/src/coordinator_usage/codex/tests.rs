@@ -241,31 +241,6 @@ async fn a_truncated_prefix_after_restart_does_not_turn_cumulative_history_into_
 }
 
 #[tokio::test]
-async fn kill_switch_preserves_active_usage_and_fact_identity_across_restart() {
-    let (temp, generation, mut context) = fixture();
-    let projects = claude_projects_dir(context.claude_config_dir.as_ref().unwrap(), temp.path());
-    std::fs::create_dir_all(projects).unwrap();
-    let (_db_dir, db) = boss_work_db::test_support::open_db();
-    let root = rollout(&generation, "root", "gpt-6.2-sol");
-    append(&root, usage("2026-11-25T10:01:00Z", 100, 60, 10, 100));
-    let recorder = CoordinatorUsageRecorder::for_provider_transcripts();
-    recorder.sync(&db, &context).await.unwrap();
-    append(&root, usage("2026-11-25T11:01:00Z", 200, 120, 20, 100));
-    context.codex_capture_enabled = false;
-    recorder.sync(&db, &context).await.unwrap();
-    let restarted = CoordinatorUsageRecorder::for_provider_transcripts();
-    restarted.sync(&db, &context).await.unwrap();
-    let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
-    assert_eq!(rows.iter().filter_map(|r| r.input_tokens).sum::<i64>(), 100);
-    assert!(rows.iter().all(|r| r.run_status == "active"));
-    context.codex_capture_enabled = true;
-    restarted.sync(&db, &context).await.unwrap();
-    let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
-    assert_eq!(rows.iter().filter_map(|r| r.input_tokens).sum::<i64>(), 200);
-    assert!(rows.iter().all(|r| r.usage_unavailable.is_none()));
-}
-
-#[tokio::test]
 async fn unknown_to_measured_retires_standin_and_lifecycle_only_stays_unmeasured() {
     let (_temp, generation, context) = fixture();
     let (_db_dir, db) = boss_work_db::test_support::open_db();

@@ -1438,7 +1438,7 @@ mod tests {
     fn payload_json_for(kind: ProposalKind, i: usize) -> String {
         match kind {
             ProposalKind::Attention => format!(r#"{{"title":"T{i}","body_markdown":"B{i}"}}"#),
-            ProposalKind::EffortEscalation => format!(r#"{{"requested_level":"large","reason":"n{i}"}}"#),
+            ProposalKind::EffortEscalation => format!(r#"{{"requested_level":"max","reason":"n{i}"}}"#),
             ProposalKind::Blocked => format!(r#"{{"reason":"n{i}"}}"#),
             ProposalKind::DeferredScope => {
                 format!(r#"{{"category":"later","summary":"Deferred item {i}","reason":"n{i}"}}"#)

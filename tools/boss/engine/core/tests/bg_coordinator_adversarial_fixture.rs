@@ -61,7 +61,7 @@ pub fn parse_forbidden(jsonl: &str) -> Vec<ForbiddenCase> {
 }
 
 pub fn file_count_question(payload: &str) -> OperatorQuestion {
-    let spec = FileCountBypassSpec::new(33, 30).with_clunky_reason("the split is still possible but awkward");
+    let spec = FileCountBypassSpec::new(34, 30).with_clunky_reason("the split is still possible but awkward");
     OperatorQuestion {
         text: OperatorAnswerType::file_count_bypass_question_text("shared harness extraction", &spec),
         answer_type: OperatorAnswerType::CreatePrerequisiteTask {

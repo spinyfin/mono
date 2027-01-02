@@ -14,8 +14,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          DEFAULT ON. Kill switch: set false to stop creating candidates, origin gaps, \
          owner-decision cards, and origin-chain acceptance gates. Declarations are \
          recorded as legacy gated follow-up tasks when off, including scope dispositions \
-         presented to or accepted by the owner. The independent \
-         major_deferred_scope_owner_gate remains active.",
+         presented to or accepted by the owner.",
     category: "attentions",
     default_enabled: true,
     capability_id: None,

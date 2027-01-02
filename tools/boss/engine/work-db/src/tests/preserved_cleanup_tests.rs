@@ -214,27 +214,6 @@ fn a_revision_is_judged_by_its_chain_root() {
     );
 }
 
-#[test]
-fn an_open_inspection_request_keeps_the_archives_but_not_the_tip() {
-    use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND;
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-chain-inspection")).unwrap();
-    let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, product.id, "needs inspection");
-    let tip = preserved_execution(&db, &chore.id, 100 * DAY);
-    sql(
-        &db,
-        "UPDATE tasks SET status = 'done', completed_at = CAST(unixepoch('now') - ?2 AS TEXT) WHERE id = ?1",
-        params![chore.id, 30 * DAY],
-    );
-    db.upsert_execution_attention(&tip, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")
-        .unwrap();
-    let cleanups = db
-        .list_closed_chain_preserved(CLOSED_CHAIN_RETENTION_SECS, 10, &[])
-        .unwrap();
-    assert_eq!(ids(&cleanups), vec![tip]);
-    assert_eq!(cleanups[0].scope, PreservedScope::Tip);
-}
-
 /// A chore closed `closed_days` ago whose execution has a tip and an open
 /// inspection item.
 fn closed_inspection(db: &WorkDb, product_id: &str, closed_days: i64) -> String {
@@ -252,7 +231,7 @@ fn closed_inspection(db: &WorkDb, product_id: &str, closed_days: i64) -> String 
 }
 
 fn listed_with_archive_retention(db: &WorkDb) -> Vec<(String, PreservedScope)> {
-    db.list_closed_chain_preserved_after(CLOSED_CHAIN_RETENTION_SECS, 10, &[], None, Some(ARCHIVE_RETENTION_SECS))
+    db.list_closed_chain_preserved(CLOSED_CHAIN_RETENTION_SECS, 10, &[])
         .unwrap()
         .into_iter()
         .map(|cleanup| (cleanup.execution.id, cleanup.scope))
