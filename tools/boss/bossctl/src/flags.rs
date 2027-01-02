@@ -34,13 +34,13 @@ pub(crate) enum FlagsAction {
     /// Experiments follow the `<key>_ab_split` convention. `<key>` is the
     /// experiment's own switch (off: nothing is treated). With it on,
     /// `<key>_ab_split` on is a half-and-half split and `<key>_ab_split` off
-    /// treats every family. So `bossctl flags set blocking_waits on` starts a
-    /// split, and `bossctl flags set blocking_waits_ab_split off` then moves
+    /// treats every family. So `bossctl flags set ci_as_checkleft on` starts a
+    /// split, and `bossctl flags set ci_as_checkleft_ab_split off` then moves
     /// it to every family. `bossctl flags set token_experiments off` stops
     /// every experiment at once. Flipping a running split mixes the families
     /// in flight; see tools/boss/docs/token-experiments.md.
     Set {
-        /// Flag key, e.g. `blocking_waits` or `blocking_waits_ab_split`.
+        /// Flag key, e.g. `ci_as_checkleft` or `ci_as_checkleft_ab_split`.
         key: String,
         /// New value: `on` or `off` (also `true`/`false`, `1`/`0`).
         #[arg(value_parser = parse_flag_value, value_name = "on|off", action = clap::ArgAction::Set)]
@@ -48,7 +48,7 @@ pub(crate) enum FlagsAction {
     },
     /// Clear a flag's explicit override so it reads its registry default again.
     Unset {
-        /// Flag key, e.g. `blocking_waits_ab_split`.
+        /// Flag key, e.g. `ci_as_checkleft_ab_split`.
         key: String,
     },
 }
@@ -435,16 +435,16 @@ mod tests {
     #[test]
     fn parser_accepts_on_off_values_and_rejects_anything_else() {
         assert_eq!(
-            parse(&["set", "blocking_waits", "on"]),
+            parse(&["set", "ci_as_checkleft", "on"]),
             FlagsAction::Set {
-                key: "blocking_waits".into(),
+                key: "ci_as_checkleft".into(),
                 value: true
             }
         );
         assert_eq!(
-            parse(&["set", "blocking_waits_ab_split", "off"]),
+            parse(&["set", "ci_as_checkleft_ab_split", "off"]),
             FlagsAction::Set {
-                key: "blocking_waits_ab_split".into(),
+                key: "ci_as_checkleft_ab_split".into(),
                 value: false
             }
         );
@@ -487,7 +487,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "blocking_waits")
+            .find(|row| row["name"] == "ci_as_checkleft")
             .unwrap();
         assert_eq!(row["section"], "experiments");
         assert_eq!(row["enabled"], false);
@@ -497,7 +497,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "blocking_waits_ab_split")
+            .find(|row| row["name"] == "ci_as_checkleft_ab_split")
             .unwrap();
         assert_eq!(split["default"], true);
         let experiments: Vec<ExperimentListEntry> =

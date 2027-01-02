@@ -1315,12 +1315,12 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
 
     for request in [
         FrontendRequest::SetFeatureFlag {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             enabled: true,
             source: None,
         },
         FrontendRequest::UnsetFeatureFlag {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             source: None,
         },
         FrontendRequest::SetDriverTrafficSplit {
@@ -1346,7 +1346,7 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
     );
     assert_eq!(
         request_contract(&FrontendRequest::SetExperimentState {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             state: "off".into(),
         })
         .coordinator,

@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::feature_flags::{
-    BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT, ExperimentArm, ExperimentArmSet, SLIM_WORKER_BRIEF_EXPERIMENT,
+    BATCHED_SEARCH_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT, COMPACT_BUILD_OUTPUT_EXPERIMENT, ExperimentArm,
+    ExperimentArmSet, SLIM_WORKER_BRIEF_EXPERIMENT,
 };
 use crate::work::Task;
 use boss_protocol::{ExecutionStatus, TaskStatus};
@@ -877,26 +878,12 @@ fn blocking_waits_set(arm: ExperimentArm) -> ExperimentArmSet {
 }
 
 #[tokio::test]
-async fn blocking_waits_adds_the_long_command_rule_to_a_treated_claude_launch_and_is_recorded() {
-    let workspace = tempfile::tempdir().unwrap();
-    let composed = compose_with(Some(blocking_waits_set(ExperimentArm::Treatment)), workspace.path()).await;
-    assert_eq!(
-        composed.spawn_config.driver, "claude",
-        "the default launch is a Claude one"
-    );
-    assert_eq!(composed.prompt_text.matches(LONG_COMMAND_RULE).count(), 1);
-    assert_eq!(
-        composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"blocking_waits":"treatment"}"#)
-    );
-}
-
-#[tokio::test]
-async fn blocking_waits_control_and_stopped_keep_todays_brief_and_are_recorded() {
+async fn dropped_blocking_waits_arms_leave_todays_brief() {
     let workspace = tempfile::tempdir().unwrap();
     let untreated = compose_with(None, workspace.path()).await;
     assert_eq!(untreated.prompt_text.matches(LONG_COMMAND_RULE).count(), 0);
     for (arm, recorded) in [
+        (ExperimentArm::Treatment, r#"{"blocking_waits":"treatment"}"#),
         (ExperimentArm::Control, r#"{"blocking_waits":"control"}"#),
         (ExperimentArm::Stopped, r#"{"blocking_waits":"stopped"}"#),
     ] {
@@ -905,6 +892,11 @@ async fn blocking_waits_control_and_stopped_keep_todays_brief_and_are_recorded()
         assert_eq!(
             composed.spawn_config.experiment_arms.as_deref(),
             Some(recorded),
+            "{arm:?}"
+        );
+        assert_eq!(
+            composed.applications.get(BLOCKING_WAITS_EXPERIMENT),
+            Some(&crate::work::TreatmentApplication::not_applied("retired_dropped")),
             "{arm:?}"
         );
     }
@@ -1061,7 +1053,7 @@ async fn retired_terse_instructions_stop_old_arms_on_subsequent_launches() {
 
 #[tokio::test]
 async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experiment_on_other_driver() {
-    use crate::feature_flags::{BLOCKING_WAITS_AB_SPLIT_FLAG, FeatureFlagsStore};
+    use crate::feature_flags::FeatureFlagsStore;
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
@@ -1069,8 +1061,8 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
-    flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
+    flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, true).unwrap();
+    flags.set("compact_build_output_v1_ab_split", false).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
 
@@ -1109,7 +1101,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(grok_composed.spawn_config.driver, "grok");
     assert_eq!(
         grok_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"blocking_waits":"not_applicable"}"#)
+        Some(r#"{"compact_build_output_v1":"not_applicable"}"#)
     );
 
     let claude_task = db
@@ -1147,7 +1139,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(claude_composed.spawn_config.driver, "claude");
     assert_eq!(
         claude_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"blocking_waits":"treatment"}"#)
+        Some(r#"{"compact_build_output_v1":"treatment"}"#)
     );
 }
 
@@ -1291,7 +1283,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+    flags.set(COMPACT_BUILD_OUTPUT_EXPERIMENT, true).unwrap();
 
     let product = crate::test_support::create_test_product(&db);
     let task = db
@@ -1718,8 +1710,8 @@ async fn ci_as_checkleft_reaches_the_prompt_only_when_treated_in_an_eligible_rep
 }
 
 #[tokio::test]
-async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experiments() {
-    use crate::feature_flags::{BLOCKING_WAITS_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
+async fn ci_as_checkleft_ships_off_and_holds_a_later_worker_prompt_experiment() {
+    use crate::feature_flags::{CONTAINING_PROJECT_SLIM_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
     use crate::runner::experiment_arms::resolve_launch_experiment_arms;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::experiment_bucket;
@@ -1738,14 +1730,16 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     assert!(resolve_launch_experiment_arms(&flags, &db, &execution, "claude").is_empty());
 
-    // Cannot run at the same time as any earlier worker-prompt experiment,
-    // Earlier active experiments hold the lane.
-    let holder = BLOCKING_WAITS_EXPERIMENT;
-    flags.set(holder, true).unwrap();
+    // A later worker-prompt experiment is held while this one splits.
     flags.set(key, true).unwrap();
+    flags.set(CONTAINING_PROJECT_SLIM_EXPERIMENT, true).unwrap();
     let held = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
-    assert_eq!(held.get(key), None, "{holder} must hold {key}");
-    flags.set(holder, false).unwrap();
+    assert_eq!(
+        held.get(CONTAINING_PROJECT_SLIM_EXPERIMENT),
+        None,
+        "{key} must hold containing_project_slim_v2"
+    );
+    flags.set(CONTAINING_PROJECT_SLIM_EXPERIMENT, false).unwrap();
 
     let split = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     let expected = if experiment_bucket(&task.id, key) < 50 {

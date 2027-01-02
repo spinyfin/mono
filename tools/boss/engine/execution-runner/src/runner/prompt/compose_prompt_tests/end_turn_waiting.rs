@@ -26,17 +26,13 @@ const WAITING_GUIDANCE: &[&str] = &[
 ];
 
 /// The native render of `prompt`, checked for leftover waiting guidance.
-/// Claude's `run_in_background` directive names that driver's own completion
-/// callback and is kept as written, so it is set aside before the check.
 fn assert_native_wait(label: &str, prompt: &str) -> String {
     let rendered = crate::turn_end_wording::apply(prompt);
-    let claude_bg = format!(
-        "{} Then end your turn.",
-        crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION)
-    );
-    let checked = rendered.replace(&claude_bg, "");
     for phrase in WAITING_GUIDANCE {
-        assert!(!checked.contains(phrase), "{label}: still says {phrase:?}:\n{checked}");
+        assert!(
+            !rendered.contains(phrase),
+            "{label}: still says {phrase:?}:\n{rendered}"
+        );
     }
     // Removal leaves no doubled spaces behind.
     assert!(
@@ -218,13 +214,6 @@ fn generated_rules_drop_waiting_guidance_and_preserve_first_stop_runs() {
             assert!(!rules.contains("write_stdin"), "{rules}");
         }
     }
-}
-
-#[test]
-fn native_policy_preserves_claudes_background_completion_mechanism() {
-    let prompt = super::super::tool_use::long_command_directive();
-    let native = crate::turn_end_wording::apply(&prompt);
-    assert_eq!(native, prompt);
 }
 
 #[test]

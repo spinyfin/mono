@@ -565,12 +565,7 @@ fn worker_launch_options_in(
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver.descriptor().name == "claude";
-    let uses_codex_harness = driver.descriptor().uses_harness(crate::driver::HARNESS_CODEX);
     crate::driver::LaunchOptions {
-        codex_background_terminal_timeout_ms: (uses_codex_harness
-            && standard_worker
-            && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
-        .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
         skip_prepush_checkleft_gate: false,
         exploration_subagent: is_claude
             && standard_worker
@@ -1177,7 +1172,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let compose_began = std::time::Instant::now();
         let ComposedWorkerSpawn {
             prompt_text,
-            mut applications,
+            applications,
             ci_build: _,
             evidence_arms,
             spawn_config,
@@ -1491,19 +1486,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        if spawn_config.driver != "claude" {
-            super::worker_spawn::application::decision(
-                &mut applications,
-                crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
-                launch_options.codex_background_terminal_timeout_ms.is_some(),
-                Some("launch_option"),
-                if matches!(worker_kind, crate::worker_setup::WorkerKind::Standard) {
-                    "driver"
-                } else {
-                    "worker_kind"
-                },
-            );
-        }
         launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions {
             attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
             kiro_probe_delivery: self
@@ -1676,7 +1658,7 @@ impl ExecutionRunner for PaneSpawnRunner {
 
         let recorded_launch_options = boss_protocol::LaunchOptionsSummary {
             lean_environment: false,
-            codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
+            codex_background_terminal_timeout_ms: None,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };
         let experiment_directives = launch_experiment_directives(driver.as_ref(), &applications);
