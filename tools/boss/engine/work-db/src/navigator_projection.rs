@@ -231,7 +231,7 @@ struct Inputs {
     #[builder(default)]
     questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
     /// Family members whose chain has a queued or dispatched revision writer.
-    /// Used for attention groups and the owner-question rollback.
+    /// Used to suppress generic attention groups while a writer is pending.
     #[builder(default)]
     pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.

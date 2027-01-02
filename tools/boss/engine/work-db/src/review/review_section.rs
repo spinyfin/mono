@@ -58,8 +58,7 @@ impl ReviewNextActor {
 /// `in_review` status describes that fold, not a place on the board.
 ///
 /// Open owner questions take precedence over family writers, including writers
-/// waiting on the decision itself. The runtime rollback restores the former
-/// writer-first placement. Merge-intent `needs_review` ("Review before merging")
+/// waiting on the decision itself. Merge-intent `needs_review` ("Review before merging")
 /// is Ready, with the owner-action text and any CI facts still on the card.
 /// Unanswered operator questions sit in Needs Attention, regardless of their
 /// prior lane. Then named blocks, AI review, readiness and pending work. A
@@ -1065,28 +1064,6 @@ mod tests {
             classify_review_section(&with_operator_question(in_revision(ready_card()))),
             Some(ReviewSection::NeedsAttention)
         );
-    }
-
-    #[test]
-    fn rollback_restores_pending_family_writer_precedence() {
-        let mut revision = with_operator_question(ready_card());
-        revision.kind = TaskKind::Revision;
-        revision.board_folded_revision = true;
-        attach_review_card_for_family(
-            &mut revision,
-            None,
-            true,
-            false,
-            ReviewNextActor::Unspecified,
-            true,
-            false,
-        );
-        assert_eq!(revision.review_section, None);
-        assert!(revision.board_folded_revision);
-
-        let mut root = with_operator_question(in_revision(ready_card()));
-        attach_review_card_for_family(&mut root, None, true, false, ReviewNextActor::Unspecified, true, false);
-        assert_eq!(root.review_section, Some(ReviewSection::InRevision));
     }
 
     #[test]
