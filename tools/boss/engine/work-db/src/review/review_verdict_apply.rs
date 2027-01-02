@@ -125,7 +125,7 @@ pub struct ActiveRemediationFindingFilter<'a> {
     pub contains_finding: &'a (dyn Fn(&str, Option<&str>) -> bool + Send + Sync),
 }
 
-/// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy`].
+/// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles`].
 #[derive(Default)]
 pub struct ReviewVerdictApplyPolicy<'a> {
     pub remediation_finding_filter: Option<ActiveRemediationFindingFilter<'a>>,

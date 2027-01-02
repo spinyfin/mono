@@ -455,9 +455,9 @@ impl WorkDb {
             .is_some_and(|row| row.state != CiContinuationState::Released))
     }
 
-    /// Whether an automated review of this item must wait for CI. Unlike
-    /// [`Self::is_ci_continuation_held`] this is false once the head has passed
-    /// and only the review admission is left.
+    /// Whether an automated review of this item must wait for CI. Unlike a
+    /// held CI continuation, this is false once the head has passed and only
+    /// the review admission is left.
     pub fn ci_continuation_blocks_review(&self, work_item_id: &str) -> Result<bool> {
         Ok(self.connect()?.query_row(
             "SELECT EXISTS (

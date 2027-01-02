@@ -609,7 +609,7 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // A resubmission returns the stored row and is not charged against the
-        // caps (see `submit_worker_proposal_with_guide_and_liveness`).
+        // caps (see `submit_worker_proposal_with_guide_liveness_and_flags`).
         if let Some(existing) =
             crate::proposals::find_by_idempotency_key(&tx, input.execution_id, input.idempotency_key)?
         {

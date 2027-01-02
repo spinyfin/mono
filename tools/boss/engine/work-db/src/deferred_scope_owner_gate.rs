@@ -46,7 +46,7 @@ impl DeferredCounts {
     }
 
     /// Strictly more than 50% deferred (`deferred / target > 0.5`).
-    pub const fn is_major(self) -> bool {
+    pub(crate) const fn is_major(self) -> bool {
         self.target > 0 && self.deferred <= self.target && self.deferred.saturating_mul(2) > self.target
     }
 }

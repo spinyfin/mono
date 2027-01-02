@@ -534,7 +534,7 @@ impl WorkDb {
 
     /// Like [`Self::park_work_item_with_wake`] but records the caller's write
     /// `basis` in both the status audit ledger and `park_schedule_events`.
-    pub fn park_work_item_with_wake_and_basis(
+    pub(crate) fn park_work_item_with_wake_and_basis(
         &self,
         id: &str,
         parked: bool,
@@ -590,7 +590,12 @@ impl WorkDb {
 
     /// [`Self::apply_parking_patch`] with the un-park report, for the request
     /// handler that schedules the reconciliation sequence.
-    pub fn apply_parking_patch_reporting(&self, id: &str, patch: &WorkItemPatch, actor: &str) -> Result<ParkOutcome> {
+    pub(crate) fn apply_parking_patch_reporting(
+        &self,
+        id: &str,
+        patch: &WorkItemPatch,
+        actor: &str,
+    ) -> Result<ParkOutcome> {
         self.apply_parking_patch_reporting_with_basis(id, patch, actor, None)
     }
 

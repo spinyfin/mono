@@ -306,8 +306,7 @@ impl WorkDb {
 
     /// Operator authorization belongs at the RPC boundary. Checkable steps cannot
     /// be marked or unmarked manually, even if they have never passed a check.
-    #[cfg(test)]
-    pub(crate) fn mark_unverifiable_step_done(&self, run: &str, step: &str, done: bool) -> Result<()> {
+    pub fn mark_unverifiable_step_done(&self, run: &str, step: &str, done: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = require_run(&tx, run)?;
@@ -349,8 +348,7 @@ impl WorkDb {
     }
 
     /// One-click completion for runs containing owner-confirmed uncheckable steps.
-    #[cfg(test)]
-    pub(crate) fn complete_owner_confirmed_runbook(&self, run: &str) -> Result<()> {
+    pub fn complete_owner_confirmed_runbook(&self, run: &str) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = require_run(&tx, run)?;

@@ -2388,8 +2388,12 @@ impl WorkDb {
         Ok(promoted)
     }
 
-    /// [`Self::reconcile_gatekeeper_events_on_startup`] with an explicit
-    /// [`GatekeeperDeadlineBasis`].
+    /// Startup crash recovery: promote any active `gatekeeper_events` rows that
+    /// expired while the engine was down, and return the surviving `queued`
+    /// and `evaluating` rows so the dispatcher can re-queue or adopt them.
+    ///
+    /// `basis` selects whether the deadlines are measured from enqueue time or
+    /// from coordinator pickup.
     pub fn reconcile_gatekeeper_events_on_startup_with_basis(
         &self,
         now_epoch: i64,
