@@ -413,11 +413,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             .is_enabled(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG)
         {
             match work_db.begin_merge_preparation(&work_item_id, &pr_url, &progress_detail) {
-                Ok(true) => {
-                    // Mark the PR before the rebase push so CI triggered by the
-                    // rebase starts at merge-queue priority.
-                    server_state.spawn_mark_merge_priority_label(pr_url.clone());
-                }
+                Ok(true) => {}
                 Ok(false) => {
                     merge_already_requested(
                         &sink,
@@ -443,7 +439,12 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     return;
                 }
             }
+        } else if let Err(err) = work_db.begin_label_only_merge_preparation(&work_item_id, &pr_url, &progress_detail) {
+            tracing::warn!(%work_item_id, %err, "could not record the merge request for its priority label");
         }
+        // Mark the PR before the rebase push so CI triggered by the rebase
+        // starts at merge-queue priority.
+        server_state.spawn_mark_merge_priority_label(pr_url.clone());
         publish_ci_rebase_progress(
             &work_db,
             publisher.as_ref(),

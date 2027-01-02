@@ -6,7 +6,7 @@ boss_feature_flags::declare_flags! {
         boss_feature_flags::KillSwitch {
             name: "merge_priority_labels",
             category: "ci",
-            description: "Add and maintain the `merge-requested` GitHub PR label that runs a PR's CI at merge-queue priority while a merge request is active. DEFAULT ON: set false to stop adding labels and stop the poller from reconciling them; labels already tracked in the database are still removed.",
+            description: "Add and maintain the `merge-requested` GitHub PR label that runs a PR's CI at merge-queue priority while a merge request is active. DEFAULT ON: set false to stop adding labels; the poller still removes labels already tracked in the database.",
             default_enabled: true,
             capability_id: None,
             added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),

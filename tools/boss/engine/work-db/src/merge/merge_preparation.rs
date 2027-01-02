@@ -36,7 +36,8 @@ pub(crate) fn load_on(conn: &Connection, root_ids: &[String]) -> Result<HashMap<
     let mut stmt = conn.prepare(
         "SELECT p.work_item_id, p.attempt_json FROM merge_preparations p
          JOIN tasks t ON t.id = p.work_item_id AND t.pr_url = p.pr_url
-         WHERE p.work_item_id IN (SELECT value FROM json_each(?1))",
+         WHERE p.work_item_id IN (SELECT value FROM json_each(?1))
+           AND json_extract(p.attempt_json, '$.label_only') IS NULL",
     )?;
     let mut preparations = HashMap::new();
     for row in stmt.query_map([ids], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
@@ -64,10 +65,31 @@ impl WorkDb {
         let changed = self.connect()?.execute(
             "INSERT INTO merge_preparations(work_item_id, pr_url, attempt_json) VALUES (?1, ?2, ?3)
              ON CONFLICT(work_item_id) DO UPDATE SET pr_url = excluded.pr_url, attempt_json = excluded.attempt_json
-             WHERE merge_preparations.pr_url != excluded.pr_url OR json_extract(merge_preparations.attempt_json, '$.failure') IS NOT NULL",
+             WHERE merge_preparations.pr_url != excluded.pr_url OR json_extract(merge_preparations.attempt_json, '$.failure') IS NOT NULL
+                OR json_extract(merge_preparations.attempt_json, '$.label_only') IS NOT NULL",
             params![work_item_id, pr_url, serde_json::to_string(&preparation)?],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Record an in-flight request that only the merge-priority label counts.
+    /// It is hidden from merge state and admission, and ends through the same
+    /// finish and fail calls as a visible preparation. A running visible
+    /// preparation for this PR is left as it is.
+    pub fn begin_label_only_merge_preparation(&self, work_item_id: &str, pr_url: &str, detail: &str) -> Result<()> {
+        let preparation = MergePreparation {
+            attempt_id: next_id("mp"),
+            failure: None,
+            detail: detail.to_owned(),
+        };
+        self.connect()?.execute(
+            "INSERT INTO merge_preparations(work_item_id, pr_url, attempt_json)
+             VALUES (?1, ?2, json_set(?3, '$.label_only', json('true')))
+             ON CONFLICT(work_item_id) DO UPDATE SET pr_url = excluded.pr_url, attempt_json = excluded.attempt_json
+             WHERE merge_preparations.pr_url != excluded.pr_url OR json_extract(merge_preparations.attempt_json, '$.failure') IS NOT NULL",
+            params![work_item_id, pr_url, serde_json::to_string(&preparation)?],
+        )?;
+        Ok(())
     }
 
     /// End only a preparation that has not already handed off to queue state.

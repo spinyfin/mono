@@ -120,6 +120,70 @@ async fn ci_blocked_rebase_path_calls_add_label() {
 }
 
 #[tokio::test]
+async fn ci_blocked_rebase_marks_the_pr_before_pushing_with_the_phone_flag_off() {
+    let pr_url = "https://github.com/spinyfin/mono/pull/515";
+    let labels = Arc::new(RecordingLabelApi::default());
+    let (cube, entered, release) = RebaseCube::clean_pushed_gated();
+    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true)
+        .with_after_rebase_head("head-rebased");
+    let (state, _temp) = test_server_with_label_api(
+        trunk_client_for("http://unused.invalid".into()),
+        Arc::new(FakeDirectMergeExecutor::returning("head-rebased")),
+        cube,
+        probe,
+        Some(labels.clone()),
+    );
+    state
+        .feature_flags
+        .set(boss_feature_flags::CLIENT_MERGE_WHEN_READY_FLAG, false)
+        .unwrap();
+    let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "label-flag-off", pr_url, false, false);
+    let sink = make_session_sink();
+    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
+    expect_rebasing_reply(&sink).await;
+
+    // The rebase has not pushed yet.
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("rebase_workspace should have started");
+    wait_until("label added before the push", || labels.calls_for("add", pr_url) == 1).await;
+    let facts = state
+        .work_db
+        .load_board_merge_facts(&product_id, std::slice::from_ref(&chore_id))
+        .unwrap();
+    assert!(
+        facts.preparations.is_empty(),
+        "the label-only request must not surface as merge state"
+    );
+    release.notify_one();
+}
+
+#[tokio::test]
+async fn trunk_conflict_resume_press_adds_label() {
+    let pr_url = "https://github.com/spinyfin/mono/pull/516";
+    let labels = Arc::new(RecordingLabelApi::default());
+    let (state, _temp) = test_server_with_label_api(
+        trunk_client_for("http://unused.invalid".into()),
+        Arc::new(FakeDirectMergeExecutor::returning("head")),
+        RebaseCube::clean_pushed(),
+        ScriptedMergeProbe::new(clean_probe(pr_url, "head"), false),
+        Some(labels.clone()),
+    );
+    let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "label-resume", pr_url, false, true);
+    let sink = make_session_sink();
+    crate::app::review_conflict_merge::resume_trunk_conflict_resolution(
+        &state,
+        &state.work_db,
+        &sink,
+        "resume-press",
+        (&product_id, chore_id, pr_url.to_owned()),
+        false,
+    )
+    .await;
+    wait_until("resume press adds label", || labels.calls_for("add", pr_url) == 1).await;
+}
+
+#[tokio::test]
 async fn full_pass_and_targeted_reconcile_reach_host_label_sync() {
     let pr_url = "https://github.com/spinyfin/mono/pull/514";
     let labels = Arc::new(RecordingLabelApi::default());
