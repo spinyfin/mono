@@ -5,8 +5,12 @@ import SwiftUI
 
 /// The message field, its photo picker and the images waiting to be sent.
 struct ChatComposerView: View {
+    @Environment(\.displayScale) private var displayScale
     @Bindable var chat: CoordinatorChatViewModel
     @State private var picked: [PhotosPickerItem] = []
+    #if os(iOS)
+    @State private var editor = ChatComposerInput.Editor()
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -30,13 +34,9 @@ struct ChatComposerView: View {
                 }
                 .accessibilityLabel("Attach photos")
 
-                TextField("Message", text: $chat.draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.roundedBorder)
+                messageField
 
-                Button {
-                    chat.send()
-                } label: {
+                Button(action: send) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.title)
                 }
@@ -46,6 +46,13 @@ struct ChatComposerView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
+        #if targetEnvironment(simulator)
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("--capture-composer-probe") {
+                ChatKeyboardSendProbe.sendFromComposer = send
+            }
+        }
+        #endif
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
@@ -54,6 +61,41 @@ struct ChatComposerView: View {
                     items.map { item in { try? await item.loadTransferable(type: Data.self) } })
             }
         }
+    }
+
+    private func send() {
+        chat.send()
+        #if os(iOS)
+        // Clear before another keyboard edit can arrive, not after delivery.
+        editor.synchronize(chat.draft)
+        #endif
+    }
+
+    @ViewBuilder
+    private var messageField: some View {
+        #if os(iOS)
+        ChatComposerInput(text: $chat.draft, editor: editor)
+            .overlay(alignment: .topLeading) {
+                if chat.draft.isEmpty {
+                    Text("Message")
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .background(.background, in: .rect(cornerRadius: 5))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(.quaternary, lineWidth: 1 / displayScale)
+                    .allowsHitTesting(false)
+            }
+        #else
+        TextField("Message", text: $chat.draft, axis: .vertical)
+            .lineLimit(1...6)
+            .textFieldStyle(.roundedBorder)
+        #endif
     }
 
     private var chips: some View {
