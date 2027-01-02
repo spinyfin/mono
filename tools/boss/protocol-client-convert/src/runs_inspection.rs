@@ -1,19 +1,19 @@
 //! Lossless conversions between `boss_protocol` worker-inspection types and
 //! the `boss.client.v1.RunsService` protobuf messages.
 
-use std::collections::BTreeMap;
-
 use boss_protocol::{
-    DispatchFailureAttempt, DispatchWaitBlocker, DispatcherStatsReport, ExperimentApplication, HostedPaneState,
-    HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
-    LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, ProbeDeliveryState,
-    ProbeResumeEvidence, QueuedDisplay, QueuedTooltipTime, ReviewGuideReenqueueSummary, TaskRuntime, TmuxAdoptionState,
-    TmuxWorkerStatus, WaitBlockerRef, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
+    DispatchFailureAttempt, DispatchWaitBlocker, DispatcherStatsReport, HostedPaneState, HostedPaneStatus,
+    LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary,
+    LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, ProbeDeliveryState, ProbeResumeEvidence,
+    QueuedDisplay, QueuedTooltipTime, ReviewGuideReenqueueSummary, TaskRuntime, TmuxAdoptionState, TmuxWorkerStatus,
+    WaitBlockerRef, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 use boss_protocol_client_operator::v1 as proto;
 
 use crate::runs::{
-    execution_status_from_proto, execution_status_to_proto, experiments_from_proto, experiments_to_proto,
+    execution_status_from_proto, execution_status_to_proto, experiment_applications_from_proto,
+    experiment_applications_to_proto, experiment_arms_from_proto, experiment_arms_to_proto, experiments_from_proto,
+    experiments_to_proto,
 };
 use crate::{ConvertError, u64_to_usize};
 
@@ -476,23 +476,8 @@ pub fn launch_prompt_summary_to_proto(value: &LaunchPromptSummary) -> proto::Lau
         transport: value.transport.clone(),
         created_at: value.created_at.clone(),
         prompt_bytes: value.prompt_bytes,
-        arms: value.arms.as_ref().map(|arms| proto::ExperimentArms {
-            entries: arms.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        }),
-        applications: value
-            .applications
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    proto::ExperimentApplication {
-                        applied: v.applied,
-                        reason: v.reason.clone(),
-                        channel: v.channel.clone(),
-                    },
-                )
-            })
-            .collect(),
+        arms: value.arms.as_ref().map(experiment_arms_to_proto),
+        applications: experiment_applications_to_proto(&value.applications),
         instruction_payload: value.instruction_payload.clone(),
         instruction_payloads: value
             .instruction_payloads
@@ -535,23 +520,8 @@ pub fn launch_prompt_summary_from_proto(value: proto::LaunchPromptSummary) -> La
         transport: value.transport,
         created_at: value.created_at,
         prompt_bytes: value.prompt_bytes,
-        arms: value
-            .arms
-            .map(|arms| arms.entries.into_iter().collect::<BTreeMap<_, _>>()),
-        applications: value
-            .applications
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    ExperimentApplication {
-                        applied: v.applied,
-                        reason: v.reason,
-                        channel: v.channel,
-                    },
-                )
-            })
-            .collect(),
+        arms: value.arms.map(experiment_arms_from_proto),
+        applications: experiment_applications_from_proto(value.applications),
         instruction_payload: value.instruction_payload,
         instruction_payloads: value.instruction_payloads.map(|list| {
             list.entries
@@ -717,9 +687,10 @@ mod tests {
     use super::*;
     use crate::assert_enum_round_trips;
     use boss_protocol::{
-        ExecutionExperiments, ExecutionStatus, ExperimentFamily, ExperimentLaunch, FamilyEnrolmentStatus,
-        FamilyExperiment,
+        ExecutionExperiments, ExecutionStatus, ExperimentApplication, ExperimentFamily, ExperimentLaunch,
+        FamilyEnrolmentStatus, FamilyExperiment,
     };
+    use std::collections::BTreeMap;
 
     #[test]
     fn inspection_enums_round_trip_and_reject_unspecified() {

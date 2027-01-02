@@ -157,7 +157,8 @@ impl OperatorRuntime for AppOperatorRuntime {
             .recv_instant(std::time::Instant::now())
             .decode_ms(0.0)
             .build();
-        boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, false)).await;
+        let bulk_read = super::read_admission::read_lane(&request) == super::read_admission::ReadLane::Bulk;
+        boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, bulk_read)).await;
         sink.close();
         sink.next_laned()
             .await

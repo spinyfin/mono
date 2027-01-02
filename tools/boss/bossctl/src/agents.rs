@@ -135,6 +135,12 @@ fn work_item_fallback_eligible(reference: &str) -> bool {
     !looks_like_name_or_slot(reference)
 }
 
+/// Whether `reference` has a work-item selector shape (typed short id,
+/// hash-prefixed or bare numeric id, `slug/n`, or primary `task_…`/`proj_…`/`prod_…` id).
+pub(crate) fn looks_like_work_item_ref(reference: &str) -> bool {
+    boss_protocol::is_friendly_work_item_selector(reference) || boss_protocol::is_typed_work_item_id(reference)
+}
+
 /// Resolve `reference` to a work item via the engine's shared id-resolution
 /// choke point (`GetWorkItem` → `WorkDb::resolve_work_item_ref`).
 ///
@@ -151,9 +157,7 @@ fn work_item_fallback_eligible(reference: &str) -> bool {
 /// "no such work item". Ambiguity still hard-errors — it must never
 /// fall through to the first-product-match path.
 pub(crate) async fn resolve_work_item_ref(client: &mut BossClient, reference: &str) -> Result<Option<WorkItem>> {
-    let looks_like_work_item =
-        boss_protocol::is_friendly_work_item_selector(reference) || boss_protocol::is_typed_work_item_id(reference);
-    if !looks_like_work_item {
+    if !looks_like_work_item_ref(reference) {
         return Ok(None);
     }
     // Normalize bare/hash short ids to the T{n} wire form so GetWorkItem
@@ -458,9 +462,8 @@ async fn status_report_for_reference(
     // churn guard: there is no live worker and (if it never got far enough
     // to spawn one) no `work_runs` row either, so the `GetRun` fallback
     // would just error with "no such run".
-    let looks_like_work_item =
-        boss_protocol::is_friendly_work_item_selector(agent) || boss_protocol::is_typed_work_item_id(agent);
-    if looks_like_work_item && let Some(work_item) = resolve_work_item_ref(client.legacy_client().await?, agent).await?
+    if looks_like_work_item_ref(agent)
+        && let Some(work_item) = resolve_work_item_ref(client.legacy_client().await?, agent).await?
     {
         let primary_id = work_item.primary_id().to_owned();
         if let Some(state) = states

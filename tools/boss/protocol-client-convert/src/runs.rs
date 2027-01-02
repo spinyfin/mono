@@ -1,7 +1,7 @@
 //! Lossless conversions between `boss_protocol` execution, run, audit, and
 //! worker-proposal types and the `boss.client.v1.RunsService` protobuf messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use boss_protocol::{
     BranchNaming, DriverRuntimeState, ExecutionExperiments, ExecutionKind, ExecutionStatus, ExperimentApplication,
@@ -136,35 +136,64 @@ fn family_status_from_proto(value: i32) -> Result<FamilyEnrolmentStatus, Convert
     }
 }
 
+pub(crate) fn experiment_arms_to_proto(arms: &BTreeMap<String, String>) -> proto::ExperimentArms {
+    proto::ExperimentArms {
+        entries: arms.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    }
+}
+
+pub(crate) fn experiment_arms_from_proto(arms: proto::ExperimentArms) -> BTreeMap<String, String> {
+    arms.entries.into_iter().collect()
+}
+
+pub(crate) fn experiment_applications_to_proto(
+    applications: &BTreeMap<String, ExperimentApplication>,
+) -> HashMap<String, proto::ExperimentApplication> {
+    applications
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                proto::ExperimentApplication {
+                    applied: v.applied,
+                    reason: v.reason.clone(),
+                    channel: v.channel.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn experiment_applications_from_proto(
+    applications: HashMap<String, proto::ExperimentApplication>,
+) -> BTreeMap<String, ExperimentApplication> {
+    applications
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                ExperimentApplication {
+                    applied: v.applied,
+                    reason: v.reason,
+                    channel: v.channel,
+                },
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn experiments_to_proto(value: &ExecutionExperiments) -> proto::ExecutionExperiments {
     proto::ExecutionExperiments {
-        arms: value.arms.as_ref().map(|arms| proto::ExperimentArms {
-            entries: arms.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        }),
+        arms: value.arms.as_ref().map(experiment_arms_to_proto),
         launch: value.launch.as_ref().map(|launch| proto::ExperimentLaunch {
             launch_id: launch.launch_id,
-            applications: launch
-                .applications
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        proto::ExperimentApplication {
-                            applied: v.applied,
-                            reason: v.reason.clone(),
-                            channel: v.channel.clone(),
-                        },
-                    )
-                })
-                .collect(),
+            applications: experiment_applications_to_proto(&launch.applications),
         }),
         family: value.family.as_ref().map(|family| proto::ExperimentFamily {
             root_id: family.root_id.clone(),
             report_eligible: family.report_eligible,
             first_execution_id: family.first_execution_id.clone(),
-            first_launch_arms: family.first_launch_arms.as_ref().map(|arms| proto::ExperimentArms {
-                entries: arms.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            }),
+            first_launch_arms: family.first_launch_arms.as_ref().map(experiment_arms_to_proto),
             experiments: family
                 .experiments
                 .iter()
@@ -184,25 +213,10 @@ pub(crate) fn experiments_to_proto(value: &ExecutionExperiments) -> proto::Execu
 }
 
 pub(crate) fn experiments_from_proto(value: proto::ExecutionExperiments) -> Result<ExecutionExperiments, ConvertError> {
-    let arms = value
-        .arms
-        .map(|arms| arms.entries.into_iter().collect::<BTreeMap<_, _>>());
+    let arms = value.arms.map(experiment_arms_from_proto);
     let launch = value.launch.map(|launch| ExperimentLaunch {
         launch_id: launch.launch_id,
-        applications: launch
-            .applications
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    ExperimentApplication {
-                        applied: v.applied,
-                        reason: v.reason,
-                        channel: v.channel,
-                    },
-                )
-            })
-            .collect(),
+        applications: experiment_applications_from_proto(launch.applications),
     });
     let family = value
         .family
@@ -224,9 +238,7 @@ pub(crate) fn experiments_from_proto(value: proto::ExecutionExperiments) -> Resu
                 root_id: family.root_id,
                 report_eligible: family.report_eligible,
                 first_execution_id: family.first_execution_id,
-                first_launch_arms: family
-                    .first_launch_arms
-                    .map(|arms| arms.entries.into_iter().collect::<BTreeMap<_, _>>()),
+                first_launch_arms: family.first_launch_arms.map(experiment_arms_from_proto),
                 experiments,
                 unlisted_status: family_status_from_proto(family.unlisted_status)?,
             })
