@@ -4,7 +4,7 @@
 
 use super::progress_tests::NativeFixture;
 use super::{pending_input, turn_end_recovery::KiroControl};
-use crate::{BoundaryControl, BoundaryControlOptions};
+use crate::BoundaryControl;
 use boss_protocol::{StopReason, WorkerEvent};
 use serde_json::{Value, json};
 
@@ -34,16 +34,6 @@ fn end(turn: &str, reason: &str) -> Value {
     row(
         &format!("end-{turn}"),
         json!({"type":"turn_end", "stopReason":reason, "boundarySource":"observed", "turnId":turn, "executionId":turn}),
-    )
-}
-
-fn legacy(fx: &NativeFixture) -> KiroControl {
-    KiroControl::with_options(
-        fx.run.clone(),
-        BoundaryControlOptions {
-            attribute_native_turns: false,
-            ..Default::default()
-        },
     )
 }
 
@@ -129,17 +119,6 @@ async fn blank_user_record_after_cancellation_settles_the_interrupt() {
     let events = append_all(&fx, &mut reader, &[end("first", "cancelled"), user("residue", "")]);
     assert_eq!(interrupted_stops(&events), 1, "the cancelled turn ends for live state");
 
-    let detail = legacy(&fx).unsettled_detail().unwrap();
-    assert!(
-        detail.contains("native turns: 1; ended turns: 1; admitted prompts: 1")
-            && detail.contains("pending user record: true"),
-        "{detail}"
-    );
-    assert!(
-        !legacy(&fx).interrupt_settled().unwrap(),
-        "the raw check reproduces the wedge"
-    );
-
     assert!(
         control.interrupt_settled().unwrap(),
         "{}",
@@ -200,17 +179,6 @@ async fn self_started_notification_turns_settle_once_every_admission_has_its_tur
     assert!(!control.interrupt_settled().unwrap(), "the notification turn is active");
     let events = append_all(&fx, &mut reader, &[end("notification", "cancelled")]);
     assert_eq!(interrupted_stops(&events), 1);
-
-    let detail = legacy(&fx).unsettled_detail().unwrap();
-    assert!(
-        detail.contains("native turns: 3; ended turns: 3; admitted prompts: 2")
-            && detail.contains("pending user record: false"),
-        "{detail}"
-    );
-    assert!(
-        !legacy(&fx).interrupt_settled().unwrap(),
-        "the raw check reproduces the wedge"
-    );
 
     let detail = control.unsettled_detail().unwrap();
     assert!(
@@ -332,16 +300,6 @@ fn run_real_hook(fx: &NativeFixture, prompt: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
-fn legacy_probe_delivery(fx: &NativeFixture) -> KiroControl {
-    KiroControl::with_options(
-        fx.run.clone(),
-        BoundaryControlOptions {
-            attribute_native_turns: true,
-            kiro_probe_delivery: false,
-        },
-    )
-}
-
 #[tokio::test]
 async fn real_hook_offsets_settle_when_native_hook_record_is_omitted_and_still_hold_unstarted_prompts() {
     let fx = NativeFixture::new("attribution-offset-reconcile").await;
@@ -368,7 +326,7 @@ async fn real_hook_offsets_settle_when_native_hook_record_is_omitted_and_still_h
 
     // Turn 1: authorized initial brief.
     pending_input::update(&fx.control, |state| {
-        state.permitted = Some(pending_input::prompt_digest_with_composer("initial brief", true));
+        state.permitted = Some(pending_input::prompt_digest_with_composer("initial brief"));
         Ok(())
     })
     .unwrap();
@@ -403,22 +361,6 @@ async fn real_hook_offsets_settle_when_native_hook_record_is_omitted_and_still_h
         &fx,
         &mut reader,
         &[user("u3", "third prompt"), start("t3"), end("t3", "end_turn")],
-    );
-
-    let off = legacy_probe_delivery(&fx);
-    assert!(
-        !off.input_ready().unwrap(),
-        "flag off reproduces the 3-admitted vs 2-admitted-turns wedge"
-    );
-    let off_detail = off.unsettled_detail().unwrap();
-    assert!(
-        off_detail.contains("active turn: None; native turns: 3; ended turns: 3; admitted prompts: 3")
-            && off_detail.contains("admitted native turns: 2")
-            && off_detail.contains("prompt-hook passes: 2")
-            && off_detail.contains("prompt-hook refusals: 1")
-            && off_detail.contains("self-started turns: 1")
-            && off_detail.contains("blank user records: 1"),
-        "{off_detail}"
     );
 
     let control = KiroControl::new(fx.run.clone());
@@ -458,13 +400,7 @@ async fn composer_normalized_later_turn_probe_matches_real_hook_digest() {
     let composer_rewritten = super::composer_text::composer_stable(raw_probe);
     assert_ne!(raw_probe, composer_rewritten);
 
-    // Flag OFF hashes un-normalized bytes, so Kiro's rewritten composer text is rejected with exit 2.
-    let off = legacy_probe_delivery(&fx);
-    off.authorize_input(raw_probe).unwrap();
-    assert_eq!(run_real_hook(&fx, &composer_rewritten).status.code(), Some(2));
-    off.revoke_input(raw_probe).unwrap();
-
-    // Flag ON normalizes before reservation and paste, so kiro-hook.py admits the prompt.
+    // Normalize before reservation and paste, so kiro-hook.py admits the prompt.
     let control = KiroControl::new(fx.run.clone());
     let prepared = control.prepare_input(raw_probe);
     assert_eq!(prepared.as_ref(), composer_rewritten);
@@ -510,10 +446,6 @@ async fn completed_hook_without_exit_code_and_mid_turn_steered_prompt_settle_at_
     assert!(!control.input_ready().unwrap(), "active steered turn must stay closed");
     append_all(&fx, &mut reader, &[end("t1", "end_turn")]);
     assert!(
-        !legacy_probe_delivery(&fx).input_ready().unwrap(),
-        "flag off stays wedged on omitted exitCode and steered prompt"
-    );
-    assert!(
         control.input_ready().unwrap(),
         "{}",
         control.unsettled_detail().unwrap()
@@ -548,9 +480,9 @@ async fn revoked_reservation_cannot_reuse_a_previous_admission() {
 }
 
 #[tokio::test]
-async fn flag_off_resume_uses_legacy_baseline_and_validation() {
+async fn resume_refuses_offset_reconciliation_disagreement() {
     use crate::{AgentDriver, LaunchOptions, SpawnRequest};
-    let fx = NativeFixture::new("attribution-resume-kill-switch").await;
+    let fx = NativeFixture::new("attribution-resume-offset-disagreement").await;
     let mut reader = fx.reader();
     append_all(
         &fx,
@@ -569,14 +501,7 @@ async fn flag_off_resume_uses_legacy_baseline_and_validation() {
         Ok(())
     })
     .unwrap();
-    let off = BoundaryControlOptions {
-        kiro_probe_delivery: false,
-        ..Default::default()
-    };
     assert!(KiroControl::new(fx.run.clone()).validate_resume().is_err());
-    KiroControl::with_options(fx.run.clone(), off)
-        .validate_resume()
-        .unwrap();
     let request = || {
         SpawnRequest::builder()
             .model(super::KIRO_SONNET_MODEL)
@@ -588,63 +513,41 @@ async fn flag_off_resume_uses_legacy_baseline_and_validation() {
     let driver = super::KiroDriver::default();
     let refused = driver.spawn_invocation_with_options(request(), &LaunchOptions::default());
     assert!(refused.command.contains("resume refused"), "{}", refused.command);
-    let plan = driver.spawn_invocation_with_options(
-        request(),
-        &LaunchOptions {
-            boundary_control: Some(off),
-            ..Default::default()
-        },
+}
+
+#[tokio::test]
+async fn resume_attributes_self_started_turns() {
+    use crate::{AgentDriver, LaunchOptions, SpawnRequest};
+    let fx = NativeFixture::new("resume-attribution").await;
+    let mut reader = fx.reader();
+    append_all(
+        &fx,
+        &mut reader,
+        &[
+            hook_pass("pass"),
+            user("brief", "brief"),
+            start("first"),
+            end("first", "cancelled"),
+            user("blank", ""),
+            user("notification", "Background job ended"),
+            start("notification"),
+            end("notification", "end_turn"),
+        ],
+    );
+    let control = KiroControl::new(fx.run.clone());
+    control.validate_resume().unwrap();
+    let plan = super::KiroDriver::default().spawn_invocation_with_options(
+        SpawnRequest::builder()
+            .model(super::KIRO_SONNET_MODEL)
+            .effort("high")
+            .non_opus_auto_mode(false)
+            .run_id(fx.run.as_str())
+            .build(),
+        &LaunchOptions::default(),
     );
     assert!(plan.command.contains("--resume-id"), "{}", plan.command);
     let manifest =
         super::integrity::read_manifest(&fx.control.join(super::integrity::INTEGRITY_MANIFEST_FILENAME)).unwrap();
     assert_eq!(manifest.baseline_admitted_turns, 1);
-    assert_eq!(manifest.baseline_turn_starts, 1);
-}
-
-#[tokio::test]
-async fn resume_attributes_self_started_turns_with_live_attribution_off() {
-    use crate::{AgentDriver, LaunchOptions, SpawnRequest};
-    for delivery in [false, true] {
-        let fx = NativeFixture::new(&format!("resume-attribution-off-{delivery}")).await;
-        let mut reader = fx.reader();
-        append_all(
-            &fx,
-            &mut reader,
-            &[
-                hook_pass("pass"),
-                user("brief", "brief"),
-                start("first"),
-                end("first", "cancelled"),
-                user("blank", ""),
-                user("notification", "Background job ended"),
-                start("notification"),
-                end("notification", "end_turn"),
-            ],
-        );
-        let options = BoundaryControlOptions {
-            attribute_native_turns: false,
-            kiro_probe_delivery: delivery,
-        };
-        let control = KiroControl::with_options(fx.run.clone(), options);
-        assert!(!control.input_ready().unwrap(), "live checks retain the raw turn count");
-        control.validate_resume().unwrap();
-        let plan = super::KiroDriver::default().spawn_invocation_with_options(
-            SpawnRequest::builder()
-                .model(super::KIRO_SONNET_MODEL)
-                .effort("high")
-                .non_opus_auto_mode(false)
-                .run_id(fx.run.as_str())
-                .build(),
-            &LaunchOptions {
-                boundary_control: Some(options),
-                ..Default::default()
-            },
-        );
-        assert!(plan.command.contains("--resume-id"), "{}", plan.command);
-        let manifest =
-            super::integrity::read_manifest(&fx.control.join(super::integrity::INTEGRITY_MANIFEST_FILENAME)).unwrap();
-        assert_eq!(manifest.baseline_admitted_turns, 1);
-        assert_eq!(manifest.baseline_turn_starts, 2);
-    }
+    assert_eq!(manifest.baseline_turn_starts, 2);
 }

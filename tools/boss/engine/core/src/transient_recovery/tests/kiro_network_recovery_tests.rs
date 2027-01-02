@@ -18,13 +18,6 @@ async fn native_display_network_error_retries_without_matching_pane_or_provider_
     assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
     assert!(f.reaper.reaped_ids().await.is_empty());
     assert_claim_held(&f.coordinator, &f.exec).await;
-    nudger.verified = false;
-    assert_eq!(f.pass(&nudger, 210).await.nudged, 0);
-    assert!(
-        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
-            .unwrap()
-            .is_none()
-    );
 }
 
 fn network_nudger(f: &Fixture, fail: bool) -> KiroNudger {
@@ -285,48 +278,5 @@ async fn network_attention_resolves_after_a_later_credit_refusal_and_progress() 
         )
         .unwrap()
         .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn flag_off_structured_connection_reset_uses_generic_transient_path() {
-    let row = serde_json::json!({"id":"network", "payload":{"type":"error", "message":"connection reset"}}).to_string();
-    let f = Fixture::new(&[&row]).await;
-    let nudger = KiroNudger {
-        verified: false,
-        pane: String::new(),
-        ..f.nudger(false)
-    };
-    let result = f.pass(&nudger, 0).await;
-    assert_eq!(result.nudged, 1);
-    assert!(
-        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
-            .unwrap()
-            .is_none()
-    );
-    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
-    assert!(
-        f.db.list_open_attention_items_of_kind(
-            boss_engine_storage_values::attention_kinds::KIRO_NETWORK_RECOVERY_ATTENTION_KIND,
-        )
-        .unwrap()
-        .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn kill_switch_restores_the_strict_detector() {
-    let f = Fixture::new(&[NORMAL_LINE]).await;
-    let nudger = KiroNudger {
-        verified: false,
-        pane: "Your connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\n> ask a question or describe a task".into(),
-        ..f.nudger(false)
-    };
-    f.pass(&nudger, 0).await;
-    assert_eq!(f.pass(&nudger, 30).await.nudged, 0);
-    assert!(
-        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
-            .unwrap()
-            .is_none()
     );
 }

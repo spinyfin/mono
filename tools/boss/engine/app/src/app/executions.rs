@@ -715,10 +715,9 @@ pub(super) async fn handle_probe_run(ctx: Dispatch, req: boss_protocol::rpc::Pro
         // never happened.
         let acp_interrupt_ready =
             server_state.acp_interrupt_declared(&run_id) && server_state.acp_workers.controller(&run_id).is_some();
-        let boundary_ready_or_active = server_state.kiro_probe_delivery_enabled()
-            && server_state.boundary_control_for_run(&run_id).is_some_and(|control| {
-                control.input_ready().unwrap_or(false) || control.interrupt_generation().ok().flatten().is_some()
-            });
+        let boundary_ready_or_active = server_state.boundary_control_for_run(&run_id).is_some_and(|control| {
+            control.input_ready().unwrap_or(false) || control.interrupt_generation().ok().flatten().is_some()
+        });
         let interrupt_worthy = acp_interrupt_ready
             || boundary_ready_or_active
             || server_state

@@ -570,7 +570,6 @@ fn worker_launch_options_in(
         exploration_subagent: is_claude
             && standard_worker
             && arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
-        ..crate::driver::LaunchOptions::default()
     }
 }
 
@@ -1493,7 +1492,7 @@ impl PaneSpawnRunner {
         // checkleft push guard for every driver and non-treated runs
         // explicitly unset the opt-out env var.
         let RunLaunchWiring {
-            mut launch_options,
+            launch_options,
             checkleft_guard_script,
             checkleft_gate_env,
         } = resolve_run_launch_wiring(
@@ -1546,12 +1545,6 @@ impl PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions {
-            attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
-            kiro_probe_delivery: self
-                .feature_flags
-                .is_enabled(crate::feature_flags::KIRO_PROBE_DELIVERY_FLAG),
-        });
         let mut spawn_plan = driver.spawn_invocation_with_options(
             crate::driver::SpawnRequest {
                 model: &spawn_config.model,

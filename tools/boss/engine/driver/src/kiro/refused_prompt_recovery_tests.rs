@@ -1,6 +1,6 @@
 use super::KiroControl;
+use crate::BoundaryControl;
 use crate::kiro::{native_records, pending_input, progress_tests::NativeFixture};
-use crate::{BoundaryControl, BoundaryControlOptions};
 use serde_json::json;
 
 fn ended(fx: &NativeFixture, reason: &str) {
@@ -78,13 +78,7 @@ async fn refused_prompt_recovery_preserves(case: &str) {
         })
         .unwrap();
     }
-    let control = KiroControl::with_options(
-        &fx.run,
-        BoundaryControlOptions {
-            kiro_probe_delivery: case != "disabled",
-            ..Default::default()
-        },
-    );
+    let control = KiroControl::new(&fx.run);
     assert!(control.prepare_failed_turn_retry("").is_err(), "{case}");
     control.begin_interrupt().unwrap();
     assert!(!control.interrupt_settled().unwrap(), "{case}");
@@ -122,9 +116,4 @@ async fn refused_prompt_recovery_preserves_older_input() {
 #[tokio::test]
 async fn refused_prompt_recovery_preserves_stale_refusal() {
     refused_prompt_recovery_preserves("stale-refusal").await;
-}
-
-#[tokio::test]
-async fn refused_prompt_recovery_preserves_disabled_probe() {
-    refused_prompt_recovery_preserves("disabled").await;
 }

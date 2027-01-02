@@ -67,16 +67,7 @@ pub fn composer_input(text: &str) -> Option<String> {
 /// Keep the footer as identity so later pane-only failures can be distinguished
 /// from stale history even when no native turn boundary was written.
 pub fn pane_observation(text: &str) -> Option<(String, String)> {
-    observe(text, false)
-}
-
-/// Previous strict grammar, retained for the runtime recovery kill switch.
-pub fn legacy_pane_observation(text: &str) -> Option<(String, String)> {
-    observe(text, true)
-}
-
-fn observe(text: &str, legacy: bool) -> Option<(String, String)> {
-    if !legacy && composer_input(text).as_deref() != Some("") {
+    if composer_input(text).as_deref() != Some("") {
         return None;
     }
     let text = super::composer_text::composer_stable(text);
@@ -90,7 +81,7 @@ fn observe(text: &str, legacy: bool) -> Option<(String, String)> {
     }
     let footer_index = lines[..prompt]
         .iter()
-        .rposition(|line| line.starts_with("▸ Credits:") || (!legacy && line.starts_with("Credits:")))?;
+        .rposition(|line| line.starts_with("▸ Credits:") || line.starts_with("Credits:"))?;
     if lines[footer_index + 1..prompt]
         .iter()
         .any(|line| !is_composer_chrome(line))
@@ -107,8 +98,9 @@ fn observe(text: &str, legacy: bool) -> Option<(String, String)> {
     // independent evidence that this is terminal UI, not assistant output.
     let error_index = lines[..footer_index].iter().rposition(|line| {
         line.starts_with("• ")
-            || (!legacy
-                && (line.starts_with("Your connection") || line.starts_with("Kiro cannot") || network_anchor(line)))
+            || line.starts_with("Your connection")
+            || line.starts_with("Kiro cannot")
+            || network_anchor(line)
     })?;
     let error_text = lines[error_index..footer_index].join(" ");
     let error = error_text.strip_prefix("• ").unwrap_or(&error_text).trim();
@@ -121,7 +113,7 @@ fn observe(text: &str, legacy: bool) -> Option<(String, String)> {
         if !suffix.is_empty() {
             return None;
         }
-    } else if legacy || !is_network_failure(error) || !error.ends_with("Please try again in a moment.") {
+    } else if !is_network_failure(error) || !error.ends_with("Please try again in a moment.") {
         return None;
     }
     let error = match request_id {
@@ -225,7 +217,6 @@ mod tests {
     fn interrupted_connection_requires_terminal_structure_and_an_empty_composer() {
         let pane = "ran 105 commands · read 28 files · +3 more · 13 failed      2476.5s\nYour connection was interrupted. Please try again in a moment.\nCredits: turn 24.04 · session 24.04 | Time: 41m 41s\n> ask a question or describe a task";
         assert!(from_pane(pane).is_some());
-        assert!(legacy_pane_observation(pane).is_none());
         assert_eq!(composer_input(pane).as_deref(), Some(""));
         assert!(from_pane(&pane.replace("was interrupted", "was lost")).is_some());
         for invalid in [

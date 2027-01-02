@@ -10,8 +10,6 @@ pub const CLAUDE_WORKER_AUTO_COMPACT_WINDOW: &str = "200k";
 /// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
 pub struct LaunchOptions {
-    /// Runtime native admission switches used when spawning or resuming a worker.
-    pub boundary_control: Option<crate::BoundaryControlOptions>,
     /// Skip the local pre-push checkleft gate (`ci_as_checkleft` experiment):
     /// omit the PreToolUse checkleft push guard, update the generated agent
     /// rules preamble so it does not require pre-push `checkleft run`, and

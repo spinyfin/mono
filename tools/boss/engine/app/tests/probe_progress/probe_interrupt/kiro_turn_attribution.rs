@@ -196,22 +196,7 @@ async fn kiro_cancelled_turn_clears_the_hung_warning() {
         fixture.append_row(&record);
         events.extend(reader.normalize_progress_events(&record).unwrap());
     }
-    state.feature_flags.set("kiro_native_turn_attribution", false).unwrap();
     dispatch(events.clone()).await;
-    assert!(state.has_deferred_native_boundary(&run));
-    let snapshot = state.live_worker_states.get(3).unwrap();
-    assert_eq!(
-        state
-            .live_worker_states
-            .semantic_progress_for_slot(3)
-            .unwrap()
-            .turn_condition,
-        SemanticTurnCondition::InTurn
-    );
-    assert!(state.worker_hung_since(&snapshot, false, now).is_some());
-
-    state.feature_flags.set("kiro_native_turn_attribution", true).unwrap();
-    state.retry_native_boundary(&run).await;
     assert!(!state.has_deferred_native_boundary(&run));
     let snapshot = state.live_worker_states.get(3).unwrap();
     assert_ne!(snapshot.activity, boss_protocol::WorkerActivity::Working);

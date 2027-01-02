@@ -1556,7 +1556,7 @@ impl ServerState {
         }
         drop(guard);
         self.watch_probe_deadline(&run_id, &probe_id, deadline);
-        if self.kiro_probe_delivery_enabled() && self.boundary_control_for_run(&run_id).is_some() {
+        if self.boundary_control_for_run(&run_id).is_some() {
             self.start_native_control_watch(&run_id);
         }
         probe_id

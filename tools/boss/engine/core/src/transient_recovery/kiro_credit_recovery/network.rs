@@ -117,9 +117,6 @@ pub(super) async fn recover(
     }
     let RecoveryDecision::Resume { attempt, .. } = cx.policy.decide(ErrorClass::Transient, recovery.network_attempts)
     else {
-        if !cx.nudger.verified_kiro_resume_enabled() {
-            return Ok(RecoveryResult::RetryableFailure(recovery.evidence));
-        }
         if let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await {
             recovery.delivery_error = Some(format!("Retry text cleanup remains unconfirmed: {error}"));
         }

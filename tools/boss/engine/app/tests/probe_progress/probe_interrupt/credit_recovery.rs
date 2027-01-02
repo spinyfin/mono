@@ -453,35 +453,6 @@ async fn restarted_recovery_cleans_its_old_reservation_before_retrying() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn kill_switch_restores_unverified_delivery() {
-    let (state, dir) = test_server_state();
-    state.feature_flags.set("kiro_verified_resume", false).unwrap();
-    assert!(!state.verified_kiro_resume_enabled());
-    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
-    tmux_hosted(&state, &run, 1);
-    let fixture = Arc::new(KiroNativeFixture::new(&run, dir.path(), 1));
-    fixture.append("turn_end", "first", None);
-    let runner = Arc::new(ResumeTerminal::new(
-        "> ask a question or describe a task",
-        fixture,
-        None,
-    ));
-    install(&state, runner.clone());
-    state
-        .resume_failed_turn_worker(&run, "Continue".into(), true)
-        .await
-        .unwrap();
-    assert_eq!(runner.recording.return_presses(), 1);
-    assert!(
-        state
-            .work_db
-            .get_metadata(&format!("kiro_pending_resume.{run}"))
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn failed_enter_clears_typed_prompt_from_composer() {
     let (state, dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
@@ -557,12 +528,12 @@ async fn driver_exited_during_resume_returns_worker_lost() {
 
 #[tokio::test(start_paused = true)]
 async fn throttled_requests_turn_end_resumes_the_wedged_session_in_place() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true, true).await;
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn throttled_credits_turn_end_resumes_the_wedged_session_in_place() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_CREDITS")), true, true).await;
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_CREDITS")), true).await;
 }
 
 fn card_status(state: &ServerState, run: &str) -> Option<String> {
@@ -575,15 +546,11 @@ fn card_status(state: &ServerState, run: &str) -> Option<String> {
 }
 
 /// Replay a recorded throttle turn end through the real Kiro admission
-/// control: native attribution settles the placeholder by default; legacy
-/// attribution requires releasing it before verified delivery without Escape.
-async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool, starts: bool) {
+/// control. Native attribution settles the placeholder before verified
+/// delivery without Escape.
+async fn exercise_throttled_turn_end(native: &str, starts: bool) {
     let network = native.contains("ClientNetworkError");
     let (state, dir) = test_server_state();
-    state
-        .feature_flags
-        .set("kiro_native_turn_attribution", attribute_native_turns)
-        .unwrap();
     let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
     state
         .work_db
@@ -620,15 +587,11 @@ async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool,
     ));
     install(&state, runner.clone());
     let control = state.boundary_control_for_run(&run).unwrap();
-    assert_eq!(control.input_ready().unwrap(), attribute_native_turns);
-    if !attribute_native_turns {
-        assert!(
-            control
-                .unsettled_detail()
-                .unwrap()
-                .contains("pending user record: true")
-        );
-    }
+    assert!(
+        control.input_ready().unwrap(),
+        "{}",
+        control.unsettled_detail().unwrap()
+    );
 
     assert_eq!(pass(&state, now).await.nudged, 0);
     assert_eq!(
@@ -685,13 +648,8 @@ async fn exercise_throttled_turn_end(native: &str, attribute_native_turns: bool,
 }
 
 #[tokio::test(start_paused = true)]
-async fn throttled_turn_releases_placeholder_with_native_attribution_disabled() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), false, true).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn throttled_turn_without_native_start_keeps_worker() {
-    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), true, false).await;
+    exercise_throttled_turn_end(include_str!(env!("KIRO_THROTTLE_TURN_END_REQUESTS")), false).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -701,5 +659,5 @@ async fn structured_network_turn_end_resumes_with_empty_placeholder_and_no_escap
         .replace("THROTTLING", "NETWORK");
     // Keep the throttle wording deliberately: structured fields alone select
     // network recovery and its shorter backoff, with no quota hold.
-    exercise_throttled_turn_end(&native, false, true).await;
+    exercise_throttled_turn_end(&native, true).await;
 }

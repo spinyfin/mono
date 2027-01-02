@@ -158,7 +158,7 @@ pub(super) async fn resume(
             Ok(Resume::Sent)
         }
         Err(error) => {
-            if cx.nudger.verified_kiro_resume_enabled() && !error.is_worker_lost() {
+            if !error.is_worker_lost() {
                 recovery.throttle_resumes -= 1;
                 recovery.resume_at = None;
                 return Ok(Resume::Held(error.into_message()));
