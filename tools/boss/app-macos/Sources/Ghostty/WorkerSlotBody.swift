@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Keeps the native terminal at one structural position across membership
-/// changes. Only removing the attached session dismantles its surface.
+/// changes. Quick page flips preserve the surface; only removing the attached
+/// session or releasing an idle off-screen surface dismantles it.
 struct WorkerSlotBody<Terminal: View, Placeholder: View, ViewerMissing: View, Conversation: View>: View {
     let snapshot: WorkerSlotSnapshot
     @ViewBuilder let terminal: (TerminalPaneSession) -> Terminal

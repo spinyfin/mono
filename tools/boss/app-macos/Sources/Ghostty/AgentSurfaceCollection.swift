@@ -2,7 +2,9 @@ import PaneLayout
 import SwiftUI
 
 /// The sole owner of attached surface views. Neither page nor cell is an
-/// ancestor identity, and invisible/unplaced runs remain in this collection.
+/// ancestor identity; off-page and unplaced runs stay in this collection so
+/// their sessions can keep surfaces across quick flips or release them lazily
+/// after the off-screen idle delay.
 struct AgentSurfaceCollection<Content: View>: View {
     let runIds: [String]
     // Value inputs expose page and geometry changes to SwiftUI diffing.

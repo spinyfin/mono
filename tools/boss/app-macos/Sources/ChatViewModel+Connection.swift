@@ -45,6 +45,7 @@ extension ChatViewModel {
         // Settings reflects the engine immediately after connecting
         // rather than waiting until Settings is opened.
         engine.sendGetSettings()
+        refreshFeatureFlags()
         engine.sendGetReviewDrivers()
         refreshOffsiteBackup()
         // Pull the current GitHub OAuth auth state so the "GitHub

@@ -475,14 +475,15 @@ final class GhosttyRuntime: @unchecked Sendable {
             }
 
         case .childExited(let exitCode):
-            resolved.host?.session.childExited = true
-            if resolved.host?.session.role == .boss {
+            guard let host = resolved.host, !host.isTornDown else { return }
+            host.session.childExited = true
+            if host.session.role == .boss {
                 // This is only the local tmux client. BossPaneModel rebuilds
                 // its viewer while the engine-owned coordinator stays alive.
-                resolved.host?.session.statusMessage = "Picard reconnecting…"
-                resolved.host?.session.onChildExited?()
+                host.session.statusMessage = "Picard reconnecting…"
+                host.session.onChildExited?()
             } else {
-                resolved.host?.session.statusMessage = "Command exited (\(exitCode))"
+                host.session.statusMessage = "Command exited (\(exitCode))"
             }
 
         case .ignored:
@@ -564,6 +565,9 @@ final class GhosttyRuntime: @unchecked Sendable {
         guard let host = hostView(from: userdata) else { return }
         OperationQueue.main.addOperation {
             MainActor.assumeIsolated {
+                // An off-screen or detached teardown owns this surface; its
+                // exiting tmux client must never mark the live session exited.
+                guard !host.isTornDown else { return }
                 let isCurrentAttachedSurface = host.session.terminalReady && host.session.hostView === host
                 let processExited = host.surface.map { ghostty_surface_process_exited($0) } ?? false
                 guard Self.shouldReportChildExit(

@@ -256,10 +256,12 @@ final class GhosttyTerminalHostView: NSView {
     /// potentially-blocking libghostty handshake completes off the main
     /// run-loop.
     ///
-    /// Lifetime note: terminal views in the Boss macOS app are kept alive
-    /// for the app's lifetime (ZStack opacity toggle, never removed), so
-    /// the captured surface pointer is always valid when the queued block
-    /// executes during normal operation.
+    /// Lifetime note: worker terminal surfaces that stay off screen past the
+    /// idle delay are torn down via `tearDown()`, which clears `self.surface`
+    /// synchronously on the main actor before draining `focusQueue` on
+    /// `teardownQueue` and calling `ghostty_surface_free`. No new block can
+    /// capture a cleared surface pointer, and in-flight calls finish before
+    /// the free begins.
     private static let focusQueue = DispatchQueue(
         label: "boss.terminal.focus",
         qos: .userInitiated
@@ -723,20 +725,30 @@ final class GhosttyTerminalHostView: NSView {
         paneMonitorTimer = nil
         removeScreenObserver()
 
-        // Drain any in-flight async focus call (focusQueue is serial) before
-        // freeing so `ghostty_surface_set_focus` can't run on a freed
-        // surface, then clear focus so libghostty's focused-surface
-        // bookkeeping doesn't dangle into the surface we're about to free.
-        Self.focusQueue.sync {}
-        ghostty_surface_set_focus(surface, false)
-
+        // Drain any in-flight async focus/occlusion call off the main thread
+        // before freeing so `ghostty_surface_set_focus` / `set_occlusion`
+        // can't run on a freed surface, and clear focus so libghostty's
+        // focused-surface bookkeeping doesn't dangle into the surface we're
+        // about to free. Running the drain on `teardownQueue` keeps the main
+        // thread free to pump `ghostty_app_tick` even while an off-screen
+        // pane's reader or renderer thread is blocked under heavy output.
         let box = SurfaceBox(surface: surface)
+        let focusQueue = Self.focusQueue
         Self.teardownQueue.async {
+            focusQueue.sync {
+                ghostty_surface_set_focus(box.surface, false)
+            }
             ghostty_surface_free(box.surface)
             // Release the keep-alive reference on the main thread so this
             // NSView's deinit runs on the main thread, never on teardownQueue.
             DispatchQueue.main.async { withExtendedLifetime(self) {} }
         }
+    }
+
+    /// True while this host view (or a descendant) holds window keyboard focus.
+    var hasKeyboardFocus: Bool {
+        guard let window, let responder = window.firstResponder as? NSView else { return false }
+        return responder === self || responder.isDescendant(of: self)
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -757,12 +769,20 @@ final class GhosttyTerminalHostView: NSView {
 
     override func resignFirstResponder() -> Bool {
         let accepted = super.resignFirstResponder()
-        if accepted, let surface {
-            UISignpost.signposter.emitEvent(UISignpost.Name.focusSwitch, "resign")
-            // Dispatch off the main thread for symmetry with becomeFirstResponder.
-            let box = SurfaceBox(surface: surface)
-            Self.focusQueue.async {
-                ghostty_surface_set_focus(box.surface, false)
+        if accepted {
+            if let surface {
+                UISignpost.signposter.emitEvent(UISignpost.Name.focusSwitch, "resign")
+                // Dispatch off the main thread for symmetry with becomeFirstResponder.
+                let box = SurfaceBox(surface: surface)
+                Self.focusQueue.async {
+                    ghostty_surface_set_focus(box.surface, false)
+                }
+            }
+            // Wait a turn so `window.firstResponder` reflects the new owner
+            // before checking whether this off-screen pane can be released.
+            let session = self.session
+            DispatchQueue.main.async { [weak session] in
+                session?.scheduleOffscreenReleaseIfEligible()
             }
         }
         return accepted

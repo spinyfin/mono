@@ -196,10 +196,32 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     @Published var surfaceFailure: String?
     @Published var childExited = false
     @Published var paneMonitorState: PaneMonitorState = .unavailable
-    /// Set the first time something needs to draw this pane. A worker pane
-    /// that was never shown has no terminal surface, so opening the Agents
-    /// view costs one page of surfaces however many workers are running.
+    /// Set while this pane needs a terminal surface mounted (on first draw,
+    /// and cleared when an off-screen worker pane's surface is released after
+    /// the idle delay so its tmux client and pseudo-terminal can be freed).
+    /// A worker pane that was never shown has no terminal surface, so opening
+    /// the Agents view costs one page of surfaces however many workers are
+    /// running.
     @Published private(set) var surfaceRequested = false
+
+    /// Feature flag that gates releasing off-screen worker terminal surfaces.
+    static let offscreenReleaseFlag = "release_offscreen_terminal_surfaces"
+    /// Delay before an off-screen, unused worker pane releases its surface.
+    /// Cold re-attach of a single tmux client completes in a few hundred
+    /// milliseconds, so two minutes avoids rebuilding surfaces during ordinary
+    /// page flipping and brief tab switches while reclaiming idle PTYs.
+    static let defaultOffscreenReleaseDelay: Duration = .seconds(120)
+
+    /// Per-session off-screen release delay (tests shorten this).
+    var offscreenReleaseDelay: Duration = TerminalPaneSession.defaultOffscreenReleaseDelay
+    /// How `scheduleOffscreenReleaseIfEligible` waits. Tests replace this to
+    /// drive the timer deterministically without real wall-clock waits.
+    var offscreenReleaseSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// Whether this pane's cell is currently drawn on screen.
+    private(set) var isSurfaceDrawn = false
+    /// Current value of `release_offscreen_terminal_surfaces` for this pane.
+    private var offscreenReleaseEnabled = true
+    private var offscreenReleaseTask: Task<Void, Never>?
 
     weak var hostView: GhosttyTerminalHostView?
     /// Agents-owned container the host view returns to when Navigator
@@ -214,8 +236,20 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     /// up on.
     private(set) var isReleased = false
 
-    /// Mark this session as released. Idempotent.
+    /// Whether the current surface must not be released (visible, focused,
+    /// embedded in Navigator, or owned by the coordinator pane).
+    var isSurfaceInUse: Bool {
+        if role == .boss || isSurfaceDrawn { return true }
+        guard let host = hostView else { return false }
+        if host.isClaimedInAuxiliaryContainer || host.superview is GhosttyTerminalClaimView {
+            return true
+        }
+        return host.hasKeyboardFocus
+    }
+
+    /// Mark this session as permanently released on detach. Idempotent.
     func markReleased() {
+        cancelOffscreenRelease()
         isReleased = true
         hostView?.tearDown()
     }
@@ -243,10 +277,66 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
         self.workingDirectory = launchSpec.workingDirectory
     }
 
-    /// Ask for this pane's terminal surface to be created and kept.
+    /// Ask for this pane's terminal surface to be created (or kept) and cancel
+    /// any pending off-screen release.
     func requestSurface() {
+        guard !isReleased else { return }
+        cancelOffscreenRelease()
         guard !surfaceRequested else { return }
         surfaceRequested = true
+    }
+
+    /// Update whether this pane is currently drawn on screen and whether
+    /// off-screen release is enabled by its kill switch.
+    func setSurfaceVisibilityState(isDrawn: Bool, releaseOffscreenEnabled: Bool) {
+        isSurfaceDrawn = isDrawn
+        offscreenReleaseEnabled = releaseOffscreenEnabled
+        if isDrawn {
+            requestSurface()
+        } else if releaseOffscreenEnabled {
+            scheduleOffscreenReleaseIfEligible()
+        } else {
+            cancelOffscreenRelease()
+        }
+    }
+
+    /// Start the off-screen release countdown when this pane is an unused,
+    /// off-screen worker with a requested surface. Safe to call repeatedly.
+    func scheduleOffscreenReleaseIfEligible() {
+        cancelOffscreenRelease()
+        guard role != .boss, !isReleased, offscreenReleaseEnabled,
+              !isSurfaceDrawn, surfaceRequested, !isSurfaceInUse else { return }
+        let delay = offscreenReleaseDelay
+        let sleep = offscreenReleaseSleep
+        offscreenReleaseTask = Task { @MainActor [weak self] in
+            do {
+                try await sleep(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.releaseOffscreenSurface()
+        }
+    }
+
+    /// Reversible release for an off-screen, unused worker pane. Frees the
+    /// libghostty surface (and its tmux client and pseudo-terminal) without
+    /// marking the session permanently released or reporting a worker exit.
+    /// Returns `true` when the surface was released.
+    @discardableResult
+    func releaseOffscreenSurface() -> Bool {
+        cancelOffscreenRelease()
+        guard role != .boss, !isReleased, offscreenReleaseEnabled,
+              !isSurfaceDrawn, surfaceRequested, !isSurfaceInUse else { return false }
+        surfaceRequested = false
+        terminalReady = false
+        hostView?.tearDown()
+        return true
+    }
+
+    private func cancelOffscreenRelease() {
+        offscreenReleaseTask?.cancel()
+        offscreenReleaseTask = nil
     }
 
     func setTitle(_ title: String) {
@@ -315,6 +405,7 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
             return
         }
         reparent(host, into: home)
+        scheduleOffscreenReleaseIfEligible()
     }
 
     /// Reparent `view` without creating a PTY. Restores first responder only
