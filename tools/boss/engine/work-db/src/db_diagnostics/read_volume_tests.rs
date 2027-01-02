@@ -131,8 +131,7 @@ fn a_statement_counter_keeps_read_accounting_running() {
 
 #[test]
 fn heavy_holds_are_named_in_the_summary_with_their_caller() {
-    // The window is process-wide; other tests add callers but never remove
-    // this one before it is drained here.
+    let _serial = crate::lock_stats::GLOBAL_TEST.lock().unwrap();
     let (_dir, db) = seeded(4000);
     let reader = db.reader().unwrap();
     let caller = {

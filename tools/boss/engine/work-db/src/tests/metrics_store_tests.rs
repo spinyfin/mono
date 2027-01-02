@@ -181,3 +181,31 @@ fn metrics_reset_all_zeros_every_row() {
     assert_eq!(counters[0].value, 0);
     assert_eq!(gauges[0].value, 0);
 }
+
+#[tokio::test]
+async fn fixture_flush_persists_real_metrics_with_callback_attribution() {
+    use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(directory.path().join("metrics.db")).unwrap());
+    let metrics = Arc::new(boss_metrics::Registry::new());
+    static COUNTER: boss_metrics::CounterHandle =
+        boss_metrics::CounterHandle::new("fixture.flush", "Fixture persistence");
+    metrics.register_counter(&COUNTER);
+    COUNTER.inc_by(&metrics, 17);
+    let registry = CallbackRegistry::for_fixtures();
+    let handle = registry.sync_scope(|| boss_metrics::spawn_flush_task(metrics, db.clone()));
+    tokio::task::yield_now().await;
+    assert!(db.metrics_load_all().unwrap().0.is_empty(), "timer stays parked");
+    let coverage = Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+    driver.invoke_all().await;
+    coverage.ensure_all_contributed(&registry).unwrap();
+    let (counters, _) = db.metrics_load_all().unwrap();
+    assert_eq!(
+        counters.iter().find(|row| row.name == "fixture.flush").unwrap().value,
+        17
+    );
+    handle.abort();
+}

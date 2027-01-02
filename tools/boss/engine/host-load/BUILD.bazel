@@ -18,7 +18,8 @@ rust_library(
         "//tools/boss/protocol-client-convert:__pkg__",
     ],
     deps = [
-        "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,
@@ -31,7 +32,24 @@ rust_test(
     crate = ":host-load",
     edition = "2024",
     deps = [
-        "//tools/boss/engine/task-scope",
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "run_test",
+    size = "small",
+    srcs = ["tests/run.rs"],
+    edition = "2024",
+    deps = [
+        ":host-load",
+        "//tools/boss/engine/callback-registry",
+        "//tools/boss/engine/work-db",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

@@ -11,6 +11,8 @@
 //!   bounded to the flush interval — acceptable for monotonic counts
 //!   (see design §"Persistence: state.db table").
 
+use boss_engine_callback_loops::{Callback, FixedTimer, TaskScope, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,23 +58,37 @@ pub fn seed_from_db<S: MetricsStore + ?Sized>(registry: &Registry, store: &S) ->
 /// returned `JoinHandle` is held by `ServerState` until shutdown so
 /// the task is bound to the engine's lifetime.
 pub fn spawn_flush_task<S: MetricsStore + 'static>(registry: Arc<Registry>, store: Arc<S>) -> JoinHandle<()> {
-    boss_task_scope::spawn(async move {
-        let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
-        // `Skip` keeps the task from firing many catch-up flushes
-        // after a stall (e.g. machine sleep) — a single fresh flush
-        // is what we want on resume.
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // The first tick fires immediately; skip it so we don't
-        // double-flush right after startup (seed-from-db already
-        // ran).
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if let Err(err) = flush_all(&registry, &*store) {
-                tracing::warn!(?err, "metrics flush failed; will retry on next tick");
+    spawn_flush_task_every(registry, store, FLUSH_INTERVAL)
+}
+
+fn spawn_flush_task_every<S: MetricsStore + 'static>(
+    registry: Arc<Registry>,
+    store: Arc<S>,
+    interval: Duration,
+) -> JoinHandle<()> {
+    spawn_fixed(
+        TaskScope,
+        Callback::named("metrics_flush"),
+        // Skip avoids catch-up flushes after a stall (e.g. machine sleep); a
+        // single fresh flush is what we want on resume. Delay the first pass
+        // because seed-from-db has just run.
+        FixedTimer::ticks(interval)
+            .initial_delay(interval)
+            .missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
+        move || {
+            let registry = Arc::clone(&registry);
+            let store = Arc::clone(&store);
+            async move {
+                // Run inline so task-scope shutdown drains an in-flight flush
+                // before the engine's final snapshot. The callback future
+                // already carries invocation context for statement attribution.
+                if let Err(err) = flush_all(&registry, &*store) {
+                    tracing::warn!(?err, "metrics flush failed; will retry on next tick");
+                }
+                CallbackOutcome::default()
             }
-        }
-    })
+        },
+    )
 }
 
 /// Snapshot every registered counter / gauge and upsert into the
@@ -281,6 +297,106 @@ mod tests {
                 .find(|r| r.name == "test_persist.counter")
                 .map(|r| r.value),
             Some(3),
+        );
+    }
+
+    /// Holds the first `metrics_flush` until the test releases it, then records
+    /// every committed counter value in order so a late stale write is visible.
+    struct GatingStore {
+        inner: FakeStore,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        writes: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl MetricsStore for GatingStore {
+        fn metrics_load_all(&self) -> Result<(Vec<MetricsCounterRow>, Vec<MetricsGaugeRow>)> {
+            self.inner.metrics_load_all()
+        }
+
+        fn metrics_flush(&self, counters: &[MetricsCounterRow], gauges: &[MetricsGaugeRow]) -> Result<()> {
+            if let Some(release) = self.release.lock().unwrap().take() {
+                let _ = self.entered.send(());
+                let _ = release.recv();
+            }
+            let value = counters
+                .iter()
+                .find(|row| row.name == "test_persist.counter")
+                .map(|row| row.value)
+                .unwrap_or(0);
+            self.writes.lock().unwrap().push(value);
+            self.inner.metrics_flush(counters, gauges)
+        }
+
+        fn metrics_reset_one(&self, name: &str, now_ms: i64) -> Result<(bool, bool)> {
+            self.inner.metrics_reset_one(name, now_ms)
+        }
+
+        fn metrics_reset_all(&self, now_ms: i64) -> Result<(usize, usize)> {
+            self.inner.metrics_reset_all(now_ms)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_drains_in_flight_periodic_flush_before_final_snapshot() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(GatingStore {
+            inner: FakeStore::default(),
+            entered: entered_tx,
+            release: std::sync::Mutex::new(Some(release_rx)),
+            writes: std::sync::Mutex::new(Vec::new()),
+        });
+        let registry = Arc::new(Registry::new());
+        registry.register_counter(&TEST_PERSIST_COUNTER);
+        TEST_PERSIST_COUNTER.inc_by(&registry, 1);
+
+        boss_task_scope::run({
+            let registry = Arc::clone(&registry);
+            let store = Arc::clone(&store);
+            async move {
+                spawn_flush_task_every(Arc::clone(&registry), Arc::clone(&store), Duration::from_nanos(1));
+                tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+                    .await
+                    .unwrap();
+                TEST_PERSIST_COUNTER.inc_by(&registry, 1);
+
+                let mut shutdown = std::pin::pin!(boss_task_scope::shutdown());
+                let mut released_for_drain = false;
+                for _ in 0..64 {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        _ = tokio::task::yield_now() => {}
+                    }
+                }
+                if store.writes.lock().unwrap().is_empty() {
+                    released_for_drain = true;
+                    let _ = release_tx.send(());
+                    shutdown.await;
+                }
+                flush_all(&registry, store.as_ref()).expect("final flush");
+                if !released_for_drain {
+                    let _ = release_tx.send(());
+                    tokio::task::spawn_blocking(std::thread::yield_now).await.unwrap();
+                }
+            }
+        })
+        .await;
+
+        let writes = store.writes.lock().unwrap().clone();
+        let persisted = store
+            .inner
+            .metrics_load_all()
+            .expect("load")
+            .0
+            .into_iter()
+            .find(|row| row.name == "test_persist.counter")
+            .map(|row| row.value);
+        assert_eq!(
+            persisted,
+            Some(2),
+            "final snapshot must not be overwritten by a stale in-flight flush; writes={writes:?}"
         );
     }
 }

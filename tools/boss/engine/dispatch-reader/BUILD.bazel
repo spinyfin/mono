@@ -15,8 +15,9 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/dispatch-events",
-        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
     ] + all_crate_deps(
@@ -31,8 +32,9 @@ rust_test(
     crate = ":dispatch-reader",
     edition = "2024",
     deps = [
+        "//tools/boss/engine/callback-loops",
+        "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/dispatch-events",
-        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
     ] + all_crate_deps(

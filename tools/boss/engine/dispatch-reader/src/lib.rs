@@ -45,6 +45,8 @@ mod index;
 pub mod integrity;
 mod timeline;
 
+use boss_engine_callback_loops::{Callback, FixedTimer, TaskScope, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -766,27 +768,34 @@ pub fn spawn_stage_stalled_detector(
     thresholds: StageThresholds,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    boss_task_scope::spawn(async move {
+    spawn_fixed(
+        TaskScope,
+        Callback::named("stage_stalled_detector"),
         // Stagger startup so an engine bring-up isn't paying for this
         // sweep while the rest of init is still running.
-        tokio::time::sleep(interval).await;
-        loop {
-            match run_stage_stalled_pass(&index, &thresholds, sink.as_ref()).await {
-                Ok(emitted) if emitted > 0 => {
-                    tracing::info!(
-                        emitted,
-                        default_threshold_ms = thresholds.default_ms() as u64,
-                        "stage_stalled detector: emitted events",
-                    );
+        FixedTimer::after_pass(interval).initial_delay(interval),
+        move || {
+            let index = index.clone();
+            let sink = Arc::clone(&sink);
+            let thresholds = thresholds.clone();
+            async move {
+                match run_stage_stalled_pass(&index, &thresholds, sink.as_ref()).await {
+                    Ok(emitted) if emitted > 0 => {
+                        tracing::info!(
+                            emitted,
+                            default_threshold_ms = thresholds.default_ms() as u64,
+                            "stage_stalled detector: emitted events",
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(?err, "stage_stalled detector: sweep failed");
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(?err, "stage_stalled detector: sweep failed");
-                }
+                CallbackOutcome::default()
             }
-            tokio::time::sleep(interval).await;
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1769,12 +1778,23 @@ mod tests {
         let thresholds =
             StageThresholds::new(Duration::from_secs(120)).with_override("worker_claimed", Duration::from_secs(30));
 
-        assert_eq!(
-            run_stage_stalled_pass(&index, &thresholds, sink.as_ref())
-                .await
-                .unwrap(),
-            1
+        let registry = boss_engine_callback_registry::CallbackRegistry::for_fixtures();
+        let handle =
+            registry.sync_scope(|| spawn_stage_stalled_detector(index, sink, thresholds, Duration::from_secs(15)));
+        tokio::task::yield_now().await;
+        assert!(
+            read_execution(dir.path(), "exec-wedged")
+                .unwrap()
+                .events
+                .iter()
+                .all(|event| event.stage != "stage_stalled"),
+            "fixture timer stays parked"
         );
+        let driver = boss_engine_callback_registry::FixtureDriver::new(
+            registry,
+            Arc::new(boss_engine_callback_registry::StatementCoverage::new()),
+        );
+        driver.invoke_all().await;
 
         let mirror = read_execution(dir.path(), "exec-wedged").unwrap().events;
         assert_eq!(mirror.len(), 2, "the flag must reach the per-execution mirror");
@@ -1813,12 +1833,8 @@ mod tests {
 
         // The pass must dedupe against its own output rather than re-flagging
         // the same wedge every 15 seconds.
-        assert_eq!(
-            run_stage_stalled_pass(&index, &thresholds, sink.as_ref())
-                .await
-                .unwrap(),
-            0
-        );
+        driver.invoke_all().await;
+        handle.abort();
         assert_eq!(read_execution(dir.path(), "exec-wedged").unwrap().events.len(), 2);
     }
 

@@ -1,11 +1,15 @@
 use std::sync::Mutex;
 
-use super::*;
-use crate::probe::{CpuTicks, ProbeError, SwapReading, VmReading};
+use anyhow::Result;
+use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+use boss_engine_host_load::*;
+use std::sync::Arc;
+use std::time::Duration;
 
-struct ZeroProbe;
+#[derive(Default)]
+struct FakeProbe(u32);
 
-impl HostProbe for ZeroProbe {
+impl HostProbe for FakeProbe {
     fn logical_cpus(&mut self) -> Result<u32, ProbeError> {
         Ok(4)
     }
@@ -13,10 +17,11 @@ impl HostProbe for ZeroProbe {
         Ok([1.0, 2.0, 3.0])
     }
     fn cpu_ticks(&mut self) -> Result<CpuTicks, ProbeError> {
+        self.0 += 10;
         Ok(CpuTicks {
-            user: 0,
+            user: self.0,
             system: 0,
-            idle: 0,
+            idle: self.0,
             nice: 0,
         })
     }
@@ -71,24 +76,28 @@ async fn each_tick_observes_and_persists_a_sample_and_prunes_at_startup() {
     let observed_in = observed.clone();
     let observer: SampleObserver = Arc::new(move |s: &HostSample| observed_in.lock().unwrap().push(s.ts_ms));
 
-    // Real time with a short interval: paused time can auto-advance while a
-    // `spawn_blocking` write is pending, which would make tick counts racy.
-    let config = LoopConfig {
-        interval: Duration::from_millis(20),
-        retention: Duration::from_secs(7 * 24 * 60 * 60),
-    };
-    let handle = spawn_sampler(ZeroProbe, store.clone(), observer, config);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while store.samples.lock().unwrap().len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("three samples within 10s");
+    let registry = CallbackRegistry::for_fixtures();
+    let handle =
+        registry.sync_scope(|| spawn_sampler(FakeProbe::default(), store.clone(), observer, LoopConfig::new(60, 7)));
+    tokio::task::yield_now().await;
+    assert!(store.samples.lock().unwrap().is_empty(), "fixture timers stay parked");
+    let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+    driver.invoke_all().await;
+    driver.invoke_all().await;
+    driver.invoke_all().await;
     handle.abort();
 
     let samples = store.samples.lock().unwrap();
-    assert!(observed.lock().unwrap().len() >= 3);
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        samples.iter().map(|s| s.ts_ms).collect::<Vec<_>>()
+    );
+    assert_eq!(samples[0].cpu_busy_pct, None);
+    assert_eq!(
+        samples[1].cpu_busy_pct,
+        Some(50.0),
+        "probe history survives between fixture passes"
+    );
     // A failed probe call doesn't stop the series.
     assert!(
         samples
@@ -124,20 +133,46 @@ impl SampleStore for FailingInsertStore {
 async fn prune_runs_on_the_first_tick_even_when_insert_fails() {
     let store = Arc::new(FailingInsertStore::default());
     let observer: SampleObserver = Arc::new(|_: &HostSample| {});
-    let config = LoopConfig {
-        interval: Duration::from_millis(20),
-        retention: Duration::from_secs(7 * 24 * 60 * 60),
-    };
-    let handle = spawn_sampler(ZeroProbe, store.clone(), observer, config);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while store.prunes.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("prune within 10s despite insert failure");
+    let registry = CallbackRegistry::for_fixtures();
+    let handle =
+        registry.sync_scope(|| spawn_sampler(FakeProbe::default(), store.clone(), observer, LoopConfig::new(60, 7)));
+    let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+    driver.invoke_all().await;
     handle.abort();
 
     assert!(*store.inserts.lock().unwrap() >= 1, "insert was still attempted");
     assert_eq!(store.prunes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fixture_sampler_attributes_real_persistence_and_pruning() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Arc::new(boss_work_db::WorkDb::open(directory.path().join("host.db")).unwrap());
+    let expired = HostSample {
+        ts_ms: 1,
+        ..HostSample::default()
+    };
+    db.host_load_insert(&expired).unwrap();
+    let observed = Arc::new(Mutex::new(None));
+    let capture = observed.clone();
+    let registry = CallbackRegistry::for_fixtures();
+    let handle = registry.sync_scope(|| {
+        spawn_sampler(
+            FakeProbe::default(),
+            db.clone(),
+            Arc::new(move |sample| *capture.lock().unwrap() = Some(sample.clone())),
+            LoopConfig::new(60, 7),
+        )
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(db.host_load_latest().unwrap(), Some(expired));
+    assert!(observed.lock().unwrap().is_none());
+    let coverage = Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+    driver.invoke_all().await;
+    coverage.ensure_all_contributed(&registry).unwrap();
+    let sample = observed.lock().unwrap().clone().expect("observer called");
+    assert_eq!(sample.load_avg_1m, Some(1.0));
+    assert_eq!(db.host_load_samples_since(0).unwrap(), vec![sample]);
+    handle.abort();
 }
