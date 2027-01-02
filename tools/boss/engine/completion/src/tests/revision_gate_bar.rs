@@ -168,7 +168,6 @@ async fn push_with_changed_lines(changed_lines: u64, last_reviewed_sha: Option<&
     let verifier = StubBranchVerifier::ok(&branch);
     verifier.set_head_oid(Ok("sha_new".to_owned())).await;
     verifier.set_diff_line_count(Ok(changed_lines)).await;
-    declare_delivered(&db, &execution_id);
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_staged_pr_urls(staged)
@@ -295,7 +294,6 @@ async fn stale_v2_overrides_cannot_reactivate_interdiff_skip_on_stop_or_declared
         .with_branch_verifier(verifier.clone())
         .with_feature_flags(flags.clone())
         .with_min_review_changed_lines(0);
-    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(matches!(outcome, StopOutcome::ReviewerEnqueued { .. }), "{outcome:?}");
 

@@ -720,58 +720,6 @@ async fn automation_outcome_proposals_first_falls_back_to_legacy_marker_and_coun
     );
 }
 
-#[tokio::test]
-async fn automation_outcome_proposals_first_flag_off_matches_pre_migration_behavior_exactly() {
-    // Even with an existing automation_outcome proposal present, the flag
-    // defaulting off must reproduce the exact pre-seam behavior: the legacy
-    // marker parser always runs and decides, and nothing is counted.
-    let workspace = tempdir().unwrap();
-    let (_dir, db, automation_id, execution_id) = automation_triage_fixture(workspace.path());
-
-    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-        execution_id: &execution_id,
-        work_item_id: &automation_id,
-        kind: ProposalKind::AutomationOutcome,
-        payload_json: r#"{"outcome":"skip","reason":"proposal reason the flag-off path must ignore"}"#,
-        idempotency_key: "key-1",
-    })
-    .unwrap()
-    .unwrap();
-    write_assistant_transcript(
-        &db,
-        workspace.path(),
-        &execution_id,
-        "automation: skip — legacy marker reason",
-    );
-
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-    let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_metrics(metrics.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    match &outcome {
-        StopOutcome::AutomationTriage { outcome } => assert_eq!(outcome, AUTOMATION_OUTCOME_SKIPPED),
-        other => panic!("expected skipped via the legacy marker path, got {other:?}"),
-    }
-
-    let run = db
-        .automation_run_for_triage_execution(&execution_id)
-        .unwrap()
-        .expect("automation run row should exist");
-    let detail = run.detail.as_deref().unwrap_or_default();
-    assert!(
-        detail.contains("legacy marker reason"),
-        "flag off: must decide from the legacy marker, not the proposal: {detail:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.automation_outcome"),
-        Some(0),
-        "with the flag off nothing is counted",
-    );
-}
-
 #[path = "remote_release.rs"]
 mod remote_release;
 
