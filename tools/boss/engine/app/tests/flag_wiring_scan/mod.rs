@@ -17,26 +17,12 @@ fn scan_fingerprint(scan: &Scan) -> u64 {
     let declarations: BTreeMap<&str, usize> = scan
         .declarations
         .iter()
-        .map(|(source, count)| {
-            (
-                source
-                    .rsplit_once("tools/boss/")
-                    .map_or(source.as_str(), |(_, suffix)| suffix),
-                *count,
-            )
-        })
+        .map(|(source, count)| (crate::source_key(source), *count))
         .collect();
     let lookups: BTreeSet<(&str, &str)> = scan
         .lookups
         .iter()
-        .map(|(source, name)| {
-            (
-                source
-                    .rsplit_once("tools/boss/")
-                    .map_or(source.as_str(), |(_, suffix)| suffix),
-                name.as_str(),
-            )
-        })
+        .map(|(source, name)| (crate::source_key(source), name.as_str()))
         .collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     declarations.hash(&mut hasher);
@@ -138,6 +124,8 @@ fn may_affect_scan(source: &str) -> bool {
         || contains_keyword(source, "const")
         || source.contains("is_enabled")
         || source.contains("declare_flags")
+        || source.contains("SettingsStore")
+        || source.contains("FeatureFlagsStore")
 }
 
 fn test_only(attrs: &[syn::Attribute]) -> bool {
@@ -529,6 +517,14 @@ fn resolve_constant_values(
 }
 
 pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
+    scan_internal(sources, false)
+}
+
+pub fn scan_production(sources: &BTreeMap<PathBuf, String>) -> Scan {
+    scan_internal(sources, true)
+}
+
+fn scan_internal(sources: &BTreeMap<PathBuf, String>, emit_phases: bool) -> Scan {
     let started = Instant::now();
 
     let parse_started = Instant::now();
@@ -564,15 +560,17 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         files.insert(path.clone(), file_scan);
     }
     let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
-    phase!(
-        "parse",
-        "parsed_files={} skipped_prefilter_files={} skipped_test_files={} constants={} elapsed_ms={:.1}",
-        files.len(),
-        skipped_prefilter_files,
-        skipped_test_files,
-        files.values().map(|file| file.item_constants.len()).sum::<usize>(),
-        parse_ms
-    );
+    if emit_phases {
+        phase!(
+            "parse",
+            "parsed_files={} skipped_prefilter_files={} skipped_test_files={} constants={} elapsed_ms={:.1}",
+            files.len(),
+            skipped_prefilter_files,
+            skipped_test_files,
+            files.values().map(|file| file.item_constants.len()).sum::<usize>(),
+            parse_ms
+        );
+    }
 
     let bindings_started = Instant::now();
     let mut bindings = Bindings::default();
@@ -614,16 +612,18 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         pending.extend(std::mem::take(&mut file.children));
     }
     let bindings_ms = bindings_started.elapsed().as_secs_f64() * 1000.0;
-    phase!(
-        "bindings",
-        "visited_files={} production_files={} declarations={} calls={} constants={} elapsed_ms={:.1}",
-        visited.len(),
-        files.len(),
-        scan.declarations.len(),
-        bindings.calls.len(),
-        bindings.constants.len(),
-        bindings_ms
-    );
+    if emit_phases {
+        phase!(
+            "bindings",
+            "visited_files={} production_files={} declarations={} calls={} constants={} elapsed_ms={:.1}",
+            visited.len(),
+            files.len(),
+            scan.declarations.len(),
+            bindings.calls.len(),
+            bindings.constants.len(),
+            bindings_ms
+        );
+    }
     let resolve_started = Instant::now();
     let mut call_count = 0;
     for (source, receiver, argument) in bindings.calls {
@@ -656,13 +656,15 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
         }
     }
     let calls_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
-    phase!(
-        "calls",
-        "calls={} references={} elapsed_ms={:.1}",
-        call_count,
-        bindings.references.len(),
-        calls_ms
-    );
+    if emit_phases {
+        phase!(
+            "calls",
+            "calls={} references={} elapsed_ms={:.1}",
+            call_count,
+            bindings.references.len(),
+            calls_ms
+        );
+    }
     let references_started = Instant::now();
     let reference_count = bindings.references.len();
     for (source, symbol) in bindings.references {
@@ -672,26 +674,30 @@ pub fn scan(sources: &BTreeMap<PathBuf, String>) -> Scan {
             .extend(values.into_iter().map(|value| (source.clone(), value)));
     }
     let references_ms = references_started.elapsed().as_secs_f64() * 1000.0;
-    phase!(
-        "references",
-        "references={} lookups={} elapsed_ms={:.1}",
-        reference_count,
-        scan.lookups.len(),
-        references_ms
-    );
-    phase!(
-        "total",
-        "files={} declarations={} lookups={} fingerprint={:016x} parse_ms={:.1} bindings_ms={:.1} calls_ms={:.1} references_ms={:.1} elapsed_ms={:.1}",
-        sources.len(),
-        scan.declarations.len(),
-        scan.lookups.len(),
-        scan_fingerprint(&scan),
-        parse_ms,
-        bindings_ms,
-        calls_ms,
-        references_ms,
-        started.elapsed().as_secs_f64() * 1000.0
-    );
+    if emit_phases {
+        phase!(
+            "references",
+            "references={} lookups={} elapsed_ms={:.1}",
+            reference_count,
+            scan.lookups.len(),
+            references_ms
+        );
+    }
+    if emit_phases {
+        phase!(
+            "total",
+            "files={} declarations={} lookups={} fingerprint={:016x} parse_ms={:.1} bindings_ms={:.1} calls_ms={:.1} references_ms={:.1} elapsed_ms={:.1}",
+            sources.len(),
+            scan.declarations.len(),
+            scan.lookups.len(),
+            scan_fingerprint(&scan),
+            parse_ms,
+            bindings_ms,
+            calls_ms,
+            references_ms,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     scan
 }
 
@@ -811,8 +817,61 @@ fn prefilter_only_skips_files_that_cannot_contribute() {
     assert!(may_affect_scan("mod child;"));
     assert!(may_affect_scan("fn read() { flags.is_enabled(FLAG); }"));
     assert!(may_affect_scan("boss_feature_flags::declare_flags! {}"));
+    assert!(may_affect_scan("pub struct Owner { pub config: SettingsStore }"));
+    assert!(may_affect_scan("pub struct Owner { pub config: FeatureFlagsStore }"));
     assert!(!may_affect_scan("pub use crate::flags::FLAG;"));
     assert!(!may_affect_scan("fn helper() { /* constants stay elsewhere */ }"));
+}
+
+#[test]
+fn scanner_keeps_settings_store_fields_from_prefiltered_files() {
+    let inputs = BTreeMap::from([
+        (
+            PathBuf::from("engine/example/src/lib.rs"),
+            r#"
+            mod owner;
+            fn production(owner: crate::owner::Owner) {
+                owner.preferences.is_enabled("settings_key");
+            }
+        "#
+            .into(),
+        ),
+        (
+            PathBuf::from("engine/example/src/owner.rs"),
+            r#"pub struct Owner { pub preferences: std::sync::Arc<SettingsStore> }"#.into(),
+        ),
+    ]);
+    let found = scan(&inputs);
+    assert!(found.lookups.is_empty(), "unexpected lookups: {:?}", found.lookups);
+}
+
+#[test]
+fn scanner_checks_flag_store_field_name_shared_with_settings_store() {
+    let inputs = BTreeMap::from([
+        (
+            PathBuf::from("engine/example/src/lib.rs"),
+            r#"
+            mod owner;
+            fn production(owner: crate::owner::Owner) {
+                owner.config.is_enabled("untyped_flag");
+            }
+        "#
+            .into(),
+        ),
+        (
+            PathBuf::from("engine/example/src/owner.rs"),
+            r#"pub struct Owner { pub config: FeatureFlagsStore }"#.into(),
+        ),
+        (
+            PathBuf::from("engine/example/src/settings.rs"),
+            r#"pub struct Settings { pub config: SettingsStore }"#.into(),
+        ),
+    ]);
+    let found = scan(&inputs);
+    assert_eq!(
+        found.lookups,
+        BTreeSet::from([("engine/example/src/lib.rs".into(), "untyped_flag".into())])
+    );
 }
 
 #[test]

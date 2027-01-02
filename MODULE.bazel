@@ -505,6 +505,10 @@ crate.annotation(
     patches = ["//third_party/patches:wit-parser-0.244.0-sorted-sources.patch"],
     repositories = ["mono_crates_rs"],
 )
+
+# The flag-wiring source scan approaches its CI time limit with an unoptimised
+# parser. Building syn optimised speeds it up; this override affects every syn
+# consumer in the repository.
 crate.annotation(
     crate = "syn",
     repositories = ["mono_crates_rs"],
