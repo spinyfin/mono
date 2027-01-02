@@ -338,3 +338,308 @@ fn adopted_owner_written_tasks_are_protected_from_changes_and_drops() {
         );
     }
 }
+
+fn set_design_doc(db: &WorkDb, design: &str, path: Option<&str>, repo: Option<&str>) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET doc_path = ?2, doc_repo_remote_url = ?3 WHERE id = ?1",
+            params![design, path, repo],
+        )
+        .unwrap();
+}
+
+fn breakdown_for(path: &str, plan: &ProjectPlan) -> ChangedBreakdown {
+    let base = plan.render_markdown();
+    let head = format!("{base}\n### Extra step\n");
+    ChangedBreakdown {
+        path: path.to_owned(),
+        base,
+        head,
+    }
+}
+
+#[test]
+fn followup_from_design_a_editing_design_b_binds_to_design_b() {
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    set_design_doc(&db, &design_a, Some("docs/a.md"), Some("https://github.com/o/r"));
+    set_design_doc(&db, &design_b, Some("docs/b.md"), Some("https://github.com/o/r"));
+
+    let (followup, execution) = start_followup_from_design(&db, &design_a, "Edit B from A", CORRECTION_PR);
+    let plan_b = graph(vec![entry("ui", "Draw the updated panel")], vec![]);
+    let msg = refusal(&db, &execution, &[breakdown_for("docs/b.md", &plan_b)]).expect("must refuse");
+    assert!(msg.contains("docs/b.md"), "{msg}");
+    assert!(msg.contains(&design_b), "{msg}");
+
+    let context = db.project_plan_validation_context(&execution).unwrap();
+    assert_eq!(context.design_task_id, design_b);
+    let submitted = submit_correction(&db, &design_b, &execution, &plan_b, vec![], CORRECTION_PR, "b-from-a");
+    assert_eq!(submitted.state, ProposalState::Applied);
+    assert!(refusal(&db, &execution, &[breakdown_for("docs/b.md", &plan_b)]).is_none());
+
+    merge_correction(&db, &followup, CORRECTION_PR);
+    assert_eq!(tasks_named(&db, "Draw the updated panel"), 1);
+    assert_eq!(tasks_named(&db, "Clean core flags"), 0);
+}
+
+#[test]
+fn one_pr_editing_two_designs_submits_merges_and_closes_both() {
+    let (_dir, db, design_a, _, project) = seeded();
+    let design_b = second_design(&db, &design_a);
+    set_design_doc(&db, &design_a, Some("docs/a.md"), Some("https://github.com/o/r"));
+    set_design_doc(&db, &design_b, Some("docs/b.md"), Some("https://github.com/o/r"));
+
+    let plan_b = graph(vec![entry("ui", "Draw the panel v2")], vec![]);
+    let changed = vec![
+        breakdown_for("docs/a.md", &original_plan()),
+        breakdown_for("docs/b.md", &plan_b),
+    ];
+
+    // Close path restores both unsubmitted/submitted corrections.
+    let (closing_item, closing_exec) = open_followup(&db, &design_a, "Edit both then close", CORRECTION_PR);
+    let msg_a = refusal(&db, &closing_exec, &changed).expect("first design refused");
+    assert!(msg_a.contains("docs/a.md"), "{msg_a}");
+    assert_eq!(
+        db.project_plan_validation_context(&closing_exec)
+            .unwrap()
+            .design_task_id,
+        design_a
+    );
+    submit_correction(
+        &db,
+        &design_a,
+        &closing_exec,
+        &corrected_plan(),
+        vec![],
+        CORRECTION_PR,
+        "both-a-close",
+    );
+    let msg_b = refusal(&db, &closing_exec, &changed).expect("second design refused");
+    assert!(msg_b.contains("docs/b.md"), "{msg_b}");
+    assert_eq!(
+        db.project_plan_validation_context(&closing_exec)
+            .unwrap()
+            .design_task_id,
+        design_b
+    );
+    submit_correction(
+        &db,
+        &design_b,
+        &closing_exec,
+        &plan_b,
+        vec![],
+        CORRECTION_PR,
+        "both-b-close",
+    );
+    assert!(refusal(&db, &closing_exec, &changed).is_none());
+    db.mark_chore_pr_closed_unmerged(&closing_item, CORRECTION_PR).unwrap();
+    assert_eq!(hold_count(&db), 0);
+
+    // Merge path applies the second design even when the first fails.
+    let (merge_item, merge_exec) = open_followup(&db, &design_a, "Edit both then merge", SECOND_PR);
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&merge_exec, SECOND_PR, "corr-head", &changed)
+            .unwrap()
+            .is_some()
+    );
+    submit_correction(
+        &db,
+        &design_a,
+        &merge_exec,
+        &corrected_plan(),
+        vec![],
+        SECOND_PR,
+        "both-a-merge",
+    );
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&merge_exec, SECOND_PR, "corr-head", &changed)
+            .unwrap()
+            .is_some()
+    );
+    submit_correction(&db, &design_b, &merge_exec, &plan_b, vec![], SECOND_PR, "both-b-merge");
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&merge_exec, SECOND_PR, "corr-head", &changed)
+            .unwrap()
+            .is_none()
+    );
+    fail_added_task(&db);
+    merge_correction(&db, &merge_item, SECOND_PR);
+    assert_eq!(tasks_named(&db, "Draw the panel v2"), 1);
+    assert_eq!(tasks_named(&db, "Clean core flags"), 0);
+    assert_eq!(status_of(&db, &project, "Draw the panel v2"), TaskStatus::Todo);
+}
+
+#[test]
+fn second_work_item_can_submit_gate_resolved_design_held_by_another_unsubmitted_correction() {
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    set_design_doc(&db, &design_a, Some("docs/a.md"), Some("https://github.com/o/r"));
+    set_design_doc(&db, &design_b, Some("docs/b.md"), Some("https://github.com/o/r"));
+
+    // First work item opens B's unsubmitted correction.
+    let (_first, _first_exec) = start_followup_from_design(&db, &design_b, "First holder", CORRECTION_PR);
+    // Second work item has no provenance/text pointing at B, but the gate refuses on docs/b.md.
+    let (second, second_exec) = open_followup(&db, &design_a, "Second editor", SECOND_PR);
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'Unrelated description' WHERE id = ?1",
+        &second,
+    );
+    let plan_b = graph(vec![entry("ui", "Draw the panel from second")], vec![]);
+    let msg = refusal(&db, &second_exec, &[breakdown_for("docs/b.md", &plan_b)]).expect("must refuse");
+    assert!(msg.contains("docs/b.md"), "{msg}");
+    assert_eq!(
+        db.project_plan_validation_context(&second_exec).unwrap().design_task_id,
+        design_b
+    );
+    let submitted = submit_correction(&db, &design_b, &second_exec, &plan_b, vec![], SECOND_PR, "second-wins");
+    assert_eq!(submitted.state, ProposalState::Applied);
+}
+
+#[test]
+fn gate_matches_document_repository_not_design_pr_repository() {
+    let docs_repo = "https://github.com/acme/docs-repo";
+    let docs_pr = "https://github.com/acme/docs-repo/pull/42";
+    let (_dir, db, design, _, _) = seeded();
+    // Design PR lives in o/r, but the document lives in acme/docs-repo.
+    let proj_id = project_id(&db, &design);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_repo_remote_url = ?2 WHERE id = ?1",
+            params![proj_id, docs_repo],
+        )
+        .unwrap();
+    set_design_doc(&db, &design, Some("docs/design.md"), Some(docs_repo));
+
+    let (followup, execution) = open_followup(&db, &design, "Cross-repo doc edit", docs_pr);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET project_id = NULL, kind = 'chore', description = 'Update docs/design.md' WHERE id = ?1",
+            [&followup],
+        )
+        .unwrap();
+
+    // Design PR repo does not match.
+    assert!(
+        !db.project_plan_breakdown_gate_applies(&execution, CORRECTION_PR)
+            .unwrap()
+    );
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&execution, CORRECTION_PR, "corr-head", &changed_breakdown())
+            .unwrap()
+            .is_none()
+    );
+
+    // Real document repo matches (and accepts submission).
+    assert!(db.project_plan_breakdown_gate_applies(&execution, docs_pr).unwrap());
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&execution, docs_pr, "corr-head", &changed_breakdown())
+            .unwrap()
+            .is_some()
+    );
+    let context = db.project_plan_validation_context(&execution).unwrap();
+    assert_eq!(context.design_task_id, design);
+    let submitted = submit_correction(
+        &db,
+        &design,
+        &execution,
+        &corrected_plan(),
+        vec![],
+        docs_pr,
+        "docs-repo",
+    );
+    assert_eq!(submitted.state, ProposalState::Applied);
+
+    // Product-repository fallback works when explicit doc repo pointers are cleared.
+    let product_id = task(&db, &design).product_id;
+    let proj_id = project_id(&db, &design);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET repo_remote_url = 'git@github.com:acme/product-docs.git' WHERE id = ?1",
+            [&product_id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_repo_remote_url = NULL WHERE id = ?1",
+            [&proj_id],
+        )
+        .unwrap();
+    set_design_doc(&db, &design, Some("docs/design.md"), None);
+    let product_pr = "https://github.com/acme/product-docs/pull/99";
+    assert!(db.project_plan_breakdown_gate_applies(&execution, product_pr).unwrap());
+    assert!(
+        !db.project_plan_breakdown_gate_applies(&execution, CORRECTION_PR)
+            .unwrap()
+    );
+}
+
+#[test]
+fn gate_uses_task_override_repo_when_detector_echoed_product_repo() {
+    let (_dir, db, design, _, _) = seeded();
+    let product_id = task(&db, &design).product_id;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET repo_remote_url = 'https://github.com/o/product' WHERE id = ?1",
+            [&product_id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET repo_remote_url = 'https://github.com/o/override', doc_repo_remote_url = 'https://github.com/o/product' WHERE id = ?1",
+            [&design],
+        )
+        .unwrap();
+    let (_followup, execution) = open_followup(
+        &db,
+        &design,
+        "Override repo edit",
+        "https://github.com/o/override/pull/1",
+    );
+    assert!(
+        db.project_plan_breakdown_gate_applies(&execution, "https://github.com/o/override/pull/1")
+            .unwrap()
+    );
+    assert!(
+        !db.project_plan_breakdown_gate_applies(&execution, "https://github.com/o/product/pull/1")
+            .unwrap()
+    );
+}
+
+#[test]
+fn gate_distinguishes_two_designs_in_one_project_by_their_own_doc_paths() {
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    set_design_doc(&db, &design_a, Some("docs/a.md"), Some("https://github.com/o/r"));
+    set_design_doc(&db, &design_b, Some("docs/b.md"), Some("https://github.com/o/r"));
+    let (_followup, execution) = open_followup(&db, &design_a, "Check per-design path", CORRECTION_PR);
+
+    let msg = refusal(&db, &execution, &[breakdown_for("docs/b.md", &original_plan())]).expect("B refused");
+    assert!(msg.contains("docs/b.md"), "{msg}");
+    assert!(msg.contains(&design_b), "{msg}");
+    assert!(!msg.contains(&design_a), "{msg}");
+
+    assert!(refusal(&db, &execution, &[breakdown_for("docs/unrelated.md", &original_plan())]).is_none());
+
+    // When a second design has no known document path, report that instead of passing silently.
+    set_design_doc(&db, &design_b, None, Some("https://github.com/o/r"));
+    let unknown_msg = refusal(&db, &execution, &[breakdown_for("docs/unrelated.md", &original_plan())])
+        .expect("unknown path must be reported");
+    assert!(unknown_msg.contains(&design_b), "{unknown_msg}");
+    assert!(unknown_msg.contains("not recorded"), "{unknown_msg}");
+}
+
+#[test]
+fn design_task_without_project_reports_clear_error() {
+    let (_dir, db, design, execution) = fixture();
+    execute(&db, "UPDATE tasks SET project_id = NULL WHERE id = ?1", &design);
+    let err = db.project_plan_validation_context(&execution).unwrap_err().to_string();
+    assert!(err.contains("not attached to a project"), "{err}");
+}

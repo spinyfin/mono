@@ -13,8 +13,8 @@ pub use decisions::CorrectionAgentNote;
 pub(crate) use decisions::{answer_in_tx as answer_correction_in_tx, is_open_question as is_open_correction_question};
 mod lifecycle;
 mod resolution;
+use resolution::{clear_gate_target_in_tx, populated_designs, record_gate_target_in_tx};
 pub(crate) use resolution::{design_task_id_for_plan_submission, open_execution_correction_in_tx};
-use resolution::{populated_designs, same_repository};
 
 pub(crate) use lifecycle::{
     apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identity_in_tx,
@@ -656,6 +656,7 @@ pub(crate) fn on_correction_submitted_in_tx(
     let work_item_id = chain_root(tx, &submitting_work_item_id(tx, execution_id)?)?;
     let summary = diff.summary();
     let continues_json = serde_json::to_string(&payload.continues)?;
+    clear_gate_target_in_tx(tx, &work_item_id)?;
     tx.execute(
         "UPDATE project_plan_proposals
          SET correction_work_item_id = ?2,
@@ -685,31 +686,29 @@ pub(crate) fn on_correction_submitted_in_tx(
     Ok(Some(summary))
 }
 
-fn open_correction_design_id(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
+fn open_correction_design_ids(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Vec<String>> {
     let root = chain_root(conn, work_item_id)?;
-    let by_item: Option<String> = conn
-        .query_row(
-            "SELECT design_task_id FROM project_plan_proposals
-             WHERE correction_work_item_id = ?1",
-            [root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if by_item.is_some() {
-        return Ok(by_item);
+    let mut ids = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT design_task_id FROM project_plan_proposals
+         WHERE correction_work_item_id = ?1
+         ORDER BY design_task_id",
+    )?;
+    for row in stmt.query_map([&root], |row| row.get::<_, String>(0))? {
+        ids.push(row?);
     }
     let mut stmt = conn.prepare(
         "SELECT design_task_id, correction_pr_url FROM project_plan_proposals
-         WHERE correction_pr_url IS NOT NULL AND TRIM(correction_pr_url) != ''",
+         WHERE correction_pr_url IS NOT NULL AND TRIM(correction_pr_url) != ''
+         ORDER BY design_task_id",
     )?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    for row in rows {
+    for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
         let (design_task_id, bound) = row?;
-        if crate::merge_evidence::same_binding(&bound, pr_url) {
-            return Ok(Some(design_task_id));
+        if crate::merge_evidence::same_binding(&bound, pr_url) && !ids.contains(&design_task_id) {
+            ids.push(design_task_id);
         }
     }
-    Ok(None)
+    Ok(ids)
 }
 
 fn archive_reason(pr_url: &str) -> String {
@@ -774,7 +773,7 @@ fn gate_changed_breakdowns(
     for section in changed {
         let matching = designs.iter().filter(|design| {
             design.doc_path.as_deref() == Some(section.path.as_str())
-                && design.pr_url.as_deref().is_some_and(|url| same_repository(url, pr_url))
+                && design.in_repository(pr_url)
                 && design.id != task.id
         });
         for design in matching {
@@ -794,14 +793,29 @@ fn gate_changed_breakdowns(
             if submitted {
                 continue;
             }
+            record_gate_target_in_tx(tx, &owner, &design.id)?;
             open_correction_in_tx(tx, pending, &design.id, &owner, Some(pr_url))?;
-            return Ok(Some(
-                "This change updates the implementation breakdown of a design whose plan is already approved. \
-             Submit the updated plan for this PR and head with `boss propose project-plan --file <plan.json>` \
-             (the same rules as the first plan). A breakdown change without an updated plan is refused."
-                    .to_owned(),
-            ));
+            return Ok(Some(format!(
+                "This change updates the implementation breakdown of `{}` (design `{}`) whose plan is already approved. \
+                 Submit the updated plan for this PR and head with `boss propose project-plan --file <plan.json>` \
+                 (the same rules as the first plan). A breakdown change without an updated plan is refused.",
+                section.path, design.id
+            )));
         }
+    }
+    let unknown_paths: Vec<&str> = designs
+        .iter()
+        .filter(|design| design.id != task.id && design.in_repository(pr_url) && design.doc_path.is_none())
+        .map(|design| design.id.as_str())
+        .collect();
+    if !unknown_paths.is_empty() {
+        return Ok(Some(format!(
+            "This change updates an implementation breakdown ({}) in a repository with approved \
+             design(s) whose document path is not recorded ({}). Record the design document path \
+             before completing this PR.",
+            changed.iter().map(|s| s.path.as_str()).collect::<Vec<_>>().join(", "),
+            unknown_paths.join(", "),
+        )));
     }
     restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
     Ok(None)
@@ -893,9 +907,9 @@ impl crate::WorkDb {
         let Some(owner) = owner else {
             return Ok(false);
         };
-        Ok(populated_designs(&conn)?.iter().any(|design| {
-            design.id != owner && design.pr_url.as_deref().is_some_and(|url| same_repository(url, pr_url))
-        }))
+        Ok(populated_designs(&conn)?
+            .iter()
+            .any(|design| design.id != owner && design.in_repository(pr_url)))
     }
 
     /// Run the breakdown gate for a PR at `head_sha`; returns the refusal text.

@@ -1,10 +1,12 @@
 //! Resolve approved designs by document identity or recorded correction provenance.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use boss_protocol::{CreationTrigger, TaskKind};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{backfill, correction_enabled, open_correction_in_tx, query_task, submitting_work_item_id};
+use super::{backfill, correction_enabled, non_blank, open_correction_in_tx, query_task, submitting_work_item_id};
 use crate::chain_helpers::chain_root;
 use crate::event_publish::PendingEvents;
 
@@ -12,37 +14,175 @@ pub(super) struct PopulatedDesign {
     pub id: String,
     pub pr_url: Option<String>,
     pub doc_path: Option<String>,
+    /// Effective document repository as a normalized `owner/repo` slug.
+    pub doc_repo: Option<String>,
     correction_work_item_id: Option<String>,
+}
+
+impl PopulatedDesign {
+    pub(super) fn in_repository(&self, repo_or_pr_url: &str) -> bool {
+        let (Some(doc_repo), Some(other)) = (self.doc_repo.as_deref(), canonical_repo_slug(repo_or_pr_url)) else {
+            return false;
+        };
+        doc_repo == other
+    }
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct RawPopulatedDesign {
+    id: String,
+    pr_url: Option<String>,
+    task_doc_path: Option<String>,
+    task_doc_repo: Option<String>,
+    task_override_repo: Option<String>,
+    project_id: String,
+    project_doc_path: Option<String>,
+    project_doc_repo: Option<String>,
+    product_repo: Option<String>,
+    product_design_repo: Option<String>,
+    correction_work_item_id: Option<String>,
+}
+
+fn gate_target_key(work_item_root: &str) -> String {
+    format!("project_plan_gate_target:{work_item_root}")
+}
+
+pub(super) fn record_gate_target_in_tx(tx: &Transaction<'_>, work_item_id: &str, design_task_id: &str) -> Result<()> {
+    let root = chain_root(tx, work_item_id)?;
+    tx.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![gate_target_key(&root), design_task_id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_gate_target_in_tx(tx: &Transaction<'_>, work_item_id: &str) -> Result<()> {
+    let root = chain_root(tx, work_item_id)?;
+    tx.execute("DELETE FROM metadata WHERE key = ?1", [gate_target_key(&root)])?;
+    Ok(())
+}
+
+fn gate_target_design_id(conn: &Connection, work_item_root: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM metadata WHERE key = ?1",
+        [gate_target_key(work_item_root)],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn effective_doc_repo(
+    task_doc_repo: Option<String>,
+    task_override_repo: Option<String>,
+    project_doc_repo: Option<String>,
+    product_repo: Option<String>,
+    product_design_repo: Option<String>,
+    single_design_in_project: bool,
+) -> Option<String> {
+    let pointer_repo =
+        non_blank(task_doc_repo).or_else(|| single_design_in_project.then(|| non_blank(project_doc_repo)).flatten());
+    let override_repo = non_blank(task_override_repo);
+    let prod_repo = non_blank(product_repo);
+    let raw = match pointer_repo {
+        // The design detector fills pointer repo from the product when it runs;
+        // if a task-level override repository is set and the pointer only echoes
+        // the product repo, prefer the task override.
+        Some(pointer) => {
+            if let (Some(override_url), Some(product_url)) = (override_repo.as_deref(), prod_repo.as_deref())
+                && same_repository(&pointer, product_url)
+            {
+                Some(override_url.to_owned())
+            } else {
+                Some(pointer)
+            }
+        }
+        None => override_repo.or_else(|| non_blank(product_design_repo)).or(prod_repo),
+    };
+    raw.and_then(|value| canonical_repo_slug(&value))
 }
 
 pub(super) fn populated_designs(conn: &Connection) -> Result<Vec<PopulatedDesign>> {
     let mut stmt = conn.prepare(
-        "SELECT d.id, COALESCE(d.pr_url, p.applied_pr_url), pr.design_doc_path,
+        "SELECT d.id,
+                COALESCE(d.pr_url, p.applied_pr_url),
+                d.doc_path,
+                d.doc_repo_remote_url,
+                d.repo_remote_url,
+                pr.id,
+                pr.design_doc_path,
+                pr.design_doc_repo_remote_url,
+                pd.repo_remote_url,
+                pd.design_repo,
                 p.correction_work_item_id
          FROM tasks d
          JOIN project_plan_proposals p ON p.design_task_id = d.id
          JOIN projects pr ON pr.id = d.project_id
+         JOIN products pd ON pd.id = pr.product_id
          WHERE d.kind = 'design' AND d.deleted_at IS NULL
            AND p.applied_plan_json IS NOT NULL AND TRIM(p.applied_plan_json) != ''
          ORDER BY d.created_at, d.id",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(PopulatedDesign {
-            id: row.get(0)?,
-            pr_url: row.get(1)?,
-            doc_path: row.get(2)?,
-            correction_work_item_id: row.get(3)?,
+    let raw_rows: Vec<RawPopulatedDesign> = stmt
+        .query_map([], |row| {
+            Ok(RawPopulatedDesign::builder()
+                .id(row.get::<_, String>(0)?)
+                .maybe_pr_url(row.get::<_, Option<String>>(1)?)
+                .maybe_task_doc_path(row.get::<_, Option<String>>(2)?)
+                .maybe_task_doc_repo(row.get::<_, Option<String>>(3)?)
+                .maybe_task_override_repo(row.get::<_, Option<String>>(4)?)
+                .project_id(row.get::<_, String>(5)?)
+                .maybe_project_doc_path(row.get::<_, Option<String>>(6)?)
+                .maybe_project_doc_repo(row.get::<_, Option<String>>(7)?)
+                .maybe_product_repo(row.get::<_, Option<String>>(8)?)
+                .maybe_product_design_repo(row.get::<_, Option<String>>(9)?)
+                .maybe_correction_work_item_id(row.get::<_, Option<String>>(10)?)
+                .build())
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut project_counts: HashMap<String, usize> = HashMap::new();
+    for row in &raw_rows {
+        *project_counts.entry(row.project_id.clone()).or_default() += 1;
+    }
+
+    Ok(raw_rows
+        .into_iter()
+        .map(|row| {
+            let single = project_counts.get(&row.project_id).copied().unwrap_or(0) == 1;
+            let doc_path =
+                non_blank(row.task_doc_path).or_else(|| single.then(|| non_blank(row.project_doc_path)).flatten());
+            let doc_repo = effective_doc_repo(
+                row.task_doc_repo,
+                row.task_override_repo,
+                row.project_doc_repo,
+                row.product_repo,
+                row.product_design_repo,
+                single,
+            );
+            PopulatedDesign {
+                id: row.id,
+                pr_url: row.pr_url,
+                doc_path,
+                doc_repo,
+                correction_work_item_id: row.correction_work_item_id,
+            }
         })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        .collect())
+}
+
+pub(super) fn canonical_repo_slug(raw: &str) -> Option<String> {
+    if let Some(repo) = boss_github::pr_url::repo_from_pr_url_lenient(raw) {
+        return git_utils::repo_slug::canonical_slug(repo);
+    }
+    git_utils::repo_slug::canonical_slug(raw)
 }
 
 pub(super) fn same_repository(left: &str, right: &str) -> bool {
-    match (
-        boss_github::pr_url::repo_from_pr_url_lenient(left),
-        boss_github::pr_url::repo_from_pr_url_lenient(right),
-    ) {
-        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+    match (canonical_repo_slug(left), canonical_repo_slug(right)) {
+        (Some(left), Some(right)) => left == right,
         _ => false,
     }
 }
@@ -133,6 +273,11 @@ pub(crate) fn design_task_id_for_plan_submission(
     backfill::ensure_applied_plans(conn)?;
     let designs = populated_designs(conn)?;
     let root = chain_root(conn, &owner_task_id)?;
+    if let Some(target_id) = gate_target_design_id(conn, &root)?
+        && designs.iter().any(|design| design.id == target_id)
+    {
+        return Ok(target_id);
+    }
     if let Some(design) = only(&designs, |design| {
         design.correction_work_item_id.as_deref() == Some(&root)
     }) {
@@ -153,8 +298,7 @@ pub(crate) fn design_task_id_for_plan_submission(
                     && task
                         .pr_url
                         .as_deref()
-                        .zip(design.pr_url.as_deref())
-                        .is_some_and(|(a, b)| same_repository(a, b)))
+                        .is_some_and(|pr_url| design.in_repository(pr_url)))
         }) {
             return Ok(design.id.clone());
         }

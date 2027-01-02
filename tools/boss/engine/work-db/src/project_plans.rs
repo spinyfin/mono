@@ -214,10 +214,15 @@ pub(super) fn validation_context_for_execution(
         anyhow::bail!("execution `{execution_id}` is not attached to a work item");
     };
     let design_task_id = correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind)?;
-    let project_id: String =
-        conn.query_row("SELECT project_id FROM tasks WHERE id = ?1", [&design_task_id], |row| {
+    let project_id: Option<String> = conn
+        .query_row("SELECT project_id FROM tasks WHERE id = ?1", [&design_task_id], |row| {
             row.get(0)
-        })?;
+        })
+        .optional()?
+        .flatten();
+    let Some(project_id) = non_blank(project_id) else {
+        anyhow::bail!("design task `{design_task_id}` is not attached to a project");
+    };
     // A correcting work item's PR may not be bound to its row yet; the
     // breakdown gate recorded it when it opened the correction.
     let pr_url = match non_blank(pr_url) {

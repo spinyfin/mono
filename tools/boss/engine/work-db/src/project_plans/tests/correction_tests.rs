@@ -90,8 +90,18 @@ fn materialize(db: &WorkDb, design: &str, plan: &ProjectPlan) {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE projects SET design_doc_path = ?2 WHERE id = ?1",
-            params![project_id, "docs/design.md"],
+            "UPDATE projects SET design_doc_path = ?2, design_doc_repo_remote_url = ?3 WHERE id = ?1",
+            params![project_id, "docs/design.md", "https://github.com/o/r"],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+             SET doc_path = COALESCE(doc_path, ?2),
+                 doc_repo_remote_url = COALESCE(doc_repo_remote_url, ?3)
+             WHERE id = ?1",
+            params![design, "docs/design.md", "https://github.com/o/r"],
         )
         .unwrap();
     for (index, entry) in plan.entries.iter().enumerate() {
