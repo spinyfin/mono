@@ -1,8 +1,8 @@
 //! Shared `gh pr view --json ...` fetch/parse helpers for callers that only
 //! need a PR's changed-file paths (or a superset that includes them).
 //!
-//! Before this module existed, three call sites in `boss-engine`
-//! (`design_detector`, `runner`, `stacked_pr_structuring`) each hand-rolled
+//! Before this module existed, call sites in `boss-engine`
+//! (`design_detector`, `runner`) each hand-rolled
 //! their own `gh pr view <url> --json <fields>` shellout, exit-code check,
 //! and JSON parse. `fetch_pr_view_json` centralizes the shellout (on top of
 //! [`crate::gh_runner::run_gh`]'s existing spawn/exit-code boilerplate) for

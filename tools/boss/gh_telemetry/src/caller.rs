@@ -129,8 +129,6 @@ pub mod callers {
     pub const WORKER_SPAWN: &str = "worker_spawn";
     /// Design-doc detection against a PR.
     pub const DESIGN_DETECTOR: &str = "design_detector";
-    /// Stacked-PR auto-structuring.
-    pub const STACKED_PR_STRUCTURING: &str = "stacked_pr_structuring";
     /// Abandoned-branch / stale-PR sweep.
     pub const ABANDONED_BRANCH_SWEEP: &str = "abandoned_branch_sweep";
     /// External issue-tracker reconciliation (GitHub Issues/Projects).

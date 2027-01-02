@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_engine_merge_intent_review_runner::{BackgroundRepairReview, BackgroundReviewRuntimeHandle, ReviewFinished};
@@ -30,9 +30,7 @@ use crate::conflict_deferral;
 use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
 use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
-use crate::metrics::Registry;
 use crate::populator;
-use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
@@ -894,41 +892,15 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
 
 impl LoopPasses for CoreSweepHost {
     fn start_passes(&self) -> Box<dyn SweepPasses> {
-        Box::new(CorePasses::default())
+        Box::new(CorePasses)
     }
 }
 
-/// The stacked-PR structuring pass with the throttle schedule it keeps across
-/// the loop's ticks.
-#[derive(Default)]
-struct CorePasses {
-    stacking: StackingSchedule,
-}
+/// The engine's full-sweep pass runner. No optional passes are currently wired.
+struct CorePasses;
 
 #[async_trait]
-impl SweepPasses for CorePasses {
-    fn stacking_pass_due(&self, now: Instant) -> bool {
-        self.stacking.pass_due(now)
-    }
-
-    async fn run_stacking_pass(
-        &mut self,
-        work_db: &WorkDb,
-        publisher: &dyn ExecutionPublisher,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    ) {
-        stacked_pr_structuring::run_stacking_pass(
-            work_db,
-            publisher,
-            &GhPrChangedFiles,
-            metrics,
-            &mut self.stacking,
-            candidates,
-        )
-        .await;
-    }
-}
+impl SweepPasses for CorePasses {}
 
 #[cfg(test)]
 mod tests {

@@ -150,20 +150,7 @@ impl PopulationRequests for RecordingHost {
 struct NoPasses;
 
 #[async_trait]
-impl SweepPasses for NoPasses {
-    fn stacking_pass_due(&self, _: Instant) -> bool {
-        false
-    }
-
-    async fn run_stacking_pass(
-        &mut self,
-        _: &WorkDb,
-        _: &dyn ExecutionPublisher,
-        _: &Registry,
-        _: &[PendingMergeCheck],
-    ) {
-    }
-}
+impl SweepPasses for NoPasses {}
 
 impl crate::host::SweepHost for RecordingHost {}
 

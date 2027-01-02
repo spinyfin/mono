@@ -284,26 +284,6 @@ crate::rpc::rpc_events! {
         elapsed_ms: u64,
         error: Option<String>,
     },
-    /// Advisory push for automatic PR stacking: two
-    /// *in-flight* PR branches are predicted to conflict with each other —
-    /// their changed-file sets overlap on non-mechanical files — so the
-    /// engine offers to restack the newer PR (`dependent`) on top of the
-    /// older one (`base`), turning the would-be conflict into an ordered
-    /// stack the `auto_rebase` machinery keeps in sync. Purely advisory:
-    /// nothing is mutated and no PR is retargeted until the offer is
-    /// accepted (the accept-and-convert step lands with the `auto_rebase`
-    /// flow, which is designed but not yet shipped). `base` is the PR with
-    /// the lower number (the older, likelier-to-merge-first branch);
-    /// `dependent` is the higher-numbered one that would rebase onto it.
-    #[worker(passthrough)]
-    StackProposalOffered {
-        product_id: String,
-        base_pr_url: String,
-        base_pr_number: i64,
-        dependent_pr_url: String,
-        dependent_pr_number: i64,
-        overlapping_files: Vec<String>,
-    },
     #[worker(passthrough)]
     TopicEvent {
         topic: String,

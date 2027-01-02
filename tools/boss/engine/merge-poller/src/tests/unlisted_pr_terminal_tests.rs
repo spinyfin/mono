@@ -60,9 +60,6 @@ impl CompletionRequests for AdmissionHandler {
         StopOutcome::AwaitingInput
     }
     fn reconcile_review_guide_source_from_probe(&self, _: &str, _: &str, _: &str, _: &str, _: i64) {}
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }

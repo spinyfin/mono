@@ -206,7 +206,6 @@ pub mod spawn_health;
 pub mod ssh_spawn;
 pub use boss_engine_settings as settings;
 pub use boss_ssh_transport as ssh_transport;
-pub mod stacked_pr_structuring;
 pub mod stale_worker_sweep;
 pub mod startup_pane_reconcile;
 pub mod startup_timing;

@@ -14,11 +14,9 @@
 //! boolean / count back.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_metrics::Registry;
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 use boss_work_db::{CiContinuation, DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
@@ -187,25 +185,10 @@ pub trait PopulationRequests: Send + Sync {
     fn enqueue_from_merge(&self, work_db: &WorkDb, request: PopulationRequest);
 }
 
-/// The optional stacked-PR auto-structuring pass that rides the loop's
-/// full-sweep cadence. It keeps its own throttle schedule, so the loop owns one
-/// runner for its lifetime.
+/// The optional passes that ride the loop's full-sweep cadence. Each keeps its
+/// own throttle schedule, so the loop owns one runner for its lifetime.
 #[async_trait]
-pub trait SweepPasses: Send {
-    /// Whether the stacking pass's own throttle allows a pass at `now`. The loop
-    /// asks before reading candidates, so throttled ticks cost no database read.
-    fn stacking_pass_due(&self, now: Instant) -> bool;
-
-    /// Offer stacked-PR restructuring for `candidates` (the caller has checked the
-    /// feature flag and [`Self::stacking_pass_due`]).
-    async fn run_stacking_pass(
-        &mut self,
-        work_db: &WorkDb,
-        publisher: &dyn ExecutionPublisher,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    );
-}
+pub trait SweepPasses: Send {}
 
 /// Hands the loop its pass runner.
 pub trait LoopPasses: Send + Sync {
