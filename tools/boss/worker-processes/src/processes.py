@@ -17,6 +17,8 @@ import sys
 import time
 import tempfile
 
+# SHELL_REGISTRATION_SNIPPET
+
 
 def registry():
     default = str(Path(os.environ.get("TEST_TMPDIR", "/tmp")) / f"boss-worker-processes-{os.geteuid()}")
@@ -118,19 +120,9 @@ def install(source):
         os.replace(output.name, script)
     # Registration failure must never stop the shell: an unregistered process
     # inside the workspace is still an occupant that keeps its lease.
-    shell_stamp = (
-        "{ [ -z \"${BOSS_RUN_ID:-}\" ] || printf 'BOSS_RUN_ID=%s\\n' \"$BOSS_RUN_ID\"; "
-        "[ -z \"${BOSS_SPAWN_TOKEN:-}\" ] || printf 'BOSS_SPAWN_TOKEN=%s\\n' \"$BOSS_SPAWN_TOKEN\"; "
-        '} 2>/dev/null > "${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}/$$.shell" || :; '
-    )
-    register_line = (
-        f'if [ -n "${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}" ]; then '
-        f'if [ -z "${{BOSS_WORKER_PROCESS_REGISTERED:-}}" ]; then '
-        f'export BOSS_WORKER_PROCESS_REGISTERED=1; '
-        f'python3 {shlex.quote(str(script))} --register "$$" || '
-        'echo "boss: worker process registration failed; continuing unregistered" >&2; '
-        f'else {shell_stamp}fi; fi\n'
-    )
+    single_registration = os.environ.get("BOSS_WORKER_SHELL_SINGLE_REGISTRATION", "1") != "0"
+    register_command = f'python3 {shlex.quote(str(script))} --register "$$"'
+    register_line = SHELL_REGISTRATION_TEMPLATES[single_registration].replace("__REGISTER_COMMAND__", register_command)
     bash_env = register_line
     if original_bash_env:
         original = shlex.quote(original_bash_env)
@@ -415,7 +407,8 @@ if __name__ == "__main__":
         print(json.dumps(install(sys.argv[2])))
     elif sys.argv[1] in ("--exec", "--exec-file"):
         source, command = (sys.argv[2], sys.argv[3]) if sys.argv[1] == "--exec" else (Path(__file__).read_text(), sys.argv[2])
-        if any(os.environ.get(key) for key in ("BOSS_RUN_ID", "BOSS_SPAWN_TOKEN")):
+        if os.environ.get("BOSS_WORKER_SHELL_SINGLE_REGISTRATION", "1") != "0" and any(
+                os.environ.get(key) for key in ("BOSS_RUN_ID", "BOSS_SPAWN_TOKEN")):
             os.environ["BOSS_WORKER_PROCESS_REGISTERED"] = "1"
         try:
             os.environ.update(install(source))

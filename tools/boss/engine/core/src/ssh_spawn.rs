@@ -181,6 +181,9 @@ pub struct RemoteSpawnPlan {
     /// The remote wrapper resolves and exports it independently because it
     /// can coexist with the designated structured-output payload.
     pub pr_url_output: bool,
+    /// Runtime `worker_shell_single_registration` kill switch for the remote
+    /// shell hooks installed by the process registrar.
+    pub worker_shell_single_registration: bool,
 }
 
 /// Compose the remote command as an argv vector: an `env VAR=val …`
@@ -188,13 +191,22 @@ pub struct RemoteSpawnPlan {
 /// vector is logical tokens; the transport is responsible for quoting
 /// each one for the remote shell.
 pub fn build_remote_command(plan: &RemoteSpawnPlan) -> Vec<String> {
-    let script = crate::ssh_transport::shell_quote(boss_worker_processes::SCRIPT);
+    let script = crate::ssh_transport::shell_quote(boss_worker_processes::SCRIPT.as_str());
     let driver_command = format!(
         "python3 -c {script} --exec {script} {}",
         crate::ssh_transport::shell_quote(&plan.driver_command)
     );
     let mut argv = vec![
         "env".to_owned(),
+        format!(
+            "{}={}",
+            boss_worker_processes::SINGLE_REGISTRATION_ENV,
+            if plan.worker_shell_single_registration {
+                "1"
+            } else {
+                "0"
+            }
+        ),
         format!("BOSS_RUN_ID={}", plan.run_id),
         format!("BOSS_EVENTS_SOCKET={}", plan.events_socket_path),
         format!("BOSS_LEASE_ID={}", plan.lease_id),
@@ -477,7 +489,7 @@ pub async fn reap_failed_remote_turn(
         .run(&[
             "python3",
             "-c",
-            boss_worker_processes::SCRIPT,
+            boss_worker_processes::SCRIPT.as_str(),
             "BOSS_RUN_ID",
             run_id,
             workspace_path,
@@ -722,6 +734,7 @@ mod tests {
             driver_env: "export CODEX_HOME='/tmp/codex'; ".into(),
             structured_output_kind: Some("review-result".into()),
             pr_url_output: true,
+            worker_shell_single_registration: true,
         };
         let argv = build_remote_command(&plan);
         assert_eq!(argv[0], "env");
@@ -758,6 +771,7 @@ mod tests {
             driver_env: "unset ANTHROPIC_API_KEY; ".into(),
             structured_output_kind: None,
             pr_url_output: false,
+            worker_shell_single_registration: true,
         };
         let argv = build_remote_command(&plan);
         assert!(!argv.iter().any(|a| a.starts_with("BOSS_REPO_REMOTE_URL=")));
@@ -1081,6 +1095,7 @@ mod tests {
             driver_env: "unset ANTHROPIC_API_KEY; ".into(),
             structured_output_kind: Some("review-result".into()),
             pr_url_output: false,
+            worker_shell_single_registration: true,
         }
     }
 
@@ -1810,7 +1825,7 @@ mod tests {
                 "cleanup and forward cancellation are the only operations"
             );
             assert!(matches!(&calls[0], Call::Run(argv) if argv == &[
-                "python3", "-c", boss_worker_processes::SCRIPT, "BOSS_RUN_ID", "run-1", "/remote/ws"
+                "python3", "-c", boss_worker_processes::SCRIPT.as_str(), "BOSS_RUN_ID", "run-1", "/remote/ws"
             ]));
             assert!(matches!(&calls[1], Call::CancelForward { remote, local }
                 if remote == "/tmp/boss-events-run-1.sock" && local == "/engine.sock"));

@@ -1,0 +1,3 @@
+if [ -n "${BOSS_RUN_ID:-}${BOSS_SPAWN_TOKEN:-}" ]; then if [ -z "${BOSS_WORKER_PROCESS_REGISTERED:-}" ]; then export BOSS_WORKER_PROCESS_REGISTERED=1; __REGISTER_COMMAND__ || echo "boss: worker process registration failed; continuing unregistered" >&2; else { [ -z "${BOSS_RUN_ID:-}" ] || printf 'BOSS_RUN_ID=%s\n' "$BOSS_RUN_ID"; [ -z "${BOSS_SPAWN_TOKEN:-}" ] || printf 'BOSS_SPAWN_TOKEN=%s\n' "$BOSS_SPAWN_TOKEN"; } 2>/dev/null > "${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}/$$.shell" || :; fi; fi
+# PER-SHELL
+if [ -n "${BOSS_RUN_ID:-}${BOSS_SPAWN_TOKEN:-}" ]; then __REGISTER_COMMAND__ || echo "boss: worker process registration failed; continuing unregistered" >&2; fi

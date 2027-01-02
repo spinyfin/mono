@@ -133,6 +133,10 @@ pub struct CoordinatorSpawn<'a> {
     /// Whether the `coordinator_structured_handoff` feature flag is enabled.
     #[builder(default = true)]
     pub(crate) structured_handoff_enabled: bool,
+    /// Whether `worker_shell_single_registration` is enabled for the
+    /// coordinator tmux wrapper's shell hooks.
+    #[builder(default = true)]
+    pub(crate) worker_shell_single_registration: bool,
 }
 
 impl CoordinatorSpawn<'_> {

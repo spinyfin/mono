@@ -277,26 +277,13 @@ pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
 pub fn write_shell_environment_with_options(bin_dir: &Path, single_registration: bool) -> io::Result<PathBuf> {
     let dir = environment_dir(bin_dir);
     std::fs::create_dir_all(&dir)?;
-    let registration = if single_registration {
-        let shell_stamp = r#"{ [ -z "${BOSS_RUN_ID:-}" ] || printf 'BOSS_RUN_ID=%s\n' "$BOSS_RUN_ID"; [ -z "${BOSS_SPAWN_TOKEN:-}" ] || printf 'BOSS_SPAWN_TOKEN=%s\n' "$BOSS_SPAWN_TOKEN"; } 2>/dev/null > "${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}/$$.shell" || :; "#;
-        format!(
-            "if [ -n \"${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}\" ]; then \
-               if [ -z \"${{BOSS_WORKER_PROCESS_REGISTERED:-}}\" ]; then \
-                 export BOSS_WORKER_PROCESS_REGISTERED=1; \
-                 python3 -c {} --register \"$$\" || echo \"boss: worker process registration failed; continuing unregistered\" >&2; \
-               else {shell_stamp} fi; \
-             fi\n",
-            sh_quote(boss_worker_processes::SCRIPT),
-            shell_stamp = shell_stamp,
-        )
-    } else {
-        format!(
-            "if [ -n \"${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}\" ]; then \
-               python3 -c {} --register \"$$\" || echo \"boss: worker process registration failed; continuing unregistered\" >&2; \
-             fi\n",
-            sh_quote(boss_worker_processes::SCRIPT),
-        )
-    };
+    let registration = boss_worker_processes::shell_registration_hook(
+        &format!(
+            "python3 -c {} --register \"$$\"",
+            sh_quote(boss_worker_processes::SCRIPT.as_str()),
+        ),
+        single_registration,
+    );
     write_launcher(
         &dir,
         "bash-env",

@@ -131,6 +131,7 @@ pub(super) async fn prepare(
     let policy = ctx.map_or(codex_policy::CodexLaunchPolicy::ReadOnly, |ctx| {
         codex_policy::CodexLaunchPolicy::from_flags(ctx.codex_routine_access, ctx.codex_auto_review)
     });
+    let use_chain = ctx.is_none_or(|ctx| ctx.codex_single_process_guard_chain);
     let provision_paths = paths.clone();
     let provision_home = home.clone();
     let provision_generation = generation.to_path_buf();
@@ -140,7 +141,7 @@ pub(super) async fn prepare(
             .map_err(classify_snapshot_error)?;
         persist_auth_provision(&provision_generation, &snapshot)?;
         let observer = boss_engine_codex_hook_trust::CodexAppServerObserver::new(provision_paths.cli);
-        codex_policy::materialize_coordinator_codex_home(&provision_home, &cwd, &observer, policy)?;
+        codex_policy::materialize_coordinator_codex_home(&provision_home, &cwd, &observer, policy, use_chain)?;
         Ok(())
     })
     .await??;

@@ -336,6 +336,7 @@ pub fn drive_coordinator_exec_command(
         SPAWN_AGENT_GUARD_NAME,
         spawn_agent_guard_script(super::CodexLaunchPolicy::ReadOnly),
         SPAWN_AGENT_GUARD_MATCHER,
+        true,
     )
     .unwrap();
     fs::write(

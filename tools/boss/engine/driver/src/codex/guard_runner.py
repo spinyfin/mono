@@ -235,8 +235,6 @@ def main():
         outcome, message = run_guard(guard, payload_text, trace_path, max_budget=remaining)
         if outcome in ("block", "guard_error") and first_refusal is None:
             first_refusal = message
-        if time.monotonic() >= deadline:
-            break
     if first_refusal is not None:
         emit_decision("block", first_refusal)
     return SUCCESS_EXIT_CODE

@@ -5,15 +5,54 @@
 //! payload identical across transports so detached-process ownership has one
 //! implementation.
 
+use std::sync::LazyLock;
+
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-pub const SCRIPT: &str = include_str!("processes.py");
+/// Environment variable carrying the runtime `worker_shell_single_registration`
+/// kill switch to the launch wrappers.
+pub const SINGLE_REGISTRATION_ENV: &str = "BOSS_WORKER_SHELL_SINGLE_REGISTRATION";
+
+const SHELL_REGISTRATION_SNIPPETS: &str = include_str!("shell_registration.sh");
+const SHELL_REGISTRATION_MARKER: &str = "# PER-SHELL\n";
+
+fn shell_registration_templates() -> (&'static str, &'static str) {
+    let (single, per_shell) = SHELL_REGISTRATION_SNIPPETS
+        .split_once(SHELL_REGISTRATION_MARKER)
+        .expect("shell registration snippet must separate single and per-shell templates");
+    (single, per_shell)
+}
+
+/// Build the shell startup registration hook from the shared snippet, with
+/// `python_command` invoking the process registrar.
+pub fn shell_registration_hook(python_command: &str, single_registration: bool) -> String {
+    let (single, per_shell) = shell_registration_templates();
+    let template = if single_registration { single } else { per_shell };
+    template.replace("__REGISTER_COMMAND__", python_command)
+}
+
+pub static SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    let (single, per_shell) = shell_registration_templates();
+    let templates = format!(
+        "SHELL_REGISTRATION_TEMPLATES = {{True: {}, False: {}}}",
+        serde_json::to_string(single).expect("serializing shell registration snippet"),
+        serde_json::to_string(per_shell).expect("serializing shell registration snippet"),
+    );
+    include_str!("processes.py").replace("# SHELL_REGISTRATION_SNIPPET", &templates)
+});
 
 /// Materialize a versioned payload so tmux's command-size limit is respected.
 pub async fn install() -> Result<String> {
+    install_with_options(true).await
+}
+
+/// Like [`install`], carrying `worker_shell_single_registration` to the
+/// generated shell hooks.
+pub async fn install_with_options(single_registration: bool) -> Result<String> {
     let output = tokio::process::Command::new("python3")
-        .args(["-c", SCRIPT, "--install", SCRIPT])
+        .args(["-c", SCRIPT.as_str(), "--install", SCRIPT.as_str()])
+        .env(SINGLE_REGISTRATION_ENV, if single_registration { "1" } else { "0" })
         .output()
         .await?;
     ensure!(
@@ -32,7 +71,7 @@ pub async fn install() -> Result<String> {
 /// of platform shells from process queries. The record pins PID and birth time.
 pub async fn capture(key: &str, owner: &str) -> Result<()> {
     let output = tokio::process::Command::new("python3")
-        .args(["-c", SCRIPT, "--capture", key, owner])
+        .args(["-c", SCRIPT.as_str(), "--capture", key, owner])
         .output()
         .await?;
     ensure!(
@@ -47,7 +86,7 @@ pub async fn capture(key: &str, owner: &str) -> Result<()> {
 /// execution's identity (gone, or reused by a process without it).
 pub async fn shell_alive(key: &str, owner: &str, pid: u32) -> Result<bool> {
     let output = tokio::process::Command::new("python3")
-        .args(["-c", SCRIPT, "--alive", key, owner, &pid.to_string()])
+        .args(["-c", SCRIPT.as_str(), "--alive", key, owner, &pid.to_string()])
         .kill_on_drop(true)
         .output()
         .await?;
@@ -92,7 +131,7 @@ impl Cleanup {
 
 pub async fn cleanup(key: &str, owner: &str, workspace: &str) -> Result<Cleanup> {
     let output = tokio::process::Command::new("python3")
-        .args(["-c", SCRIPT, key, owner, workspace])
+        .args(["-c", SCRIPT.as_str(), key, owner, workspace])
         .kill_on_drop(true)
         .output()
         .await?;
@@ -294,6 +333,40 @@ class OwnershipTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
+    def test_nested_shell_registers_again_through_processes_when_single_registration_is_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake_bin = Path(directory) / "bin"
+            fake_bin.mkdir()
+            log = Path(directory) / "registrations.log"
+            fake_python = fake_bin / "python3"
+            fake_python.write_text("#!/bin/sh\nprintf 'registered\\n' >> \"$REGISTRATION_LOG\"\n")
+            fake_python.chmod(0o755)
+            script = Path(directory) / "processes.py"
+            script.write_text(SOURCE)
+            base = {key: value for key, value in os.environ.items() if key not in ("ZDOTDIR", "BASH_ENV")}
+            env = {
+                **base,
+                "BOSS_RUN_ID": "run",
+                "BOSS_PROCESS_ROOT": str(Path(directory) / "registry"),
+                "REGISTRATION_LOG": str(log),
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+            }
+            command = "/bin/bash -c 'bash -c true'"
+            on = subprocess.run(
+                [sys.executable, str(script), "--exec-file", command],
+                capture_output=True, text=True,
+                env={**env, "BOSS_WORKER_SHELL_SINGLE_REGISTRATION": "1"})
+            self.assertEqual(on.returncode, 0, on.stderr)
+            self.assertEqual(log.read_text().splitlines() if log.exists() else [], [],
+                             "single registration must suppress nested Python registration")
+            off = subprocess.run(
+                [sys.executable, str(script), "--exec-file", command],
+                capture_output=True, text=True,
+                env={**env, "BOSS_WORKER_SHELL_SINGLE_REGISTRATION": "0"})
+            self.assertEqual(off.returncode, 0, off.stderr)
+            self.assertGreaterEqual(len(log.read_text().splitlines()), 2,
+                                    "the disabled flag must restore per-shell Python registration")
+
     def test_reused_pid_without_the_identity_is_not_the_shell(self):
         owner = str(uuid.uuid4())
         idle = [sys.executable, "-c", "import time; time.sleep(60)"]
@@ -393,7 +466,7 @@ unittest.main(argv=["worker-processes"], verbosity=2)
     fn owning_host_process_tests() {
         let script = format!(
             "SOURCE = {}\n{}\n{}",
-            serde_json::to_string(super::SCRIPT).unwrap(),
+            serde_json::to_string(super::SCRIPT.as_str()).unwrap(),
             super::SCRIPT.replace("if __name__ == \"__main__\":", "if False:"),
             TESTS
         );

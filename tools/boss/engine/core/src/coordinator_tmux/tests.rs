@@ -190,6 +190,7 @@ fn spawn_ctx<'a>(
         direct_developer_mode: false,
         threads_enabled: true,
         structured_handoff_enabled: false,
+        worker_shell_single_registration: true,
     }
 }
 

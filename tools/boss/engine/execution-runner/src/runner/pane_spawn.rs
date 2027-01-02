@@ -1790,6 +1790,10 @@ impl PaneSpawnRunner {
                             crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
                             crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
                         ));
+                        env.push((
+                            boss_worker_processes::SINGLE_REGISTRATION_ENV.to_owned(),
+                            if single_registration { "1" } else { "0" }.to_owned(),
+                        ));
                         env
                     })
                     .maybe_title_summary(title_summary)

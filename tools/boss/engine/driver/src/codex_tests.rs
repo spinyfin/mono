@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "codex/chain_deadline_tests.rs"]
+mod chain_deadline_tests;
+
 #[test]
 fn progression_profile_is_read_only_with_the_engine_socket_and_github_hosts_only() {
     let config: toml::Value = toml::from_str(&render_progression_config(
@@ -1093,7 +1096,7 @@ fn full_interception(tmp: &Path) -> (PathBuf, ToolUseInterceptionConfig) {
 #[test]
 fn every_guard_is_armed_in_the_single_chain_manifest() {
     let tmp = TempDir::new().unwrap();
-    let (home, config) = full_interception(tmp.path());
+    let (home, mut config) = full_interception(tmp.path());
     let guards = materialize_guards(&home, &config).unwrap();
     assert_eq!(guards.len(), 1, "Codex must see exactly one guard process");
 
@@ -1113,22 +1116,36 @@ fn every_guard_is_armed_in_the_single_chain_manifest() {
 
     let entries = manifest["guards"].as_array().unwrap();
     assert!(!entries.is_empty(), "{entries:?}");
-    let entry_names: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
-    for expected in [
-        "path_guard",
-        "git_store_guard",
-        "boss_launch_guard",
-        "github_repo_admin_guard",
-        "codex_tool_surface_guard",
-        "pr_redirect_guard",
-        "checkleft_push_guard",
-        "revision_pr_guard",
-    ] {
-        assert!(
-            entry_names.iter().any(|name| name.contains(expected)),
-            "missing expected guard {expected} in {entry_names:?}"
-        );
-    }
+    let mut entry_names: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    entry_names.sort_unstable();
+
+    // Derive the expected guard set from production: the per-guard wrappers
+    // emitted for the same configuration with the chain flag off.
+    let per_guard_tmp = TempDir::new().unwrap();
+    let per_guard_home = per_guard_tmp.path().join("home");
+    fs::create_dir_all(&per_guard_home).unwrap();
+    let flags_path = per_guard_tmp.path().join("feature-flags.toml");
+    fs::write(
+        &flags_path,
+        format!(
+            "{} = false\n",
+            boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG
+        ),
+    )
+    .unwrap();
+    config.feature_flags_path = Some(flags_path);
+    let per_guard_guards = materialize_guards(&per_guard_home, &config).unwrap();
+    let mut expected_names: Vec<String> = per_guard_guards
+        .iter()
+        .map(|guard| guard.command_path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    expected_names.sort_unstable();
+    let expected_refs: Vec<&str> = expected_names.iter().map(String::as_str).collect();
+    assert_eq!(
+        entry_names, expected_refs,
+        "chain manifest must contain exactly the guards armed by the per-guard path"
+    );
+
     for entry in entries {
         let path = Path::new(entry["path"].as_str().unwrap());
         assert!(path.is_file(), "{entry}");
@@ -2313,6 +2330,7 @@ fn count_tool_call_processes(
     guards: &[MaterializedGuard],
     registry_dir: &Path,
     command_override: Option<&str>,
+    startup_probe: Option<&str>,
 ) -> (usize, String) {
     use std::io::Write as _;
 
@@ -2322,6 +2340,35 @@ fn count_tool_call_processes(
     let env_dir = boss_engine_worker_bin::environment::write_shell_environment(&worker_bin).unwrap();
     let log = root.join("processes.log");
     let _ = fs::remove_file(&log);
+
+    // Source the production shell environment from an audit startup file that
+    // logs absolute-path children launched by the shell itself (including from
+    // startup files), not just children visible through a PATH wrapper or the
+    // Python audit hook.
+    let audit_env = root.join("audit-bash-env");
+    let audit_script = r#"__boss_audit_debug() {
+  __boss_word=${BASH_COMMAND%% *}
+  case "$__boss_word" in
+    */*) ;;
+    *) return 0;;
+  esac
+  if [ "$(type -t "$__boss_word" 2>/dev/null)" = file ]; then
+    printf 'shell %s %s\n' "$$" "$__boss_word" >> "$BOSS_PROCESS_LOG"
+  fi
+}
+trap '__boss_audit_debug' DEBUG
+. @PRODUCTION@
+trap '__boss_audit_debug' DEBUG
+if [ -n "${BOSS_TEST_STARTUP_COMMAND:-}" ]; then eval "$BOSS_TEST_STARTUP_COMMAND"; fi
+"#;
+    fs::write(
+        &audit_env,
+        audit_script.replace(
+            "@PRODUCTION@",
+            &shell_quote(&env_dir.join("bash-env").display().to_string()),
+        ),
+    )
+    .unwrap();
 
     let real_python = String::from_utf8(
         std::process::Command::new("python3")
@@ -2344,6 +2391,10 @@ if _boss_log:
                 _f.write('child %s %d\n' % (event, _boss_os.getpid()))
     _boss_sys.addaudithook(_boss_audit)
 "#;
+    let script_runner = r#"import runpy as _boss_runpy, sys as _boss_sys
+_boss_sys.argv = _boss_sys.argv[1:]
+_boss_runpy.run_path(_boss_sys.argv[0], run_name='__main__')
+"#;
     write_executable(
         &fake_bin.join("python3"),
         &format!(
@@ -2353,15 +2404,16 @@ if _boss_log:
                shift 2\n\
                exec {real_python} -c {preamble}\"$_boss_code\" \"$@\"\n\
              fi\n\
-             exec {real_python} \"$@\"\n",
+             exec {real_python} -c {script_runner} \"$@\"\n",
             real_python = shell_quote(&real_python),
             preamble = shell_quote(audit_preamble),
+            script_runner = shell_quote(&format!("{audit_preamble}{script_runner}")),
         ),
     )
     .unwrap();
     write_executable(
         &fake_bin.join("sh"),
-        "#!/bin/sh\nprintf 'sh %s %s\\n' \"$$\" \"${1:-}\" >> \"$BOSS_PROCESS_LOG\"\nexec /bin/sh \"$@\"\n",
+        "#!/bin/sh\nprintf 'sh %s %s\\n' \"$$\" \"${1:-}\" >> \"$BOSS_PROCESS_LOG\"\nexec /bin/bash \"$@\"\n",
     )
     .unwrap();
     write_executable(
@@ -2380,15 +2432,20 @@ if _boss_log:
     let tool_cmd = command_override.unwrap_or("bash -c 'echo tool-output >/dev/null'");
     script.push_str(tool_cmd);
 
-    let mut child = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    command
         .args(["-c", &script])
         .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
-        .env("BASH_ENV", env_dir.join("bash-env"))
+        .env("BASH_ENV", &audit_env)
         .env("BOSS_RUN_ID", "run-budget")
         .env("BOSS_WORKER_PROCESS_REGISTERED", "1")
         .env("BOSS_PROCESS_ROOT", registry_dir)
         .env("BOSS_PROCESS_LOG", &log)
-        .env_remove("GIT_DIR")
+        .env_remove("GIT_DIR");
+    if let Some(probe) = startup_probe {
+        command.env("BOSS_TEST_STARTUP_COMMAND", probe);
+    }
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2402,7 +2459,12 @@ if _boss_log:
         .unwrap();
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "status {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
 
     let started = fs::read_to_string(&log).unwrap_or_default();
@@ -2422,7 +2484,7 @@ fn one_tool_call_starts_no_more_than_a_small_fixed_number_of_processes() {
     let (home, config) = full_interception(tmp.path());
     let guards = materialize_guards(&home, &config).unwrap();
 
-    let (total_processes, started) = count_tool_call_processes(tmp.path(), &guards, &registry, None);
+    let (total_processes, started) = count_tool_call_processes(tmp.path(), &guards, &registry, None, None);
     assert!(
         total_processes <= PROCESS_BUDGET,
         "one tool call started {total_processes} processes (budget {PROCESS_BUDGET}):\n{started}"
@@ -2445,12 +2507,41 @@ fn one_tool_call_starts_no_more_than_a_small_fixed_number_of_processes() {
         "noisy",
         &fs::read_to_string(&noisy_guard).unwrap(),
         ".*",
+        true,
     )
     .unwrap();
-    let (noisy_count, noisy_log) = count_tool_call_processes(tmp.path(), &[noisy_guard_mat], &registry, None);
+    let (noisy_count, noisy_log) = count_tool_call_processes(tmp.path(), &[noisy_guard_mat], &registry, None, None);
     assert!(
         noisy_count > PROCESS_BUDGET,
         "counter must detect extra native/absolute-path child launches (got {noisy_count}, budget {PROCESS_BUDGET}):\n{noisy_log}"
+    );
+
+    // Sensitivity check: an absolute-path child launched by the shell wrapper
+    // is counted too.
+    let (shell_noisy_count, shell_noisy_log) = count_tool_call_processes(
+        tmp.path(),
+        &guards,
+        &registry,
+        Some("sh -c '/bin/echo shell-child >/dev/null'"),
+        None,
+    );
+    assert!(
+        shell_noisy_count > total_processes,
+        "counter must detect an absolute-path child launched by a shell (got {shell_noisy_count}, baseline {total_processes}):\n{shell_noisy_log}"
+    );
+
+    // Sensitivity check: an absolute-path child launched by a shell startup
+    // file is counted too.
+    let (startup_noisy_count, startup_noisy_log) = count_tool_call_processes(
+        tmp.path(),
+        &guards,
+        &registry,
+        None,
+        Some("/bin/echo startup-child >/dev/null"),
+    );
+    assert!(
+        startup_noisy_count > total_processes,
+        "counter must detect an absolute-path child launched by shell startup files (got {startup_noisy_count}, baseline {total_processes}):\n{startup_noisy_log}"
     );
 }
 
@@ -2560,134 +2651,6 @@ fn chain_ignores_shadowing_modules_in_hook_cwd() {
         deny_decision, "block",
         "shadow json.py must not disarm guards: {deny_reason}"
     );
-}
-
-#[test]
-fn chain_deadline_blocks_multiple_hung_guards() {
-    use std::io::Write as _;
-
-    let tmp = TempDir::new().unwrap();
-    let guards_dir = tmp.path().join("guards");
-    fs::create_dir_all(&guards_dir).unwrap();
-    let trace_path = tmp.path().join("guard-trace.jsonl");
-    let hang = guards_dir.join("hang.py");
-    write_executable(&hang, "import time\ntime.sleep(30)\n").unwrap();
-    let chain = guard_runner::materialize_guard_chain(
-        &guards_dir,
-        &trace_path,
-        &[
-            guard_runner::ChainGuard {
-                name: "00_hang_a".to_owned(),
-                path: hang.clone(),
-                matcher: ".*",
-                extra_env: Vec::new(),
-            },
-            guard_runner::ChainGuard {
-                name: "01_hang_b".to_owned(),
-                path: hang,
-                matcher: ".*",
-                extra_env: Vec::new(),
-            },
-        ],
-        None,
-    )
-    .unwrap();
-
-    let start = std::time::Instant::now();
-    let mut child = std::process::Command::new("sh")
-        .arg(&chain.command_path)
-        .env("BOSS_GUARD_CHAIN_TIMEOUT_SECONDS", "1.0")
-        .env("BOSS_GUARD_TIMEOUT_SECONDS", "10.0")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"echo hi"}}"#)
-        .unwrap();
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "chain must stop at its overall deadline, took {elapsed:?}"
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    match decision::verdict(&stdout) {
-        decision::Verdict::Block(reason) => assert!(reason.contains("timed out"), "{reason}"),
-        other => panic!("expected block on chain deadline, got {other:?}"),
-    }
-}
-
-#[test]
-fn chain_deadline_preserves_first_refusal_before_hung_guard() {
-    use std::io::Write as _;
-
-    let tmp = TempDir::new().unwrap();
-    let guards_dir = tmp.path().join("guards");
-    fs::create_dir_all(&guards_dir).unwrap();
-    let trace_path = tmp.path().join("guard-trace.jsonl");
-    let refuse = guards_dir.join("refuse.py");
-    write_executable(
-        &refuse,
-        "import json, sys\nsys.stdin.read()\nprint(json.dumps({'decision':'block','reason':'first refusal wins'}))\n",
-    )
-    .unwrap();
-    let hang = guards_dir.join("hang.py");
-    write_executable(&hang, "import time\ntime.sleep(30)\n").unwrap();
-    let chain = guard_runner::materialize_guard_chain(
-        &guards_dir,
-        &trace_path,
-        &[
-            guard_runner::ChainGuard {
-                name: "00_refuse".to_owned(),
-                path: refuse,
-                matcher: ".*",
-                extra_env: Vec::new(),
-            },
-            guard_runner::ChainGuard {
-                name: "01_hang".to_owned(),
-                path: hang,
-                matcher: ".*",
-                extra_env: Vec::new(),
-            },
-        ],
-        None,
-    )
-    .unwrap();
-
-    let start = std::time::Instant::now();
-    let mut child = std::process::Command::new("sh")
-        .arg(&chain.command_path)
-        .env("BOSS_GUARD_CHAIN_TIMEOUT_SECONDS", "1.0")
-        .env("BOSS_GUARD_TIMEOUT_SECONDS", "10.0")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"echo hi"}}"#)
-        .unwrap();
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(5),
-        "chain must stop at its overall deadline, took {elapsed:?}"
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    match decision::verdict(&stdout) {
-        decision::Verdict::Block(reason) => assert_eq!(reason, "first refusal wins"),
-        other => panic!("expected first refusal block, got {other:?}"),
-    }
 }
 
 #[test]

@@ -646,6 +646,16 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
             self.store.observation_paths().as_ref().map(|(s, _)| s.as_path()),
             self.store.feature_flags_generation(),
         )?;
+        let single_registration = environment
+            .get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV)
+            .is_none_or(|path| {
+                boss_feature_flags::FeatureFlagsStore::new(PathBuf::from(path))
+                    .peek_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG)
+            });
+        environment.insert(
+            boss_worker_processes::SINGLE_REGISTRATION_ENV.to_owned(),
+            if single_registration { "1" } else { "0" }.to_owned(),
+        );
         environment.insert(TMUX_SPAWN_TOKEN_ENV.to_owned(), record.spawn_token.clone());
         environment.insert(SESSION_SCHEMA_ENV.to_owned(), SESSION_SCHEMA.to_owned());
         environment.insert(RUN_ID_ENV.to_owned(), record.execution_id.clone());

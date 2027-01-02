@@ -442,6 +442,10 @@ impl ServerState {
                 self.feature_flags
                     .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
             )
+            .worker_shell_single_registration(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG),
+            )
             .build()
     }
 
@@ -982,6 +986,10 @@ impl ServerState {
             .codex_inline_handoff_write(
                 self.feature_flags
                     .is_enabled(boss_feature_flags::CODEX_COORDINATOR_INLINE_HANDOFF_WRITE_FLAG),
+            )
+            .codex_single_process_guard_chain(
+                self.feature_flags
+                    .is_enabled(boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG),
             )
             .codex_routine_access(
                 self.feature_flags

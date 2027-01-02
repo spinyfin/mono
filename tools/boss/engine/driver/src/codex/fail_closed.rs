@@ -28,12 +28,17 @@ pub fn materialize_fail_closed_guard(
     name: &'static str,
     script: &str,
     matcher: &'static str,
+    use_chain: bool,
 ) -> anyhow::Result<MaterializedGuard> {
     let guards_dir = codex_home.join("guards");
     fs::create_dir_all(&guards_dir).with_context(|| format!("creating {}", guards_dir.display()))?;
     let guard_name = format!("00_{name}");
     let guard_path = guards_dir.join(format!("{guard_name}.py"));
     write_executable(&guard_path, script)?;
+    if !use_chain {
+        let ctx = prepare_fail_closed_home(codex_home)?;
+        return wrap_existing_guard(&ctx, &guard_name, &guard_path, matcher, &[], None);
+    }
     let trace_path = guard_trace_path(codex_home);
     let mut guard = guard_runner::materialize_guard_chain(
         &guards_dir,

@@ -19,6 +19,7 @@ RUNNER_DEPS = [
     "//tools/boss/engine/pane-summary",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/worker-bin",
+    "//tools/boss/worker-processes",
     "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/gh_telemetry",

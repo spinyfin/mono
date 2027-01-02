@@ -46,7 +46,12 @@ impl StubRunner {
     /// TERM/KILL for a child created by this fixture.
     pub fn own_process(&self, pid: i64, token: &str) {
         let output = std::process::Command::new("python3")
-            .args(["-c", boss_worker_processes::SCRIPT, "--register", &pid.to_string()])
+            .args([
+                "-c",
+                boss_worker_processes::SCRIPT.as_str(),
+                "--register",
+                &pid.to_string(),
+            ])
             .env("BOSS_SPAWN_TOKEN", token)
             .output()
             .unwrap();

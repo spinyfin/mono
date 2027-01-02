@@ -16,6 +16,7 @@ boss-engine-utils = { path = "../utils" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-spoke = { path = "../../protocol-spoke" }
 boss-tmux = { path = "../../tmux" }
+boss-worker-processes = { path = "../../worker-processes" }
 libc = { workspace = true }
 git-utils = { path = "../../../../lib/rust/git_utils" }
 workspace-procs = { path = "../../../../lib/rust/workspace_procs" }

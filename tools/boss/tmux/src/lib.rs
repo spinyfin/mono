@@ -534,7 +534,12 @@ impl Tmux {
             args.extend(["-e".into(), format!("{name}={value}").into()]);
         }
         let command = if self.runner.manages_host_processes() {
-            let script = quote_for_shell(&boss_worker_processes::install().await?);
+            let single_registration = session
+                .environment
+                .get(boss_worker_processes::SINGLE_REGISTRATION_ENV)
+                .map(|value| value != "0")
+                .unwrap_or(true);
+            let script = quote_for_shell(&boss_worker_processes::install_with_options(single_registration).await?);
             let prefix = if exec_host_wrapper { "exec " } else { "" };
             format!(
                 "{prefix}python3 {script} --exec-file {}",
