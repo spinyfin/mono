@@ -12,11 +12,14 @@ use boss_protocol::{
 };
 
 #[test]
-fn infrastructure_blocker_can_end_a_run_without_confirming_rejected_findings() {
+fn infrastructure_blocker_can_end_a_run_when_general_blocked_exemption_is_off() {
     let review = medium_findings(1);
     let (db, task, execution, _) = fixture_for_review("infra-blocked", &review);
     dispose(&db, &task, &execution, "f_1", FindingDisposition::AlreadyHandled).unwrap();
     assert!(!triggered(&db, &task).is_empty());
+    // Exercise failed-command evidence independently of the general blocked exemption.
+    db.set_metadata(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, "false")
+        .unwrap();
     assert!(run_done(&db, &task, &execution, RunDoneOutcome::Blocked, None).is_err());
     let payload = serde_json::json!({
         "outcome": "blocked", "summary": "Could not rebase to verify the review",

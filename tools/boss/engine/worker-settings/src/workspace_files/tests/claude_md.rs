@@ -895,8 +895,9 @@ fn implementation_worker_rules_forbid_deliberate_host_overload() {
 }
 
 #[test]
-fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() {
-    let input = sample_input();
+fn claude_md_steers_blocked_revision_to_terminal_evidence_declaration() {
+    let mut input = sample_input();
+    input.execution_kind = "revision_implementation".into();
     let rendered = claude_md_for(&input);
     assert!(
         rendered.contains("propose done --outcome blocked --summary \"<blocker>\"")

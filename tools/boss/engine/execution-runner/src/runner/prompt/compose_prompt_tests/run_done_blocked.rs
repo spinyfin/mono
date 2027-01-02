@@ -98,7 +98,7 @@ fn conflict_revision_gate_points_at_propose_done_when_run_done_seam_is_on() {
             .build(),
     );
     assert!(
-        prompt.contains("propose done --outcome blocked --summary \"<blocker>\"")
+        prompt.contains("propose done --outcome blocked --summary \"...\"")
             && prompt.contains("--blocked-command-evidence-file"),
         "run_done seam on: conflict-resolution gate must end a failed build via propose done:\n{prompt}",
     );
@@ -124,7 +124,7 @@ fn revision_directive_steers_blocked_progress_to_propose_done_when_run_done_seam
             .build(),
     );
     assert!(
-        prompt.contains("\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"")
+        prompt.contains("\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker and evidence>\"")
             && prompt.contains("--blocked-command-evidence-file"),
         "revision prompt, both seams on: must steer a run-ending block to propose done:\n{prompt}",
     );
