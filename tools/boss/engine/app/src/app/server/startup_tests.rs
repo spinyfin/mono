@@ -742,7 +742,7 @@ mod callback_registration_tests {
             handles.extend(state.execution_coordinator.spawn_dispatch_ready_subscriber());
             handles
         });
-        registry.scope(state.start_tmux_health_monitor()).await;
+        registry.clone().scope(state.start_tmux_health_monitor()).await;
         let driver = FixtureDriver::new(registry.clone(), Arc::new(StatementCoverage::new()));
         for registration in registry.registrations() {
             assert!(driver.invoke(registration.id()).await.unwrap().outcome.error.is_none());
@@ -867,7 +867,8 @@ mod callback_registration_tests {
             assert_eq!(completion.registration_id, *registration.id());
             assert!(
                 coverage.statement_count(registration.id()) > 0,
-                "the real production callback must execute its work-db query",
+                "the real production callback must execute its work-db query: {:?}",
+                registration.metadata(),
             );
         }
 

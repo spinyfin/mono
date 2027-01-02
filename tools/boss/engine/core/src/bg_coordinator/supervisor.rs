@@ -598,6 +598,7 @@ mod retry_tests {
         use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
         let (dir, db) = crate::test_support::open_db_arc();
         let observer = Arc::new(HealthObserver::default());
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
         let host = Host::builder()
             .db(db)
             .tmux(
@@ -611,6 +612,7 @@ mod retry_tests {
             .paths(crate::bg_coordinator::environment::Paths::under(dir.path()))
             .engine_socket(dir.path().join("engine.sock"))
             .observer(observer.clone())
+            .feature_flags(flags.clone())
             .chat(
                 ChatLaunchContext::builder()
                     .preflight_override(Arc::new(UnavailablePreflight))
@@ -622,7 +624,7 @@ mod retry_tests {
             spawn_bg_coordinator_supervisor(
                 Supervisor::builder()
                     .host(host)
-                    .feature_flags(Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml"))))
+                    .feature_flags(flags)
                     .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
                     .design_docs(Arc::new(boss_engine_design_docs::DesignDocsService::new(
                         dir.path().join("docs"),

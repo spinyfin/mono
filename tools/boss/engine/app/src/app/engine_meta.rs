@@ -1473,7 +1473,7 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
             async move {
                 let mut previous = previous.lock().await;
                 let registry = server_state.metrics.as_ref();
-                boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.record_tick(registry, &mut *previous);
+                boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.record_tick(registry, &mut previous);
                 let pass = boss_engine_runtime::sweep_metrics::DRIVER_QUOTA_SAMPLE.begin();
                 let now = boss_engine_utils::epoch_time::now_epoch_secs();
                 let cutoff = now.saturating_sub(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS.saturating_mul(86_400));

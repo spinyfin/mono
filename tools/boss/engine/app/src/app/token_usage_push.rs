@@ -33,7 +33,7 @@ impl ServerState {
                         return false;
                     };
                     let mut pass_state = pass_state.lock().await;
-                    state.publish_token_usage_change(&mut *pass_state).await;
+                    state.publish_token_usage_change(&mut pass_state).await;
                     true
                 }
             },

@@ -84,7 +84,7 @@ pub fn spawn_merge_flow_subscriber(services: MergeFlowSubscriberServices) -> tok
             },
         ),
         Some(Event::MergeIntentReadyToSettle {
-            work_item_id: "fixture-merge-item".into(),
+            work_item_id: "task_fixture_merge_item".into(),
             pr_url: "https://github.com/example/repo/pull/1".into(),
             head_sha: None,
         }),

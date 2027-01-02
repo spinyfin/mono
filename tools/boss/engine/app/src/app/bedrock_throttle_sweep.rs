@@ -189,7 +189,7 @@ impl ServerState {
                         return false;
                     };
                     let mut pass_state = pass_state.lock().await;
-                    state.sweep_bedrock_throttle(&mut *pass_state).await;
+                    state.sweep_bedrock_throttle(&mut pass_state).await;
                     true
                 }
             },

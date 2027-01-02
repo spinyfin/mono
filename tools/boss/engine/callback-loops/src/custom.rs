@@ -87,7 +87,10 @@ where
                 || request.payload::<E>().cloned().unwrap_or(fixture_event),
                 |input| input.event.clone(),
             );
-            let output = handler(event).await;
+            // Keep large consumer futures out of the registration adapter's
+            // own future. Moving nested copies through the erased callback
+            // can otherwise overflow a runtime worker's stack.
+            let output = Box::pin(handler(event)).await;
             if let Some(input) = input {
                 *input.output.lock().expect("callback output poisoned") = Some(output);
             }

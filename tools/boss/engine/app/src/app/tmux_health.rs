@@ -44,8 +44,10 @@ impl ServerState {
                     loop {
                         let observation = tokio::select! {
                             observation = changes.recv() => {
-                                if let Ok(tmux) = &observation {
-                                    if tmux.socket_path().is_some_and(|path| path != socket_path) { continue; }
+                                if let Ok(tmux) = &observation
+                                    && tmux.socket_path().is_some_and(|path| path != socket_path)
+                                {
+                                    continue;
                                 }
                                 observation.ok()
                             }
