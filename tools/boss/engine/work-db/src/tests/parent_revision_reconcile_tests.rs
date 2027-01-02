@@ -294,11 +294,6 @@ fn dismissing_parent_question_while_revision_runs_moves_parent_to_in_review_not_
         .mark_ci_remediation_failed(&fx.attempt_id, "first attempt failed")
         .unwrap();
 
-    // Disable the flag transiently while starting the revision so we construct the
-    // exact pre-dismissal state (parent still `blocked` with open question while
-    // revision execution is `running`), then re-enable the flag and dismiss.
-    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
-    let question_id = park_parent_with_ci_fix_owner_question(&fx);
     let restarted = fx
         .db
         .request_execution(
@@ -312,9 +307,9 @@ fn dismissing_parent_question_while_revision_runs_moves_parent_to_in_review_not_
     fx.db
         .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
         .unwrap();
+    // Recreate the historical parent question after the revision has started.
+    let question_id = park_parent_with_ci_fix_owner_question(&fx);
     assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
-
-    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
     fx.db
         .dismiss_operator_question_from(
             &fx.parent_id,
@@ -404,37 +399,8 @@ fn empty_worker_failure_detail_still_closes_execution_and_run_with_finished_at_a
 }
 
 #[test]
-fn kill_switch_and_protected_parent_holds_preserve_blocked_parent() {
-    // 1. Kill switch disabled preserves legacy blocked status on parent.
-    let (fx, first_execution_id) = setup_running_ci_fix_revision("kill-switch-off");
-    fx.db.record_worker_failure(&first_execution_id, "failed").unwrap();
-    fx.db.mark_ci_remediation_failed(&fx.attempt_id, "failed").unwrap();
-    fx.db
-        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
-        .unwrap();
-    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
-
-    let restarted = fx
-        .db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .work_item_id(&fx.revision_id)
-                .explicit_start(true)
-                .audit_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
-                .build(),
-        )
-        .unwrap();
-    fx.db
-        .start_execution_run(&restarted.id, "worker-2", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
-        .unwrap();
-    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
-
-    // Turning the kill switch back on and reconciling restores `in_review`.
-    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
-    fx.db.reconcile_product_executions(&fx.product_id).unwrap();
-    assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::InReview);
-
-    // 2. Protected holds (`deletion_signoff`) are never clobbered.
+fn protected_parent_holds_preserve_blocked_parent() {
+    // Protected holds (`deletion_signoff`) are never clobbered.
     let (fx_hold, hold_first_exec) = setup_running_ci_fix_revision("protected-holds");
     fx_hold.db.record_worker_failure(&hold_first_exec, "failed").unwrap();
     fx_hold
@@ -642,8 +608,6 @@ fn start_execution_run_publishes_parent_board_change_when_it_reconciles_blocked_
         .unwrap()
         .expect("parent marked blocked: ci_failure_exhausted");
 
-    // Keep the parent blocked through dispatch so run start is the reconcile.
-    fx.db.set_reconcile_parent_on_active_revision(false).unwrap();
     let restarted = fx
         .db
         .request_execution(
@@ -654,8 +618,11 @@ fn start_execution_run_publishes_parent_board_change_when_it_reconciles_blocked_
                 .build(),
         )
         .unwrap();
+    fx.db
+        .mark_chore_blocked_ci_failure_exhausted(&fx.parent_id, PR_URL)
+        .unwrap()
+        .expect("parent blocked after dispatch");
     assert_eq!(task_row(&fx.db, &fx.parent_id).status, TaskStatus::Blocked);
-    fx.db.set_reconcile_parent_on_active_revision(true).unwrap();
 
     let mut sub = fx
         .db

@@ -412,12 +412,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
-            if name == boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG
-                && let Err(err) = server_state.work_db.set_review_guide_doc_only_files(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
                 && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
             {
@@ -490,12 +484,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
-                && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_work_db::flags::RUNBOOK_SURFACE.name
                 && let Err(err) = server_state.work_db.set_runbook_surface(enabled)
             {
@@ -504,12 +492,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == crate::flags::HUMAN_TASK_PLACEMENT.name
                 && let Err(err) = server_state.work_db.set_human_task_placement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG
-                && let Err(err) = server_state.work_db.set_forwarded_question_rewrites(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -540,18 +522,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_closed_item_card_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_card_effect_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
             {
@@ -566,12 +536,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::MERGE_RUNNING_REPAIR_CARDS_FLAG
                 && let Err(err) = server_state.work_db.set_merge_running_repair_cards(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG
-                && let Err(err) = server_state.work_db.set_reconcile_parent_on_active_revision(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -823,12 +787,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                     "was_overridden": was_overridden,
                 }),
             );
-            if name == boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG
-                && let Err(err) = server_state.work_db.set_review_guide_doc_only_files(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
                 && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
             {
@@ -902,12 +860,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
-                && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_work_db::flags::RUNBOOK_SURFACE.name
                 && let Err(err) = server_state.work_db.set_runbook_surface(enabled)
             {
@@ -916,12 +868,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == crate::flags::HUMAN_TASK_PLACEMENT.name
                 && let Err(err) = server_state.work_db.set_human_task_placement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG
-                && let Err(err) = server_state.work_db.set_forwarded_question_rewrites(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -952,18 +898,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_closed_item_card_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_card_effect_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
             {
@@ -978,12 +912,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::MERGE_RUNNING_REPAIR_CARDS_FLAG
                 && let Err(err) = server_state.work_db.set_merge_running_repair_cards(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG
-                && let Err(err) = server_state.work_db.set_reconcile_parent_on_active_revision(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1152,7 +1080,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
         || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
-        || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
         || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
     {
         server_state.work_db.set_metadata(name, &enabled.to_string())?;

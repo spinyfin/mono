@@ -593,9 +593,8 @@ fn enqueue_resolves_product_repository_and_task_override() {
 /// requested through a revision of that root (as the merge poller does).
 /// Returns whether a capture row exists and how many live generation
 /// attempts were enqueued for its series.
-async fn auto_run(kind: &str, via_revision: bool, markdown: bool, files_rule: bool) -> (bool, usize) {
+async fn auto_run(kind: &str, via_revision: bool, markdown: bool) -> (bool, usize) {
     let (_dir, db) = open_db();
-    db.set_review_guide_doc_only_files(files_rule).unwrap();
     let db = Arc::new(db);
     let product = create_product(&db);
     let root = create_active_chore(&db, &product, "kind gate");
@@ -655,18 +654,11 @@ async fn auto_run(kind: &str, via_revision: bool, markdown: bool, files_rule: bo
     // capture under the revision id (or at least run the collector), which a
     // lookup by chain root alone cannot see.
     let under_requested = db.get_latest_pr_review_guide_source_capture(&requested).unwrap();
-    let Some(capture) = db.get_latest_pr_review_guide_source_capture(&root).unwrap() else {
-        assert!(
-            under_requested.is_none(),
-            "capture must not be stored under the requested id"
-        );
-        assert_eq!(
-            collections.load(Ordering::SeqCst),
-            0,
-            "skipped roots must not spawn source collection"
-        );
-        return (false, 0);
-    };
+    let capture = db
+        .get_latest_pr_review_guide_source_capture(&root)
+        .unwrap()
+        .expect("every root kind collects source files");
+    assert_eq!(collections.load(Ordering::SeqCst), 1);
     let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
     assert!(live.is_empty(), "capture alone does not start a guide");
     if via_revision {
@@ -676,11 +668,7 @@ async fn auto_run(kind: &str, via_revision: bool, markdown: bool, files_rule: bo
             .unwrap();
         assert!(under_requested.is_none(), "revisions do not own a separate series");
     }
-    let skipped = if files_rule {
-        markdown
-    } else {
-        matches!(kind, "design" | "investigation")
-    };
+    let skipped = markdown;
     let item = db.get_work_item(&root).unwrap();
     let task = match item {
         boss_protocol::WorkItem::Task(t) | boss_protocol::WorkItem::Chore(t) => t,
@@ -707,44 +695,37 @@ async fn auto_run(kind: &str, via_revision: bool, markdown: bool, files_rule: bo
 
 #[tokio::test]
 async fn design_markdown_pr_is_captured_but_not_generated() {
-    assert_eq!(auto_run("design", false, true, true).await, (true, 0));
+    assert_eq!(auto_run("design", false, true).await, (true, 0));
 }
 
 #[tokio::test]
 async fn revision_of_design_markdown_pr_is_captured_under_root_but_not_generated() {
-    assert_eq!(auto_run("design", true, true, true).await, (true, 0));
+    assert_eq!(auto_run("design", true, true).await, (true, 0));
 }
 
 #[tokio::test]
 async fn investigation_code_pr_is_auto_captured_and_generated() {
-    assert_eq!(auto_run("investigation", false, false, true).await, (true, 1));
+    assert_eq!(auto_run("investigation", false, false).await, (true, 1));
 }
 
 #[tokio::test]
 async fn revision_of_investigation_code_pr_is_auto_captured_and_generated() {
-    assert_eq!(auto_run("investigation", true, false, true).await, (true, 1));
+    assert_eq!(auto_run("investigation", true, false).await, (true, 1));
 }
 
 #[tokio::test]
 async fn chore_pr_is_still_auto_captured_and_generated() {
-    assert_eq!(auto_run("chore", false, false, true).await, (true, 1));
+    assert_eq!(auto_run("chore", false, false).await, (true, 1));
 }
 
 #[tokio::test]
 async fn project_task_pr_is_still_auto_captured_and_generated() {
-    assert_eq!(auto_run("project_task", false, false, true).await, (true, 1));
+    assert_eq!(auto_run("project_task", false, false).await, (true, 1));
 }
 
 #[tokio::test]
 async fn chore_markdown_pr_is_captured_but_not_generated() {
-    assert_eq!(auto_run("chore", false, true, true).await, (true, 0));
-}
-
-#[tokio::test]
-async fn disabling_files_rule_restores_kind_based_capture_and_generation() {
-    assert_eq!(auto_run("investigation", false, false, false).await, (false, 0));
-    assert_eq!(auto_run("design", true, true, false).await, (false, 0));
-    assert_eq!(auto_run("chore", false, true, false).await, (true, 1));
+    assert_eq!(auto_run("chore", false, true).await, (true, 0));
 }
 
 #[tokio::test]

@@ -221,8 +221,6 @@ struct LiveExecution {
 #[builder(on(String, into))]
 struct Inputs {
     #[builder(default)]
-    owner_question_priority: bool,
-    #[builder(default)]
     cycle_decisions: HashSet<String>,
     #[builder(default)]
     uncreated_comment_revisions: HashMap<String, i64>,
@@ -233,7 +231,7 @@ struct Inputs {
     #[builder(default)]
     questions: HashMap<String, Vec<(String, String, nav::AttentionState, i64)>>,
     /// Family members whose chain has a queued or dispatched revision writer.
-    /// Used for attention groups and the owner-question rollback.
+    /// Used to suppress generic attention groups while a writer is pending.
     #[builder(default)]
     pending_writers: HashSet<String>,
     /// Merge evidence rows by root task: `(canonical pr url, observed_at)`.
@@ -252,7 +250,6 @@ fn read_inputs(
     chores: &[Task],
 ) -> Result<Inputs> {
     let mut inputs = Inputs::builder()
-        .owner_question_priority(crate::owner_question_placement::enabled(conn)?)
         .human_tasks(crate::status_reason::actionable_human_tasks(conn, tasks, chores)?)
         .build();
     let open_members = id_array(
@@ -442,17 +439,12 @@ fn project(
             continue;
         }
         let input = family_input(family, runtimes, &inputs);
-        let owner_question = inputs
-            .owner_question_priority
-            .then(|| {
-                std::iter::once(family.root)
-                    .chain(family.revisions.iter().copied())
-                    .filter(|task| task.status != TaskStatus::Archived)
-                    .filter_map(|task| task.operator_question.as_ref())
-                    .min_by_key(|question| (epoch(&question.asked_at), &question.id))
-                    .map(|question| question.id.as_str())
-            })
-            .flatten();
+        let owner_question = std::iter::once(family.root)
+            .chain(family.revisions.iter().copied())
+            .filter(|task| task.status != TaskStatus::Archived)
+            .filter_map(|task| task.operator_question.as_ref())
+            .min_by_key(|question| (epoch(&question.asked_at), &question.id))
+            .map(|question| question.id.as_str());
         let Some(projection) = nav::classify_with_owner_question(&input, owner_question) else {
             continue;
         };
@@ -695,11 +687,9 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
     }
     let mut attentions = Vec::new();
     // Open owner decisions survive pending writers. Generic attention groups
-    // retain writer precedence, as do owner questions under the rollback.
+    // retain writer precedence.
     let writer_pending = inputs.pending_writers.contains(&task.id);
-    if (inputs.owner_question_priority || !writer_pending)
-        && let Some(question) = task.operator_question.as_ref()
-    {
+    if let Some(question) = task.operator_question.as_ref() {
         attentions.push(nav::Attention {
             id: question.id.clone(),
             kind: nav::HumanAction::Question,

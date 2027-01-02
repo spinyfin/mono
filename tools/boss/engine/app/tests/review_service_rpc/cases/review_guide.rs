@@ -469,10 +469,7 @@ async fn manual_generation_refuses_a_revision_of_a_markdown_design_root() {
     assert_eq!(reason, boss_protocol::ReviewGuideIneligibleReason::DocOnly);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     let capture = db.get_latest_pr_review_guide_source_capture(&f.root).unwrap().unwrap();
-    assert!(
-        db.review_guide_comparison_is_doc_only(&f.root, &capture.comparison_id)
-            .unwrap()
-    );
+    assert!(db.review_guide_comparison_is_doc_only(&capture.comparison_id).unwrap());
     assert!(
         db.live_pr_review_guide_attempts_for_series(&capture.series_id)
             .unwrap()

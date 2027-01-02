@@ -137,14 +137,11 @@ impl WorkDb {
     }
 
     /// Whether the current PR comparison is documentation-only under the
-    /// runtime rule. A revision resolves to the PR's chain root.
+    /// captured file list. A revision resolves to the PR's chain root.
     pub fn review_guide_root_is_doc_only(&self, root_task_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         let root = chain_root(&conn, root_task_id)?;
         let task = query_task(&conn, &root).require("task", &root)?;
-        if !doc_only::files_rule_enabled(&conn)? {
-            return Ok(doc_only::is_doc_only(&task.kind, false, None));
-        }
         let comparison: Option<String> = conn
             .query_row(
                 "SELECT selected_comparison_id FROM pr_review_guide_source_series
@@ -156,7 +153,7 @@ impl WorkDb {
             .flatten();
         drop(conn);
         match comparison {
-            Some(comparison) => self.review_guide_comparison_is_doc_only(&root, &comparison),
+            Some(comparison) => self.review_guide_comparison_is_doc_only(&comparison),
             None => Ok(false),
         }
     }

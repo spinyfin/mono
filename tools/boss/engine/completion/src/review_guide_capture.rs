@@ -364,23 +364,6 @@ pub fn reconcile_review_guide_source_with_collector(
             return None;
         }
     };
-    match work_db.review_guide_skip_source_capture(&root_task_id) {
-        Ok(true) => {
-            tracing::info!(
-                root_task_id,
-                pr_url,
-                "review guide not auto-generated: doc-only (design/investigation) task",
-            );
-            return None;
-        }
-        Ok(false) => {}
-        Err(error) => tracing::warn!(
-            root_task_id,
-            pr_url,
-            ?error,
-            "review-guide source capture: could not read root task kind; proceeding",
-        ),
-    }
     let observation_sequence = match observation_sequence {
         Some(sequence) => sequence,
         None => match work_db.allocate_pr_review_guide_source_observation_sequence() {
@@ -717,7 +700,7 @@ pub fn enqueue_review_guide_when_ready(
                 return false;
             }
         };
-    match work_db.review_guide_comparison_is_doc_only(root_task_id, &comparison_id) {
+    match work_db.review_guide_comparison_is_doc_only(&comparison_id) {
         Ok(false) => {}
         Ok(true) => return false,
         Err(error) => {

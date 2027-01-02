@@ -268,9 +268,6 @@ pub fn compose_turn_prompt(
     let scope_deferral = operator_question
         .as_ref()
         .and_then(|q| scope_deferral_metadata(&q.answer_type));
-    let is_per_item_scope_card = operator_question
-        .as_ref()
-        .is_some_and(|q| boss_work_db::is_per_item_scope_decision(&q.answer_type));
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -404,7 +401,6 @@ pub fn compose_turn_prompt(
         != Some("false");
     let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let resume_question_repair_enabled = db.bg_coordinator_resume_question_repair_enabled().unwrap_or(true);
-    let forwarded_question_rewrites = db.forwarded_question_rewrites_enabled().unwrap_or(true);
     let detailed_plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance_with_flags(
         db.project_plan_merge_approval_enabled().unwrap_or(true),
         db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
@@ -504,9 +500,6 @@ pub fn compose_turn_prompt(
              --outcome answer without --answer merely because another question is open.",
         );
     }
-    if is_per_item_scope_card && !forwarded_question_rewrites {
-        instruction.push_str(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE);
-    }
     if !resume_question_repair_enabled && !is_dedicated_triage {
         instruction.push_str(
             "\nOVERRIDE OF SYSTEM_PROMPT RESUME-QUESTION-REPAIR GUIDANCE: `bg_coordinator_resume_question_repair` is currently OFF. \
@@ -531,12 +524,6 @@ pub fn compose_turn_prompt(
 fn fence_escape_serialized_json(json: String) -> String {
     json.replace('<', "&lt;")
 }
-
-/// Flag-off wording for per-item scope cards: the owner sees the engine's card unchanged.
-const PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE: &str = "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: \
-     `forwarded_question_rewrites` is currently OFF. For this per-item scope decision, --outcome forward publishes \
-     the card exactly as the engine built it; your --question and explanation do not replace it. \
-     --outcome rerun and --outcome park do not apply to this card.";
 
 /// Tracking status for the event metadata: one status for a single-choice
 /// scope card, or one per finding id for a per-finding card.
@@ -1013,7 +1000,7 @@ mod followup_prompt_tests {
     }
 
     #[test]
-    fn declared_incomplete_forward_guidance_follows_both_kill_switches() {
+    fn declared_incomplete_forward_guidance_follows_card_decision_switch() {
         let (_dir, db) = open_db();
         let product = create_product(&db);
         let root = create_active_chore(&db, &product, "Incomplete chore");
@@ -1030,11 +1017,10 @@ mod followup_prompt_tests {
             .state(boss_protocol::GatekeeperEventState::Evaluating)
             .created_at("0")
             .build();
-        for (card_decision, rewrites) in [(true, true), (true, false), (false, true), (false, false)] {
+        for card_decision in [true, false] {
             db.set_forwarded_card_decision(card_decision).unwrap();
-            db.set_forwarded_question_rewrites(rewrites).unwrap();
             let before_fence = prompt_before_fence(&db, &event);
-            let flags = format!("card_decision={card_decision} rewrites={rewrites}: {before_fence}");
+            let flags = format!("card_decision={card_decision}: {before_fence}");
             for rewrite_guidance in [
                 "send your --question and --explanation-file to the owner as the card headline and body",
                 "The worker's raw report is shown collapsed",
@@ -1105,7 +1091,7 @@ mod followup_prompt_tests {
     }
 
     #[test]
-    fn per_item_scope_forward_guidance_is_flag_aware() {
+    fn scope_forward_guidance_keeps_rewrites_for_both_card_shapes() {
         let (_dir, db) = open_db();
         let per_item = seed_turn_for_question(
             &db,
@@ -1141,39 +1127,24 @@ mod followup_prompt_tests {
             },
         );
 
-        let on_before_fence = prompt_before_fence(&db, &per_item);
+        let per_item_prompt = prompt_before_fence(&db, &per_item);
         assert!(
-            !on_before_fence.contains("exactly as the engine built it"),
-            "flag-on per-item prompt must not override rewrite guidance: {on_before_fence}"
+            !per_item_prompt.contains("exactly as the engine built it"),
+            "per-item prompt must not override rewrite guidance: {per_item_prompt}"
         );
         assert!(
-            !on_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
-            "{on_before_fence}"
-        );
-
-        db.set_forwarded_question_rewrites(false).unwrap();
-        let off_before_fence = prompt_before_fence(&db, &per_item);
-        assert!(
-            off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
-            "{off_before_fence}"
-        );
-        assert!(
-            off_before_fence.contains("`forwarded_question_rewrites` is currently OFF"),
-            "{off_before_fence}"
-        );
-        assert!(
-            off_before_fence.contains("exactly as the engine built it"),
-            "{off_before_fence}"
+            !per_item_prompt.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
+            "{per_item_prompt}"
         );
 
-        let single_off_before_fence = prompt_before_fence(&db, &single_choice);
+        let single_choice_prompt = prompt_before_fence(&db, &single_choice);
         assert!(
-            !single_off_before_fence.contains("exactly as the engine built it"),
-            "flag-off override must not apply to a single-choice scope card: {single_off_before_fence}"
+            !single_choice_prompt.contains("exactly as the engine built it"),
+            "rewrite guidance applies to a single-choice scope card: {single_choice_prompt}"
         );
         assert!(
-            !single_off_before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
-            "{single_off_before_fence}"
+            !single_choice_prompt.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE"),
+            "{single_choice_prompt}"
         );
     }
 }

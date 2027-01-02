@@ -387,6 +387,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: explicit_start_requester::migrate,
         },
         Migration {
+            id: schema_forwarded_question_projection::MIGRATION_ID.into(),
+            apply: schema_forwarded_question_projection::migrate,
+        },
+        Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
             apply: host_timing::migrate_bracket_end_idx,
         },

@@ -23,37 +23,19 @@
 //! [`crate::WorkDb::backfill_released_revision_comments`].
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::WorkDb;
 use crate::comments::{self, CommentReconcileOutcome};
 
-/// `metadata` key mirroring the `resolve_comments_on_review_release` engine
-/// flag. Absent, or anything other than `"false"`, means on.
-pub(crate) const RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY: &str = "resolve_comments_on_review_release";
-
 /// `metadata` key recording that the startup backfill has run.
 const BACKFILL_DONE_KEY: &str = "released_revision_comments_backfilled";
-
-fn enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref().map(str::trim) != Some("false"))
-}
 
 /// Resolve the comments `task_id` claimed, after a hold-release write has
 /// just moved it to `in_review`. A no-op unless `task_id` is a live
 /// `in_review` revision whose latest implementation run completed. Returns
 /// the number of comments resolved.
 pub(crate) fn resolve_after_review_release_in_tx(conn: &Connection, task_id: &str, now: &str) -> Result<usize> {
-    if !enabled(conn)? {
-        return Ok(0);
-    }
     let landed: bool = conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM tasks t
@@ -85,8 +67,7 @@ impl WorkDb {
     /// revisions keep their comments.
     ///
     /// Runs once per database: a `metadata` marker is written in the same
-    /// transaction. While the kill switch is off nothing is changed and no
-    /// marker is written. Returns the number of comments resolved.
+    /// transaction. Returns the number of comments resolved.
     pub fn backfill_released_revision_comments(&self) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -95,7 +76,7 @@ impl WorkDb {
             [BACKFILL_DONE_KEY],
             |row| row.get(0),
         )?;
-        if done || !enabled(&tx)? {
+        if done {
             return Ok(0);
         }
         let task_ids = tx
@@ -121,7 +102,6 @@ impl WorkDb {
 
 #[cfg(test)]
 mod tests {
-    use super::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY;
     use crate::revise_doc::tests::{
         make_comment, mem_db, open_checker, seed_design_owned_artifact, submit_revision_plan,
     };
@@ -249,28 +229,14 @@ mod tests {
         assert_eq!(comment_status(&f.db, &f.comment_id), "in_revision");
     }
 
-    #[test]
-    fn kill_switch_off_leaves_comment_in_revision_after_release() {
-        let f = comment_sent_to_running_revision();
-        f.db.set_metadata(RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY, "false")
-            .unwrap();
-        complete_held_for_review(&f);
-
-        assert!(f.db.release_review_hold(&f.revision_id, None).unwrap());
-
-        assert_eq!(task_status(&f.db, &f.revision_id), TaskStatus::InReview);
-        assert_eq!(comment_status(&f.db, &f.comment_id), "in_revision");
-    }
-
-    /// A release with the kill switch off leaves the state that releases
-    /// left before they resolved comments: `in_review`, run completed,
-    /// comment still `in_revision`.
     fn released_without_resolving() -> Fixture {
         let f = comment_sent_to_running_revision();
-        f.db.set_metadata(RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY, "false")
-            .unwrap();
         complete_held_for_review(&f);
-        assert!(f.db.release_review_hold(&f.revision_id, None).unwrap());
+        // Seed the historical release shape without running today's release hook.
+        f.db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&f.revision_id])
+            .unwrap();
         assert_eq!(comment_status(&f.db, &f.comment_id), "in_revision");
         f
     }
@@ -278,12 +244,6 @@ mod tests {
     #[test]
     fn backfill_resolves_already_released_comments_only_once() {
         let f = released_without_resolving();
-        // Off: nothing changes, and the one run is not used up.
-        assert_eq!(f.db.backfill_released_revision_comments().unwrap(), 0);
-        assert_eq!(comment_status(&f.db, &f.comment_id), "in_revision");
-
-        f.db.set_metadata(RESOLVE_COMMENTS_ON_REVIEW_RELEASE_KEY, "true")
-            .unwrap();
         assert_eq!(f.db.backfill_released_revision_comments().unwrap(), 1);
         assert_eq!(comment_status(&f.db, &f.comment_id), "resolved");
 

@@ -1,22 +1,6 @@
 //! File-based eligibility shared by automatic scheduling and card projections.
 use super::*;
 
-pub(crate) fn files_rule_enabled(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'review_guide_doc_only_files'), 1)",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-pub(crate) fn is_doc_only(kind: &TaskKind, files_rule: bool, files_doc_only: Option<bool>) -> bool {
-    if files_rule {
-        files_doc_only.unwrap_or(false)
-    } else {
-        matches!(kind, TaskKind::Design | TaskKind::Investigation)
-    }
-}
-
 fn packet_is_doc_only(packet: &SourcePacket) -> bool {
     use crate::is_doc_only_path as markdown;
     !packet.files.is_empty()
@@ -35,36 +19,11 @@ pub(super) fn record(conn: &Connection, comparison: &str, packet: &SourcePacket)
 }
 
 impl WorkDb {
-    /// Mirror the runtime kill switch at startup and on set/unset, as for other
-    /// storage policies. Unknown file evidence never labels a PR as doc-only.
-    pub fn set_review_guide_doc_only_files(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES ('review_guide_doc_only_files', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-
-    /// Automatic capture must still run for Markdown PRs: the next comparison
-    /// can include code. Only the disabled flag restores the old capture gate.
-    pub fn review_guide_skip_source_capture(&self, root_task_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let root = chain_root(&conn, root_task_id)?;
-        let task = query_task(&conn, &root).require("task", &root)?;
-        Ok(!files_rule_enabled(&conn)? && is_doc_only(&task.kind, false, None))
-    }
-
     /// Check the exact comparison the ready trigger is about to enqueue.
     /// Legacy captures are classified from their local packet once, without
     /// another GitHub request or full-packet reads on the board path.
-    pub fn review_guide_comparison_is_doc_only(&self, root_task_id: &str, comparison: &str) -> Result<bool> {
+    pub fn review_guide_comparison_is_doc_only(&self, comparison: &str) -> Result<bool> {
         let conn = self.connect()?;
-        let root = chain_root(&conn, root_task_id)?;
-        let task = query_task(&conn, &root).require("task", &root)?;
-        if !files_rule_enabled(&conn)? {
-            return Ok(is_doc_only(&task.kind, false, None));
-        }
         let classified: Option<bool> = conn.query_row(
             "SELECT doc_only FROM pr_review_guide_source_comparisons WHERE id = ?1",
             [comparison],
@@ -114,7 +73,7 @@ mod tests {
     }
 
     #[test]
-    fn review_guide_doc_only_tracks_comparison_pr_and_runtime_rule() {
+    fn review_guide_doc_only_tracks_comparison_and_pr() {
         let (_dir, db) = open_db();
         let root = create_active_chore(&db, &create_product(&db), "documentation change");
         let mut packet = review_guide_source_packet("base", "docs-head");
@@ -136,11 +95,6 @@ mod tests {
             assert_eq!(task.review_guide_skip_reason.as_deref(), reason);
         };
         assert!(db.review_guide_root_is_doc_only(&root).unwrap());
-        check(false, Some("No guide: doc-only PR"));
-        db.set_review_guide_doc_only_files(false).unwrap();
-        assert!(!db.review_guide_root_is_doc_only(&root).unwrap());
-        check(true, None);
-        db.set_review_guide_doc_only_files(true).unwrap();
         check(false, Some("No guide: doc-only PR"));
         packet.head_sha = "code-head".into();
         packet.files.push(file("src/lib.rs"));
@@ -178,10 +132,7 @@ mod tests {
                 [&capture.comparison_id],
             )
             .unwrap();
-        assert!(
-            db.review_guide_comparison_is_doc_only(&root, &capture.comparison_id)
-                .unwrap()
-        );
+        assert!(db.review_guide_comparison_is_doc_only(&capture.comparison_id).unwrap());
         let stored: bool = db
             .connect()
             .unwrap()

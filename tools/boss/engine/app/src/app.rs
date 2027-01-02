@@ -1575,12 +1575,6 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
-            boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG)
@@ -1622,7 +1616,6 @@ impl ServerState {
                 );
             }
         }
-        work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
         work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
@@ -1642,30 +1635,15 @@ impl ServerState {
         work_db.set_bg_coordinator_resume_question_repair(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG),
         )?;
-        work_db.set_owner_question_placement(
-            feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG),
-        )?;
         work_db.set_human_task_placement(feature_flags.is_enabled(&crate::flags::HUMAN_TASK_PLACEMENT))?;
-        work_db.set_forwarded_question_rewrites(
-            feature_flags.is_enabled(boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG),
-        )?;
         work_db
             .set_forwarded_card_decision(feature_flags.is_enabled(boss_feature_flags::FORWARDED_CARD_DECISION_FLAG))?;
-        work_db.set_gatekeeper_closed_item_card_guard(
-            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG),
-        )?;
-        work_db.set_gatekeeper_card_effect_guard(
-            feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CARD_EFFECT_GUARD_FLAG),
-        )?;
         work_db.set_churn_guard_ignores_accepted_splits(
             feature_flags.is_enabled(boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG),
         )?;
         work_db.set_merge_intent_board(feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_BOARD_FLAG))?;
         work_db.set_merge_running_repair_cards(
             feature_flags.is_enabled(boss_feature_flags::MERGE_RUNNING_REPAIR_CARDS_FLAG),
-        )?;
-        work_db.set_reconcile_parent_on_active_revision(
-            feature_flags.is_enabled(boss_feature_flags::RECONCILE_PARENT_ON_ACTIVE_REVISION_FLAG),
         )?;
         work_db.set_metadata(
             boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG,
