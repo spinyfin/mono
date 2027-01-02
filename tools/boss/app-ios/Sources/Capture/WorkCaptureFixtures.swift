@@ -122,6 +122,7 @@ struct FixtureBoardTransport: BoardTransport {
     private let resolvedQuestionFlag = FlagBox()
 
     var changesHeadAfterLoad = false
+    var documentMarkdown = Self.documentMarkdown
 
     static var fixtureProducts: [Boss_Client_V1_ProductSummary] {
         var mono = Boss_Client_V1_ProductSummary()
@@ -634,7 +635,7 @@ struct FixtureBoardTransport: BoardTransport {
                 message: "`spinyfin/mono` was not found at that path and ref. The file may have moved, "
                     + "or the signed-in account cannot see a private repo by that name.")
         }
-        return Self.documentMarkdown
+        return documentMarkdown
     }
 
     static func documentPath(for workItemID: String) -> String? {

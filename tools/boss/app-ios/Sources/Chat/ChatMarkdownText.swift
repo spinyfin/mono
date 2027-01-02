@@ -302,20 +302,34 @@ struct PhoneTableStyle: StructuredText.TableStyle {
                 configuration.label
                     .fixedSize(horizontal: false, vertical: true)
                     .textual.tableOverlay { layout in
-                        Canvas { context, _ in
-                            for divider in layout.dividers() {
-                                context.fill(
-                                    Path(divider),
-                                    with: .color(Color.secondary.opacity(0.3))
-                                )
-                            }
-                        }
+                        TableDividers(dividers: layout.dividers())
                     }
                     .padding(Self.borderWidth)
             }
         }
         .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
         .textual.blockSpacing(.init(top: 0, bottom: 12))
+    }
+}
+
+/// Draws each grid line as its own solid view rather than all of them in one
+/// `Canvas`. A `Canvas` renders into a single image the size of the table, and
+/// on iPhone one much over 8000 pixels long (about 2700 points at 3x) silently
+/// keeps the last image that fit: the lines from before the cells wrapped.
+/// Solid color views need no image, so a table of any length is correct.
+private struct TableDividers: View {
+    let dividers: [CGRect]
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(dividers.indices, id: \.self) { index in
+                let divider = dividers[index]
+                Color.secondary.opacity(0.3)
+                    .frame(width: divider.width, height: divider.height)
+                    .offset(x: divider.minX, y: divider.minY)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
