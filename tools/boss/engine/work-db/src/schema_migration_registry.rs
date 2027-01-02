@@ -523,6 +523,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::runbook_schema::migrate,
         },
         Migration {
+            id: crate::runbook_schema::STEP_TITLE_ACTOR_MIGRATION_ID.into(),
+            apply: crate::runbook_schema::migrate_step_title_and_actor,
+        },
+        Migration {
             id: "20261223_1700_scope_decision_board_invalidation".into(),
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
         },

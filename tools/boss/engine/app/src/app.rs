@@ -72,6 +72,8 @@ const PANE_RELEASE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Credentials {
     pub github: Arc<dyn boss_credential_store::CredentialStore>,
     pub trunk: Arc<dyn boss_credential_store::CredentialStore>,
+    pub runbook_asc: Arc<dyn boss_credential_store::CredentialStore>,
+    pub runbook_buildkite: Arc<dyn boss_credential_store::CredentialStore>,
 }
 
 mod acp_workers;
@@ -1053,6 +1055,8 @@ struct ServerState {
     /// `boss_trunk_client::TrunkClient`'s doc comment. See the Trunk
     /// merge-queue integration design's "The merge verb" section.
     trunk_client: boss_trunk_client::TrunkClient,
+    runbook_asc_credentials: Arc<dyn boss_credential_store::CredentialStore>,
+    runbook_buildkite_credentials: Arc<dyn boss_credential_store::CredentialStore>,
     /// Resolves credentials for external-tracker sync. Uses
     /// `KeychainOAuthResolver` in production so a stored OAuth token
     /// takes precedence over ambient `gh` auth.
@@ -1814,6 +1818,8 @@ impl ServerState {
         let trunk_client_for_state = trunk_client_override.unwrap_or_else(|| {
             boss_trunk_client::TrunkClient::new(trunk_store, boss_trunk_client::CallConfig::default())
         });
+        let runbook_asc_credentials = credentials.runbook_asc;
+        let runbook_buildkite_credentials = credentials.runbook_buildkite;
 
         let tracker_credential_resolver: Arc<
             dyn boss_engine_runtime::external_tracker::credentials::TrackerCredentialResolver,
@@ -2225,6 +2231,8 @@ impl ServerState {
                 .github_auth(github_auth_for_state)
                 .trunk_token_store(trunk_token_store_for_state)
                 .trunk_client(trunk_client_for_state)
+                .runbook_asc_credentials(runbook_asc_credentials)
+                .runbook_buildkite_credentials(runbook_buildkite_credentials)
                 .tracker_credential_resolver(tracker_credential_resolver)
                 .maybe_control_token(control_token_for_state)
                 .shutdown_trigger(shutdown_trigger_for_state)

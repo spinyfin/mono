@@ -128,6 +128,8 @@ fn fresh_production_server() -> (TestServer, tempfile::TempDir) {
     let credentials = Credentials {
         github: Arc::new(IsolatedCredentialStore::default()),
         trunk: Arc::new(IsolatedCredentialStore::default()),
+        runbook_asc: Arc::new(IsolatedCredentialStore::default()),
+        runbook_buildkite: Arc::new(IsolatedCredentialStore::default()),
     };
     let overrides = ServerStateOverrides::builder().work_db(work_db).build();
     let server = TestServer::from_config_with_credentials(cfg, None, None, overrides, credentials)

@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use boss_board_projection::{CatchUpPlan, NavigatorDeltaEntry, NavigatorDeltaRing, NavigatorResetReason};
 use boss_engine_storage_values::runbook::{
     LocalSigningFacts as StorageLocalSigningFacts, RunbookRun, RunbookStepState as StorageStepState,
-    StepEvidenceDetail, StepState as StorageState,
+    RunbookStepSummaryInput, StepActorKind as StorageActorKind, StepEvidenceDetail, StepState as StorageState,
+    summarize_runbook_steps,
 };
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol_client::Validate;
@@ -341,68 +342,43 @@ pub fn build_runbook_snapshot(
 
 /// Compute a [`RunbookSummary`] from the ordered active wire steps.
 pub fn summarize_steps(steps: &[RunbookStep], can_complete: bool) -> RunbookSummary {
-    let mut checked_steps = 0u32;
-    let mut unverifiable_done_steps = 0u32;
-    let mut owner_actionable_steps = 0u32;
-    let mut agent_running_steps = 0u32;
-    let mut awaiting_approval_steps = 0u32;
-    let mut regressed_steps = 0u32;
-
-    for step in steps {
-        let state = RunbookStepState::try_from(step.state).unwrap_or(RunbookStepState::Unspecified);
-        let actor = RunbookActorKind::try_from(step.actor).unwrap_or(RunbookActorKind::Unspecified);
-        match state {
-            RunbookStepState::Checked if !step.check_stale => checked_steps += 1,
-            RunbookStepState::UnverifiableDone if !step.check_stale => unverifiable_done_steps += 1,
-            RunbookStepState::AwaitingApproval => {
-                awaiting_approval_steps += 1;
-                owner_actionable_steps += 1;
-            }
-            RunbookStepState::Regressed => {
-                regressed_steps += 1;
-                owner_actionable_steps += 1;
-            }
-            RunbookStepState::Failed => owner_actionable_steps += 1,
-            RunbookStepState::Ready if matches!(actor, RunbookActorKind::Person | RunbookActorKind::Either) => {
-                owner_actionable_steps += 1;
-            }
-            RunbookStepState::AgentRunning => agent_running_steps += 1,
-            _ => {}
+    let counts = summarize_runbook_steps(steps.iter().map(|step| {
+        let state = match RunbookStepState::try_from(step.state).unwrap_or(RunbookStepState::Unspecified) {
+            RunbookStepState::Blocked | RunbookStepState::Unspecified => StorageState::Blocked,
+            RunbookStepState::Ready => StorageState::Ready,
+            RunbookStepState::AwaitingApproval => StorageState::AwaitingApproval,
+            RunbookStepState::AgentRunning => StorageState::AgentRunning,
+            RunbookStepState::Checking => StorageState::Checking,
+            RunbookStepState::Checked => StorageState::Checked,
+            RunbookStepState::Failed => StorageState::Failed,
+            RunbookStepState::Regressed => StorageState::Regressed,
+            RunbookStepState::UnverifiableDone => StorageState::UnverifiableDone,
+        };
+        let actor = match RunbookActorKind::try_from(step.actor).unwrap_or(RunbookActorKind::Unspecified) {
+            RunbookActorKind::Person => StorageActorKind::Person,
+            RunbookActorKind::Agent => StorageActorKind::Agent,
+            RunbookActorKind::Either => StorageActorKind::Either,
+            RunbookActorKind::Unspecified => StorageActorKind::Unspecified,
+        };
+        RunbookStepSummaryInput {
+            step_id: &step.step_id,
+            title: &step.title,
+            state,
+            check_stale: step.check_stale,
+            actor,
         }
-    }
-
-    let next_step_label = pick_next_step_label(steps);
+    }));
     RunbookSummary {
-        checked_steps,
-        total_steps: u32::try_from(steps.len()).unwrap_or(u32::MAX),
-        owner_actionable_steps,
-        agent_running_steps,
-        awaiting_approval_steps,
-        next_step_label,
-        unverifiable_done_steps,
-        regressed_steps,
+        checked_steps: counts.checked,
+        total_steps: counts.applicable_total,
+        owner_actionable_steps: counts.owner_actionable_steps,
+        agent_running_steps: counts.active_actions,
+        awaiting_approval_steps: counts.awaiting_approval,
+        next_step_label: counts.next_step_label,
+        unverifiable_done_steps: counts.unverifiable_done,
+        regressed_steps: counts.regressed,
         can_complete,
     }
-}
-
-fn pick_next_step_label(steps: &[RunbookStep]) -> String {
-    let pick = |predicate: &dyn Fn(&RunbookStep, RunbookStepState, RunbookActorKind) -> bool| -> Option<&RunbookStep> {
-        steps.iter().find(|step| {
-            let state = RunbookStepState::try_from(step.state).unwrap_or(RunbookStepState::Unspecified);
-            let actor = RunbookActorKind::try_from(step.actor).unwrap_or(RunbookActorKind::Unspecified);
-            predicate(step, state, actor)
-        })
-    };
-    let next = pick(&|_, s, _| s == RunbookStepState::AwaitingApproval)
-        .or_else(|| pick(&|_, s, _| s == RunbookStepState::Regressed))
-        .or_else(|| pick(&|_, s, _| s == RunbookStepState::Failed))
-        .or_else(|| pick(&|_, s, a| s == RunbookStepState::Ready && a != RunbookActorKind::Agent))
-        .or_else(|| pick(&|_, s, a| s == RunbookStepState::Ready && a == RunbookActorKind::Agent))
-        .or_else(|| pick(&|_, s, _| s == RunbookStepState::AgentRunning))
-        .or_else(|| pick(&|_, s, _| s == RunbookStepState::Checking))
-        .or_else(|| pick(&|_, s, _| s == RunbookStepState::Blocked));
-    next.map(|step| format!("{}: {}", step.step_id, step.title))
-        .unwrap_or_default()
 }
 
 pub fn proto_step_state(state: StorageState) -> RunbookStepState {
@@ -702,12 +678,19 @@ impl RunbookHub {
         format!("{}-{seq}", self.process_nonce)
     }
 
-    async fn item_state(&self, work_item_id: &str) -> Arc<ItemRunbookState> {
+    async fn subscribe_item_state(
+        &self,
+        work_item_id: &str,
+    ) -> (Arc<ItemRunbookState>, broadcast::Receiver<RunbookUpdate>) {
         let mut items = self.items.lock().await;
-        items
+        let state = items
             .entry(work_item_id.to_owned())
             .or_insert_with(|| Arc::new(ItemRunbookState::new()))
-            .clone()
+            .clone();
+        // Subscribe while holding `items` so eviction cannot observe
+        // `receiver_count() == 0` between lookup and `subscribe()`.
+        let rx = state.tx.subscribe();
+        (state, rx)
     }
 
     pub fn spawn_change_listener(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
@@ -877,9 +860,8 @@ impl RunbookHub {
         work_item_id: &str,
         resume_cursor: Option<Cursor>,
     ) -> Result<(Vec<RunbookFrame>, broadcast::Receiver<RunbookUpdate>), Box<Status>> {
-        let state = self.item_state(work_item_id).await;
+        let (state, rx) = self.subscribe_item_state(work_item_id).await;
         let refresh_guard = state.refresh_lock.lock().await;
-        let rx = state.tx.subscribe();
         if let Err(error) = self.load_and_apply(work_item_id, &state).await {
             drop(refresh_guard);
             drop(rx);
@@ -898,12 +880,13 @@ impl RunbookHub {
         work_item_id: &str,
         resume_cursor: Option<Cursor>,
     ) -> Result<Vec<RunbookFrame>, Box<Status>> {
-        let state = self.item_state(work_item_id).await;
+        let (state, _rx) = self.subscribe_item_state(work_item_id).await;
         let refresh_guard = state.refresh_lock.lock().await;
         if state.ring.lock().await.is_none()
             && let Err(error) = self.load_and_apply(work_item_id, &state).await
         {
             drop(refresh_guard);
+            drop(_rx);
             self.remove_if_uninitialized(work_item_id, &state).await;
             return Err(error);
         }
@@ -1468,6 +1451,54 @@ mod tests {
         })
         .await
         .expect("unwatched hub entry should be evicted");
+    }
+
+    #[tokio::test]
+    async fn eviction_for_other_item_does_not_orphan_subscribing_stream() {
+        let runtime = SeededRuntime::new(sample_snapshot("task_1"));
+        let hub = RunbookHub::new(runtime.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        hub.spawn_change_listener(shutdown_rx);
+
+        // Pre-populate task_1 and hold its refresh_lock so subscribe_and_catch_up
+        // blocks between lookup/subscribe and its first load_and_apply.
+        let (state, temp_rx) = hub.subscribe_item_state("task_1").await;
+        let held_guard = state.refresh_lock.lock().await;
+        drop(temp_rx);
+
+        let hub_for_sub = Arc::clone(&hub);
+        let sub_task = tokio::spawn(async move { hub_for_sub.subscribe_and_catch_up("task_1", None).await });
+        tokio::task::yield_now().await;
+
+        // Trigger eviction sweep via a change for a different work item while
+        // sub_task is waiting on refresh_lock.
+        runtime.emit("task_other");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            hub.tracked_item_count().await,
+            1,
+            "entry with a pending subscriber must not be evicted"
+        );
+
+        drop(held_guard);
+        let (_frames, mut rx) = sub_task.await.unwrap().unwrap();
+
+        // Update the snapshot and confirm the stream still receives updates.
+        let mut updated = sample_snapshot("task_1");
+        updated.definition_sha256 = "def-v2".into();
+        *runtime.snapshot.lock().unwrap() = updated;
+        runtime.emit("task_1");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    RunbookUpdate::Reset { snapshot, .. } if snapshot.definition_sha256 == "def-v2" => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("stream should still receive later updates after concurrent eviction sweep");
     }
 
     #[test]

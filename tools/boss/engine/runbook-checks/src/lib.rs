@@ -11,6 +11,7 @@
 pub mod apple_signing;
 pub mod asc_api;
 pub mod buildkite_api;
+pub mod credentials;
 pub mod engine_state;
 pub mod poller;
 pub mod redact;

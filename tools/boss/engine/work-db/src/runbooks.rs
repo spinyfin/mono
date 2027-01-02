@@ -22,44 +22,46 @@ pub(crate) fn require_run(conn: &Connection, run: &str) -> Result<Task> {
 
 pub(crate) fn steps(conn: &Connection, run: &str) -> Result<Vec<RunbookStepState>> {
     let mut stmt = conn.prepare(
-        "SELECT step_id, state, check_kind, check_fingerprint_sha256, check_stale, active,
+        "SELECT step_id, title, actor, state, check_kind, check_fingerprint_sha256, check_stale, active,
             last_checked_at, satisfied_at, regressed_at, evidence_summary, evidence_detail_json,
             failure_reason, claimed_by, claimed_at, claim_note, handback_json, pending_proposal_json
          FROM runbook_step_states WHERE run_id = ?1 ORDER BY ordinal, step_id",
     )?;
     Ok(stmt
         .query_map([run], |row| {
-            let state: String = row.get(1)?;
+            let state: String = row.get(3)?;
             let decode_error =
-                |e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e));
-            let detail: Option<String> = row.get(10)?;
-            let actor: Option<String> = row.get(12)?;
+                |e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e));
+            let detail: Option<String> = row.get(12)?;
+            let claimed_by: Option<String> = row.get(14)?;
             Ok(RunbookStepState {
                 step_id: row.get(0)?,
+                title: row.get(1)?,
+                actor: row.get(2)?,
                 state: serde_json::from_value(serde_json::Value::String(state)).map_err(decode_error)?,
-                check_kind: row.get(2)?,
-                check_fingerprint_sha256: row.get(3)?,
-                check_stale: row.get(4)?,
-                active: row.get(5)?,
-                last_checked_at: row.get(6)?,
-                satisfied_at: row.get(7)?,
-                regressed_at: row.get(8)?,
-                evidence_summary: row.get(9)?,
+                check_kind: row.get(4)?,
+                check_fingerprint_sha256: row.get(5)?,
+                check_stale: row.get(6)?,
+                active: row.get(7)?,
+                last_checked_at: row.get(8)?,
+                satisfied_at: row.get(9)?,
+                regressed_at: row.get(10)?,
+                evidence_summary: row.get(11)?,
                 evidence_detail: detail
                     .map(|s| serde_json::from_str(&s))
                     .transpose()
                     .map_err(decode_error)?,
-                failure_reason: row.get(11)?,
-                claim: match actor {
+                failure_reason: row.get(13)?,
+                claim: match claimed_by {
                     Some(actor) => Some(StepClaim {
                         actor,
-                        at: row.get(13)?,
-                        note: row.get(14)?,
+                        at: row.get(15)?,
+                        note: row.get(16)?,
                     }),
                     None => None,
                 },
-                handback_json: row.get(15)?,
-                pending_proposal_json: row.get(16)?,
+                handback_json: row.get(17)?,
+                pending_proposal_json: row.get(18)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)

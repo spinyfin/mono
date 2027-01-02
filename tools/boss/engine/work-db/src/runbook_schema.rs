@@ -1,6 +1,7 @@
 use crate::{Connection, Result};
 
 pub(crate) const MIGRATION_ID: &str = "20270101_1931_runbook_runs_and_steps";
+pub(crate) const STEP_TITLE_ACTOR_MIGRATION_ID: &str = "20270102_1110_runbook_step_title_and_actor";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -56,6 +57,14 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             INSERT INTO board_changes(item_id, source)
                 SELECT work_item_id, 'tasks' FROM runbook_runs WHERE id = NEW.run_id;
         END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn migrate_step_title_and_actor(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE runbook_step_states ADD COLUMN title TEXT NOT NULL DEFAULT '';
+         ALTER TABLE runbook_step_states ADD COLUMN actor TEXT NOT NULL DEFAULT '';",
     )?;
     Ok(())
 }

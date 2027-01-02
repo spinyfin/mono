@@ -9,11 +9,23 @@ use boss_client_grpc::{
 };
 use boss_engine_storage_values::runbook::{LocalSigningFacts, RunbookRun};
 use boss_event_bus::{Event, EventKind, TopicFilter};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use boss_runbook_checks::poller::ActiveBuildPoller;
 use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, RunCheckRequest as CheckRunRequest};
 use boss_runbook_format::Runbook as ParsedRunbook;
 
 const RUNBOOK_CHANGE_CHANNEL_CAPACITY: usize = 256;
+const LINKED_DOC_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedRunbookDoc {
+    repo_remote_url: String,
+    path: String,
+    git_ref: String,
+    markdown: String,
+    fetched_at: Instant,
+}
 
 struct PreparedRunbook {
     run: RunbookRun,
@@ -28,16 +40,37 @@ pub(super) struct AppRunbookRuntime {
     state: Arc<ServerState>,
     changes_tx: tokio::sync::broadcast::Sender<RunbookChange>,
     check_runner: Arc<CheckRunner>,
+    doc_cache: Arc<tokio::sync::Mutex<HashMap<String, CachedRunbookDoc>>>,
+}
+
+fn read_store_secret(store: &dyn boss_credential_store::CredentialStore, label: &str) -> Option<String> {
+    match store.get_raw() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, credential = label, "failed to read runbook credential from store");
+            None
+        }
+    }
 }
 
 impl AppRunbookRuntime {
     pub(super) fn new(state: Arc<ServerState>) -> Self {
         let (changes_tx, _) = tokio::sync::broadcast::channel(RUNBOOK_CHANGE_CHANNEL_CAPACITY);
+        let asc_raw = read_store_secret(state.runbook_asc_credentials.as_ref(), "app_store_connect");
+        let bk_raw = read_store_secret(state.runbook_buildkite_credentials.as_ref(), "buildkite");
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let bk_yaml = boss_runbook_checks::credentials::read_bk_yaml_from_home(home.as_deref());
+        let asc_client =
+            boss_runbook_checks::credentials::build_asc_client(asc_raw.as_deref(), |name| std::env::var(name).ok());
+        let buildkite_client =
+            boss_runbook_checks::credentials::build_buildkite_client(bk_raw.as_deref(), bk_yaml.as_deref(), |name| {
+                std::env::var(name).ok()
+            });
         let check_runner = Arc::new(CheckRunner::new(
             (*state.work_db).clone(),
             CheckRunnerConfig::default(),
-            None,
-            None,
+            asc_client,
+            buildkite_client,
             ActiveBuildPoller::default(),
         ));
         let bus = state.work_db.event_bus().clone();
@@ -54,53 +87,50 @@ impl AppRunbookRuntime {
             state,
             changes_tx,
             check_runner,
+            doc_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
-    async fn read_runbook_markdown(
+    async fn read_linked_markdown(
         &self,
         work_item_id: &str,
-        source_kind: &str,
-        description: &str,
+        repo_remote_url: &str,
+        path: &str,
+        git_ref: &str,
     ) -> Result<String, Box<Status>> {
-        if source_kind != "repo_doc" {
-            return Ok(description.to_owned());
-        }
-        let state = self.state.clone();
-        let id = work_item_id.to_owned();
-        let source = tokio::task::spawn_blocking(move || state.work_db.work_item_document_source(&id))
-            .await
-            .map_err(|error| Box::new(Status::internal(error.to_string())))?
-            .map_err(|error| {
-                tracing::error!(%error, work_item_id, "failed to resolve runbook document source");
-                Box::new(Status::internal("runbook storage is unavailable"))
-            })?;
-        match source {
-            Some(WorkItemDocumentSource::Resolved {
-                repo_remote_url,
-                path,
-                git_ref,
-            }) => self
-                .state
-                .design_docs
-                .read_markdown_doc_uncached(&repo_remote_url, &path, &git_ref)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, work_item_id, %path, "failed to read runbook document");
-                    Box::new(Status::failed_precondition(format!(
-                        "Could not read runbook document `{path}`: {error}"
-                    )))
-                }),
-            Some(WorkItemDocumentSource::Broken { reason }) => {
-                tracing::warn!(work_item_id, %reason, "runbook document link is broken");
-                Err(Box::new(Status::failed_precondition(
-                    "This runbook has a document link, but no repository is set to read it from.",
-                )))
+        {
+            let cache = self.doc_cache.lock().await;
+            if let Some(entry) = cache.get(work_item_id)
+                && entry.repo_remote_url == repo_remote_url
+                && entry.path == path
+                && entry.git_ref == git_ref
+                && entry.fetched_at.elapsed() < LINKED_DOC_CACHE_TTL
+            {
+                return Ok(entry.markdown.clone());
             }
-            None => Err(Box::new(Status::not_found(format!(
-                "runbook document source missing for {work_item_id}"
-            )))),
         }
+        let markdown = self
+            .state
+            .design_docs
+            .read_markdown_doc_uncached(repo_remote_url, path, git_ref)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, work_item_id, %path, "failed to read runbook document");
+                Box::new(Status::failed_precondition(format!(
+                    "Could not read runbook document `{path}`: {error}"
+                )))
+            })?;
+        self.doc_cache.lock().await.insert(
+            work_item_id.to_owned(),
+            CachedRunbookDoc {
+                repo_remote_url: repo_remote_url.to_owned(),
+                path: path.to_owned(),
+                git_ref: git_ref.to_owned(),
+                markdown: markdown.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        Ok(markdown)
     }
 
     async fn load_task(&self, work_item_id: &str) -> Result<boss_protocol::Task, Box<Status>> {
@@ -131,19 +161,27 @@ impl AppRunbookRuntime {
                 Box::new(Status::internal("runbook storage is unavailable"))
             })?;
         match source {
-            Some(WorkItemDocumentSource::Resolved { path, .. }) => {
+            Some(WorkItemDocumentSource::Resolved {
+                repo_remote_url,
+                path,
+                git_ref,
+            }) => {
                 let markdown = self
-                    .read_runbook_markdown(&task.id, "repo_doc", &task.description)
+                    .read_linked_markdown(&task.id, &repo_remote_url, &path, &git_ref)
                     .await?;
                 Ok((markdown, Some(path)))
             }
-            Some(WorkItemDocumentSource::Broken { .. }) => {
-                let markdown = self
-                    .read_runbook_markdown(&task.id, "repo_doc", &task.description)
-                    .await?;
-                Ok((markdown, None))
+            Some(WorkItemDocumentSource::Broken { reason }) => {
+                self.doc_cache.lock().await.remove(&task.id);
+                tracing::warn!(work_item_id = %task.id, %reason, "runbook document link is broken");
+                Err(Box::new(Status::failed_precondition(
+                    "This runbook has a document link, but no repository is set to read it from.",
+                )))
             }
-            None => Ok((task.description.clone(), None)),
+            None => {
+                self.doc_cache.lock().await.remove(&task.id);
+                Ok((task.description.clone(), None))
+            }
         }
     }
 

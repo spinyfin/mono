@@ -454,3 +454,136 @@ async fn card_and_stream_summaries_agree_for_ready_failed_and_blocked_steps() {
     assert_eq!(opened.steps.len(), 4);
     assert_eq!(step(&stream, "agent").state, ClientRunbookStepState::Blocked as i32);
 }
+
+const LINKED_SUMMARY_RUNBOOK: &str = r#"---
+kind: runbook
+title: Linked Mixed
+---
+
+- [ ] Human step {#person who=person after=none}
+
+  ```runbook-check
+  kind: none
+  reason: Manual verification
+  ```
+
+- [ ] Agent step {#agent who=agent after=none}
+
+  ```runbook-check
+  kind: engine_state
+  query: ready
+  ```
+"#;
+
+#[tokio::test]
+async fn linked_repo_doc_card_and_stream_summaries_agree() {
+    let source = boss_rpc_work_catalog::design_docs::test_source::FakeSource::new();
+    *source.blob.lock().unwrap() = LINKED_SUMMARY_RUNBOOK.to_owned();
+    let (state, _dir) = test_server_state_with_overrides(
+        ServerStateOverrides::builder()
+            .design_docs(Arc::new(boss_engine_design_docs::DesignDocsService::with_source(
+                source,
+            )))
+            .build(),
+    );
+    let product = boss_work_db::test_support::create_product(&state.work_db);
+    let id = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name("linked summary")
+                .description("plain chore description without runbook blocks")
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    state
+        .work_db
+        .set_task_doc_pointer(&id, None, Some("boss/exec_x"), Some("docs/linked.md"))
+        .unwrap();
+
+    let runtime = AppRunbookRuntime::new(state.clone());
+    let stream = snapshot(&runtime, &id).await;
+    let card = state.work_db.runbook_projection(&id).unwrap().unwrap();
+    let stream_summary = stream.summary.as_ref().unwrap();
+
+    assert_eq!(card.applicable_total, 2);
+    assert_eq!(stream_summary.total_steps, 2);
+    assert_eq!(card.owner_actionable_steps, 1);
+    assert_eq!(stream_summary.owner_actionable_steps, 1);
+    assert_eq!(card.next_step_label, "person: Human step");
+    assert_eq!(stream_summary.next_step_label, "person: Human step");
+    assert_eq!(card.can_complete, stream_summary.can_complete);
+}
+
+#[tokio::test]
+async fn idle_watch_stream_does_not_loop_reconcile_or_refetch_linked_doc() {
+    let source = boss_rpc_work_catalog::design_docs::test_source::FakeSource::new();
+    *source.blob.lock().unwrap() = INLINE_RUNBOOK.to_owned();
+    let (state, _dir) = test_server_state_with_overrides(
+        ServerStateOverrides::builder()
+            .design_docs(Arc::new(boss_engine_design_docs::DesignDocsService::with_source(
+                source.clone(),
+            )))
+            .build(),
+    );
+    let product = boss_work_db::test_support::create_product(&state.work_db);
+    let id = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product)
+                .name("idle linked runbook")
+                .description("plain chore description")
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    state
+        .work_db
+        .set_task_doc_pointer(&id, None, Some("boss/exec_x"), Some("docs/idle.md"))
+        .unwrap();
+
+    let runtime = AppRunbookRuntime::new(state.clone());
+    let hub = RunbookHub::new(Arc::new(runtime.clone()));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    hub.spawn_change_listener(shutdown_rx);
+
+    let mut bus_rx = state.work_db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::WorkItemChanged,
+    ));
+    let (frames, _updates) = hub.subscribe_and_catch_up(&id, None).await.unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame.body, Some(client_runbook_frame::Body::Snapshot(_))))
+    );
+
+    // Drain any events emitted during the initial open/reconcile.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while bus_rx.try_recv().is_ok() {}
+    let initial_updated_at = state.work_db.get_runbook(&id).unwrap().unwrap().updated_at;
+    let initial_fetches = source.blob_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(initial_fetches, 1, "initial open should fetch linked doc once");
+
+    // Idle wait: an open WatchRunbook stream must not reconcile, emit
+    // WorkItemChanged, update runbook_runs.updated_at, or refetch GitHub.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        bus_rx.try_recv().is_err(),
+        "idle WatchRunbook stream must not emit WorkItemChanged"
+    );
+    let after_updated_at = state.work_db.get_runbook(&id).unwrap().unwrap().updated_at;
+    assert_eq!(
+        after_updated_at, initial_updated_at,
+        "idle WatchRunbook stream must not rewrite runbook_runs.updated_at"
+    );
+    assert_eq!(
+        source.blob_calls.load(std::sync::atomic::Ordering::SeqCst),
+        initial_fetches,
+        "idle WatchRunbook stream must not refetch linked doc"
+    );
+}
