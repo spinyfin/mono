@@ -462,9 +462,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
-                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -620,12 +617,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_review_fix_settlement(enabled)
             {
@@ -637,12 +628,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(&name, if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG
-                && let Err(err) = server_state.work_db.set_merge_conflict_engine_owned(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -882,9 +867,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
-                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -1040,12 +1022,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_review_fix_settlement(enabled)
             {
@@ -1057,12 +1033,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(&name, if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG
-                && let Err(err) = server_state.work_db.set_merge_conflict_engine_owned(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

@@ -1501,9 +1501,6 @@ impl ServerState {
         )?;
         work_db
             .set_left_out_work_outcomes(feature_flags.is_enabled(boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG))?;
-        boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
-        );
         boss_engine_merge_poller::set_sweep_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
         );
@@ -1638,14 +1635,8 @@ impl ServerState {
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
         )?;
-        work_db.set_merge_intent_durable_repair_evidence(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG),
-        )?;
         work_db.set_merge_intent_review_fix_settlement(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG),
-        )?;
-        work_db.set_merge_conflict_engine_owned(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG),
         )?;
         work_db.set_bg_coordinator_resume_question_repair(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG),

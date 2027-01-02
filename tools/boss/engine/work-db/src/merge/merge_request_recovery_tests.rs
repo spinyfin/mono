@@ -654,8 +654,6 @@ fn end_reconciliation_kill_switch_restores_previous_trigger_and_revision_behavio
 fn end_reconciliation_kill_switch_leaves_replacement_head_conflict_state() {
     let db = test_db();
     db.set_merge_intent_end_reconciliation(false).unwrap();
-    // Off so the rejection stays visible on the card.
-    db.set_merge_conflict_engine_owned(false).unwrap();
     let (product, id) = seed_review_chore(&db, "reconcile-replacement-head-off");
     rejected(&db, &id, Some("original"));
     poll(&db, &id, "success", "replacement");
@@ -664,8 +662,8 @@ fn end_reconciliation_kill_switch_leaves_replacement_head_conflict_state() {
             .merge_blocking_state
             .as_ref()
             .map(|s| s.kind.as_str()),
-        Some("queue_rejected_conflict"),
-        "kill switch must leave the replacement-head conflict reconciliation off"
+        Some("resolving_conflict"),
+        "end-reconciliation off must leave the replacement-head conflict state"
     );
 }
 

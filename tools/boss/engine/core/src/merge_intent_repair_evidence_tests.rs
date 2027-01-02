@@ -135,27 +135,6 @@ async fn a_repair_run_again_is_not_merged_when_the_comparison_does_not_accept_it
     assert!(f.github.merges().is_empty());
 }
 
-#[tokio::test]
-async fn with_the_kill_switch_off_a_repair_run_again_ends_the_request_as_it_did_before() {
-    let f = fixture(APPROVED);
-    f.db.set_merge_intent_durable_repair_evidence(false).unwrap();
-    let fix = ci_fix_running_again(&f);
-    fix.push_again(&f);
-    f.probe(PUSHED_AGAIN, "success");
-    f.settle().await;
-    capture_repair_detail(&f);
-
-    assert!(f.github.merges().is_empty());
-    assert!(f.standing().is_none());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
-    );
-    assert_eq!(shown.detail.as_deref(), Some(ENDED_BEFORE_THE_MISSING_LINK));
-}
-
 /// Someone pushes after the repair finished. No run recorded that commit,
 /// so the request ends without a comparison and says what the last recorded
 /// commit was.

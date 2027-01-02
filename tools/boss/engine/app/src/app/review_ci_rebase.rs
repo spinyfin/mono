@@ -373,9 +373,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 // The conflict is already being resolved, so the request only
                 // has to be attached to that resolution. Asking for a second
                 // click would hand the conflict back to the person.
-                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution
-                    if work_db.merge_conflict_engine_owned().unwrap_or(true) =>
-                {
+                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
                     tracing::info!(%work_item_id, %reason, "Merge request attached to the running conflict resolution");
                     super::review_conflict_merge::handle_known_conflict_merge(
                         &server_state,
@@ -386,16 +384,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         (&confirmed_revisions, merge_when_ready::MergeAction::ResolvingConflicts),
                     )
                     .await;
-                }
-                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
-                    tracing::info!(%work_item_id, %reason, "Merge click refused; unrelated conflict resolution is active");
-                    refuse_merge_when_ready_typed(
-                        &sink,
-                        &request_id,
-                        &work_item_id,
-                        boss_client_grpc::ClientMergeRefusalReason::RepairInProgress,
-                        "Boss is resolving conflicts on this PR; click Merge again once it finishes.".to_owned(),
-                    );
                 }
             }
             return;

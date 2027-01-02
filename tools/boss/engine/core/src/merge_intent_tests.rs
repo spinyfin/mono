@@ -812,15 +812,9 @@ fn park_trunk_intent_for_conflict(f: &Fixture) {
 /// rejected head the engine owes a fix; a moved head ends the request.
 #[tokio::test]
 async fn a_queue_parked_request_with_nothing_resolving_it_is_owed_a_fix() {
-    for (engine_owned, head, ended) in [
-        (true, APPROVED, None),
-        (true, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
-        (false, APPROVED, Some(MERGE_INTENT_LAPSED)),
-        (false, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
-    ] {
+    for (head, ended) in [(APPROVED, None), (FIXED, Some(MERGE_INTENT_NEEDS_REVIEW))] {
         let f = fixture(APPROVED);
         let id = &f.candidate.work_item_id;
-        f.db.set_merge_conflict_engine_owned(engine_owned).unwrap();
         f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
         park_trunk_intent_for_conflict(&f);
         f.probe(head, "success");

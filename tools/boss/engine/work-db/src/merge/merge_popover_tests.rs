@@ -130,9 +130,7 @@ fn standing_merge_request_on_a_conflict_is_the_engines_to_resolve() {
             .requested_at("1")
             .build(),
     );
-    let signals = crate::merge_blocking::MergeBlockingSignals::builder()
-        .engine_owns_conflicts(true)
-        .build();
+    let signals = crate::merge_blocking::MergeBlockingSignals::default();
     crate::merge_blocking::project(&mut task, Some(&signals));
     let result = resolve(&task, None);
     assert_eq!(result.summary, "Merge: resolving conflicts");

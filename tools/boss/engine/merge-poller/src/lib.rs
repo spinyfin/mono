@@ -160,9 +160,8 @@ pub use merge_flow_subscriber::{
 pub(crate) use merge_queue::*;
 pub use merge_queue::{QUEUED_NO_POSITION_SECTION_ORDER, verified_github_merge_queue_url};
 pub use mutation_guard::{
-    clear_merge_disarm_backoff, merge_disarm_cooling_down, merge_disarm_global_cooling_down,
-    merge_mutation_rate_limit_guard_enabled, note_merge_disarm_failure, note_merge_disarm_unanswered,
-    set_merge_mutation_rate_limit_guard_enabled,
+    clear_merge_disarm_backoff, merge_disarm_cooling_down, merge_disarm_global_cooling_down, note_merge_disarm_failure,
+    note_merge_disarm_unanswered,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use mutation_guard::{

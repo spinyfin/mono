@@ -231,10 +231,6 @@ impl Fixture {
         assert_eq!(archived, 1, "the revision was live and is now archived");
     }
 
-    fn switch_off(&self) {
-        self.db.set_merge_intent_durable_repair_evidence(false).unwrap();
-    }
-
     /// A completed `pr_review:` findings revision that pushed `before` → `after`.
     fn findings_run(&self, before: &str, after: &str) {
         let revision = self.revision(format!("{CREATED_VIA_PR_REVIEW_PREFIX}prp_findings"));
@@ -292,22 +288,6 @@ fn a_later_run_of_a_retired_fix_accounts_for_what_it_pushed() {
     assert_eq!(f.gap(FIX_2), None);
 }
 
-#[test]
-fn the_kill_switch_restores_the_attempt_receipt_as_the_only_evidence() {
-    let f = fixture();
-    let fix = f.ci_fix(APPROVED);
-    f.retire_on(&fix, FIX_1);
-    f.run(&fix, FIX_1, FIX_2);
-    f.switch_off();
-
-    assert!(f.accounts_for(FIX_1), "the receipt still counts");
-    assert!(!f.accounts_for(FIX_2), "the later run is not consulted");
-    assert_eq!(f.gap(FIX_2), None, "and no missing link is reported");
-
-    f.db.set_merge_intent_durable_repair_evidence(true).unwrap();
-    assert!(f.accounts_for(FIX_2));
-}
-
 /// A fix marked failed proves nothing by its status, but a later run of its
 /// revision that completes a push carries its own record.
 #[test]
@@ -324,8 +304,6 @@ fn a_failed_fix_whose_revision_later_pushes_accounts_for_that_push() {
     f.run(&fix, APPROVED, FIX_1);
 
     assert!(f.accounts_for(FIX_1));
-    f.switch_off();
-    assert!(!f.accounts_for(FIX_1), "a failed attempt's receipt never counted");
 }
 
 #[test]
@@ -352,22 +330,6 @@ fn archiving_the_repair_revision_hides_nothing_it_pushed() {
 
     assert!(f.accounts_for(FIX_1), "the attempt's receipt survives archival");
     assert!(f.accounts_for(FIX_2), "and so does the later run's record");
-}
-
-/// Archival is not what loses the later push: with the kill switch off the
-/// answer is the same before the revision is archived as after.
-#[test]
-fn archival_does_not_change_the_answer_the_attempt_receipt_gives() {
-    let f = fixture();
-    f.switch_off();
-    let fix = f.ci_fix(APPROVED);
-    f.retire_on(&fix, FIX_1);
-    f.run(&fix, FIX_1, FIX_2);
-    let before_archival = (f.accounts_for(FIX_1), f.accounts_for(FIX_2));
-    f.archive(&fix);
-
-    assert_eq!(before_archival, (true, false));
-    assert_eq!((f.accounts_for(FIX_1), f.accounts_for(FIX_2)), before_archival);
 }
 
 // The recorded shape of mono#5153.
@@ -401,12 +363,6 @@ fn every_repair_of_a_long_chain_is_accounted_for_after_archival() {
     assert_eq!(f.receipt(&second).as_deref(), Some(FIX_3));
     assert!(f.accounts_for(FIX_4));
     assert_eq!(f.gap(FIX_4), None);
-
-    f.switch_off();
-    assert!(
-        !f.accounts_for(FIX_4),
-        "the attempt receipt alone stops at the retired head"
-    );
 }
 
 // Outputs that are missing.
