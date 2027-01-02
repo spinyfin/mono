@@ -16,6 +16,7 @@ import config_release
 import controller
 import install
 import selection
+import worker_policy
 
 
 class ConfigReleaseMixin:
@@ -375,6 +376,7 @@ class ConfigReleaseMixin:
         commands = self.root / "commands"
         commands.mkdir()
         log = self.root / "shell-calls.jsonl"
+        wrapped = self.root / "wrapped-command"
         record = (f"import json,sys; open({str(log)!r}, 'a').write("
                   "json.dumps(sys.argv[1:]) + '\\n')")
         stubs = {
@@ -382,7 +384,8 @@ class ConfigReleaseMixin:
             "hostname": "echo headcrash",
             "buildkite-agent": "exit 99",
             # deploy re-enters the script through worker_policy.py; run that inner command.
-            "python3": '[[ "$1" != */worker_policy.py ]] || exec "${@:2}"\n'
+            "python3": '[[ "$1" != */worker_policy.py ]] || '
+                       f'{{ printf "%s\\n" "${{@:2}}" >{shlex.quote(str(wrapped))}; exec "${{@:2}}"; }}\n'
                        "exec " + shlex.join([sys.executable, "-c", record]) + ' "$@"',
         }
         for name, body in stubs.items():
@@ -396,6 +399,8 @@ class ConfigReleaseMixin:
                             "BUILDKITE": "true", "BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "false",
                             "BUILDKITE_BUILD_CHECKOUT_PATH": str(checkout), "BUILDKITE_BUILD_NUMBER": "987"})
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        # The wrapper must recognise this command, or it would clear the failure stop.
+        self.assertTrue(worker_policy.is_config_deploy(wrapped.read_text().splitlines()))
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(calls), 3)
         for call, platform in zip(calls[:2], ("darwin-arm64", "linux-x86_64")):

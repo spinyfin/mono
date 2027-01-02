@@ -14,7 +14,7 @@ At admission, under the controller lock, the deploy reads every worker's install
 
 Set **`NATIVELINK_WORKER_AUTO_ROLLOUT=0`** in the mono Buildkite pipeline environment to restore **"Roll out NativeLink <version>?"** for newly selected releases. The default is `1`. The setting is captured on the uploaded deploy step; already uploaded jobs keep their mode. Cancel any queued automatic jobs if switching during an incident, and trigger a new release build with `NATIVELINK_RELEASE=1`. The hub gate is unchanged in either mode.
 
-Recover any pending host using the rollback procedure below and fix the original failure. A successful manually approved worker rollout clears the automatic stop. If no deployment is needed (for example, the fleet was already upgraded before a post-deploy failure), an operator can explicitly clear it as `nativelink-publisher` on headcrash:
+Recover any pending host using the rollback procedure below and fix the original failure. A successful manually approved binary rollout clears the automatic stop; a config release leaves the failure counter unchanged. If no deployment is needed (for example, the fleet was already upgraded before a post-deploy failure), an operator can explicitly clear it as `nativelink-publisher` on headcrash:
 
 ```sh
 python3 /absolute/mono/tools/remote-execution/nativelink/release/worker_policy.py clear-failures
@@ -235,7 +235,7 @@ Config comparison operates on the renderer's complete file set. To manage anothe
 
 **Do not try to ship a binary change with a build created before a later config release.** Selection compares only `HEAD^..HEAD`, so a config release does not contain a binary change that has not rolled out, and the older build carries the older `hosts.json`. The worker policy refuses to downgrade hosts that the config release updated. To pick up the binary, start a new build from the head of main with `NATIVELINK_RELEASE=1`.
 
-Merging enables selection; a config release changes hosts only after the repo owner's Buildkite approval, while a binary release rolls out workers automatically and carries the checkout's current config with it. The config deploy runs under the same `worker_policy.py` admission checks as a manually approved worker rollout: it never downgrades a host, and a successful one clears the automatic failure stop. To force a full binary build manually, start the mono pipeline on main with `NATIVELINK_RELEASE=1`, for example:
+Merging enables selection; a config release changes hosts only after the repo owner's Buildkite approval, while a binary release rolls out workers automatically and carries the checkout's current config with it. The config deploy runs under the same `worker_policy.py` admission checks as a manually approved worker rollout: it never downgrades a host, and it leaves the automatic failure counter unchanged. To force a full binary build manually, start the mono pipeline on main with `NATIVELINK_RELEASE=1`, for example:
 
 ```sh
 bk build create -p mono -b main -e NATIVELINK_RELEASE=1
