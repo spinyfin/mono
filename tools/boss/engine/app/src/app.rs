@@ -1560,6 +1560,9 @@ impl ServerState {
         ] {
             work_db.set_metadata(flag, &feature_flags.is_enabled(flag).to_string())?;
         }
+        work_db.set_openrouter_concurrency_overflow(
+            feature_flags.is_enabled(&boss_work_db::flags::OPENROUTER_CONCURRENCY_OVERFLOW),
+        )?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG,
             &feature_flags

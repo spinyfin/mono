@@ -135,6 +135,12 @@ pub(crate) fn openrouter_traffic_allocation_enabled(conn: &Connection) -> Result
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG)
 }
 
+/// Mirror of the `openrouter_concurrency_overflow` kill switch. Off restores
+/// waiting at the OpenRouter worker maximum; Kiro and Bedrock overflow stay on.
+pub(crate) fn openrouter_concurrency_overflow_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, crate::flags::OPENROUTER_CONCURRENCY_OVERFLOW.name)
+}
+
 /// Mirror of the `openrouter_model_scoped_holds` kill switch. Absent is on.
 pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result<bool> {
     metadata_flag_enabled(conn, boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG)
@@ -1644,7 +1650,8 @@ fn allocate_from_task_kind(
 /// When allocation (or a pin) chose a concurrency-capped driver (Kiro,
 /// Bedrock or OpenRouter) and its cap is full, overflow unpinned launches
 /// onto remaining eligible uncapped drivers, else hold. Explicit pins and
-/// sole-capability choices cannot overflow.
+/// sole-capability choices cannot overflow. OpenRouter overflow also requires
+/// `openrouter_concurrency_overflow` (default on).
 fn enforce_concurrency_limit(
     conn: &Connection,
     work_item_id: &str,
@@ -1666,7 +1673,8 @@ fn enforce_concurrency_limit(
     if !crate::kiro_concurrency::at_limit_for_driver(conn, capped_driver, probe, now)? {
         return Ok(routing);
     }
-    let may_overflow = routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL;
+    let may_overflow = (routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL)
+        && (capped_driver != DRIVER_SLUG_OPENROUTER || openrouter_concurrency_overflow_enabled(conn)?);
     if may_overflow {
         let mut remaining = Vec::with_capacity(overflow_eligible.len());
         for &candidate in overflow_eligible {

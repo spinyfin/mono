@@ -1,9 +1,11 @@
 use super::*;
 use crate::test_support::{create_ready_chore_execution, create_test_chore_manual, create_test_product, open_db};
+use boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
 use boss_engine_driver::{AgentDriver, OpencodeBedrockDriver, opencode::OPENROUTER_PROFILE};
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY,
 };
+use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_KIRO};
 
 fn pinned(db: &WorkDb, product: &str, title: &str) -> WorkExecution {
     let task = create_test_chore_manual(db, product, title);
@@ -778,5 +780,111 @@ fn waiting_openrouter_work_overflows_when_reevaluated() {
     assert_eq!(
         db.get_execution(&future_waiter.id).unwrap().driver.as_deref(),
         Some("claude")
+    );
+}
+
+#[test]
+fn overflow_kill_switch_off_holds_openrouter_and_leaves_kiro_and_bedrock_overflow() {
+    let (_dir, db) = open_db();
+    db.set_openrouter_concurrency_overflow(false).unwrap();
+
+    let product = create_test_product(&db);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        openrouter: 50,
+        claude: 50,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let [first] = allocate_on_openrouter(&db, &product.id, 1).try_into().unwrap();
+    assert!(matches!(
+        db.claim_execution_for_dispatch(&first.id).unwrap(),
+        DispatchClaimOutcome::Won
+    ));
+    let mut waited = false;
+    for i in 0..40 {
+        let execution = small_execution(&db, &product.id, format!("held {i}"));
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_ne!(decision.reason, REASON_ALLOCATION_OVERFLOW);
+        if decision.reason == REASON_ALLOCATION_WAIT {
+            assert_eq!(
+                wait_source(&db, &execution.id).as_deref(),
+                Some(DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY)
+            );
+            waited = true;
+            break;
+        }
+    }
+    assert!(
+        waited,
+        "share-assigned OpenRouter work at the maximum must wait when overflow is off"
+    );
+
+    let kiro_product = create_test_product(&db);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        kiro: 50,
+        claude: 50,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let kiro_live = create_test_chore_manual(&db, &kiro_product.id, "live kiro");
+    let kiro_exec = create_ready_chore_execution(&db, &kiro_live.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', driver=?1 WHERE id=?2",
+            rusqlite::params![DRIVER_SLUG_KIRO, kiro_exec.id],
+        )
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    db.record_live_provider_refusal(DRIVER_SLUG_KIRO, &kiro_exec.id, MESSAGE, now + 300, now, true)
+        .unwrap();
+    let mut kiro_overflowed = false;
+    for i in 0..40 {
+        let chore = create_test_chore_manual(&db, &kiro_product.id, format!("kiro overflow {i}"));
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_KIRO));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            kiro_overflowed = true;
+            break;
+        }
+    }
+    assert!(
+        kiro_overflowed,
+        "Kiro overflow must stay enabled when the OpenRouter switch is off"
+    );
+
+    let bedrock_product = create_test_product(&db);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 50,
+        claude: 50,
+        ..DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let bedrock_live = create_test_chore_manual(&db, &bedrock_product.id, "live bedrock");
+    let bedrock_exec = create_ready_chore_execution(&db, &bedrock_live.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', driver=?1 WHERE id=?2",
+            rusqlite::params![DRIVER_SLUG_BEDROCK, bedrock_exec.id],
+        )
+        .unwrap();
+    let mut bedrock_overflowed = false;
+    for i in 0..40 {
+        let chore = create_test_chore_manual(&db, &bedrock_product.id, format!("bedrock overflow {i}"));
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            bedrock_overflowed = true;
+            break;
+        }
+    }
+    assert!(
+        bedrock_overflowed,
+        "Bedrock overflow must stay enabled when the OpenRouter switch is off"
     );
 }
