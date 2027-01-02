@@ -1055,7 +1055,7 @@ pub fn failing_check(name: &str) -> boss_github::RequiredCheckFailure {
 // ── No-op / trivial-diff skip gate ──────────────────────────
 //
 // Helper that creates a fixture with `last_reviewed_sha` already set on the
-// chore (simulating a prior review cycle) and stages a PR URL, then returns
+// chore (simulating a prior review cycle), stages a PR URL and declares delivery, then returns
 // everything needed to drive `on_stop` in a test.
 pub fn noop_skip_fixture(
     workspace_path: &Path,
@@ -1076,6 +1076,7 @@ pub fn noop_skip_fixture(
     }
     let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
     staged.record_if_unset(&execution_id, PR_URL);
+    declare_delivered(&db, &execution_id);
     let branch = expected_branch_name(&execution_id, &BranchNaming::BossExecPrefix, None);
     (dir, db, chore_id, execution_id, staged, branch)
 }

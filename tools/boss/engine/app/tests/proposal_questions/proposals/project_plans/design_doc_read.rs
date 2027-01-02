@@ -135,11 +135,17 @@ pub(super) fn fixture_with_pr_merge_executor_and_probe(
             .maybe_trunk_client(trunk_client)
             .build(),
     ));
+    let fx = into_design(fx.running());
+    // Exercise design-document verification from a bound PR without requiring
+    // a worker PR report or an explicit recovery authority.
     fx.server_state
         .feature_flags
-        .set("worker_terminal_protocol", false)
+        .set("proposal_only_pr_reports", false)
         .unwrap();
-    let fx = into_design(fx.running());
+    fx.server_state
+        .feature_flags
+        .set("pr_inference_recovery_only", false)
+        .unwrap();
     bind_pr(&fx, Some(PR_URL));
     fx.server_state
         .work_db

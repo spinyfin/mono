@@ -35,7 +35,7 @@ fn declare_delivery(db: &WorkDb, execution: &str, item: &str) {
 }
 
 #[tokio::test]
-async fn artifact_and_prose_reports_are_ignored_and_rollback_restores_each_reader() {
+async fn artifact_and_prose_reports_are_ignored_by_proposal_only_readers() {
     for prose in [false, true] {
         let workspace = tempdir().unwrap();
         let (_dir, db, _, item, execution) = fixture(workspace.path());
@@ -71,17 +71,6 @@ async fn artifact_and_prose_reports_are_ignored_and_rollback_restores_each_reade
         let outcome = handler.recheck_for_pr(&execution).await;
         assert!(db.get_execution(&execution).unwrap().status.is_live(), "{outcome:?}");
         assert!(handler.staged_pr_urls.candidates(&execution).is_empty());
-
-        // The master rollback also restores the old instructions and their
-        // consumers for an already-running old worker.
-        flags.set("worker_terminal_protocol", false).unwrap();
-        declare_delivery(&db, &execution, &item);
-        let outcome = handler.on_stop(&execution).await;
-        assert!(
-            matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == PR),
-            "{outcome:?}"
-        );
-        assert_eq!(db.task_pr_url(&item).unwrap().as_deref(), Some(PR));
     }
 }
 

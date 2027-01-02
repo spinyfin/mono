@@ -30,15 +30,9 @@ impl<S: ProposalServer> Default for WorkerFixture<S> {
 
 impl<S: ProposalServer> WorkerFixture<S> {
     pub fn new() -> Self {
-        let fx = Self::with_state(S::with_pr_state_checker(Arc::new(
+        Self::with_state(S::with_pr_state_checker(Arc::new(
             boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
-        )));
-        // Legacy seam tests select each consumer independently; protocol acceptance
-        // tests use with_state and production defaults.
-        fx.server_state
-            .set_fixture_flag("worker_terminal_protocol", false)
-            .unwrap();
-        fx
+        )))
     }
 
     pub fn new_running() -> Self {

@@ -130,11 +130,9 @@ macro_rules! completion_test_harness {
             })
         }
 
-        /// Feature-flag store matching [`TestHarness`]: production defaults except
-        /// `worker_terminal_protocol`, which stays off so historical
-        /// inference-recovery remains the default. Proposal consumption and
-        /// terminal declaration acceptance stay on. Tests that need the live
-        /// protocol replace this store.
+        /// Feature-flag store matching [`TestHarness`]: compatibility PR readers
+        /// and inference are enabled for reconstruction tests. Proposal-specific
+        /// tests replace this store with production defaults.
         pub fn harness_feature_flags(path: std::path::PathBuf) -> ::boss_feature_flags::FeatureFlagsStore {
             ::boss_feature_flags::FeatureFlagsStore::with_registries(
                 path,
@@ -142,7 +140,10 @@ macro_rules! completion_test_harness {
                     .iter()
                     .cloned()
                     .map(|mut spec| {
-                        if spec.name == "worker_terminal_protocol" {
+                        if matches!(
+                            spec.name,
+                            "proposal_only_pr_reports" | "pr_inference_recovery_only"
+                        ) {
                             spec.default_enabled = false;
                         }
                         spec

@@ -1693,7 +1693,6 @@ async fn run_declared_delivery_post_effects(
         work_db,
         collaborators,
         publisher,
-        feature_flags,
         structured_output_dir,
         execution,
         pr_url,
@@ -2073,7 +2072,6 @@ async fn run_declared_delivery_doc_link_detection(
     work_db: &crate::work::WorkDb,
     collaborators: &CompletionCollaborators,
     publisher: &dyn ExecutionPublisher,
-    feature_flags: &crate::feature_flags::FeatureFlagsStore,
     structured_output_dir: &std::path::Path,
     execution: &crate::work::WorkExecution,
     pr_url: &str,
@@ -2124,15 +2122,11 @@ async fn run_declared_delivery_doc_link_detection(
         }
     }
 
-    let proposals_first = feature_flags.is_enabled("followup_proposals_seam");
     if let Some((group, created)) = collaborators
         .attentions_detection
         .reconcile_task_followups(work_db, work_item_id, &execution.id, Some(structured_output_dir))
         .await
     {
-        if proposals_first {
-            tracing::info!(execution_id = %execution.id, count = created.len(), "run_done post-effects: reconciled uncovered follow-up fallback entries");
-        }
         for attention in created {
             publisher
                 .publish_frontend_event_on_product(

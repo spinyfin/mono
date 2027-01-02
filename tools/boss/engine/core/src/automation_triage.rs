@@ -36,9 +36,9 @@
 //! the parser accepted — every one was decided by
 //! [`crate::work::WorkDb::find_most_recent_open_task_for_automation`]'s
 //! DB-state recovery instead. This is not a parser bug (the parser accepts
-//! exactly the marker text the preamble instructs, see the
-//! `preamble_marker_examples_round_trip_through_the_validator` test below,
-//! and every known transcript-reading edge case — multi-turn concatenation,
+//! exactly the marker text the preamble instructs (the marker parser tests
+//! live in `boss_engine_driver::claude::structured_output`), and every known
+//! transcript-reading edge case — multi-turn concatenation,
 //! Stop-boundary flush races — already has a fix and regression test in
 //! `completion.rs`). It is that a single-shot agent asked to both
 //! investigate *and* end its very last line with an exact, bare, no-prose-
@@ -241,37 +241,13 @@ mod tests {
     }
 
     #[test]
-    fn triage_preamble_names_the_decision_artifact_and_keeps_the_marker() {
-        let preamble = render_triage_preamble(
-            &dedup_automation(),
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
-        assert!(
-            preamble.contains(ARTIFACT_PATH),
-            "preamble must name the artifact path the engine reads first"
-        );
-        assert!(
-            preamble.contains(r#"{"decision": "task", "task_id": "T42"}"#),
-            "preamble must show the artifact's wire form"
-        );
-        assert!(
-            preamble.contains("automation: task T42"),
-            "the marker fallback must survive alongside the file contract"
-        );
-    }
-
-    #[test]
     fn triage_claude_md_restates_marker_contract_and_omits_pr_mandate() {
-        let md = render_triage_claude_md("lease_abc", false);
+        let md = render_triage_claude_md("lease_abc");
         // The lease id is surfaced so a confused worker can describe itself.
         assert!(md.contains("lease_abc"));
-        // Restates the marker contract (the whole point of the triage run).
-        assert!(md.contains("automation: task"));
-        assert!(md.contains("automation: skip"));
+        // Restates the outcome declaration contract (the whole point of the triage run).
+        assert!(md.contains("propose automation-outcome --produced-task"));
+        assert!(md.contains("propose automation-outcome --skip"));
         assert!(
             md.contains("exactly one"),
             "triage CLAUDE.md must restate the exactly-one-marker contract",
@@ -301,7 +277,7 @@ mod tests {
 
     #[test]
     fn triage_claude_md_forbids_sub_agents_and_deferral() {
-        let md = render_triage_claude_md("lease_xyz", false);
+        let md = render_triage_claude_md("lease_xyz");
         // Must explicitly name the Agent tool and explain why it is forbidden
         // (the hang mode: no resume mechanism once a sub-agent is spawned).
         assert!(
@@ -323,7 +299,7 @@ mod tests {
 
     #[test]
     fn triage_claude_md_requires_early_decision_and_forbids_heavy_sweeps() {
-        let md = render_triage_claude_md("lease_lw", false);
+        let md = render_triage_claude_md("lease_lw");
         let lower = md.to_lowercase();
         // Decide-then-stop: emit the marker the moment the verdict is known.
         assert!(
@@ -341,48 +317,37 @@ mod tests {
         );
         // Bias to a decision under uncertainty rather than escalating verification.
         assert!(
-            md.contains("`skip`"),
+            md.contains("skip"),
             "triage CLAUDE.md must tell the worker to skip when it cannot cheaply confirm work",
         );
     }
 
     // -----------------------------------------------------------
     // Worker-proposal seam (worker-proposal-api-replace-fragile-worker-to-engine-seams.md,
-    // implementation task 11): `automation_outcome_proposals_seam` teaches
+    // implementation task 11): triage prompts always teach
     // `boss propose automation-outcome` instead of the legacy `automation:
     // task`/`automation: skip` markers, in both the triage preamble and
     // CLAUDE.md.
     // -----------------------------------------------------------
 
     #[test]
-    fn triage_claude_md_teaches_legacy_markers_when_seam_is_off() {
-        let md = render_triage_claude_md("lease_seam_off", false);
-        assert!(md.contains("automation: task <id>"));
-        assert!(md.contains("automation: skip — <one-line reason>"));
-        assert!(
-            !md.contains("boss propose automation-outcome"),
-            "seam off: must not teach a verb the engine won't yet read proposals-first for:\n{md}",
-        );
-    }
-
-    #[test]
-    fn triage_claude_md_teaches_boss_propose_verb_when_seam_is_on() {
-        let md = render_triage_claude_md("lease_seam_on", true);
+    fn triage_claude_md_teaches_boss_propose_verb() {
+        let md = render_triage_claude_md("lease_seam_on");
         assert!(
             md.contains("\"$BOSS_BIN\" propose automation-outcome --produced-task <id>"),
-            "seam on: must teach the produced-task verb form:\n{md}",
+            "must teach the produced-task verb form:\n{md}",
         );
         assert!(
             md.contains("\"$BOSS_BIN\" propose automation-outcome --skip --reason \"<one-line reason>\""),
-            "seam on: must teach the skip verb form with a worked example:\n{md}",
+            "must teach the skip verb form with a worked example:\n{md}",
         );
         assert!(
             !md.contains("automation: task <id>"),
-            "seam on: must not also teach the legacy marker grammar:\n{md}",
+            "must not also teach the legacy marker grammar:\n{md}",
         );
         assert!(
             !md.contains("automation: skip — <one-line reason>"),
-            "seam on: must not also teach the legacy marker grammar:\n{md}",
+            "must not also teach the legacy marker grammar:\n{md}",
         );
         // The lease id and no-PR posture still surface regardless of the seam.
         assert!(md.contains("lease_seam_on"));
@@ -404,14 +369,7 @@ mod tests {
             .created_at("2026-01-01")
             .updated_at("2026-01-01")
             .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
         let lower = preamble.to_lowercase();
         // Decide-then-stop.
         assert!(
@@ -455,33 +413,24 @@ mod tests {
         let declaration =
             crate::prompt_fragments::background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
         let stop_ends_run = "This run ends the moment you stop, so never end your turn to wait for a command.";
-        for seam_enabled in [false, true] {
-            let preamble = render_triage_preamble(
-                &automation,
-                "My Product",
-                &[],
-                &TriageContext::default(),
-                ARTIFACT_PATH,
-                seam_enabled,
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
+        let claude_md = render_triage_claude_md("lease_bg");
+        for (label, text) in [("preamble", preamble), ("CLAUDE.md", claude_md)] {
+            // The markdown renderer hard-wraps; compare on collapsed whitespace.
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(stop_ends_run) && !flat.contains(&declaration),
+                "triage {label} must not tell a single-stop run to wait by ending its turn:\n{text}",
             );
-            let claude_md = render_triage_claude_md("lease_bg", seam_enabled);
-            for (label, text) in [("preamble", preamble), ("CLAUDE.md", claude_md)] {
-                // The markdown renderer hard-wraps; compare on collapsed whitespace.
-                let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                assert!(
-                    flat.contains(stop_ends_run) && !flat.contains(&declaration),
-                    "triage {label} (seam_enabled={seam_enabled}) must not tell a single-stop run to wait by ending its turn:\n{text}",
-                );
-                let lower = flat.to_lowercase();
-                assert!(
-                    !lower.contains("wait for any external process"),
-                    "triage {label} (seam_enabled={seam_enabled}) must not carry the unconditional no-wait rule:\n{text}",
-                );
-                assert!(
-                    !lower.contains("idle-poll") && !lower.contains("do not run a long build in the background"),
-                    "triage {label} (seam_enabled={seam_enabled}) must not ban backgrounding outright:\n{text}",
-                );
-            }
+            let lower = flat.to_lowercase();
+            assert!(
+                !lower.contains("wait for any external process"),
+                "triage {label} must not carry the unconditional no-wait rule:\n{text}",
+            );
+            assert!(
+                !lower.contains("idle-poll") && !lower.contains("do not run a long build in the background"),
+                "triage {label} must not ban backgrounding outright:\n{text}",
+            );
         }
     }
 
@@ -500,14 +449,7 @@ mod tests {
             .created_at("2026-01-01")
             .updated_at("2026-01-01")
             .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
         // Must explicitly name the Agent tool and explain the hang risk.
         assert!(
             preamble.contains("Agent"),
@@ -531,73 +473,8 @@ mod tests {
         );
     }
 
-    /// Every literal `automation: task`/`automation: skip` example line the
-    /// preamble shows the agent must itself parse cleanly, so an edit to
-    /// either the preamble's wording or the validator's matching rules
-    /// cannot silently drift the two apart. The preamble shows three such
-    /// examples: the task marker, the duplicate-suspect skip marker, and
-    /// the generic skip marker.
     #[test]
-    fn preamble_marker_examples_round_trip_through_the_validator() {
-        let automation = Automation::builder()
-            .id("auto_rt")
-            .short_id(9i64)
-            .product_id("prod_1")
-            .name("clippy sweep")
-            .trigger(boss_protocol::AutomationTrigger::Schedule {
-                cron: "0 14 * * *".to_owned(),
-                timezone: "UTC".to_owned(),
-            })
-            .standing_instruction("fix any clippy warnings")
-            .created_at("2026-01-01")
-            .updated_at("2026-01-01")
-            .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
-
-        let marker_lines: Vec<&str> = preamble
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.to_lowercase().starts_with("automation:"))
-            .collect();
-        assert_eq!(
-            marker_lines.len(),
-            3,
-            "preamble must show exactly one task-marker example, one duplicate-skip-marker \
-             example, and one generic-skip-marker example, found: {marker_lines:?}",
-        );
-
-        let parse = |line: &str| {
-            let dir = std::env::temp_dir().join(format!("boss-triage-rt-{}-{}", std::process::id(), line.len()));
-            let decision = resolve_triage_decision(&crate::driver::ClaudeDriver, &dir, "exec_rt", Some(line));
-            let _ = std::fs::remove_dir_all(&dir);
-            decision
-        };
-        assert_eq!(
-            parse(marker_lines[0]),
-            TriageDecision::ProducedTask("T42".to_owned()),
-            "the preamble's own task-marker example must parse as the validator expects",
-        );
-        assert_eq!(
-            parse(marker_lines[1]),
-            TriageDecision::Skip("duplicate of Txxxx".to_owned()),
-            "the preamble's own duplicate-skip-marker example must parse as the validator expects",
-        );
-        assert_eq!(
-            parse(marker_lines[2]),
-            TriageDecision::Skip("<one-line reason>".to_owned()),
-            "the preamble's own generic-skip-marker example must parse as the validator expects",
-        );
-    }
-
-    #[test]
-    fn preamble_teaches_boss_propose_verb_when_seam_is_on() {
+    fn preamble_teaches_boss_propose_verb() {
         let automation = Automation::builder()
             .id("auto_rt_seam")
             .short_id(10i64)
@@ -611,35 +488,28 @@ mod tests {
             .created_at("2026-01-01")
             .updated_at("2026-01-01")
             .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            true,
-        );
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
         assert!(
             preamble.contains("\"$BOSS_BIN\" propose automation-outcome --produced-task T42"),
-            "seam on: preamble must teach the produced-task verb with a worked example:\n{preamble}",
+            "preamble must teach the produced-task verb with a worked example:\n{preamble}",
         );
         assert!(
             preamble.contains("\"$BOSS_BIN\" propose automation-outcome --skip --reason \"duplicate of Txxxx\""),
-            "seam on: preamble must teach the duplicate-skip verb form:\n{preamble}",
+            "preamble must teach the duplicate-skip verb form:\n{preamble}",
         );
         assert!(
             preamble.contains("\"$BOSS_BIN\" propose automation-outcome --skip --reason \"<one-line reason>\""),
-            "seam on: preamble must teach the generic-skip verb form:\n{preamble}",
+            "preamble must teach the generic-skip verb form:\n{preamble}",
         );
         assert!(
             !preamble
                 .lines()
                 .any(|line| line.trim().to_lowercase().starts_with("automation:")),
-            "seam on: preamble must not also teach the legacy marker grammar:\n{preamble}",
+            "preamble must not also teach the legacy marker grammar:\n{preamble}",
         );
         assert!(
             !preamble.contains(ARTIFACT_PATH) && !preamble.contains("Report it **both ways**"),
-            "seam on: preamble must not ask for the duplicate JSON artifact write when proposals are read first:\n{preamble}",
+            "preamble must not ask for the duplicate JSON artifact write when proposals are read first:\n{preamble}",
         );
     }
 
@@ -658,22 +528,15 @@ mod tests {
             .created_at("2026-01-01")
             .updated_at("2026-01-01")
             .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
         assert!(preamble.contains("triage"));
         assert!(preamble.contains("A3"));
         assert!(preamble.contains("My Product"));
         assert!(preamble.contains("fix any clippy warnings"));
         // Canonical selector so the agent's create resolves without --product.
         assert!(preamble.contains("--automation auto_123"));
-        assert!(preamble.contains("automation: task"));
-        assert!(preamble.contains("automation: skip"));
+        assert!(preamble.contains("propose automation-outcome --produced-task"));
+        assert!(preamble.contains("propose automation-outcome --skip"));
         assert!(preamble.contains("Do NOT do the work"));
     }
 
@@ -696,14 +559,7 @@ mod tests {
             .created_at("2026-01-01")
             .updated_at("2026-01-01")
             .build();
-        let preamble = render_triage_preamble(
-            &automation,
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
         assert!(
             preamble.contains("--target-file"),
             "preamble must include --target-file on the create command example",
@@ -717,7 +573,7 @@ mod tests {
             "preamble must explain the duplicate-suspect rejection",
         );
         assert!(
-            preamble.contains("automation: skip — duplicate of"),
+            preamble.contains("propose automation-outcome --skip --reason \"duplicate of"),
             "preamble must tell the agent to skip with a duplicate-of reason on a gate hit",
         );
     }
@@ -824,14 +680,7 @@ mod tests {
                 Some("https://github.com/spinyfin/mono/pull/9001"),
             ),
         ];
-        let preamble = render_triage_preamble(
-            &dedup_automation(),
-            "My Product",
-            &siblings,
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&dedup_automation(), "My Product", &siblings, &TriageContext::default());
 
         assert!(preamble.contains("Already tracked"), "section heading missing");
         assert!(preamble.contains("T101"), "must cite each sibling by friendly id");
@@ -851,8 +700,8 @@ mod tests {
             "the list is useless without the instruction not to re-file",
         );
         assert!(
-            preamble.contains("automation: skip — already tracked as T<n>"),
-            "must show the exact marker to emit instead of re-filing",
+            preamble.contains("propose automation-outcome --skip --reason \"already tracked as T<n>\""),
+            "must show the exact declaration to submit instead of re-filing",
         );
     }
 
@@ -860,23 +709,16 @@ mod tests {
     /// the already-tracked dedup skip example must teach `boss propose
     /// automation-outcome --skip`, not the legacy marker.
     #[test]
-    fn preamble_already_tracked_section_teaches_boss_propose_verb_when_seam_is_on() {
+    fn preamble_already_tracked_section_teaches_boss_propose_verb() {
         let siblings = [sibling(101, "Split engine/core/src/app.rs", "active", None)];
-        let preamble = render_triage_preamble(
-            &dedup_automation(),
-            "My Product",
-            &siblings,
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            true,
-        );
+        let preamble = render_triage_preamble(&dedup_automation(), "My Product", &siblings, &TriageContext::default());
         assert!(
             preamble.contains("\"$BOSS_BIN\" propose automation-outcome --skip --reason \"already tracked as T<n>\""),
-            "seam on: must show the boss propose form of the already-tracked skip:\n{preamble}",
+            "must show the boss propose form of the already-tracked skip:\n{preamble}",
         );
         assert!(
             !preamble.contains("automation: skip — already tracked as T<n>"),
-            "seam on: must not also show the legacy marker form:\n{preamble}",
+            "must not also show the legacy marker form:\n{preamble}",
         );
     }
 
@@ -885,14 +727,7 @@ mod tests {
     #[test]
     fn preamble_still_permits_distinct_findings() {
         let siblings = [sibling(101, "Split engine/core/src/app.rs", "active", None)];
-        let preamble = render_triage_preamble(
-            &dedup_automation(),
-            "My Product",
-            &siblings,
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&dedup_automation(), "My Product", &siblings, &TriageContext::default());
         assert!(
             preamble.contains("Genuinely different target"),
             "must tell the agent that a different file/crate is still fileable",
@@ -907,20 +742,13 @@ mod tests {
     /// read as licence to file, which is the opposite of the intent.
     #[test]
     fn preamble_omits_the_section_when_nothing_is_tracked() {
-        let preamble = render_triage_preamble(
-            &dedup_automation(),
-            "My Product",
-            &[],
-            &TriageContext::default(),
-            ARTIFACT_PATH,
-            false,
-        );
+        let preamble = render_triage_preamble(&dedup_automation(), "My Product", &[], &TriageContext::default());
         assert!(
             !preamble.contains("Already tracked"),
             "an empty sibling list must render no section",
         );
         // The rest of the contract is unaffected.
-        assert!(preamble.contains("automation: skip"));
+        assert!(preamble.contains("propose automation-outcome --skip"));
         assert!(preamble.contains("A7"));
     }
 }

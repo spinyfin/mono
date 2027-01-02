@@ -47,8 +47,8 @@ pub struct TriageContext {
 }
 
 /// `T<short_id>` when available, else the full task id — the reference form
-/// the skip-duplicate convention (`automation: skip — duplicate of <ref>`)
-/// expects the agent to cite back.
+/// the skip-duplicate convention (`propose automation-outcome --skip --reason
+/// "duplicate of <ref>"`) expects the agent to cite back.
 fn task_short_ref(task: &Task) -> String {
     match task.short_id {
         Some(n) => format!("T{n}"),
@@ -93,11 +93,8 @@ impl TriageContext {
 /// empty string when `context` has nothing to report (the common case —
 /// most triage runs have no overlapping sibling activity).
 ///
-/// `seam_enabled` mirrors the `automation_outcome_proposals_seam` feature
-/// flag (see [`render_triage_preamble`]'s doc) — it decides whether the
-/// duplicate-skip example teaches the legacy `automation: skip` marker or
-/// `boss propose automation-outcome --skip`.
-fn render_context_block(context: &TriageContext, seam_enabled: bool) -> String {
+/// The duplicate-skip example teaches `boss propose automation-outcome --skip`.
+fn render_context_block(context: &TriageContext) -> String {
     if context.in_flight.is_empty() && context.recently_merged.is_empty() {
         return String::new();
     }
@@ -108,20 +105,13 @@ one — check it before you decide. If your candidate overlaps one of these (sam
 file(s), same symbol, or clearly the same fix), do NOT create a new task. Instead \
 ",
     );
-    block.push_str(&if seam_enabled {
-        format!(
-            "declare the outcome as a skip:\n\n\
+    block.push_str(&format!(
+        "declare the outcome as a skip:\n\n\
 ```\n{boss} propose automation-outcome --skip --reason \"duplicate of <ref>\"\n```\n\n\
 citing the referenced id, e.g. `{boss} propose automation-outcome --skip --reason \
 \"duplicate of the sibling's short label\"`.\n\n",
-            boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
-        )
-    } else {
-        "end your final message with:\n\n\
-```\nautomation: skip — duplicate of <ref>\n```\n\n\
-citing the referenced id, e.g. `automation: skip — duplicate of the sibling's short label`.\n\n"
-            .to_owned()
-    });
+        boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
+    ));
     if !context.in_flight.is_empty() {
         block.push_str("Open (in flight):\n\n");
         for t in &context.in_flight {
@@ -148,95 +138,11 @@ citing the referenced id, e.g. `automation: skip — duplicate of the sibling's 
 /// Render the "you must end this run with exactly one outcome" section
 /// through the end of the preamble (single-shot mandate, lightweight-triage
 /// guidance, and hard guardrails) — kept as one coherent unit rather than
-/// word-by-word conditionals, since the prose throughout names whichever
-/// decision-declaration mechanism is active.
-///
-/// See [`render_triage_preamble`]'s doc for what `seam_enabled` gates, and
-/// what `decision_artifact_path` is.
-/// `false` reproduces the pre-migration `automation: task` / `automation:
-/// skip` marker-only text (plus the file-artifact contract); `true` teaches
-/// `boss propose automation-outcome` instead.
-fn render_decision_section(create_cmd: &str, decision_artifact_path: &str, seam_enabled: bool) -> String {
+/// word-by-word conditionals, since the prose throughout names the
+/// decision-declaration mechanism.
+fn render_decision_section(create_cmd: &str) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let stop_ends_run = crate::turn_end_wording::STOP_ENDS_RUN;
-    if !seam_enabled {
-        return format!(
-            "## You MUST report exactly one decision\n\n\
-Report it **both ways**, and make them agree:\n\n\
-1. **Write it to `{decision_artifact_path}`** — one JSON \
-object, either `{{\"decision\": \"task\", \"task_id\": \"T42\"}}` or \
-`{{\"decision\": \"skip\", \"reason\": \"<one line>\"}}`. That path is outside \
-the repo, so it never pollutes anything, and it is the channel the engine reads \
-first.\n\
-2. **End your final message with the matching marker line** (below), and nothing \
-after it. This is the fallback the engine uses if the file is missing.\n\n\
-The two lines your final message may end with:\n\n\
-- **If there is work to do** — create exactly **one** task, then emit:\n\n\
-  ```\n  {create_cmd}\n  ```\n\n\
-  **Declare every file you expect the task to touch** with one `--target-file <path>` \
-per file (repeatable; paths relative to the repo root). This is not optional prose — \
-the engine uses your declared files as the key for a duplicate-detection gate that \
-compares against every other automation's already-open work on this product. \
-Omitting a file you know you'll touch weakens that gate for every automation on this \
-product, not just this run. Add `--target-symbol <name>` (repeatable, optional) if \
-you can also name the specific function/type you're targeting.\n\n\
-  The command prints the new task id (e.g. `T42`). Then end your final message with \
-the line:\n\n\
-  ```\n  automation: task T42\n  ```\n\n\
-  **If the create command fails with a `duplicate-suspect of Txxxx` error**, do NOT \
-retry with a different name or description — the engine has already determined your \
-candidate is a near-certain duplicate of open task `Txxxx` and filed an attention item \
-for an operator to review. End your final message instead with:\n\n\
-  ```\n  automation: skip — duplicate of Txxxx\n  ```\n\n\
-- **If there is nothing appropriate to do right now**, end your final message with:\n\n\
-  ```\n  automation: skip — <one-line reason>\n  ```\n\n\
-## Single-shot mandate — no sub-agents, no deferral\n\n\
-This run is **single-shot**: the investigation AND the decision marker must both \
-happen within this session. The session ends the moment you stop responding.\n\n\
-- **Do NOT use the `Agent` tool.** Spawning a sub-agent provides no resume \
-mechanism — the session will hang waiting for a result that never returns.\n\
-- **Do NOT end any turn with deferred intent** such as \"I'll create the task \
-next\", \"Let me investigate further\", or \"I'll wait for the agent to finish\". \
-If you state an intent like \"Let me create the task\", you must follow through \
-immediately in that same turn — do not stop before you do.\n\
-- **Do NOT wait on external events** (CI, a PR merge, another run). All \
-investigation must happen inline using read-only actions (shell commands like \
-`grep`/`find`/`cat`, file reads, web searches). A command you run yourself is \
-governed by the build-command rule below, not by this one. Finish the \
-investigation before you make your decision.\n\
-- **If you create a task** with `{boss} task create --automation`, emit the \
-`automation: task <id>` marker **in the same response**, immediately after the \
-tool call returns with the task id. Do not stop between the tool call and the \
-marker.\n\n\
-## Keep it lightweight — decide, then stop\n\n\
-Triage is a quick judgement call, NOT an exhaustive verification. Your job is to \
-decide whether a concrete task is derivable — not to prove the repository's \
-state. A few targeted, read-only checks are enough.\n\n\
-- **Decide the moment you have enough signal, then STOP.** Emit your marker as \
-soon as you can tell whether actionable work exists. Do NOT run \"one more \
-confirming check\": re-proving a verdict you already hold is exactly how these \
-runs burn their whole budget and end with no marker.\n\
-- **Do NOT launch repo-wide or whole-repo build / clippy / lint / checkleft / \
-test sweeps.** A sweep that has to be waited on consumes the entire session and \
-produces no decision — this is the dominant reason these runs fail. Run any \
-check you do launch in the foreground and read its exit code directly. \
-{stop_ends_run}\n\
-- **If you cannot cheaply confirm that actionable work exists, `skip`.** An \
-inconclusive quick check is grounds to skip, not to escalate to a heavier \
-sweep — the automation fires again on its next schedule. A `skip` is a \
-successful, expected outcome; burning the whole session and stopping without a \
-marker is the only real failure here.\n\n\
-## Hard guardrails\n\n\
-- **Do NOT do the work yourself.** Do not edit files, do not commit, do not open a \
-PR. A separate worker executes the task you create. Your only deliverable is the \
-decision marker (and, if applicable, the one `{boss} task create --automation` call).\n\
-- **Create at most one task.** The automation enforces an open-task cap; a second \
-`{boss} task create --automation` call in this run will be rejected.\n\
-- **Emit exactly one marker line**, as the very last line of your final message. \
-Zero markers (or more than one) is treated as an inconclusive run and retried — it \
-is NOT a skip.\n"
-        );
-    }
     format!(
         "## You MUST report exactly one decision\n\n\
 Declare the outcome with `{boss} propose automation-outcome` (below), \
@@ -318,14 +224,8 @@ the latest call's outcome is used.\n"
 /// would be worse than none: "Already tracked: (none)" reads as licence to
 /// file, which is not the nudge this is for.
 ///
-/// `seam_enabled` mirrors the `automation_outcome_proposals_seam` feature
-/// flag (see [`render_triage_preamble`]'s doc) — it decides whether the
-/// already-tracked skip example teaches the legacy `automation: skip`
-/// marker or `boss propose automation-outcome --skip`.
-fn render_already_tracked_section(
-    siblings: &[boss_engine_storage_values::AutomationSiblingTask],
-    seam_enabled: bool,
-) -> String {
+/// The already-tracked skip example teaches `boss propose automation-outcome --skip`.
+fn render_already_tracked_section(siblings: &[boss_engine_storage_values::AutomationSiblingTask]) -> String {
     if siblings.is_empty() {
         return String::new();
     }
@@ -355,17 +255,11 @@ task is only partly done. Re-filing is the single most expensive failure mode he
 it dispatches a second worker onto work already in progress, produces a competing \
 PR, and leaves a human to untangle which one to keep. ",
     );
-    section.push_str(&if seam_enabled {
-        format!(
-            "Declare it as a skip:\n\n\
+    section.push_str(&format!(
+        "Declare it as a skip:\n\n\
         ```\n  {boss} propose automation-outcome --skip --reason \"already tracked as T<n>\"\n  ```\n\n",
-            boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
-        )
-    } else {
-        "End the run with:\n\n\
-        ```\n  automation: skip — already tracked as T<n>\n  ```\n\n"
-            .to_owned()
-    });
+        boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
+    ));
     section.push_str(
         "Judgement calls:\n\n\
         - **Same file or module, different angle** (\"split it\" vs \"add tests to \
@@ -385,29 +279,22 @@ run.\n\n",
 
 /// Render the CLAUDE.md for a triage worker ([`crate::workspace_files::WorkerKind::Triage`]).
 ///
-/// A triage worker is **not** an implementer: its deliverable is a decision
-/// marker, never a pull request. It therefore MUST NOT receive the standard
+/// A triage worker is **not** an implementer: its deliverable is a single
+/// outcome declaration, never a pull request. It therefore MUST NOT receive the standard
 /// implementation-worker CLAUDE.md (rendered by
 /// [`crate::workspace_files::render_claude_md`] for
 /// [`crate::workspace_files::WorkerKind::Standard`]), which states "a task is not
 /// complete until a PR exists / PR creation is your terminal act / print the
 /// PR URL as the last line of your final response". Those instructions
-/// directly contradict the triage marker contract in
+/// directly contradict the triage outcome contract in
 /// [`render_triage_preamble`]; a worker caught between the two ends its run
 /// with a PR-shaped summary (or stops because `jj diff` is empty) and never
-/// emits a marker, so the run is finalised `failed_will_retry` /
+/// declares an outcome, so the run is finalised `failed_will_retry` /
 /// "triage ended without a decision marker". This CLAUDE.md restates the
-/// marker contract and the no-work / no-PR posture, and omits the PR-delivery
+/// outcome contract and the no-work / no-PR posture, and omits the PR-delivery
 /// mandate entirely (the engine worker-setup triage denylist is
 /// the suspenders to this belt).
-///
-/// `automation_outcome_proposals_seam_enabled` mirrors the
-/// `automation_outcome_proposals_seam` feature flag — see
-/// [`render_triage_preamble`]'s doc for what it gates; the same flag value
-/// must be threaded to both functions for one spawn so the worker's
-/// preamble and CLAUDE.md never disagree about which decision-declaration
-/// mechanism is live.
-pub fn render_triage_claude_md(lease_id: &str, automation_outcome_proposals_seam_enabled: bool) -> String {
+pub fn render_triage_claude_md(lease_id: &str) -> String {
     format!(
         "# Boss triage rules\n\
          \n\
@@ -427,7 +314,7 @@ pub fn render_triage_claude_md(lease_id: &str, automation_outcome_proposals_seam
          {absolute_paths}\
          \n\
          {boundaries_and_coordinator}",
-        decision_contract = claude_md_decision_contract(automation_outcome_proposals_seam_enabled),
+        decision_contract = claude_md_decision_contract(),
         lease = lease_id,
         absolute_paths = crate::prompt_fragments::absolute_paths_fragment(),
         boundaries_and_coordinator = crate::prompt_fragments::boundaries_and_probes_fragment(),
@@ -436,95 +323,12 @@ pub fn render_triage_claude_md(lease_id: &str, automation_outcome_proposals_seam
 
 /// Render the triage CLAUDE.md's "Triage mandate" through "Do NOT do the
 /// work" sections — kept as one coherent unit (rather than word-by-word
-/// conditionals) since the prose throughout names whichever
-/// decision-declaration mechanism is active. Mirrors
-/// [`render_decision_section`]'s two-branch shape; see
-/// [`render_triage_preamble`]'s doc for what `seam_enabled` gates.
-fn claude_md_decision_contract(seam_enabled: bool) -> String {
+/// conditionals) since the prose throughout names the decision-declaration
+/// mechanism.
+fn claude_md_decision_contract() -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let stop_ends_run = crate::turn_end_wording::STOP_ENDS_RUN;
-    if !seam_enabled {
-        return format!(
-            "## Triage mandate (HARD CONSTRAINT)\n\
-         \n\
-         **There is NO pull-request deliverable for a triage run.** Your only\n\
-         deliverable is a single decision marker.\n\
-         \n\
-         Your final message MUST end with **exactly one** of these two lines,\n\
-         and nothing after it:\n\
-         \n\
-         - `automation: task <id>` — after creating **exactly one** task with\n\
-           `{boss} task create --automation <automation-id> --name \"…\" --description \"…\" \\`\n\
-           `  --target-file <path> [--target-file <path> ...]` (repeat `--target-file`\n\
-           once per file you expect to touch — declaring targets is required, not\n\
-           optional; the command prints the new task id, e.g. `T42`). If this fails\n\
-           with `duplicate-suspect of Txxxx`, do not retry — end with\n\
-           `automation: skip — duplicate of Txxxx` instead.\n\
-         - `automation: skip — <one-line reason>` — when nothing appropriate\n\
-           exists right now (a normal, expected outcome on most runs).\n\
-         \n\
-         Zero markers, or more than one, is treated as an inconclusive run and\n\
-         retried — it is NOT a skip. Concluding \"nothing to do\" is a `skip`,\n\
-         never a silent end.\n\
-         \n\
-         ## Single-shot mandate — no sub-agents, no deferral\n\
-         \n\
-         This run is **single-shot**: investigation AND the decision marker must\n\
-         both happen within this session. The session ends the moment you stop.\n\
-         \n\
-         - **Do NOT spawn a sub-agent or delegate this investigation to\n\
-           another session.** That provides no resume mechanism — it will\n\
-           hang the session indefinitely.\n\
-         - **Do NOT defer to a later turn.** If you say \"I'll create the task\n\
-           next\" or \"Let me wait for the agent\", you must complete that action\n\
-           immediately in the same turn — the session will NOT give you another.\n\
-         - **If you run `{boss} task create --automation`**, emit the\n\
-           `automation: task <id>` marker in the **same response**, right after\n\
-           the tool call returns the task id. Do not stop between the two.\n\
-         \n\
-         ## Keep it lightweight — decide, then stop\n\
-         \n\
-         Triage is a quick judgement call, NOT an exhaustive verification.\n\
-         Decide whether a concrete task is derivable; do not try to prove the\n\
-         repository's state. A few targeted, read-only checks are enough.\n\
-         \n\
-         - **Decide the moment you have enough signal, then STOP.** Emit your\n\
-           marker as soon as you can tell whether actionable work exists. Do\n\
-           NOT run \"one more confirming check\" — re-proving a verdict you\n\
-           already hold is how these runs burn their whole budget and stop\n\
-           with no marker.\n\
-         - **Do NOT launch repo-wide build / clippy / lint / checkleft / test\n\
-           sweeps.** A sweep that has to be waited on consumes the whole\n\
-           session and yields no decision — the dominant failure mode here.\n\
-           Run any check you do launch in the foreground and read its exit\n\
-           code directly. {stop_ends_run}\n\
-         - **If you cannot cheaply confirm actionable work exists, `skip`.**\n\
-           An inconclusive quick check is grounds to skip, not to escalate to\n\
-           a heavier sweep — the automation re-fires on its schedule. A skip\n\
-           is a successful outcome; stopping with no marker is the failure.\n\
-         \n\
-         ## Do NOT do the work (tool calls for these are denied)\n\
-         \n\
-         A separate worker executes the task you create. You only decide and\n\
-         emit the marker. Forbidden here:\n\
-         \n\
-         - Editing or writing any file (`Edit`, `Write`).\n\
-         - Committing or pushing (`jj git push`, `git push`).\n\
-         - Opening, merging, closing, editing, or commenting on a PR\n\
-           (`gh pr create/merge/close/edit/comment/review`) or running\n\
-           `{cube} pr create`/`{cube} pr update`.\n\
-         - Filing or updating GitHub issues.\n\
-         \n\
-         Do NOT create a PR, do NOT push a branch, and do NOT print a PR URL —\n\
-         none of that applies to a triage run. Investigate read-only (`grep`,\n\
-         `find`, `cat`, `jj log`/`show`/`diff`, etc.), then create at most one\n\
-         task and emit your marker.\n\
-         \n",
-            boss = boss,
-            cube = cube
-        );
-    }
     format!(
         "## Triage mandate (HARD CONSTRAINT)\n\
          \n\
@@ -635,32 +439,14 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 /// it does, skip with a citation instead of burning a worker on a
 /// duplicate that then has to be closed by hand.
 ///
-/// `decision_artifact_path` is the engine-owned file the agent writes its
-/// decision to when `automation_outcome_proposals_seam_enabled` is `false`
-/// ([`StructuredOutputKind::TriageDecision`]), paired with the legacy marker
-/// fallback. When `automation_outcome_proposals_seam_enabled` is `true`, the
-/// engine reads `worker_proposals` first, so the prompt asks only for
-/// `boss propose automation-outcome`.
-///
-/// `automation_outcome_proposals_seam_enabled` mirrors the
-/// `automation_outcome_proposals_seam` feature flag — the same flag
-/// `completion::WorkerCompletionHandler::finalize_automation_triage`
-/// reads for the engine's read path,
-/// threaded here so the two halves of the migration move together: a
-/// triage worker must never be taught a verb the engine won't yet read
-/// proposals-first for, and flipping the flag off must restore today's
-/// marker-only preamble exactly. `false` teaches the legacy `automation:
-/// task` / `automation: skip` markers verbatim; `true` teaches `boss
-/// propose automation-outcome --produced-task <id>` / `--skip --reason
-/// "..."` instead, submitted right after the still-sanctioned, direct `boss
-/// task create --automation` call this design does not mediate.
+/// The preamble teaches `boss propose automation-outcome --produced-task <id>`
+/// / `--skip --reason "..."`, submitted right after the still-sanctioned,
+/// direct `boss task create --automation` call this design does not mediate.
 pub fn render_triage_preamble(
     automation: &Automation,
     product_name: &str,
     siblings: &[boss_engine_storage_values::AutomationSiblingTask],
     context: &TriageContext,
-    decision_artifact_path: &str,
-    automation_outcome_proposals_seam_enabled: bool,
 ) -> String {
     let a_id = automation
         .short_id
@@ -672,13 +458,9 @@ pub fn render_triage_preamble(
         automation.id,
         boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION,
     );
-    let context_block = render_context_block(context, automation_outcome_proposals_seam_enabled);
-    let already_tracked = render_already_tracked_section(siblings, automation_outcome_proposals_seam_enabled);
-    let decision_section = render_decision_section(
-        &create_cmd,
-        decision_artifact_path,
-        automation_outcome_proposals_seam_enabled,
-    );
+    let context_block = render_context_block(context);
+    let already_tracked = render_already_tracked_section(siblings);
+    let decision_section = render_decision_section(&create_cmd);
     format!(
         "You are a maintenance **triage** agent for automation `{a_id}` on product \
 \"{product_name}\". Your session cwd is already a fresh checkout of this product's \

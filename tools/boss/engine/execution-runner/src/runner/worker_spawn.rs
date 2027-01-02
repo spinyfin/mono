@@ -86,18 +86,9 @@ pub struct ComposedWorkerSpawn {
     pub review_deferral: Option<String>,
 }
 
-/// Editorial + worker-proposal-seam knobs [`compose_worker_spawn`] threads
-/// into prompt composition, bundled into one named struct (rather than
-/// positional bools) so call sites state what they are setting.
-///
-/// `automation_outcome_proposals_seam_enabled` does not feed
-/// `ExecutionPromptParams` at all (triage executions render
-/// [`crate::automation_triage::render_triage_preamble`] directly, bypassing
-/// the standard prompt composition), and it ALSO gates the triage worker's
-/// CLAUDE.md (`crate::automation_triage::render_triage_claude_md`, threaded
-/// separately via `crate::worker_setup::WorkerSetupInput` — see
-/// `runner::pane_spawn`'s spawn call site for where both are computed from
-/// the same flag read).
+/// Editorial knobs [`compose_worker_spawn`] threads into prompt composition,
+/// bundled into one named struct (rather than positional bools) so call sites
+/// state what they are setting.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WorkerSpawnOpts {
@@ -106,8 +97,6 @@ pub struct WorkerSpawnOpts {
     pub editorial_enabled: bool,
     #[builder(default)]
     pub max_embed_diff_lines: u64,
-    #[builder(default)]
-    pub automation_outcome_proposals_seam_enabled: bool,
     /// Internal selection shared by prompt and rules preparation; not a runtime flag.
     #[builder(default)]
     pub worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
@@ -1088,7 +1077,6 @@ pub async fn compose_worker_spawn(
         review_signal_checks,
         editorial_enabled,
         max_embed_diff_lines,
-        automation_outcome_proposals_seam_enabled,
         worker_terminal_protocol,
         bazel_workspace,
         repo_guidance,
@@ -1430,8 +1418,6 @@ pub async fn compose_worker_spawn(
                     &product_name,
                     &siblings,
                     &triage_context,
-                    &crate::structured_output::default_path_string(&execution.id, StructuredOutputKind::TriageDecision),
-                    automation_outcome_proposals_seam_enabled,
                 );
                 with_bazel_caching_rule(prompt)
             }

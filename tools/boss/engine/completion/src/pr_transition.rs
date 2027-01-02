@@ -1762,11 +1762,10 @@ impl WorkerCompletionHandler {
         // `boss propose followup-task` already upserted the member into the
         // `followup` attention group synchronously at submission time
         // (`crate::work::proposal_apply::stage_followup_task_in_transaction`).
-        // FALLBACK (counted when `followup_proposals_seam` is on): the
-        // engine-owned structured-output artifact (a `FollowupEntry` JSON
-        // array). A no-op when the artifact is absent; idempotent across
-        // re-runs via the store's content dedup. Worker transcripts are not
-        // scanned.
+        // FALLBACK: the engine-owned structured-output artifact (a
+        // `FollowupEntry` JSON array). A no-op when the artifact is absent;
+        // idempotent across re-runs via the store's content dedup. Worker
+        // transcripts are not scanned.
         //
         // Follow-ups are inherently multi-item — a worker may mix
         // `boss propose followup-task` with the artifact for items the CLI
@@ -1783,7 +1782,6 @@ impl WorkerCompletionHandler {
         // find nothing (or, if reusing the same artifact path, fail to
         // parse it as `FollowupEntry` and log spurious noise).
         if !is_design_postmortem {
-            let followup_proposals_first = self.feature_flags.is_enabled("followup_proposals_seam");
             // Same generalisation as the postmortem branch above: collect a
             // remote worker's Followups artifact before reading it. Best
             // effort — followups are optional by design (module doc on
@@ -1815,11 +1813,6 @@ impl WorkerCompletionHandler {
                 )
                 .await;
             if let Some((ref group, ref created)) = followups_result {
-                if followup_proposals_first {
-                    for _ in created {
-                        self.record_followup_fallback_hit(&completion.execution, "reconcile_task_followups");
-                    }
-                }
                 self.publish_attentions_created(group, created).await;
             }
         }
@@ -2710,13 +2703,14 @@ mod observation_seam_tests {
         .unwrap()
         .unwrap();
 
-        // Explicit rollback keeps the historical declaration-free completion path.
+        // The stored plan is still pending editorial review.
         let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
             dir.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
-        flags.set("worker_terminal_protocol", false).unwrap();
+        flags.set("proposal_only_pr_reports", false).unwrap();
+        flags.set("pr_inference_recovery_only", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

@@ -108,20 +108,11 @@ fn metadata_followup_fixture(workspace_path: &Path, description: String) -> (Tem
 }
 
 fn harness_flags(path: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    Arc::new(crate::feature_flags::FeatureFlagsStore::with_registries(
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         path.join("feature-flags.toml"),
-        crate::feature_flags::REGISTRY
-            .iter()
-            .cloned()
-            .map(|mut spec| {
-                if spec.name == "worker_terminal_protocol" {
-                    spec.default_enabled = false;
-                }
-                spec
-            })
-            .collect(),
-        crate::feature_flags::EXPERIMENT_REGISTRY.clone(),
-    ))
+    ));
+    flags.load().unwrap();
+    flags
 }
 
 /// Description-only follow-up: after the engine verifies the origin PR

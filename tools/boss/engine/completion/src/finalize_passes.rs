@@ -108,8 +108,7 @@ impl WorkerCompletionHandler {
     /// the automation-triage-outcome seam migration, the worst-failing seam
     /// in the design's inventory: a measurement of 67 consecutive
     /// `produced_task` finalizations found none decided by a valid marker):
-    /// when `automation_outcome_proposals_seam` is on, this reads the execution's
-    /// `automation_outcome` worker-proposal row FIRST, via
+    /// this reads the execution's `automation_outcome` worker-proposal row FIRST, via
     /// [`Self::automation_outcome_from_proposal`] — task 6's applier
     /// (`crate::work::proposal_apply::apply_automation_outcome`) already
     /// decided it synchronously and provenance-checked at submission time, so
@@ -175,12 +174,7 @@ impl WorkerCompletionHandler {
         }
         let automation_id = execution.work_item_id.clone();
 
-        let automation_outcome_proposals_first = self.feature_flags.is_enabled("automation_outcome_proposals_seam");
-        let (from_proposal, proposal_row_existed) = if automation_outcome_proposals_first {
-            self.automation_outcome_from_proposal(&execution.id)
-        } else {
-            (None, false)
-        };
+        let (from_proposal, proposal_row_existed) = self.automation_outcome_from_proposal(&execution.id);
         let used_proposal = from_proposal.is_some();
 
         let ((outcome, produced_task_id, detail), completion_source): (AutomationTriageDecision, &'static str) =
@@ -196,7 +190,7 @@ impl WorkerCompletionHandler {
             detail.as_deref(),
         ) {
             Ok(true) => {
-                if automation_outcome_proposals_first && !used_proposal {
+                if !used_proposal {
                     self.record_automation_outcome_fallback_hit(
                         execution,
                         detail.as_deref().unwrap_or(""),
@@ -326,7 +320,7 @@ impl WorkerCompletionHandler {
                 tracing::warn!(
                     execution_id,
                     ?err,
-                    "automation_outcome_proposals_seam: failed to look up proposals for this \
+                    "automation outcome proposal: failed to look up proposals for this \
                      execution; falling back to the legacy marker parser",
                 );
                 return (None, false);
@@ -378,7 +372,7 @@ impl WorkerCompletionHandler {
                     execution_id,
                     proposal_id = %latest.id,
                     state = %latest.state,
-                    "automation_outcome_proposals_seam: newest automation_outcome proposal is \
+                    "automation outcome proposal: newest automation_outcome proposal is \
                      unexpectedly not Applied/Rejected; falling back to the legacy marker parser",
                 );
                 return (None, true);
@@ -387,7 +381,7 @@ impl WorkerCompletionHandler {
                 tracing::warn!(
                     execution_id,
                     proposal_id = %latest.id,
-                    "automation_outcome_proposals_seam: newest automation_outcome proposal is \
+                    "automation outcome proposal: newest automation_outcome proposal is \
                      unexpectedly Expired (not an in-flight-only kind); falling back to the \
                      legacy marker parser",
                 );

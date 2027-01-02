@@ -569,20 +569,34 @@ async fn question_answer_is_recorded_when_dispatch_cannot_create_an_execution() 
 #[tokio::test]
 async fn question_edit_between_acceptance_and_finalize_is_not_overwritten() {
     let (state, _dir, execution_id, task_id) = live_chore_execution();
-    state.feature_flags.set("worker_terminal_protocol", false).unwrap();
     state
         .work_db
         .connect()
         .unwrap()
         .execute("UPDATE tasks SET kind = 'project_task' WHERE id = ?1", [&task_id])
         .unwrap();
-    submitted(
-        call_with_peer(
-            &state,
-            Some(std::process::id() as libc::pid_t),
-            submit_request(&execution_id, ProposalKind::RunDone, operator_question_payload()),
+    // Record the run_done declaration directly through work-db so finalization
+    // has not run yet, opening the acceptance-to-finalize window.
+    let accepted = state
+        .work_db
+        .submit_worker_proposal_with_guide_liveness_and_flags(
+            boss_work_db::SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &task_id,
+                kind: ProposalKind::RunDone,
+                payload_json: &operator_question_payload().to_string(),
+                idempotency_key: "run-done-edit-race",
+            },
+            None,
+            &|_| true,
+            boss_work_db::ProposalApplyFlags::default(),
         )
-        .await,
+        .unwrap()
+        .expect("run_done proposal should be accepted");
+    assert_eq!(accepted.proposal.state, boss_protocol::ProposalState::Applied);
+    assert!(
+        !state.work_db.get_execution(&execution_id).unwrap().status.is_terminal(),
+        "execution must remain non-terminal between acceptance and late finalization"
     );
     state
         .work_db

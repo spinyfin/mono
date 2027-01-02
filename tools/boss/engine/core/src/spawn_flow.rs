@@ -847,7 +847,6 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
         .execution_kind(input.execution_kind.clone())
         .maybe_task_kind(input.task_kind.clone())
         .worker_kind(input.worker_kind.clone())
-        .automation_outcome_proposals_seam_enabled(input.automation_outcome_proposals_seam_enabled)
         .worker_terminal_protocol(input.worker_terminal_protocol)
         .is_review_supervisor(input.is_review_supervisor)
         .is_post_merge_reviewer(input.is_post_merge_reviewer)

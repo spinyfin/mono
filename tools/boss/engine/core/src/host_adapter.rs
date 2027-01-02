@@ -733,18 +733,12 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 /// spawns leave [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol
 /// in experiments.
 fn remote_spawn_opts(
-    flags: &boss_feature_flags::FeatureFlagsStore,
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
 ) -> WorkerSpawnOpts {
-    let terminal_policy = flags.worker_terminal_policy();
     WorkerSpawnOpts::builder()
-        .worker_terminal_protocol(if terminal_policy.normal_instructions {
-            crate::worker_setup::WorkerTerminalProtocol::Normal
-        } else {
-            crate::worker_setup::WorkerTerminalProtocol::Legacy
-        })
+        .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
@@ -1153,7 +1147,6 @@ impl HostAdapter for SshHostAdapter {
         // Keep prompt and generated-rules feature gates on the same values.
         let bazel_workspace = self.probe_remote_bazel_workspace(&workspace).await;
         let spawn_opts = remote_spawn_opts(
-            &self.feature_flags,
             self.cfg.work.max_review_embed_diff_lines,
             bazel_workspace,
             self.repo_guidance.clone(),
@@ -2015,67 +2008,40 @@ mod tests {
     use async_trait::async_trait;
 
     #[test]
-    fn ssh_preparation_reads_live_terminal_policy_including_rollback() {
+    fn ssh_preparation_uses_the_permanent_terminal_policy() {
         use crate::worker_setup::WorkerTerminalProtocol;
-        let dir = tempfile::tempdir().unwrap();
-        let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-        for normal in [true, false, true] {
-            flags.set("worker_terminal_protocol", normal).unwrap();
-            let opts = remote_spawn_opts(&flags, 0, None, None);
-            assert_eq!(
-                opts.worker_terminal_protocol,
-                if normal {
-                    WorkerTerminalProtocol::Normal
-                } else {
-                    WorkerTerminalProtocol::Legacy
-                }
-            );
-            let setup = crate::worker_setup::WorkerSetupInput::builder()
-                .run_id("run-terminal-policy")
-                .lease_id("lease-terminal-policy")
-                .workspace_path(PathBuf::from("/tmp/workspace"))
-                .events_socket_path(PathBuf::from("/tmp/events.sock"))
-                .boss_event_path(PathBuf::from("/tmp/boss-event"))
-                .execution_kind("chore_implementation")
-                .worker_terminal_protocol(opts.worker_terminal_protocol)
-                .build();
-            let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
-            assert!(
-                rules.contains("propose done --outcome blocked"),
-                "worker rules must keep the mandatory done declaration when worker_terminal_protocol is {normal}: {rules}"
-            );
-        }
+        let opts = remote_spawn_opts(0, None, None);
+        assert_eq!(opts.worker_terminal_protocol, WorkerTerminalProtocol::Normal);
+        let setup = crate::worker_setup::WorkerSetupInput::builder()
+            .run_id("run-terminal-policy")
+            .lease_id("lease-terminal-policy")
+            .workspace_path(PathBuf::from("/tmp/workspace"))
+            .events_socket_path(PathBuf::from("/tmp/events.sock"))
+            .boss_event_path(PathBuf::from("/tmp/boss-event"))
+            .execution_kind("chore_implementation")
+            .worker_terminal_protocol(opts.worker_terminal_protocol)
+            .build();
+        let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
+        assert!(
+            rules.contains("propose done --outcome blocked"),
+            "worker rules must keep the mandatory done declaration: {rules}"
+        );
     }
 
     #[test]
     fn remote_spawn_opts_carry_the_merge_review_policy() {
-        let opts = remote_spawn_opts(
-            &boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()),
-            0,
-            None,
-            None,
-        );
+        let opts = remote_spawn_opts(0, None, None);
         let owner = "linkedin-multiproduct";
         let expected = crate::merge_poller::review_signal_checks_for_owner(owner);
         assert!(!expected.is_empty(), "fixture owner must have human-gated checks");
         assert_eq!((opts.review_signal_checks)(owner), expected);
     }
 
-    /// The remote spawn path reads terminal policy but resolves no
-    /// experiment arms: every remote run records an empty set and is never
-    /// treated.
+    /// The remote spawn path resolves no experiment arms: every remote run
+    /// records an empty set and is never treated.
     #[test]
     fn remote_spawn_opts_carry_no_experiment_arms() {
-        assert!(
-            remote_spawn_opts(
-                &boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()),
-                0,
-                None,
-                None,
-            )
-            .experiment_arms
-            .is_empty()
-        );
+        assert!(remote_spawn_opts(0, None, None).experiment_arms.is_empty());
     }
 
     fn run_occupancy_script(workspace: &Path) -> String {
@@ -2646,7 +2612,7 @@ mod tests {
         let chore = crate::test_support::create_test_chore(db, &product.id, "Widget import");
         let execution = crate::test_support::create_ready_chore_execution(db, &chore.id);
         let item = WorkItem::Chore(chore);
-        let opts = remote_spawn_opts(&flags, 0, Some(true), None);
+        let opts = remote_spawn_opts(0, Some(true), None);
         assert!(opts.feature_flags.is_none());
         let launch = adapter
             .prepare_launch(

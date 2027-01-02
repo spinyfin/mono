@@ -209,16 +209,11 @@ impl WorkerCompletionHandler {
     /// Shared fallback-hit recorder every proposal-backed seam uses: bumps
     /// `counter` and logs a WARN carrying the seam name, the signal/marker
     /// kind, and `detail` — a channel-neutral description of what triggered
-    /// the legacy path. For the follow-ups seam, which has no single marker
-    /// line, `detail` names which legacy source fired
-    /// (`"reconcile_task_followups"` for the structured-output artifact —
-    /// see [`Self::record_followup_fallback_hit`]).
+    /// the legacy path.
     ///
     /// `reason` is the human-readable statement of *why* the legacy path
-    /// fired, logged verbatim in the WARN — callers that only ever hit the
-    /// "no proposal row at all" case pass the fixed message below via
-    /// [`Self::record_proposal_fallback_hit_no_row`]; callers whose fallback
-    /// can also be reached with a row present but undecidable (e.g.
+    /// fired, logged verbatim in the WARN. Callers whose fallback can be
+    /// reached with a row present but undecidable (e.g.
     /// [`Self::record_automation_outcome_fallback_hit`]) pass a reason that
     /// says so, so the WARN doesn't contradict a more specific WARN logged
     /// moments earlier for the same event.
@@ -243,49 +238,10 @@ impl WorkerCompletionHandler {
         );
     }
 
-    /// Convenience wrapper for the common case: no `worker_proposals` row
-    /// existed at all for this execution/kind, so the legacy path is the
-    /// only source of truth. See [`Self::record_proposal_fallback_hit`].
-    pub(super) fn record_proposal_fallback_hit_no_row(
-        &self,
-        execution: &crate::work::WorkExecution,
-        counter: &'static crate::metrics::CounterHandle,
-        seam: &str,
-        kind: &str,
-        detail: &str,
-    ) {
-        self.record_proposal_fallback_hit(
-            execution,
-            counter,
-            seam,
-            kind,
-            detail,
-            "no worker_proposals row found for this execution/kind",
-        );
-    }
-
-    /// Count one legacy-chain hit for the follow-ups seam and log a WARN.
-    /// Called once per genuinely new follow-up the legacy structured-output
-    /// artifact recorded (i.e. once per member `crate::pr_transition`'s
-    /// followups block actually inserted, not once per call — a
-    /// `followup_task` proposal already covering that member's
-    /// `proposed_name` is filtered out for free by
-    /// [`crate::work::WorkDb::reconcile_attentions`]'s content dedup before
-    /// this is reached). `source` names which legacy path fired.
-    pub(super) fn record_followup_fallback_hit(&self, execution: &crate::work::WorkExecution, source: &str) {
-        self.record_proposal_fallback_hit_no_row(
-            execution,
-            &FOLLOWUP_FALLBACK_HIT,
-            "followup_proposals_seam",
-            "followup_task",
-            source,
-        );
-    }
-
     /// Count one legacy-chain hit for the automation-triage-outcome seam
     /// (design implementation task 11) and log a WARN. Called by
-    /// `finalize_automation_triage` only when `automation_outcome_proposals_seam`
-    /// is on, no `automation_outcome` proposal existed for the execution, AND
+    /// `finalize_automation_triage` only when no `automation_outcome`
+    /// proposal existed for the execution, AND
     /// `finalize_automation_triage_run` actually recorded the legacy-derived
     /// outcome (`Ok(true)`). `detail` carries the same human-readable
     /// detail string the legacy path recorded onto the `automation_runs` row,
@@ -317,7 +273,7 @@ impl WorkerCompletionHandler {
         self.record_proposal_fallback_hit(
             execution,
             &AUTOMATION_OUTCOME_FALLBACK_HIT,
-            "automation_outcome_proposals_seam",
+            "automation_outcome",
             "automation_outcome",
             detail,
             reason,
@@ -355,10 +311,7 @@ impl WorkerCompletionHandler {
             outcome,
             StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. } | StopOutcome::ReviewerEnqueued { .. }
         );
-        let terminal_policy = self.feature_flags.worker_terminal_policy();
-        // Legacy revision prompts do not teach PR reporting.
-        if (terminal_policy.normal_instructions || execution.kind != ExecutionKind::RevisionImplementation) && finalized
-        {
+        if finalized {
             self.record_pr_created_fallback_hit(execution, source, row_existed);
         }
     }
@@ -643,9 +596,9 @@ impl WorkerCompletionHandler {
     /// The only channel is the typed declaration: a `run_done` proposal
     /// carrying [`boss_protocol::RunDoneOutcome::NoChangesNeeded`]
     /// (`boss propose done --outcome no-changes-needed`), read from the
-    /// durable stamp `apply_run_done` writes. The early Stop-boundary branch
-    /// accepts the declaration for non-revision runs; revisions take their
-    /// own gated path.
+    /// durable stamp `apply_run_done` writes unconditionally. Terminal
+    /// declaration consumption is permanent; revisions take their own
+    /// contribution-checked path.
     ///
     /// The worker's prose is never consulted: a run that stops
     /// without declaring is "gave up / not done" and falls through to the

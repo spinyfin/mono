@@ -138,16 +138,11 @@ async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_n
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("followup_proposals_seam", true).unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
     let detector = StubPrDetector::ok(Some("https://github.com/foo/bar/pull/42"));
     let TestHarness { handler, .. } = engine_harness(db.clone(), detector);
     let handler = handler
         .with_feature_flags(flags)
-        .with_metrics(metrics.clone())
         .with_structured_output_dir(out_dir.path().to_path_buf());
 
     handler.on_stop(&execution_id).await;
@@ -172,16 +167,10 @@ async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_n
         "the proposal-covered item must not duplicate, but the genuinely new artifact entry must \
          still land",
     );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.followup_task"),
-        Some(1),
-        "one genuinely new follow-up came from the artifact, so the fallback-hit counter \
-         must count exactly that one",
-    );
 }
 
 #[tokio::test]
-async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
+async fn followup_artifact_lands_when_no_proposal_exists() {
     let workspace = tempdir().unwrap();
     let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
     let out_dir = tempdir().unwrap();
@@ -196,16 +185,11 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("followup_proposals_seam", true).unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
     let detector = StubPrDetector::ok(Some("https://github.com/foo/bar/pull/42"));
     let TestHarness { handler, .. } = engine_harness(db.clone(), detector);
     let handler = handler
         .with_feature_flags(flags)
-        .with_metrics(metrics.clone())
         .with_structured_output_dir(out_dir.path().to_path_buf());
 
     handler.on_stop(&execution_id).await;
@@ -220,60 +204,6 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
         1,
         "no proposal existed, so the structured-output artifact must still be reconciled; \
          got {members:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.followup_task"),
-        Some(1),
-        "the artifact path fired, so the seam's fallback-hit counter must increment",
-    );
-}
-
-#[tokio::test]
-async fn followup_artifact_lands_with_seam_off_without_counting_fallback_hit() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
-    let out_dir = tempdir().unwrap();
-    write_followups_artifact(
-        out_dir.path(),
-        &execution_id,
-        r#"[{"proposed_name":"Add retry to the X client","proposed_description":"bounded retry with jitter"}]"#,
-    );
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    // This suite exercises artifact reconciliation, not the new
-    // declaration-versus-recovery authority.
-    flags.set("pr_inference_recovery_only", false).unwrap();
-    let metrics = Arc::new(Registry::new());
-    register_metrics(&metrics);
-
-    let detector = StubPrDetector::ok(Some("https://github.com/foo/bar/pull/42"));
-    let TestHarness { handler, .. } = engine_harness(db.clone(), detector);
-    let handler = handler
-        .with_feature_flags(flags)
-        .with_metrics(metrics.clone())
-        .with_structured_output_dir(out_dir.path().to_path_buf());
-
-    handler.on_stop(&execution_id).await;
-
-    let groups = db
-        .list_attention_groups(&product_id, None, Some(&chore_id), Some("followup"), None)
-        .unwrap();
-    assert_eq!(groups.len(), 1, "expected exactly one followup group; got {groups:?}");
-    let members = db.list_attentions_for_group(&groups[0].id).unwrap();
-    assert_eq!(
-        members.len(),
-        1,
-        "with the seam off, the structured-output artifact must still be reconciled; \
-         got {members:?}",
-    );
-    assert_eq!(
-        metrics.counter_value("worker_proposals.fallback_hit.followup_task"),
-        Some(0),
-        "with the seam off, reconciling the artifact must not increment the fallback-hit counter",
     );
 }
 

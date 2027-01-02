@@ -61,10 +61,12 @@ pub use experiments::{
 };
 mod route_trials;
 pub use flags::*;
+mod terminal_policy;
 pub use route_trials::{
     Products, ROUTE_TRIALS, Repos, RouteTrialSpec, TrialCandidate, TrialEligibility, TrialGuardrails,
     TrialRootEligibility, assign_trial_arm, route_trial_spec, trial_state,
 };
+pub use terminal_policy::WorkerTerminalPolicy;
 
 /// Local registries for tests that must not borrow production flag or
 /// experiment entries as fixtures. Always compiled so dependent crates can

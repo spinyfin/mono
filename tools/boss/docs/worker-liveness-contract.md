@@ -381,9 +381,7 @@ The failure this replaces (2026-12-01): a worker was starting on a task whose de
 
 Standard workers use the same directive in their brief and written rules: finish the work, publish with Cube, verify the published head, submit `boss propose pr-created --url <PR URL>` and observe acceptance, then submit `boss propose done` last. Revisions report their newly published contribution to the existing PR. No-change and blocked outcomes without a publication submit only `done`. No-change completion still waits for the driver's terminal boundary and command evidence. Review and automation result channels retain their specialized contracts.
 
-`worker_terminal_protocol` defaults on. Its effective policy always enables PR proposal consumption and terminal declaration acceptance. Local launch, SSH and spoke prompt/rules preparation, proposal application, Stop, completion rechecks and pending-finalization recovery use this policy. PR reporting remains nonterminal; association validation, revision contribution checks and the unanswered-ask backstop still apply.
-
-For rollback, `bossctl flags set worker_terminal_protocol false` restores legacy instructions only. Proposal consumption and terminal declaration acceptance stay on. Drain or rebrief workers before changing their completion contract. Restore normal mode with `bossctl flags set worker_terminal_protocol true`; no restart or database edit is required. Already accepted proposals remain durable and idempotent, including declarations awaiting finalization after an engine restart.
+Terminal instructions, PR proposal consumption and terminal declaration acceptance are permanent. Local launch, SSH and spoke prompt/rules preparation, proposal application, Stop, completion rechecks and pending-finalization recovery use this policy. PR reporting remains nonterminal; association validation, revision contribution checks and the unanswered-ask backstop still apply. Already accepted proposals remain durable and idempotent across engine restarts.
 
 Acceptance coverage runs the real `boss` executable against private engine sockets with kernel peer attribution and the production submission, database and finalization handlers. GitHub, workspace and pane collaborators are deterministic. The registry drives Claude, Codex, Bedrock, Grok, Agy, Agy third-party and Kiro cases, including actual written rules in both brief sizes and Codex polling guidance. Primary, revision, no-change and blocked cases, refusal/retry, duplicate reports and restored engine state are covered by `app_test`'s `worker_terminal_protocol` tests. This is isolated protocol acceptance, not live model-provider or SSH-host certification; Goose and OpenCode are not registered drivers. `runner_test` covers real brief composition, and `completion_test` covers proposal consumption, contribution checks and the nudge backstop. Inference recovery remains a separate compatibility path. PR artifact/prose readers now require the rollback policy described below.
 
@@ -402,20 +400,20 @@ An open worker-blocked attention does not hold this back, although it does hold 
 
 ### PR report retirement and compatibility window
 
-`proposal_only_pr_reports` defaults on and takes effect only while `worker_terminal_protocol` is on. Completion ignores PR artifacts and driver final-message PR prose, skips remote collection of `PrUrl`, and ignores legacy-origin candidates staged before a live toggle. Shared review, triage and follow-up structured outputs are unchanged. Hook observations and cold PR discovery retain their separate recovery policy; disabling self-reported readers does not retire inference.
+`proposal_only_pr_reports` defaults on and independently controls PR report authority. Completion ignores PR artifacts and driver final-message PR prose, skips remote collection of `PrUrl`, and ignores legacy-origin candidates staged before a live toggle. Shared review, triage and follow-up structured outputs are unchanged. Hook observations and cold PR discovery retain their separate recovery policy; disabling self-reported readers does not retire inference.
 
 A declared PR delivery, including a revision, requires an applied `pr_created` proposal belonging to that execution. Association is checked against the work item's branches or the revision chain root's bound PR. An inherited binding, artifact, transcript URL or cold lookup cannot replace the report. Submission finalization, Stop and poller recovery use the same resolver. Missing, rejected, malformed or unrelated reports fail delivery visibly; transient association lookup failures retain the declaration for retry. Duplicate reports remain idempotent and persisted reports survive restart. No-change and blocked outcomes retain their existing handling and require no PR report.
 
 The production trial was reviewed and reader retirement approved by the repo owner on December 21, 2026. The recorded review reports 151/151 completed executions through proposals in the preceding 24 hours, with no pre-upgrade live workers remaining. Its 72-hour comparison reports 522 proposal completions and four other completions, all older than 24 hours: three normal review completions (two review-guide Stop paths and one review artifact), and one Grok revision on [PR #5249](https://github.com/spinyfin/mono/pull/5249) closed through `stop_sha_delta` after publishing without a proposal. That isolated fallback was explained and had not recurred in the reviewed window. These are the approved trial observations, not measurements made by the completion tests or a claim of live provider certification.
 
-The compatibility window lasts until legacy rollback is explicitly retired. Old implementations, artifact paths, driver producers and transport support remain available; nothing is deleted. All pre-upgrade workers were drained at approval. If an old worker is subsequently resumed or legacy instructions are enabled, use rollback before it completes: policy follows the current runtime flags, not the age of an already-delivered prompt.
+The compatibility window lasts until legacy rollback is explicitly retired. Old implementations, artifact paths, driver producers and transport support remain available; nothing is deleted. All pre-upgrade workers were drained at approval. If an old worker is subsequently resumed, use rollback before it completes: policy follows the current runtime flags, not the age of an already-delivered prompt.
 
-For reader-only rollback, run `bossctl flags set proposal_only_pr_reports false`. It immediately restores PR artifact/prose reads, remote PR collection, staged legacy candidates and the previous bound/staged/cold declared-delivery fallback, including revisions. It keeps proposal instructions and consumers enabled. Alternatively, `bossctl flags set worker_terminal_protocol false` restores legacy instructions while keeping proposal consumers enabled. Neither rollback deletes accepted proposals or undoes terminal transitions. To re-enable reader retirement, drain or rebrief legacy workers, then enable both `worker_terminal_protocol` and `proposal_only_pr_reports`. No restart or database edit is needed.
+For reader-only rollback, run `bossctl flags set proposal_only_pr_reports false`. It immediately restores PR artifact/prose reads, remote PR collection, staged legacy candidates and the previous bound/staged/cold declared-delivery fallback, including revisions. It keeps proposal instructions and consumers enabled. The rollback does not delete accepted proposals or undo terminal transitions. To re-enable reader retirement, drain or rebrief legacy workers, then enable `proposal_only_pr_reports`. No restart or database edit is needed.
 
 ### PR inference is recovery-only
 
-`pr_inference_recovery_only` defaults on and is effective under
-`worker_terminal_protocol`. Hook capture, cold branch lookup, poller
+`pr_inference_recovery_only` defaults on and independently controls inference
+authority. Hook capture, cold branch lookup, poller
 rechecks and repair sweeps may record PR evidence, but they do not by
 themselves complete a run. The final transition accepts either an applied
 `boss propose done` declaration or an attributed recovery: a confirmed
@@ -451,8 +449,7 @@ branch-keyed Stop lookup) is `cold_lookup`; `stop_proposal` is
 
 For rollback, `bossctl flags set pr_inference_recovery_only false` restores
 the previous PR-state inference decisions while retaining association,
-base, revision-contribution and teardown guards. Setting
-`worker_terminal_protocol` false also disables this switch.
+base, revision-contribution and teardown guards.
 
 ## Idle workers after recording a PR
 

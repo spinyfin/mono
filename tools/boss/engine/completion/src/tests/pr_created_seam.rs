@@ -3,28 +3,25 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 //!
 //! Theme: PR-created-declaration worker-proposal consumption. Mirrors the
-//! `automation_outcome_proposals_seam` tests in `t11.rs`, adapted to the
-//! PR-detection ladder's shape: instead of one `finalize_*` entry point,
+//! automation-outcome proposal-first consumption tests in `t11.rs`, adapted
+//! to the PR-detection ladder's shape: instead of one `finalize_*` entry point,
 //! `pr_created_from_proposal` is consulted from both `on_stop_inner` and
 //! `recheck_for_pr`, and every OTHER source that reaches the shared
 //! `finalize_pr_transition` funnel counts as a fallback.
 
 use super::*;
 
-fn enable_pr_created_seam() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
+fn permanent_terminal_flags() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
     let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
+    let path = flags_dir.path().join("feature-flags.toml");
+    let flags = crate::feature_flags::FeatureFlagsStore::new(path.clone());
     flags.load().unwrap();
-    flags.set("worker_terminal_protocol", false).unwrap();
-    (flags, flags_dir)
-}
-
-fn enable_pr_created_and_run_done_seams() -> (Arc<crate::feature_flags::FeatureFlagsStore>, TempDir) {
-    let (flags, flags_dir) = enable_pr_created_seam();
-    flags.set("worker_terminal_protocol", true).unwrap();
-    (flags, flags_dir)
+    // These tests cover the proposal-first ladder with compatibility readers enabled.
+    flags.set("proposal_only_pr_reports", false).unwrap();
+    flags.set("pr_inference_recovery_only", false).unwrap();
+    let restored = Arc::new(crate::feature_flags::FeatureFlagsStore::new(path));
+    restored.load().unwrap();
+    (restored, flags_dir)
 }
 
 /// `source` values on `finalize_pr_transition`'s terminalize/teardown log
@@ -71,7 +68,7 @@ async fn pr_created_proposals_first_uses_proposal_url_surviving_an_empty_staging
     // URL — proves the proposal, not the cold path, decided the outcome.
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/999"));
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -116,7 +113,7 @@ async fn pr_created_proposals_first_falls_back_to_the_ladder_and_counts_the_hit(
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/12"));
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -129,6 +126,7 @@ async fn pr_created_proposals_first_falls_back_to_the_ladder_and_counts_the_hit(
             None,
         )));
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/12"),
@@ -170,7 +168,7 @@ async fn pr_created_proposals_first_via_recheck_for_pr_uses_proposal_and_skips_d
     .unwrap();
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/999"));
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -257,7 +255,7 @@ async fn pr_created_proposal_recheck_defers_a_mid_turn_revision() {
         .set_head_oid(Ok("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()))
         .await;
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), detector.clone());
     let outcome = handler
@@ -309,7 +307,7 @@ async fn pr_created_proposals_first_rejected_proposal_falls_back_to_the_ladder()
     assert_eq!(rejected.proposal.state, ProposalState::Rejected);
 
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/12"));
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -333,7 +331,7 @@ async fn pr_created_proposals_first_rejected_proposal_falls_back_to_the_ladder()
 async fn pr_created_fallback_counter_ignores_non_ladder_finalization_sources() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db, StubPrDetector::ok(None));
@@ -384,7 +382,7 @@ async fn pr_created_proposal_for_revision_rejects_a_url_other_than_the_bound_cha
         .unwrap();
     assert_eq!(submitted.proposal.state, ProposalState::Applied);
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
     let outcome = handler.with_feature_flags(flags).on_stop(&execution_id).await;
@@ -403,7 +401,7 @@ async fn pr_created_proposal_for_revision_rejects_a_url_other_than_the_bound_cha
     assert!(revision.pr_url.is_none(), "revision tasks never own a PR URL");
 }
 
-/// An Applied `pr_created` row is not enough to finalize a primary
+/// An applied `pr_created` row is not enough to finalize a primary
 /// execution: a `delivered` declaration is still required, matching the
 /// staged-URL arm this proposal arm short-circuits.
 #[tokio::test]
@@ -420,7 +418,7 @@ async fn pr_created_proposal_without_run_done_leaves_primary_execution_live_on_s
     .unwrap()
     .unwrap();
 
-    let (flags, _flags_dir) = enable_pr_created_and_run_done_seams();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let handler = handler
         .with_feature_flags(flags)
@@ -461,7 +459,7 @@ async fn pr_created_proposal_without_run_done_leaves_primary_execution_live_on_r
     .unwrap()
     .unwrap();
 
-    let (flags, _flags_dir) = enable_pr_created_and_run_done_seams();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let handler = handler
         .with_feature_flags(flags)
@@ -508,7 +506,7 @@ async fn pr_created_proposal_with_delivered_run_done_finalizes_on_stop() {
     .unwrap()
     .unwrap();
 
-    let (flags, _flags_dir) = enable_pr_created_and_run_done_seams();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let handler = handler
         .with_feature_flags(flags)
@@ -565,7 +563,7 @@ async fn pr_created_proposal_accepts_a_resumed_execution_on_the_predecessor_bran
     .unwrap();
 
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/999"));
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -627,7 +625,7 @@ async fn pr_created_proposal_uses_an_earlier_applied_row_after_a_rejected_redecl
     assert_eq!(second.proposal.state, ProposalState::Rejected);
 
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/999"));
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -672,7 +670,7 @@ async fn pr_created_proposal_falls_through_when_the_pr_head_does_not_identify_th
     .unwrap();
 
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/12"));
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -716,7 +714,7 @@ async fn pr_created_proposal_for_revision_matching_bound_pr_finalizes_on_stop() 
     .unwrap();
 
     let detector = StubPrDetector::ok(Some("https://github.com/spinyfin/mono/pull/999"));
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -783,7 +781,7 @@ async fn pr_created_proposal_for_revision_falls_through_when_the_contribution_ga
     let verifier = StubBranchVerifier::ok("boss/test");
     verifier.set_head_oid(Ok(head_before.to_owned())).await;
 
-    let (flags, _flags_dir) = enable_pr_created_seam();
+    let (flags, _flags_dir) = permanent_terminal_flags();
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let logs = crate::test_support::log_capture::install();
     let log_offset = logs.lock().len();
