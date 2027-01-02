@@ -78,9 +78,9 @@ pub(super) fn map_materialized_entries(
             continue;
         }
         let description = projected_description(entry, index);
-        let Some(task) = unique(created, &used, |task| task.name == entry.title.trim()).or_else(|| {
-            unique(created, &used, |task| description == task.description)
-        }) else {
+        let Some(task) = unique(created, &used, |task| task.name == entry.title.trim())
+            .or_else(|| unique(created, &used, |task| description == task.description))
+        else {
             continue;
         };
         used.insert(task.id.clone());
@@ -172,8 +172,7 @@ fn unique<'a>(
 
 fn projected_description(entry: &ProjectPlanEntry, index: usize) -> String {
     let projected = project_entry(entry, index);
-    let (stored, _, _) =
-        boss_engine_effort::resolve_effort_provenance_for_create(projected.description, None, None);
+    let (stored, _, _) = boss_engine_effort::resolve_effort_provenance_for_create(projected.description, None, None);
     stored.trim().to_owned()
 }
 
@@ -185,8 +184,7 @@ fn insert_mapping(
     task: &Created,
 ) -> Result<()> {
     let mut projected = project_entry(entry, index);
-    let (stored, _, _) =
-        boss_engine_effort::resolve_effort_provenance_for_create(projected.description, None, None);
+    let (stored, _, _) = boss_engine_effort::resolve_effort_provenance_for_create(projected.description, None, None);
     projected.description = stored.trim().to_owned();
     conn.execute(
         "INSERT OR IGNORE INTO project_plan_entry_tasks
