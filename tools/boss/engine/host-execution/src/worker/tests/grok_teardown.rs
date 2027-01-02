@@ -4,7 +4,9 @@ use super::{
 };
 use crate::homes;
 use crate::worker::Supervisor;
-use crate::worker::grok_teardown::override_settle_window;
+use crate::worker::grok_teardown::{
+    last_settle_diag, override_first_poll_delay, override_lookup_delay, override_settle_window,
+};
 use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
 use boss_protocol_spoke::v1::ResultCode;
 use std::io::Write;
@@ -147,6 +149,30 @@ async fn grok_stop_times_out_within_bound_when_turn_completed_never_arrives() {
     let started = Instant::now();
     let stopped = supervisor.execute(&stop_command(), false, 1).await;
     let elapsed = started.elapsed();
+    let sent = fake.sent.lock().unwrap().clone();
+    let escape_sent = sent
+        .iter()
+        .any(|args| args.last().map(String::as_str) == Some("Escape"));
+    let failed = stopped.code != ResultCode::Ok as i32
+        || elapsed < Duration::from_millis(50)
+        || elapsed >= Duration::from_millis(800)
+        || !escape_sent;
+    if failed {
+        match last_settle_diag() {
+            Some(diag) => {
+                eprintln!(
+                    "{}",
+                    diag.line("grok_stop_times_out_within_bound_when_turn_completed_never_arrives")
+                );
+            }
+            None => {
+                eprintln!(
+                    "HOST_EXEC_FLAKE_DIAG grok_stop_times_out_within_bound_when_turn_completed_never_arrives \
+                     window=80ms keys_sent={sent:?} elapsed={elapsed:?} (no settle diag)"
+                );
+            }
+        }
+    }
     assert_eq!(stopped.code, ResultCode::Ok as i32, "{}", stopped.reason);
     assert!(stopped.reason.is_empty(), "{}", stopped.reason);
     assert_eq!(
@@ -161,17 +187,84 @@ async fn grok_stop_times_out_within_bound_when_turn_completed_never_arrives() {
         elapsed < Duration::from_millis(800),
         "stop must not overrun the advertised settle bound (elapsed={elapsed:?})"
     );
-
-    let sent = fake.sent.lock().unwrap().clone();
-    assert!(
-        sent.iter()
-            .any(|args| args.last().map(String::as_str) == Some("Escape")),
-        "Escape must still be sent: {sent:?}"
-    );
+    assert!(escape_sent, "Escape must still be sent: {sent:?}");
     assert!(
         !fake.killed.lock().unwrap().is_empty(),
         "session must still be killed after the bound"
     );
+}
+
+/// Lookup delay used to consume the shortened settle window before Escape.
+/// Session-file lookup is on its own budget so production stop still interrupts.
+#[tokio::test]
+async fn grok_stop_sends_escape_when_lookup_exhausts_the_short_settle_window() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTmux::default());
+    live(&fake);
+    let (supervisor, _env) = spawned_grok(&root, fake.clone()).await;
+    let (events, updates) = session_files(&supervisor);
+    write_open_turn(&events, &updates);
+    let _window = override_settle_window(Duration::from_millis(80));
+    let _delay = override_lookup_delay(Duration::from_millis(120));
+
+    let started = Instant::now();
+    let stopped = supervisor.execute(&stop_command(), false, 1).await;
+    let elapsed = started.elapsed();
+    let sent = fake.sent.lock().unwrap().clone();
+    let escape_sent = sent
+        .iter()
+        .any(|args| args.last().map(String::as_str) == Some("Escape"));
+    if !escape_sent && let Some(diag) = last_settle_diag() {
+        eprintln!(
+            "{}",
+            diag.line("grok_stop_sends_escape_when_lookup_exhausts_the_short_settle_window")
+        );
+    }
+    assert_eq!(stopped.code, ResultCode::Ok as i32, "{}", stopped.reason);
+    assert!(escape_sent, "Escape must still be sent after a slow lookup: {sent:?}");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "stop must not overrun the advertised settle bound (elapsed={elapsed:?})"
+    );
+    assert!(!fake.killed.lock().unwrap().is_empty());
+}
+
+/// First-poll I/O used to consume the shortened settle window before Escape.
+/// Production stop still interrupts when the first transcript poll times out.
+#[tokio::test]
+async fn grok_stop_sends_escape_when_first_poll_exhausts_the_short_settle_window() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTmux::default());
+    live(&fake);
+    let (supervisor, _env) = spawned_grok(&root, fake.clone()).await;
+    let (events, updates) = session_files(&supervisor);
+    write_open_turn(&events, &updates);
+    let _window = override_settle_window(Duration::from_millis(80));
+    let _delay = override_first_poll_delay(Duration::from_millis(120));
+
+    let started = Instant::now();
+    let stopped = supervisor.execute(&stop_command(), false, 1).await;
+    let elapsed = started.elapsed();
+    let sent = fake.sent.lock().unwrap().clone();
+    let escape_sent = sent
+        .iter()
+        .any(|args| args.last().map(String::as_str) == Some("Escape"));
+    if !escape_sent && let Some(diag) = last_settle_diag() {
+        eprintln!(
+            "{}",
+            diag.line("grok_stop_sends_escape_when_first_poll_exhausts_the_short_settle_window")
+        );
+    }
+    assert_eq!(stopped.code, ResultCode::Ok as i32, "{}", stopped.reason);
+    assert!(
+        escape_sent,
+        "Escape must still be sent after a slow first poll: {sent:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "stop must not overrun the advertised settle bound (elapsed={elapsed:?})"
+    );
+    assert!(!fake.killed.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

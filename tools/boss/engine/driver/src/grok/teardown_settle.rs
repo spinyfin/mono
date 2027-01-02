@@ -241,6 +241,33 @@ async fn send_interrupt_gesture_via<T: GrokSettleTransport + Send + ?Sized>(
     crate::send_interrupt_gesture(plan.as_ref(), &mut SettleInterruptSink(transport)).await
 }
 
+/// Floor applied to the first transcript poll and to interrupt send so a
+/// nearly-elapsed settle window cannot skip Escape. Kill without the
+/// interrupt never gives Grok a chance to emit `turn_completed`.
+const GROK_TEARDOWN_INTERRUPT_FLOOR: Duration = Duration::from_millis(100);
+
+enum InterruptSend {
+    Sent,
+    Failed,
+    TimedOut,
+}
+
+async fn send_interrupt_with_floor<T: GrokSettleTransport + Send + ?Sized>(
+    deadline: tokio::time::Instant,
+    plan: Option<InterruptPlan>,
+    transport: &mut T,
+) -> InterruptSend {
+    let send_budget = remaining_budget(deadline).max(GROK_TEARDOWN_INTERRUPT_FLOOR);
+    match tokio::time::timeout(send_budget, send_interrupt_gesture_via(plan, transport)).await {
+        Ok(Ok(())) => InterruptSend::Sent,
+        Ok(Err(err)) => {
+            transport.on_send_error(err);
+            InterruptSend::Failed
+        }
+        Err(_) => InterruptSend::TimedOut,
+    }
+}
+
 /// Bounded Grok ACP settle state machine over caller-supplied [`GrokSettleTransport`].
 pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
     mut deadline: tokio::time::Instant,
@@ -249,10 +276,17 @@ pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
     transport: &mut T,
 ) -> GrokSettleResult {
     let mut progress = GrokTurnProgress::default();
-    if timeout_remaining(deadline, transport.poll(&mut progress))
+    // Transcript tail I/O can exceed a shortened or nearly-elapsed window.
+    // Give the first poll the same floor as interrupt send; if it still
+    // times out, interrupt anyway so an open turn we failed to observe can
+    // emit `turn_completed` before kill.
+    let first_poll_budget = remaining_budget(deadline).max(GROK_TEARDOWN_INTERRUPT_FLOOR);
+    if tokio::time::timeout(first_poll_budget, transport.poll(&mut progress))
         .await
-        .is_none()
+        .is_err()
     {
+        transport.on_cancel_start(&progress);
+        let _ = send_interrupt_with_floor(deadline, plan, transport).await;
         return GrokSettleResult {
             status: GrokSettleStatus::TimedOut,
             progress,
@@ -280,13 +314,10 @@ pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
         }
         GrokSettleDecision::CancelAndWait { expected_completed } => {
             transport.on_cancel_start(&progress);
-            match timeout_remaining(deadline, send_interrupt_gesture_via(plan, transport)).await {
-                Some(Ok(())) => Some(expected_completed),
-                Some(Err(err)) => {
-                    transport.on_send_error(err);
-                    None
-                }
-                None => {
+            match send_interrupt_with_floor(deadline, plan, transport).await {
+                InterruptSend::Sent => Some(expected_completed),
+                InterruptSend::Failed => None,
+                InterruptSend::TimedOut => {
                     return GrokSettleResult {
                         status: GrokSettleStatus::TimedOut,
                         progress,
@@ -471,9 +502,48 @@ mod tests {
         let result = settle_open_turn(deadline, Duration::from_millis(10), None, &mut transport).await;
         let elapsed = started.elapsed();
         assert_eq!(result.status, GrokSettleStatus::TimedOut);
+        assert_eq!(
+            transport.keys_sent, 1,
+            "a first poll that never returns must still send Escape before teardown proceeds"
+        );
         assert!(
             elapsed < Duration::from_millis(400),
             "stalled poll must be bounded by deadline (elapsed={elapsed:?})"
+        );
+    }
+
+    struct OpenTurnThenExpireDeadline {
+        keys_sent: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl GrokSettleTransport for OpenTurnThenExpireDeadline {
+        type Error = ();
+
+        async fn poll(&mut self, progress: &mut GrokTurnProgress) {
+            progress.fold_events([turn_started()]);
+            progress.fold_updates([update_activity()]);
+        }
+
+        async fn send_key(&mut self, _key: &'static str) -> Result<(), Self::Error> {
+            self.keys_sent += 1;
+            Ok(())
+        }
+
+        fn after_initial_poll(&mut self, _progress: &GrokTurnProgress) -> Option<tokio::time::Instant> {
+            Some(tokio::time::Instant::now())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_wait_still_sends_interrupt_when_the_window_already_elapsed() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let mut transport = OpenTurnThenExpireDeadline { keys_sent: 0 };
+        let result = settle_open_turn(deadline, Duration::from_millis(10), None, &mut transport).await;
+        assert_eq!(result.status, GrokSettleStatus::TimedOut);
+        assert_eq!(
+            transport.keys_sent, 1,
+            "CancelAndWait must still send Escape after lookup/poll exhaust the settle window"
         );
     }
 }

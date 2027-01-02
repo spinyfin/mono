@@ -82,6 +82,12 @@ pub(crate) fn materialise_feature_flags_replica(
 /// Apply the flags that shape home provisioning from this host's replica, and
 /// return whether Antigravity drivers should be credit aware.
 pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> bool {
+    #[cfg(test)]
+    let _switch_lock = replica_switch_lock::acquire_if_needed();
+    apply_replica_switches_unlocked(environment)
+}
+
+fn apply_replica_switches_unlocked(environment: &BTreeMap<String, String>) -> bool {
     let Some(path) = environment.get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV) else {
         return false;
     };
@@ -89,6 +95,55 @@ pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> 
     boss_engine_driver::scoped_home::apply_buildkite_cli_delegate_flag(path);
     boss_engine_driver::codex::apply_batched_command_results_flag(path);
     boss_engine_driver::agy::credit_preference_enabled(path)
+}
+
+/// Process-wide replica switches are applied from spawn as well as from the
+/// tests that assert them. Hold this across apply-and-assert so a concurrent
+/// spawn cannot flip the switch in between. Re-entrant on the holding thread
+/// so restore-on-drop can take the same lock.
+#[cfg(test)]
+pub(crate) fn hold_replica_switch_lock() -> replica_switch_lock::Guard {
+    replica_switch_lock::acquire_if_needed()
+}
+
+/// Apply replica switches and read the batched-results switch before releasing
+/// the test lock, so a concurrent restore cannot flip the atomic in between.
+#[cfg(test)]
+pub(crate) fn apply_replica_switches_observing_batched(environment: &BTreeMap<String, String>) -> bool {
+    let _switch_lock = replica_switch_lock::acquire_if_needed();
+    apply_replica_switches_unlocked(environment);
+    boss_engine_driver::codex::batched_command_results_switch_enabled()
+}
+
+#[cfg(test)]
+mod replica_switch_lock {
+    use std::cell::Cell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HOLDING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub struct Guard(Option<MutexGuard<'static, ()>>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0.is_some() {
+                HOLDING.set(false);
+            }
+        }
+    }
+
+    pub fn acquire_if_needed() -> Guard {
+        if HOLDING.get() {
+            Guard(None)
+        } else {
+            let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            HOLDING.set(true);
+            Guard(Some(guard))
+        }
+    }
 }
 
 pub const HOST_ENV_DENY: &[&str] = &[

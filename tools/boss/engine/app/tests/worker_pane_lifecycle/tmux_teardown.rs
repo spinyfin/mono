@@ -1413,11 +1413,11 @@ async fn grok_lookup_consuming_settle_window_times_out_without_escape() {
 
 /// Regression check for the shared-deadline ordering on the initial transcript
 /// poll: when the first poll is held until after the 200ms settle window
-/// expires, teardown times out before `on_cancel_start` and never sends
-/// Escape, emitting `first_poll_completed=false` and
-/// `remaining_at_escape_decision=0.0ms`.
+/// expires, teardown still sends Escape (kill without the interrupt never
+/// gives Grok a chance to emit `turn_completed`), emitting
+/// `first_poll_completed=false` and `remaining_at_escape_decision=0.0ms`.
 #[tokio::test]
-async fn grok_first_poll_consuming_settle_window_times_out_without_escape() {
+async fn grok_first_poll_consuming_settle_window_still_sends_escape() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1465,8 +1465,8 @@ async fn grok_first_poll_consuming_settle_window_times_out_without_escape() {
 
     let diag_line = format_grok_settle_diag(&state, &runner);
     assert!(
-        runner.recorded_escape_at().is_none(),
-        "first-poll stall past the settle window must skip Escape: {diag_line}"
+        runner.recorded_escape_at().is_some(),
+        "first-poll stall past the settle window must still send Escape: {diag_line}"
     );
     assert!(
         diag_line.starts_with("GROK_TEARDOWN_SETTLE_DIAG")
