@@ -202,7 +202,7 @@ pub enum CreationTrigger {
     },
     /// Review-guide comment and doc comment revision or chore:
     /// `work-db/src/guide_feedback.rs` `revise_guide_pr_with_approval`,
-    /// `work-db/src/revise_doc.rs` `revise_doc_as_actor`,
+    /// `work-db/src/revise_doc.rs` `revise_doc_with_attribution`,
     /// `create_doc_comment_chore`.
     CommentFeedback {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +230,7 @@ pub enum CreationTrigger {
         url: Option<String>,
     },
     /// Idea graduated to a chore or project: `work-db/src/ideas.rs`
-    /// `graduate_idea_as_actor_with_provenance`.
+    /// `graduate_idea_with_attribution`.
     IdeaGraduation { idea_id: String },
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 /// Insert a project (and, unless `no_design_task`, its auto-minted design
 /// seed task) inside a caller-supplied transaction. Factored out of
@@ -319,16 +320,15 @@ impl WorkDb {
 
     /// Create a project with the resolved caller, so a `--no-autostart` seed
     /// design task records who staged it. `trigger` is what caused the project.
-    pub fn create_project_as_actor_with_provenance(
+    pub fn create_project_with_attribution(
         &self,
         input: CreateProjectInput,
-        actor: &str,
-        provenance: Option<&str>,
+        attribution: WriteAttribution<'_>,
         trigger: impl Into<RowTrigger>,
     ) -> Result<Project> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let project = create_project_in_tx(&tx, input, "", actor, provenance, trigger)?;
+        let project = create_project_in_tx(&tx, input, "", attribution.actor, attribution.provenance, trigger)?;
         tx.commit()?;
         Ok(project)
     }
@@ -384,10 +384,13 @@ impl WorkDb {
         } else if let Some(mut input) = input {
             anyhow::ensure!(input.product_id == product_id, "cleanup product mismatch");
             input.created_via = Some(source);
-            Some(insert_chore_in_tx_as_actor(
+            Some(insert_chore_in_tx_with_attribution(
                 &tx,
                 input,
-                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                WriteAttribution {
+                    actor: boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+                    provenance: None,
+                },
                 boss_protocol::CreationTrigger::FlagCleanup { flag: flag.to_owned() },
             )?)
         } else {
@@ -720,33 +723,24 @@ pub trait WorkDbTestCreators {
 
     /// [`Self::create_project`] with the resolved caller so a
     /// `--no-autostart` seed design task records who staged it.
-    fn create_project_as_actor_with_provenance(
+    fn create_project_with_attribution(
         &self,
         input: CreateProjectInput,
-        actor: &str,
-        provenance: Option<&str>,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Project>;
 
     /// Engine-internal create (sweeps, automations, follow-up minting):
     /// resolves to the `'engine'` actor, so a `critical` priority is
     /// refused — see [`super::critical_priority`]. RPC handlers that have
-    /// resolved the caller tier use [`Self::create_task_as_actor`].
+    /// resolved the caller tier use [`Self::create_task_with_attribution`].
     fn create_task(&self, input: CreateTaskInput) -> Result<Task>;
 
-    /// Like [`Self::create_task`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
-    fn create_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task>;
+    /// Like [`Self::create_task`] with the caller tier and optional socket
+    /// caller identity; only `'human'` may create the row at `critical`, and
+    /// a `--deferred` / `--no-autostart` create records who filed it.
+    fn create_task_with_attribution(&self, input: CreateTaskInput, attribution: WriteAttribution<'_>) -> Result<Task>;
 
-    /// [`Self::create_task_as_actor`] with the socket caller identity so a
-    /// `--deferred` / `--no-autostart` create records who filed it.
-    fn create_task_as_actor_with_provenance(
-        &self,
-        input: CreateTaskInput,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<Task>;
-
-    /// [`Self::create_task_as_actor_with_provenance`] with structured
+    /// [`Self::create_task_with_attribution`] with structured
     /// creation-time provenance (for example coordinator session context).
     fn create_task_with_creation_provenance(
         &self,
@@ -759,20 +753,13 @@ pub trait WorkDbTestCreators {
     /// Engine-internal create — see [`Self::create_task`] for the actor rule.
     fn create_chore(&self, input: CreateChoreInput) -> Result<Task>;
 
-    /// Like [`Self::create_chore`] with the resolved caller tier; only
-    /// `'human'` may create the row at `critical`.
-    fn create_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task>;
+    /// Like [`Self::create_chore`] with the caller tier and optional socket
+    /// caller identity; only `'human'` may create the row at `critical`, and
+    /// a `--deferred` / `--no-autostart` create records who filed it.
+    fn create_chore_with_attribution(&self, input: CreateChoreInput, attribution: WriteAttribution<'_>)
+    -> Result<Task>;
 
-    /// [`Self::create_chore_as_actor`] with the socket caller identity so a
-    /// `--deferred` / `--no-autostart` create records who filed it.
-    fn create_chore_as_actor_with_provenance(
-        &self,
-        input: CreateChoreInput,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<Task>;
-
-    /// [`Self::create_chore_as_actor_with_provenance`] with structured
+    /// [`Self::create_chore_with_attribution`] with structured
     /// creation-time provenance (for example coordinator session context).
     fn create_chore_with_creation_provenance(
         &self,
@@ -787,12 +774,12 @@ pub trait WorkDbTestCreators {
     /// Engine-internal — see [`Self::create_task`] for the actor rule.
     fn create_investigation(&self, input: boss_protocol::CreateInvestigationInput) -> Result<Task>;
 
-    /// Like [`Self::create_investigation`] with the resolved caller tier;
-    /// only `'human'` may create the row at `critical`.
-    fn create_investigation_as_actor(
+    /// Like [`Self::create_investigation`] with the caller tier and optional
+    /// socket caller identity; only `'human'` may create the row at `critical`.
+    fn create_investigation_with_attribution(
         &self,
         input: boss_protocol::CreateInvestigationInput,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Task>;
 
     /// Create a `kind = 'revision'` task bound to an existing parent task.
@@ -804,26 +791,16 @@ pub trait WorkDbTestCreators {
     /// `&GhPrStateChecker` in production; pass `&FakePrStateChecker` in tests.
     fn create_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task>;
 
-    /// Like [`Self::create_revision`] with the resolved caller tier recorded in the
-    /// ledger insert row instead of `engine`.
-    fn create_revision_as_actor(
+    /// Like [`Self::create_revision`] with the caller tier and optional socket
+    /// caller identity recorded in the ledger insert row instead of `engine`.
+    fn create_revision_with_attribution(
         &self,
         input: CreateRevisionInput,
         pr_checker: &dyn PrStateChecker,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Task>;
 
-    /// [`Self::create_revision_as_actor`] with the socket caller identity so a
-    /// `--no-autostart` revision records who filed it.
-    fn create_revision_as_actor_with_provenance(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<Task>;
-
-    /// [`Self::create_revision_as_actor_with_provenance`] with structured
+    /// [`Self::create_revision_with_attribution`] with structured
     /// creation-time provenance (for example coordinator session context).
     fn create_revision_with_creation_provenance(
         &self,
@@ -847,39 +824,44 @@ pub trait WorkDbTestCreators {
 #[work_db_boundary::instrument]
 impl WorkDbTestCreators for WorkDb {
     fn create_project(&self, input: CreateProjectInput) -> Result<Project> {
-        WorkDb::create_project_as_actor_with_provenance(
+        WorkDb::create_project_with_attribution(
             self,
             input,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-            None,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
             RowTrigger::fixture(),
         )
     }
 
-    fn create_project_as_actor_with_provenance(
+    fn create_project_with_attribution(
         &self,
         input: CreateProjectInput,
-        actor: &str,
-        provenance: Option<&str>,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Project> {
-        WorkDb::create_project_as_actor_with_provenance(self, input, actor, provenance, RowTrigger::fixture())
+        WorkDb::create_project_with_attribution(self, input, attribution, RowTrigger::fixture())
     }
 
     fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
-        self.create_task_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+        self.create_task_with_attribution(
+            input,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )
     }
 
-    fn create_task_as_actor(&self, input: CreateTaskInput, actor: &str) -> Result<Task> {
-        self.create_task_as_actor_with_provenance(input, actor, None)
-    }
-
-    fn create_task_as_actor_with_provenance(
-        &self,
-        input: CreateTaskInput,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<Task> {
-        WorkDb::create_task_with_creation_provenance(self, input, actor, provenance, None, RowTrigger::fixture())
+    fn create_task_with_attribution(&self, input: CreateTaskInput, attribution: WriteAttribution<'_>) -> Result<Task> {
+        WorkDb::create_task_with_creation_provenance(
+            self,
+            input,
+            attribution.actor,
+            attribution.provenance,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 
     fn create_task_with_creation_provenance(
@@ -900,20 +882,28 @@ impl WorkDbTestCreators for WorkDb {
     }
 
     fn create_chore(&self, input: CreateChoreInput) -> Result<Task> {
-        self.create_chore_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+        self.create_chore_with_attribution(
+            input,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )
     }
 
-    fn create_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {
-        self.create_chore_as_actor_with_provenance(input, actor, None)
-    }
-
-    fn create_chore_as_actor_with_provenance(
+    fn create_chore_with_attribution(
         &self,
         input: CreateChoreInput,
-        actor: &str,
-        provenance: Option<&str>,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Task> {
-        WorkDb::create_chore_with_creation_provenance(self, input, actor, provenance, None, RowTrigger::fixture())
+        WorkDb::create_chore_with_creation_provenance(
+            self,
+            input,
+            attribution.actor,
+            attribution.provenance,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 
     fn create_chore_with_creation_provenance(
@@ -933,56 +923,54 @@ impl WorkDbTestCreators for WorkDb {
         )
     }
 
-    /// Create a `kind = 'investigation'` task. Parallel to `create_chore`
-    /// but uses the `investigation` kind and supports an optional `project_id`.
-    /// Engine-internal — see [`Self::create_task`] for the actor rule.
     fn create_investigation(&self, input: boss_protocol::CreateInvestigationInput) -> Result<Task> {
-        self.create_investigation_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+        self.create_investigation_with_attribution(
+            input,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )
     }
 
-    /// Like [`Self::create_investigation`] with the resolved caller tier;
-    /// only `'human'` may create the row at `critical`.
-    fn create_investigation_as_actor(
+    fn create_investigation_with_attribution(
         &self,
         input: boss_protocol::CreateInvestigationInput,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Task> {
-        WorkDb::create_investigation_with_creation_provenance(self, input, actor, None, None, RowTrigger::fixture())
+        WorkDb::create_investigation_with_creation_provenance(
+            self,
+            input,
+            attribution.actor,
+            attribution.provenance,
+            None,
+            RowTrigger::fixture(),
+        )
     }
 
-    /// Create a `kind = 'revision'` task bound to an existing parent task.
-    /// Runs the create-time gate (`assert_parent_revisable`) to confirm the
-    /// chain root's PR is open and unmerged before inserting.
-    ///
-    /// `pr_checker` supplies the live PR state for chains where the cached
-    /// DB state alone cannot distinguish open from closed-unmerged. Pass
-    /// `&GhPrStateChecker` in production; pass `&FakePrStateChecker` in tests.
     fn create_revision(&self, input: CreateRevisionInput, pr_checker: &dyn PrStateChecker) -> Result<Task> {
-        self.create_revision_as_actor(input, pr_checker, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+        self.create_revision_with_attribution(
+            input,
+            pr_checker,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )
     }
 
-    fn create_revision_as_actor(
+    fn create_revision_with_attribution(
         &self,
         input: CreateRevisionInput,
         pr_checker: &dyn PrStateChecker,
-        actor: &str,
-    ) -> Result<Task> {
-        self.create_revision_as_actor_with_provenance(input, pr_checker, actor, None)
-    }
-
-    fn create_revision_as_actor_with_provenance(
-        &self,
-        input: CreateRevisionInput,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-        provenance: Option<&str>,
+        attribution: WriteAttribution<'_>,
     ) -> Result<Task> {
         WorkDb::create_revision_with_creation_provenance(
             self,
             input,
             pr_checker,
-            actor,
-            provenance,
+            attribution.actor,
+            attribution.provenance,
             None,
             RowTrigger::fixture(),
         )

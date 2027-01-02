@@ -3,6 +3,7 @@
 //! never masquerades as accepted.
 
 use super::*;
+use boss_work_db::WriteAttribution;
 
 /// Automatically create a revision for a single `revision`-classified document
 /// comment (scoped to `comment.id` so pre-existing stuck/failed comments on
@@ -57,7 +58,14 @@ async fn execute_revise_doc_and_record(
 ) -> Result<(ReviseDocOutcome, u64)> {
     let target = input.clone();
 
-    match work_db.revise_doc_as_actor(input, server_state.pr_state_checker.as_ref(), actor) {
+    match work_db.revise_doc_with_attribution(
+        input,
+        server_state.pr_state_checker.as_ref(),
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+    ) {
         Ok(outcome) => {
             let revision = match outcome {
                 ReviseDocOutcome::Created { ref task_id, .. } => {

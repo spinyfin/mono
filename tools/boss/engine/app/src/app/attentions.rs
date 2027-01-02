@@ -6,6 +6,7 @@
 //! context every handler receives.
 
 use super::*;
+use boss_work_db::WriteAttribution;
 
 use boss_protocol::WorkAttentionItem;
 
@@ -412,7 +413,16 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: rpc::AnswerAtten
         "rpc:answer_attention",
     )
     .await;
-    match work_db.answer_attention_as_actor(&id, answer, skip, dismiss, actor) {
+    match work_db.answer_attention_with_attribution(
+        &id,
+        answer,
+        skip,
+        dismiss,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+    ) {
         Ok(group) => {
             let members = work_db.list_attentions_for_group(&group.id).unwrap_or_default();
 
@@ -446,7 +456,14 @@ pub(super) async fn handle_answer_attention(ctx: Dispatch, req: rpc::AnswerAtten
                 } else if group.kind == "followup" {
                     // All followups rejected — auto-dismiss so the group exits
                     // the open list without the human having to dismiss it.
-                    match work_db.dismiss_attention_as_actor(&group.id, None, actor) {
+                    match work_db.dismiss_attention_with_attribution(
+                        &group.id,
+                        None,
+                        WriteAttribution {
+                            actor,
+                            provenance: None,
+                        },
+                    ) {
                         Ok(dismissed_group) => {
                             let dismissed_members = work_db
                                 .list_attentions_for_group(&dismissed_group.id)
@@ -621,13 +638,15 @@ impl ServerState {
             group,
             produced_work_item_ids,
         } = tokio::task::spawn_blocking(move || {
-            db.action_attention_group_as_actor_with_provenance(
+            db.action_attention_group_with_attribution(
                 &id,
                 skip_unanswered,
                 &overrides,
                 checker.as_ref(),
-                &actor,
-                Some(&provenance),
+                WriteAttribution {
+                    actor: &actor,
+                    provenance: Some(&provenance),
+                },
             )
         })
         .await??;
@@ -942,12 +961,15 @@ mod submission_tests {
             if recovery {
                 state
                     .work_db
-                    .answer_attention_as_actor(
+                    .answer_attention_with_attribution(
                         &member_id,
                         Some("Stop".into()),
                         false,
                         false,
-                        if human { "human" } else { "engine" },
+                        WriteAttribution {
+                            actor: if human { "human" } else { "engine" },
+                            provenance: None,
+                        },
                     )
                     .unwrap();
                 state.start_attention_submission_monitor();

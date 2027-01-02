@@ -242,14 +242,17 @@ fn creation_paths_record_both_flags_with_the_creating_actor_and_path() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-create")).unwrap();
     let product = create_test_product_named(&db, "Flag create");
     let chore = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Deferred chore")
                 .autostart(false)
                 .deferred(true)
                 .build(),
-            "boss",
+            task_status_audit::WriteAttribution {
+                actor: "boss",
+                provenance: None,
+            },
         )
         .unwrap();
     let basis = "insert_chore_with_project_in_tx_as_actor";
@@ -272,14 +275,17 @@ fn creation_paths_record_both_flags_with_the_creating_actor_and_path() {
         )
         .unwrap();
     let task = db
-        .create_task_as_actor(
+        .create_task_with_attribution(
             CreateTaskInput::builder()
                 .product_id(product.id.clone())
                 .project_id(project.id.clone())
                 .name("Deferred task")
                 .deferred(true)
                 .build(),
-            "human",
+            task_status_audit::WriteAttribution {
+                actor: "human",
+                provenance: None,
+            },
         )
         .unwrap();
     let basis = "insert_task_in_tx_as_actor";
@@ -1154,4 +1160,412 @@ fn delete_and_restore_record_the_real_actor_and_a_mapped_reason() {
         (rows[1].2.as_str(), rows[1].3.as_deref()),
         ("human", Some("restore_task"))
     );
+}
+
+#[test]
+fn write_attribution_records_each_actor_and_provenance_combination() {
+    use crate::task_status_audit::WriteAttribution;
+    use boss_protocol::{CreateIdeaInput, IdeaGraduationKind};
+
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("write-attribution-combos")).unwrap();
+    let product = create_test_product_named(&db, "Attribution");
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(&product.id)
+                .name("Attribution project")
+                .goal("Verify ledger rows")
+                .build(),
+        )
+        .unwrap();
+    let cases = [
+        ("engine", None, ""),
+        ("human", None, ""),
+        ("boss", None, ""),
+        ("human", Some("rpc:call peer=cli pid=1"), " rpc:call peer=cli pid=1"),
+        ("boss", Some("rpc:call peer=cli pid=2"), " rpc:call peer=cli pid=2"),
+        ("human", Some("   "), ""),
+    ];
+
+    let status_row = |work_item_id: &str| -> (String, String) {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT actor, basis FROM task_status_audit
+                 WHERE work_item_id = ?1 AND property = 'status' AND old_value IS NULL
+                 ORDER BY id LIMIT 1",
+                [work_item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let latest_status_row = |work_item_id: &str| -> (String, String) {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT actor, basis FROM task_status_audit
+                 WHERE work_item_id = ?1 AND property = 'status'
+                 ORDER BY id DESC LIMIT 1",
+                [work_item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+
+    for (idx, (actor, provenance, suffix)) in cases.into_iter().enumerate() {
+        let attr = WriteAttribution { actor, provenance };
+        let expected = |path: &str| (actor.to_owned(), format!("{path}{suffix}"));
+
+        // create_project_with_attribution (seed design task ledger row).
+        let proj = db
+            .create_project_with_attribution(
+                CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Proj {idx}"))
+                    .autostart(false)
+                    .build(),
+                attr,
+                crate::insert_helpers::RowTrigger::fixture(),
+            )
+            .unwrap();
+        let design_id: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design'",
+                [&proj.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_row(&design_id), expected("insert_design_task_for_project_in_tx"));
+
+        // create_task_with_attribution / create_chore_with_attribution / create_investigation_with_attribution.
+        let task = db
+            .create_task_with_attribution(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name(format!("Task {idx}"))
+                    .autostart(false)
+                    .deferred(true)
+                    .build(),
+                attr,
+            )
+            .unwrap();
+        assert_eq!(status_row(&task.id), expected("insert_task_in_tx_as_actor"));
+
+        let chore = db
+            .create_chore_with_attribution(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Chore {idx}"))
+                    .autostart(false)
+                    .build(),
+                attr,
+            )
+            .unwrap();
+        assert_eq!(
+            status_row(&chore.id),
+            expected("insert_chore_with_project_in_tx_as_actor")
+        );
+
+        let investigation = db
+            .create_investigation_with_attribution(
+                boss_protocol::CreateInvestigationInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Inv {idx}"))
+                    .autostart(false)
+                    .build(),
+                attr,
+            )
+            .unwrap();
+        assert_eq!(
+            status_row(&investigation.id),
+            expected("insert_investigation_in_tx_as_actor")
+        );
+
+        // create_revision_with_attribution (records actor + provenance on insert_revision_in_tx).
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+                params![
+                    chore.id,
+                    format!("https://github.com/spinyfin/mono/pull/{}", 9000 + idx)
+                ],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision_with_attribution(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore.id)
+                    .description(format!("Rev {idx}"))
+                    .autostart(false)
+                    .build(),
+                &checker,
+                attr,
+            )
+            .unwrap();
+        assert_eq!(status_row(&revision.id), expected("insert_revision_in_tx"));
+
+        // graduate_idea_with_attribution (chore + project).
+        let chore_idea = db
+            .create_idea(
+                CreateIdeaInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Idea chore {idx}"))
+                    .body("body")
+                    .created_via("test")
+                    .build(),
+            )
+            .unwrap();
+        let (_, grad_chore, _) = db
+            .graduate_idea_with_attribution(&chore_idea.id, IdeaGraduationKind::Chore, None, None, None, attr)
+            .unwrap();
+        assert_eq!(
+            status_row(&grad_chore.unwrap().id),
+            expected("insert_chore_with_project_in_tx_as_actor")
+        );
+        let proj_idea = db
+            .create_idea(
+                CreateIdeaInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Idea proj {idx}"))
+                    .body("body")
+                    .created_via("test")
+                    .build(),
+            )
+            .unwrap();
+        let (_, _, grad_proj) = db
+            .graduate_idea_with_attribution(&proj_idea.id, IdeaGraduationKind::Project, None, None, None, attr)
+            .unwrap();
+        let grad_design_id: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design'",
+                [&grad_proj.unwrap().id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            status_row(&grad_design_id),
+            expected("insert_design_task_for_project_in_tx")
+        );
+
+        // answer_attention_with_attribution / dismiss_attention_with_attribution record actor only.
+        let (q_member, q_group) = db
+            .create_attention(
+                CreateAttentionInput::builder()
+                    .kind("question")
+                    .association_task_id(&chore.id)
+                    .group_key(format!("attr-q-{idx}"))
+                    .source_kind("design_doc")
+                    .source_task_id(&chore.id)
+                    .question_type("prompt")
+                    .prompt_text(format!("Prompt {idx}?"))
+                    .build(),
+            )
+            .unwrap();
+        db.answer_attention_with_attribution(&q_member.id, Some("yes".into()), false, false, attr)
+            .unwrap();
+        let answer_actor: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT answer_actor FROM attentions WHERE id = ?1",
+                [&q_member.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(answer_actor, actor);
+
+        // action_attention_group_with_attribution records actor + provenance on the created revision.
+        let actioned = db
+            .action_attention_group_with_attribution(&q_group.id, false, &Default::default(), &checker, attr)
+            .unwrap();
+        assert_eq!(
+            status_row(&actioned.produced_work_item_ids[0]),
+            expected("insert_revision_in_tx")
+        );
+
+        let (d_member, _) = db
+            .create_attention(
+                CreateAttentionInput::builder()
+                    .kind("question")
+                    .association_task_id(&chore.id)
+                    .group_key(format!("attr-d-{idx}"))
+                    .source_kind("design_doc")
+                    .source_task_id(&chore.id)
+                    .question_type("prompt")
+                    .prompt_text(format!("Dismiss {idx}?"))
+                    .build(),
+            )
+            .unwrap();
+        db.dismiss_attention_with_attribution(&d_member.id, Some("skip".into()), attr)
+            .unwrap();
+        let dismiss_actor: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT answer_actor FROM attentions WHERE id = ?1",
+                [&d_member.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dismiss_actor, actor);
+
+        // add_dependency_edge_in_tx / maybe_engine_block / maybe_engine_unblock record actor and fixed basis.
+        let dep_prereq = db
+            .create_chore_with_attribution(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Prereq {idx}"))
+                    .autostart(false)
+                    .build(),
+                WriteAttribution {
+                    actor: "engine",
+                    provenance: None,
+                },
+            )
+            .unwrap();
+        let dep_target = db
+            .create_chore_with_attribution(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(format!("Dependent {idx}"))
+                    .autostart(false)
+                    .build(),
+                WriteAttribution {
+                    actor: "engine",
+                    provenance: None,
+                },
+            )
+            .unwrap();
+        let mut pending = crate::event_publish::PendingEvents::new();
+        let conn = db.connect().unwrap();
+        crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
+            &mut pending,
+            &conn,
+            &dep_target.id,
+            &dep_prereq.id,
+            crate::work_dependencies::RELATION_BLOCKS,
+            "1000",
+            attr,
+        )
+        .unwrap();
+        let blocked_row: (String, String) = conn
+            .query_row(
+                "SELECT actor, basis FROM task_status_audit
+                 WHERE work_item_id = ?1 AND property = 'status'
+                 ORDER BY id DESC LIMIT 1",
+                [&dep_target.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            blocked_row,
+            (actor.to_owned(), "maybe_engine_block_dependent".to_owned())
+        );
+        crate::work_dependencies::delete_edge(
+            &conn,
+            &dep_target.id,
+            &dep_prereq.id,
+            crate::work_dependencies::RELATION_BLOCKS,
+        )
+        .unwrap();
+        crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
+            &mut pending,
+            &conn,
+            &dep_target.id,
+            "1001",
+            attr,
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            latest_status_row(&dep_target.id),
+            (actor.to_owned(), "maybe_engine_unblock_dependent".to_owned())
+        );
+
+        // insert_task_in_tx_with_attribution / insert_chore_in_tx_with_attribution / assert_parent_revisable_and_insert_with_attribution.
+        let conn = db.connect().unwrap();
+        let tx_task = crate::insert_helpers::insert_task_in_tx_with_attribution(
+            &conn,
+            CreateTaskInput::builder()
+                .product_id(&product.id)
+                .project_id(&project.id)
+                .name(format!("TxTask {idx}"))
+                .autostart(false)
+                .build(),
+            attr,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+        let tx_chore = crate::insert_helpers::insert_chore_in_tx_with_attribution(
+            &conn,
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name(format!("TxChore {idx}"))
+                .autostart(false)
+                .build(),
+            attr,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+        let mut rev_pending = crate::event_publish::PendingEvents::new();
+        let tx_rev = crate::revision_helpers::assert_parent_revisable_and_insert_with_attribution(
+            &mut rev_pending,
+            &conn,
+            CreateRevisionInput::builder()
+                .parent_task_id(&chore.id)
+                .description(format!("TxRev {idx}"))
+                .autostart(false)
+                .build(),
+            &checker,
+            attr,
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(status_row(&tx_task.id), expected("insert_task_in_tx_as_actor"));
+        assert_eq!(
+            status_row(&tx_chore.id),
+            expected("insert_chore_with_project_in_tx_as_actor")
+        );
+        assert_eq!(status_row(&tx_rev.id), expected("insert_revision_in_tx"));
+
+        // request_execution_in_tx_with_attribution records actor without provenance on explicit start.
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let exec = crate::dispatch_helpers::request_execution_in_tx_with_attribution(
+            &mut pending,
+            &tx,
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+            |_| true,
+            attr,
+        )
+        .unwrap();
+        assert_eq!(exec.work_item_id, task.id);
+        let cleared_deferred: (String, String) = tx
+            .query_row(
+                "SELECT actor, basis FROM task_status_audit
+                 WHERE work_item_id = ?1 AND property = 'deferred'
+                 ORDER BY id DESC LIMIT 1",
+                [&task.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            cleared_deferred,
+            (actor.to_owned(), "explicit_start_clears_deferred".to_owned())
+        );
+    }
 }

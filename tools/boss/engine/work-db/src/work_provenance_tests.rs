@@ -1,4 +1,5 @@
 use crate::WorkDbTestCreators;
+use crate::task_status_audit::WriteAttribution;
 use std::cell::Cell;
 
 use boss_protocol::{
@@ -133,13 +134,16 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
 
     // 3. macOS app and bossctl.
     let app_chore = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Mac app chore")
                 .created_via(CREATED_VIA_MAC_APP)
                 .build(),
-            LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(
@@ -148,13 +152,16 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     );
 
     let bossctl_chore = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Bossctl chore")
                 .created_via(CREATED_VIA_BOSSCTL)
                 .build(),
-            LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
     assert_eq!(
@@ -672,13 +679,16 @@ fn board_provenance_assembly_uses_bounded_queries_independent_of_card_count() {
     let mut chores = Vec::new();
     for i in 0..40 {
         let chore = db
-            .create_chore_as_actor(
+            .create_chore_with_attribution(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name(format!("Item {i}"))
                     .created_via(CREATED_VIA_CLI)
                     .build(),
-                LAST_STATUS_ACTOR_HUMAN,
+                WriteAttribution {
+                    actor: LAST_STATUS_ACTOR_HUMAN,
+                    provenance: None,
+                },
             )
             .unwrap();
         chores.push(chore);
@@ -722,13 +732,16 @@ fn legacy_cli_uses_creation_audit_and_never_mutable_actor_or_transport_alone() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Legacy actors");
     let chore = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Coordinator legacy CLI")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
-            LAST_STATUS_ACTOR_BOSS,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_BOSS,
+                provenance: None,
+            },
         )
         .unwrap();
     db.connect()
@@ -804,13 +817,15 @@ fn imported_chore_and_project_seed_return_final_provenance() {
     drop(conn);
     assert_creation_matches_reads(&db, &seed);
     let project = db
-        .create_project_as_actor_with_provenance(
+        .create_project_with_attribution(
             CreateProjectInput::builder()
                 .product_id(&product.id)
                 .name("Coordinator project")
                 .build(),
-            LAST_STATUS_ACTOR_BOSS,
-            None,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_BOSS,
+                provenance: None,
+            },
             crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
@@ -1043,7 +1058,7 @@ fn owner_prerequisite_and_automatic_split_use_real_creation_path() {
                 .origin(kind)
                 .park(false)
                 .build(),
-            crate::task_status_audit::WriteAttribution {
+            WriteAttribution {
                 actor: LAST_STATUS_ACTOR_HUMAN,
                 provenance: None,
             },
@@ -1502,23 +1517,29 @@ fn incremental_board_refresh_retains_provenance_and_only_recomputes_invalidated_
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Incremental provenance");
     let stable = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Unchanged card")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
-            LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
     let updated = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Updated card")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
-            LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
 
@@ -1683,13 +1704,16 @@ fn provenance_reason_counts_toward_cold_and_incremental_retention_limits() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Provenance size");
     let card = db
-        .create_chore_as_actor(
+        .create_chore_with_attribution(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Small card")
                 .created_via(CREATED_VIA_CLI)
                 .build(),
-            LAST_STATUS_ACTOR_HUMAN,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
         )
         .unwrap();
     let mut model = None;

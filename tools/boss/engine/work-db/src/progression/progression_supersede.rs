@@ -1,6 +1,7 @@
 //! Atomic recovery of an automatic revision that never began work.
 use super::*;
 use crate::chain_helpers::{ArchiveProvenance, archive_revision_task_as_actor};
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{
     AUTOMATIC_REVISION_PREFIXES, CREATED_VIA_ENGINE_REVISION_RECONCILE, CREATED_VIA_PROGRESSION_PREFIX,
     CREATED_VIA_PROGRESSION_REBASE_PREFIX, LAST_STATUS_ACTOR_PROGRESSION,
@@ -180,7 +181,7 @@ pub(super) fn apply(
         ArchiveProvenance::new("progression_superseded_revision", &reason),
         actor,
     )?;
-    let replacement = via_engine_path(verb, assert_parent_revisable_and_insert_as_actor(
+    let replacement = via_engine_path(verb, assert_parent_revisable_and_insert_with_attribution(
         pending, conn, CreateRevisionInput::builder()
             .parent_task_id(root)
             .name("Rebase and resume automatic revision")
@@ -194,7 +195,8 @@ pub(super) fn apply(
             .maybe_driver(revision.driver.clone())
             .reasoning(revision.reasoning.unwrap_or(ReasoningMode::Standard))
             .force_duplicate(true)
-            .build(), checker, actor,
+            .build(), checker,
+        WriteAttribution { actor, provenance: None },
         effects::progression_trigger("rebase", &target),
     ))?;
     effects::stamp_progression_actor(conn, &replacement.id)?;
@@ -238,14 +240,17 @@ pub(super) fn apply(
             }
             via_engine_path(
                 verb,
-                crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+                crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
                     pending,
                     conn,
                     &edge.dependent_id,
                     &replacement.id,
                     &edge.relation,
                     &now,
-                    actor,
+                    WriteAttribution {
+                        actor,
+                        provenance: None,
+                    },
                 ),
             )?;
         }

@@ -23,6 +23,7 @@ pub(super) mod worker_questions;
 
 use super::proposals::mark_followup_proposal_decided_in_tx;
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use std::collections::HashSet;
 
 use crate::mappers::{ATTENTION_COLUMNS as ATTN_COLS, ATTENTION_GROUP_COLUMNS as GROUP_COLS};
@@ -382,7 +383,16 @@ fn recompute_group_state(conn: &Connection, group_id: &str, dismiss_reason: Opti
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| lifecycle::resolved_members_reason(&members));
-        lifecycle::dismiss_group_as_actor_in_tx(conn, group_id, reason, &now, actor)?;
+        lifecycle::dismiss_group_in_tx_with_attribution(
+            conn,
+            group_id,
+            reason,
+            &now,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
+        )?;
         return Ok(());
     }
 
@@ -459,13 +469,15 @@ impl WorkDb {
             .into_iter()
             .map(|id| {
                 let actor = self.attention_submission_actor(&id)?;
-                self.action_attention_group_as_actor_with_provenance(
+                self.action_attention_group_with_attribution(
                     &id,
                     false,
                     &Default::default(),
                     checker,
-                    &actor,
-                    Some("recovery:attention_answers"),
+                    WriteAttribution {
+                        actor: &actor,
+                        provenance: Some("recovery:attention_answers"),
+                    },
                 )
             })
             .collect())
@@ -645,17 +657,27 @@ impl WorkDb {
         skip: bool,
         dismiss: bool,
     ) -> Result<AttentionGroup> {
-        self.answer_attention_as_actor(id, answer, skip, dismiss, LAST_STATUS_ACTOR_HUMAN)
+        self.answer_attention_with_attribution(
+            id,
+            answer,
+            skip,
+            dismiss,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
+        )
     }
 
     /// Persist the caller's authority with the answer for restart recovery.
-    pub fn answer_attention_as_actor(
+    /// Records `attribution.actor` (this path has no ledger provenance).
+    pub fn answer_attention_with_attribution(
         &self,
         id: &str,
         answer: Option<String>,
         skip: bool,
         dismiss: bool,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<AttentionGroup> {
         let new_state = if dismiss {
             "dismissed"
@@ -670,7 +692,7 @@ impl WorkDb {
         } else {
             None
         };
-        self.set_member_answer_state(id, new_state, answer, actor, None)
+        self.set_member_answer_state(id, new_state, answer, attribution.actor, None)
     }
 
     /// Mark one attention member (`atn_…`) as `withdrawn` and recompute its
@@ -691,21 +713,33 @@ impl WorkDb {
     /// `atn_…` dismisses a single member (and closes the group with `reason`
     /// if that was the last open member).
     pub fn dismiss_attention(&self, id: &str, reason: Option<String>) -> Result<AttentionGroup> {
-        self.dismiss_attention_as_actor(id, reason, LAST_STATUS_ACTOR_HUMAN)
+        self.dismiss_attention_with_attribution(
+            id,
+            reason,
+            WriteAttribution {
+                actor: LAST_STATUS_ACTOR_HUMAN,
+                provenance: None,
+            },
+        )
     }
 
     /// Like [`Self::dismiss_attention`] but attributes the dismissal to
-    /// `actor`.
+    /// `attribution.actor` (this path has no ledger provenance).
     ///
-    /// Only the `atn_…` member path records `actor` (as `answer_actor`, via
+    /// Only the `atn_…` member path records `attribution.actor` (as `answer_actor`, via
     /// [`Self::set_member_answer_state`]). A group dismissal does not persist
     /// `actor`: its `UPDATE` sets only `state`, `dismissed_at`, and
     /// `dismissed_reason`, and any staged follow-up proposals are marked
     /// rejected by [`boss_protocol::ProposalDecider::Human`].
-    pub fn dismiss_attention_as_actor(&self, id: &str, reason: Option<String>, actor: &str) -> Result<AttentionGroup> {
+    pub fn dismiss_attention_with_attribution(
+        &self,
+        id: &str,
+        reason: Option<String>,
+        attribution: WriteAttribution<'_>,
+    ) -> Result<AttentionGroup> {
         let normalized_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if id.starts_with("atn_") {
-            return self.set_member_answer_state(id, "dismissed", None, actor, normalized_reason);
+            return self.set_member_answer_state(id, "dismissed", None, attribution.actor, normalized_reason);
         }
 
         let mut conn = self.connect()?;
@@ -1004,7 +1038,7 @@ pub(crate) fn insert_seeded_design_task_in_tx(
             .short_id(short_id)
             .trigger(trigger)
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        WriteAttribution { actor, provenance },
         "insert_seeded_design_task_in_tx",
     )?;
     let mut task = query_task(conn, &id)?.with_context(|| format!("missing seeded design task after insert: {id}"))?;
@@ -1088,13 +1122,12 @@ fn action_question_group(
             // may be design or implementation work, so the chain root's
             // reasoning mode should be inherited.
             .build();
-        match assert_parent_revisable_and_insert_as_actor_with_provenance(
+        match assert_parent_revisable_and_insert_with_attribution(
             pending,
             conn,
             input,
             pr_checker,
-            actor,
-            provenance,
+            WriteAttribution { actor, provenance },
             trigger.clone(),
         ) {
             Ok(revision) => {
@@ -1159,7 +1192,7 @@ fn action_question_group(
         )
     } else {
         (
-            insert_chore_in_tx_as_actor_with_provenance(
+            insert_chore_in_tx_with_attribution(
                 conn,
                 CreateChoreInput::builder()
                     .product_id(&group.product_id)
@@ -1169,8 +1202,7 @@ fn action_question_group(
                     .created_via(CREATED_VIA_ATTENTION)
                     .force_duplicate(true)
                     .build(),
-                actor,
-                provenance,
+                WriteAttribution { actor, provenance },
                 trigger,
             )?,
             "chore",
@@ -1487,7 +1519,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
             provenance,
             trigger,
         )?,
-        crate::followup_placement::FollowupPlacement::Chore => insert_chore_in_tx_as_actor_with_provenance(
+        crate::followup_placement::FollowupPlacement::Chore => insert_chore_in_tx_with_attribution(
             conn,
             CreateChoreInput::builder()
                 .product_id(product_id.clone())
@@ -1501,12 +1533,11 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .maybe_origin_pr_number(origin_pr_number)
                 .force_duplicate(force_duplicate)
                 .build(),
-            actor,
-            provenance,
+            WriteAttribution { actor, provenance },
             trigger,
         )?,
         crate::followup_placement::FollowupPlacement::ProjectTask { project_id } => {
-            let task = insert_task_in_tx_as_actor_with_provenance(
+            let task = insert_task_in_tx_with_attribution(
                 conn,
                 CreateTaskInput::builder()
                     .product_id(product_id.clone())
@@ -1519,8 +1550,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                     .created_via(created_via)
                     .force_duplicate(force_duplicate)
                     .build(),
-                actor,
-                provenance,
+                WriteAttribution { actor, provenance },
                 trigger,
             )?;
             if origin_task_short_id.is_some() || origin_pr_number.is_some() {
@@ -1922,46 +1952,30 @@ impl WorkDb {
         member_overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<ActionedAttentionGroup> {
-        self.action_attention_group_as_actor(
+        self.action_attention_group_with_attribution(
             id,
             skip_unanswered,
             member_overrides,
             pr_checker,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
         )
     }
 
-    /// Like [`Self::action_attention_group`], but records `actor` on the
-    /// ledger rows of the revision an answered question group produces.
-    pub fn action_attention_group_as_actor(
+    /// Like [`Self::action_attention_group`], recording `attribution.actor` and
+    /// optional socket caller `attribution.provenance` on the ledger rows of
+    /// produced work and prerequisite autostart updates.
+    pub fn action_attention_group_with_attribution(
         &self,
         id: &str,
         skip_unanswered: bool,
         member_overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
         pr_checker: &dyn PrStateChecker,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<ActionedAttentionGroup> {
-        self.action_attention_group_as_actor_with_provenance(
-            id,
-            skip_unanswered,
-            member_overrides,
-            pr_checker,
-            actor,
-            None,
-        )
-    }
-
-    /// [`Self::action_attention_group_as_actor`] with the socket caller
-    /// identity so prerequisite autostart rows name who approved them.
-    pub fn action_attention_group_as_actor_with_provenance(
-        &self,
-        id: &str,
-        skip_unanswered: bool,
-        member_overrides: &std::collections::HashMap<String, FollowupMemberOverride>,
-        pr_checker: &dyn PrStateChecker,
-        actor: &str,
-        provenance: Option<&str>,
-    ) -> Result<ActionedAttentionGroup> {
+        let (actor, provenance) = (attribution.actor, attribution.provenance);
         // Probe outside the write transaction. The transaction still rechecks the
         // group and chain; a changed PR URL requires a fresh submission.
         let question_submission;
@@ -2093,7 +2107,7 @@ impl WorkDb {
                 &members,
                 &produced_work_item_ids,
                 successor,
-                crate::task_status_audit::WriteAttribution { actor, provenance },
+                WriteAttribution { actor, provenance },
             )?;
         }
 

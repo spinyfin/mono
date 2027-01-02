@@ -4,8 +4,8 @@
 //!
 //! | verb | engine path |
 //! | --- | --- |
-//! | `revise` | `assert_parent_revisable_and_insert_as_actor`, the path `create_revision` runs |
-//! | `precursor` | `insert_chore_in_tx_as_actor` plus `add_dependency_edge_in_tx` |
+//! | `revise` | `assert_parent_revisable_and_insert_with_attribution`, the path `create_revision` runs |
+//! | `precursor` | `insert_chore_in_tx_with_attribution` plus `add_dependency_edge_in_tx` |
 //! | `depend` / `undepend` | `add_dependency_edge_in_tx` / `delete_edge` plus the dependency unblock |
 //! | `redispatch` | explicit start, a revision for a blocked PR owner, stalled CI-fix revision restart (or refusal when none exists) for an `in_review` `S6_ci_failure` item, or review restart for other `in_review` items |
 //! | `clear-signal` | the merge poller's retire writes (`clear_blocked_*_in_tx`) |
@@ -18,6 +18,7 @@
 
 use super::*;
 use crate::chain_helpers::{ARCHIVE_MECHANISM_PROGRESSION, ArchiveProvenance, archive_revision_task_as_actor};
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::LAST_STATUS_ACTOR_PROGRESSION as PROGRESSION;
 use boss_protocol::{PROGRESSION_RESTART_TITLE_PREFIX, PROGRESSION_UNSTICK_TITLE_PREFIX};
 
@@ -101,16 +102,25 @@ pub(super) fn revise(
     // merged PR is refused before anything is written, and the chain-tail gate
     // holds the new revision `blocked` while another writer is live on the PR.
     let trigger = progression_trigger("revise", &ctx.item.id);
-    let revision =
-        match assert_parent_revisable_and_insert_as_actor(pending, conn, input, pr_checker, PROGRESSION, trigger) {
-            Err(error) if error.downcast_ref::<RevisionGateError>().is_some() => {
-                return Err(ProgressionVerbRefusal::PrNotOpen {
-                    detail: error.to_string(),
-                }
-                .into());
+    let revision = match assert_parent_revisable_and_insert_with_attribution(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        WriteAttribution {
+            actor: PROGRESSION,
+            provenance: None,
+        },
+        trigger,
+    ) {
+        Err(error) if error.downcast_ref::<RevisionGateError>().is_some() => {
+            return Err(ProgressionVerbRefusal::PrNotOpen {
+                detail: error.to_string(),
             }
-            other => via_engine_path(verb, other)?,
-        };
+            .into());
+        }
+        other => via_engine_path(verb, other)?,
+    };
     stamp_progression_actor(conn, &revision.id)?;
     Ok(Applied {
         subject: String::new(),
@@ -175,20 +185,34 @@ pub(super) fn precursor(
         .force_duplicate(true)
         .build();
     let trigger = progression_trigger("precursor", &ctx.item.id);
-    let chore = via_engine_path(verb, insert_chore_in_tx_as_actor(conn, input, PROGRESSION, trigger))?;
+    let chore = via_engine_path(
+        verb,
+        insert_chore_in_tx_with_attribution(
+            conn,
+            input,
+            WriteAttribution {
+                actor: PROGRESSION,
+                provenance: None,
+            },
+            trigger,
+        ),
+    )?;
     stamp_progression_actor(conn, &chore.id)?;
     // The edge makes the item `blocked: dependency` behind the chore; the
     // dependency cascade releases it when the chore is satisfied.
     via_engine_path(
         verb,
-        crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+        crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
             pending,
             conn,
             &ctx.item.id,
             &chore.id,
             RELATION_BLOCKS,
             &now_string(),
-            PROGRESSION,
+            WriteAttribution {
+                actor: PROGRESSION,
+                provenance: None,
+            },
         ),
     )?;
     stage_task_board_change(pending, conn, &chore.id)?;
@@ -223,14 +247,17 @@ pub(super) fn depend(
     ctx.refuse_repeat(conn, verb, &on)?;
     via_engine_path(
         verb,
-        crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+        crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
             pending,
             conn,
             &ctx.item.id,
             &on,
             RELATION_BLOCKS,
             &now_string(),
-            PROGRESSION,
+            WriteAttribution {
+                actor: PROGRESSION,
+                provenance: None,
+            },
         ),
     )?;
     Ok(Applied {
@@ -307,12 +334,15 @@ pub(super) fn undepend(
     deps::delete_edge(conn, &ctx.item.id, &on, RELATION_BLOCKS)?;
     // The engine-owned dependency block lifts once nothing gates the item; a
     // progression or human block of another reason is left alone.
-    crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(
+    crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
         pending,
         conn,
         &ctx.item.id,
         &now_string(),
-        PROGRESSION,
+        WriteAttribution {
+            actor: PROGRESSION,
+            provenance: None,
+        },
     )?;
     stage_task_board_change(pending, conn, &ctx.item.id)?;
     Ok(Applied {
@@ -661,7 +691,7 @@ fn restart_item_inner(
         }
         let revision = via_engine_path(
             verb,
-            assert_parent_revisable_and_insert_as_actor(
+            assert_parent_revisable_and_insert_with_attribution(
                 pending,
                 conn,
                 CreateRevisionInput::builder()
@@ -679,7 +709,10 @@ fn restart_item_inner(
                     .force_duplicate(true)
                     .build(),
                 pr_checker,
-                PROGRESSION,
+                WriteAttribution {
+                    actor: PROGRESSION,
+                    provenance: None,
+                },
                 progression_trigger("redispatch", &item.id),
             ),
         )?;
@@ -696,7 +729,7 @@ fn restart_item_inner(
         // transaction (`request_execution_in_tx_with_live_check`).
         let execution = via_engine_path(
             verb,
-            crate::dispatch_helpers::request_execution_in_tx_as_actor(
+            crate::dispatch_helpers::request_execution_in_tx_with_attribution(
                 pending,
                 conn,
                 RequestExecutionInput::builder()
@@ -704,7 +737,10 @@ fn restart_item_inner(
                     .explicit_start(true)
                     .build(),
                 |_| true,
-                PROGRESSION,
+                WriteAttribution {
+                    actor: PROGRESSION,
+                    provenance: None,
+                },
             ),
         )?;
         stamp_progression_actor(conn, &item.id)?;
@@ -964,12 +1000,15 @@ pub(super) fn unblock(conn: &Connection, pending: &mut PendingEvents, ctx: &Verb
     // `todo` and reconciles a waiting execution; a cleared-reason unblock
     // does the same rest-state pick so the item is not stranded.
     if item.blocked_reason.as_deref() == Some("dependency") {
-        let lifted = crate::dep_helpers::maybe_engine_unblock_dependent_as_actor(
+        let lifted = crate::dep_helpers::maybe_engine_unblock_dependent_with_attribution(
             pending,
             conn,
             &item.id,
             &now_string(),
-            PROGRESSION,
+            WriteAttribution {
+                actor: PROGRESSION,
+                provenance: None,
+            },
         )?
         .is_unblocked();
         if !lifted {

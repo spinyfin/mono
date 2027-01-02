@@ -18,6 +18,7 @@
 //!    attempt's `architectural_mismatch` exit is closed.
 
 use crate::prerequisite_question::RestartOptions;
+use crate::task_status_audit::WriteAttribution;
 use crate::*;
 use rusqlite::{Transaction, TransactionBehavior};
 
@@ -340,7 +341,7 @@ pub(crate) fn answer_in_tx(
     asker: &Task,
     question: &OperatorQuestionView,
     answer: &Answer<'_>,
-    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attribution: WriteAttribution<'_>,
 ) -> Result<AnswerEffect> {
     anyhow::ensure!(
         !crate::answer_blocks::human_answer_guards_enabled(tx)?
@@ -404,7 +405,7 @@ pub(crate) fn answer_in_tx(
                 ),
                 "engine",
             )?;
-            let port = assert_parent_revisable_and_insert_as_actor_with_provenance(
+            let port = assert_parent_revisable_and_insert_with_attribution(
                 pending,
                 tx,
                 CreateRevisionInput::builder()
@@ -420,8 +421,7 @@ pub(crate) fn answer_in_tx(
                     .reasoning(ReasoningMode::Standard)
                     .build(),
                 pr_checker,
-                attribution.actor,
-                attribution.provenance,
+                attribution,
                 boss_protocol::CreationTrigger::MergeConflict {
                     pr: crate::creation_triggers::trigger_pull_request(&attempt.pr_url),
                     conflict_attempt_id: attempt_id.to_string(),

@@ -11,6 +11,7 @@
 //!   dismisses its open question groups with a recorded reason.
 
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 pub const REASON_DESIGN_PR_MERGED: &str = "design_pr_merged";
 pub const REASON_PROJECT_ARCHIVED: &str = "project_archived";
@@ -27,18 +28,28 @@ pub const REASON_ALL_MEMBERS_RESOLVED: &str = "all_members_resolved";
 /// `auto-closed: <reason>`; the explicit group-dismiss path uses
 /// [`mark_followup_group_proposals_rejected_in_tx`] directly with `human`.
 pub(crate) fn dismiss_group_in_tx(conn: &Connection, group_id: &str, reason: &str, now: &str) -> Result<bool> {
-    dismiss_group_as_actor_in_tx(conn, group_id, reason, now, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+    dismiss_group_in_tx_with_attribution(
+        conn,
+        group_id,
+        reason,
+        now,
+        WriteAttribution {
+            actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            provenance: None,
+        },
+    )
 }
 
-pub(super) fn dismiss_group_as_actor_in_tx(
+/// Records `attribution.actor` (this path has no ledger provenance).
+pub(super) fn dismiss_group_in_tx_with_attribution(
     conn: &Connection,
     group_id: &str,
     reason: &str,
     now: &str,
-    actor: &str,
+    attribution: WriteAttribution<'_>,
 ) -> Result<bool> {
     let members = members_in_tx(conn, group_id)?;
-    let human = actor == LAST_STATUS_ACTOR_HUMAN;
+    let human = attribution.actor == LAST_STATUS_ACTOR_HUMAN;
     let decision_reason = if human {
         format!("human dismissed attention group {group_id} without actioning")
     } else {

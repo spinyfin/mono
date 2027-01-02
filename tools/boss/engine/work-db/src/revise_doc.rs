@@ -5,6 +5,7 @@
 //! §"Buckets 1 & 3 — unified (revision)".
 
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 /// Outcome of the guarded batch UPDATE that claims comments for a freshly
 /// created revision/chore. See [`claim_revisable_comments_in_tx`].
@@ -31,17 +32,25 @@ impl WorkDb {
     /// `pr_checker` is threaded straight through to [`WorkDb::create_revision`]
     /// (production: [`GhPrStateChecker`]; tests: a fake).
     pub fn revise_doc(&self, input: ReviseDocInput, pr_checker: &dyn PrStateChecker) -> Result<ReviseDocOutcome> {
-        self.revise_doc_as_actor(input, pr_checker, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
+        self.revise_doc_with_attribution(
+            input,
+            pr_checker,
+            WriteAttribution {
+                actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                provenance: None,
+            },
+        )
     }
 
-    /// Like [`Self::revise_doc`], but records `actor` on the created
-    /// revision's ledger insert row instead of `engine`.
-    pub fn revise_doc_as_actor(
+    /// Like [`Self::revise_doc`], but records `attribution.actor` on the created
+    /// revision's ledger insert row instead of `engine` (this path has no ledger provenance).
+    pub fn revise_doc_with_attribution(
         &self,
         input: ReviseDocInput,
         pr_checker: &dyn PrStateChecker,
-        actor: &str,
+        attribution: WriteAttribution<'_>,
     ) -> Result<ReviseDocOutcome> {
+        let actor = attribution.actor;
         if input.artifact_kind == "pr_review_guide" {
             return self.revise_guide_pr(input, pr_checker, actor);
         }
@@ -115,7 +124,7 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let (task_id, task_kind, pr_url) = match owner.pr_lifecycle {
             DocOwnerPrLifecycle::Open => {
-                match revision_helpers::assert_parent_revisable_and_insert_as_actor(
+                match revision_helpers::assert_parent_revisable_and_insert_with_attribution(
                     &mut pending,
                     &tx,
                     CreateRevisionInput::builder()
@@ -141,7 +150,10 @@ impl WorkDb {
                         // it should inherit rather than pin `standard`.
                         .build(),
                     pr_checker,
-                    actor,
+                    WriteAttribution {
+                        actor,
+                        provenance: None,
+                    },
                     trigger.clone(),
                 ) {
                     Ok(task) => (task.id, "revision".to_owned(), owner.pr_url.clone()),
@@ -1674,5 +1686,57 @@ pub(crate) mod tests {
             !task.description.contains("a stale answer to a retracted question"),
             "a stood-down run's reply must not become revision context",
         );
+    }
+
+    #[test]
+    fn revise_doc_with_attribution_records_actor_without_provenance() {
+        for (idx, (actor, provenance)) in [
+            ("engine", None),
+            ("human", None),
+            ("boss", Some("rpc:revise_doc peer=cli")),
+            ("human", Some("   ")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = mem_db();
+            let (design, artifact_id) = seed_design_owned_artifact(&db);
+            db.update_work_item(
+                &design.id,
+                WorkItemPatch {
+                    status: Some("in_review".to_owned()),
+                    pr_url: Some("https://github.com/o/r/pull/1".to_owned()),
+                    ..WorkItemPatch::default()
+                },
+            )
+            .unwrap();
+            let comment = make_comment(&db, &artifact_id, &format!("attr-{idx}"));
+            db.set_comment_intent(&comment.id, "revision", 0.9).unwrap();
+            let outcome = db
+                .revise_doc_with_attribution(
+                    ReviseDocInput::builder()
+                        .artifact_kind("pr_doc")
+                        .artifact_id(&artifact_id)
+                        .build(),
+                    &open_checker(),
+                    WriteAttribution { actor, provenance },
+                )
+                .unwrap();
+            let ReviseDocOutcome::Created { task_id, .. } = outcome else {
+                panic!("expected Created, got {outcome:?}");
+            };
+            let row: (String, String) = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT actor, basis FROM task_status_audit
+                     WHERE work_item_id = ?1 AND property = 'status' AND old_value IS NULL
+                     ORDER BY id LIMIT 1",
+                    [&task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (actor.to_owned(), "insert_revision_in_tx".to_owned()));
+        }
     }
 }

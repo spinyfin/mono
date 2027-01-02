@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 
 /// Recover the PR head from a namespaced merge-queue rebounce
 /// discriminator (`mq:<pr-head-sha>` or retired `mq:<pr-head-sha>@<queue-sha>`, minted by
@@ -188,28 +189,45 @@ impl From<boss_protocol::CreationTrigger> for RowTrigger {
 /// Engine-internal create: resolves to the `'engine'` actor, so it can
 /// never mint a `critical` row (see [`super::critical_priority`]). RPC
 /// handlers that have resolved the caller tier use
-/// [`insert_task_in_tx_as_actor`].
+/// [`insert_task_in_tx_with_attribution`].
 pub fn insert_task_in_tx(conn: &Connection, input: CreateTaskInput, trigger: impl Into<RowTrigger>) -> Result<Task> {
-    insert_task_in_tx_as_actor(conn, input, boss_protocol::LAST_STATUS_ACTOR_ENGINE, trigger)
+    insert_task_in_tx_with_attribution(
+        conn,
+        input,
+        WriteAttribution {
+            actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            provenance: None,
+        },
+        trigger,
+    )
 }
 
+pub fn insert_task_in_tx_with_attribution(
+    conn: &Connection,
+    input: CreateTaskInput,
+    attribution: WriteAttribution<'_>,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_task_in_tx_with_creation_provenance(conn, input, attribution.actor, attribution.provenance, None, trigger)
+}
+
+/// Actor-only compatibility wrapper for callers that have not moved to
+/// [`WriteAttribution`].
 pub fn insert_task_in_tx_as_actor(
     conn: &Connection,
     input: CreateTaskInput,
     actor: &str,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_task_in_tx_as_actor_with_provenance(conn, input, actor, None, trigger)
-}
-
-pub fn insert_task_in_tx_as_actor_with_provenance(
-    conn: &Connection,
-    input: CreateTaskInput,
-    actor: &str,
-    provenance: Option<&str>,
-    trigger: impl Into<RowTrigger>,
-) -> Result<Task> {
-    insert_task_in_tx_with_creation_provenance(conn, input, actor, provenance, None, trigger)
+    insert_task_in_tx_with_attribution(
+        conn,
+        input,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+        trigger,
+    )
 }
 
 pub(crate) fn insert_task_in_tx_with_creation_provenance(
@@ -279,7 +297,7 @@ pub(crate) fn insert_task_in_tx_with_creation_provenance(
             .maybe_creation_provenance(creation_provenance.cloned())
             .trigger(trigger)
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        WriteAttribution { actor, provenance },
         "insert_task_in_tx_as_actor",
     )?;
     if super::critical_priority::is_critical(&priority) {
@@ -352,23 +370,32 @@ pub(crate) fn insert_chore_in_tx(
     insert_chore_with_project_in_tx(conn, input, None, trigger)
 }
 
+pub(crate) fn insert_chore_in_tx_with_attribution(
+    conn: &Connection,
+    input: CreateChoreInput,
+    attribution: WriteAttribution<'_>,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    insert_chore_with_project_in_tx_with_attribution(conn, input, None, attribution, None, trigger)
+}
+
+/// Actor-only compatibility wrapper for callers that have not moved to
+/// [`WriteAttribution`].
 pub(crate) fn insert_chore_in_tx_as_actor(
     conn: &Connection,
     input: CreateChoreInput,
     actor: &str,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_chore_in_tx_as_actor_with_provenance(conn, input, actor, None, trigger)
-}
-
-pub(crate) fn insert_chore_in_tx_as_actor_with_provenance(
-    conn: &Connection,
-    input: CreateChoreInput,
-    actor: &str,
-    provenance: Option<&str>,
-    trigger: impl Into<RowTrigger>,
-) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, None, trigger)
+    insert_chore_in_tx_with_attribution(
+        conn,
+        input,
+        WriteAttribution {
+            actor,
+            provenance: None,
+        },
+        trigger,
+    )
 }
 
 pub(crate) fn insert_chore_in_tx_with_creation_provenance(
@@ -379,7 +406,14 @@ pub(crate) fn insert_chore_in_tx_with_creation_provenance(
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(conn, input, None, actor, provenance, creation_provenance, trigger)
+    insert_chore_with_project_in_tx_with_attribution(
+        conn,
+        input,
+        None,
+        WriteAttribution { actor, provenance },
+        creation_provenance,
+        trigger,
+    )
 }
 
 /// Review follow-ups may inherit project membership at creation time.
@@ -389,26 +423,28 @@ pub(crate) fn insert_chore_with_project_in_tx(
     project_id: Option<&str>,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    insert_chore_with_project_in_tx_as_actor(
+    insert_chore_with_project_in_tx_with_attribution(
         conn,
         input,
         project_id,
-        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-        None,
+        WriteAttribution {
+            actor: boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            provenance: None,
+        },
         None,
         trigger,
     )
 }
 
-fn insert_chore_with_project_in_tx_as_actor(
+fn insert_chore_with_project_in_tx_with_attribution(
     conn: &Connection,
     input: CreateChoreInput,
     project_id: Option<&str>,
-    actor: &str,
-    provenance: Option<&str>,
+    attribution: WriteAttribution<'_>,
     creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
+    let actor = attribution.actor;
     let ordinal = project_id
         .map(|project_id| {
             ensure_project_belongs_to_product(conn, project_id, &input.product_id)?;
@@ -477,7 +513,7 @@ fn insert_chore_with_project_in_tx_as_actor(
             .maybe_creation_provenance(creation_provenance.cloned())
             .trigger(trigger)
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        attribution,
         "insert_chore_with_project_in_tx_as_actor",
     )?;
     if super::critical_priority::is_critical(&priority) {
@@ -572,7 +608,7 @@ pub(crate) fn insert_investigation_in_tx_with_creation_provenance(
             .maybe_creation_provenance(creation_provenance.cloned())
             .trigger(trigger)
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        WriteAttribution { actor, provenance },
         "insert_investigation_in_tx_as_actor",
     )?;
     if super::critical_priority::is_critical(&priority) {

@@ -1,5 +1,6 @@
 use super::board_review_cache::BoardReviewCache;
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::ReviewStage;
 
 /// Creation-order R-numbers and the newest revision that has actually run
@@ -171,7 +172,7 @@ impl WorkDb {
 /// descendant of `root_id`, or `None` when the chain has no prior live
 /// revision.
 ///
-/// This is used by [`assert_parent_revisable_and_insert_as_actor`] to find the
+/// This is used by [`assert_parent_revisable_and_insert_with_attribution`] to find the
 /// "tail" of the revision chain so the new revision can be automatically
 /// gated on it, serialising back-to-back revisions targeting the same PR.
 ///
@@ -246,15 +247,49 @@ pub(crate) fn find_latest_active_revision_in_chain(conn: &Connection, root_id: &
 /// 3. If chain root `status == "done"` → [`RevisionGateError::Merged`] (PR merged = task done).
 /// 4. Otherwise call `pr_checker.check(pr_url)` for the live state:
 ///    `Merged` → merged error; `ClosedUnmerged` → closed error; `Open` → insert.
-pub(crate) fn assert_parent_revisable_and_insert_as_actor(
+pub(crate) fn assert_parent_revisable_and_insert_with_attribution(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: CreateRevisionInput,
+    pr_checker: &dyn PrStateChecker,
+    attribution: WriteAttribution<'_>,
+    trigger: impl Into<RowTrigger>,
+) -> Result<Task> {
+    assert_parent_revisable_and_insert_inner(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        RevisionInsertOptions {
+            actor: attribution.actor,
+            provenance: attribution.provenance,
+            creation_provenance: None,
+            hold_merge_intent_for_review_fix: false,
+            post_cap_release_max_cycles: None,
+            trigger: trigger.into(),
+        },
+    )
+}
+
+/// Actor-and-provenance compatibility wrapper for callers that have not moved
+/// to [`WriteAttribution`].
+pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     pending: &mut PendingEvents,
     conn: &Connection,
     input: CreateRevisionInput,
     pr_checker: &dyn PrStateChecker,
     actor: &str,
+    provenance: Option<&str>,
     trigger: impl Into<RowTrigger>,
 ) -> Result<Task> {
-    assert_parent_revisable_and_insert_as_actor_with_provenance(pending, conn, input, pr_checker, actor, None, trigger)
+    assert_parent_revisable_and_insert_with_attribution(
+        pending,
+        conn,
+        input,
+        pr_checker,
+        WriteAttribution { actor, provenance },
+        trigger,
+    )
 }
 
 #[derive(bon::Builder)]
@@ -267,31 +302,6 @@ pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) hold_merge_intent_for_review_fix: bool,
     pub(crate) post_cap_release_max_cycles: Option<usize>,
     pub(crate) trigger: RowTrigger,
-}
-
-pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
-    pending: &mut PendingEvents,
-    conn: &Connection,
-    input: CreateRevisionInput,
-    pr_checker: &dyn PrStateChecker,
-    actor: &str,
-    provenance: Option<&str>,
-    trigger: impl Into<RowTrigger>,
-) -> Result<Task> {
-    assert_parent_revisable_and_insert_inner(
-        pending,
-        conn,
-        input,
-        pr_checker,
-        RevisionInsertOptions {
-            actor,
-            provenance,
-            creation_provenance: None,
-            hold_merge_intent_for_review_fix: false,
-            post_cap_release_max_cycles: None,
-            trigger: trigger.into(),
-        },
-    )
 }
 
 pub(crate) fn assert_parent_revisable_and_insert_inner(
@@ -2143,7 +2153,7 @@ pub(crate) fn revision_name_from_description(description: &str) -> String {
 /// Insert a `kind = 'revision'` task row. Called only after the gate passes.
 ///
 /// `parent_id` is the chain root (the non-revision work item that owns the
-/// PR). Callers of [`assert_parent_revisable_and_insert_as_actor`] may pass a revision
+/// PR). Callers of [`assert_parent_revisable_and_insert_with_attribution`] may pass a revision
 /// as the create-time parent selector; that helper resolves to the root and
 /// passes the root id here so `parent_task_id` never points at another
 /// revision. `root` is the same row, already loaded for inherit fields.
@@ -2293,7 +2303,7 @@ fn insert_revision_row(
             .maybe_creation_provenance(creation_provenance.cloned())
             .trigger(trigger)
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        WriteAttribution { actor, provenance },
         "insert_revision_in_tx",
     )?;
     if super::critical_priority::is_critical(&priority)
@@ -2377,7 +2387,7 @@ pub fn insert_design_task_for_project_in_tx(
                 project_id: project_id.to_owned(),
             })
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        WriteAttribution { actor, provenance },
         "insert_design_task_for_project_in_tx",
     )?;
     let mut task = query_task(conn, &id)?.with_context(|| format!("missing design task after insert: {id}"))?;

@@ -9,6 +9,7 @@ use crate::work::{
 };
 use boss_protocol::{CreateInvestigationInput, OperatorAnswer, OperatorAnswerType, OperatorQuestion};
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db::WriteAttribution;
 
 fn assert_has(db: &WorkDb, work_item_id: &str, property: &str, basis: &str, actor: &str) {
     let row: (String, String) = db
@@ -149,13 +150,16 @@ fn create_revision_records_caller_actor() {
     assert_eq!(actor, "engine");
 
     let human = db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Human-filed revision")
                 .build(),
             &checker,
-            "human",
+            WriteAttribution {
+                actor: "human",
+                provenance: None,
+            },
         )
         .unwrap();
     let (basis, actor) = insert_ledger(&db, &human.id, "status");

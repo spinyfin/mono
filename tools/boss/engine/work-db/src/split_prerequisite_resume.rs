@@ -5,6 +5,7 @@
 //! explicit promise of more work, even if its owner is already in review.
 
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{CreationTrigger, LAST_STATUS_ACTOR_ENGINE, TriggerSplitStep};
 
 const SPLIT_HEADING: &str = "## Over-limit change split automatically (";
@@ -304,7 +305,7 @@ pub(crate) fn resume(
                             LAST_STATUS_ACTOR_ENGINE,
                         )?;
                     }
-                    let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor(
+                    let revision = crate::revision_helpers::assert_parent_revisable_and_insert_with_attribution(
                         pending,
                         conn,
                         CreateRevisionInput::builder()
@@ -316,7 +317,10 @@ pub(crate) fn resume(
                             .maybe_model_override(task.model_override.clone())
                             .build(),
                         &StaticPrStateChecker(PrOpenState::Open),
-                        LAST_STATUS_ACTOR_ENGINE,
+                        WriteAttribution {
+                            actor: LAST_STATUS_ACTOR_ENGINE,
+                            provenance: None,
+                        },
                         CreationTrigger::PrerequisiteSplit {
                             step: TriggerSplitStep::Continuation,
                             origin_work_item_id: task.id.clone(),

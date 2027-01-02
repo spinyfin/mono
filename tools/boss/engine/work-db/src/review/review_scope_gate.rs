@@ -6,6 +6,7 @@
 //! follow-up work. An unanswered card does not block the rest of the revision
 //! or the PR.
 
+use crate::task_status_audit::WriteAttribution;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::*;
@@ -1221,7 +1222,7 @@ pub(crate) struct ScopeGateTx<'a, 'tx> {
     pub pending: &'a mut PendingEvents,
     pub tx: &'a rusqlite::Transaction<'tx>,
     pub pr_checker: &'a dyn PrStateChecker,
-    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+    pub attribution: WriteAttribution<'a>,
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -1482,13 +1483,12 @@ impl WorkDb {
             .created_via(created_via)
             .reasoning(ReasoningMode::Standard)
             .build();
-        match assert_parent_revisable_and_insert_as_actor_with_provenance(
+        match assert_parent_revisable_and_insert_with_attribution(
             ctx.pending,
             ctx.tx,
             input,
             ctx.pr_checker,
-            ctx.attribution.actor,
-            ctx.attribution.provenance,
+            ctx.attribution,
             trigger,
         ) {
             Ok(_) => Ok(()),

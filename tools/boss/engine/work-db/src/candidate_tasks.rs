@@ -1,5 +1,6 @@
 //! Shared, transactional intake for optional proposed work. Candidates never dispatch.
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_engine_automation_dedup::fingerprint;
 
 pub use boss_protocol::{CandidateOrigin, CandidateTask};
@@ -291,14 +292,17 @@ fn accept_candidate_in_transaction_inner(
     if !prereqs.is_empty() {
         let mut pending = crate::event_publish::PendingEvents::new();
         for prereq_id in prereqs {
-            crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+            crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
                 &mut pending,
                 tx,
                 task_id,
                 &prereq_id,
                 crate::work_dependencies::RELATION_BLOCKS,
                 &now,
-                "engine",
+                WriteAttribution {
+                    actor: "engine",
+                    provenance: None,
+                },
             )?;
         }
     }

@@ -4,8 +4,9 @@
 
 use super::feedback_target::FeedbackTarget;
 use super::revise_doc::{ClaimOutcome, claim_revisable_comments_in_tx, push_comment_directive_block};
-use super::revision_helpers::assert_parent_revisable_and_insert_as_actor;
+use super::revision_helpers::assert_parent_revisable_and_insert_with_attribution;
 use super::*;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{GuideCommentOutcome, THREAD_ENTRY_AUTHOR_ENGINE};
 
 /// Result of recording a grounded per-comment guide outcome. Regeneration
@@ -127,12 +128,15 @@ impl WorkDb {
             artifact_kind: Some(input.artifact_kind.clone()),
             artifact_id: Some(input.artifact_id.clone()),
         };
-        let task = match assert_parent_revisable_and_insert_as_actor(
+        let task = match assert_parent_revisable_and_insert_with_attribution(
             &mut pending,
             &tx,
             revision_input,
             pr_checker,
-            actor,
+            WriteAttribution {
+                actor,
+                provenance: None,
+            },
             trigger,
         ) {
             Ok(task) => task,

@@ -7,6 +7,7 @@
 
 use super::*;
 use boss_protocol::BoardRefusalCode;
+use boss_work_db::WriteAttribution;
 
 #[cfg(test)]
 mod design_reader_tests;
@@ -58,7 +59,14 @@ pub async fn handle_create_project(ctx: Dispatch, req: rpc::CreateProject) {
         actor: actor.to_owned(),
         created_via,
     };
-    match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance), trigger) {
+    match work_db.create_project_with_attribution(
+        input,
+        WriteAttribution {
+            actor,
+            provenance: Some(&provenance),
+        },
+        trigger,
+    ) {
         Ok(project) => {
             let item = WorkItem::Project(project);
             services.observe_rpc(peer_pid, &item, "project", true).await;

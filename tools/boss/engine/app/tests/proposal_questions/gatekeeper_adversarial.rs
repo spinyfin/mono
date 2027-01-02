@@ -3,6 +3,7 @@ use super::*;
 use boss_engine_app_fixtures::background_confinement::{child_requests, snapshot};
 use boss_protocol::{GatekeeperDisposition, GatekeeperEventState, Task, WorkItemPatch};
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db::WriteAttribution;
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -619,14 +620,17 @@ async fn resume_type_answer_on_a_failed_revision_queues_a_new_execution() {
         .unwrap();
     let revision = state
         .work_db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Review revision")
                 .autostart(false)
                 .build(),
             &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
-            "engine",
+            WriteAttribution {
+                actor: "engine",
+                provenance: None,
+            },
         )
         .unwrap();
     let asking = state
@@ -1794,13 +1798,16 @@ async fn engine_minted_revision_edge_does_not_supersede_evaluating_event() {
     let pr_checker = boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open);
     let rev1 = state
         .work_db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&root.id)
                 .description("First revision")
                 .build(),
             &pr_checker,
-            "engine",
+            WriteAttribution {
+                actor: "engine",
+                provenance: None,
+            },
         )
         .unwrap();
     let exec = state
@@ -1842,13 +1849,16 @@ async fn engine_minted_revision_edge_does_not_supersede_evaluating_event() {
     // Engine mints a follow-up CI/review revision on the same chain, auto-gating it behind rev1.
     let rev2 = state
         .work_db
-        .create_revision_as_actor(
+        .create_revision_with_attribution(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&root.id)
                 .description("Second engine-minted revision")
                 .build(),
             &pr_checker,
-            "engine",
+            WriteAttribution {
+                actor: "engine",
+                provenance: None,
+            },
         )
         .unwrap();
     let rev2_deps = state

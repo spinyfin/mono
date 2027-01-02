@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::prerequisite_question::RestartOptions;
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{
     CreateRevisionInput, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, OperatorQuestionView,
 };
@@ -1313,7 +1314,7 @@ pub(crate) struct AnswerMajorDeferral<'a> {
     pub pr_checker: &'a dyn PrStateChecker,
     pub answered_at: DateTime<Utc>,
     pub restart_options: RestartOptions<'a>,
-    pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+    pub attribution: WriteAttribution<'a>,
 }
 
 /// Apply the repo owner's choice on a major deferred-scope question.
@@ -1403,7 +1404,7 @@ pub(crate) fn answer_in_tx(
                     "Finish remaining scope: {}",
                     crate::workitems::truncate_chars(input.task.name.trim(), 80)
                 );
-                let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor_with_provenance(
+                let revision = crate::revision_helpers::assert_parent_revisable_and_insert_with_attribution(
                     pending,
                     tx,
                     CreateRevisionInput::builder()
@@ -1418,8 +1419,7 @@ pub(crate) fn answer_in_tx(
                         .maybe_effort_level(input.task.effort_level)
                         .build(),
                     input.pr_checker,
-                    input.attribution.actor,
-                    input.attribution.provenance,
+                    input.attribution,
                     boss_protocol::CreationTrigger::DeferredScope {
                         origin_work_item_id: input.task.id.clone(),
                         proposal_id: Some(input.decision.proposal_id.clone()),
@@ -1527,7 +1527,7 @@ struct UnblockAfterShipping<'a> {
     persist_review_obligation: bool,
     basis_tag: &'a str,
     now: &'a str,
-    attribution: crate::task_status_audit::WriteAttribution<'a>,
+    attribution: WriteAttribution<'a>,
 }
 
 fn unblock_origin_after_shipping_choice(

@@ -14,6 +14,7 @@
 use super::*;
 use crate::bg_cross_product_target::{declare_target_repo_in_tx, resolve_creation_target};
 use crate::gatekeeper_guard::{ACTOR, refuse};
+use crate::task_status_audit::WriteAttribution;
 use boss_protocol::{FrontendEvent, GatekeeperActionKind as Kind, GatekeeperEvent, GatekeeperRefusal as Refusal};
 
 /// The coordinator's naming of the item to repair and where it belongs.
@@ -209,14 +210,17 @@ impl WorkDb {
             } else {
                 (edge.dependent_id.clone(), replacement.id.clone())
             };
-            let (_, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_as_actor(
+            let (_, reaped) = crate::dep_helpers::add_dependency_edge_in_tx_with_attribution(
                 pending,
                 tx,
                 &dependent,
                 &prerequisite,
                 &edge.relation,
                 &now,
-                ACTOR,
+                WriteAttribution {
+                    actor: ACTOR,
+                    provenance: None,
+                },
             )?;
             release.extend(reaped.map(|execution| execution.id));
             moved.push(serde_json::json!({
@@ -304,7 +308,7 @@ impl WorkDb {
                 .status("archived")
                 .archived_reason(archived_reason.clone())
                 .build(),
-            crate::task_status_audit::WriteAttribution {
+            WriteAttribution {
                 actor: ACTOR,
                 provenance: Some(&event.id),
             },
