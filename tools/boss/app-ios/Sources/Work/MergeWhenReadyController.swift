@@ -762,7 +762,9 @@ struct MergeWhenReadyBottomBarView: View {
                         Button(action: onTapMerge) {
                             buttonLabel(button)
                                 .opacity(button.isEnabled ? 1 : 0)
+                                .accessibilityHidden(true)
                         }
+                        .accessibilityLabel(button.title)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .disabled(!button.isEnabled)
