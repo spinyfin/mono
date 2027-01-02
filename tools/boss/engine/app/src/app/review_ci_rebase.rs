@@ -8,6 +8,7 @@
 //! Trunk queue) so GitHub / Trunk merges only if CI on the rebased head goes
 //! green.
 
+use boss_work_db::project_plans::DesignPlanMergeApprovalOutcome;
 use std::time::Duration;
 
 use super::review::{
@@ -864,25 +865,40 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
             &plan.reviewed_head_sha,
             plan.surface,
         ),
-        None => Ok(true),
+        None => Ok(DesignPlanMergeApprovalOutcome::Complete),
     };
-    let allowed = match recorded {
-        Ok(true) => work_db.design_plan_merge_signoff_allows_continuation(
-            &work_item_id,
-            &pr_url,
-            rebased_head,
-            publisher.feature_flag_enabled("background_coordinator"),
-        ),
-        refused_or_failed => refused_or_failed,
+    // `Some(message)` refuses the merge; `None` lets it be submitted.
+    let refusal = match recorded {
+        // The approval just recorded stays: only the other plans are missing.
+        Ok(DesignPlanMergeApprovalOutcome::FurtherSignoffRequired) => {
+            Ok(Some(super::review::FURTHER_PLAN_SIGNOFF_MESSAGE))
+        }
+        Ok(outcome) => {
+            let allowed = match outcome {
+                DesignPlanMergeApprovalOutcome::Stale => Ok(false),
+                _ => work_db.design_plan_merge_signoff_allows_continuation(
+                    &work_item_id,
+                    &pr_url,
+                    rebased_head,
+                    publisher.feature_flag_enabled("background_coordinator"),
+                ),
+            };
+            allowed.map(|allowed| {
+                (!allowed).then(|| {
+                    work_db.clear_design_plan_merge_approval_logged(
+                        &work_item_id,
+                        "ci rebase changed the approved design plan head",
+                    );
+                    "This design PR was updated onto its base branch; review the current plan disclosures and choose Merge again."
+                })
+            })
+        }
+        Err(err) => Err(err),
     };
-    match allowed {
-        Ok(true) => {}
-        Ok(false) => {
-            work_db.clear_design_plan_merge_approval_logged(
-                &work_item_id,
-                "ci rebase changed the approved design plan head",
-            );
-            let message = "This design PR was updated onto its base branch; review the current plan disclosures and choose Merge again.".to_owned();
+    match refusal {
+        Ok(None) => {}
+        Ok(Some(message)) => {
+            let message = message.to_owned();
             if reply_already_sent {
                 surface_ci_rebase_card_detail(
                     &work_db,

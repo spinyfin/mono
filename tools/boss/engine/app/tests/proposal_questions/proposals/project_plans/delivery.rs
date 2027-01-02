@@ -1610,7 +1610,7 @@ async fn trunk_resubmit_submits_only_the_approved_live_head() {
         let fx = design_doc_read::fixture_with_pr_and_merge_executor(&pr, None);
         drive_to_awaiting_merge_approval(&fx).await;
         let consent = design_plan_consent(&fx.server_state, &fx.work_item_id);
-        assert!(
+        assert_eq!(
             fx.server_state
                 .work_db
                 .record_design_plan_merge_approval(
@@ -1620,7 +1620,8 @@ async fn trunk_resubmit_submits_only_the_approved_live_head() {
                     &consent.reviewed_head_sha,
                     "test",
                 )
-                .unwrap()
+                .unwrap(),
+            boss_work_db::project_plans::DesignPlanMergeApprovalOutcome::Complete
         );
         park_trunk_intent(&fx, TRUNK_INTENT_AWAITING_RESUBMIT);
 

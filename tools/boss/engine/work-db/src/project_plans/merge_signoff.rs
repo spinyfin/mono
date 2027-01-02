@@ -294,6 +294,18 @@ pub enum DesignPlanMergePreflight {
     Refused(String),
 }
 
+/// Result of [`WorkDb::record_design_plan_merge_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignPlanMergeApprovalOutcome {
+    /// Every plan on the card awaiting signoff is approved; the merge may be submitted.
+    Complete,
+    /// The consented plan is approved, but another design's disclosures still
+    /// need the owner's signoff; the merge must not be submitted yet.
+    FurtherSignoffRequired,
+    /// Nothing was recorded: the plan or PR head moved, or signoff is turned off.
+    Stale,
+}
+
 fn current_proposal_id(conn: &Connection, design_task_id: &str) -> Result<Option<String>> {
     conn.query_row(
         "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
@@ -447,6 +459,45 @@ fn continuation_allows_one(
             Ok(approval_matches(&stored, &proposal_id, pr_url, head))
         }
     }
+}
+
+/// Whether the recorded human approval was given for exactly these disclosures.
+/// The card and the merge preflight both use this to pick which of several
+/// plans the owner is asked about next.
+fn approval_covers(
+    approval: Option<&ProjectPlanMergeApproval>,
+    disclosures: &ProjectPlanMergeDisclosures,
+    proposal_id: &str,
+) -> bool {
+    approval.is_some_and(|approval| {
+        approval.approved_by == LAST_STATUS_ACTOR_HUMAN
+            && approval.approved_proposal_id == proposal_id
+            && disclosures.proposal_id == proposal_id
+            && approval.approved_head_sha == disclosures.reviewed_pr_head_sha
+            && merge_evidence::same_binding(&approval.approved_pr_url, &disclosures.reviewed_pr_url)
+    })
+}
+
+/// Whether `plan_id` is awaiting signoff and the owner has not yet approved its
+/// current disclosures.
+fn needs_signoff(conn: &Connection, plan_id: &str) -> Result<bool> {
+    let Some(stored) = load_project_plan_in_tx(conn, plan_id)? else {
+        return Ok(false);
+    };
+    if stored.review.status != ProjectPlanReviewStatus::AwaitingMergeApproval {
+        return Ok(false);
+    }
+    let (Some(proposal_id), Some(disclosures)) = (
+        current_proposal_id(conn, plan_id)?,
+        stored.review.merge_disclosures.as_ref(),
+    ) else {
+        return Ok(true);
+    };
+    Ok(!approval_covers(
+        stored.review.merge_approval.as_ref(),
+        disclosures,
+        &proposal_id,
+    ))
 }
 
 fn approval_matches(stored: &ProjectPlanRecord, proposal_id: &str, pr_url: &str, expected_head_sha: &str) -> bool {
@@ -760,6 +811,21 @@ struct SignoffRow {
     flag_enabled: bool,
 }
 
+impl SignoffRow {
+    /// Lower ranks win when one card carries several plans.
+    fn display_rank(&self) -> u8 {
+        match self.status {
+            ProjectPlanReviewStatus::AwaitingMergeApproval => u8::from(approval_covers(
+                self.approval.as_ref(),
+                &self.disclosures,
+                &self.proposal_id,
+            )),
+            ProjectPlanReviewStatus::Approved if self.approval.is_some() => 2,
+            _ => 3,
+        }
+    }
+}
+
 fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, SignoffRow>> {
     if !table_exists(conn, "project_plan_proposals")?
         || !table_has_column(conn, "project_plan_proposals", "merge_disclosures_json")?
@@ -782,7 +848,8 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
          FROM project_plan_proposals p
          JOIN tasks t ON t.id = CASE WHEN p.correction_summary IS NOT NULL THEN COALESCE(p.correction_work_item_id, p.design_task_id) ELSE p.design_task_id END
          WHERE t.id IN ({placeholders})
-           AND p.merge_disclosures_json IS NOT NULL"
+           AND p.merge_disclosures_json IS NOT NULL
+         ORDER BY t.id, p.design_task_id"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
@@ -797,7 +864,9 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
             row.get::<_, Option<String>>(7)?,
         ))
     })?;
-    let mut out = HashMap::new();
+    // A card correcting several designs shows one plan at a time: the first, by
+    // design id, that still needs signoff. The merge preflight pins the same one.
+    let mut out: HashMap<String, SignoffRow> = HashMap::new();
     for row in rows {
         let (design_task_id, proposal_id, status_raw, pr_url, pr_head, task_head, disc_json, app_json) = row?;
         let Ok(status) = status_raw.parse::<ProjectPlanReviewStatus>() else {
@@ -809,19 +878,22 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
         let approval = app_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<ProjectPlanMergeApproval>(raw).ok());
-        out.insert(
-            design_task_id,
-            SignoffRow::builder()
-                .proposal_id(proposal_id)
-                .status(status)
-                .maybe_stored_pr_url(non_blank(pr_url))
-                .maybe_stored_pr_head_sha(non_blank(pr_head))
-                .maybe_task_pr_head_sha(non_blank(task_head))
-                .disclosures(disclosures)
-                .maybe_approval(approval)
-                .flag_enabled(flag_enabled)
-                .build(),
-        );
+        let candidate = SignoffRow::builder()
+            .proposal_id(proposal_id)
+            .status(status)
+            .maybe_stored_pr_url(non_blank(pr_url))
+            .maybe_stored_pr_head_sha(non_blank(pr_head))
+            .maybe_task_pr_head_sha(non_blank(task_head))
+            .disclosures(disclosures)
+            .maybe_approval(approval)
+            .flag_enabled(flag_enabled)
+            .build();
+        if out
+            .get(&design_task_id)
+            .is_none_or(|shown| candidate.display_rank() < shown.display_rank())
+        {
+            out.insert(design_task_id, candidate);
+        }
     }
     Ok(out)
 }
@@ -1016,8 +1088,10 @@ impl WorkDb {
             return Ok(DesignPlanMergePreflight::NotRequired);
         }
         // While a correction is open the card being merged is the correcting
-        // work item; every submitted design on that item must clear.
-        let mut pinned = None;
+        // work item; every submitted design on that item must clear. Pin the
+        // plan the card shows: the first still needing signoff, else the first.
+        let mut unsigned = None;
+        let mut signed = None;
         for plan_id in super::correction::plan_identities_in_tx(&conn, work_item_id)? {
             match preflight_one_design(
                 &conn,
@@ -1030,24 +1104,24 @@ impl WorkDb {
                 DesignPlanMergePreflight::Refused(reason) => {
                     return Ok(DesignPlanMergePreflight::Refused(reason));
                 }
-                DesignPlanMergePreflight::RequiresPinnedApproval {
-                    proposal_id,
-                    reviewed_head_sha,
-                } if pinned.is_none() => {
-                    pinned = Some(DesignPlanMergePreflight::RequiresPinnedApproval {
-                        proposal_id,
-                        reviewed_head_sha,
-                    });
+                pinned @ DesignPlanMergePreflight::RequiresPinnedApproval { .. } => {
+                    let slot = if needs_signoff(&conn, &plan_id)? {
+                        &mut unsigned
+                    } else {
+                        &mut signed
+                    };
+                    slot.get_or_insert(pinned);
                 }
-                DesignPlanMergePreflight::RequiresPinnedApproval { .. } | DesignPlanMergePreflight::NotRequired => {}
+                DesignPlanMergePreflight::NotRequired => {}
             }
         }
-        Ok(pinned.unwrap_or(DesignPlanMergePreflight::NotRequired))
+        Ok(unsigned.or(signed).unwrap_or(DesignPlanMergePreflight::NotRequired))
     }
 
     /// Persist the owner's deliberate Merge authorization bound to one exact
-    /// stored proposal, PR URL, and reviewed head commit SHA. Returns `Ok(false)`
-    /// if the plan or PR head moved before the write committed.
+    /// stored proposal, PR URL, and reviewed head commit SHA. Only the plan the
+    /// owner consented to (`proposal_id`) is written, even when the card carries
+    /// several: the others' disclosures have not been shown yet.
     pub fn record_design_plan_merge_approval(
         &self,
         design_task_id: &str,
@@ -1055,33 +1129,35 @@ impl WorkDb {
         pr_url: &str,
         reviewed_head_sha: &str,
         surface: &str,
-    ) -> Result<bool> {
+    ) -> Result<DesignPlanMergeApprovalOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !project_plan_merge_approval_enabled(&tx)? {
             tx.commit()?;
-            return Ok(false);
+            return Ok(DesignPlanMergeApprovalOutcome::Stale);
         }
         let identities = super::correction::plan_identities_in_tx(&tx, design_task_id)?;
         let now = now_string();
         let mut pending = PendingEvents::new();
         let mut recorded_consent = false;
-        for plan_id in identities {
-            let source_id = super::correction::plan_source_item_in_tx(&tx, &plan_id)?;
-            let Some(stored) = load_project_plan_in_tx(&tx, &plan_id)? else {
+        for plan_id in &identities {
+            let plan_id = plan_id.as_str();
+            let source_id = super::correction::plan_source_item_in_tx(&tx, plan_id)?;
+            let Some(stored) = load_project_plan_in_tx(&tx, plan_id)? else {
                 continue;
             };
             if stored.review.status != ProjectPlanReviewStatus::AwaitingMergeApproval {
                 continue;
             }
-            let Some(current_prop) = current_proposal_id(&tx, &plan_id)? else {
+            let Some(current_prop) = current_proposal_id(&tx, plan_id)? else {
                 continue;
             };
             let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
                 continue;
             };
             let task_head = task_head_sha(&tx, &source_id)?;
-            if current_prop != disclosures.proposal_id
+            if current_prop != proposal_id
+                || current_prop != disclosures.proposal_id
                 || disclosures.reviewed_pr_head_sha != reviewed_head_sha
                 || task_head.as_deref().is_some_and(|h| h != reviewed_head_sha)
                 || stored.pr_head_sha.as_deref().map(str::trim) != Some(reviewed_head_sha)
@@ -1107,20 +1183,24 @@ impl WorkDb {
                    AND review_status = 'awaiting_merge_approval'",
                 params![plan_id, approval_json, now, current_prop],
             )?;
-            stage_task_board_change(&mut pending, &tx, &plan_id)?;
+            stage_task_board_change(&mut pending, &tx, plan_id)?;
             if source_id != plan_id {
                 stage_task_board_change(&mut pending, &tx, &source_id)?;
             }
-            if current_prop == proposal_id {
-                recorded_consent = true;
-            }
+            recorded_consent = true;
         }
         if !recorded_consent {
             tx.commit()?;
-            return Ok(false);
+            return Ok(DesignPlanMergeApprovalOutcome::Stale);
+        }
+        let mut outcome = DesignPlanMergeApprovalOutcome::Complete;
+        for plan_id in &identities {
+            if needs_signoff(&tx, plan_id)? {
+                outcome = DesignPlanMergeApprovalOutcome::FurtherSignoffRequired;
+            }
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(true)
+        Ok(outcome)
     }
 
     /// Clear any recorded Merge authorization on `design_task_id` (used when a

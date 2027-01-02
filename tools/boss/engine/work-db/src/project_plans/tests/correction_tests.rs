@@ -2186,9 +2186,10 @@ fn merge_signoff_of_a_correction_follows_the_correcting_pr() {
         other => panic!("expected a pinned approval, got {other:?}"),
     };
     assert_eq!(head.as_str(), "corr-head");
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&followup, &proposal_id, CORRECTION_PR, &head, "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     assert!(!applied(&db, &project));
     merge_reviewed(&db, &followup, &head);
@@ -2289,9 +2290,10 @@ fn a_revision_that_submits_the_correction_stays_on_the_root_card() {
         } => (proposal_id, reviewed_head_sha),
         other => panic!("expected a pinned approval, got {other:?}"),
     };
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&followup, &proposal_id, CORRECTION_PR, &head, "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     merge_reviewed(&db, &followup, &head);
     assert!(applied(&db, &project));
@@ -2440,6 +2442,121 @@ fn one_approved_design_does_not_clear_another_pending_correction_on_the_same_ite
         0,
         "the still-pending design must not be applied"
     );
+}
+
+#[test]
+fn a_card_correcting_two_designs_records_consent_only_for_the_plan_it_showed() {
+    use crate::project_plans::{DesignPlanMergeApprovalOutcome, DesignPlanMergePreflight};
+
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    for (id, path) in [(&design_a, "docs/a.md"), (&design_b, "docs/b.md")] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'done', doc_path = ?2, doc_repo_remote_url = 'https://github.com/o/r' WHERE id = ?1",
+                params![id, path],
+            )
+            .unwrap();
+        execute(
+            &db,
+            "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+            id,
+        );
+    }
+    let (followup, follow_exec) = open_followup(&db, &design_a, "Correct A and B", CORRECTION_PR);
+    let plan_b = graph(vec![entry("ui", "Draw the panel after review")], vec![]);
+    let changed = [
+        ("docs/a.md", original_plan().render_markdown()),
+        ("docs/b.md", plan_b.render_markdown()),
+    ]
+    .map(|(path, base)| ChangedBreakdown {
+        path: path.into(),
+        head: format!("{base}\n### Extra step\n"),
+        base,
+    });
+    for (design, plan, key) in [
+        (&design_a, &corrected_plan(), "two-signoff-a"),
+        (&design_b, &plan_b, "two-signoff-b"),
+    ] {
+        assert!(refusal(&db, &follow_exec, &changed).is_some());
+        let submitted = submit_reviewed_correction(&db, design, &followup, &follow_exec, plan, key);
+        assert_eq!(
+            submitted.state,
+            ProposalState::Applied,
+            "{:?}",
+            submitted.decision_reason
+        );
+    }
+    for design in [&design_a, &design_b] {
+        resolve_review(
+            &db,
+            design,
+            boss_protocol::GatekeeperResolution::ProjectPlanMergeSignoff {
+                size_signoff: true,
+                size_note: Some("One bounded unit each.".to_owned()),
+                scope_decisions: vec![],
+            },
+        );
+    }
+    execute(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &followup);
+
+    // The plan the card shows, after checking the preflight pins the same one.
+    let shown = || {
+        let card = task(&db, &followup).design_plan_signoff.expect("signoff on the card");
+        match db
+            .preflight_design_plan_merge_signoff(&followup, CORRECTION_PR, true, true)
+            .unwrap()
+        {
+            DesignPlanMergePreflight::RequiresPinnedApproval {
+                proposal_id,
+                reviewed_head_sha,
+            } => {
+                assert_eq!(card.proposal_id, proposal_id);
+                (proposal_id, reviewed_head_sha)
+            }
+            other => panic!("expected a pinned approval, got {other:?}"),
+        }
+    };
+    let consent = |proposal_id: &str, head: &str| {
+        db.record_design_plan_merge_approval(&followup, proposal_id, CORRECTION_PR, head, "review_merge")
+            .unwrap()
+    };
+    let approved = |design: &str| {
+        db.project_plan_for_design_task(design)
+            .unwrap()
+            .unwrap()
+            .review
+            .merge_approval
+            .is_some()
+    };
+    let may_merge = || {
+        db.design_plan_merge_signoff_allows_continuation(&followup, CORRECTION_PR, Some("corr-head"), true)
+            .unwrap()
+    };
+    let (first_design, second) = if design_a < design_b {
+        (&design_a, &design_b)
+    } else {
+        (&design_b, &design_a)
+    };
+
+    let (first_proposal, head) = shown();
+    assert_eq!(
+        consent(&first_proposal, &head),
+        DesignPlanMergeApprovalOutcome::FurtherSignoffRequired
+    );
+    assert!(approved(first_design));
+    assert!(!approved(second), "the owner has not seen the second plan");
+    assert!(!may_merge());
+
+    let (second_proposal, head) = shown();
+    assert_ne!(first_proposal, second_proposal);
+    assert_eq!(
+        consent(&second_proposal, &head),
+        DesignPlanMergeApprovalOutcome::Complete
+    );
+    assert!(approved(second));
+    assert!(may_merge());
 }
 
 fn legacy_plan() -> ProjectPlan {

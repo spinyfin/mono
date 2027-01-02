@@ -30,7 +30,7 @@ pub(crate) use self::correction::{
     restore_closed_correction_in_tx,
 };
 pub use self::correction::{ChangedBreakdown, CorrectionAgentNote};
-pub use self::merge_signoff::DesignPlanMergePreflight;
+pub use self::merge_signoff::{DesignPlanMergeApprovalOutcome, DesignPlanMergePreflight};
 pub(crate) use self::merge_signoff::{
     MERGE_SIGNOFF_MIGRATION_ID, attach_signoff, finalize_merge_approved_design_plan_in_tx, migrate_merge_signoff,
     project_plan_merge_approval_enabled,
