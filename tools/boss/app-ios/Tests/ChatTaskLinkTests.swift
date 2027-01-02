@@ -40,6 +40,24 @@ final class ChatTaskLinkTests: XCTestCase {
         XCTAssertEqual(card.productID, product.productID)
         XCTAssertNil(board.selectedProductID)
         XCTAssertNil(board.store)
+        XCTAssertTrue(board.hasOwnerQuestions)
+    }
+
+    @MainActor
+    func testChatLookupResolvesNeedsAttentionTask() async throws {
+        let board = WorkBoardViewModel(
+            selectionStore: MemoryProductSelectionStore(),
+            transport: FixtureBoardTransport(scene: .questionYesNo))
+        var product = Boss_Client_V1_ProductSummary()
+        product.productID = "prod-mono"
+        product.slug = "mono"
+        let cards = try await board.chatNavigatorCards(productID: product.productID)
+        let id = "mono/T" + "1629"
+        guard case .card(let card) = ChatTaskDestination.resolve(
+            id, products: [product], cards: cards
+        ) else { return XCTFail("Expected a Needs Attention card") }
+        XCTAssertEqual(card.rootID, FixtureBoardTransport.questionYesNoRootID)
+        XCTAssertEqual(card.section, .needsAttention)
     }
 
     func testDestinations() {

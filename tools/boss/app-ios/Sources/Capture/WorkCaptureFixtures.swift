@@ -131,8 +131,12 @@ struct FixtureBoardTransport: BoardTransport {
         return [mono]
     }
 
-    func chatNavigatorCards(productID: String) async throws -> [Boss_Client_V1_NavigatorCard] {
+    func chatNavigatorCards(
+        productID: String,
+        sections: [Boss_Client_V1_NavigatorSection]
+    ) async throws -> [Boss_Client_V1_NavigatorCard] {
         captureCards(productID: productID)
+            .filter { sections.isEmpty || sections.contains($0.section) }
     }
 
     @MainActor func navigator(
