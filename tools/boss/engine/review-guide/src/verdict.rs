@@ -160,6 +160,16 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_commit_measurement_can_still_carry_a_faster_verdict() {
+        assert_eq!(
+            validate(
+                "Verdict: faster — CI build 288.3 s → 1.1 s, -287.2 s (-99.6%)\n\nMeasured at [edce134](https://github.com/acme/widgets/commit/edce1340000000000000000000000000000000000); later commits only strengthened checks and could not plausibly change build time."
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn non_comparable_numbers_give_unproven_with_a_reason() {
         assert_eq!(
             validate("Verdict: unproven — the baseline is production and the after-run is local.\n\n669.7 s; 467.9 s."),
