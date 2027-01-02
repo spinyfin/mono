@@ -117,7 +117,7 @@ pub(crate) async fn trigger_pr_review(
             },
         )
         .await?;
-    match engine_error("engine rejected review start", "engine rejected review start", event)? {
+    match engine_error("engine rejected review start", event)? {
         FrontendEvent::PrReviewTriggered {
             execution,
             work_item_id,
@@ -195,7 +195,7 @@ pub(crate) async fn list_merge_clicks(
 }
 
 fn review_drivers_response(event: FrontendEvent) -> Result<Response<proto::ReviewDriversResponse>, Box<Status>> {
-    match engine_error("review drivers request failed", "review drivers request failed", event)? {
+    match engine_error("review drivers request failed", event)? {
         FrontendEvent::ReviewDriversResult { current, eligible } => Ok(Response::new(proto::ReviewDriversResponse {
             current: Some(review_drivers_to_proto(&current)),
             eligible,

@@ -428,7 +428,7 @@ impl ApiClient {
     }
 
     /// Call `method_path` and return `Ok(None)` only when the engine reports
-    /// the operation disabled by a feature flag. Domain `InvalidArgument` /
+    /// `client_operator_api` disabled. Domain `InvalidArgument` /
     /// `FailedPrecondition` (and similar) messages are preserved; every other
     /// status is rendered through [`Self::explain_call_status`].
     pub(crate) async fn try_operator_call<T, F, Fut>(&self, method_path: &str, call: F) -> Result<Option<T>>
@@ -436,14 +436,30 @@ impl ApiClient {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Status>>,
     {
-        match self.call_outcome_with_status(method_path, call).await {
-            Ok(ApiCallOutcome::Ok(value)) => Ok(Some(value)),
-            Ok(ApiCallOutcome::DisabledByFlag { .. }) => Ok(None),
-            Err(status) => Err(self.domain_or_explained(method_path, *status)),
-        }
+        take_operator_outcome(
+            method_path,
+            self.call_outcome_with_status(method_path, call).await,
+            |status| self.domain_or_explained(method_path, status),
+        )
     }
 
     fn domain_or_explained(&self, method_path: &str, status: Status) -> anyhow::Error {
+        if status.code() == Code::PermissionDenied {
+            let prefix = match method_path {
+                "/boss.client.v1.SettingsService/SetFeatureFlag"
+                | "/boss.client.v1.SettingsService/UnsetFeatureFlag" => Some("feature flag change refused"),
+                "/boss.client.v1.SettingsService/SetDriverTrafficLevel"
+                | "/boss.client.v1.SettingsService/SetDriverTrafficSplit"
+                | "/boss.client.v1.SettingsService/SetDriverPacingOverride"
+                | "/boss.client.v1.SettingsService/SetBedrockMaxWorkers" => {
+                    Some("driver traffic split request refused")
+                }
+                _ => None,
+            };
+            if let Some(prefix) = prefix {
+                return anyhow!("{prefix}: {}", status.message());
+            }
+        }
         if matches!(
             status.code(),
             Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
@@ -770,6 +786,31 @@ mod tests {
             method_idempotency("/boss.client.v1.WorkCatalogService/DoesNotExist"),
             IdempotencyLevel::IdempotencyUnknown
         );
+    }
+
+    #[tokio::test]
+    async fn operator_fallback_only_accepts_the_operator_api_switch() {
+        let client = ApiClient::for_grpc_socket(
+            PathBuf::from("/tmp/missing.grpc.sock"),
+            fast_retry(Duration::from_secs(1)),
+            PermissionHint::CoordinatorAllowed,
+        );
+        for flag in [CLIENT_OPERATOR_API_FLAG, "another_switch"] {
+            let result = client
+                .try_operator_call::<(), _, _>("/boss.client.v1.SettingsService/SetFeatureFlag", || async {
+                    let mut status = Status::failed_precondition("disabled");
+                    status
+                        .metadata_mut()
+                        .insert(DISABLED_FLAG_TRAILER, flag.parse().unwrap());
+                    Err(status)
+                })
+                .await;
+            if flag == CLIENT_OPERATOR_API_FLAG {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(result.unwrap_err().to_string().contains(flag));
+            }
+        }
     }
 
     #[test]

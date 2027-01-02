@@ -22,7 +22,6 @@ pub const POLICIES: &[MethodPolicy] = &[
     operator_write("/boss.client.v1.SettingsService/SetBedrockMaxWorkers"),
 ];
 
-const REFUSED: &str = "driver traffic split request refused";
 const FAILED: &str = "driver traffic split request failed";
 
 pub(crate) async fn get_driver_traffic(
@@ -117,7 +116,7 @@ pub(crate) async fn set_bedrock_max_workers(
 }
 
 fn traffic_response(event: FrontendEvent) -> Result<Response<proto::DriverTrafficResponse>, Box<Status>> {
-    match engine_error(REFUSED, FAILED, event)? {
+    match engine_error(FAILED, event)? {
         FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => Ok(Response::new(
             driver_traffic_response_to_proto(split, &routing, &levels),
         )),
