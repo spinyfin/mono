@@ -13,7 +13,7 @@ use boss_runbook_checks::buildkite_api::{
     BuildkiteApiAdapter, BuildkiteClient, HttpBuildkiteClient, SecretPolicyStatus, secret_policy_admits_pipeline,
 };
 use boss_runbook_checks::poller::ActiveBuildPoller;
-use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, RunCheckRequest};
+use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, RunCheckRequest, RunCheckResponse};
 use boss_runbook_format::Runbook;
 use boss_work_db::{
     CreateChoreInput, CreatePairedClientInviteInput, CreateProductInput, RedeemPairedClientInviteInput, WorkDb,
@@ -65,6 +65,23 @@ fn parse_runbook(md: &str) -> Runbook {
     let errors = boss_runbook_format::lint(&parsed);
     assert!(errors.is_empty(), "lint errors: {errors:?}");
     parsed
+}
+
+fn valid_signing_facts(now_ms: i64) -> LocalSigningFacts {
+    LocalSigningFacts::builder()
+        .cert_subject_cn("Apple Distribution: Spinyfin LLC (6ZYE3S7J62)")
+        .cert_team_id("6ZYE3S7J62")
+        .cert_sha1_hex("ABCDEF1234567890ABCDEF1234567890ABCDEF12")
+        .cert_not_after_ms(now_ms + 86_400_000)
+        .profile_name("Boss iOS App Store")
+        .profile_uuid("00000000-1111-2222-3333-444444444444")
+        .profile_team_id("6ZYE3S7J62")
+        .profile_app_id("6ZYE3S7J62.dev.spinyfin.bossios")
+        .profile_get_task_allow(false)
+        .profile_device_count(0)
+        .profile_cert_sha1s(vec!["abcdef1234567890abcdef1234567890abcdef12".into()])
+        .profile_expires_at_ms(now_ms + 86_400_000)
+        .build()
 }
 
 struct StaticJwt;
@@ -495,20 +512,7 @@ kind: runbook
 
     // Old definition signing submission must be rejected.
     let now_ms = boss_engine_utils::epoch_time::now_epoch_ms() as i64;
-    let facts = LocalSigningFacts::builder()
-        .cert_subject_cn("Apple Distribution: Spinyfin LLC (6ZYE3S7J62)")
-        .cert_team_id("6ZYE3S7J62")
-        .cert_sha1_hex("ABCDEF1234567890ABCDEF1234567890ABCDEF12")
-        .cert_not_after_ms(now_ms + 86_400_000)
-        .profile_name("Boss iOS App Store")
-        .profile_uuid("00000000-1111-2222-3333-444444444444")
-        .profile_team_id("6ZYE3S7J62")
-        .profile_app_id("6ZYE3S7J62.dev.spinyfin.bossios")
-        .profile_get_task_allow(false)
-        .profile_device_count(0)
-        .profile_cert_sha1s(vec!["abcdef1234567890abcdef1234567890abcdef12".into()])
-        .profile_expires_at_ms(now_ms + 86_400_000)
-        .build();
+    let facts = valid_signing_facts(now_ms);
     let old_sign_err = runner
         .record_local_signing_check(&def_v1, &task_id, "signing-files", facts, now_ms)
         .await;
@@ -1250,4 +1254,179 @@ kind: runbook
     let resps = runner.notify_paired_device_event().await.unwrap();
     assert_eq!(resps.len(), 1);
     assert_eq!(step_state(&db, &task_id, "phone-connect").state, StepState::Checked);
+}
+
+/// First request blocks on `release` and reports the agreement as missing;
+/// every later request passes at once.
+struct SlowFirstAscClient {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AscClient for SlowFirstAscClient {
+    async fn get(&self, _path_and_query: &str) -> Result<AscResponse> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(AscResponse {
+                status: 200,
+                body: json!({ "data": [] }).to_string(),
+            });
+        }
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(AscResponse {
+            status: 403,
+            body: json!({ "errors": [{ "code": "FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED" }] }).to_string(),
+        })
+    }
+}
+
+/// Start an on-open check that blocks on HTTP, queue `later` requests for the
+/// same step behind it, then let it finish. Returns the later responses, the
+/// number of HTTP requests issued, and the final step state.
+async fn overlap_slow_on_open_check(later: &[CheckTriggerReason]) -> (Vec<RunCheckResponse>, usize, StepState) {
+    let (_dir, db) = open_db();
+    let task_id = create_human_task(&db, "Overlap");
+    let md = asc_profile_md();
+    let def = parse_runbook(md);
+    db.reconcile_runbook(&task_id, md, None).unwrap();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runner = Arc::new(CheckRunner::new(
+        db.clone(),
+        CheckRunnerConfig::default(),
+        Some(Arc::new(SlowFirstAscClient {
+            started: started.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+        })),
+        None,
+        ActiveBuildPoller::default(),
+    ));
+    let spawn = |reason| {
+        let (runner, def, task_id) = (runner.clone(), def.clone(), task_id.clone());
+        tokio::spawn(async move {
+            let request = RunCheckRequest::builder()
+                .work_item_id(task_id)
+                .step_id("agreements")
+                .reason(reason)
+                .build();
+            runner.run_step(&def, request).await.unwrap()
+        })
+    };
+
+    let older = spawn(CheckTriggerReason::OnOpen);
+    started.notified().await;
+    let mut handles = Vec::new();
+    for reason in later {
+        handles.push(spawn(*reason));
+        // Let the request run until it blocks (or, if unordered, completes).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    release.notify_one();
+
+    older.await.unwrap();
+    let mut responses = Vec::new();
+    for handle in handles {
+        responses.push(handle.await.unwrap());
+    }
+    let state = step_state(&db, &task_id, "agreements").state;
+    (responses, calls.load(Ordering::SeqCst), state)
+}
+
+#[tokio::test]
+async fn checks_following_an_action_take_a_new_observation_after_the_older_one() {
+    for reason in [
+        CheckTriggerReason::PostAction,
+        CheckTriggerReason::TerminalCommandFinished,
+        CheckTriggerReason::Refocus,
+    ] {
+        let (responses, calls, state) = overlap_slow_on_open_check(&[reason]).await;
+        assert_eq!(calls, 2, "{reason:?}");
+        assert_eq!(responses[0].outcome, Some(CheckOutcome::Pass), "{reason:?}");
+        assert_eq!(state, StepState::Checked, "{reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn joined_waiter_does_not_write_a_superseded_observation() {
+    let (responses, calls, state) =
+        overlap_slow_on_open_check(&[CheckTriggerReason::Explicit, CheckTriggerReason::PostAction]).await;
+    assert_eq!(calls, 3);
+    assert_eq!(responses[0].outcome, Some(CheckOutcome::Pass));
+    assert_eq!(state, StepState::Checked);
+}
+
+#[tokio::test]
+async fn queued_passive_signing_check_does_not_overwrite_submitted_facts() {
+    let (_dir, db) = open_db();
+    let task_id = create_human_task(&db, "Queued signing");
+    let asc_step = |n: u8| {
+        format!(
+            "- [ ] Step {n} {{#s{n} who=person after=none}}\n\n  S{n}.\n\n  ```runbook-check\n  kind: asc_api\n  endpoint: /v1/profiles?limit={n}\n  ```\n\n"
+        )
+    };
+    let md = format!(
+        "---\nkind: runbook\n---\n{}{}{}- [ ] Export signing files {{#signing-files who=person after=none}}\n\n  Select files.\n\n  ```runbook-check\n  kind: apple_signing_files\n  team_id: 6ZYE3S7J62\n  app_id: 6ZYE3S7J62.dev.spinyfin.bossios\n  ```\n",
+        asc_step(1),
+        asc_step(2),
+        asc_step(3),
+    );
+    let def = parse_runbook(&md);
+    db.reconcile_runbook(&task_id, &md, None).unwrap();
+
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = GateAscClient::builder()
+        .started(Arc::new(Notify::new()))
+        .release(release.clone())
+        .calls(calls.clone())
+        .status(200)
+        .body(json!({ "data": [] }).to_string())
+        .active(Arc::new(AtomicUsize::new(0)))
+        .peak(Arc::new(AtomicUsize::new(0)))
+        .build();
+    let runner = Arc::new(CheckRunner::new(
+        db.clone(),
+        CheckRunnerConfig::default(),
+        Some(Arc::new(client)),
+        None,
+        ActiveBuildPoller::default(),
+    ));
+    let spawn = |step: &'static str| {
+        let (runner, def, task_id) = (runner.clone(), def.clone(), task_id.clone());
+        tokio::spawn(async move {
+            let request = RunCheckRequest::builder()
+                .work_item_id(task_id)
+                .step_id(step)
+                .reason(CheckTriggerReason::OnOpen)
+                .build();
+            runner.run_step(&def, request).await.unwrap()
+        })
+    };
+
+    // Hold all three of the run's permits, then queue the passive signing check.
+    let network: Vec<_> = ["s1", "s2", "s3"].into_iter().map(spawn).collect();
+    while calls.load(Ordering::SeqCst) < 3 {
+        tokio::task::yield_now().await;
+    }
+    let passive = spawn("signing-files");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let now_ms = boss_engine_utils::epoch_time::now_epoch_ms() as i64;
+    let submitted = runner
+        .record_local_signing_check(&def, &task_id, "signing-files", valid_signing_facts(now_ms), now_ms)
+        .await
+        .unwrap();
+    assert_eq!(submitted.outcome, Some(CheckOutcome::Pass));
+
+    release.notify_waiters();
+    for handle in network {
+        handle.await.unwrap();
+    }
+    assert_eq!(passive.await.unwrap().outcome, Some(CheckOutcome::Pass));
+    assert_eq!(step_state(&db, &task_id, "signing-files").state, StepState::Checked);
 }

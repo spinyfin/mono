@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use boss_protocol::{
     PrFileContent, PrFileContentMissingReason, PrFileContents, PrFileContentsQuery, PrFileContentsSides,
 };
+use boss_single_flight::AsyncFlights;
 
-use crate::single_flight::Flights;
 use crate::{CanonicalPrId, GhPrFileSource, PrDiffApiError, PrDiffError, PrDiffService, PrFileSource, check_traffic};
 
 /// Survey of mono#4984, #5144, #5141, #5139 and #5136: peak side 197,609
@@ -99,7 +99,7 @@ pub struct PrFileContentsService {
     diff: Arc<PrDiffService>,
     source: Arc<dyn PrContentsSource>,
     cache: Mutex<Cache>,
-    flights: Flights<Key, Result<Arc<Value>, PrDiffError>>,
+    flights: AsyncFlights<Key, Result<Arc<Value>, PrDiffError>>,
     max_file_bytes: usize,
 }
 
@@ -117,7 +117,7 @@ impl PrFileContentsService {
                 bytes: 0,
                 max_bytes: MAX_CONTENTS_CACHE_BYTES,
             }),
-            flights: Flights::default(),
+            flights: AsyncFlights::default(),
             max_file_bytes: MAX_FILE_BYTES,
         }
     }

@@ -15,6 +15,7 @@ pub mod engine_state;
 pub mod poller;
 pub mod redact;
 pub mod runner;
+mod step_locks;
 
 use std::time::Duration;
 
@@ -74,6 +75,12 @@ impl CheckTriggerReason {
     /// Whether this trigger may reuse a recent check result within the freshness window.
     pub fn uses_freshness_cache(self) -> bool {
         matches!(self, Self::OnOpen)
+    }
+
+    /// Whether this trigger follows a completed action, so it must be answered
+    /// by an observation that starts after the request.
+    pub fn follows_action(self) -> bool {
+        matches!(self, Self::PostAction | Self::TerminalCommandFinished | Self::Refocus)
     }
 
     /// Short human-readable suffix for quiet passive baseline evidence.

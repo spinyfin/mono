@@ -11,6 +11,7 @@ boss-engine-utils = { path = "../utils" }
 boss-github = { path = "../../github" }
 boss-http-retry = { path = "../../http_retry" }
 boss-protocol = { path = "../../protocol" }
+boss-single-flight = { path = "../single-flight" }
 git-utils = { path = "../../../../lib/rust/git_utils" }
 hashlink = { workspace = true }
 serde_json = { workspace = true }

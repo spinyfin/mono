@@ -1932,6 +1932,7 @@ dependencies = [
  "boss-github",
  "boss-http-retry",
  "boss-protocol",
+ "boss-single-flight",
  "git-utils",
  "hashlink",
  "serde_json",

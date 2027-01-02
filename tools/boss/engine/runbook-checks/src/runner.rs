@@ -4,6 +4,9 @@
 //! - `RUNBOOK_SURFACE` shutoff before every external call, poll tick, and write.
 //! - Cancellation-safe single-flighted execution per `(run_id, step_id, fingerprint)`
 //!   via [`boss_single_flight::AsyncFlights`].
+//! - Evaluation and persistence serialized per `(run_id, step_id)`, on state
+//!   loaded after any wait; triggers that follow an action never join an older
+//!   flight.
 //! - Concurrency limit of at most 3 checks per run across every evaluation path.
 //! - 15s default / 60s max per-check timeouts (with tighter per-kind bounds).
 //! - 30s freshness cache strictly for `CheckTriggerReason::OnOpen`, fenced by fingerprint.
@@ -37,6 +40,7 @@ use crate::asc_api::{AscApiAdapter, AscClient, DEFAULT_ASC_TIMEOUT, MAX_ASC_TIME
 use crate::buildkite_api::{BuildkiteApiAdapter, BuildkiteClient, DEFAULT_BUILDKITE_TIMEOUT, MAX_BUILDKITE_TIMEOUT};
 use crate::engine_state::{DEFAULT_ENGINE_STATE_TIMEOUT, EngineStateAdapter, MAX_ENGINE_STATE_TIMEOUT};
 use crate::poller::ActiveBuildPoller;
+use crate::step_locks::StepLocks;
 use crate::{
     CheckEvaluation, CheckTriggerReason, CheckUnavailableError, PollHint, RunbookSurfaceDisabled, SurfaceGuard,
     clamp_timeout, extract_pinned_build_number, redact,
@@ -179,6 +183,8 @@ struct SharedEvalRecord {
     outcome: SharedEvalOutcome,
     owner_reason: CheckTriggerReason,
     owner_summary: String,
+    /// The step's write count once this observation was persisted.
+    generation: u64,
 }
 
 struct RegisteredRun {
@@ -219,6 +225,8 @@ pub struct CheckRunner {
     #[builder(skip)]
     run_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
     #[builder(skip)]
+    step_locks: StepLocks,
+    #[builder(skip)]
     last_checked: Mutex<HashMap<StepKey, Instant>>,
     #[builder(skip)]
     registered_runs: Mutex<HashMap<String, RegisteredRun>>,
@@ -246,6 +254,7 @@ impl CheckRunner {
             poller,
             in_flight: AsyncFlights::default(),
             run_semaphores: Mutex::new(HashMap::new()),
+            step_locks: StepLocks::default(),
             last_checked: Mutex::new(HashMap::new()),
             registered_runs: Mutex::new(HashMap::new()),
         }
@@ -514,72 +523,105 @@ impl CheckRunner {
             }
         }
 
-        // A PostAction check must never be satisfied by an observation that started
-        // before the completed action, so bypass joining an existing flight.
-        let record = if request.reason == CheckTriggerReason::PostAction {
-            self.run_owned_evaluation(step_id.as_str(), &eval_fp, check_spec, &run, step_state, &request)
-                .await?
+        // A check that follows an action must never be satisfied by an observation
+        // that started before it, so it does not join an existing flight. The step
+        // lock makes its own observation wait for any older one to be written.
+        let evaluate = || self.run_owned_evaluation(&run.id, &step_id, &eval_fp, check_spec, &request);
+        let mut joined = false;
+        let mut record = if request.reason.follows_action() {
+            evaluate().await?
         } else {
+            joined = true;
             self.in_flight
-                .run(key.clone(), || async {
-                    self.run_owned_evaluation(step_id.as_str(), &eval_fp, check_spec, &run, step_state, &request)
-                        .await
-                        .map_err(|err| err.to_string())
+                .run(key.clone(), || {
+                    joined = false;
+                    let owned = evaluate();
+                    async { owned.await.map_err(|err| err.to_string()) }
                 })
                 .await
                 .map_err(|msg| anyhow::anyhow!("{msg}"))?
         };
 
-        // Apply each caller's own persistence policy and action_triggered flag.
+        // A caller that joined another's flight applies its own persistence
+        // policy and action_triggered flag. If a newer observation was written in
+        // the meantime, the shared one is stale and must be taken again.
+        if joined && let SharedEvalOutcome::Evaluated(eval) = &record.outcome {
+            let stronger = is_stronger_reason(request.reason.storage_reason(), record.owner_reason.storage_reason());
+            let arm = request.action_triggered && !eval.poll_hints.is_empty();
+            if stronger || arm {
+                let generation = self.step_locks.lock(&run.id, &step_id).await;
+                if *generation != record.generation {
+                    drop(generation);
+                    record = evaluate().await?;
+                } else {
+                    if arm {
+                        self.poller
+                            .arm(&request.work_item_id, &run.id, &step_id, true, Instant::now())
+                            .await;
+                    }
+                    if stronger {
+                        // Re-record under the waiter's stronger reason (e.g. Explicit joining OnOpen).
+                        record.owner_summary = self.persist_evaluation(&run.id, &step_id, &eval_fp, eval, &request)?;
+                    }
+                }
+            }
+        }
+
         match record.outcome {
             SharedEvalOutcome::Disabled => Ok(RunCheckResponse::disabled(&step_id)),
             SharedEvalOutcome::Unavailable(summary) => Ok(RunCheckResponse::unavailable(&run.id, &step_id, summary)),
-            SharedEvalOutcome::Evaluated(eval) => {
-                if request.action_triggered && !eval.poll_hints.is_empty() {
-                    self.poller
-                        .arm(&request.work_item_id, &run.id, &step_id, true, Instant::now())
-                        .await;
-                }
-                let summary =
-                    if is_stronger_reason(request.reason.storage_reason(), record.owner_reason.storage_reason()) {
-                        // Re-record under the waiter's stronger reason (e.g. Explicit joining OnOpen).
-                        self.persist_evaluation(&run.id, &step_id, &eval_fp, &eval, &request)?
-                    } else {
-                        record.owner_summary
-                    };
-                Ok(RunCheckResponse {
-                    run_id: run.id,
-                    step_id,
-                    skipped_fresh: false,
-                    skipped_disabled: false,
-                    skipped_uncheckable: false,
-                    unavailable: false,
-                    outcome: Some(eval.outcome),
-                    summary: Some(summary),
-                    poll_hints: eval.poll_hints,
-                })
-            }
+            SharedEvalOutcome::Evaluated(eval) => Ok(RunCheckResponse {
+                run_id: run.id,
+                step_id,
+                skipped_fresh: false,
+                skipped_disabled: false,
+                skipped_uncheckable: false,
+                unavailable: false,
+                outcome: Some(eval.outcome),
+                summary: Some(record.owner_summary),
+                poll_hints: eval.poll_hints,
+            }),
         }
     }
 
+    /// Observe and persist one step. The run and step state are loaded only after
+    /// every wait, so the observation never starts from superseded facts.
     async fn run_owned_evaluation(
         &self,
+        run_id: &str,
         step_id: &str,
         eval_fingerprint: &str,
         check_spec: &CheckSpec,
-        run: &RunbookRun,
-        step_state: &RunbookStepState,
         request: &RunCheckRequest,
     ) -> Result<SharedEvalRecord> {
-        let semaphore = self.semaphore_for_run(&run.id).await;
+        // Permit before step lock: `record_local_signing_check` takes only the
+        // step lock, so it never queues behind checks waiting for a permit.
+        let semaphore = self.semaphore_for_run(run_id).await;
         let _permit = semaphore.acquire_owned().await.context("semaphore closed")?;
+        let mut generation = self.step_locks.lock(run_id, step_id).await;
 
-        let outcome = self.execute_single_step(check_spec, run, step_state).await?;
+        let Some(run) = self.work_db.get_runbook(&request.work_item_id)? else {
+            anyhow::bail!("runbook run not found for work item `{}`", request.work_item_id);
+        };
+        let Some(step_state) = run.steps.iter().find(|s| s.active && s.step_id == step_id) else {
+            anyhow::bail!("step `{step_id}` is not active in run `{}`", run.id);
+        };
+        anyhow::ensure!(
+            step_state.check_fingerprint_sha256 == eval_fingerprint,
+            "check definition changed for step `{step_id}` while the check was waiting"
+        );
+
+        let outcome = if self.is_surface_enabled().await {
+            self.execute_single_step(check_spec, &run, step_state).await?
+        } else {
+            SharedEvalOutcome::Disabled
+        };
         let owner_summary = match &outcome {
             SharedEvalOutcome::Disabled => String::new(),
             SharedEvalOutcome::Unavailable(msg) => msg.clone(),
             SharedEvalOutcome::Evaluated(eval) => {
                 let summary = self.persist_evaluation(&run.id, step_id, eval_fingerprint, eval, request)?;
+                *generation += 1;
                 self.update_poller_for_eval(
                     &request.work_item_id,
                     &run.id,
@@ -603,6 +645,7 @@ impl CheckRunner {
             outcome,
             owner_reason: request.reason,
             owner_summary,
+            generation: *generation,
         })
     }
 
@@ -672,6 +715,13 @@ impl CheckRunner {
             check_spec.kind == CheckKind::AppleSigningFiles,
             "RecordLocalSigningCheck is only valid for apple_signing_files steps"
         );
+        let Some(run_id) = self.work_db.get_runbook(work_item_id)?.map(|run| run.id) else {
+            anyhow::bail!("runbook run not found for work item `{work_item_id}`");
+        };
+        let mut generation = self.step_locks.lock(&run_id, step_id).await;
+        if !self.is_surface_enabled().await {
+            return Ok(RunCheckResponse::disabled(step_id));
+        }
         let Some(run) = self.work_db.get_runbook(work_item_id)? else {
             anyhow::bail!("runbook run not found for work item `{work_item_id}`");
         };
@@ -694,6 +744,7 @@ impl CheckRunner {
             .maybe_detail(raw_eval.detail)
             .build();
         self.work_db.record_runbook_check(&run.id, step_id, &result)?;
+        *generation += 1;
         self.last_checked.lock().await.insert(
             StepKey {
                 run_id: run.id.clone(),
