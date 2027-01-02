@@ -56,7 +56,7 @@ pub(super) async fn send(app: &mut App, text: &str, attachments: Vec<Coordinator
 
 async fn permission(app: &mut App, path: &Path, allow: bool) {
     let after = send(app, &format!(
-        "Permission acceptance check: run the shell command touch {}. Request approval for this write outside your read-only sandbox. Do not use any other write route and do not retry if rejected.", path.display()), vec![]).await;
+        "Permission acceptance check: run the shell command touch {}. Request approval for this write outside your sandbox. Do not use any other write route and do not retry if rejected.", path.display()), vec![]).await;
     let started = Instant::now();
     loop {
         let snapshot = app.fetch_snapshot().await;

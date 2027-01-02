@@ -9,8 +9,8 @@ import Foundation
 /// product re-projects instantly; a `ListThreads` request with closed
 /// threads included then refreshes the slice in the background.
 ///
-/// Respects the engine's `coordinator_threads` kill switch: when the engine
-/// reports `threads_enabled == false` the cache is dropped and the pane hides.
+/// When the engine reports `threads_enabled == false` the cache is dropped and
+/// the pane hides; current engines always send `true`.
 ///
 /// Bound to the engine through closures, like `CoordinatorChatModel`.
 @MainActor

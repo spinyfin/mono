@@ -894,7 +894,6 @@ mod host_load_db;
 mod host_reconcile_queries;
 mod host_storage;
 mod host_timing;
-mod human_prerequisite;
 pub mod human_setup;
 mod human_setup_resolution;
 mod human_task_placement;
@@ -1290,6 +1289,8 @@ use schema_init::table_has_column;
 mod answer_proposed_edit_tests;
 #[cfg(test)]
 mod creation_triggers_tests;
+#[cfg(test)]
+mod human_prerequisite_tests;
 #[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]

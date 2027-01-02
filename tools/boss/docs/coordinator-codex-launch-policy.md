@@ -112,7 +112,7 @@ subcommands and HTTP GETs) while keeping tooling config needed for routine
 coordinator work (such as `~/.config/gh` and inherited `GH_TOKEN`/`GITHUB_TOKEN`
 or `BOSS_*` environment variables) accessible. Command-prefix prompt rules
 cannot detect arbitrary GET-based exfiltration of readable workspace or
-tool-accessible files. The read-only mode can no longer be selected by a flag.
+tool-accessible files.
 
 ### Runtime kill switches and when running sessions pick up changes
 

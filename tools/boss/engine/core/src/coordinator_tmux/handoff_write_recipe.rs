@@ -2,14 +2,15 @@
 //! handoff credential (session-start brief, credential redelivery and reset
 //! requests).
 //!
-//! A Codex coordinator runs shell commands under a read-only sandbox with
-//! `approval_policy = "on-request"`. Codex runs a command outside the sandbox
+//! A Codex coordinator runs shell commands under the `boss-coordinator`
+//! permission profile with `approval_policy = "on-request"`. Codex runs a
+//! command outside the sandbox
 //! without asking only when it parses as plain words (bare words, single-quoted
 //! strings, and double-quoted strings without escapes or expansions) that match
 //! an approved prefix such as `boss handoff`. A heredoc, pipe or redirection
-//! makes the command complex, so it runs inside the sandbox. There, zsh cannot
-//! create the here-document temp file, and the escalation that follows shows
-//! the whole brief on a permission card.
+//! makes the command complex, so it runs inside the sandbox. A write that fails
+//! there can be retried with an escalation that shows the whole brief on a
+//! permission card.
 //!
 //! The inline form passes the brief as one single-quoted `--text` argument.
 //! Each `'` in the brief is written as `'"'"'` (close the quote, a
@@ -24,8 +25,8 @@ pub const INLINE_TEXT_PLACEHOLDER: &str = "<handoff>";
 /// How to quote the brief in the inline form, appended after the command.
 const INLINE_TEXT_INSTRUCTIONS: &str = " Replace `<handoff>` with the whole handoff, newlines included, \
      and write every `'` in it as `'\"'\"'`; leave every other character as it is. Run it as one plain \
-     command: no heredoc, pipe, redirection, `$(...)` or scratch file. Those run in the read-only sandbox, \
-     which refuses the write and would show the handoff on a permission card.";
+     command: no heredoc, pipe, redirection, `$(...)` or scratch file. Those run inside the sandbox, \
+     where the write can fail and would show the handoff on a permission card.";
 
 /// Which form of `boss handoff write` the engine names to a coordinator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

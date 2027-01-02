@@ -1355,8 +1355,8 @@ fn happy_codex_acp_responder(request: &Value, replies: &mut Vec<Value>) {
                 "result": {
                     "sessionId": "sess-codex-1",
                     "modes": {
-                        "currentModeId": "read-only",
-                        "availableModes": [{"id": "read-only", "name": "Read only"}],
+                        "currentModeId": "permission-profile:boss-coordinator",
+                        "availableModes": [{"id": "permission-profile:boss-coordinator", "name": "Routine access"}],
                     }
                 }
             }));
@@ -1401,7 +1401,7 @@ async fn live_codex_host() -> (LiveCodexHost, ChatLaunchContext, ChatService) {
         temp.path(),
         ("gpt-5.3-codex", None),
         Duration::from_secs(5),
-        super::super::codex_policy::CodexLaunchPolicy::ReadOnly,
+        super::super::codex_policy::CodexLaunchPolicy::RoutineAccess,
     )
     .await
     .unwrap();
