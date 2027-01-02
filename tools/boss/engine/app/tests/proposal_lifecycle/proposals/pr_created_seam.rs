@@ -48,6 +48,11 @@ async fn conflicting_pr_created_is_rejected() {
 #[tokio::test]
 async fn conflicting_pr_created_is_rejected_after_reload() {
     let fx = WorkerFixture::new();
+    std::fs::write(
+        fx.server_state.feature_flags.path(),
+        "worker_terminal_protocol = false\npr_created_proposals_seam = false\nrun_done_proposals_seam = false\n",
+    )
+    .unwrap();
     fx.server_state.feature_flags.load().unwrap();
 
     let (first, _) = submitted(submit_pr_created(&fx, PR_CREATED_URL_ONE, "pr-1").await);

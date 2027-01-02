@@ -240,8 +240,8 @@ impl WorkerCompletionHandler {
 
     /// Count one legacy-chain hit for the automation-triage-outcome seam
     /// (design implementation task 11) and log a WARN. Called by
-    /// `finalize_automation_triage` only when `worker_proposals` is on, no
-    /// `automation_outcome` proposal existed for the execution, AND
+    /// `finalize_automation_triage` only when no `automation_outcome`
+    /// proposal existed for the execution, AND
     /// `finalize_automation_triage_run` actually recorded the legacy-derived
     /// outcome (`Ok(true)`). `detail` carries the same human-readable
     /// detail string the legacy path recorded onto the `automation_runs` row,

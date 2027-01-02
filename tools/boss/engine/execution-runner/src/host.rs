@@ -250,10 +250,6 @@ pub struct StartWorkerInput {
     pub driver: Arc<dyn AgentDriver>,
     /// Required tmux owner for this local worker.
     pub tmux_host: TmuxWorkerHost,
-    /// Forwarded to `WorkerSetupInput` — see that field's doc. Ignored
-    /// unless `worker_kind` is [`WorkerKind::Triage`].
-    #[builder(default)]
-    pub automation_outcome_proposals_seam_enabled: bool,
     /// Internal selection shared by prompt and rules preparation; not a runtime flag.
     #[builder(default)]
     pub worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,

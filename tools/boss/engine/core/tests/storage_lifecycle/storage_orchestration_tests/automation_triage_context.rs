@@ -9,9 +9,6 @@ use crate::automation_triage::{TriageContext, render_triage_preamble, resolve_tr
 use crate::test_support::{create_test_chore_manual, create_test_product_named, open_db};
 use crate::work::WorkDb;
 
-/// Stand-in for the engine-owned decision artifact path in preamble tests.
-const ARTIFACT_PATH: &str = "/tmp/boss-worker-output/exec_1.triage.json";
-
 fn make_test_automation(db: &WorkDb, product_id: &str, name: &str) -> boss_protocol::Automation {
     db.create_automation(CreateAutomationInput {
         product_id: product_id.to_owned(),
@@ -56,9 +53,8 @@ fn make_automation_task(
 
 /// Regression for the automation-duplicate-work incident (2026-07-13): a
 /// second automation's triage run must see the first
-/// automation's in-flight task in its preamble, and the
-/// `automation: skip — duplicate of <ref>` convention it is told to use
-/// must parse back cleanly.
+/// automation's in-flight task in its preamble, and the skip declaration it
+/// is told to use must parse back cleanly.
 #[test]
 fn preamble_surfaces_seeded_open_task_and_skip_marker_round_trips() {
     let (_dir, db) = open_db();
@@ -80,7 +76,7 @@ fn preamble_surfaces_seeded_open_task_and_skip_marker_round_trips() {
     let merged_tasks = Vec::new();
     let context = TriageContext::from_rows(open_tasks, merged_tasks);
 
-    let preamble = render_triage_preamble(&auto_b, "Layer0 Preamble Co", &[], &context, ARTIFACT_PATH, false);
+    let preamble = render_triage_preamble(&auto_b, "Layer0 Preamble Co", &[], &context);
 
     let expected_ref = format!("T{}", open_task.short_id.expect("task should carry a short_id"));
     assert!(
@@ -96,7 +92,7 @@ fn preamble_surfaces_seeded_open_task_and_skip_marker_round_trips() {
         "preamble must include the overlapping task's name"
     );
     assert!(
-        preamble.contains("skip — duplicate of <ref>"),
+        preamble.contains("propose automation-outcome --skip --reason \"duplicate of <ref>\""),
         "preamble must teach the skip-duplicate convention"
     );
 
@@ -131,14 +127,7 @@ fn preamble_omits_context_block_when_nothing_in_flight() {
         .created_at("2026-01-01")
         .updated_at("2026-01-01")
         .build();
-    let preamble = render_triage_preamble(
-        &automation,
-        "My Product",
-        &[],
-        &TriageContext::default(),
-        ARTIFACT_PATH,
-        false,
-    );
+    let preamble = render_triage_preamble(&automation, "My Product", &[], &TriageContext::default());
     assert!(
         !preamble.contains("Recently filed / in-flight automation work"),
         "empty context must not render the block"

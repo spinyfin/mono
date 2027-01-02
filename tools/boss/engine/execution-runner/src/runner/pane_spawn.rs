@@ -1155,7 +1155,6 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        let automation_outcome_proposals_seam_enabled = true;
         let worker_terminal_protocol = crate::worker_setup::WorkerTerminalProtocol::Normal;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
@@ -1181,7 +1180,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .review_signal_checks(self.cfg.review_signal_checks)
                 .editorial_enabled(editorial_enabled)
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
-                .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())
@@ -1720,7 +1718,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                     // wiring and live-state capability flags use it too.
                     .driver(driver.clone())
                     .tmux_host(tmux_host.clone())
-                    .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .is_review_supervisor(is_review_supervisor)
                     .is_post_merge_reviewer(is_post_merge_reviewer)

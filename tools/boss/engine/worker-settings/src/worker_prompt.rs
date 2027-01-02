@@ -65,19 +65,6 @@ pub struct WorkerSetupInput {
     /// [`WorkerKind::Reviewer`] to enforce the read-only mandate (§9).
     #[builder(default = WorkerKind::Standard)]
     pub worker_kind: WorkerKind,
-    /// Permanently `true` in production (both `worker_proposals` and
-    /// `automation_outcome_proposals_seam` have been removed) —
-    /// gates the
-    /// `boss propose automation-outcome` teaching in
-    /// [`crate::automation_triage::render_triage_claude_md`] for
-    /// [`WorkerKind::Triage`] workers.
-    /// Ignored for every other worker kind. The caller must pass the same
-    /// value used to render this triage execution's preamble
-    /// (`runner::worker_spawn::WorkerSpawnOpts::automation_outcome_proposals_seam_enabled`)
-    /// so the preamble and CLAUDE.md never disagree about which
-    /// decision-declaration mechanism is live.
-    #[builder(default)]
-    pub automation_outcome_proposals_seam_enabled: bool,
     /// Internal launch selection; production remains legacy until consumption is activated.
     #[builder(default)]
     pub worker_terminal_protocol: WorkerTerminalProtocol,
@@ -343,10 +330,7 @@ fn render_worker_rules_body(input: &WorkerSetupInput, preamble: &str, config_dir
         );
     }
     if input.worker_kind == WorkerKind::Triage {
-        return crate::automation_triage::render_triage_claude_md(
-            &input.lease_id,
-            input.automation_outcome_proposals_seam_enabled,
-        );
+        return crate::automation_triage::render_triage_claude_md(&input.lease_id);
     }
     if input.worker_kind == WorkerKind::AnswerAgent {
         return crate::answer_agent::render_answer_agent_claude_md(

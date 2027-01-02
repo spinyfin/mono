@@ -8,7 +8,6 @@ use crate::FeatureFlagsStore;
 /// One snapshot for completion teaching, PR consumption and terminal acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerTerminalPolicy {
-    pub normal_instructions: bool,
     pub proposal_only_pr_reports: bool,
     /// PR discovery may finish a run only through explicit recovery.
     pub inference_recovery_only: bool,
@@ -28,7 +27,6 @@ impl FeatureFlagsStore {
                 .is_some_and(|spec| inner.overrides.get(name).copied().unwrap_or(spec.default_enabled))
         };
         WorkerTerminalPolicy {
-            normal_instructions: true,
             proposal_only_pr_reports: enabled("proposal_only_pr_reports"),
             inference_recovery_only: enabled("pr_inference_recovery_only"),
         }
@@ -48,7 +46,6 @@ mod tests {
         assert_eq!(
             store.worker_terminal_policy(),
             WorkerTerminalPolicy {
-                normal_instructions: true,
                 proposal_only_pr_reports: true,
                 inference_recovery_only: true,
             }
@@ -61,7 +58,6 @@ mod tests {
             assert_eq!(
                 restored.worker_terminal_policy(),
                 WorkerTerminalPolicy {
-                    normal_instructions: true,
                     proposal_only_pr_reports: enabled,
                     inference_recovery_only: enabled,
                 }

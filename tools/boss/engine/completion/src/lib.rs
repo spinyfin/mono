@@ -276,8 +276,8 @@ crate::register_counter!(
 // legacy `automation: task`/`automation: skip` marker parser, `recover_skip_reason`,
 // and the `find_most_recent_open_task_for_automation` open-task recovery
 // heuristic (design implementation task 11 — the worst-failing seam in the
-// design's inventory), incremented only when `worker_proposals` is on and
-// no `worker_proposals` row of kind `automation_outcome` existed for the execution.
+// design's inventory), incremented when no `worker_proposals` row of kind
+// `automation_outcome` existed for the execution.
 crate::register_counter!(
     AUTOMATION_OUTCOME_FALLBACK_HIT,
     "worker_proposals.fallback_hit.automation_outcome",

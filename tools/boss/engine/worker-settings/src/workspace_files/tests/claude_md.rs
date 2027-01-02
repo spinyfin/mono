@@ -105,10 +105,11 @@ fn triage_kind_renders_triage_claude_md_without_pr_mandate() {
     let mut input = sample_input();
     input.worker_kind = WorkerKind::Triage;
     let rendered = claude_md_for(&input);
-    // Routed to the triage CLAUDE.md: restates the marker contract.
+    // Routed to the triage CLAUDE.md: restates the outcome declaration contract.
     assert!(
-        rendered.contains("automation: task") && rendered.contains("automation: skip"),
-        "triage worker CLAUDE.md must restate the decision-marker contract",
+        rendered.contains("propose automation-outcome --produced-task")
+            && rendered.contains("propose automation-outcome --skip"),
+        "triage worker CLAUDE.md must restate the outcome declaration contract",
     );
     // Must NOT carry the Standard implementation PR-delivery mandate — that
     // conflict is what leaves triage runs ending without a decision marker.

@@ -249,8 +249,6 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
                 Some(slug)
             );
             state.feature_flags.load().unwrap();
-            let policy = state.feature_flags.worker_terminal_policy();
-            assert!(policy.normal_instructions);
             let driver = registry.require(slug).unwrap();
             let rules_run = fx.execution_id.clone();
             if slug == "kiro" {
