@@ -696,9 +696,13 @@ async fn fatal_bedrock_throttle_stop_requeues_only_while_the_concurrency_cap_is_
 }
 
 #[tokio::test]
-async fn fatal_bedrock_throttle_stop_escalates_at_retry_budget() {
+async fn fatal_pinned_bedrock_throttle_stop_escalates_at_retry_budget() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product, _chore, exec_id) = fixture(workspace.path());
+    let (_dir, db, _product, chore, exec_id) = fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'bedrock' WHERE id = ?1", [&chore])
+        .unwrap();
     db.set_bedrock_concurrency_cap(true).unwrap();
     db.connect()
         .unwrap()

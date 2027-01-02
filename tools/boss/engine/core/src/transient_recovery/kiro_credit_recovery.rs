@@ -402,9 +402,20 @@ pub(super) async fn recover(
                 reset_epoch_s: (recovery.retry_at > now).then_some(recovery.retry_at),
                 retry_after_secs: None,
             };
-            let stall =
-                provider_stall_move::move_if_due(cx, execution, state, "kiro", &signal, true, now, outcome, occupancy)
-                    .await;
+            let stall = provider_stall_move::move_if_due(
+                cx,
+                execution,
+                state,
+                provider_stall_move::RefusedRun {
+                    driver: "kiro",
+                    signal: &signal,
+                    already_observed: true,
+                },
+                now,
+                outcome,
+                occupancy,
+            )
+            .await;
             if stall == provider_stall_move::Stall::Moved {
                 if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
                     cx.work_db.delete_metadata(&key)?;
@@ -434,9 +445,20 @@ pub(super) async fn recover(
             reset_epoch_s: (recovery.retry_at > now).then_some(recovery.retry_at),
             retry_after_secs: None,
         };
-        let stall =
-            provider_stall_move::move_if_due(cx, execution, state, "kiro", &signal, true, now, outcome, occupancy)
-                .await;
+        let stall = provider_stall_move::move_if_due(
+            cx,
+            execution,
+            state,
+            provider_stall_move::RefusedRun {
+                driver: "kiro",
+                signal: &signal,
+                already_observed: true,
+            },
+            now,
+            outcome,
+            occupancy,
+        )
+        .await;
         match stall {
             provider_stall_move::Stall::Moved => {
                 if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {

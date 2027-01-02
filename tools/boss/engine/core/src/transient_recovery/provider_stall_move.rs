@@ -158,20 +158,28 @@ fn due(cx: &RecoveryContext<'_>, execution_id: &str, now: i64) -> anyhow::Result
         .is_some_and(|record| record.waiting && record.due(now)))
 }
 
+pub(super) struct RefusedRun<'a> {
+    pub driver: &'a str,
+    pub signal: &'a ProviderLimitSignal,
+    pub already_observed: bool,
+}
+
 /// End a run whose stall is due and requeue it on another provider, keeping its
 /// work. Pinned work, and work no other provider can take, is left alone.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn move_if_due(
     cx: &RecoveryContext<'_>,
     execution: &WorkExecution,
     state: &LiveWorkerState,
-    driver: &str,
-    signal: &ProviderLimitSignal,
-    already_observed: bool,
+    refusal: RefusedRun<'_>,
     now: i64,
     outcome: &mut TransientRecoveryOutcome,
     occupancy: Option<&dyn WorkspaceOccupancy>,
 ) -> Stall {
+    let RefusedRun {
+        driver,
+        signal,
+        already_observed,
+    } = refusal;
     // A running tool call is progress that has not been reported yet.
     if signal.kind != ProviderLimitKind::RateLimit || state.current_tool.is_some() || !enabled(cx) {
         return Stall::Stay;

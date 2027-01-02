@@ -978,9 +978,13 @@ async fn finalize_provider_limited_flag_off_does_not_drop_or_clear_probes() {
 }
 
 #[tokio::test]
-async fn finalize_provider_limited_exhausted_reports_retry_budget_exhausted() {
+async fn finalize_provider_limited_pinned_exhausted_reports_retry_budget_exhausted() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver = 'bedrock' WHERE id = ?1", [&chore_id])
+        .unwrap();
     db.record_execution_launch_config(&execution_id, boss_protocol::DRIVER_SLUG_BEDROCK, "claude", None)
         .unwrap();
     db.connect()
