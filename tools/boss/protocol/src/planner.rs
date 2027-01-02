@@ -40,7 +40,7 @@ impl Confidence {
 // Worker-submitted project plans
 // ---------------------------------------------------------------------------
 
-/// One implementation entry with its declared footprint and rationale.
+/// One implementation entry or required human step in a project plan.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
@@ -60,11 +60,17 @@ pub struct ProjectPlanEntry {
     #[serde(alias = "name")]
     pub title: String,
     pub kind: TaskKind,
+    #[serde(default)]
+    #[builder(default)]
     pub deliverables: Vec<String>,
+    #[serde(default)]
+    #[builder(default)]
     pub likely_changed_files: Vec<String>,
-    #[serde(alias = "estimated_files")]
+    #[serde(default, alias = "estimated_files")]
+    #[builder(default)]
     pub estimated_changed_files: usize,
-    #[serde(alias = "estimated_lines")]
+    #[serde(default, alias = "estimated_lines")]
+    #[builder(default)]
     pub estimated_changed_lines: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_deletions: Option<ProjectPlanGeneratedDeletions>,
@@ -78,6 +84,34 @@ pub struct ProjectPlanEntry {
     #[serde(default)]
     #[builder(default)]
     pub deferred: bool,
+    /// Marks this entry as a required manual step for the repo owner.
+    /// Created as a `human_driven` task; never dispatched to a worker.
+    /// Size and file estimates do not apply when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_step: Option<ProjectPlanHumanStep>,
+}
+
+/// Required manual setup metadata for a human-step plan entry.
+///
+/// All four fields are validated as non-empty by `planner-validation`.
+/// Fields default during deserialization so missing fields produce
+/// accumulated field-level validation errors explaining the bar.
+#[derive(bon::Builder, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanHumanStep {
+    #[serde(default)]
+    #[builder(default)]
+    pub action: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub why_required: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub why_human: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub done_when: String,
 }
 
 /// Whole-file generated lockfile deletions, excluded from the changed-line estimate.
@@ -194,32 +228,72 @@ impl ProjectPlan {
     /// same JSON, so the doc and the stored plan cannot drift.
     pub fn render_markdown(&self) -> String {
         let mut out = String::from("## Proposed implementation task breakdown\n\n");
-        out.push_str(&format!(
-            "Breakdown size: {} entries ({} in-scope, {} deferred) — {}\n\n",
-            self.entries.len(),
-            self.entries.iter().filter(|entry| !entry.deferred).count(),
-            self.entries.iter().filter(|entry| entry.deferred).count(),
-            self.notes.split_whitespace().collect::<Vec<_>>().join(" ")
-        ));
+        let human_count = self.entries.iter().filter(|entry| entry.human_step.is_some()).count();
+        let in_scope_count = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.deferred && entry.human_step.is_none())
+            .count();
+        let deferred_count = self.entries.iter().filter(|entry| entry.deferred).count();
+        if human_count == 0 {
+            out.push_str(&format!(
+                "Breakdown size: {} entries ({} in-scope, {} deferred) — {}\n\n",
+                self.entries.len(),
+                in_scope_count,
+                deferred_count,
+                self.notes.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        } else {
+            let human_noun = if human_count == 1 { "human step" } else { "human steps" };
+            out.push_str(&format!(
+                "Breakdown size: {} entries ({} in-scope, {} deferred, {} {human_noun}) — {}\n\n",
+                self.entries.len(),
+                in_scope_count,
+                deferred_count,
+                human_count,
+                self.notes.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
         for entry in &self.entries {
             out.push_str(&format!("### {}\n\n", entry.title.trim()));
-            if !entry.description.trim().is_empty() {
-                out.push_str(entry.description.trim());
-                out.push_str("\n\n");
-            }
-            if let Some(repo) = &entry.target_repo_remote_url {
-                out.push_str(&format!("Target repository: `{}`\n\n", repo.trim()));
-            }
-            out.push_str(&format!("Task kind: {}\n\n", entry.kind));
-            out.push_str(&entry.render_footprint_markdown());
-            out.push_str("\n\n");
-            out.push_str(&format!("Reasoning: {}\n\n", entry.reasoning.trim()));
-            out.push_str(if entry.deferred {
-                "Scope: deferred (future / not a v1 blocker)\n\n"
+            if let Some(step) = &entry.human_step {
+                out.push_str("**Owner action (human task — no worker will be started)**\n\n");
+                if !entry.description.trim().is_empty() {
+                    out.push_str(entry.description.trim());
+                    out.push_str("\n\n");
+                }
+                if let Some(repo) = &entry.target_repo_remote_url {
+                    out.push_str(&format!("Target repository: `{}`\n\n", repo.trim()));
+                }
+                out.push_str(&format!("Action: {}\n\n", step.action.trim()));
+                out.push_str(&format!("Why required: {}\n\n", step.why_required.trim()));
+                out.push_str(&format!("Why human: {}\n\n", step.why_human.trim()));
+                out.push_str(&format!("Done when: {}\n\n", step.done_when.trim()));
+                out.push_str(&format!("Reasoning: {}\n\n", entry.reasoning.trim()));
+                out.push_str(if entry.deferred {
+                    "Scope: deferred (future / not a v1 blocker)\n\n"
+                } else {
+                    "Scope: in-scope\n\n"
+                });
             } else {
-                "Scope: in-scope\n\n"
-            });
-            out.push_str(&format!("Effort: {}\n\n", entry.effort));
+                if !entry.description.trim().is_empty() {
+                    out.push_str(entry.description.trim());
+                    out.push_str("\n\n");
+                }
+                if let Some(repo) = &entry.target_repo_remote_url {
+                    out.push_str(&format!("Target repository: `{}`\n\n", repo.trim()));
+                }
+                out.push_str(&format!("Task kind: {}\n\n", entry.kind));
+                out.push_str(&entry.render_footprint_markdown());
+                out.push_str("\n\n");
+                out.push_str(&format!("Reasoning: {}\n\n", entry.reasoning.trim()));
+                out.push_str(if entry.deferred {
+                    "Scope: deferred (future / not a v1 blocker)\n\n"
+                } else {
+                    "Scope: in-scope\n\n"
+                });
+                out.push_str(&format!("Effort: {}\n\n", entry.effort));
+            }
             let dependencies = self.dependency_titles_for(entry);
             if dependencies.is_empty() {
                 out.push_str("Dependencies: none\n");
@@ -598,6 +672,11 @@ pub struct ProposedTask {
     #[serde(default)]
     #[builder(default)]
     pub deferred: bool,
+    /// When `true`, the Materializer files the row with `tasks.human_driven = 1`
+    /// and `autostart = false` so no worker is ever started for it.
+    #[serde(default)]
+    #[builder(default)]
+    pub human_driven: bool,
 }
 
 /// A directed dependency edge between two proposed tasks, expressed by handle.
@@ -720,6 +799,7 @@ mod tests {
                 effort: EffortLevel::Small,
                 ordinal: 1,
                 deferred: false,
+                human_driven: false,
             }],
             edges: vec![],
             merge_order_hints: vec![],
@@ -848,6 +928,7 @@ mod tests {
                     description: "Persist the plan.".into(),
                     ordinal: None,
                     deferred: false,
+                    human_step: None,
                 },
                 ProjectPlanEntry {
                     target_repo_remote_url: None,
@@ -865,6 +946,7 @@ mod tests {
                     description: "Add the verb.".into(),
                     ordinal: None,
                     deferred: false,
+                    human_step: None,
                 },
             ],
             edges: vec![
@@ -899,5 +981,98 @@ mod tests {
         let hint: ProposedMergeOrderHint =
             serde_json::from_value(json!({"task_a":"a", "task_b":"b", "reason":"overlap", "extra":true})).unwrap();
         assert_eq!(hint.reason, "overlap");
+    }
+
+    #[test]
+    fn human_step_renders_owner_action_without_code_footprint() {
+        let plan = ProjectPlan {
+            entries: vec![
+                ProjectPlanEntry {
+                    target_repo_remote_url: None,
+                    id: None,
+                    handle: Some("setup".into()),
+                    title: "Set up TestFlight app record".into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec![],
+                    likely_changed_files: vec![],
+                    estimated_changed_files: 0,
+                    estimated_changed_lines: 0,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Required before uploads can run.".into(),
+                    description: "Complete the TestFlight setup checklist.".into(),
+                    ordinal: None,
+                    deferred: false,
+                    human_step: Some(ProjectPlanHumanStep {
+                        action: "Create app record, provisioning profile, four Buildkite secrets, and pipeline.".into(),
+                        why_required: "Release pipeline ships inert without these credentials and records.".into(),
+                        why_human: "Requires Apple Developer sign-in and Buildkite secret creation.".into(),
+                        done_when: "App record, profile, secrets, and pipeline exist.".into(),
+                    }),
+                },
+                ProjectPlanEntry {
+                    target_repo_remote_url: None,
+                    id: None,
+                    handle: Some("wire".into()),
+                    title: "Wire release step".into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Add pipeline step".into()],
+                    likely_changed_files: vec!["ci/release.yml".into()],
+                    estimated_changed_files: 1,
+                    estimated_changed_lines: 40,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Depends on setup.".into(),
+                    description: "Hook up upload step.".into(),
+                    ordinal: None,
+                    deferred: false,
+                    human_step: None,
+                },
+            ],
+            edges: vec![ProposedEdge {
+                dependent: "wire".into(),
+                prerequisite: "setup".into(),
+            }],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: "One code task and one required manual setup step.".into(),
+        };
+        let rendered = plan.render_markdown();
+        assert!(rendered.contains("Breakdown size: 2 entries (1 in-scope, 0 deferred, 1 human step)"));
+        assert!(rendered.contains("**Owner action (human task — no worker will be started)**"));
+        assert!(
+            rendered.contains("Action: Create app record, provisioning profile, four Buildkite secrets, and pipeline.")
+        );
+        assert!(rendered.contains("Why required: Release pipeline ships inert without these credentials and records."));
+        assert!(rendered.contains("Why human: Requires Apple Developer sign-in and Buildkite secret creation."));
+        assert!(rendered.contains("Done when: App record, profile, secrets, and pipeline exist."));
+        assert!(!rendered.contains("Major deliverables:\n\n\n"));
+        assert!(rendered.contains("Dependencies: Set up TestFlight app record"));
+        assert_eq!(rendered.matches("Estimated size:").count(), 1);
+    }
+
+    #[test]
+    fn partial_human_step_deserializes_with_defaulted_fields() {
+        let plan: ProjectPlan = serde_json::from_value(json!({
+            "entries": [{
+                "title": "Verify release",
+                "kind": "project_task",
+                "effort": "small",
+                "reasoning": "Missing metadata.",
+                "description": "Missing required fields.",
+                "human_step": {
+                    "action": "   "
+                }
+            }],
+            "notes": "Test partial human_step deserialization."
+        }))
+        .expect("partial human_step should deserialize so field validation runs");
+        let step = plan.entries[0].human_step.as_ref().unwrap();
+        assert_eq!(step.action, "   ");
+        assert!(step.why_required.is_empty());
+        assert!(step.why_human.is_empty());
+        assert!(step.done_when.is_empty());
+        assert!(plan.entries[0].deliverables.is_empty());
+        assert_eq!(plan.entries[0].estimated_changed_files, 0);
     }
 }

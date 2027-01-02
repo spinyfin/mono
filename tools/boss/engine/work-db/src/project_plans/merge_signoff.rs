@@ -14,9 +14,9 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use boss_protocol::{
-    DesignPlanMergeSignoff, DesignPlanMergeSignoffState, GatekeeperRefusal, LAST_STATUS_ACTOR_HUMAN, ProjectPlan,
-    ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewRound,
-    ProjectPlanReviewStatus, ProjectPlanReviewVerdict, Task, TaskKind, TaskStatus,
+    DesignPlanHumanStep, DesignPlanMergeSignoff, DesignPlanMergeSignoffState, GatekeeperRefusal,
+    LAST_STATUS_ACTOR_HUMAN, ProjectPlan, ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord,
+    ProjectPlanReviewRound, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, Task, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 
@@ -190,30 +190,79 @@ pub(crate) fn format_size_summary(disclosures: &ProjectPlanMergeDisclosures) -> 
     base
 }
 
-fn format_what_merge_approves(disclosures: &ProjectPlanMergeDisclosures, head_sha: &str) -> String {
+pub(super) fn in_scope_human_steps(plan: &ProjectPlan) -> Vec<DesignPlanHumanStep> {
+    plan.entries
+        .iter()
+        .filter(|entry| !entry.deferred)
+        .filter_map(|entry| {
+            let step = entry.human_step.as_ref()?;
+            Some(DesignPlanHumanStep {
+                title: entry.title.clone(),
+                action: step.action.clone(),
+                why_required: step.why_required.clone(),
+                why_human: step.why_human.clone(),
+                done_when: step.done_when.clone(),
+            })
+        })
+        .collect()
+}
+
+fn format_what_merge_approves(
+    disclosures: &ProjectPlanMergeDisclosures,
+    human_steps: &[DesignPlanHumanStep],
+    head_sha: &str,
+) -> String {
     let commit = short_sha(head_sha);
     let task_noun = if disclosures.in_scope_entry_count == 1 {
         "task"
     } else {
         "tasks"
     };
+    let human_clause = match human_steps.len() {
+        0 => String::new(),
+        1 => " and 1 human task assigned to you".to_owned(),
+        n => format!(" and {n} human tasks assigned to you"),
+    };
     let scope_count = disclosures.scope_decisions.len();
+    if !disclosures.size_signoff_required && scope_count == 0 && !human_steps.is_empty() {
+        let human_noun = if human_steps.len() == 1 { "task" } else { "tasks" };
+        return if disclosures.in_scope_entry_count == 0 {
+            format!(
+                "Choosing Merge approves {} human {human_noun} assigned to you for commit {commit}, creating them once the design PR merges.",
+                human_steps.len(),
+            )
+        } else {
+            format!(
+                "Choosing Merge approves this {}-task implementation plan and {} human {human_noun} assigned to you for commit {commit}, creating those tasks once the design PR merges.",
+                disclosures.in_scope_entry_count,
+                human_steps.len(),
+            )
+        };
+    }
     match (disclosures.size_signoff_required, scope_count) {
+        // A human-only signoff whose human steps are switched off.
+        (false, 0) if disclosures.in_scope_entry_count == 0 => format!(
+            "Choosing Merge approves this implementation plan for commit {commit}; it has no implementation tasks to create."
+        ),
+        (false, 0) => format!(
+            "Choosing Merge approves this {}-task implementation plan for commit {commit}, creating those {task_noun} once the design PR merges.",
+            disclosures.in_scope_entry_count,
+        ),
         (true, 0) => format!(
-            "Choosing Merge approves this {}-task (~{} files) implementation plan for commit {commit} and creates those {task_noun} once the design PR merges.",
+            "Choosing Merge approves this {}-task (~{} files) implementation plan{human_clause} for commit {commit} and creates those {task_noun} once the design PR merges.",
             disclosures.in_scope_entry_count, disclosures.estimated_changed_files,
         ),
         (false, n) => {
             let dec_noun = if n == 1 { "scope decision" } else { "scope decisions" };
             format!(
-                "Choosing Merge approves the {n} {dec_noun} below and this {}-task implementation plan for commit {commit}, creating those {task_noun} once the design PR merges.",
+                "Choosing Merge approves the {n} {dec_noun} below and this {}-task implementation plan{human_clause} for commit {commit}, creating those {task_noun} once the design PR merges.",
                 disclosures.in_scope_entry_count,
             )
         }
         (true, n) => {
             let dec_noun = if n == 1 { "scope decision" } else { "scope decisions" };
             format!(
-                "Choosing Merge approves this {}-task (~{} files) implementation plan and the {n} {dec_noun} below for commit {commit}, creating those {task_noun} once the design PR merges.",
+                "Choosing Merge approves this {}-task (~{} files) implementation plan{human_clause} and the {n} {dec_noun} below for commit {commit}, creating those {task_noun} once the design PR merges.",
                 disclosures.in_scope_entry_count, disclosures.estimated_changed_files,
             )
         }
@@ -243,10 +292,10 @@ pub(super) fn build_validated_disclosures(
             "--size-reason requires --size-signoff.",
         ));
     }
-    if !size_signoff && cleaned_decisions.is_empty() {
+    if !size_signoff && cleaned_decisions.is_empty() && in_scope_human_steps(plan).is_empty() {
         return Err(refuse(
             GatekeeperRefusal::InvalidResolution,
-            "merge-signoff requires at least one structured disclosure (--size-signoff and/or --scope-decision); use --verdict approve when neither applies.",
+            "merge-signoff requires --size-signoff, at least one --scope-decision, or a plan with an in-scope human_step; use --verdict approve when none applies.",
         ));
     }
     let Some(pr_url) = pr_url.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -552,7 +601,7 @@ pub(super) fn rollback_in_flight_merge_signoffs_in_tx(
             Some(disclosures) => {
                 DisclosuresCard::from_stored(&design.name, &stored, disclosures, design_is_closed).card()
             }
-            None => super::cards::build_recovered_escalation_question(&design.name).into(),
+            None => super::cards::build_recovered_escalation_question(&design.name, Some(&stored.plan)),
         };
         let question_id = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)?;
         tx.execute(
@@ -611,6 +660,8 @@ struct SignoffRow {
     stored_pr_head_sha: Option<String>,
     task_pr_head_sha: Option<String>,
     disclosures: ProjectPlanMergeDisclosures,
+    #[builder(default)]
+    human_steps: Vec<DesignPlanHumanStep>,
     approval: Option<ProjectPlanMergeApproval>,
     flag_enabled: bool,
 }
@@ -630,10 +681,13 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
         return Ok(HashMap::new());
     }
     let flag_enabled = project_plan_merge_approval_enabled(conn)?;
+    // With the flag off, materialisation omits human steps, so the signoff must
+    // not promise them.
+    let human_steps_enabled = super::project_plan_human_steps_enabled(conn)?;
     let placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT t.id, p.proposal_id, p.review_status, p.pr_url, p.pr_head_sha,
-                t.pr_head_sha, p.merge_disclosures_json, p.merge_approval_json
+                t.pr_head_sha, p.merge_disclosures_json, p.merge_approval_json, p.plan_json
          FROM project_plan_proposals p
          JOIN tasks t ON t.id = CASE WHEN p.correction_summary IS NOT NULL THEN COALESCE(p.correction_work_item_id, p.design_task_id) ELSE p.design_task_id END
          WHERE t.id IN ({placeholders})
@@ -650,16 +704,25 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
             row.get::<_, Option<String>>(5)?,
             row.get::<_, String>(6)?,
             row.get::<_, Option<String>>(7)?,
+            row.get::<_, String>(8)?,
         ))
     })?;
     let mut out = HashMap::new();
     for row in rows {
-        let (design_task_id, proposal_id, status_raw, pr_url, pr_head, task_head, disc_json, app_json) = row?;
+        let (design_task_id, proposal_id, status_raw, pr_url, pr_head, task_head, disc_json, app_json, plan_json) =
+            row?;
         let Ok(status) = status_raw.parse::<ProjectPlanReviewStatus>() else {
             continue;
         };
         let Ok(disclosures) = serde_json::from_str::<ProjectPlanMergeDisclosures>(&disc_json) else {
             continue;
+        };
+        // Deferred human steps are future scope, not owner work being assigned by
+        // this Merge. They remain in the stored plan and materialise as
+        // deferred tasks, but must not inflate the approval count.
+        let human_steps = match serde_json::from_str::<ProjectPlan>(&plan_json) {
+            Ok(plan) if human_steps_enabled => in_scope_human_steps(&plan),
+            _ => Vec::new(),
         };
         let approval = app_json
             .as_deref()
@@ -673,6 +736,7 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
                 .maybe_stored_pr_head_sha(non_blank(pr_head))
                 .maybe_task_pr_head_sha(non_blank(task_head))
                 .disclosures(disclosures)
+                .human_steps(human_steps)
                 .maybe_approval(approval)
                 .flag_enabled(flag_enabled)
                 .build(),
@@ -704,6 +768,7 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                     .maybe_size_note(disc.size_note.clone())
                     .size_summary(size_summary)
                     .scope_decisions(disc.scope_decisions.clone())
+                    .human_steps(row.human_steps.clone())
                     .approval_statement(format!(
                         "Approved via Merge on commit {commit}. Boss materialises these implementation tasks from the approved plan."
                     ))
@@ -729,6 +794,7 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                         .maybe_size_note(disc.size_note.clone())
                         .size_summary(size_summary)
                         .scope_decisions(disc.scope_decisions.clone())
+                        .human_steps(row.human_steps.clone())
                         .approval_statement(
                             "Merge plan signoff is turned off; a separate owner approval decision is required before merging."
                                 .to_owned(),
@@ -776,6 +842,7 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                         .maybe_size_note(disc.size_note.clone())
                         .size_summary(size_summary)
                         .scope_decisions(disc.scope_decisions.clone())
+                        .human_steps(row.human_steps.clone())
                         .approval_statement(statement)
                         .blocks_merge(true)
                         .merge_blocked_reason("Wait for plan review on the updated design PR before merging")
@@ -800,7 +867,7 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
             } else {
                 (
                     DesignPlanMergeSignoffState::PendingMerge,
-                    format_what_merge_approves(disc, &disc.reviewed_pr_head_sha),
+                    format_what_merge_approves(disc, &row.human_steps, &disc.reviewed_pr_head_sha),
                 )
             };
             Some(
@@ -818,6 +885,7 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                     .maybe_size_note(disc.size_note.clone())
                     .size_summary(size_summary)
                     .scope_decisions(disc.scope_decisions.clone())
+                    .human_steps(row.human_steps.clone())
                     .approval_statement(statement)
                     .blocks_merge(false)
                     .build(),

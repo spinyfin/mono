@@ -70,6 +70,13 @@ message ProjectPlanGeneratedDeletions {
   repeated string paths = 2;
 }
 
+message ProjectPlanHumanStep {
+  string action = 1;
+  string why_required = 2;
+  string why_human = 3;
+  string done_when = 4;
+}
+
 message ProjectPlanEntry {
   optional string handle = 1;
   string title = 2;
@@ -86,6 +93,7 @@ message ProjectPlanEntry {
   bool deferred = 13;
   optional string target_repo_remote_url = 14;
   optional string id = 15;
+  optional ProjectPlanHumanStep human_step = 16;
 }
 
 message ProjectPlanEdge {

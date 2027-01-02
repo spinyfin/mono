@@ -624,7 +624,8 @@ pub(super) fn validate_submission_for_execution(
     let context = work_db
         .project_plan_validation_context(execution_id)
         .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
-    validate_project_plan_payload(payload, &context, execution_id)
+    let human_steps_enabled = work_db.project_plan_human_steps_enabled().unwrap_or(true);
+    validate_project_plan_payload(payload, &context, execution_id, human_steps_enabled)
 }
 
 /// How a transport-independent submission ended, short of a refusal.

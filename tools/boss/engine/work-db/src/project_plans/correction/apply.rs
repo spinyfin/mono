@@ -135,6 +135,7 @@ pub(super) fn apply_plan_to_tasks(
         unidentified,
         ..Default::default()
     };
+    let human_steps_enabled = crate::project_plans::project_plan_human_steps_enabled(tx)?;
     let mut new_tasks: HashMap<usize, String> = HashMap::new();
     let mut archived: HashSet<String> = HashSet::new();
     let mut replacements: HashMap<String, String> = HashMap::new();
@@ -155,7 +156,15 @@ pub(super) fn apply_plan_to_tasks(
                 let Some(task_id) = old_tasks.get(&old_index).cloned() else {
                     continue;
                 };
-                let target = apply_matched(tx, pending, ctx, entry, &before[&task_id], &mut out)?;
+                let target = apply_matched(
+                    tx,
+                    pending,
+                    ctx,
+                    entry,
+                    &before[&task_id],
+                    human_steps_enabled,
+                    &mut out,
+                )?;
                 if target != task_id {
                     archived.insert(task_id.clone());
                     replacements.insert(task_id.clone(), target.clone());
@@ -169,6 +178,11 @@ pub(super) fn apply_plan_to_tasks(
             }
             EntryFate::Added => {
                 let Some(new_index) = entry.new_index else { continue };
+                // Match first materialization: with the switch off, omit a
+                // new human step instead of filing it as worker work.
+                if !human_steps_enabled && ctx.new.entries[new_index].human_step.is_some() {
+                    continue;
+                }
                 let task = create_from_entry(tx, pending, ctx, new_index)?;
                 let key = entry.new_key.clone().unwrap_or_else(|| entry.key.clone());
                 created.push((key, task.id.clone()));
@@ -273,6 +287,7 @@ fn apply_matched(
     ctx: &Correction<'_>,
     matched: &MatchedEntry,
     prior: &Before,
+    human_steps_enabled: bool,
     out: &mut ApplyOutcome,
 ) -> Result<String> {
     let task_id = prior.task.id.clone();
@@ -285,8 +300,22 @@ fn apply_matched(
     let old_entry = &ctx.applied.entries[old_index];
     let entry = &ctx.new.entries[new_index];
     let projected = project_entry(entry, new_index);
+    if !human_steps_enabled && projected.human_driven {
+        // Leave the mapped task as it is: rewriting it would file worker
+        // work for a human step, and treating the entry as dropped would
+        // archive it.
+        return Ok(task_id);
+    }
     if prior.protected() {
-        out.proposals.push(Proposal::changed(&prior.task, &projected));
+        let mut proposal = Proposal::changed(&prior.task, &projected);
+        if prior.task.human_driven != projected.human_driven {
+            proposal.notes.push(if projected.human_driven {
+                "The corrected plan makes this a human-driven task; no worker is started for it.".to_owned()
+            } else {
+                "The corrected plan makes this ordinary worker work rather than a human-driven task.".to_owned()
+            });
+        }
+        out.proposals.push(proposal);
         return Ok(task_id);
     }
     if let Some(owner) = other_product(tx, ctx.design, projected.target_repo_remote_url.as_deref())?
@@ -321,7 +350,8 @@ fn apply_matched(
         "engine",
         "UPDATE tasks
          SET name = ?2, description = ?3, effort_level = ?4, deferred = ?5,
-             updated_at = ?6, last_status_actor = 'engine'
+             human_driven = ?6, autostart = CASE WHEN ?6 = 1 THEN 0 ELSE autostart END,
+             updated_at = ?7, last_status_actor = 'engine'
          WHERE id = ?1",
         params![
             task_id,
@@ -329,6 +359,7 @@ fn apply_matched(
             description.trim(),
             projected.effort.as_str(),
             projected.deferred,
+            projected.human_driven as i64,
             ctx.now
         ],
     )?;
@@ -417,6 +448,7 @@ fn create_from_entry(
                 .effort_level(entry.effort)
                 .autostart(false)
                 .deferred(entry.deferred)
+                .human_driven(entry.human_driven)
                 .force_duplicate(true)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),
@@ -437,6 +469,7 @@ fn create_from_entry(
                 .effort_level(entry.effort)
                 .autostart(false)
                 .deferred(entry.deferred)
+                .human_driven(entry.human_driven)
                 .force_duplicate(true)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),

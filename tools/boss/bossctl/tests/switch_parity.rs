@@ -130,6 +130,7 @@ fn seed_fixture(dir: &Path) -> SeededFixture {
             description: "First slice".into(),
             ordinal: Some(1),
             deferred: false,
+            human_step: None,
         }],
         edges: Vec::new(),
         merge_order_hints: Vec::new(),

@@ -46,7 +46,14 @@ pub(super) fn attempt_stored_project_plan(
     } = *params;
     let project = db.get_project(project_id)?;
     let product = db.get_product(product_id)?;
-    let plan = &record.plan;
+    let human_steps_enabled = db.project_plan_human_steps_enabled().unwrap_or(true);
+    let filtered_plan;
+    let plan = if human_steps_enabled {
+        &record.plan
+    } else {
+        filtered_plan = without_human_steps(&record.plan);
+        &filtered_plan
+    };
 
     let doc_ref_summary = build_doc_ref_summary(&project, product.as_ref(), record);
     let input_summary = format!(
@@ -110,6 +117,7 @@ pub(super) fn attempt_stored_project_plan(
         max_tasks,
         ProjectPlanValidationOptions {
             force_dedup_existing_titles: force,
+            human_steps_enabled,
         },
     );
     if !violations.is_empty() {
@@ -270,6 +278,74 @@ fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAt
     }
 }
 
+/// Remove human-step entries from a plan that was stored while the feature
+/// was on and is being materialised after `project_plan_human_steps` was
+/// turned off, so a manual-only entry is never rewritten as a
+/// worker-dispatched task. Ordering through an omitted step is kept: its
+/// prerequisites are connected to its dependents. Merge-order hints that touch
+/// an omitted entry are removed with it.
+fn without_human_steps(plan: &ProjectPlan) -> ProjectPlan {
+    // Edges and hints name an entry by title or handle.
+    let mut titles_by_alias = HashMap::new();
+    let mut omitted = Vec::new();
+    let mut entries = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        let title = entry.title.trim();
+        titles_by_alias.insert(title, title);
+        if let Some(handle) = entry.handle.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            titles_by_alias.insert(handle, title);
+        }
+        if entry.human_step.is_some() {
+            omitted.push(title);
+        } else {
+            entries.push(entry.clone());
+        }
+    }
+    let title_of = |alias: &str| {
+        let alias = alias.trim();
+        titles_by_alias.get(alias).copied().unwrap_or(alias).to_owned()
+    };
+    let mut edges: Vec<ProposedEdge> = plan
+        .edges
+        .iter()
+        .map(|edge| ProposedEdge {
+            dependent: title_of(&edge.dependent),
+            prerequisite: title_of(&edge.prerequisite),
+        })
+        .collect();
+    // One step at a time, so a chain of human steps collapses too.
+    for step in &omitted {
+        let (touching, mut kept): (Vec<_>, Vec<_>) = edges
+            .into_iter()
+            .partition(|edge| edge.dependent == *step || edge.prerequisite == *step);
+        for before in touching.iter().filter(|edge| edge.dependent == *step) {
+            for after in touching.iter().filter(|edge| edge.prerequisite == *step) {
+                let bridge = ProposedEdge {
+                    dependent: after.dependent.clone(),
+                    prerequisite: before.prerequisite.clone(),
+                };
+                if bridge.dependent != bridge.prerequisite && !kept.contains(&bridge) {
+                    kept.push(bridge);
+                }
+            }
+        }
+        edges = kept;
+    }
+    let touches_omitted = |alias: &str| omitted.contains(&title_of(alias).as_str());
+    let merge_order_hints = plan
+        .merge_order_hints
+        .iter()
+        .filter(|hint| !touches_omitted(&hint.task_a) && !touches_omitted(&hint.task_b))
+        .cloned()
+        .collect();
+    ProjectPlan {
+        entries,
+        edges,
+        merge_order_hints,
+        ..plan.clone()
+    }
+}
+
 /// Convert a validated [`ProjectPlan`] into a [`PlannerOutput`] whose handles
 /// and edge/hint endpoints are canonicalised for [`crate::materializer::Materializer::apply`].
 pub(super) fn project_plan_to_planner_output(
@@ -332,6 +408,7 @@ pub(super) fn project_plan_to_planner_output(
             effort: projected.effort,
             ordinal: projected.ordinal,
             deferred: projected.deferred,
+            human_driven: projected.human_driven,
         });
     }
 

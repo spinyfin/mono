@@ -65,6 +65,10 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
     project_plan_correction: bool,
+    /// The `project_plan_human_steps` kill switch: allow the design worker to
+    /// include `human_step` entries and tell it the required-manual-setup bar.
+    #[builder(default = true)]
+    project_plan_human_steps: bool,
     #[builder(default)]
     main_red_resume: bool,
     execution: &'a WorkExecution,
@@ -238,6 +242,7 @@ fn compose_execution_prompt_body(
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
         project_plan_correction,
+        project_plan_human_steps,
         execution,
         work_item,
         parent_project,
@@ -433,6 +438,7 @@ fn compose_execution_prompt_body(
                     parent_project,
                     design_guidance,
                     project_plan_unrequested_scope_review,
+                    project_plan_human_steps,
                 ));
                 prompt.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
             }
@@ -453,6 +459,7 @@ fn compose_execution_prompt_body(
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
                     .project_plan_correction(project_plan_correction)
+                    .project_plan_human_steps(project_plan_human_steps)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
@@ -1302,6 +1309,8 @@ struct RevisionDirectiveOpts<'a> {
     /// that change an approved plan's breakdown to submit the updated plan.
     #[builder(default)]
     project_plan_correction: bool,
+    #[builder(default = true)]
+    project_plan_human_steps: bool,
     recovered_work: bool,
     bazel_workspace: Option<bool>,
     remote_workspace: bool,
@@ -1331,6 +1340,7 @@ fn compose_revision_directive(
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
         project_plan_correction,
+        project_plan_human_steps,
         recovered_work,
         bazel_workspace,
         remote_workspace,
@@ -1368,7 +1378,7 @@ fn compose_revision_directive(
 
     out.push_str("Expected outcome for this run:\n");
     if revision_parent_is_design {
-        out.push_str(&design::project_plan_submission_block());
+        out.push_str(&design::project_plan_submission_block(project_plan_human_steps));
         out.push_str(design::PROJECT_PLAN_VALUE_REQUIREMENTS);
         if project_plan_unrequested_scope_review {
             out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK);

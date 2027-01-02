@@ -2683,6 +2683,7 @@ mod observation_seam_tests {
                 description: "Implement it.".into(),
                 ordinal: Some(1),
                 deferred: false,
+                human_step: None,
             }],
             edges: vec![],
             merge_order_hints: vec![],

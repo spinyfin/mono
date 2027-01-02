@@ -1153,6 +1153,7 @@ fn large_plan_with_entries(count: usize, files_each: usize, extra_first: usize) 
             description: format!("Implement slice {}.", idx + 1),
             ordinal: Some((idx + 1) as i64),
             deferred: false,
+            human_step: None,
         })
         .collect();
     ProjectPlan {
@@ -1826,7 +1827,7 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
 fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts_in_flight_rows() {
     let (_dir, db, design, execution) = fixture();
     assert!(db.project_plan_merge_approval_enabled().unwrap());
-    assert!(editorial_review_guidance_with_flags(true, true, true).contains("--verdict merge-signoff"));
+    assert!(editorial_review_guidance_with_flags(true, true, true, true).contains("--verdict merge-signoff"));
 
     submit_with_bg(&db, &design, &execution, &plan("In-flight signoff"), "ks-1");
     let binding = claim_review_event(&db, &design);
@@ -1856,7 +1857,7 @@ fn project_plan_merge_approval_kill_switch_restores_legacy_behavior_and_converts
     // back into an Escalated owner Yes/No decision card and blocks the design until answered.
     db.set_project_plan_merge_approval(false).unwrap();
     assert!(!db.project_plan_merge_approval_enabled().unwrap());
-    let legacy_guidance = editorial_review_guidance_with_flags(false, true, true);
+    let legacy_guidance = editorial_review_guidance_with_flags(false, true, true, true);
     assert!(!legacy_guidance.contains("--verdict merge-signoff"));
     assert!(legacy_guidance.contains("use `--verdict escalate` with a yes/no question"));
     assert!(legacy_guidance.contains("**raise them to the owner** as a card using `--verdict escalate`"));
@@ -1933,9 +1934,9 @@ fn merge_gates_follow_kill_switches_for_unapproved_plans() {
 
 #[test]
 fn editorial_escalation_examples_follow_merge_approval_mode() {
-    let current = editorial_review_guidance_with_flags(true, true, true);
+    let current = editorial_review_guidance_with_flags(true, true, true, true);
     assert!(current.contains("unresolved non-size/scope blocker"));
-    let legacy = editorial_review_guidance_with_flags(false, true, true);
+    let legacy = editorial_review_guidance_with_flags(false, true, true, true);
     assert!(legacy.contains("such as plan size, scope decisions, or an ambiguous brief"));
     assert!(!legacy.contains("non-size/scope blocker"));
 }
@@ -2233,7 +2234,7 @@ fn design_revision_that_did_not_submit_pending_plan_is_not_held_and_is_not_promi
 
 #[test]
 fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_switch() {
-    let on = editorial_review_guidance_with_flags(true, true, true);
+    let on = editorial_review_guidance_with_flags(true, true, true, true);
     assert!(on.contains("A question in the brief (\"whether X\", \"should we X\") is not a request for X"));
     assert!(on.contains("option not taken"));
     assert!(on.contains("including one introduced to answer an open question in the brief or placed in its own PR"));
@@ -2254,7 +2255,7 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(on.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
     assert!(!on.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
 
-    let off = editorial_review_guidance_with_flags(true, false, true);
+    let off = editorial_review_guidance_with_flags(true, false, true, true);
     assert!(off.contains("Also check `## Scope vs. the ask` against the project goal or design brief:"));
     assert!(off.contains(EDITORIAL_REVIEW_SCOPE_APPROVE_CLAUSE));
     assert!(!off.contains(EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE));
@@ -2262,8 +2263,259 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(!off.contains("Something the user asked for later"));
     assert!(!off.contains("removing something nobody asked for"));
 
-    let on_no_merge = editorial_review_guidance_with_flags(false, true, true);
+    let on_no_merge = editorial_review_guidance_with_flags(false, true, true, true);
     assert!(on_no_merge.contains("do not pass it to the owner via `--verdict escalate`"));
     assert!(!on_no_merge.contains("--verdict merge-signoff"));
     assert!(on_no_merge.contains("use `--verdict escalate`"));
+}
+
+#[test]
+fn approval_cards_and_merge_signoff_surface_human_steps() {
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = large_plan_with_entries(1, 2, 0);
+    plan.entries.push(ProjectPlanEntry {
+        target_repo_remote_url: None,
+        id: None,
+        handle: Some("testflight-setup".to_owned()),
+        title: "Set up TestFlight".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required manual setup.".to_owned(),
+        description: "Create records and secrets.".to_owned(),
+        ordinal: Some(2),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create app record, provisioning profile, and four Buildkite secrets.".to_owned(),
+            why_required: "Pipeline ships inert without them.".to_owned(),
+            why_human: "Requires Apple Developer and Buildkite sign-in.".to_owned(),
+            done_when: "All records and secrets exist.".to_owned(),
+        }),
+    });
+    let mut deferred_setup = plan.entries[1].clone();
+    deferred_setup.handle = Some("deferred-setup".to_owned());
+    deferred_setup.title = "Configure a future TestFlight lane".to_owned();
+    deferred_setup.deferred = true;
+    plan.entries.push(deferred_setup);
+
+    submit_with_bg(&db, &design, &execution, &plan, "plan-human-signoff");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer scope decision to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Ship TestFlight lane manually configured.".to_owned()],
+        },
+    )
+    .unwrap();
+
+    let projected = task(&db, &design)
+        .design_plan_signoff
+        .expect("expected design_plan_signoff");
+    assert_eq!(projected.human_steps.len(), 1);
+    assert_eq!(projected.human_steps[0].title, "Set up TestFlight");
+    assert!(projected.approval_statement.contains("1 human task assigned to you"));
+    assert!(!projected.approval_statement.contains("2 human tasks"));
+    assert!(
+        !projected
+            .approval_statement
+            .contains("Configure a future TestFlight lane")
+    );
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    let round_limit_card = RoundLimit::from_stored("TestFlight design", &stored, false).card();
+    assert!(
+        round_limit_card
+            .question
+            .explanation
+            .contains("[Owner action — human task] Set up TestFlight")
+    );
+    let merged_card = build_merged_design_plan_question("TestFlight design", Some(&stored.plan));
+    assert!(
+        merged_card
+            .question
+            .explanation
+            .contains("[Owner action — human task] Set up TestFlight")
+    );
+}
+
+#[test]
+fn human_only_small_plan_requires_merge_signoff_without_size_or_scope() {
+    use boss_protocol::DesignPlanMergeSignoffState;
+
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = large_plan_with_entries(1, 2, 0);
+    plan.notes = "One code task plus the required manual setup.".to_owned();
+    plan.entries.push(ProjectPlanEntry {
+        target_repo_remote_url: None,
+        id: None,
+        handle: Some("apple-setup".to_owned()),
+        title: "Create the App Store Connect app record".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required before the release pipeline can run.".to_owned(),
+        description: "Create the app record and accept the agreements.".to_owned(),
+        ordinal: Some(2),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create the App Store Connect app record.".to_owned(),
+            why_required: "Uploads cannot run without the app record.".to_owned(),
+            why_human: "Requires App Store Connect sign-in.".to_owned(),
+            done_when: "The app record exists and agreements are accepted.".to_owned(),
+        }),
+    });
+
+    submit_with_bg(&db, &design, &execution, &plan, "plan-human-only");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("All checks passed; owner must review the human step."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec![],
+        },
+    )
+    .unwrap();
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    assert_eq!(stored.review.status, ProjectPlanReviewStatus::AwaitingMergeApproval);
+    let disclosures = stored.review.merge_disclosures.as_ref().unwrap();
+    assert!(!disclosures.size_signoff_required);
+    assert!(disclosures.scope_decisions.is_empty());
+
+    let projected = task(&db, &design)
+        .design_plan_signoff
+        .expect("expected design_plan_signoff");
+    assert_eq!(projected.state, DesignPlanMergeSignoffState::PendingMerge);
+    assert_eq!(projected.human_steps.len(), 1);
+    assert_eq!(
+        projected.human_steps[0].title,
+        "Create the App Store Connect app record"
+    );
+    assert_eq!(
+        projected.human_steps[0].action,
+        "Create the App Store Connect app record."
+    );
+    assert_eq!(
+        projected.human_steps[0].why_required,
+        "Uploads cannot run without the app record."
+    );
+    assert_eq!(
+        projected.human_steps[0].why_human,
+        "Requires App Store Connect sign-in."
+    );
+    assert_eq!(
+        projected.human_steps[0].done_when,
+        "The app record exists and agreements are accepted."
+    );
+    assert!(!projected.approval_statement.contains("0 scope decisions"));
+    assert!(
+        projected
+            .approval_statement
+            .contains("this 1-task implementation plan and 1 human task assigned to you")
+    );
+
+    // With the kill switch off, materialisation omits the step, so the signoff
+    // must not promise it.
+    db.set_project_plan_human_steps(false).unwrap();
+    let flag_off = task(&db, &design)
+        .design_plan_signoff
+        .expect("expected design_plan_signoff");
+    assert!(flag_off.human_steps.is_empty());
+    assert!(!flag_off.approval_statement.contains("human task"));
+    assert!(
+        flag_off
+            .approval_statement
+            .contains("this 1-task implementation plan for commit")
+    );
+}
+
+#[test]
+fn plain_approve_is_refused_for_plan_with_in_scope_human_step() {
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = large_plan_with_entries(1, 2, 0);
+    plan.entries.push(ProjectPlanEntry {
+        target_repo_remote_url: None,
+        id: None,
+        handle: Some("apple-setup".to_owned()),
+        title: "Create the App Store Connect app record".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required before the release pipeline can run.".to_owned(),
+        description: "Create the app record and accept the agreements.".to_owned(),
+        ordinal: Some(2),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create the App Store Connect app record.".to_owned(),
+            why_required: "Uploads cannot run without the app record.".to_owned(),
+            why_human: "Requires App Store Connect sign-in.".to_owned(),
+            done_when: "The app record exists and agreements are accepted.".to_owned(),
+        }),
+    });
+    submit_with_bg(&db, &design, &execution, &plan, "plan-human-approve");
+    let binding = claim_review_event(&db, &design);
+    let err = db
+        .resolve_structured_gatekeeper_event(
+            &binding,
+            &review_outcome("Approve without showing the owner the human step."),
+            GatekeeperResolution::ProjectPlanReview {
+                verdict: ProjectPlanReviewVerdict::Approve,
+                findings: vec![],
+                question: None,
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("cannot use --verdict approve"), "{err:#}");
+}
+
+#[test]
+fn human_steps_flag_off_refuses_new_plan_submissions() {
+    let (_dir, db, design, execution) = fixture();
+    db.set_project_plan_human_steps(false).unwrap();
+    let mut plan = large_plan_with_entries(1, 2, 0);
+    plan.entries.push(ProjectPlanEntry {
+        target_repo_remote_url: None,
+        id: None,
+        handle: Some("apple-setup".to_owned()),
+        title: "Create the App Store Connect app record".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required before the release pipeline can run.".to_owned(),
+        description: "Create the app record and accept the agreements.".to_owned(),
+        ordinal: Some(2),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create the App Store Connect app record.".to_owned(),
+            why_required: "Uploads cannot run without the app record.".to_owned(),
+            why_human: "Requires App Store Connect sign-in.".to_owned(),
+            done_when: "The app record exists and agreements are accepted.".to_owned(),
+        }),
+    });
+    let proposal = submit_with_bg(&db, &design, &execution, &plan, "plan-human-flag-off");
+    assert_eq!(proposal.state, ProposalState::Rejected);
+    let reason = proposal.decision_reason.unwrap_or_default();
+    assert!(reason.contains("project_plan_human_steps"), "{reason}");
+    assert!(reason.contains("remove this entry"), "{reason}");
 }

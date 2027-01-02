@@ -6,6 +6,8 @@ import SwiftUI
 enum DesignPlanReviewComponentScene {
     static let supportedStates = [
         "size-and-scope",
+        "with-human-steps",
+        "human-only",
         "size-only",
         "scope-only",
         "merge-requested",
@@ -14,6 +16,8 @@ enum DesignPlanReviewComponentScene {
         "card-popover",
         "merge-confirmation-popover",
         "merge-confirmation-dialog",
+        "merge-confirmation-popover-human-steps",
+        "merge-confirmation-dialog-human-steps",
         "merge-repair-review",
     ]
 
@@ -56,6 +60,54 @@ enum DesignPlanReviewComponentScene {
     private static func makeSignoff(for state: String) -> WorkDesignPlanSignoff {
         let reviewedHead = "0720827462db0bccbcd08e85eda443fce60f5921"
         switch state {
+        case "human-only":
+            return WorkDesignPlanSignoff(
+                state: .pendingMerge,
+                reviewedPrHeadSha: reviewedHead,
+                currentPrHeadSha: reviewedHead,
+                inScopeEntryCount: 1,
+                deferredEntryCount: 0,
+                estimatedChangedFiles: 2,
+                estimatedChangedLines: 40,
+                sizeSignoffRequired: false,
+                sizeNote: nil,
+                sizeSummary: "1 implementation task (~2 files, ~40 lines)",
+                scopeDecisions: [],
+                humanSteps: [
+                    WorkDesignPlanSignoff.HumanStep(
+                        title: "Create the App Store Connect app record",
+                        action: "Create the app record, accept the agreements, and add the Buildkite secrets.",
+                        whyRequired: "The TestFlight release pipeline ships inert without the app record and secrets.",
+                        whyHuman: "Requires Apple Developer and Buildkite sign-in that a worker does not have.",
+                        doneWhen: "The app record exists and all four Buildkite secrets are saved."
+                    )
+                ],
+                approvalStatement: "Choosing Merge approves this 1-task implementation plan and 1 human task assigned to you for commit 0720827, creating those tasks once the design PR merges."
+            )
+        case "with-human-steps":
+            return WorkDesignPlanSignoff(
+                state: .pendingMerge,
+                reviewedPrHeadSha: reviewedHead,
+                currentPrHeadSha: reviewedHead,
+                inScopeEntryCount: 4,
+                deferredEntryCount: 0,
+                estimatedChangedFiles: 28,
+                estimatedChangedLines: 640,
+                sizeSignoffRequired: false,
+                sizeNote: nil,
+                sizeSummary: "4 implementation tasks (~28 files, ~640 lines)",
+                scopeDecisions: [fourDecisions[0]],
+                humanSteps: [
+                    WorkDesignPlanSignoff.HumanStep(
+                        title: "Set up TestFlight app record and Buildkite secrets",
+                        action: "Create the App Store Connect app record and provisioning profile, add the four Buildkite secrets, and create the release pipeline.",
+                        whyRequired: "Without these, the TestFlight release pipeline cannot sign or upload builds and ships inert.",
+                        whyHuman: "Requires signing in to Apple Developer and App Store Connect and creating secrets the worker cannot access.",
+                        doneWhen: "The app record, provisioning profile, four secrets, and Buildkite pipeline all exist."
+                    )
+                ],
+                approvalStatement: "Choosing Merge approves the 1 scope decision below and this 4-task implementation plan and 1 human task assigned to you for commit 0720827, creating those tasks once the design PR merges."
+            )
         case "size-only":
             return WorkDesignPlanSignoff(
                 state: .pendingMerge,
@@ -158,7 +210,9 @@ enum DesignPlanReviewComponentScene {
         project.designDocBranch = branch
         project.designDocRepoRemoteURL = repoURL
 
-        let signoff = makeSignoff(for: state)
+        // The human-step confirmation states show the `with-human-steps` plan
+        // on the confirmation surfaces.
+        let signoff = makeSignoff(for: state.hasSuffix("-human-steps") ? "with-human-steps" : state)
         var task = WorkTask(
             id: "task-design-5366",
             productID: product.id,
@@ -285,7 +339,7 @@ enum DesignPlanReviewComponentScene {
     private static func makeView(state: String, size: CGSize) -> some View {
         let (model, task, project) = makeFixture(state: state)
         switch state {
-        case "card-and-merge-popover", "merge-confirmation-popover":
+        case "card-and-merge-popover", "merge-confirmation-popover", "merge-confirmation-popover-human-steps":
             let snapshot = WorkCardSnapshot.build(
                 task: task,
                 context: WorkCardSnapshotContext(
@@ -294,7 +348,7 @@ enum DesignPlanReviewComponentScene {
                     productRepoURL: "git@github.com:spinyfin/mono.git"
                 )
             )
-            let confirming = state == "merge-confirmation-popover"
+            let confirming = state != "card-and-merge-popover"
             HStack(alignment: .top, spacing: 20) {
                 WorkBoardCardItem(
                     task: task,
@@ -326,7 +380,7 @@ enum DesignPlanReviewComponentScene {
             .padding(20)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
-        case "merge-confirmation-dialog":
+        case "merge-confirmation-dialog", "merge-confirmation-dialog-human-steps":
             // System `confirmationDialog` chrome is not painted in a
             // never-presented capture window. This is the same copy and
             // confirm title the dialog uses (`MergeWhenReadyConsent`).

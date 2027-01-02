@@ -7,8 +7,8 @@ enum MergeWhenReadyConsent {
     static let message = "This will queue the PR for merging once all required checks pass. This action cannot be undone."
 
     /// Confirmation copy for a merge request. When a design plan is awaiting
-    /// merge approval, states what Merge approves, the plan size, and every
-    /// verbatim scope decision so surfaces without an inline disclosure card
+    /// merge approval, states what Merge approves, the plan size, every
+    /// verbatim scope decision, and every human task so surfaces without an inline disclosure card
     /// (such as the board card footer) still show what the owner is approving.
     static func message(for designPlanSignoff: WorkDesignPlanSignoff?) -> String {
         guard let signoff = designPlanSignoff, signoff.state == .pendingMerge else {
@@ -26,8 +26,23 @@ enum MergeWhenReadyConsent {
             let items = signoff.scopeDecisions.enumerated().map { "\($0.offset + 1). \($0.element)" }
             sections.append("Scope decisions:\n" + items.joined(separator: "\n"))
         }
+        if !signoff.humanSteps.isEmpty {
+            sections.append("Owner actions (human tasks — no worker will be started):")
+            sections.append(contentsOf: signoff.humanSteps.map(describe))
+        }
         sections.append(message)
         return sections.joined(separator: "\n\n")
+    }
+
+    private static func describe(_ step: WorkDesignPlanSignoff.HumanStep) -> String {
+        var lines = ["• \(step.title)", step.action]
+        let details = [
+            ("Why required", step.whyRequired),
+            ("Why human", step.whyHuman),
+            ("Done when", step.doneWhen),
+        ]
+        lines += details.filter { !$0.1.isEmpty }.map { "\($0.0): \($0.1)" }
+        return lines.joined(separator: "\n")
     }
 
     /// One line in the merge-request diagnostics log.

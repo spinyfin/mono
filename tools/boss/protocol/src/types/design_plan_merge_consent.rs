@@ -78,6 +78,18 @@ impl DesignPlanMergeSignoffState {
     }
 }
 
+/// A required manual setup step shown in the design plan approval view so the
+/// owner can review or remove it before approving the plan.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct DesignPlanHumanStep {
+    pub title: String,
+    pub action: String,
+    pub why_required: String,
+    pub why_human: String,
+    pub done_when: String,
+}
+
 /// Engine-computed disclosure card projected onto a design [`crate::Task`]
 /// so Review surfaces display plan size, verbatim scope decisions, and what
 /// Merge approves before the user acts.
@@ -107,6 +119,9 @@ pub struct DesignPlanMergeSignoff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub scope_decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub human_steps: Vec<DesignPlanHumanStep>,
     pub approval_statement: String,
     #[serde(default)]
     #[builder(default)]

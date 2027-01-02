@@ -35,7 +35,6 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: FlagDate::new(2026, 12, 31),
     };
-
     pub const DESCRIPTION_CHECKLIST_TICKING: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "description_checklist_ticking",
         category: "app",
@@ -51,6 +50,22 @@ boss_feature_flags::declare_flags! {
         default_enabled: true,
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
+    /// Allow required manual setup in design plans to become human_driven
+    /// tasks. Off removes human-step instructions and review checks, refuses
+    /// new `human_step` submissions, and keeps stored human steps from
+    /// becoming worker-dispatched tasks.
+    pub const PROJECT_PLAN_HUMAN_STEPS: KillSwitch = KillSwitch {
+        name: "project_plan_human_steps",
+        category: "completion",
+        description: "Allow required manual setup in design plans to become human_driven tasks. The design-worker \
+             prompt, editorial review, validation, and task materialisation all honour this kill switch; off refuses \
+             new human_step submissions and keeps stored human steps from becoming worker-dispatched tasks. DEFAULT ON. \
+             Kill switch: set false to stop creating owner-assigned human steps \
+             (`bossctl flags set project_plan_human_steps off`).",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2027, 1, 1),
     };
 }
 

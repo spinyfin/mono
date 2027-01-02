@@ -17,8 +17,8 @@ pub use metrics::*;
 
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
-    ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewStatus,
-    ProjectPlanReviewVerdict, ProposedEdge, ProposedMergeOrderHint, TaskKind,
+    ProjectPlanHumanStep, ProjectPlanMergeApproval, ProjectPlanMergeDisclosures, ProjectPlanRecord,
+    ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProposedEdge, ProposedMergeOrderHint, TaskKind,
 };
 use boss_protocol_client_operator::v1 as proto;
 
@@ -318,6 +318,12 @@ fn entry_to_proto(entry: &ProjectPlanEntry) -> proto::ProjectPlanEntry {
         description: entry.description.clone(),
         ordinal: entry.ordinal,
         deferred: entry.deferred,
+        human_step: entry.human_step.as_ref().map(|step| proto::ProjectPlanHumanStep {
+            action: step.action.clone(),
+            why_required: step.why_required.clone(),
+            why_human: step.why_human.clone(),
+            done_when: step.done_when.clone(),
+        }),
     }
 }
 
@@ -346,6 +352,12 @@ fn entry_from_proto(entry: proto::ProjectPlanEntry) -> Result<ProjectPlanEntry, 
         description: entry.description,
         ordinal: entry.ordinal,
         deferred: entry.deferred,
+        human_step: entry.human_step.map(|step| ProjectPlanHumanStep {
+            action: step.action,
+            why_required: step.why_required,
+            why_human: step.why_human,
+            done_when: step.done_when,
+        }),
     })
 }
 
@@ -487,6 +499,12 @@ mod tests {
                     description: "Detailed scope".into(),
                     ordinal: Some(1),
                     deferred: false,
+                    human_step: Some(ProjectPlanHumanStep {
+                        action: "Create App Store Connect app record and provisioning profile.".into(),
+                        why_required: "Without them, the release pipeline cannot sign or upload builds.".into(),
+                        why_human: "Requires signing in to Apple Developer and creating credentials.".into(),
+                        done_when: "App record, profile, secrets, and pipeline all exist.".into(),
+                    }),
                 }],
                 edges: vec![ProposedEdge {
                     dependent: "next".into(),

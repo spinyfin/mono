@@ -356,6 +356,7 @@ fn entry_content_eq(left: &ProjectPlanEntry, right: &ProjectPlanEntry) -> bool {
         && left.description == right.description
         && left.ordinal == right.ordinal
         && left.deferred == right.deferred
+        && left.human_step == right.human_step
 }
 
 /// An old entry index, the new entry index it continues as, and the mapping key.
@@ -1434,6 +1435,7 @@ mod match_tests {
             description: format!("Implement {title}."),
             ordinal: None,
             deferred: false,
+            human_step: None,
         }
     }
 
@@ -1561,6 +1563,26 @@ mod match_tests {
             diff.matched
                 .iter()
                 .any(|entry| entry.key == "id:b" && entry.edges_changed)
+        );
+    }
+
+    #[test]
+    fn human_step_alone_counts_as_a_content_change() {
+        let old = plan(vec![entry(Some("setup"), Some("setup"), "Create the app record")]);
+        let mut added = entry(Some("setup"), Some("setup"), "Create the app record");
+        added.human_step = Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create the App Store Connect app record.".to_owned(),
+            why_required: "Uploads cannot run without the app record.".to_owned(),
+            why_human: "Requires App Store Connect sign-in.".to_owned(),
+            done_when: "The app record exists.".to_owned(),
+        });
+        let new = plan(vec![added]);
+        let diff = diff_plan(&old, &new, &[]).unwrap();
+        assert_eq!(diff.summary(), "updates 1 task");
+        assert!(
+            diff.matched
+                .iter()
+                .any(|entry| entry.fate == EntryFate::Changed && entry.key == "id:setup")
         );
     }
 }

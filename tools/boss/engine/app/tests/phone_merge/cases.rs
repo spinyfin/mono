@@ -543,6 +543,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
                 description: "Implement it.".to_owned(),
                 ordinal: None,
                 deferred: false,
+                human_step: None,
             }],
             edges: vec![],
             merge_order_hints: vec![],

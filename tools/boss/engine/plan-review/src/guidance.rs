@@ -35,6 +35,8 @@ The convergence JSON has these fields (plain language in all fields): {"trend":"
 /// `project_plan_unrequested_scope_review` kill switch. Off restores the
 /// previous scope guidance while leaving scope review active.
 /// `convergence_review` is the `project_plan_convergence_review` kill switch.
+/// `human_steps` is the `project_plan_human_steps` kill switch. Off removes
+/// the human-step review requirements and the human-step approval route.
 /// The coordinator reviews only; it never rewrites the plan or generates tasks
 /// itself. Pass every kill switch from the live metadata so a caller cannot
 /// silently ignore one.
@@ -42,9 +44,15 @@ pub fn editorial_review_guidance_with_flags(
     merge_approval: bool,
     unrequested_scope_review: bool,
     convergence_review: bool,
+    human_steps: bool,
 ) -> String {
     let value_checks = editorial_review_value_checks(merge_approval);
     let scope_checks = editorial_review_scope_checks(merge_approval, unrequested_scope_review);
+    let human_step_checks = if human_steps {
+        editorial_review_human_step_checks(merge_approval)
+    } else {
+        String::new()
+    };
     let value_approve = EDITORIAL_REVIEW_VALUE_APPROVE_CLAUSE;
     let scope_approve = if unrequested_scope_review {
         EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE
@@ -61,6 +69,11 @@ pub fn editorial_review_guidance_with_flags(
     } else {
         ""
     };
+    let human_step_signoff = if merge_approval && human_steps {
+        EDITORIAL_REVIEW_HUMAN_STEP_SIGNOFF_CLAUSE
+    } else {
+        ""
+    };
     let escalation_examples = if merge_approval {
         "such as an ambiguous brief or unresolved non-size/scope blocker"
     } else {
@@ -68,8 +81,8 @@ pub fn editorial_review_guidance_with_flags(
     };
     let verdicts_after_approve = editorial_review_verdicts_after_approve(escalation_examples, convergence_review);
     format!(
-        "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{value_checks}{scope_checks}\n\
-         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{verdicts_after_approve}"
+        "{EDITORIAL_REVIEW_SHAPE_CHECKS_BEFORE_VERDICTS}{doc_read_verdicts}{EDITORIAL_REVIEW_SHAPE_CHECKS_AFTER_VERDICTS}{human_step_checks}{value_checks}{scope_checks}\n\
+         {EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE}{value_approve}{scope_approve}{merge_signoff_verdict}{human_step_signoff}{verdicts_after_approve}"
     )
 }
 
@@ -85,11 +98,28 @@ Judge what mechanical validation cannot:
 - Rows split along capability boundaries, not file or layer lines; one reviewable change per row; nothing that turns one change into a dependency chain.
 - Each new subsystem, service, API/protocol or abstraction has its own row without other major deliverables bundled in.
 - No speculative or deferred entries the request does not need.
-- Every row's deliverable lands in a repo a worker can lease, not coordinator-only state (coordinator memory, engine database, files under the app's support directory).
+- Every code row's deliverable lands in a repo a worker can lease, not coordinator-only state (coordinator memory, engine database, files under the app's support directory). `human_step` entries are exempt: their deliverable is deliberately an action only a person can perform.
 - Sizes look plausible for the described scope.
 - Plan matches the design doc's intent (nothing missing, nothing extra).
 
 "#;
+
+fn editorial_review_human_step_checks(merge_approval: bool) -> String {
+    let approval_route = if merge_approval {
+        "A passing plan with an in-scope `human_step` entry must use `--verdict merge-signoff`, even when it needs no `--size-signoff` and lists no scope decision: the owner must see and can remove the owner-assigned human tasks in Review before Merge. Never use `--verdict approve` for such a plan."
+    } else {
+        "A passing plan with an in-scope `human_step` entry must not use `--verdict approve`; because `project_plan_merge_approval` is off, use `--verdict escalate` with a yes/no question that lists each owner-assigned human task and its Action / Why required / Why human / Done when fields so the owner can review them before approving."
+    };
+    format!(
+        r#"- Human steps (`human_step` entries) cover required manual setup and clear the bar:
+  - Missing entry: if the design doc describes manual setup that the delivered work cannot function without (or says it ships inert until a person creates accounts, credentials, secrets, pipelines, buys something, accepts terms, or touches a device — for example, a TestFlight release pipeline that cannot work until someone creates an App Store Connect app record, a provisioning profile, Buildkite secrets, and the pipeline), return `request-changes` unless the plan includes a matching `human_step` entry.
+  - Entry misses the bar: a `human_step` entry is right only when (1) without it the delivered work does not function or cannot be completed, (2) only a person can do it (if an agent could do it with the access it has, an agent does it), and (3) it is a specific action with a clear end. Return `request-changes` for any `human_step` entry that asks a person to verify, test, review, try it out, watch results, measure, take screenshots, decide later, merge a PR, or do optional improvements; or that splits one setup into multiple human tasks instead of one task with a checklist; or that holds back setup steps that can be done early behind unnecessary dependencies. A check may be the last line of a required setup, never the reason for the task.
+  - Dependencies in both directions: work that needs the manual setup must wait for the `human_step` entry, and the `human_step` entry waits only for what it really needs.
+  - Approval route: {approval_route}
+
+"#
+    )
+}
 
 /// Shared value checks with mode-specific size approval instructions.
 fn editorial_review_value_checks(merge_approval: bool) -> String {
@@ -174,6 +204,9 @@ pub const EDITORIAL_REVIEW_UNREQUESTED_SCOPE_APPROVE_CLAUSE: &str = ", and confi
 /// Verdict clause documenting `--verdict merge-signoff` while `project_plan_merge_approval` is on.
 pub const EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE: &str = r#".
 - `--verdict merge-signoff [--size-signoff [--size-reason "<why footprint exceeds one capability>"]] [--scope-decision "<verbatim Decision S1: ...>" ...] --summary-file scratch/outcome.json` (or `--scope-decisions-file scratch/scope-decisions.txt`, one verbatim decision per line) when every editorial check passes with zero defects and only plan-size and/or verbatim `## Scope vs. the ask` decisions need owner signoff through the normal Merge action in Review"#;
+
+/// Extends the merge-signoff verdict clause while `project_plan_human_steps` is on.
+pub const EDITORIAL_REVIEW_HUMAN_STEP_SIGNOFF_CLAUSE: &str = ". In-scope `human_step` entries need that signoff too: use `--verdict merge-signoff` for a passing plan that has one, even when there is no plan-size or scope decision";
 
 const EDITORIAL_REVIEW_VERDICTS_BEFORE_APPROVE: &str = r#"Review only: NEVER rewrite the plan, modify the design task, or create work items yourself. Task materialisation stays deterministic from the stored, approved plan.
 

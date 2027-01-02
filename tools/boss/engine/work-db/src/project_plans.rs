@@ -51,6 +51,18 @@ pub(crate) use self::owner_decision::{
 };
 
 pub(crate) const PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_METADATA_KEY: &str = "project_plan_unrequested_scope_review";
+pub(crate) const PROJECT_PLAN_HUMAN_STEPS_METADATA_KEY: &str = "project_plan_human_steps";
+
+pub(crate) fn project_plan_human_steps_enabled(conn: &Connection) -> Result<bool> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [PROJECT_PLAN_HUMAN_STEPS_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
+}
 
 pub use boss_plan_review::guidance::*;
 
@@ -797,9 +809,9 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
         } else if stopped_at_round_limit(&stored.review) {
             RoundLimit::from_stored(&design.name, &stored, design_is_closed).card()
         } else if design_is_closed {
-            build_merged_design_plan_question(&design.name).into()
+            build_merged_design_plan_question(&design.name, Some(&stored.plan))
         } else {
-            build_recovered_escalation_question(&design.name).into()
+            build_recovered_escalation_question(&design.name, Some(&stored.plan))
         };
         let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
             continue;
@@ -867,7 +879,7 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     } else if stopped_at_round_limit(&stored.review) {
         RoundLimit::from_stored(&task.name, &stored, true).card()
     } else {
-        build_merged_design_plan_question(&task.name).into()
+        build_merged_design_plan_question(&task.name, Some(&stored.plan))
     };
     let question_id = raise_plan_owner_card_in_tx(tx, pending, design_task_id, &card, now)?;
     if stored.review.status == ProjectPlanReviewStatus::Escalated {
@@ -1432,6 +1444,18 @@ impl WorkDb {
         Ok(!matches!(raw.as_deref(), Some("false" | "0" | "off")))
     }
 
+    /// Mirror the `project_plan_human_steps` kill switch into metadata.
+    pub fn set_project_plan_human_steps(&self, enabled: bool) -> Result<()> {
+        self.set_metadata(PROJECT_PLAN_HUMAN_STEPS_METADATA_KEY, &enabled.to_string())
+    }
+
+    /// Read the mirrored `project_plan_human_steps` kill switch (defaults to
+    /// `true` when absent).
+    pub fn project_plan_human_steps_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        project_plan_human_steps_enabled(&conn)
+    }
+
     /// Existing non-deleted tasks in `project_id` with their transitive
     /// `blocks` prerequisites within the project, used when validating and
     /// materialising a stored project plan at merge or operator plan time.
@@ -1525,7 +1549,15 @@ pub(super) fn apply_project_plan(
             payload.design_task_id, context.design_task_id
         )));
     }
-    let violations = boss_engine_proposal_validation::validate_project_plan(&payload.plan, &context);
+    let violations = boss_engine_proposal_validation::validate_project_plan_with_options(
+        &payload.plan,
+        &context,
+        boss_engine_proposal_validation::DEFAULT_MAX_TASKS,
+        boss_engine_proposal_validation::ProjectPlanValidationOptions {
+            human_steps_enabled: project_plan_human_steps_enabled(tx)?,
+            ..Default::default()
+        },
+    );
     if !violations.is_empty() {
         let reason = violations
             .iter()
@@ -2087,7 +2119,10 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                 GatekeeperResolution::ProjectPlanConvergenceEscalation { findings, .. } => findings.as_slice(),
                 _ => &[],
             };
-            Ok::<_, anyhow::Error>(boss_plan_review::convergence_card(assessment, findings, closed))
+            let human_steps = load_project_plan_in_tx(tx, &event.work_item_id)?
+                .map(|stored| merge_signoff::in_scope_human_steps(&stored.plan))
+                .unwrap_or_default();
+            Ok::<_, anyhow::Error>(convergence::owner_card(assessment, findings, closed, &human_steps))
         })
         .transpose()?;
     let (verdict, findings, question, merge_signoff_input) = match resolution {
@@ -2102,12 +2137,17 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     "Use ProjectPlanMergeSignoff (--verdict merge-signoff with --size-signoff and/or --scope-decision) without findings or an owner question.",
                 ));
             }
-            (*verdict, findings.as_slice(), question.as_deref(), None)
+            (
+                *verdict,
+                findings.as_slice(),
+                question.as_deref().cloned().map(PlanOwnerCard::from),
+                None,
+            )
         }
         GatekeeperResolution::ProjectPlanConvergenceEscalation { findings, .. } => (
             ProjectPlanReviewVerdict::Escalate,
             findings.as_slice(),
-            convergence_question.as_ref(),
+            convergence_question.clone(),
             None,
         ),
         GatekeeperResolution::ProjectPlanMergeSignoff {
@@ -2174,15 +2214,15 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             }
         }
         ProjectPlanReviewVerdict::Escalate => {
-            let Some(q) = question else {
+            let Some(q) = &question else {
                 return Err(refuse(
                     GatekeeperRefusal::InvalidResolution,
                     "An escalate verdict requires --question and --explanation-file.",
                 ));
             };
-            boss_protocol::validate_gatekeeper_card(q)
+            q.validate()
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;
-            if assessment.is_none() && !matches!(q.answer_type, OperatorAnswerType::YesNo) {
+            if assessment.is_none() && !matches!(q.question.answer_type, OperatorAnswerType::YesNo) {
                 return Err(refuse(
                     GatekeeperRefusal::InvalidResolution,
                     "Project plan escalation requires a yes/no owner decision.",
@@ -2203,6 +2243,20 @@ pub(crate) fn resolve_project_plan_review_in_tx(
         return Err(refuse(
             GatekeeperRefusal::InvalidResolution,
             "This event is no longer bound to the pending project plan review.",
+        ));
+    }
+    if verdict == ProjectPlanReviewVerdict::Approve
+        && project_plan_human_steps_enabled(tx)?
+        && !merge_signoff::in_scope_human_steps(&stored.plan).is_empty()
+    {
+        let next = if project_plan_merge_approval_enabled(tx)? {
+            "use --verdict merge-signoff so the owner sees the owner-assigned human tasks before Merge"
+        } else {
+            "use --verdict escalate so the owner can approve the owner-assigned human tasks explicitly"
+        };
+        return Err(refuse(
+            GatekeeperRefusal::InvalidResolution,
+            format!("A plan with in-scope human steps cannot use --verdict approve; {next}."),
         ));
     }
 
@@ -2350,7 +2404,7 @@ pub(crate) fn resolve_project_plan_review_in_tx(
             )
         } else {
             let card: PlanOwnerCard = match question {
-                Some(q) => q.clone().into(),
+                Some(card) => card,
                 None if closed_design_signoff => DisclosuresCard::from_stored(
                     &design_name,
                     &stored,
@@ -2365,10 +2419,11 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     .findings(&findings)
                     .summary(summary)
                     .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
+                    .human_step_titles(cards::human_step_titles(&stored.plan))
                     .design_is_closed(design_is_closed)
                     .build()
                     .card(),
-                None => build_merged_design_plan_question(&design_name).into(),
+                None => build_merged_design_plan_question(&design_name, Some(&stored.plan)),
             };
             card.validate()
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;

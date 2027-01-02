@@ -26,6 +26,7 @@ fn entry(id: &str, title: &str) -> ProjectPlanEntry {
         description: format!("Implement {title}."),
         ordinal: None,
         deferred: false,
+        human_step: None,
     }
 }
 
@@ -1281,6 +1282,114 @@ fn every_projected_field_of_an_entry_is_applied() {
     let cli = task(&db, &cli.id);
     assert_eq!(cli.kind, TaskKind::Investigation);
     assert!(cli.deferred);
+}
+
+fn apple_setup_step() -> boss_protocol::ProjectPlanHumanStep {
+    boss_protocol::ProjectPlanHumanStep {
+        action: "Create the App Store Connect app record.".to_owned(),
+        why_required: "Uploads cannot run without the app record.".to_owned(),
+        why_human: "Requires App Store Connect sign-in.".to_owned(),
+        done_when: "The app record exists and agreements are accepted.".to_owned(),
+    }
+}
+
+#[test]
+fn correction_that_adds_a_human_step_creates_a_human_driven_task() {
+    let (_dir, db, design, _, project) = seeded();
+    let mut plan = original_plan();
+    let mut setup = entry("apple-setup", "Create the App Store Connect app record");
+    setup.human_step = Some(apple_setup_step());
+    plan.entries.push(setup);
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let created = task_named(&db, &project, "Create the App Store Connect app record");
+    assert!(created.human_driven);
+    assert!(!created.autostart);
+    assert!(
+        created
+            .description
+            .contains("Action: Create the App Store Connect app record.")
+    );
+    assert_eq!(status_of(&db, &project, "Keep storage"), TaskStatus::Todo);
+}
+
+#[test]
+fn correction_that_converts_a_code_entry_into_a_human_step_marks_the_task_human_driven() {
+    let (_dir, db, design, _, project) = seeded();
+    let cli = task_named(&db, &project, "Keep CLI");
+    assert!(!cli.human_driven);
+    let mut plan = original_plan();
+    plan.entries[1].human_step = Some(apple_setup_step());
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let cli = task(&db, &cli.id);
+    assert!(cli.human_driven);
+    assert!(!cli.autostart);
+    assert!(
+        cli.description
+            .contains("Action: Create the App Store Connect app record.")
+    );
+    assert_eq!(cli.status, TaskStatus::Todo);
+}
+
+#[test]
+fn protected_code_to_human_step_conversion_is_raised_instead_of_silently_kept() {
+    let (_dir, db, design, _, project) = seeded();
+    let cli = task_named(&db, &project, "Keep CLI");
+    run_task(&db, &cli.id, ExecutionStatus::Running);
+    let mut plan = original_plan();
+    plan.entries[1].human_step = Some(apple_setup_step());
+    correct(&db, &design, &plan, CORRECTION_PR);
+
+    let cli = task(&db, &cli.id);
+    assert!(!cli.human_driven, "running work is left as the owner left it");
+    let explanation = open_question(&db, &design).question.explanation;
+    assert!(
+        explanation.contains("human-driven task; no worker is started"),
+        "{explanation}"
+    );
+}
+
+#[test]
+fn human_steps_flag_off_does_not_file_worker_tasks_or_archive_existing_ones() {
+    let (_dir, db, design, _, project) = seeded();
+    let storage = task_named(&db, &project, "Keep storage");
+    let cli = task_named(&db, &project, "Keep CLI");
+    let mut plan = original_plan();
+    plan.entries[1].human_step = Some(apple_setup_step());
+    let mut setup = entry("apple-setup", "Create the App Store Connect app record");
+    setup.human_step = Some(apple_setup_step());
+    plan.entries.push(setup);
+
+    let (followup, follow_exec) = open_followup(&db, &design, "Human steps then off", CORRECTION_PR);
+    submit_correction(
+        &db,
+        &design,
+        &follow_exec,
+        &plan,
+        vec![],
+        CORRECTION_PR,
+        "human-then-off",
+    );
+    db.set_project_plan_human_steps(false).unwrap();
+    merge_correction(&db, &followup, CORRECTION_PR);
+
+    assert_eq!(task(&db, &storage.id).status, TaskStatus::Todo);
+    let cli = task(&db, &cli.id);
+    assert_eq!(cli.status, TaskStatus::Todo);
+    assert!(!cli.human_driven);
+    let created: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE project_id = ?1 AND name = 'Create the App Store Connect app record'
+               AND deleted_at IS NULL AND status != 'archived'",
+            [&project],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created, 0);
 }
 
 #[test]
