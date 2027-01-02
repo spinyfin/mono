@@ -18,6 +18,7 @@ use boss_work_db::{MAIN_COORDINATOR_INSTANCE_ID, WorkItemDocumentSource};
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
 
 mod attachments;
+mod runbooks;
 mod screenshots;
 
 #[derive(Clone)]
@@ -683,6 +684,7 @@ pub(in crate::app) async fn start(
         changes_tx: board_changes_tx.clone(),
         watch_tx: board_watch_tx,
     });
+    let runbook_runtime = Arc::new(runbooks::AppRunbookRuntime::new(state.clone()));
     let operator_runtime = Arc::new(super::super::operator_runtime::AppOperatorRuntime { state: state.clone() });
     let operator_services: Arc<dyn boss_client_grpc::ExtraServices> =
         Arc::new(boss_client_operator::OperatorServices::new(operator_runtime.clone()));
@@ -699,6 +701,7 @@ pub(in crate::app) async fn start(
                 state: state.clone(),
             }))
             .board(board_runtime)
+            .runbook(runbook_runtime)
             .local_admission(operator_runtime)
             .extra_services(vec![operator_services])
             .build(),

@@ -81,6 +81,24 @@ fn every_rpc_is_grpc_web_compatible() {
 }
 
 #[test]
+fn run_check_request_carries_no_terminal_text_or_exit_code() {
+    for file in descriptors().file {
+        for message in &file.message_type {
+            if message.name() != "RunCheckRequest" {
+                continue;
+            }
+            let names: Vec<&str> = message.field.iter().map(|f| f.name()).collect();
+            for forbidden in ["exit_code", "terminal", "command", "output", "stdout", "stderr"] {
+                assert!(
+                    !names.iter().any(|name| name.contains(forbidden)),
+                    "RunCheckRequest must not carry {forbidden}: {names:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn handshake_low_tags_are_frozen_or_reserved() {
     for file in descriptors().file {
         for message in &file.message_type {

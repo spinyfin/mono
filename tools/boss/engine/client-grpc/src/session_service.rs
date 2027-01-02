@@ -10,10 +10,12 @@ use boss_feature_flags::{
 };
 use boss_protocol_client::negotiate::{
     ANSWER_OWNER_QUESTIONS_CAPABILITY, CHAT_CLEAR_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, OWNER_QUESTIONS_CAPABILITY,
-    REVIEW_GUIDE_CAPABILITY, WORK_ITEM_DOCUMENT_CAPABILITY, WORK_ITEM_SCREENSHOTS_CAPABILITY,
+    REVIEW_GUIDE_CAPABILITY, RUNBOOK_STEP_AGENT_CAPABILITY, RUNBOOKS_CAPABILITY, WORK_ITEM_DOCUMENT_CAPABILITY,
+    WORK_ITEM_SCREENSHOTS_CAPABILITY,
 };
 use boss_protocol_client::{Validate, negotiate, v1::*};
 use boss_work_db::RevokePairedClientOutcome;
+use boss_work_db::flags::RUNBOOK_SURFACE;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
 use tonic::{Request, Response, Status};
@@ -67,6 +69,7 @@ pub(crate) struct Sessions {
     pub shutdown: watch::Receiver<bool>,
     pub(crate) endpoint: watch::Receiver<Option<RemoteEndpoint>>,
     pub(crate) coordinator: Option<std::sync::Arc<dyn CoordinatorRuntime>>,
+    pub(crate) step_actions: std::sync::Arc<dyn crate::runbook_service::StepActionExecutor>,
 }
 
 struct WatcherGuard(watch::Sender<usize>);
@@ -84,7 +87,10 @@ impl Drop for WatcherGuard {
     }
 }
 
-pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::FeatureFlagsStore) -> Vec<String> {
+pub(crate) fn advertised_server_capabilities(
+    flags: &boss_feature_flags::FeatureFlagsStore,
+    step_agent_available: bool,
+) -> Vec<String> {
     let mut capabilities = Vec::new();
     if flags.is_enabled(CLIENT_REVIEW_GUIDE_FLAG) {
         capabilities.push(REVIEW_GUIDE_CAPABILITY.to_owned());
@@ -106,6 +112,12 @@ pub(crate) fn advertised_server_capabilities(flags: &boss_feature_flags::Feature
     }
     if flags.is_enabled(CLIENT_WORK_ITEM_DOCUMENT_FLAG) {
         capabilities.push(WORK_ITEM_DOCUMENT_CAPABILITY.to_owned());
+    }
+    if flags.is_enabled(&RUNBOOK_SURFACE) {
+        capabilities.push(RUNBOOKS_CAPABILITY.to_owned());
+        if step_agent_available {
+            capabilities.push(RUNBOOK_STEP_AGENT_CAPABILITY.to_owned());
+        }
     }
     capabilities
 }
@@ -196,7 +208,7 @@ impl session_service_server::SessionService for Sessions {
 
     async fn handshake(&self, mut request: Request<HandshakeRequest>) -> Result<Response<HandshakeResponse>, Status> {
         let caller = self.auth.authorize(&mut request, false, true).map_err(|error| *error)?;
-        let capabilities = advertised_server_capabilities(&self.auth.flags);
+        let capabilities = advertised_server_capabilities(&self.auth.flags, self.step_actions.is_available());
         let result = negotiate::handshake(request.get_ref(), &self.status.borrow().engine_version, &capabilities)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let version = match &result.outcome {

@@ -237,3 +237,61 @@ fn set_description_checklist_item_requires_work_item_id_and_positive_line() {
     zero_line.line = 0;
     assert_eq!(zero_line.validate(), Err(ValidationError::Invalid("line")));
 }
+
+#[test]
+fn runbook_requests_validate_ids_reasons_and_signing_facts() {
+    let mut watch = v1::WatchRunbookRequest {
+        work_item_id: "task_1".into(),
+        resume_cursor: Some(v1::Cursor {
+            epoch_id: "ep-1".into(),
+            seq: 2,
+        }),
+    };
+    watch.validate().unwrap();
+    watch.resume_cursor.as_mut().unwrap().epoch_id.clear();
+    assert_eq!(watch.validate(), Err(ValidationError::Missing("epoch_id")));
+
+    let mut check = v1::RunCheckRequest {
+        work_item_id: "task_1".into(),
+        step_id: String::new(),
+        reason: v1::RunbookCheckReason::TerminalCommandFinished as i32,
+    };
+    check.validate().unwrap();
+    check.step_id = "s5".into();
+    check.validate().unwrap();
+    check.reason = v1::RunbookCheckReason::Unspecified as i32;
+    assert_eq!(check.validate(), Err(ValidationError::Missing("reason")));
+    check.reason = 99;
+    assert_eq!(check.validate(), Err(ValidationError::Unsupported("reason")));
+
+    let mut signing = v1::RecordLocalSigningCheckRequest {
+        work_item_id: "task_1".into(),
+        step_id: "signing-files".into(),
+        facts: Some(v1::LocalSigningFacts {
+            cert_subject_cn: "Apple Distribution: Spinyfin".into(),
+            cert_team_id: "6ZYE3S7J62".into(),
+            cert_sha1_hex: "deadbeef".into(),
+            cert_not_after_ms: 1_900_000_000_000,
+            profile_name: "Boss iOS App Store".into(),
+            profile_uuid: "uuid-1".into(),
+            profile_team_id: "6ZYE3S7J62".into(),
+            profile_app_id: "6ZYE3S7J62.dev.spinyfin.bossios".into(),
+            profile_get_task_allow: false,
+            profile_device_count: 0,
+            profile_cert_sha1s: vec!["deadbeef".into()],
+            profile_expires_at_ms: 1_900_000_000_000,
+        }),
+    };
+    signing.validate().unwrap();
+    signing.facts.as_mut().unwrap().cert_sha1_hex.clear();
+    assert_eq!(signing.validate(), Err(ValidationError::Missing("facts.cert_sha1_hex")));
+    signing.facts = None;
+    assert_eq!(signing.validate(), Err(ValidationError::Missing("facts")));
+
+    let approve = v1::ApproveStepActionRequest {
+        work_item_id: "task_1".into(),
+        step_id: "enable-and-build".into(),
+        proposal_sha256: String::new(),
+    };
+    assert_eq!(approve.validate(), Err(ValidationError::Missing("proposal_sha256")));
+}

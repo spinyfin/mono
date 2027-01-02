@@ -8,7 +8,7 @@ use boss_feature_flags::{
 };
 use boss_protocol_client::negotiate::{
     ANSWER_OWNER_QUESTIONS_CAPABILITY, MERGE_WHEN_READY_CAPABILITY, OWNER_QUESTIONS_CAPABILITY,
-    REVIEW_GUIDE_CAPABILITY, WORK_ITEM_DOCUMENT_CAPABILITY,
+    REVIEW_GUIDE_CAPABILITY, RUNBOOK_STEP_AGENT_CAPABILITY, RUNBOOKS_CAPABILITY, WORK_ITEM_DOCUMENT_CAPABILITY,
 };
 use boss_protocol_client::v1::{session_service_client::SessionServiceClient, *};
 use hyper_util::rt::TokioIo;
@@ -36,7 +36,16 @@ impl Fixture {
     async fn start(class: LocalPeerClass) -> Self {
         let (directory, db) = boss_work_db::test_support::open_db();
         let store = ClientAuthStore::open(db).unwrap();
-        let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+        let mut flag_specs = boss_feature_flags::REGISTRY.clone();
+        for entry in boss_work_db::flags::FLAG_DECLARATION.entries {
+            flag_specs.push(entry.spec.clone());
+            flag_specs.extend(entry.companion.clone());
+        }
+        let flags = Arc::new(FeatureFlagsStore::with_registries(
+            directory.path().join("flags.toml"),
+            flag_specs,
+            boss_feature_flags::EXPERIMENT_REGISTRY.clone(),
+        ));
         let (status, receiver) = watch::channel(EngineStatus {
             health: EngineHealth::Healthy as i32,
             engine_version: "test-engine".into(),
@@ -194,11 +203,27 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
         "default-on work-item-document capability must be advertised, got {:?}",
         accepted.server_capabilities
     );
+    assert!(
+        accepted.server_capabilities.contains(&RUNBOOKS_CAPABILITY.to_owned()),
+        "default-on runbooks/1 capability must be advertised, got {:?}",
+        accepted.server_capabilities
+    );
+    assert!(
+        !accepted
+            .server_capabilities
+            .contains(&RUNBOOK_STEP_AGENT_CAPABILITY.to_owned()),
+        "unconfigured step-action executor must omit runbook-step-agent/1, got {:?}",
+        accepted.server_capabilities
+    );
     fixture.flags.set(CLIENT_REVIEW_GUIDE_FLAG, false).unwrap();
     fixture.flags.set(CLIENT_MERGE_WHEN_READY_FLAG, false).unwrap();
     fixture.flags.set(CLIENT_OWNER_QUESTIONS_FLAG, false).unwrap();
     fixture.flags.set(CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, false).unwrap();
     fixture.flags.set(CLIENT_WORK_ITEM_DOCUMENT_FLAG, false).unwrap();
+    fixture
+        .flags
+        .set(boss_work_db::flags::RUNBOOK_SURFACE.name, false)
+        .unwrap();
     let disabled = fixture
         .remote
         .handshake(request(handshake(), Some(&paired.bearer_token)))
@@ -241,6 +266,13 @@ async fn tls_pairing_authentication_status_updates_and_revocation() {
             .server_capabilities
             .contains(&WORK_ITEM_DOCUMENT_CAPABILITY.to_owned()),
         "kill switch must omit work-item-document/1, got {:?}",
+        disabled_accepted.server_capabilities
+    );
+    assert!(
+        !disabled_accepted
+            .server_capabilities
+            .contains(&RUNBOOKS_CAPABILITY.to_owned()),
+        "kill switch must omit runbooks/1, got {:?}",
         disabled_accepted.server_capabilities
     );
 

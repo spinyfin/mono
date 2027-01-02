@@ -12,6 +12,7 @@ proto_library(
         "proto/boss/client/v1/board.proto",
         "proto/boss/client/v1/common.proto",
         "proto/boss/client/v1/coordinator.proto",
+        "proto/boss/client/v1/runbook.proto",
         "proto/boss/client/v1/session.proto",
     ],
     strip_import_prefix = "proto",

@@ -498,6 +498,7 @@ fn card(root_id: &str, section: NavigatorSection, sort_key: &str, title: &str) -
         owner_questions: vec![],
         human_driven: false,
         human_task_sort_key: None,
+        runbook: None,
     }
 }
 
@@ -1121,6 +1122,7 @@ async fn get_work_item_and_remote_auth_enforcement() {
         owner_questions: vec![],
         document: None,
         review_guide_absence_reason: None,
+        runbook: None,
     });
 
     let item = fixture
@@ -1736,6 +1738,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         owner_questions: vec![],
         human_driven: false,
         human_task_sort_key: None,
+        runbook: None,
     };
     fixture.runtime.set_board("prod-1", 1, vec![card_with_merge.clone()]);
     fixture.runtime.set_item(WorkItem {
@@ -1752,6 +1755,7 @@ async fn merge_when_ready_validates_authorizes_and_honors_kill_switch() {
         owner_questions: vec![],
         document: None,
         review_guide_absence_reason: None,
+        runbook: None,
     });
 
     // Unauthenticated remote device is rejected.
@@ -2387,6 +2391,7 @@ async fn needs_attention_section_respects_old_client_filter_and_kill_switch() {
         owner_questions: vec![full.clone()],
         document: None,
         review_guide_absence_reason: None,
+        runbook: None,
     });
 
     // Old phone sending empty sections only receives Ready and Working.

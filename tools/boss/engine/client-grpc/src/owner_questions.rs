@@ -969,6 +969,7 @@ mod tests {
             owner_questions: vec![summary.clone()],
             human_driven: false,
             human_task_sort_key: None,
+            runbook: None,
         };
         let mut r_card = q_card.clone();
         r_card.root_id = "r".into();

@@ -12,6 +12,7 @@ pub mod owner_questions;
 pub mod pagination;
 mod pairing_invite;
 pub mod review_guide;
+pub mod runbook_service;
 pub mod session_service;
 mod stream_gate;
 pub mod tailscale;
@@ -27,10 +28,12 @@ use boss_client_auth::{
 use boss_feature_flags::{CLIENT_API_LIMITS_FLAG, CLIENT_NETWORK_API_FLAG, FeatureFlagsStore};
 use boss_protocol_client::v1::board_service_server::BoardServiceServer;
 use boss_protocol_client::v1::coordinator_service_server::CoordinatorServiceServer;
+use boss_protocol_client::v1::runbook_service_server::RunbookServiceServer;
 use boss_protocol_client::v1::session_service_server::SessionServiceServer;
 use coordinator_service::Coordinators;
 use futures::{StreamExt, stream};
 use pairing_invite::RemoteEndpoint;
+use runbook_service::Runbooks;
 use session_service::Sessions;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -52,11 +55,15 @@ pub use boss_protocol_client::v1::{
     AnswerOwnerQuestionRequest as ClientAnswerOwnerQuestionRequest,
     AnswerOwnerQuestionResponse as ClientAnswerOwnerQuestionResponse, EngineHealth, EngineStatus,
     GetReviewGuideResponse as ClientReviewGuide, ListAttachmentsResponse as ClientAttachments,
-    MergeOutcome as ClientMergeOutcome, MergeRefusalReason as ClientMergeRefusalReason,
-    MergeWhenReadyRequest as ClientMergeWhenReadyRequest, MergeWhenReadyResponse as ClientMergeWhenReadyResponse,
-    OwnerQuestion as ClientOwnerQuestion, OwnerQuestionAnswer as ClientOwnerQuestionAnswer,
-    OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
+    MarkUnverifiableStepDoneRequest as ClientMarkUnverifiableStepDoneRequest,
+    MarkUnverifiableStepDoneResponse as ClientMarkUnverifiableStepDoneResponse, MergeOutcome as ClientMergeOutcome,
+    MergeRefusalReason as ClientMergeRefusalReason, MergeWhenReadyRequest as ClientMergeWhenReadyRequest,
+    MergeWhenReadyResponse as ClientMergeWhenReadyResponse, OwnerQuestion as ClientOwnerQuestion,
+    OwnerQuestionAnswer as ClientOwnerQuestionAnswer, OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
     OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary,
+    RecordLocalSigningCheckResponse as ClientRecordLocalSigningCheckResponse, RunCheckRequest as ClientRunCheckRequest,
+    RunCheckResponse as ClientRunCheckResponse, RunbookSnapshot as ClientRunbookSnapshot,
+    RunbookStepState as ClientRunbookStepState,
     SetDescriptionChecklistItemRequest as ClientSetDescriptionChecklistItemRequest, WorkItem as ClientWorkItem,
     owner_question_answer as client_owner_question_answer,
 };
@@ -66,6 +73,11 @@ pub use method_policy::{
     MethodPolicyTable, core_policies, disabled_by_flag_status,
 };
 pub use pagination::paginate_by_bytes;
+pub use runbook_service::{
+    RunbookCaller, RunbookChange, RunbookHub, RunbookRuntime, RunbookSnapshotState, StepActionExecutor,
+    UnconfiguredStepActionExecutor, build_runbook_snapshot, build_runbook_snapshot_from_markdown,
+    is_start_step_agent_state_legal, proto_step_state, summarize_steps, summary_from_projection,
+};
 pub use tonic::Status;
 
 /// Keeps startup arguments independent of the app crate's private state.
@@ -115,6 +127,8 @@ pub struct ClientServerStart {
     status: watch::Receiver<EngineStatus>,
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
     board: Option<Arc<dyn BoardRuntime>>,
+    runbook: Option<Arc<dyn RunbookRuntime>>,
+    step_action_executor: Option<Arc<dyn StepActionExecutor>>,
     navigator_ring_capacity: Option<usize>,
     local_admission: Option<Arc<dyn LocalOperationAdmission>>,
     #[builder(default)]
@@ -160,6 +174,8 @@ impl ClientServer {
             status,
             coordinator,
             board,
+            runbook,
+            step_action_executor,
             navigator_ring_capacity,
             local_admission,
             extra_services,
@@ -212,6 +228,12 @@ impl ClientServer {
         let board_listener = board_hub
             .as_ref()
             .map(|hub| hub.spawn_change_listener(shutdown_rx.clone()));
+        let runbook_hub = runbook.map(RunbookHub::new);
+        let runbook_listener = runbook_hub
+            .as_ref()
+            .map(|hub| hub.spawn_change_listener(shutdown_rx.clone()));
+        let step_actions: Arc<dyn StepActionExecutor> =
+            step_action_executor.unwrap_or_else(|| Arc::new(UnconfiguredStepActionExecutor));
         if let Some(runtime) = coordinator.clone() {
             let mut revocations = auth.subscribe_revocations();
             let auth = auth.clone();
@@ -252,6 +274,8 @@ impl ClientServer {
             .endpoint_rx(endpoint_rx)
             .maybe_coordinator(coordinator)
             .maybe_board_hub(board_hub)
+            .maybe_runbook_hub(runbook_hub)
+            .step_actions(step_actions)
             .build();
         let mut limits_changes = flags.subscribe(CLIENT_API_LIMITS_FLAG);
         // One accept task owns the listener for the process lifetime. Each
@@ -361,6 +385,9 @@ impl ClientServer {
             if let Some(listener) = board_listener {
                 let _ = listener.await;
             }
+            if let Some(listener) = runbook_listener {
+                let _ = listener.await;
+            }
             if let Err(error) = tokio::fs::remove_file(cleanup).await {
                 tracing::warn!(%error, "remove client gRPC socket");
             }
@@ -406,6 +433,8 @@ struct GenerationConfig {
     endpoint_rx: watch::Receiver<Option<RemoteEndpoint>>,
     coordinator: Option<Arc<dyn CoordinatorRuntime>>,
     board_hub: Option<Arc<NavigatorHub>>,
+    runbook_hub: Option<Arc<RunbookHub>>,
+    step_actions: Arc<dyn StepActionExecutor>,
 }
 
 fn spawn_server_generation(
@@ -421,6 +450,8 @@ fn spawn_server_generation(
         endpoint_rx,
         coordinator,
         board_hub,
+        runbook_hub,
+        step_actions,
     } = config;
     let (gen_shutdown_tx, gen_shutdown_rx) = watch::channel(false);
     let (force_close_tx, _) = watch::channel(false);
@@ -436,6 +467,7 @@ fn spawn_server_generation(
         .shutdown(gen_shutdown_rx.clone())
         .endpoint(endpoint_rx)
         .maybe_coordinator(coordinator.clone())
+        .step_actions(step_actions.clone())
         .build();
     let coordinators = Coordinators {
         auth: auth_interceptor.clone(),
@@ -443,13 +475,20 @@ fn spawn_server_generation(
         shutdown: gen_shutdown_rx.clone(),
     };
     let boards = Boards {
-        auth: auth_interceptor,
+        auth: auth_interceptor.clone(),
         hub: board_hub,
+        shutdown: gen_shutdown_rx.clone(),
+    };
+    let runbooks = Runbooks {
+        auth: auth_interceptor,
+        hub: runbook_hub,
+        step_actions,
         shutdown: gen_shutdown_rx,
     };
     let mut session_service = SessionServiceServer::new(sessions);
     let mut coordinator_service = CoordinatorServiceServer::new(coordinators);
     let mut board_service = BoardServiceServer::new(boards);
+    let mut runbook_service = RunbookServiceServer::new(runbooks);
     let max_frame_bytes = active_limits.map(|limits| limits.max_frame_bytes);
     let mut server = Server::builder();
     if let Some(limits) = active_limits {
@@ -462,6 +501,9 @@ fn spawn_server_generation(
         board_service = board_service
             .max_decoding_message_size(limits.max_frame_bytes)
             .max_encoding_message_size(limits.max_frame_bytes);
+        runbook_service = runbook_service
+            .max_decoding_message_size(limits.max_frame_bytes)
+            .max_encoding_message_size(limits.max_frame_bytes);
         server = server
             .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
             .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout));
@@ -472,7 +514,8 @@ fn spawn_server_generation(
     routes
         .add_service(session_service)
         .add_service(coordinator_service)
-        .add_service(board_service);
+        .add_service(board_service)
+        .add_service(runbook_service);
     for group in extra_services.iter() {
         group.register(&mut routes, max_frame_bytes);
     }
