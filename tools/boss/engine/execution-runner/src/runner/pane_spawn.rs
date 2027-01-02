@@ -1155,16 +1155,15 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // Automation outcomes and completion declarations retain their migration gates.
-        let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
+        // Automation outcomes retain their migration gate.
+        let automation_outcome_proposals_seam_enabled =
+            self.feature_flags.is_enabled("automation_outcome_proposals_seam");
         let terminal_policy = self.feature_flags.worker_terminal_policy();
         let worker_terminal_protocol = if terminal_policy.normal_instructions {
             crate::worker_setup::WorkerTerminalProtocol::Normal
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         };
-        let run_done_proposals_seam_enabled = terminal_policy.run_done;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch
@@ -1190,7 +1189,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .editorial_enabled(editorial_enabled)
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())
@@ -1730,7 +1728,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .driver(driver.clone())
                     .tmux_host(tmux_host.clone())
                     .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                    .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .is_review_supervisor(is_review_supervisor)
                     .is_post_merge_reviewer(is_post_merge_reviewer)

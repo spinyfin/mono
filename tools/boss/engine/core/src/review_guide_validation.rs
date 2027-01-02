@@ -59,23 +59,11 @@ pub(crate) fn validate_at_workspace(
 /// the submission, storing nothing, if the attempt is not running or the
 /// comparison changed while validation ran.
 ///
-/// `pr_created_proposals_seam_enabled` is the caller's composed
-/// `worker_proposals && pr_created_proposals_seam` value; only
-/// `apply_pr_created` reads it. Production callers pass the live composed
-/// flag; tests that want the pre-migration apply behaviour pass `false`.
 pub fn submit_worker_proposal_with_flags(
     db: &WorkDb,
     input: SubmitWorkerProposalInput<'_>,
-    pr_created_proposals_seam_enabled: bool,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-    submit_worker_proposal_with_apply_flags(
-        db,
-        input,
-        ProposalApplyFlags {
-            pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-            ..ProposalApplyFlags::default()
-        },
-    )
+    submit_worker_proposal_with_apply_flags(db, input, ProposalApplyFlags::default())
 }
 
 /// Submit a worker proposal with full [`ProposalApplyFlags`] (including
@@ -294,7 +282,6 @@ mod tests {
                 payload_json: &serde_json::json!({ "body_markdown": body }).to_string(),
                 idempotency_key: "guide",
             },
-            false,
         )
     }
 
@@ -356,7 +343,6 @@ mod tests {
                 payload_json: r#"{"reason":"waiting on CI","duration_secs":60}"#,
                 idempotency_key: "wait",
             },
-            false,
         )
         .unwrap();
 

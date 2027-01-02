@@ -1779,8 +1779,7 @@ impl WorkerCompletionHandler {
         // find nothing (or, if reusing the same artifact path, fail to
         // parse it as `FollowupEntry` and log spurious noise).
         if !is_design_postmortem {
-            let followup_proposals_first = self.feature_flags.is_enabled("worker_proposals")
-                && self.feature_flags.is_enabled("followup_proposals_seam");
+            let followup_proposals_first = self.feature_flags.is_enabled("followup_proposals_seam");
             // Same generalisation as the postmortem branch above: collect a
             // remote worker's Followups artifact before reading it. Best
             // effort — followups are optional by design (module doc on
@@ -2198,16 +2197,16 @@ impl WorkerCompletionHandler {
                         proposal_id = %latest.id,
                         state = %latest.state,
                         reason = latest.decision_reason.as_deref().unwrap_or("no reason recorded"),
-                        "pr_created_proposals_seam: newest pr_created proposal was rejected at submission \
-                         and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest was rejected at submission and no Applied \
+                         row remains; no usable PR report",
                     );
                 } else {
                     tracing::warn!(
                         execution_id,
                         proposal_id = %latest.id,
                         state = %latest.state,
-                        "pr_created_proposals_seam: newest pr_created proposal is unexpectedly not \
-                         Applied/Rejected and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest is unexpectedly not Applied/Rejected and \
+                         no Applied row remains; no usable PR report",
                     );
                 }
             }
@@ -2221,8 +2220,8 @@ impl WorkerCompletionHandler {
                     execution_id,
                     proposal_id = %applied.id,
                     ?err,
-                    "pr_created_proposals_seam: Applied pr_created proposal payload_json did not \
-                     deserialize; no usable PR report",
+                    "pr_created proposal: Applied payload_json did not deserialize; no usable \
+                     PR report",
                 );
                 Ok((None, true))
             }
@@ -2712,7 +2711,6 @@ mod observation_seam_tests {
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         flags.set("worker_terminal_protocol", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

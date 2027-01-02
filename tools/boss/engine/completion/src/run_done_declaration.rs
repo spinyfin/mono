@@ -2109,8 +2109,7 @@ async fn run_declared_delivery_doc_link_detection(
         }
     }
 
-    let proposals_first =
-        feature_flags.is_enabled("worker_proposals") && feature_flags.is_enabled("followup_proposals_seam");
+    let proposals_first = feature_flags.is_enabled("followup_proposals_seam");
     if let Some((group, created)) = collaborators
         .attentions_detection
         .reconcile_task_followups(work_db, work_item_id, &execution.id, Some(structured_output_dir))

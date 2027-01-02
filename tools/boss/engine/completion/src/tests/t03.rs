@@ -153,8 +153,6 @@ async fn recheck_for_pr_late_counts_the_fallback_hit() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("pr_created_proposals_seam", true).unwrap();
 
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -1082,6 +1080,7 @@ async fn revision_on_stop_no_pr_head_before_snapshot_finalizes_via_satisfied_del
     } = TestHarness::new(db.clone(), detector);
     let handler = handler.with_merge_probe(probe);
 
+    declare_delivered(&db, &execution_id);
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome, StopOutcome::DeliverableSatisfied { ref pr_url } if pr_url == parent_pr_url),

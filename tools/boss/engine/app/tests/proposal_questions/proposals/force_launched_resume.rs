@@ -91,8 +91,6 @@ async fn force_launched_question_holding_predecessor_lease_with(
             .execution_runner(runner.clone())
             .build(),
     );
-    state.feature_flags.set("worker_proposals", true).unwrap();
-    state.feature_flags.set("run_done_proposals_seam", true).unwrap();
     pause_dispatch(&state);
     let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
     let task =

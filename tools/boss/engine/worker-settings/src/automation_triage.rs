@@ -643,8 +643,7 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 /// `boss propose automation-outcome`.
 ///
 /// `automation_outcome_proposals_seam_enabled` mirrors the
-/// `automation_outcome_proposals_seam` feature flag (composed with the
-/// `worker_proposals` master flag) — the same flag
+/// `automation_outcome_proposals_seam` feature flag — the same flag
 /// `completion::WorkerCompletionHandler::finalize_automation_triage`
 /// reads for the engine's read path,
 /// threaded here so the two halves of the migration move together: a

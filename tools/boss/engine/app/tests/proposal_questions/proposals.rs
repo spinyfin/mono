@@ -244,8 +244,6 @@ async fn parked_question_task_with_dispatch_bus() -> (Arc<ServerState>, tempfile
             .build(),
     )
     .unwrap();
-    state.feature_flags.set("worker_proposals", true).unwrap();
-    state.feature_flags.set("run_done_proposals_seam", true).unwrap();
     let (execution, task) = new_execution(&state, "Run-done target");
     state
         .work_db
@@ -572,7 +570,6 @@ async fn question_answer_is_recorded_when_dispatch_cannot_create_an_execution() 
 async fn question_edit_between_acceptance_and_finalize_is_not_overwritten() {
     let (state, _dir, execution_id, task_id) = live_chore_execution();
     state.feature_flags.set("worker_terminal_protocol", false).unwrap();
-    state.feature_flags.set("run_done_proposals_seam", false).unwrap();
     state
         .work_db
         .connect()

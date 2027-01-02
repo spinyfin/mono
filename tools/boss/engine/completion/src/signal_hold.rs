@@ -242,7 +242,7 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
     ) -> anyhow::Result<Option<boss_protocol::WorkerProposal>> {
-        if !Self::primary_delivery_kind(execution) || !self.feature_flags.worker_terminal_policy().pr_created {
+        if !Self::primary_delivery_kind(execution) {
             return Ok(None);
         }
         let latest_blocker = self.latest_blocker_epoch(execution)?;

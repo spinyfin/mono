@@ -67,7 +67,6 @@ pub(super) fn compose_prompt_with_rules(params: ExecutionPromptParams<'_>) -> St
         .execution_kind(params.execution.kind.as_str())
         .worker_kind(worker_kind_for_execution(&params.execution.kind))
         .worker_terminal_protocol(params.worker_terminal_protocol)
-        .run_done_proposals_seam_enabled(params.run_done_proposals_seam_enabled)
         .build();
     let rules = render_claude_md(&input, &ClaudeDriver.agent_rules_preamble(true), ".claude");
     let brief = compose_execution_prompt(params);
@@ -867,7 +866,7 @@ fn terminal_directive_gates_the_pr_on_real_results_without_reading_as_a_backgrou
 }
 
 #[test]
-fn bazel_gate_present_for_chore_on_bazel_workspace_seam_off() {
+fn bazel_gate_present_for_chore_on_bazel_workspace() {
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -918,7 +917,7 @@ fn worker_escalation_directive_teaches_boss_propose_verbs_with_proposal_guidance
 }
 
 #[test]
-fn worker_escalation_directive_teaches_proposals_when_seam_is_off() {
+fn worker_escalation_directive_teaches_proposals() {
     let ws = tempfile::TempDir::new().unwrap();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -1341,14 +1340,13 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_with_proposal_guidance(
             .workspace_path(ws.path())
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
         prompt.contains(
             "Do NOT idle waiting on a wedged build; end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming the failure."
         ),
-        "seam on: conflict-resolution gate's own sentence must direct a wedged build to a \
+        "terminal declaration: conflict-resolution gate's own sentence must direct a wedged build to a \
              blocked declaration (not merely any occurrence of that phrase elsewhere in the prompt):\n{prompt}",
     );
     assert!(
@@ -1366,7 +1364,7 @@ fn conflict_revision_gate_points_at_boss_propose_blocked_with_proposal_guidance(
 }
 
 #[test]
-fn conflict_revision_gate_points_at_propose_when_seam_is_off() {
+fn conflict_revision_gate_points_at_terminal_declaration() {
     let ws = bazel_workspace();
     let work_item = revision_task_with_created_via(None, "merge-conflict:crz_frag_01");
     let attempt = sample_conflict_attempt();
@@ -1385,10 +1383,9 @@ fn conflict_revision_gate_points_at_propose_when_seam_is_off() {
     for marker in ["[blocked]", "[effort-escalation]", "[deferred-scope]", "FOLLOWUPS:"] {
         assert!(!prompt.contains(marker), "must not teach {marker}: {prompt}");
     }
-    assert!(
-        prompt
-            .contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failure, then stop your turn.")
-    );
+    assert!(prompt.contains(
+        "end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"` naming the failure"
+    ));
 }
 
 #[test]
@@ -1405,7 +1402,7 @@ fn no_op_directive_points_at_boss_propose_blocked_with_proposal_guidance() {
     );
     assert!(
         prompt.contains("and no-changes-needed\" in the worker rules"),
-        "seam on: no-op directive's blocked-pointer must point at the blocked section:\n{prompt}",
+        "terminal declaration: no-op directive's blocked-pointer must point at the blocked section:\n{prompt}",
     );
     assert!(
         !prompt.contains("emit a `[blocked] reason=\"...\"` marker instead"),
@@ -1414,7 +1411,7 @@ fn no_op_directive_points_at_boss_propose_blocked_with_proposal_guidance() {
 }
 
 #[test]
-fn no_op_directive_points_at_propose_when_seam_is_off() {
+fn no_op_directive_points_at_propose() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -1767,9 +1764,6 @@ fn merge_queue_brief_names_failure_source_and_requires_rebased_bazel_evidence() 
         None,
         &attempt,
         Some(true),
-        CiPromptOptions {
-            run_done_seam_enabled: false,
-        },
     );
     assert!(legacy.contains("Merge-queue CI verification"));
     assert!(!legacy.contains("Respond with concise markdown"));
@@ -1923,11 +1917,11 @@ fn revision_directive_requires_findings_status_comment() {
         "the findings comment must be required in addition to, not instead of, the PR description reconciliation:\n{prompt}",
     );
     assert!(
-        prompt.contains("finish them before your final response"),
+        prompt.contains("finish any remaining post-push artifacts"),
         "prompt-owned post-push steps must precede the worker's completion boundary:\n{prompt}",
     );
     assert!(
-        prompt.contains("a push or staged PR URL alone does not mean the revision is done"),
+        prompt.contains("a push alone does not mean the revision is done"),
         "the revision directive must state the completion contract explicitly:\n{prompt}",
     );
 }
@@ -2114,7 +2108,7 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
 }
 
 #[test]
-fn escalation_protocol_directive_present_for_revision_implementation_seam_off() {
+fn escalation_protocol_directive_present_for_revision_implementation() {
     let work_item = revision_task_with_created_via(None, "operator");
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -2153,23 +2147,6 @@ fn guide_comment_revision_directive_injects_guide_instructions() {
         "guide-comment revision must teach the outcome command:\n{prompt}",
     );
 }
-
-#[test]
-fn revision_prerequisite_route_requires_run_done_seam() {
-    let work_item = revision_task_with_created_via(None, "operator");
-    let prompt = compose_prompt_with_rules(
-        ExecutionPromptParams::builder()
-            .review_signal_checks(|_| &[])
-            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-            .work_item(&work_item)
-            .workspace_path(std::path::Path::new("/tmp/workspace"))
-            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .build(),
-    );
-    assert!(!prompt.contains("--answer-type create-prerequisite-task"));
-    assert!(prompt.contains("report the dependency using the blocker channel"));
-}
-
 #[test]
 fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_followup() {
     let work_item = revision_task_with_created_via(None, "operator");
@@ -2179,7 +2156,6 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
             .execution(&revision_execution("https://github.com/org/repo/pull/77"))
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
-            .run_done_proposals_seam_enabled(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .build(),
     );
@@ -2204,44 +2180,33 @@ fn revision_directive_routes_blocking_pr_work_to_prerequisite_and_later_work_to_
     );
     assert!(
         prompt.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"`"),
-        "revision prompt, seam on: must steer a blocked guard/policy/decision to a specific \
+        "revision prompt: must steer a blocked guard/policy/decision to a specific \
              proposal rather than a prose-only exit:\n{prompt}",
     );
 }
 
 #[test]
-fn revision_directive_names_one_blocked_exit_per_run_done_seam() {
+fn revision_directive_names_one_terminal_blocked_exit() {
     let work_item = revision_task_with_created_via(None, "operator");
-    let blocked_line = |run_done: bool| {
-        let prompt = compose_prompt_with_rules(
-            ExecutionPromptParams::builder()
-                .review_signal_checks(|_| &[])
-                .execution(&revision_execution("https://github.com/org/repo/pull/77"))
-                .work_item(&work_item)
-                .workspace_path(std::path::Path::new("/tmp/workspace"))
-                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                .run_done_proposals_seam_enabled(run_done)
-                .build(),
-        );
-        prompt
-            .lines()
-            .find(|line| line.contains("If a guard, policy, or decision blocks progress"))
-            .unwrap_or_else(|| panic!("revision prompt lacks the blocked constraint:\n{prompt}"))
-            .to_owned()
-    };
-    let on = blocked_line(true);
-    assert!(
-        on.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked"),
-        "{on}"
+    let prompt = compose_prompt_with_rules(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&revision_execution("https://github.com/org/repo/pull/77"))
+            .work_item(&work_item)
+            .workspace_path(std::path::Path::new("/tmp/workspace"))
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
     );
-    assert!(on.contains("do not also file `propose blocked`"), "{on}");
-    let off = blocked_line(false);
+    let blocked = prompt
+        .lines()
+        .find(|line| line.contains("If a guard, policy, or decision blocks progress"))
+        .unwrap_or_else(|| panic!("revision prompt lacks the blocked constraint:\n{prompt}"));
     assert!(
-        off.contains("\"$BOSS_BIN\" propose blocked --reason \"<specific question>\""),
-        "{off}"
+        blocked.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked"),
+        "{blocked}"
     );
-    assert!(off.contains("does not end the run"), "{off}");
-    assert!(!off.contains("propose done"), "{off}");
+    assert!(blocked.contains("do not also file `propose blocked`"), "{blocked}");
+    assert!(!blocked.contains("does not end the run"), "{blocked}");
 }
 
 #[test]
@@ -2281,7 +2246,7 @@ fn escalation_protocol_directive_teaches_boss_propose_verb_with_proposal_guidanc
     );
     assert!(
         prompt.contains("\"$BOSS_BIN\" propose blocked --reason \"<blocker>\""),
-        "revision prompt, seam on: escalation section must teach the $BOSS_BIN propose blocked verb:\n{prompt}",
+        "revision prompt: escalation section must teach the $BOSS_BIN propose blocked verb:\n{prompt}",
     );
     assert!(
         !prompt.contains("[blocked]"),
@@ -2322,7 +2287,7 @@ fn deferred_scope_directive_absent_for_answer_agent() {
 // -----------------------------------------------------------
 
 #[test]
-fn followups_block_teaches_propose_when_seam_is_off() {
+fn followups_block_teaches_propose() {
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])

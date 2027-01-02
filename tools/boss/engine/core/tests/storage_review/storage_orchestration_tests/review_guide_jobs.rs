@@ -72,7 +72,6 @@ fn submit_guide(
             payload_json: &payload,
             idempotency_key: "guide",
         },
-        false,
     )
     .unwrap()
 }

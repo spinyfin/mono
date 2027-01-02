@@ -65,8 +65,8 @@ pub struct WorkerSetupInput {
     /// [`WorkerKind::Reviewer`] to enforce the read-only mandate (§9).
     #[builder(default = WorkerKind::Standard)]
     pub worker_kind: WorkerKind,
-    /// Mirrors the `automation_outcome_proposals_seam` feature flag
-    /// (composed with the `worker_proposals` master flag) — gates the
+    /// Mirrors the `automation_outcome_proposals_seam` feature flag —
+    /// gates the
     /// `boss propose automation-outcome` teaching in
     /// [`crate::automation_triage::render_triage_claude_md`] for
     /// [`WorkerKind::Triage`] workers.
@@ -77,9 +77,6 @@ pub struct WorkerSetupInput {
     /// decision-declaration mechanism is live.
     #[builder(default)]
     pub automation_outcome_proposals_seam_enabled: bool,
-    /// Whether the terminal proposal channel can carry operator questions.
-    #[builder(default)]
-    pub run_done_proposals_seam_enabled: bool,
     /// Internal launch selection; production remains legacy until consumption is activated.
     #[builder(default)]
     pub worker_terminal_protocol: WorkerTerminalProtocol,
@@ -182,17 +179,12 @@ pub fn render_claude_md_with_invocation(
     config_dir: &str,
     boss: &str,
 ) -> String {
-    let mut effective_input = input.clone();
-    if input.worker_kind == WorkerKind::Standard && input.worker_terminal_protocol == WorkerTerminalProtocol::Normal {
-        effective_input.run_done_proposals_seam_enabled = true;
-    }
-    let input = &effective_input;
     let mut rules = render_worker_rules_body(input, preamble, config_dir, boss);
     if input.worker_kind == WorkerKind::Standard {
         rules.push_str(&input.worker_terminal_protocol.directive(boss));
         rules.push_str(ci_failure::GUIDANCE);
     }
-    if input.worker_kind == WorkerKind::Standard && input.run_done_proposals_seam_enabled {
+    if input.worker_kind == WorkerKind::Standard {
         rules.push_str(&operator_question::render_slim_guidance(&input.execution_kind, boss));
     }
     rules.push_str(&effort_escalation_directive(boss));
@@ -392,11 +384,7 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
     } else {
         String::new()
     };
-    let blocked_pointer = if input.run_done_proposals_seam_enabled {
-        format!("end the run with `{boss} propose done --outcome blocked --summary \"...\"`")
-    } else {
-        format!("call `{boss} propose blocked --reason \"...\"` and stop your turn")
-    };
+    let blocked_pointer = format!("end the run with `{boss} propose done --outcome blocked --summary \"...\"`");
     let empty_diff_section = match input.execution_kind.as_str() {
         "task_implementation" | "chore_implementation" => format!(
             "\n## Empty diff and no-changes-needed\n\
@@ -448,15 +436,10 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
             .to_owned(),
     };
     let revisions_section = if input.execution_kind == "revision_implementation" {
-        let revision_prerequisite_guidance = if input.run_done_proposals_seam_enabled {
-            "Work that must land in another PR before this revision can finish goes through a \
+        let revision_prerequisite_guidance = "Work that must land in another PR before this revision can finish goes through a \
              prerequisite-task proposal (see \"Waiting on another PR (prerequisite tasks)\" below); \
-             the revision waits for it and is redispatched once it is done."
-        } else {
-            "If another PR must land first, report the dependency using the blocker channel in the prompt."
-        };
-        let revision_blocked_sentence =
-            worker_rules_sections::revision_blocked_sentence(boss, input.run_done_proposals_seam_enabled);
+             the revision waits for it and is redispatched once it is done.";
+        let revision_blocked_sentence = worker_rules_sections::revision_blocked_sentence(boss);
         format!(
             "\n## Revisions\n\
              \n\

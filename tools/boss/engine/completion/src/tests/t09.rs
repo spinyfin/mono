@@ -5,38 +5,28 @@ use super::*;
 
 #[tokio::test]
 async fn no_op_declaration_is_refused_when_a_committed_stack_has_a_contribution() {
-    for seam_enabled in [false, true] {
-        // An empty `@` does not imply the workspace is clean: `jj commit` and
-        // `jj new` leave committed changes below it. The verifier reports that
-        // whole-stack contribution as non-empty, so the declaration must be refused.
-        let workspace = tempdir().unwrap();
-        let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-        declare_no_changes_needed(&db, &execution_id);
-        let detector = StubPrDetector::ok(None);
-        let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
-        let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-            workspace.path().join("feature-flags.toml"),
-        ));
-        flags.load().unwrap();
-        flags.set("worker_proposals", true).unwrap();
-        flags.set("run_done_proposals_seam", seam_enabled).unwrap();
-        let handler = handler
-            .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty())
-            .with_feature_flags(flags);
+    // An empty `@` does not imply the workspace is clean: `jj commit` and
+    // `jj new` leave committed changes below it. The verifier reports that
+    // whole-stack contribution as non-empty, so the declaration must be refused.
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    declare_no_changes_needed(&db, &execution_id);
+    let detector = StubPrDetector::ok(None);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
+    let handler = handler.with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty());
 
-        let outcome = handler.on_stop(&execution_id).await;
-        assert!(matches!(outcome, StopOutcome::AwaitingInput));
-        assert_eq!(
-            probes.snapshot(),
-            [(
-                execution_id.clone(),
-                refused_no_op_probe("the workspace still contains uncommitted or unpublished changes")
-            )]
-        );
-        match db.get_work_item(&chore_id).unwrap() {
-            WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
-            other => panic!("expected chore, got {other:?}"),
-        }
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(matches!(outcome, StopOutcome::AwaitingInput));
+    assert_eq!(
+        probes.snapshot(),
+        [(
+            execution_id.clone(),
+            refused_no_op_probe("the workspace still contains uncommitted or unpublished changes")
+        )]
+    );
+    match db.get_work_item(&chore_id).unwrap() {
+        WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Active),
+        other => panic!("expected chore, got {other:?}"),
     }
 }
 
@@ -552,8 +542,6 @@ async fn stop_satisfied_clean_does_not_terminalize_a_mid_turn_worker() {
             workspace.path().join("feature-flags.toml"),
         ));
         flags.load().unwrap();
-        flags.set("worker_proposals", true).unwrap();
-        flags.set("run_done_proposals_seam", true).unwrap();
         let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
         let handler = handler
             .with_branch_verifier(verifier)

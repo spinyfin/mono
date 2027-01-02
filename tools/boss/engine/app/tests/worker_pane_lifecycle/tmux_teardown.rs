@@ -714,8 +714,6 @@ async fn grok_propose_done_mid_turn_cancels_open_turn_captures_usage_and_reaps_p
         })),
         None,
     );
-    state.feature_flags.set("worker_proposals", true).unwrap();
-    state.feature_flags.set("run_done_proposals_seam", true).unwrap();
     state.set_grok_teardown_settle_window_for_test(Duration::from_secs(10));
 
     let db = state.work_db.as_ref();

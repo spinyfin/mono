@@ -248,10 +248,6 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
                     .as_deref(),
                 Some(slug)
             );
-            // Stale persisted overrides must not disable either half of the new protocol.
-            state.feature_flags.set("worker_proposals", false).unwrap();
-            state.feature_flags.set("pr_created_proposals_seam", false).unwrap();
-            state.feature_flags.set("run_done_proposals_seam", false).unwrap();
             let driver = registry.require(slug).unwrap();
             let rules_run = fx.execution_id.clone();
             if slug == "kiro" {
@@ -336,80 +332,57 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
 }
 
 #[tokio::test]
-async fn mixed_flags_keep_rejections_actionable_and_restore_legacy_terminal_behavior() {
+async fn protocol_toggle_keeps_proposal_consumers_on() {
     for normal in [false, true] {
-        for master in [false, true] {
-            for pr in [false, true] {
-                for done in [false, true] {
-                    let (fx, _) = fixture("codex");
-                    let state = &fx.server_state;
-                    state.feature_flags.set("worker_terminal_protocol", normal).unwrap();
-                    state.feature_flags.set("worker_proposals", master).unwrap();
-                    state.feature_flags.set("pr_created_proposals_seam", pr).unwrap();
-                    state.feature_flags.set("run_done_proposals_seam", done).unwrap();
-                    let socket = fx._dir.path().join("engine.sock");
-                    let _server = listen(state.clone(), &socket);
-                    accepted(&cli(&socket, &fx.execution_id, &["pr-created", "--url", URL]).await);
-                    let conflict = cli(
-                        &socket,
-                        &fx.execution_id,
-                        &["pr-created", "--url", "https://github.com/spinyfin/mono/pull/43"],
-                    )
-                    .await;
-                    // PR-created prints the durable application verdict; receipt alone
-                    // (or the process exit code) is never proof of acceptance.
-                    let conflict: Value = serde_json::from_slice(&conflict.stdout).unwrap();
-                    assert_eq!(
-                        conflict["proposal"]["state"],
-                        if normal || (master && pr) {
-                            "rejected"
-                        } else {
-                            "applied"
-                        }
-                    );
-                    if normal || (master && pr) {
-                        assert!(
-                            conflict["proposal"]["decision_reason"]
-                                .as_str()
-                                .is_some_and(|s| !s.is_empty())
-                        );
-                    }
-                    assert!(state.work_db.get_execution(&fx.execution_id).unwrap().status.is_live());
-                    assert_eq!(
-                        state.work_db.execution_run_done_outcome(&fx.execution_id).unwrap(),
-                        None
-                    );
-                    accepted(
-                        &cli(
-                            &socket,
-                            &fx.execution_id,
-                            &[
-                                "done",
-                                "--outcome",
-                                "blocked",
-                                "--summary",
-                                "PR conflict needs correction",
-                            ],
-                        )
-                        .await,
-                    );
-                    if normal || (master && done) {
-                        assert_eq!(
-                            await_terminal(state, &fx.execution_id).await,
-                            boss_protocol::ExecutionStatus::Failed
-                        );
-                    } else {
-                        state.completion_handler.sweep_pending_finalizes(i64::MAX).await;
-                        assert!(state.work_db.get_execution(&fx.execution_id).unwrap().status.is_live());
-                    }
-                }
-            }
-        }
+        let (fx, _) = fixture("codex");
+        let state = &fx.server_state;
+        state.feature_flags.set("worker_terminal_protocol", normal).unwrap();
+        let socket = fx._dir.path().join("engine.sock");
+        let _server = listen(state.clone(), &socket);
+        accepted(&cli(&socket, &fx.execution_id, &["pr-created", "--url", URL]).await);
+        let conflict = cli(
+            &socket,
+            &fx.execution_id,
+            &["pr-created", "--url", "https://github.com/spinyfin/mono/pull/43"],
+        )
+        .await;
+        // PR-created prints the durable application verdict; receipt alone
+        // (or the process exit code) is never proof of acceptance.
+        let conflict: Value = serde_json::from_slice(&conflict.stdout).unwrap();
+        assert_eq!(conflict["proposal"]["state"], "rejected");
+        assert!(
+            conflict["proposal"]["decision_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(state.work_db.get_execution(&fx.execution_id).unwrap().status.is_live());
+        assert_eq!(
+            state.work_db.execution_run_done_outcome(&fx.execution_id).unwrap(),
+            None
+        );
+        accepted(
+            &cli(
+                &socket,
+                &fx.execution_id,
+                &[
+                    "done",
+                    "--outcome",
+                    "blocked",
+                    "--summary",
+                    "PR conflict needs correction",
+                ],
+            )
+            .await,
+        );
+        assert_eq!(
+            await_terminal(state, &fx.execution_id).await,
+            boss_protocol::ExecutionStatus::Failed
+        );
     }
 }
 
 #[tokio::test]
-async fn rollback_keeps_done_durable_and_restored_policy_applies_it_once() {
+async fn protocol_rollback_still_consumes_terminal_declarations() {
     let (fx, _) = fixture("codex");
     let WorkerFixture {
         server_state: state,
@@ -419,8 +392,7 @@ async fn rollback_keeps_done_durable_and_restored_policy_applies_it_once() {
         peer_pid,
     } = fx;
     state.feature_flags.set("worker_terminal_protocol", false).unwrap();
-    state.feature_flags.set("worker_proposals", false).unwrap();
-    state.feature_flags.set("run_done_proposals_seam", false).unwrap();
+    super::super::tmux_stub::install_teardown(&state, &execution_id, 4_194_303);
     let socket = dir.path().join("engine.sock");
     let server = listen(state.clone(), &socket);
     let args = [
@@ -431,8 +403,10 @@ async fn rollback_keeps_done_durable_and_restored_policy_applies_it_once() {
         "Missing external credential",
     ];
     let first = accepted(&cli(&socket, &execution_id, &args).await);
-    assert!(state.work_db.get_execution(&execution_id).unwrap().status.is_live());
-    state.feature_flags.set("worker_terminal_protocol", true).unwrap();
+    assert_eq!(
+        await_terminal(&state, &execution_id).await,
+        boss_protocol::ExecutionStatus::Failed
+    );
     let path = state.work_db.path().to_path_buf();
     drop(server);
     drop(state);
@@ -457,20 +431,10 @@ async fn rollback_keeps_done_durable_and_restored_policy_applies_it_once() {
         test_credentials(),
     )
     .unwrap();
-    assert!(!state.feature_flags.is_enabled("worker_proposals"));
-    assert!(!state.feature_flags.is_enabled("run_done_proposals_seam"));
-    assert!(state.feature_flags.worker_terminal_policy().run_done);
     state.worker_registry.register(peer_pid, execution_id.clone());
-    // Recovery metadata is durable; only live pane ownership is reconstructed.
-    register_working_worker(&state, &execution_id, 1);
-    super::super::tmux_stub::install_teardown(&state, &execution_id, 4_194_303);
     let _server = listen(state.clone(), &socket);
     let replay = accepted(&cli(&socket, &execution_id, &args).await);
     assert_eq!(first["proposal"]["id"], replay["proposal"]["id"]);
-    assert_eq!(
-        await_terminal(&state, &execution_id).await,
-        boss_protocol::ExecutionStatus::Failed
-    );
     assert_eq!(
         state
             .work_db

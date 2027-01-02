@@ -146,7 +146,7 @@ fn standard_cases() -> Vec<Case> {
     ]
 }
 
-fn render_pair(case: &Case, driver_slug: &str, workspace: &std::path::Path, run_done_seam: bool) -> (String, String) {
+fn render_pair(case: &Case, driver_slug: &str, workspace: &std::path::Path) -> (String, String) {
     let registry = DriverRegistry::default();
     let driver = registry.require(driver_slug).expect("driver registered");
     let setup_input = WorkerSetupInput::builder()
@@ -157,7 +157,6 @@ fn render_pair(case: &Case, driver_slug: &str, workspace: &std::path::Path, run_
         .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
         .execution_kind(case.execution.kind.as_str())
         .worker_kind(worker_kind_for_execution(&case.execution.kind))
-        .run_done_proposals_seam_enabled(run_done_seam)
         .build();
     let rules = render_claude_md(
         &setup_input,
@@ -173,7 +172,6 @@ fn render_pair(case: &Case, driver_slug: &str, workspace: &std::path::Path, run_
             .maybe_conflict_attempt(case.conflict.as_ref())
             .maybe_ci_attempt(case.ci.as_ref())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(run_done_seam)
             .build(),
     );
     (rules, brief)
@@ -242,7 +240,7 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
         );
 
         for slug in &drivers {
-            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path(), true);
+            let (slim_rules, slim_brief) = render_pair(&case, slug, ws.path());
             let combined = format!("{slim_rules}\n{slim_brief}");
             let ctx = format!("[{} / driver={slug}]", case.label);
 
@@ -460,7 +458,7 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
                 );
             }
 
-            // 8. Question-writing contract (when run_done seam is on): once in rules, pointer in brief.
+            // 8. Question-writing contract: once in rules, pointer in brief.
             assert_eq!(
                 slim_rules
                     .matches("## Write questions for someone arriving cold")
@@ -525,7 +523,7 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
 
             assert!(
                 !combined.contains("[effort-escalation] requested_level="),
-                "{ctx} rules and prompt must agree with the seam off"
+                "{ctx} rules and prompt must agree"
             );
             assert!(combined.contains(
                 "Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed."
@@ -585,7 +583,7 @@ fn rules_have_section(rules: &str, name: &str) -> bool {
 /// the treated brief and rules names a section the rules carry, and shared
 /// rules appear exactly once.
 #[test]
-fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_states() {
+fn pointer_targets_exist_and_single_occurrence_holds_across_standard_worker_prompts() {
     let ws = bazel_workspace();
     let registry = DriverRegistry::default();
     let drivers: Vec<&str> = registry.slugs().collect();
@@ -598,66 +596,64 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_stat
                 | ExecutionKind::ConflictResolution
         );
         for slug in &drivers {
-            for run_done_seam in [false, true] {
-                let (rules, brief) = render_pair(&case, slug, ws.path(), run_done_seam);
-                let combined = format!("{rules}\n{brief}");
-                let ctx = format!("[{} / driver={slug} / run_done={run_done_seam}]", case.label);
+            let (rules, brief) = render_pair(&case, slug, ws.path());
+            let combined = format!("{rules}\n{brief}");
+            let ctx = format!("[{} / driver={slug}]", case.label);
 
-                for text in [&brief, &rules] {
-                    for target in pointer_targets(text) {
-                        assert!(
-                            rules_have_section(&rules, &target),
-                            "{ctx} pointer names `{target}` but the worker rules carry no such section"
-                        );
-                    }
-                }
-
-                for needle in [
-                    "Classify a CI failure by cause, then act",
-                    "## Always use absolute paths",
-                    "## Reuse before you build",
-                    "## Boundaries",
-                    "## Capturing a screenshot for your own verification",
-                    "## Probes",
-                    "**Trust Bazel's caching.**",
-                    "**Write in project terms.**",
-                    "Never run raw `git` against cube's shared source store",
-                ] {
-                    assert_eq!(
-                        combined.matches(needle).count(),
-                        1,
-                        "{ctx} universal rule `{needle}` must appear exactly once"
-                    );
-                }
-
-                assert!(
-                    rules.contains(
-                        "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
-                    ),
-                    "{ctx} worker rules must teach propose effort-escalation with --level and --reason"
-                );
-                assert!(
-                    !rules.contains("[effort-escalation]"),
-                    "{ctx} worker rules must not teach the retired text marker"
-                );
-
-                // The still-compiling rule is stated once on every driver,
-                // including those whose preamble already carries it.
-                let still_compiling = combined.matches("still compiling").count();
-                if has_build_gate {
-                    assert_eq!(
-                        still_compiling, 1,
-                        "{ctx} still-compiling rule must appear exactly once"
-                    );
-                } else {
+            for text in [&brief, &rules] {
+                for target in pointer_targets(text) {
                     assert!(
-                        still_compiling <= 1,
-                        "{ctx} still-compiling rule repeated ({still_compiling})"
+                        rules_have_section(&rules, &target),
+                        "{ctx} pointer names `{target}` but the worker rules carry no such section"
                     );
                 }
-                for polling in ["keep polling the running command", "at least two hours"] {
-                    assert!(!combined.contains(polling), "{ctx} in-turn polling text {polling:?}");
-                }
+            }
+
+            for needle in [
+                "Classify a CI failure by cause, then act",
+                "## Always use absolute paths",
+                "## Reuse before you build",
+                "## Boundaries",
+                "## Capturing a screenshot for your own verification",
+                "## Probes",
+                "**Trust Bazel's caching.**",
+                "**Write in project terms.**",
+                "Never run raw `git` against cube's shared source store",
+            ] {
+                assert_eq!(
+                    combined.matches(needle).count(),
+                    1,
+                    "{ctx} universal rule `{needle}` must appear exactly once"
+                );
+            }
+
+            assert!(
+                rules.contains(
+                    "\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\""
+                ),
+                "{ctx} worker rules must teach propose effort-escalation with --level and --reason"
+            );
+            assert!(
+                !rules.contains("[effort-escalation]"),
+                "{ctx} worker rules must not teach the retired text marker"
+            );
+
+            // The still-compiling rule is stated once on every driver,
+            // including those whose preamble already carries it.
+            let still_compiling = combined.matches("still compiling").count();
+            if has_build_gate {
+                assert_eq!(
+                    still_compiling, 1,
+                    "{ctx} still-compiling rule must appear exactly once"
+                );
+            } else {
+                assert!(
+                    still_compiling <= 1,
+                    "{ctx} still-compiling rule repeated ({still_compiling})"
+                );
+            }
+            for polling in ["keep polling the running command", "at least two hours"] {
+                assert!(!combined.contains(polling), "{ctx} in-turn polling text {polling:?}");
             }
         }
     }
@@ -667,7 +663,7 @@ fn pointer_targets_exist_and_single_occurrence_holds_across_completion_seam_stat
 fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
     let ws = bazel_workspace();
     for case in standard_cases() {
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path());
         let combined = format!("{rules}\n{brief}");
         let expects_protocol = matches!(
             case.execution.kind,
@@ -743,7 +739,7 @@ fn done_declaration_is_kind_gated_for_outcomes_question_types_and_build_gate_exc
         let kind = &case.execution.kind;
         // Templated CI remediation (with ci_attempt) returns before run_done; still test rules gating.
         let is_ci_templated = *kind == ExecutionKind::CiRemediation && case.ci.is_some();
-        let (rules, brief) = render_pair(&case, "claude", ws.path(), true);
+        let (rules, brief) = render_pair(&case, "claude", ws.path());
 
         let has_bound_pr = matches!(
             kind,
@@ -906,7 +902,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .work_item(&chore_without_pr())
             .workspace_path(non_bazel.path())
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(non_bazel_prompt.contains("\"Long-running build and test commands\" section in the worker rules"));
@@ -922,7 +917,6 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
             .work_item(&chore_without_pr())
             .workspace_path(missing_path)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(unresolved_prompt.contains("Pre-push build gate (build system unresolved)"));
@@ -934,32 +928,30 @@ fn slim_non_bazel_and_unresolved_gates_keep_pointers_without_bazel_leakage() {
 fn treated_rules_and_prompts_pass_vocabulary_and_invocation_hygiene() {
     let ws = bazel_workspace();
     for case in standard_cases() {
-        for seams in [false, true] {
-            let (rules, brief) = render_pair(&case, "claude", ws.path(), seams);
-            assert_no_forbidden_prose(&format!("slim rules [{} seams={seams}]", case.label), &rules);
-            assert_no_forbidden_prose(&format!("slim brief [{} seams={seams}]", case.label), &brief);
-            for (surface, text) in [("rules", &rules), ("brief", &brief)] {
-                for bad_invocation in ["`boss ", "`cube "] {
-                    assert!(
-                        !text.contains(bad_invocation),
-                        "[{} seams={seams}] slim {surface} must not teach bare invocation {bad_invocation}",
-                        case.label,
-                    );
-                }
-                let lower = text.to_ascii_lowercase();
-                for leak in [
-                    "slim_worker_brief",
-                    "control arm",
-                    "treatment arm",
-                    "a/b test",
-                    "a/b split",
-                ] {
-                    assert!(
-                        !lower.contains(leak),
-                        "[{} seams={seams}] slim {surface} leaked experiment vocabulary `{leak}`",
-                        case.label,
-                    );
-                }
+        let (rules, brief) = render_pair(&case, "claude", ws.path());
+        assert_no_forbidden_prose(&format!("slim rules [{}]", case.label), &rules);
+        assert_no_forbidden_prose(&format!("slim brief [{}]", case.label), &brief);
+        for (surface, text) in [("rules", &rules), ("brief", &brief)] {
+            for bad_invocation in ["`boss ", "`cube "] {
+                assert!(
+                    !text.contains(bad_invocation),
+                    "[{}] slim {surface} must not teach bare invocation {bad_invocation}",
+                    case.label,
+                );
+            }
+            let lower = text.to_ascii_lowercase();
+            for leak in [
+                "slim_worker_brief",
+                "control arm",
+                "treatment arm",
+                "a/b test",
+                "a/b split",
+            ] {
+                assert!(
+                    !lower.contains(leak),
+                    "[{}] slim {surface} leaked experiment vocabulary `{leak}`",
+                    case.label,
+                );
             }
         }
     }

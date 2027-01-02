@@ -676,62 +676,6 @@ async fn accepted_run_done_delivered_reaps_a_real_worker_process_without_network
     );
 }
 
-/// With the `run_done_proposals_seam` kill switch off, an accepted
-/// `run_done` proposal must still apply (the durable stamp is
-/// unconditional — see `apply_run_done`'s doc comment) but must NOT tear
-/// the worker down or advance the task synchronously: that decision
-/// belongs to the legacy health-alone read inside the Stop-boundary
-/// satisfied-deliverable gate, not to this RPC path. Without this gate the
-/// flag is not actually a kill switch, contrary to its documented purpose
-/// and to every other `worker_proposals`-gated read site.
-#[tokio::test]
-async fn accepted_run_done_delivered_does_not_finalize_with_the_seam_off() {
-    let (server_state, _dir, execution_id, work_item_id) = live_chore_execution();
-    server_state
-        .feature_flags
-        .set("worker_terminal_protocol", false)
-        .unwrap();
-    server_state
-        .feature_flags
-        .set("run_done_proposals_seam", false)
-        .unwrap();
-    set_task_pr_url(&server_state, &work_item_id, "https://github.com/example/repo/pull/9");
-    let peer_pid = std::process::id() as libc::pid_t;
-
-    let (proposal, _) = submitted(
-        call_with_peer(
-            &server_state,
-            Some(peer_pid),
-            submit_request(
-                &execution_id,
-                ProposalKind::RunDone,
-                json!({"outcome": "delivered", "summary": "Shipped it"}),
-            ),
-        )
-        .await,
-    );
-    assert_eq!(
-        proposal.state,
-        ProposalState::Applied,
-        "the stamp itself is unconditional regardless of the seam flag"
-    );
-    assert!(
-        server_state
-            .work_db
-            .get_execution(&execution_id)
-            .unwrap()
-            .status
-            .is_live(),
-        "with the seam off, the RPC path must not terminalize the execution — that decision is \
-         still the legacy Stop-boundary gate's to make"
-    );
-    assert_eq!(
-        server_state.work_db.execution_run_done_outcome(&execution_id).unwrap(),
-        Some(boss_protocol::RunDoneOutcome::Delivered),
-        "the declaration must still be readable by the legacy gate"
-    );
-}
-
 // ── Happy path ───────────────────────────────────────────────────────────────
 
 #[tokio::test]

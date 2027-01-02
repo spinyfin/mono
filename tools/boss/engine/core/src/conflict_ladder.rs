@@ -409,7 +409,7 @@ impl DraftCarryForwardPolicy {
                 let terminal = flags.worker_terminal_policy();
                 Self {
                     enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
-                    declarations_required: terminal.run_done && terminal.inference_recovery_only,
+                    declarations_required: terminal.inference_recovery_only,
                 }
             }
             None => Self::default(),

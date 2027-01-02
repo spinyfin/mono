@@ -108,8 +108,7 @@ impl WorkerCompletionHandler {
     /// the automation-triage-outcome seam migration, the worst-failing seam
     /// in the design's inventory: a measurement of 67 consecutive
     /// `produced_task` finalizations found none decided by a valid marker):
-    /// when `automation_outcome_proposals_seam` is on (composed with the
-    /// `worker_proposals` master flag), this reads the execution's
+    /// when `automation_outcome_proposals_seam` is on, this reads the execution's
     /// `automation_outcome` worker-proposal row FIRST, via
     /// [`Self::automation_outcome_from_proposal`] — task 6's applier
     /// (`crate::work::proposal_apply::apply_automation_outcome`) already
@@ -176,8 +175,7 @@ impl WorkerCompletionHandler {
         }
         let automation_id = execution.work_item_id.clone();
 
-        let automation_outcome_proposals_first = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
+        let automation_outcome_proposals_first = self.feature_flags.is_enabled("automation_outcome_proposals_seam");
         let (from_proposal, proposal_row_existed) = if automation_outcome_proposals_first {
             self.automation_outcome_from_proposal(&execution.id)
         } else {

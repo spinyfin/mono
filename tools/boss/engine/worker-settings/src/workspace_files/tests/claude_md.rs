@@ -521,10 +521,6 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
     let mut input = sample_input();
     assert!(!claude_md_for(&input).contains("## Revisions"));
     input.execution_kind = "revision_implementation".into();
-    let disabled = claude_md_for(&input);
-    assert!(!disabled.contains("--answer-type create-prerequisite-task"));
-    assert!(disabled.contains("report the dependency using the blocker channel"));
-    input.run_done_proposals_seam_enabled = true;
     let rendered = claude_md_for(&input);
     assert!(
         rendered.contains("## Revisions"),
@@ -548,21 +544,21 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
     );
     assert!(
         rendered.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"`"),
-        "worker rules, seam on: must steer a blocked guard/policy/decision to the CLI; got:\n{rendered}",
+        "worker rules: must steer a blocked guard/policy/decision to the CLI; got:\n{rendered}",
     );
     assert!(
         !rendered.contains("[blocked]"),
-        "worker rules, seam on: must not teach the legacy marker; got:\n{rendered}",
+        "worker rules: must not teach the legacy marker; got:\n{rendered}",
     );
 }
 
 #[test]
-fn claude_md_steers_blocked_progress_to_propose_blocked() {
+fn claude_md_steers_blocked_progress_to_done_declaration() {
     let input = sample_input();
     let rendered = claude_md_for(&input);
     assert!(
-        rendered.contains("propose blocked --reason"),
-        "worker rules must steer a blocked guard/policy/decision to propose blocked; got:\n{rendered}",
+        rendered.contains("propose done --outcome blocked"),
+        "worker rules must steer a blocked guard/policy/decision to the done declaration; got:\n{rendered}",
     );
     assert!(
         !rendered.contains("[blocked] reason=\"<specific question>\""),
@@ -571,37 +567,31 @@ fn claude_md_steers_blocked_progress_to_propose_blocked() {
 }
 
 #[test]
-fn slim_worker_rules_unconditionally_teach_propose_blocked_and_gate_question_guidance_on_run_done_seam() {
+fn slim_worker_rules_keep_done_declaration_and_question_guidance_when_protocol_is_legacy() {
     let mut input = sample_input();
+    assert_eq!(input.worker_terminal_protocol, WorkerTerminalProtocol::Legacy);
 
     input.execution_kind = "revision_implementation".into();
-    let without_run_done = claude_md_for(&input);
+    let rendered = claude_md_for(&input);
     assert!(
-        without_run_done.contains("call `\"$BOSS_BIN\" propose blocked --reason \"...\"`"),
-        "slim worker rules must unconditionally point blocked no-changes-needed cases to propose blocked; got:\n{without_run_done}",
+        rendered.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"...\"`"),
+        "slim worker rules must point blocked no-changes-needed cases to the done declaration; got:\n{rendered}",
     );
     assert!(
-        without_run_done.contains("propose blocked --reason \"<specific question>\""),
-        "slim revision rules must unconditionally teach propose blocked; got:\n{without_run_done}",
+        rendered.contains("propose done --outcome blocked --summary \"<blocker>\""),
+        "slim revision rules must teach the done declaration; got:\n{rendered}",
     );
     assert!(
-        !without_run_done.contains("[blocked] reason="),
-        "slim worker rules must not teach the retired blocked marker; got:\n{without_run_done}",
+        !rendered.contains("[blocked] reason="),
+        "slim worker rules must not teach the retired blocked marker; got:\n{rendered}",
     );
     assert!(
-        !without_run_done.contains("## Write questions for someone arriving cold"),
-        "slim question guidance must remain gated on run_done_proposals_seam_enabled; got:\n{without_run_done}",
-    );
-
-    input.run_done_proposals_seam_enabled = true;
-    let with_run_done = claude_md_for(&input);
-    assert!(
-        with_run_done.contains("## Write questions for someone arriving cold"),
-        "slim question guidance must render when run_done_proposals_seam_enabled is true; got:\n{with_run_done}",
+        rendered.contains("## Write questions for someone arriving cold"),
+        "slim question guidance must render without the normal protocol; got:\n{rendered}",
     );
     assert!(
-        with_run_done.contains("A declaration that carries a question is its own blocker record: do NOT also file `\"$BOSS_BIN\" propose blocked`"),
-        "slim question guidance must retain the no-double-filing propose blocked sentence; got:\n{with_run_done}",
+        rendered.contains("A declaration that carries a question is its own blocker record: do NOT also file `\"$BOSS_BIN\" propose blocked`"),
+        "slim question guidance must retain the no-double-filing propose blocked sentence; got:\n{rendered}",
     );
 }
 
@@ -623,8 +613,7 @@ fn claude_md_avoids_internal_vocabulary() {
 
 #[test]
 fn static_question_contract_lives_in_generated_rules() {
-    let mut input = sample_input();
-    input.run_done_proposals_seam_enabled = true;
+    let input = sample_input();
     let rendered = claude_md_for(&input);
     for rule in [
         "## Write questions for someone arriving cold",
@@ -712,19 +701,16 @@ fn grok_restricted_kinds_are_taught_the_bare_boss_spelling() {
 }
 
 #[test]
-fn question_contract_requires_standard_worker_and_enabled_channel() {
+fn question_contract_requires_standard_worker() {
     for kind in WorkerKind::ALL {
-        for enabled in [false, true] {
-            let mut input = sample_input();
-            input.worker_kind = kind.clone();
-            input.run_done_proposals_seam_enabled = enabled;
-            let rendered = claude_md_for(&input);
-            assert_eq!(
-                rendered.contains("## Write questions for someone arriving cold"),
-                *kind == WorkerKind::Standard && enabled
-            );
-            assert!(!rendered.contains("### Write questions"));
-        }
+        let mut input = sample_input();
+        input.worker_kind = kind.clone();
+        let rendered = claude_md_for(&input);
+        assert_eq!(
+            rendered.contains("## Write questions for someone arriving cold"),
+            *kind == WorkerKind::Standard
+        );
+        assert!(!rendered.contains("### Write questions"));
     }
 }
 

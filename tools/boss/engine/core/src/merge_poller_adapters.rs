@@ -848,10 +848,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     ) {
         // Without declared outcomes nothing records delivery, so the pass
         // infers it from a run that stopped successfully.
-        let declarations_required = self.feature_flags.as_deref().is_none_or(|flags| {
-            let policy = flags.worker_terminal_policy();
-            policy.run_done && policy.inference_recovery_only
-        });
+        let declarations_required = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.worker_terminal_policy().inference_recovery_only);
         let adopt_branch_gate = self
             .feature_flags
             .as_deref()

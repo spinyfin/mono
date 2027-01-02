@@ -16,8 +16,6 @@ fn declaration_flags(path: &std::path::Path) -> Arc<crate::feature_flags::Featur
         path.join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     flags
 }
 

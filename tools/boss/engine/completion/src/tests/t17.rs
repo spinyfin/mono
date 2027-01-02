@@ -12,12 +12,9 @@ fn own_branch(execution_id: &str) -> String {
 }
 
 fn flags_on(workspace: &Path) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.join("feature-flags.toml"),
-    ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
-    flags
+    ))
 }
 
 fn task_row(db: &WorkDb, id: &str) -> boss_protocol::Task {
@@ -655,7 +652,6 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
             idempotency_key: "live-blocked-1",
         },
         crate::work::ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: true,
             ..Default::default()
         },
@@ -684,7 +680,6 @@ async fn background_coordinator_routes_bare_declared_blocked_and_stop_signals_in
                 idempotency_key: "bare-blocked-1",
             },
             crate::work::ProposalApplyFlags {
-                pr_created_proposals_seam: false,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -776,7 +771,6 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
                     idempotency_key: "question",
                 },
                 crate::work::ProposalApplyFlags {
-                    pr_created_proposals_seam: false,
                     background_coordinator: enabled,
                     ..Default::default()
                 },

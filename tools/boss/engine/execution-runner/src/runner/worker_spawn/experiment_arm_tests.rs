@@ -36,9 +36,7 @@ async fn compose_with(arms: Option<ExperimentArmSet>, workspace: &Path) -> Compo
         .created_at("2026-05-15T00:00:00Z")
         .updated_at("2026-05-15T00:00:00Z")
         .build();
-    let opts = WorkerSpawnOpts::builder()
-        .review_signal_checks(|_| &[])
-        .run_done_proposals_seam_enabled(true);
+    let opts = WorkerSpawnOpts::builder().review_signal_checks(|_| &[]);
     let opts = match arms {
         Some(arms) => opts.experiment_arms(arms).build(),
         None => opts.build(),

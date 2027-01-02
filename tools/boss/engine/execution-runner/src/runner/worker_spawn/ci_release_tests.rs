@@ -27,7 +27,6 @@ async fn arms_keep_local_validation_and_only_treatment_persists_release_at_launc
                 None,
                 WorkerSpawnOpts::builder()
                     .review_signal_checks(|_| &[])
-                    .run_done_proposals_seam_enabled(true)
                     .experiment_arms(arms)
                     .build(),
             )
@@ -152,7 +151,6 @@ async fn revision_and_conflict_prompts_vary_rebase_ci_wait_wording_by_arm() {
                 None,
                 WorkerSpawnOpts::builder()
                     .review_signal_checks(|_| &[])
-                    .run_done_proposals_seam_enabled(true)
                     .experiment_arms(arms)
                     .build(),
             )
@@ -237,7 +235,6 @@ async fn revision_inherits_root_ci_evidence_ineligibility() {
         None,
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
-            .run_done_proposals_seam_enabled(true)
             .experiment_arms(arms)
             .build(),
     )
@@ -313,7 +310,6 @@ async fn merge_queue_rebounce_ci_remediation_is_ineligible() {
         None,
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
-            .run_done_proposals_seam_enabled(true)
             .experiment_arms(arms)
             .build(),
     )
@@ -410,7 +406,6 @@ async fn live_flags_gate_new_launches_and_family_assignment_is_stable() {
             None,
             WorkerSpawnOpts::builder()
                 .review_signal_checks(|_| &[])
-                .run_done_proposals_seam_enabled(true)
                 .feature_flags(flags.clone())
                 .build(),
         )

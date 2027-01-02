@@ -75,7 +75,7 @@ async fn artifact_and_prose_reports_are_ignored_and_rollback_restores_each_reade
         // The master rollback also restores the old instructions and their
         // consumers for an already-running old worker.
         flags.set("worker_terminal_protocol", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
+        declare_delivery(&db, &execution, &item);
         let outcome = handler.on_stop(&execution).await;
         assert!(
             matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == PR),

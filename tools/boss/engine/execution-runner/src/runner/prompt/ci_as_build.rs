@@ -42,11 +42,9 @@ pub(super) enum CiWaitPolicy {
 /// The "CI is your build" section that replaces the pre-push build gate.
 /// `conflict_resolution` selects the wording for a conflict-resolution
 /// revision, whose local gate is the merge-correctness build.
-/// `run_done_seam_enabled` selects the same blocked-escalation wording
-/// the local gate uses.
 /// `wait_policy` varies only the CI-following and completion steps so treated
 /// and control arms keep identical local-build, post-rebase, and lint rules.
-pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool, wait_policy: CiWaitPolicy) -> String {
+pub(super) fn gate_text(conflict_resolution: bool, wait_policy: CiWaitPolicy) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let what_goes_away = if conflict_resolution {
@@ -61,7 +59,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool, 
     };
     let (override_clause, done_bullet, after_push_steps, close_line) = match wait_policy {
         CiWaitPolicy::WaitInSession => {
-            let blocked_action = super::prepush_blocked_action(run_done_seam_enabled);
+            let blocked_action = super::prepush_blocked_action();
             let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
             let read_log = super::ci_log::ci_log_advice();
             (
@@ -114,7 +112,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool, 
 /// CI. Cube's checkleft push gate and the pre-push checkleft hook are off
 /// for the run. Individual local builds/tests and individual checkleft
 /// checks while fixing a lint failure stay allowed.
-pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) -> String {
+pub(super) fn combined_gate_text(conflict_resolution: bool) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let what_goes_away = if conflict_resolution {
@@ -127,7 +125,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
     } else {
         "When the change is ready, push it"
     };
-    let blocked_action = super::prepush_blocked_action(run_done_seam_enabled);
+    let blocked_action = super::prepush_blocked_action();
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
     let read_log = super::ci_log::ci_log_advice();
     format!(

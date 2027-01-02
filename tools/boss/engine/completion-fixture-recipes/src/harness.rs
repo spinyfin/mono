@@ -130,9 +130,11 @@ macro_rules! completion_test_harness {
             })
         }
 
-        /// Feature-flag store matching [`TestHarness`]: production defaults except the
-        /// worker-terminal protocol seams, which stay off so historical inference
-        /// remains the default. Tests that need the live protocol replace this store.
+        /// Feature-flag store matching [`TestHarness`]: production defaults except
+        /// `worker_terminal_protocol`, which stays off so historical
+        /// inference-recovery remains the default. Proposal consumption and
+        /// terminal declaration acceptance stay on. Tests that need the live
+        /// protocol replace this store.
         pub fn harness_feature_flags(path: std::path::PathBuf) -> ::boss_feature_flags::FeatureFlagsStore {
             ::boss_feature_flags::FeatureFlagsStore::with_registries(
                 path,
@@ -140,13 +142,7 @@ macro_rules! completion_test_harness {
                     .iter()
                     .cloned()
                     .map(|mut spec| {
-                        if matches!(
-                            spec.name,
-                            "worker_terminal_protocol"
-                                | "worker_proposals"
-                                | "run_done_proposals_seam"
-                                | "pr_created_proposals_seam"
-                        ) {
+                        if spec.name == "worker_terminal_protocol" {
                             spec.default_enabled = false;
                         }
                         spec

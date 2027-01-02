@@ -434,7 +434,6 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .execution_kind(execution.kind.as_str().to_owned())
         .maybe_task_kind(crate::runner::work_item_task_kind(item).map(str::to_owned))
         .worker_kind(worker_kind_for_execution(&execution.kind))
-        .run_done_proposals_seam_enabled(opts.run_done_proposals_seam_enabled)
         .worker_terminal_protocol(opts.worker_terminal_protocol)
         .is_review_supervisor(review_batch_member_role == Some(boss_protocol::ReviewBatchMemberRole::Supervisor))
         .is_post_merge_reviewer(

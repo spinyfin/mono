@@ -745,7 +745,6 @@ fn remote_spawn_opts(
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         })
-        .run_done_proposals_seam_enabled(terminal_policy.run_done)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
@@ -2016,12 +2015,9 @@ mod tests {
         use crate::worker_setup::WorkerTerminalProtocol;
         let dir = tempfile::tempdir().unwrap();
         let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-        flags.set("worker_proposals", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
         for normal in [true, false, true] {
             flags.set("worker_terminal_protocol", normal).unwrap();
             let opts = remote_spawn_opts(&flags, 0, None, None);
-            assert_eq!(opts.run_done_proposals_seam_enabled, normal);
             assert_eq!(
                 opts.worker_terminal_protocol,
                 if normal {
@@ -2029,6 +2025,20 @@ mod tests {
                 } else {
                     WorkerTerminalProtocol::Legacy
                 }
+            );
+            let setup = crate::worker_setup::WorkerSetupInput::builder()
+                .run_id("run-terminal-policy")
+                .lease_id("lease-terminal-policy")
+                .workspace_path(PathBuf::from("/tmp/workspace"))
+                .events_socket_path(PathBuf::from("/tmp/events.sock"))
+                .boss_event_path(PathBuf::from("/tmp/boss-event"))
+                .execution_kind("chore_implementation")
+                .worker_terminal_protocol(opts.worker_terminal_protocol)
+                .build();
+            let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
+            assert!(
+                rules.contains("propose done --outcome blocked"),
+                "worker rules must keep the mandatory done declaration when worker_terminal_protocol is {normal}: {rules}"
             );
         }
     }

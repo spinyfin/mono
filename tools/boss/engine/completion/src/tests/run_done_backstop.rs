@@ -34,8 +34,6 @@ fn armed_harness(
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
     staged.record_command_observation(execution_id, PR_URL, true);
     harness.handler = harness
@@ -77,11 +75,6 @@ pub(super) fn recorded_pr_harness(
     execution_id: &str,
 ) -> (TestHarness, Arc<crate::live_worker_state::LiveWorkerStateRegistry>) {
     let (mut harness, states) = armed_harness(db, execution_id);
-    harness
-        .handler
-        .feature_flags
-        .set("pr_created_proposals_seam", true)
-        .unwrap();
     // Simulate restart: no staged URL or retained nudge intent survives.
     harness.handler = harness
         .handler

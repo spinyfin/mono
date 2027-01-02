@@ -64,9 +64,7 @@ fn seed_evaluating_question(
             payload_json: &payload,
             idempotency_key: "gk-adv",
         },
-        ProposalApplyFlags::default()
-            .with_pr_created_proposals_seam(false)
-            .with_background_coordinator(true),
+        ProposalApplyFlags::default().with_background_coordinator(true),
     )
     .unwrap()
     .unwrap();

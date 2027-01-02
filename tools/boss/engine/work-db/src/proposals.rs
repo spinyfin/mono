@@ -292,24 +292,17 @@ impl WorkDb {
     }
 
     /// Observe question-worker liveness before applying a validated submission.
-    /// `pr_created_proposals_seam_enabled` is the caller's composed
-    /// `worker_proposals && pr_created_proposals_seam` value; only
-    /// [`proposal_apply::apply_pr_created`] reads it.
     pub fn submit_worker_proposal_with_guide_and_liveness(
         &self,
         input: SubmitWorkerProposalInput<'_>,
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
-        pr_created_proposals_seam_enabled: bool,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
         self.submit_worker_proposal_with_guide_liveness_and_flags(
             input,
             guide,
             pid_is_alive,
-            ProposalApplyFlags {
-                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                ..ProposalApplyFlags::default()
-            },
+            ProposalApplyFlags::default(),
         )
     }
 
@@ -1214,36 +1207,23 @@ mod test_support {
         /// [`Self::submit_worker_proposal_with_guide`] for that kind. Submitting
         /// one here is an error and stores nothing.
         ///
-        /// Equivalent to [`Self::submit_worker_proposal_with_flags`] with
-        /// `pr_created_proposals_seam_enabled: false` — the pre-migration apply
-        /// behaviour (see [`proposal_apply::apply_pr_created`]'s doc). Test-only
-        /// convenience; production submits go through the guide+liveness variant
-        /// with the live flag value.
+        /// Test-only convenience; production submits go through the
+        /// guide+liveness variant.
         #[doc(hidden)]
         pub fn submit_worker_proposal(
             &self,
             input: SubmitWorkerProposalInput<'_>,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_flags(input, false)
+            self.submit_worker_proposal_with_flags(input)
         }
 
         #[doc(hidden)]
-        /// See [`Self::submit_worker_proposal`]. `pr_created_proposals_seam_enabled`
-        /// is the caller's already-composed `worker_proposals && pr_created_proposals_seam`
-        /// value; only [`proposal_apply::apply_pr_created`] reads it, and every
-        /// other proposal kind ignores it.
+        /// See [`Self::submit_worker_proposal`].
         pub fn submit_worker_proposal_with_flags(
             &self,
             input: SubmitWorkerProposalInput<'_>,
-            pr_created_proposals_seam_enabled: bool,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_apply_flags(
-                input,
-                ProposalApplyFlags {
-                    pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                    ..ProposalApplyFlags::default()
-                },
-            )
+            self.submit_worker_proposal_with_apply_flags(input, ProposalApplyFlags::default())
         }
 
         #[doc(hidden)]
@@ -2552,13 +2532,7 @@ mod tests {
 
     /// A declaration must not replace an existing binding. Rejecting it keeps
     /// the durable proposal state aligned with the completion reader, which
-    /// must never finalize against a URL the applier declined to bind. This
-    /// hardening is gated on `pr_created_proposals_seam` (see
-    /// `proposal_apply::apply_pr_created`'s doc) — call
-    /// `submit_worker_proposal_with_flags` directly with the flag on so this
-    /// test actually exercises the hardened branch, rather than the
-    /// pre-migration one `submit_worker_proposal` (and every other test
-    /// using the `submit` helper) reproduces.
+    /// must never finalize against a URL the applier declined to bind.
     #[test]
     fn pr_created_does_not_overwrite_an_already_bound_pr_url() {
         let (_dir, db) = open_db();
@@ -2572,16 +2546,13 @@ mod tests {
             .unwrap();
 
         let outcome = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution_id,
-                    work_item_id: &chore_id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
-                    idempotency_key: "key-1",
-                },
-                true,
-            )
+            .submit_worker_proposal_with_flags(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &chore_id,
+                kind: ProposalKind::PrCreated,
+                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
+                idempotency_key: "key-1",
+            })
             .unwrap()
             .unwrap();
         assert_eq!(outcome.proposal.state, ProposalState::Rejected);

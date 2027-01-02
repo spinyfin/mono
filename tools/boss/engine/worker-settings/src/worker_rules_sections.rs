@@ -323,16 +323,10 @@ pub(crate) fn draft_directive(draft_pr_mode: bool, cube: &str) -> String {
 }
 
 /// The revision-rules sentence about what to do when blocked.
-pub(crate) fn revision_blocked_sentence(boss: &str, run_done_seam_enabled: bool) -> String {
-    let exit = if run_done_seam_enabled {
-        format!(
-            "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, adding the question flags when a decision is needed (do not also file `propose blocked` for it)"
-        )
-    } else {
-        format!(
-            "use `{boss} propose blocked --reason \"<specific question>\"` and stop your turn (this does not end the run by itself; stopping with it unresolved records the run as blocked)"
-        )
-    };
+pub(crate) fn revision_blocked_sentence(boss: &str) -> String {
+    let exit = format!(
+        "end the run with `{boss} propose done --outcome blocked --summary \"<blocker>\"`, adding the question flags when a decision is needed (do not also file `propose blocked` for it)"
+    );
     format!(
         "If a guard, policy, or decision blocks progress, {exit}. Never substitute a text marker after a refused proposal."
     )
