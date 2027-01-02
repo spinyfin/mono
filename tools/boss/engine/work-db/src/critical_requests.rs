@@ -25,44 +25,88 @@ pub enum CriticalJustification<'a> {
     CoordinatorReason(&'a str),
 }
 
+fn insert_critical_request_in_tx(
+    conn: &Connection,
+    ids: &[String],
+    why: CriticalJustification<'_>,
+) -> Result<(String, String, bool)> {
+    ensure!(!ids.is_empty() && ids.len() <= 50, "select between one and fifty items");
+    let (text, suggested, missing) = match why {
+        CriticalJustification::HumanAsk(ask) => (ask, false, "the human's verbatim ask"),
+        CriticalJustification::CoordinatorReason(reason) => (reason, true, "a short reason"),
+    };
+    ensure!(
+        !text.trim().is_empty() && text.len() <= 8000,
+        "provide {missing} (at most 8000 bytes)"
+    );
+    let pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM critical_requests WHERE resolved_at IS NULL AND expires_at > unixepoch()",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(pending < 5, "there are already five pending critical-priority requests");
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        ensure!(seen.insert(id), "duplicate work item");
+        let (name, priority): (String, String) = conn.query_row(
+            "SELECT name, priority FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        items.push(serde_json::json!({"id": id, "name": name, "priority": priority}));
+    }
+    let id = next_id("critical_request");
+    conn.execute(
+        "INSERT INTO critical_requests (id, items, ask, suggested, expires_at)
+         VALUES (?1, ?2, ?3, ?4, unixepoch() + 300)",
+        params![id, serde_json::to_string(&items)?, text, suggested],
+    )?;
+    Ok((id, text.to_owned(), suggested))
+}
+
 impl WorkDb {
     pub fn request_critical(&self, ids: &[String], why: CriticalJustification<'_>) -> Result<String> {
-        ensure!(!ids.is_empty() && ids.len() <= 50, "select between one and fifty items");
-        let (text, suggested, missing) = match why {
-            CriticalJustification::HumanAsk(ask) => (ask, false, "the human's verbatim ask"),
-            CriticalJustification::CoordinatorReason(reason) => (reason, true, "a short reason"),
-        };
-        ensure!(
-            !text.trim().is_empty() && text.len() <= 8000,
-            "provide {missing} (at most 8000 bytes)"
-        );
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let pending: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM critical_requests WHERE resolved_at IS NULL AND expires_at > unixepoch()",
-            [],
-            |row| row.get(0),
-        )?;
-        ensure!(pending < 5, "there are already five pending critical-priority requests");
-        let mut items = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for id in ids {
-            ensure!(seen.insert(id), "duplicate work item");
-            let (name, priority): (String, String) = tx.query_row(
-                "SELECT name, priority FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            items.push(serde_json::json!({"id": id, "name": name, "priority": priority}));
-        }
-        let id = next_id("critical_request");
-        tx.execute(
-            "INSERT INTO critical_requests (id, items, ask, suggested, expires_at)
-             VALUES (?1, ?2, ?3, ?4, unixepoch() + 300)",
-            params![id, serde_json::to_string(&items)?, text, suggested],
-        )?;
+        let (id, _, _) = insert_critical_request_in_tx(&tx, ids, why)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// A background coordinator request must belong to its evaluating event:
+    /// the active-turn and event-kind rules match other background mutations,
+    /// and the request commits together with its gatekeeper audit row.
+    pub fn request_critical_for_event(
+        &self,
+        binding: &crate::gatekeeper_guard::GatekeeperBinding,
+        ids: &[String],
+        why: CriticalJustification<'_>,
+    ) -> Result<String> {
+        ensure!(
+            matches!(why, CriticalJustification::CoordinatorReason(_)),
+            "background critical-priority requests require a reason"
+        );
+        let target = ids.first().cloned().unwrap_or_default();
+        self.gatekeeper_transaction(binding, |tx, _pending, event| {
+            if event.trigger_kind.is_ci_judgement() {
+                return Err(crate::gatekeeper_guard::refuse(
+                    boss_protocol::GatekeeperRefusal::Scope,
+                    "CI judgement events permit only the matching gatekeeper resolution.",
+                ));
+            }
+            let (id, text, _suggested) = insert_critical_request_in_tx(tx, ids, why)?;
+            let detail = serde_json::json!({
+                "item_ids": ids,
+                "reason": text,
+            });
+            Ok((
+                id,
+                boss_protocol::GatekeeperActionKind::RequestCriticalPriority,
+                target.clone(),
+                detail,
+            ))
+        })
     }
 
     pub fn list_critical_requests(&self) -> Result<Vec<serde_json::Value>> {

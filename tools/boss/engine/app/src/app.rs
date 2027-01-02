@@ -1499,6 +1499,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::HUMAN_GATE_QUESTION_GUARD_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS.name,
+            &feature_flags
+                .is_enabled(&crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS)
+                .to_string(),
+        )?;
         work_db.set_runbook_surface(feature_flags.is_enabled(&boss_work_db::flags::RUNBOOK_SURFACE))?;
         work_db.set_provider_stall_move(feature_flags.is_enabled(&boss_provider_stall::flags::PROVIDER_STALL_MOVE))?;
         work_db.set_metadata(

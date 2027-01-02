@@ -206,6 +206,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     case linkBossBug
     case fileBossBug
     case searchBossBugs
+    case requestCriticalPriority
     case unknown(String)
 
     init(rawValue: String) {
@@ -229,6 +230,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case "link_boss_bug": self = .linkBossBug
         case "file_boss_bug": self = .fileBossBug
         case "search_boss_bugs": self = .searchBossBugs
+        case "request_critical_priority": self = .requestCriticalPriority
         default: self = .unknown(rawValue)
         }
     }
@@ -254,6 +256,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "link_boss_bug"
         case .fileBossBug: return "file_boss_bug"
         case .searchBossBugs: return "search_boss_bugs"
+        case .requestCriticalPriority: return "request_critical_priority"
         case .unknown(let raw): return raw
         }
     }
@@ -274,6 +277,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "Existing bug"
         case .fileBossBug: return "Filed bug"
         case .searchBossBugs: return "Searched Boss bugs"
+        case .requestCriticalPriority: return "Requested critical priority"
         case .probeLiveWorker: return "Probed worker"
         case .stopWorker: return "Stopped worker"
         case .restartWorker: return "Restarted worker"
@@ -299,6 +303,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "link"
         case .fileBossBug: return "ladybug"
         case .searchBossBugs: return "magnifyingglass"
+        case .requestCriticalPriority: return "exclamationmark.triangle"
         case .probeLiveWorker: return "bubble.left.and.text.bubble.right"
         case .stopWorker: return "stop.circle"
         case .restartWorker: return "arrow.clockwise"

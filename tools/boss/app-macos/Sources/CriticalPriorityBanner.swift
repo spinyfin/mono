@@ -61,7 +61,7 @@ struct CriticalPriorityBanner: View {
                                 Text(ask).textSelection(.enabled)
                             case .coordinatorSuggestion(let reason):
                                 Text("The coordinator is suggesting this. You have not asked for it. Why:").bold()
-                                Text(reason).textSelection(.enabled)
+                                EngineText(reason).textSelection(.enabled)
                             }
                             Text(request.items.joined(separator: "\n")).textSelection(.enabled)
                         }.frame(maxWidth: .infinity, alignment: .leading)

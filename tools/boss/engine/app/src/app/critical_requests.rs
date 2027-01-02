@@ -92,9 +92,21 @@ async fn handle_inner(ctx: Dispatch, op: CriticalOp) {
                     }
                 }
             }
-            ctx.work_db
-                .request_critical(&resolved, why)
-                .map(|id| FrontendEvent::CriticalPriorityRequested { id })
+            let request_result = if background {
+                let binding = state
+                    .background
+                    .bg_coordinator_event
+                    .lock()
+                    .expect("background event mutex poisoned")
+                    .clone();
+                match binding {
+                    Some(binding) => ctx.work_db.request_critical_for_event(&binding, &resolved, why),
+                    None => Err(anyhow::anyhow!("No evaluating turn is bound.")),
+                }
+            } else {
+                ctx.work_db.request_critical(&resolved, why)
+            };
+            request_result.map(|id| FrontendEvent::CriticalPriorityRequested { id })
         }
         CriticalOp::List => ctx
             .work_db

@@ -50,6 +50,10 @@ boss_feature_flags::declare_flags! {
     };
 }
 
+/// Metadata mirror key for the `coordinator_critical_suggestions` kill switch.
+/// The flag is declared in the app crate; work-db reads the mirrored value.
+pub const COORDINATOR_CRITICAL_SUGGESTIONS_KEY: &str = "coordinator_critical_suggestions";
+
 pub(crate) fn enabled(conn: &crate::Connection) -> crate::Result<bool> {
     crate::placement_switch::enabled(conn, RUNBOOK_SURFACE.name)
 }

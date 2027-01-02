@@ -215,8 +215,9 @@ pub(crate) use work_update_args::*;
 #[cfg(test)]
 mod create_target_repo_tests;
 #[cfg(test)]
-mod set_doc_parse_tests;
+mod request_critical_tests;
 #[cfg(test)]
+mod set_doc_parse_tests;
 mod tests;
 #[cfg(test)]
 mod work_item_id_surface_tests;

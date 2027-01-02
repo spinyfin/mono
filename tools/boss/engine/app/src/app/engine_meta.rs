@@ -497,6 +497,14 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS.name
+                && let Err(err) = server_state
+                    .work_db
+                    .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::FORWARDED_CARD_DECISION_FLAG
                 && let Err(err) = server_state.work_db.set_forwarded_card_decision(enabled)
             {
@@ -861,6 +869,14 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == crate::flags::HUMAN_TASK_PLACEMENT.name
                 && let Err(err) = server_state.work_db.set_human_task_placement(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS.name
+                && let Err(err) = server_state
+                    .work_db
+                    .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
