@@ -875,9 +875,10 @@ impl CheckRunner {
         if !self.is_surface_enabled().await {
             return Err(RunbookSurfaceDisabled.into());
         }
-        if spec.parameters.get("mode").and_then(Value::as_str) == Some("testflight_release")
-            || spec.parameters.contains_key("bundle_id")
-        {
+        if let Err(message) = spec.validate_composite() {
+            return Ok(CheckEvaluation::fail_malformed(message));
+        }
+        if spec.parameters.get("mode").and_then(Value::as_str) == Some("testflight_release") {
             return self.evaluate_s7_release(step_state, spec).await;
         }
 
@@ -970,29 +971,14 @@ impl CheckRunner {
             ));
         };
 
-        let org = spec.parameters.get("org").and_then(Value::as_str).unwrap_or("flunge");
-        let pipeline = spec
-            .parameters
-            .get("pipeline")
-            .and_then(Value::as_str)
-            .unwrap_or("mono-boss-ios-release");
-        let branch = spec.parameters.get("branch").and_then(Value::as_str).unwrap_or("main");
-        let enabled_env = spec
-            .parameters
-            .get("enabled_env")
-            .and_then(Value::as_str)
-            .unwrap_or("BOSS_IOS_TESTFLIGHT_ENABLED");
-        let bundle_id = spec
-            .parameters
-            .get("bundle_id")
-            .and_then(Value::as_str)
-            .unwrap_or("dev.spinyfin.bossios");
-        let marketing_version = spec
-            .parameters
-            .get("marketing_version")
-            .and_then(Value::as_str)
-            .unwrap_or("1.0.0");
-
+        let org = spec.parameters["org"].as_str().expect("validated release spec");
+        let pipeline = spec.parameters["pipeline"].as_str().expect("validated release spec");
+        let branch = spec.parameters["branch"].as_str().expect("validated release spec");
+        let enabled_env = spec.parameters["enabled_env"].as_str().expect("validated release spec");
+        let bundle_id = spec.parameters["bundle_id"].as_str().expect("validated release spec");
+        let marketing_version = spec.parameters["marketing_version"]
+            .as_str()
+            .expect("validated release spec");
         let Some(pipeline_json) = bk.get_pipeline(org, pipeline).await? else {
             return Ok(CheckEvaluation::not_yet_present(format!(
                 "Pipeline {org}/{pipeline} does not exist yet"
@@ -1016,6 +1002,15 @@ impl CheckRunner {
             },
         };
 
+        let context = ReleaseCheckContext::builder()
+            .bk(&bk)
+            .asc(&asc)
+            .org(org)
+            .pipeline(pipeline)
+            .app_id(&app_id)
+            .marketing_version(marketing_version)
+            .build();
+
         // Path (1): Once S7 has persisted verified_build_number N, re-check N directly.
         if let Some(verified) = step_state
             .evidence_detail
@@ -1024,29 +1019,25 @@ impl CheckRunner {
             .filter(|v| v.buildkite_build_number > 0)
         {
             let verified_num = verified.buildkite_build_number;
-            let (eval, is_expired) = self
-                .verify_direct_build(&bk, &asc, org, pipeline, &app_id, marketing_version, verified_num)
-                .await?;
+            let (eval, is_expired) = self.verify_direct_build(&context, verified_num).await?;
             if eval.outcome == CheckOutcome::Pass || !eval.poll_hints.is_empty() {
                 return Ok(eval);
             }
             // If #N expired after TestFlight's 90-day window, try adopting a newer
             // passed + VALID + unexpired release build before reporting regression.
+            // While a replacement is still building, keep reporting the expired build
+            // as a failure but carry its poll hints so polling continues.
             if is_expired
                 && let Some(replacement) = self
-                    .find_recent_matching_build(
-                        &bk,
-                        &asc,
-                        org,
-                        pipeline,
-                        branch,
-                        &app_id,
-                        marketing_version,
-                        Some(verified_num),
-                    )
+                    .find_recent_matching_build(&context, branch, Some(verified_num))
                     .await?
             {
-                return Ok(replacement);
+                if replacement.outcome == CheckOutcome::Pass {
+                    return Ok(replacement);
+                }
+                if replacement.outcome == CheckOutcome::InProgress {
+                    return Ok(eval.with_poll_hints(replacement.poll_hints));
+                }
             }
             return Ok(eval);
         }
@@ -1057,17 +1048,12 @@ impl CheckRunner {
             .as_ref()
             .and_then(|c| extract_pinned_build_number(&c.note))
         {
-            let (eval, _) = self
-                .verify_direct_build(&bk, &asc, org, pipeline, &app_id, marketing_version, pinned)
-                .await?;
+            let (eval, _) = self.verify_direct_build(&context, pinned).await?;
             return Ok(eval);
         }
 
         // Path (2b): Manually started build uses per_page=25 search only until first match.
-        match self
-            .find_recent_matching_build(&bk, &asc, org, pipeline, branch, &app_id, marketing_version, None)
-            .await?
-        {
+        match self.find_recent_matching_build(&context, branch, None).await? {
             Some(found) => Ok(found),
             None => Ok(CheckEvaluation::not_yet_present(format!(
                 "No passed {branch} build with a VALID unexpired App Store Connect build found yet"
@@ -1075,17 +1061,19 @@ impl CheckRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn verify_direct_build(
         &self,
-        bk: &BuildkiteApiAdapter,
-        asc: &AscApiAdapter,
-        org: &str,
-        pipeline: &str,
-        app_id: &str,
-        marketing_version: &str,
+        context: &ReleaseCheckContext<'_>,
         build_number: u64,
     ) -> Result<(CheckEvaluation, bool)> {
+        let ReleaseCheckContext {
+            bk,
+            asc,
+            org,
+            pipeline,
+            app_id,
+            marketing_version,
+        } = *context;
         let Some(bk_build) = bk.get_build(org, pipeline, build_number).await? else {
             return Ok((
                 CheckEvaluation::not_yet_present(format!(
@@ -1096,7 +1084,7 @@ impl CheckRunner {
         };
         if bk_build.is_in_flight() {
             return Ok((
-                CheckEvaluation::not_yet_present(format!(
+                CheckEvaluation::in_progress(format!(
                     "1/2 pending: Buildkite build #{build_number} is {}",
                     bk_build.state
                 ))
@@ -1116,7 +1104,7 @@ impl CheckRunner {
 
         let Some(asc_build) = asc.lookup_build_by_number(app_id, build_number).await? else {
             return Ok((
-                CheckEvaluation::not_yet_present(format!(
+                CheckEvaluation::in_progress(format!(
                     "1/2 passed: Buildkite #{build_number} passed · Waiting for build {build_number} in App Store Connect"
                 ))
                 .with_poll_hints(vec![PollHint::AscBuild {
@@ -1149,7 +1137,7 @@ impl CheckRunner {
                     }),
                 },
             ),
-            "PROCESSING" => CheckEvaluation::not_yet_present(format!(
+            "PROCESSING" => CheckEvaluation::in_progress(format!(
                 "1/2 passed: Buildkite #{build_number} passed · Waiting on ASC processingState=PROCESSING"
             ))
             .with_poll_hints(AscApiAdapter::poll_hint_for_build(app_id, build_number, &asc_build)),
@@ -1160,18 +1148,20 @@ impl CheckRunner {
         Ok((eval, false))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn find_recent_matching_build(
         &self,
-        bk: &BuildkiteApiAdapter,
-        asc: &AscApiAdapter,
-        org: &str,
-        pipeline: &str,
+        context: &ReleaseCheckContext<'_>,
         branch: &str,
-        app_id: &str,
-        marketing_version: &str,
         min_exclusive_build: Option<u64>,
     ) -> Result<Option<CheckEvaluation>> {
+        let ReleaseCheckContext {
+            bk,
+            asc,
+            org,
+            pipeline,
+            app_id,
+            marketing_version,
+        } = *context;
         let bk_builds = bk.list_recent_builds(org, pipeline, branch, 25).await?;
         let asc_builds = asc.list_recent_builds(app_id, 25).await?;
 
@@ -1205,7 +1195,7 @@ impl CheckRunner {
         // If any recent main build is still running or ASC build is PROCESSING, arm polling.
         if let Some(in_flight) = bk_builds.iter().find(|b| b.is_in_flight()) {
             return Ok(Some(
-                CheckEvaluation::not_yet_present(format!(
+                CheckEvaluation::in_progress(format!(
                     "Buildkite build #{0} on {branch} is {1}",
                     in_flight.number, in_flight.state
                 ))
@@ -1218,7 +1208,7 @@ impl CheckRunner {
             && let Ok(num) = processing.version.parse::<u64>()
         {
             return Ok(Some(
-                CheckEvaluation::not_yet_present(format!("Waiting on ASC build {num} (processingState=PROCESSING)"))
+                CheckEvaluation::in_progress(format!("Waiting on ASC build {num} (processingState=PROCESSING)"))
                     .with_poll_hints(AscApiAdapter::poll_hint_for_build(app_id, num, processing)),
             ));
         }
@@ -1238,8 +1228,11 @@ impl CheckRunner {
             CheckKind::BuildkiteApi => (DEFAULT_BUILDKITE_TIMEOUT, MAX_BUILDKITE_TIMEOUT),
             CheckKind::AppleSigningFiles => (DEFAULT_APPLE_SIGNING_TIMEOUT, MAX_APPLE_SIGNING_TIMEOUT),
             CheckKind::Composite => {
+                let release_form = spec.parameters.get("mode").and_then(Value::as_str) == Some("testflight_release");
                 let sum: Duration = spec.all_of.iter().map(|child| self.timeout_for_spec(child)).sum();
-                let default = if sum.is_zero() {
+                let default = if release_form {
+                    (DEFAULT_BUILDKITE_TIMEOUT + DEFAULT_ASC_TIMEOUT).min(self.config.max_timeout)
+                } else if sum.is_zero() {
                     self.config.default_timeout
                 } else {
                     sum.min(self.config.max_timeout)
@@ -1264,4 +1257,16 @@ impl CheckRunner {
             .or_insert_with(|| Arc::new(Semaphore::new(limit)))
             .clone()
     }
+}
+
+// Shared service and release identity for direct and recent-build verification.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct ReleaseCheckContext<'a> {
+    bk: &'a BuildkiteApiAdapter,
+    asc: &'a AscApiAdapter,
+    org: &'a str,
+    pipeline: &'a str,
+    app_id: &'a str,
+    marketing_version: &'a str,
 }

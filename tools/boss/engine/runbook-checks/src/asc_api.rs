@@ -269,10 +269,19 @@ impl AscApiAdapter {
         {
             return Err(RunbookSurfaceDisabled.into());
         }
-        self.client
+        let response = self
+            .client
             .get(path_and_query)
             .await
-            .map_err(|err| CheckUnavailableError(format!("ASC transport error: {err}")).into())
+            .map_err(|err| anyhow::Error::from(CheckUnavailableError(format!("ASC transport error: {err}"))))?;
+        if matches!(response.status, 401 | 403) && !is_pla_agreement_error(response.status, &response.body) {
+            return Err(CheckUnavailableError(format!(
+                "App Store Connect credential needs attention (HTTP {})",
+                response.status
+            ))
+            .into());
+        }
+        Ok(response)
     }
 
     pub async fn evaluate(&self, spec: &CheckSpec) -> Result<CheckEvaluation> {

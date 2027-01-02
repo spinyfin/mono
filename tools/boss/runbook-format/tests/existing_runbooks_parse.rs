@@ -19,6 +19,33 @@ fn codes(source: &str) -> Vec<&'static str> {
 }
 
 #[test]
+fn release_spec_is_explicit_complete_and_cannot_discard_children() {
+    let release = "kind: composite\nmode: testflight_release\norg: flunge\npipeline: release\nbranch: main\nenabled_env: ENABLED\nbundle_id: dev.example.app\nmarketing_version: '1.0.0'";
+    assert!(parse(&step("release", release)).is_ok());
+    for invalid in [
+        release.replace("mode: testflight_release\n", ""),
+        release.replace("mode: testflight_release", "mode: other"),
+        release.replace("org: flunge\n", ""),
+        release.replace("pipeline: release\n", ""),
+        release.replace("branch: main\n", ""),
+        release.replace("enabled_env: ENABLED\n", ""),
+        release.replace("bundle_id: dev.example.app\n", ""),
+        release.replace("marketing_version: '1.0.0'", "marketing_version: ''"),
+        format!("{release}\nall_of:\n  - kind: buildkite_api\n    pipeline: ignored"),
+        format!("{release}\nunrecognized: true"),
+    ] {
+        assert!(codes(&step("release", &invalid)).contains(&"check-spec"), "{invalid}");
+    }
+    assert!(
+        parse(&step(
+            "composite",
+            "kind: composite\nall_of:\n  - kind: buildkite_api\n    pipeline: release"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
 fn existing_ci_headers_hosts_commands_and_legacy_lint() {
     let book = parse(CI).unwrap();
     assert!(book.is_runbook);

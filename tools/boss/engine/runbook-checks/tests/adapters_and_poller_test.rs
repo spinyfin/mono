@@ -23,7 +23,7 @@ use boss_runbook_checks::buildkite_api::{
 use boss_runbook_checks::engine_state::parse_boss_full_version;
 use boss_runbook_checks::poller::{ActiveBuildPoller, DEFAULT_MAX_POLL_DURATION, next_poll_delay};
 use boss_runbook_checks::redact::scrub;
-use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, RunCheckRequest};
+use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, PollHint, RunCheckRequest};
 
 fn open_db() -> (TempDir, WorkDb) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -171,12 +171,7 @@ order: sequential
   bundle_id: dev.spinyfin.bossios
   app_id: "6739000001"
   marketing_version: "1.0.0"
-  all_of:
-    - kind: buildkite_api
-      org: flunge
-      pipeline: mono-boss-ios-release
-    - kind: asc_api
-      endpoint: /v1/builds?filter[app]=6739000001&limit=1
+  enabled_env: BOSS_IOS_TESTFLIGHT_ENABLED
   ```
 
 - [ ] Install on iPhone and connect {#phone-connect who=person after=enable-and-build}
@@ -945,6 +940,212 @@ async fn s7_uses_separate_expired_attribute_and_adopts_newer_valid_build() {
             .buildkite_build_number,
         50
     );
+}
+
+async fn mount_s7_expiry_servers(
+    bk_server: &MockServer,
+    asc_server: &MockServer,
+    bk_recent_builds: serde_json::Value,
+    asc_recent_builds: serde_json::Value,
+) {
+    bk_server.reset().await;
+    asc_server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/organizations/flunge/pipelines/mono-boss-ios-release"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "slug": "mono-boss-ios-release",
+            "env": { "BOSS_IOS_TESTFLIGHT_ENABLED": "1" }
+        })))
+        .mount(bk_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/v2/organizations/flunge/pipelines/mono-boss-ios-release/builds/42",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 42, "state": "passed", "branch": "main"
+        })))
+        .mount(bk_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/organizations/flunge/pipelines/mono-boss-ios-release/builds"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(bk_recent_builds))
+        .mount(bk_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/builds"))
+        .and(query_param("filter[app]", "6739000001"))
+        .and(query_param("filter[version]", "42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{
+                "id": "b42",
+                "attributes": { "version": "42", "processingState": "VALID", "expired": true }
+            }]
+        })))
+        .mount(asc_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/builds"))
+        .and(query_param("filter[app]", "6739000001"))
+        .and(query_param("sort", "-uploadedDate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(asc_recent_builds))
+        .mount(asc_server)
+        .await;
+}
+
+#[tokio::test]
+async fn s7_expired_build_keeps_polling_a_building_replacement_until_it_is_valid() {
+    let (_dir, db) = open_db();
+    let task_id = create_human_task(&db, "S7 expiry polling");
+    let md = s7_and_s8_markdown();
+    let def = parse_runbook(md);
+    let run_id = db.reconcile_runbook(&task_id, md, None).unwrap();
+
+    let s7_fp = step_state(&db, &task_id, "enable-and-build").check_fingerprint_sha256;
+    db.record_runbook_check(
+        &run_id,
+        "enable-and-build",
+        &boss_engine_storage_values::runbook::RunbookCheckResult::builder()
+            .check_fingerprint_sha256(s7_fp)
+            .outcome(CheckOutcome::Pass)
+            .reason(boss_engine_storage_values::runbook::CheckReason::Explicit)
+            .summary("2/2 passed")
+            .detail(boss_engine_storage_values::runbook::StepEvidenceDetail {
+                signing: None,
+                verified_build: Some(boss_engine_storage_values::runbook::VerifiedBuild {
+                    marketing_version: "1.0.0".into(),
+                    buildkite_build_number: 42,
+                    testflight_build_numbers: vec!["42".into()],
+                }),
+            })
+            .build(),
+    )
+    .unwrap();
+    assert_eq!(step_state(&db, &task_id, "enable-and-build").state, StepState::Checked);
+
+    let bk_server = MockServer::start().await;
+    let asc_server = MockServer::start().await;
+    let bk_client =
+        Arc::new(HttpBuildkiteClient::with_base_url(bk_server.uri(), "bkua_token_123456789012345").unwrap());
+    let asc_client = Arc::new(HttpAscClient::with_base_url(asc_server.uri(), Arc::new(StaticJwt)).unwrap());
+    let poller = ActiveBuildPoller::default();
+    poller.add_subscriber(&run_id).await;
+    let runner = CheckRunner::new(
+        db.clone(),
+        CheckRunnerConfig::default(),
+        Some(asc_client),
+        Some(bk_client),
+        poller.clone(),
+    );
+    runner.register_run(&task_id, def.clone()).await;
+
+    // Replacement build #50 is still running in Buildkite: report expiry as a
+    // failure but keep polling the replacement.
+    mount_s7_expiry_servers(
+        &bk_server,
+        &asc_server,
+        json!([
+            { "number": 50, "state": "running", "branch": "main" },
+            { "number": 42, "state": "passed", "branch": "main" }
+        ]),
+        json!({
+            "data": [
+                { "id": "b42", "attributes": { "version": "42", "processingState": "VALID", "expired": true } }
+            ]
+        }),
+    )
+    .await;
+    let response = runner
+        .run_step(
+            &def,
+            RunCheckRequest::builder()
+                .work_item_id(&task_id)
+                .step_id("enable-and-build")
+                .reason(CheckTriggerReason::Explicit)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.outcome, Some(CheckOutcome::FailMalformed));
+    assert_eq!(
+        response.poll_hints,
+        vec![PollHint::BuildkiteBuild {
+            org: "flunge".into(),
+            pipeline: "mono-boss-ios-release".into(),
+            build_number: 50,
+        }]
+    );
+    assert_eq!(
+        step_state(&db, &task_id, "enable-and-build").state,
+        StepState::Regressed
+    );
+    assert_eq!(poller.armed_count().await, 1);
+
+    // Buildkite passed but ASC is still PROCESSING: the poller stays armed on ASC.
+    mount_s7_expiry_servers(
+        &bk_server,
+        &asc_server,
+        json!([
+            { "number": 50, "state": "passed", "branch": "main" },
+            { "number": 42, "state": "passed", "branch": "main" }
+        ]),
+        json!({
+            "data": [
+                { "id": "b50", "attributes": { "version": "50", "processingState": "PROCESSING", "expired": false } },
+                { "id": "b42", "attributes": { "version": "42", "processingState": "VALID", "expired": true } }
+            ]
+        }),
+    )
+    .await;
+    let mut poll_at = Instant::now() + Duration::from_secs(31);
+    let polled = runner.tick_poller(poll_at).await.unwrap();
+    assert_eq!(polled.len(), 1);
+    assert_eq!(polled[0].outcome, Some(CheckOutcome::FailMalformed));
+    assert_eq!(
+        polled[0].poll_hints,
+        vec![PollHint::AscBuild {
+            app_id: "6739000001".into(),
+            build_number: 50,
+        }]
+    );
+    assert_eq!(
+        step_state(&db, &task_id, "enable-and-build").state,
+        StepState::Regressed
+    );
+    assert_eq!(poller.armed_count().await, 1);
+
+    // Replacement #50 is now passed and VALID: adopt it as CHECKED.
+    mount_s7_expiry_servers(
+        &bk_server,
+        &asc_server,
+        json!([
+            { "number": 50, "state": "passed", "branch": "main" },
+            { "number": 42, "state": "passed", "branch": "main" }
+        ]),
+        json!({
+            "data": [
+                { "id": "b50", "attributes": { "version": "50", "processingState": "VALID", "expired": false } },
+                { "id": "b42", "attributes": { "version": "42", "processingState": "VALID", "expired": true } }
+            ]
+        }),
+    )
+    .await;
+    poll_at += Duration::from_secs(31);
+    let adopted = runner.tick_poller(poll_at).await.unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].outcome, Some(CheckOutcome::Pass));
+    let updated = step_state(&db, &task_id, "enable-and-build");
+    assert_eq!(updated.state, StepState::Checked);
+    assert_eq!(
+        updated
+            .evidence_detail
+            .unwrap()
+            .verified_build
+            .unwrap()
+            .buildkite_build_number,
+        50
+    );
+    assert_eq!(poller.armed_count().await, 0);
 }
 
 #[tokio::test]

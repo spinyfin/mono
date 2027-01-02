@@ -215,13 +215,24 @@ impl BuildkiteApiAdapter {
         {
             return Err(RunbookSurfaceDisabled.into());
         }
-        self.client
-            .get(path_and_query)
-            .await
-            .map_err(|err| CheckUnavailableError(format!("Buildkite transport error: {err}")).into())
+        let response =
+            self.client.get(path_and_query).await.map_err(|err| {
+                anyhow::Error::from(CheckUnavailableError(format!("Buildkite transport error: {err}")))
+            })?;
+        if matches!(response.status, 401 | 403) {
+            return Err(CheckUnavailableError(format!(
+                "Buildkite credential needs attention (HTTP {})",
+                response.status
+            ))
+            .into());
+        }
+        Ok(response)
     }
 
     pub async fn evaluate(&self, spec: &CheckSpec) -> Result<CheckEvaluation> {
+        if let Err(message) = validate_parameters(spec) {
+            return Ok(CheckEvaluation::fail_malformed(message));
+        }
         let org = spec.parameters.get("org").and_then(Value::as_str).unwrap_or("flunge");
 
         if let Some(secrets) = spec.parameters.get("required_secrets").and_then(Value::as_array) {
@@ -497,9 +508,39 @@ impl BuildkiteApiAdapter {
 
         if let Some(want_repo) = spec.parameters.get("repository").and_then(Value::as_str) {
             let repo = pipeline_json.get("repository").and_then(Value::as_str).unwrap_or("");
-            if !repo.contains(want_repo) {
+            let expected = git_utils::repo_slug::canonical_slug(want_repo);
+            if expected.is_none() || git_utils::repo_slug::canonical_slug(repo) != expected {
                 return Ok(CheckEvaluation::fail_malformed(format!(
                     "Pipeline {org}/{pipeline} repository \"{repo}\" does not match \"{want_repo}\""
+                )));
+            }
+        }
+        if let Some(file) = spec.parameters.get("expect_pipeline_file").and_then(Value::as_str) {
+            let configuration = match pipeline_json.get("configuration").and_then(Value::as_str) {
+                Some(yaml) => {
+                    serde_yaml::from_str::<Value>(yaml).context("invalid Buildkite pipeline configuration")?
+                }
+                None => pipeline_json.clone(),
+            };
+            let command = format!("buildkite-agent pipeline upload {file}");
+            let uploads_file = configuration
+                .get("steps")
+                .and_then(Value::as_array)
+                .is_some_and(|steps| {
+                    steps.iter().any(|step| {
+                        let value = step.get("command").or_else(|| step.get("commands"));
+                        match value {
+                            Some(Value::String(value)) => value.trim() == command,
+                            Some(Value::Array(values)) => {
+                                values.iter().any(|v| v.as_str().is_some_and(|v| v.trim() == command))
+                            }
+                            _ => false,
+                        }
+                    })
+                });
+            if !uploads_file {
+                return Ok(CheckEvaluation::fail_malformed(format!(
+                    "Pipeline {org}/{pipeline} must upload {file}"
                 )));
             }
         }
@@ -580,6 +621,32 @@ impl BuildkiteApiAdapter {
             "Pipeline {org}/{pipeline} matches expected configuration"
         )))
     }
+}
+
+fn validate_parameters(spec: &CheckSpec) -> Result<(), String> {
+    let secrets = spec.parameters.contains_key("required_secrets");
+    for (key, value) in &spec.parameters {
+        let valid = match key.as_str() {
+            "org" | "pipeline" => value.as_str().is_some_and(|v| !v.trim().is_empty()),
+            "timeout_seconds" => value.as_u64().is_some(),
+            "cluster" | "pipeline_slug" if secrets => value.as_str().is_some_and(|v| !v.trim().is_empty()),
+            "required_secrets" => value.as_array().is_some_and(|items| {
+                !items.is_empty() && items.iter().all(|v| v.as_str().is_some_and(|v| !v.trim().is_empty()))
+            }),
+            "repository" | "default_branch" | "expect_schedule_cron" | "expect_pipeline_file" if !secrets => {
+                value.as_str().is_some_and(|v| !v.trim().is_empty())
+            }
+            "expect_push_pr_disabled" if !secrets => value.is_boolean(),
+            "expect_env" if !secrets => value
+                .as_object()
+                .is_some_and(|env| !env.is_empty() && env.values().all(|v| value_to_string(v).is_some())),
+            _ => return Err(format!("unsupported buildkite_api parameter: {key}")),
+        };
+        if !valid {
+            return Err(format!("invalid buildkite_api parameter: {key}"));
+        }
+    }
+    Ok(())
 }
 
 fn value_to_string(v: &Value) -> Option<String> {

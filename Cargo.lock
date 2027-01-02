@@ -1888,6 +1888,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-feature-flags",
  "boss-gh-telemetry",
  "boss-github",
  "boss-task-scope",
@@ -3157,6 +3158,7 @@ dependencies = [
  "boss-work-db-test-support",
  "chrono",
  "futures",
+ "git-utils",
  "regex",
  "reqwest",
  "serde",

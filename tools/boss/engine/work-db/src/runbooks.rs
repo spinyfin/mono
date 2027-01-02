@@ -234,8 +234,9 @@ impl WorkDb {
             "check definition changed while evaluation was running"
         );
         let in_flight = matches!(previous.state, StepState::AwaitingApproval | StepState::AgentRunning);
-        let preserve_in_flight =
-            result.outcome != CheckOutcome::Pass && result.reason != CheckReason::PostAction && in_flight;
+        let preserve_in_flight = result.outcome != CheckOutcome::Pass
+            && (result.reason != CheckReason::PostAction || result.outcome == CheckOutcome::InProgress)
+            && in_flight;
         let state = if preserve_in_flight {
             match previous.state {
                 StepState::AwaitingApproval => "AWAITING_APPROVAL",
@@ -249,6 +250,8 @@ impl WorkDb {
         } else {
             match result.outcome {
                 CheckOutcome::Pass => "CHECKED",
+                CheckOutcome::InProgress if previous.state == StepState::Checked => "CHECKED",
+                CheckOutcome::InProgress => "READY",
                 _ if previous.satisfied_at.is_some() => "REGRESSED",
                 CheckOutcome::NotYetPresent
                     if result.reason == CheckReason::Passive
@@ -269,9 +272,11 @@ impl WorkDb {
         let replacement_release =
             already_checked && matches!((old_build, new_build), (Some(old), Some(new)) if old != new);
         let update_satisfied_at = state == "CHECKED" && (!already_checked || replacement_release);
+        let clear_stale = result.outcome != CheckOutcome::InProgress;
         let now = now_string();
         tx.execute(
-            "UPDATE runbook_step_states SET state = ?3, check_stale = 0, last_checked_at = ?4,
+            "UPDATE runbook_step_states SET state = ?3,
+            check_stale = CASE WHEN ?9 THEN 0 ELSE check_stale END, last_checked_at = ?4,
             satisfied_at = CASE WHEN ?7 THEN ?4 ELSE satisfied_at END,
             regressed_at = CASE WHEN ?3 = 'REGRESSED' THEN COALESCE(regressed_at, ?4) ELSE NULL END,
             evidence_summary = ?5, evidence_detail_json = COALESCE(?6, evidence_detail_json),
@@ -286,7 +291,8 @@ impl WorkDb {
                 result.summary,
                 result.detail.as_ref().map(serde_json::to_string).transpose()?,
                 update_satisfied_at,
-                preserve_in_flight
+                preserve_in_flight,
+                clear_stale
             ],
         )?;
         event(&tx, run, step, state, "check", &result.summary)?;
