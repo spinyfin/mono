@@ -788,6 +788,8 @@ extension ChatViewModel {
             receiveWorkItemCost(report, requestId: requestId)
         case .routeDecisions(let decisions, let requestId):
             receiveRouteDecisions(decisions, requestId: requestId)
+        case .routerState(let report, let requestId):
+            receiveRouterState(report, requestId: requestId)
         case .executionRouteDecisions(let executionId, let decisions, let requestId):
             receiveExecutionRouteDecisions(executionId: executionId, decisions: decisions, requestId: requestId)
         case .activityFeed(let page, let requestId):

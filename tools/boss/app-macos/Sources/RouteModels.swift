@@ -498,3 +498,400 @@ enum RouteFormatter {
         return trimmed.isEmpty ? nil : trimmed
     }
 }
+
+// MARK: - Router state (Capacity tab)
+
+/// The engine's read-only capacity projection: per-driver switch, health,
+/// allowances and windows, plus the classes whose policy fit has one driver.
+struct RouterStateReport: Codable, Equatable, Sendable {
+    var generatedAtEpochS: Int64
+    var policyDigest: String
+    var drivers: [RouteDriverState]
+    var singleDriverClasses: [RouteSingleDriverClass]
+
+    static func parse(_ value: Any) -> RouterStateReport? {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value)
+        else { return nil }
+        return parse(data: data)
+    }
+
+    static func parse(data: Data) -> RouterStateReport? {
+        try? RouteJSON.decoder.decode(RouterStateReport.self, from: data)
+    }
+}
+
+struct RouteDriverState: Codable, Equatable, Identifiable, Sendable {
+    var driver: String
+    var enabled: Bool
+    /// `healthy` or `held`; active holds are listed separately.
+    var health: String
+    var holds: [RouteHold]
+    var concurrency: RouteConcurrencyCap?
+    /// Funded-credit coverage; `nil` when the driver has no projection or no
+    /// observation. See `RouteCreditCoverage`.
+    var creditCoverage: RouteCreditCoverage?
+    var runningWorkers: UInt32
+    /// Effective capacity band for ordinary start work, not a launch verdict.
+    var band: String
+    /// Thousandths of a worker; `nil` when a required allowance is unknown.
+    var sustainableWorkersMilli: UInt32?
+    var allowances: [RouteAllowanceState]
+
+    var id: String { driver }
+}
+
+struct RouteHold: Codable, Equatable, Identifiable, Sendable {
+    var reason: String
+    var nextEligibleAt: Int64?
+
+    var id: String { "\(reason)-\(nextEligibleAt.map(String.init) ?? "")" }
+}
+
+struct RouteConcurrencyCap: Codable, Equatable, Sendable {
+    var limit: UInt32
+    var occupancy: UInt32
+    var nextEligibleAt: Int64?
+    var reason: String?
+}
+
+struct RouteCreditCoverage: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var available: Bool
+}
+
+struct RouteAllowanceState: Codable, Equatable, Identifiable, Sendable {
+    var allowance: String
+    var consumers: [String]
+    var runningWorkers: UInt32
+    var band: String
+    var sustainableWorkersMilli: UInt32?
+    var windows: [RouteWindowState]
+
+    var id: String { allowance }
+}
+
+struct RouteWindowState: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var role: String
+    var status: String
+    var includedBudget: String
+    var observedAtEpochS: Int64
+    /// Basis points of the window: 10_000 is 100%.
+    var usedBps: UInt32
+    var creditsUsedMilli: UInt64?
+    var creditsTotalMilli: UInt64?
+    var resetsAtEpochS: Int64?
+    var resetsAtDate: String?
+    /// The provider gave only a reset date, so the instant is a conservative
+    /// bound rather than a provider-reported time.
+    var resetIsBound: Bool
+    var burnBpsPerWorkerHour: UInt32?
+    var creditBurnMilliPerWorkerHour: UInt32?
+    /// `measured`, `prior`, or `unknown`.
+    var burnSource: String
+}
+
+struct RouteSingleDriverClass: Codable, Equatable, Identifiable, Sendable {
+    var workClass: String
+    var driver: String
+
+    var id: String { workClass }
+}
+
+/// Display strings for the Capacity tab. The engine owns every figure; this
+/// formatter only names them in plain language.
+/// One displayed row of the Capacity tab's single-driver class list.
+struct RouteSingleDriverClassRow: Identifiable, Equatable {
+    let id: String
+    let workClass: String
+    let driver: String
+}
+
+enum RouteCapacityFormatter {
+    static func healthLabel(_ raw: String) -> String {
+        switch raw {
+        case "healthy": return "Healthy"
+        case "held": return "Held"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func bandLabel(_ raw: String) -> String {
+        switch raw {
+        case "open": return "Open"
+        case "paced": return "Paced"
+        case "reserved": return "Reserved"
+        case "metered": return "Metered"
+        case "held": return "Held"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func switchLabel(enabled: Bool) -> String {
+        enabled ? "On" : "Off"
+    }
+
+    static func allowanceLabel(_ raw: String) -> String {
+        switch raw {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "grok": return "Grok"
+        case "gemini": return "Gemini"
+        case "third_party": return "Third-party"
+        case "kiro_plan": return "Kiro plan"
+        case "bedrock_pay_per_token": return "Pay per token"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func windowLabel(_ raw: String) -> String {
+        switch raw {
+        case "5h": return "5-hour"
+        case "weekly": return "Weekly"
+        case "plan-credits": return "Plan credits"
+        case "current": return "Current period"
+        case let label where label.contains(" "): return label
+        case let id where id.hasPrefix("3p-"):
+            return "Third-party " + windowLabel(String(id.dropFirst(3)))
+        case let id where id.hasPrefix("gemini-"):
+            return "Gemini " + windowLabel(String(id.dropFirst(7)))
+        default:
+            return raw.split(separator: "-")
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+        }
+    }
+
+    static func roleLabel(_ raw: String) -> String {
+        switch raw {
+        case "pacing": return "Pacing"
+        case "dispatch_limit": return "Dispatch limit"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func statusLabel(_ raw: String) -> String {
+        switch raw {
+        case "fresh": return "Fresh"
+        case "stale": return "Stale"
+        case "pending": return "Pending"
+        case "unavailable": return "Unavailable"
+        case "reset_sentinel": return "No reset reported"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func includedBudgetLabel(_ raw: String) -> String {
+        switch raw {
+        case "available": return "Available"
+        case "used_up": return "Used up"
+        case "inferred_used_up": return "Used up (inferred)"
+        case "unknown": return "Unknown"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    static func burnSourceLabel(_ raw: String) -> String {
+        switch raw {
+        case "measured": return "measured"
+        case "prior": return "prior estimate"
+        case "unknown": return "unknown"
+        default: return RouteFormatter.titleCase(raw)
+        }
+    }
+
+    /// A stale reading is still a real reading; pending, unavailable and
+    /// reset-sentinel windows are not, so they never render as 0%.
+    static func hasReading(_ window: RouteWindowState) -> Bool {
+        window.status == "fresh" || window.status == "stale"
+    }
+
+    static func usedPercent(_ usedBps: UInt32) -> String {
+        "\(number(Double(usedBps) / 100, maxFractionDigits: 2))%"
+    }
+
+    static func creditAmount(_ milli: UInt64) -> String {
+        number(Double(milli) / 1000, maxFractionDigits: 2)
+    }
+
+    static func usedLabel(_ window: RouteWindowState) -> String {
+        guard hasReading(window) else {
+            return window.status == "reset_sentinel" ? "No reset reported" : "No reading"
+        }
+        let percent = usedPercent(window.usedBps)
+        if let used = window.creditsUsedMilli, let total = window.creditsTotalMilli, total > 0 {
+            return "\(percent) · \(creditAmount(used)) / \(creditAmount(total)) credits"
+        }
+        return percent
+    }
+
+    static func workers(milli: UInt32?) -> String {
+        guard let milli else { return "Unknown" }
+        return number(Double(milli) / 1000, maxFractionDigits: 2)
+    }
+
+    static func runningWorkers(_ count: UInt32) -> String {
+        "\(count)"
+    }
+
+    static func burn(_ window: RouteWindowState) -> String {
+        let figure: String
+        if let bps = window.burnBpsPerWorkerHour {
+            figure = "\(number(Double(bps) / 100, maxFractionDigits: 2))% per worker-hour"
+        } else if let credits = window.creditBurnMilliPerWorkerHour {
+            figure = "\(number(Double(credits) / 1000, maxFractionDigits: 2)) credits per worker-hour"
+        } else {
+            return "Unknown"
+        }
+        return "\(figure) (\(burnSourceLabel(window.burnSource)))"
+    }
+
+    /// Reset time in the user's local zone. A date-only provider reading is
+    /// shown as a bound (`by Jan 2`), never as a guessed instant.
+    static func resetTime(
+        _ window: RouteWindowState,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        if let epoch = window.resetsAtEpochS, let date = FriendlyDate.parse(epochSeconds: epoch) {
+            if window.resetIsBound {
+                return "by " + FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+            }
+            return FriendlyDate.format(date, now: now, calendar: calendar)
+        }
+        if let raw = window.resetsAtDate,
+           let date = FriendlyDate.dateOnly(calendarDate: raw, now: now, calendar: calendar) {
+            return "by " + date
+        }
+        return "Unknown"
+    }
+
+    static func resetLine(
+        _ window: RouteWindowState,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let reset = resetTime(window, now: now, calendar: calendar)
+        return reset == "Unknown" ? "Reset unknown" : "Resets " + reset
+    }
+
+    static func resetHelp(
+        _ window: RouteWindowState,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        var parts: [String] = []
+        if let epoch = window.resetsAtEpochS, let exact = FriendlyDate.absolute(epochSeconds: epoch, calendar: calendar) {
+            parts.append(window.resetIsBound ? "Conservative bound: " + exact : exact)
+        }
+        if let raw = window.resetsAtDate,
+           let providerDate = FriendlyDate.calendarDateDetail(raw, calendar: calendar) {
+            parts.append("Provider reported " + providerDate + ". The exact reset instant is unknown.")
+        }
+        if window.observedAtEpochS > 0, let observed = FriendlyDate.absolute(epochSeconds: window.observedAtEpochS, calendar: calendar) {
+            parts.append("Observed " + observed)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    static func concurrencyLine(_ cap: RouteConcurrencyCap, now: Date = Date(), calendar: Calendar = .current) -> String {
+        var line = "\(cap.occupancy) of \(cap.limit) slots in use"
+        if let reason = cap.reason, !reason.isEmpty {
+            line += " · " + reason
+        }
+        if let next = cap.nextEligibleAt,
+           let when = FriendlyDate.format(epochSeconds: next, now: now, calendar: calendar) {
+            line += " · next eligible " + when
+        }
+        return line
+    }
+
+    static func holdsLine(_ hold: RouteHold, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let next = hold.nextEligibleAt,
+              let when = FriendlyDate.format(epochSeconds: next, now: now, calendar: calendar)
+        else { return hold.reason }
+        return "\(hold.reason) · next eligible \(when)"
+    }
+
+    /// Whether this driver has a credit-aware mechanism whose coverage the
+    /// Capacity tab should name even when no observation has landed.
+    static func hasCreditMechanism(_ driver: String) -> Bool {
+        switch driver {
+        case "claude", "codex", "agy", "agy-3p": return true
+        default: return false
+        }
+    }
+
+    static func coversPlanWindows(_ driver: RouteDriverState) -> Bool {
+        driver.creditCoverage.map { $0.enabled && $0.available } ?? false
+    }
+
+    static func creditCoverageLine(_ driver: RouteDriverState) -> String? {
+        let name: String
+        switch driver.driver {
+        case "claude": name = "Claude usage credits"
+        case "codex": name = "Codex ChatGPT credits"
+        case "agy", "agy-3p": name = "Antigravity AI credits"
+        default: name = "Funded credits"
+        }
+        guard driver.creditCoverage != nil || hasCreditMechanism(driver.driver) else { return nil }
+        // The engine sends one effective answer in both fields, so a false
+        // value does not say whether the switch is off or the credits are
+        // exhausted, stale or missing.
+        return coversPlanWindows(driver)
+            ? "\(name): covering plan windows"
+            : "\(name): not covering plan windows"
+    }
+
+    static func singleDriverClassRows(in report: RouterStateReport) -> [RouteSingleDriverClassRow] {
+        report.singleDriverClasses.map {
+            RouteSingleDriverClassRow(
+                id: $0.workClass,
+                workClass: RouteFormatter.workClassLabel($0.workClass),
+                driver: RouteFormatter.driverLabel($0.driver)
+            )
+        }
+    }
+
+    /// Severity order matching `CapacityBand` in `tools/boss/engine/router/src/decision.rs`.
+    static func bandRank(_ raw: String) -> Int? {
+        switch raw {
+        case "open": return 0
+        case "paced": return 1
+        case "reserved": return 2
+        case "metered": return 3
+        case "held": return 4
+        default: return nil
+        }
+    }
+
+    /// Allowances that limit an `agy-3p`-style driver with more than one
+    /// allowance. Uses the engine's per-allowance bands and sustainable
+    /// figures; an unknown allowance makes the binding one unknowable rather
+    /// than guessing at it.
+    static func bindingAllowances(in driver: RouteDriverState) -> Set<String> {
+        guard driver.allowances.count > 1 else { return [] }
+        let ranked = driver.allowances.compactMap { allowance in
+            bandRank(allowance.band).map { (allowance, $0) }
+        }
+        guard ranked.count == driver.allowances.count,
+              let worstRank = ranked.map(\.1).max() else {
+            return []
+        }
+        if worstRank > 0 {
+            return Set(ranked.filter { $0.1 == worstRank }.map { $0.0.allowance })
+        }
+        guard driver.allowances.allSatisfy({ $0.sustainableWorkersMilli != nil }) else {
+            return []
+        }
+        let lowest = driver.allowances.compactMap(\.sustainableWorkersMilli).min()
+        return Set(driver.allowances
+            .filter { $0.sustainableWorkersMilli == lowest }
+            .map(\.allowance))
+    }
+
+    private static func number(_ value: Double, maxFractionDigits: Int) -> String {
+        value.formatted(.number.precision(.fractionLength(0...maxFractionDigits)))
+    }
+}

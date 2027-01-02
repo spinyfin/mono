@@ -367,6 +367,8 @@ indirect enum EngineEvent {
     case workItemCostReport(report: TaskCostReport, requestId: String?)
     /// Reply to `list_route_decisions`.
     case routeDecisions(decisions: [RouteDecision], requestId: String?)
+    /// Reply to `get_router_state`.
+    case routerState(report: RouterStateReport, requestId: String?)
     /// Reply to `get_execution_route_decisions`.
     case executionRouteDecisions(executionId: String, decisions: [RouteDecision], requestId: String?)
     case workItemHistory(history: WorkItemHistory, requestId: String?)

@@ -79,3 +79,17 @@ fn router_state_keeps_unknown_capacity_distinct_from_zero() {
     let event: FrontendEvent = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(event).unwrap(), wire);
 }
+
+#[test]
+fn router_state_carries_funded_credit_coverage() {
+    let wire = json!({"type": "router_state", "report": {
+        "generated_at_epoch_s": 100, "policy_digest": "v1:test", "single_driver_classes": [],
+        "drivers": [{"driver": "claude", "enabled": true, "health": "healthy", "holds": [],
+            "running_workers": 1, "band": "open", "sustainable_workers_milli": 1200,
+            "concurrency": null,
+            "credit_coverage": {"enabled": true, "available": true},
+            "allowances": []}]
+    }});
+    let event: FrontendEvent = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), wire);
+}
