@@ -1,6 +1,6 @@
 use super::{
-    FakeTmux, GrokEnv, ListingCube, MemoryStore, grok_env, grok_spawn_command, grok_supervisor, live, session_name,
-    stop_command, stored,
+    FakeTmux, GrokEnv, ListingCube, MemoryStore, grok_env, grok_spawn_command, grok_supervisor, live, run_id,
+    session_name, spawn_token, stop_command, stored,
 };
 use crate::homes;
 use crate::worker::Supervisor;
@@ -70,7 +70,7 @@ async fn spawned_grok(
     let supervisor = grok_supervisor(root.path(), fake.clone()).await;
     *fake.delivered_home.lock().unwrap() = Some(
         homes::grok_root(&supervisor.homes_root)
-            .join("run-test")
+            .join(run_id())
             .join("grok-home"),
     );
     let env = grok_env(&homes::grok_root(&supervisor.homes_root), root.path());
@@ -216,7 +216,7 @@ async fn grok_stop_with_foreign_live_token_sends_no_keys_and_refuses_kill() {
     fake.sessions
         .lock()
         .unwrap()
-        .insert(session_name("token"), "other-token".into());
+        .insert(session_name(&spawn_token()), "other-token".into());
 
     let started = Instant::now();
     let stopped = supervisor.execute(&stop_command(), false, 1).await;
@@ -246,7 +246,7 @@ async fn grok_stop_on_exited_pane_skips_send_keys_and_settle_delay() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
 
     let started = Instant::now();
     let stopped = supervisor.execute(&stop_command(), false, 1).await;

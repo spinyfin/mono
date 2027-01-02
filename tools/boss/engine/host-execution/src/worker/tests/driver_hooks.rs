@@ -72,7 +72,7 @@ async fn driver_owned_hook_drivers_are_refused_before_a_home_is_provisioned() {
         assert_eq!(record.phase, Phase::Terminal);
         assert!(record.reclaimed);
         assert!(record.runtime_state.is_none() && record.home.is_none(), "{driver_id}");
-        assert!(!homes::grok_root(&supervisor.homes_root).join("run-test").exists());
+        assert!(!homes::grok_root(&supervisor.homes_root).join(run_id()).exists());
         assert!(fake.launches.lock().unwrap().is_empty());
     }
 }
