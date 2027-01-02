@@ -42,6 +42,7 @@ All six operations, for one recorded link per branch, by extending `cube pr crea
 - Stacks across forks. The lower PR's branch must be in the same repository.
 - Links to a branch that has no PR.
 - Any abstraction for code hosts other than GitHub.
+- Leaving a stack while keeping the lower PR's commits in the PR. `leave` always ends, after one restack, with the PR's own commits on the default branch. mono#6006's "keep the ancestor's change in this PR" answer needs more than that; it is listed under "Options not taken".
 
 ## Verdict
 
@@ -105,6 +106,16 @@ Read-only calls against `spinyfin/merge-probe-gh`, 2027-01-02, and GitHub's REST
 | Can one PR be removed from a stack?                                    | Not documented; the only removal is the whole-stack unstack. Leave therefore unstacks and registers the remaining parts again.                                                                                                                  |
 | How does cube tell a landed lower PR from a closed one?                | `merged: true` and `merge_commit_sha` on the lower PR's REST object (#87). Its `base.ref` still names the old lower branch, as row 14 says, so the base name is not evidence.                                                                   |
 
+Three jj behaviours the adoption rules rest on were checked with jj 0.26.0 in a throwaway local repository, 2027-01-02:
+
+| Question                                                            | Result                                                                                                                                                                                                               |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Is a commit still readable by its commit id after it was rewritten? | Yes. The old commit is hidden, and `jj log -r <commit id>` still resolves it.                                                                                                                                        |
+| Can jj tell a commit that was only moved from one that was edited?  | Yes. `jj interdiff --from <old> --to <new> --summary` prints nothing for a commit rebased onto another parent, including when the move left conflicts in it, and lists the changed paths once the commit is amended. |
+| Can chosen commits be moved without the commits between them?       | Yes. `jj rebase -r '<set>' -d <destination>` moved two commits onto the destination in their order and left their old parent where it was.                                                                           |
+
+What a fetch does to local commits when a remote head is rewritten was not checked here. The adoption rules do not depend on it, and the restack PR's tests build both outcomes (see "jj versions").
+
 ### Where cube assumes the default branch today
 
 mono#6006's "Cube" table lists these; they were re-read at `main` commit `67932805`.
@@ -131,6 +142,8 @@ Terms are mono#6006's, restated for cube.
 - **Sits-on commit.** The exact commit of the lower branch that the upper branch's first own commit was made on.
 - **Own commits.** The upper PR's change: everything after the sits-on commit.
 - **Published head.** The commit cube last confirmed as the branch's head on GitHub.
+- **Published commits.** The own commits of the published head, each recorded as its jj change id and its commit id.
+- **Never-pushed commit.** An own commit whose change id is not a published commit's.
 - **Registered.** GitHub shows the two PRs as one native stack.
 - **Landed.** The lower PR is merged.
 
@@ -190,15 +203,15 @@ A new table in cube's existing SQLite store, created the way the store already a
 | `lower_branch`             | Its head branch when recorded.                                                                                                                                   |
 | `sits_on`                  | Full commit id.                                                                                                                                                  |
 | `published_head`           | Full commit id, empty until the first push.                                                                                                                      |
-| `published_changes`        | jj change ids of the own commits at the last push.                                                                                                               |
-| `state`                    | `open`, or `left` after a leave that keeps the link for one last restack.                                                                                        |
+| `published_commits`        | The own commits at the last push, each as its jj change id and its commit id.                                                                                    |
+| `state`                    | `open`, or `left` from a leave until the PR sits on the default branch.                                                                                          |
 | `created_at`, `updated_at` | Epoch seconds.                                                                                                                                                   |
 
 The store is per machine and shared by every workspace of a repository, so a link survives a workspace being recycled and is seen when work resumes in another workspace. It is not shared between machines. On a machine without the record, `cube pr stack status` reports the PR's non-default base as `unrecorded`, and `cube pr stack set --sits-on <commit>` recreates the link.
 
 Registration is not stored. GitHub reports it on the PR object.
 
-A link row is deleted when it has nothing left to say: when the upper PR is merged or closed, when a restack onto the default branch after a landing has been pushed, or by `leave`. From then on the branch is an ordinary one.
+A link row is deleted when it has nothing left to say: when the upper PR is merged or closed; or when the lower PR has merged or the link is in state `left`, the PR's base is the default branch, and the published head no longer sits on the lower PR's commits. That last test runs after every confirmed push and every adoption, so it does not matter whether cube pushed that head or adopted it from GitHub. From then on the branch is an ordinary one.
 
 `cube change create` is left alone. It keeps returning its unstored record.
 
@@ -212,7 +225,7 @@ A link row is deleted when it has nothing left to say: when the upper PR is merg
 | `cube workspace local-rebase`, `cube workspace rebase`                  | Own-commit restack; adoption.                                         | 3, 4      |
 | pre-push check inside `pr create` / `pr update`                         | Base is the sits-on commit.                                           | 6         |
 | `cube pr stack status [--branch <b>] --json`                            | New. Read-only report.                                                | 5         |
-| `cube pr stack leave [--branch <b>] [--keep-lower-commits]`             | New. Cuts the link below the PR.                                      | 5         |
+| `cube pr stack leave [--branch <b>]`                                    | New. Cuts the link below the PR.                                      | 5         |
 
 `--branch` defaults the way `cube pr update` already resolves the current branch.
 
@@ -234,8 +247,9 @@ The branch does not have to exist yet. The link is keyed by its name, so it can 
 
 `cube pr create` on a linked branch reads the lower PR's state first.
 
+- **The link is in state `left`, whatever the lower PR's state:** the PR is an ordinary PR on the default branch, and its commits must no longer sit on the lower PR's commits. If they still do, create refuses and names the fix (`cube workspace local-rebase`), because create never moves commits and a PR opened as it stands would contain the lower PR's change a second time.
 - **Open:** push, then `gh pr create --base <lower branch>`. Then register.
-- **Merged, or the link is in state `left`:** the PR is an ordinary PR on the default branch, and its commits must no longer sit on the lower PR's commits. If they still do, create refuses and names the fix (`cube workspace local-rebase`), because create never moves commits and a PR opened as it stands would contain the lower PR's change a second time.
+- **Merged:** as for a link in state `left`.
 - **Closed without merging:** refuse and name `cube pr stack leave`.
 
 If an open PR already exists for the branch, its base is compared with the base the link calls for. A mismatch is an error that names both. Today's silent return stays for branches with no link.
@@ -272,21 +286,25 @@ Result shape, added to what `pr create` prints today and absent for a branch wit
 }
 ```
 
-After every confirmed push, create and update record the published head and the change ids of the own commits.
+After every confirmed push, create and update record the published head and the published commits: the change id and commit id of each own commit.
 
 ### 3. Restacking own commits
 
 Both rebase commands go through one function when the branch has a link. The `jj rebase -b @` path cannot be reached for a linked branch.
 
-**Target.** Read the lower PR and, if it exists, the upper PR from GitHub.
+**Target.** Read the lower PR and, if it exists, the upper PR from GitHub. The rules are tried in order and the first that applies decides.
 
-| Lower PR               | Upper PR's base on GitHub                      | Target                                          |
-| ---------------------- | ---------------------------------------------- | ----------------------------------------------- |
-| open                   | lower branch, or no PR yet                     | the lower branch's fetched head                 |
-| merged                 | default branch, the lower branch, or no PR yet | the default branch's fetched head               |
-| closed without merging | any                                            | none: stop with `lower_closed` and name `leave` |
-| any                    | anything else                                  | none: stop with `base_mismatch`                 |
-| (link state `left`)    | default branch                                 | the default branch's fetched head               |
+| Rule | Link state | Lower PR               | Upper PR's base on GitHub                          | Target                                                                             |
+| ---- | ---------- | ---------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 1    | `left`     | any                    | default branch, or no PR yet                       | the default branch's fetched head                                                  |
+| 2    | `left`     | any                    | anything else                                      | none: stop with `base_mismatch` and name `leave`, whose base change did not finish |
+| 3    | `open`     | any                    | neither the lower branch nor the default branch    | none: stop with `base_mismatch`                                                    |
+| 4    | `open`     | closed without merging | the lower branch, the default branch, or no PR yet | none: stop with `lower_closed` and name `leave`                                    |
+| 5    | `open`     | merged                 | the lower branch, the default branch, or no PR yet | the default branch's fetched head                                                  |
+| 6    | `open`     | open                   | the lower branch, or no PR yet                     | the lower branch's fetched head                                                    |
+| 7    | `open`     | open                   | default branch                                     | none: stop with `base_mismatch` and name `leave`                                   |
+
+A link in state `left` is decided first, and the lower PR's state is not consulted for it. So a PR taken out from above a lower PR that closed without merging restacks onto the default branch and does not stop with `lower_closed`. Rule 1 also covers a branch that left before it had a PR: its link stays `left`, the restack moves its commits onto the default branch, and create then opens an ordinary PR.
 
 "Merged" is the lower PR's `merged` field (row 14). This is the only place cube decides that a lower PR has landed, and it asks GitHub each time.
 
@@ -316,16 +334,34 @@ That is: every ancestor of the working copy that is not reachable from the sits-
 
 ### 4. Adopting a rewritten head
 
-Adoption runs at the start of both rebase commands on a linked branch, after the fetch and before the restack. Let `R` be the branch's head on GitHub as fetched and `P` the published head.
+Adoption runs at the start of both rebase commands on a linked branch, after the fetch and before the restack. Let `R` be the branch's head on GitHub as fetched and `P` the published head. The link holds the **published commits**: the own commits of `P`, each as its jj change id and its commit id.
 
-1. `R` equals `P`, or `R` is an ancestor of the working copy: nothing to adopt.
-2. Otherwise the remote was rewritten by someone else: GitHub after a landing (row 7), or anyone. The **never-pushed commits** are the own commits of the working copy whose jj change id is not in `published_changes`, and that `R` does not already contain.
-   - None: the local bookmark moves to `R` and the working copy is put on it.
-   - Some, and no own commit is a locally rewritten version of a published one (no own commit outside `R` has a change id in `published_changes`): they are rebased onto `R`, the bookmark moves to the result, and conflicts are reported in the same form as a restack.
-   - Some own commit is a locally rewritten version of a published one: cube cannot tell which side should win. It stops with `diverged`, moves nothing, and names both heads. The person settles it with jj and runs the command again.
-3. After adopting, the published head is `R`, the published change ids are those of `R`'s own commits, and the sits-on commit is the merge base of `R` and the target.
+The **local commits** are the own commits of the working copy that `R` does not contain. Each is exactly one of three kinds:
 
-Change ids are used, not positions, because a fetch may already have moved the never-pushed commits off the old published head onto an older commit. They keep their change ids through that.
+| Kind                  | Test                                                                                                                                                                                                                                                          | In an adoption                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Never pushed          | Its change id is not a published commit's.                                                                                                                                                                                                                    | Carried onto `R`.                                             |
+| Published, unmodified | Its commit id is a published commit's. Or its change id is a published commit's, its description is the same, and `jj interdiff --from <published commit> --to <it>` is empty: the same change on another parent, which is what a fetch or a rebase leaves.   | Left where it is and never replayed. `R` has taken its place. |
+| Published, rewritten  | Its change id is a published commit's and it is not unmodified. An edit made in the working copy of a published commit is this kind, because jj amends that commit and keeps its change id. So is a published commit that cube can no longer read to compare. | Stops the adoption.                                           |
+
+The steps, in order:
+
+1. `R` equals `P`: nothing to adopt.
+2. `R` is an ancestor of the working copy: the local work is already built on `R`. Nothing moves, and the link is updated as in step 6.
+3. Any local commit is published and rewritten: stop with `diverged`. Nothing moves, whether or not there are never-pushed commits, so the edit is not left behind. The result names `P`, `R` and each rewritten commit. The person settles it with jj, keeping the edit as a commit on `R` or abandoning it, and runs the command again.
+4. No local commit was never pushed: the local bookmark and the working copy move to `R`.
+5. Otherwise `jj rebase -r <the never-pushed commits> -d <R> --ignore-immutable` moves exactly those commits onto `R`, in their order. The local bookmark is set to `R`, unless it pointed at a carried commit, which it follows. Conflicts are reported in the same form as a restack.
+6. After adopting, the published head is `R`, the published commits are `R`'s own commits, and the sits-on commit is the merge base of `R` and the target.
+
+Step 3 comes before step 4 on purpose. A published commit amended in place, with no new commit beside it, is not a never-pushed commit, and moving to `R` would leave the amendment behind.
+
+The ordinary landing ends in step 5. GitHub force-pushes the upper PR while the working copy holds the published commit and one commit made since. The published commit still has its published commit id, or a fetch has already abandoned it, so it is unmodified or absent and is not replayed. The newer commit is carried onto `R`.
+
+Cube abandons no commit in any step. An unmodified published commit that is still present is left unreferenced.
+
+Change ids and commit ids are used, not positions, because a fetch may already have moved the local commits off the old published head onto an older commit. A commit keeps its change id through that, and an unchanged one has an empty interdiff against its published version.
+
+Adoption protects commits and edits. It does not keep the removal of a published commit: cube cannot tell a commit the person abandoned from one a fetch abandoned, so `R`'s version of a published commit returns.
 
 Cube recognises a rewritten head by what it sees, not by who pushed it, as mono#6006 requires.
 
@@ -354,30 +390,33 @@ Pushes stay compare-and-swap as today: `jj git push` refuses when the remote is 
   },
   "registered": true,
   "state": "stale",
-  "needs_restack": true
+  "needs_restack": true,
+  "needs_adopt": false
 }
 ```
 
-`state` is one of:
+`state` is the first of these that applies, in this order. Several can be true at once, so `needs_restack` and `needs_adopt` are reported on their own: a caller that must know both, as after a landing that GitHub also restacked, reads the flags.
 
-| State           | Meaning                                                                            |
-| --------------- | ---------------------------------------------------------------------------------- |
-| `none`          | No link, and the PR is on the default branch or does not exist.                    |
-| `unrecorded`    | No link, but the PR's base is not the default branch.                              |
-| `current`       | Sits on the lower PR's present head.                                               |
-| `stale`         | The lower PR's head is no longer the sits-on commit.                               |
-| `landed`        | The lower PR is merged; a restack onto the default branch, or an adoption, is due. |
-| `rewritten`     | GitHub's head for this PR is not the published head.                               |
-| `lower_closed`  | The lower PR was closed without merging.                                           |
-| `left`          | Left; one restack onto the default branch is due.                                  |
-| `base_mismatch` | The PR's base on GitHub is neither the lower branch nor explained by a landing.    |
+| Order | State           | Applies when                                                                                                    |
+| ----- | --------------- | --------------------------------------------------------------------------------------------------------------- |
+| 1     | `none`          | No link, and the PR is on the default branch or does not exist.                                                 |
+| 2     | `unrecorded`    | No link, but the PR's base is not the default branch.                                                           |
+| 3     | `base_mismatch` | The PR's base on GitHub is one the target rules refuse for this link (rules 2, 3 and 7).                        |
+| 4     | `left`          | The link is in state `left`: one restack onto the default branch is due. The lower PR's state is not consulted. |
+| 5     | `lower_closed`  | The lower PR was closed without merging.                                                                        |
+| 6     | `rewritten`     | GitHub's head for this PR is not the published head: an adoption is due.                                        |
+| 7     | `landed`        | The lower PR is merged: a restack onto the default branch is due.                                               |
+| 8     | `stale`         | The lower PR's head is no longer the sits-on commit.                                                            |
+| 9     | `current`       | Sits on the lower PR's present head.                                                                            |
+
+`needs_adopt` is true whenever GitHub's head for the PR is not the published head, in any state with a link. `needs_restack` is true in `left`, `landed` and `stale`, and in `rewritten` when the lower PR has merged or moved.
 
 `cube pr stack leave` cuts the link below a PR, in the order row 16 found safe. Each step reads GitHub first and is skipped when already done, so a failed run can be run again.
 
 1. If the PR is in a stack, read its members, then `POST …/stacks/{n}/unstack`.
 2. Change the PR's base to the default branch (`PATCH …/pulls/{n}`). Row 15 is why this comes after the unstack.
 3. Register again each remaining run of two or more open PRs: the PRs that were below this one, and this PR with the PRs that were above it.
-4. Update the link. By default it is kept in state `left`, so the next restack moves the own commits onto the default branch and the PR stays the same change. With `--keep-lower-commits` the link is deleted at once and the PR becomes an ordinary PR that also contains the lower PR's commits.
+4. Set the link's state to `left`. The next restack moves the own commits onto the default branch, so the PR stays the same change, and the link is deleted once that head is published.
 
 Leave never moves a commit and never deletes a branch. With no PR yet, it skips steps 1 to 3. PRs above keep their own links, which still name this PR.
 
@@ -411,10 +450,11 @@ This ships inert for Boss: no worker behaviour changes until the engine records 
 
 Every jj invocation stays in 0.26 vocabulary and goes through `jj_compat`, which already respells arguments for newer versions up to 0.46. The new invocations are `jj rebase -s … -d …`, `jj log` with the revsets above, and `jj bookmark set`, all present in 0.26. `tools/cube/docs/jj-compatibility.md` gains them in its inventory.
 
-A fetch may rewrite local commits: it can abandon commits that a moved or deleted remote bookmark left unreachable and rebase their descendants. The design does not depend on which versions do this. It depends on two properties, both tested by building the after-fetch state directly:
+A fetch may rewrite local commits: it can abandon commits that a moved or deleted remote bookmark left unreachable and rebase their descendants. The design does not depend on which versions do this. It depends on three properties, each tested by building the after-fetch state directly:
 
 - the own-commit revset does not need the sits-on commit to be an ancestor of the working copy, or to exist;
-- never-pushed commits are found by change id, which survives a rebase.
+- a never-pushed commit is found by change id, which survives a rebase;
+- an unmodified published commit is recognised whether the fetch left it in place (same commit id), moved it (empty interdiff against the published commit), or abandoned it (absent).
 
 ### Code layout
 
@@ -442,22 +482,22 @@ This is not met today: `cube pr create` cannot open a PR on any base but the def
 
 ### Rollout
 
-There is no switch. Cube is not the engine and has no flag registry, and the new paths are reached only for a branch with a link. No link exists until someone runs `cube pr stack set`, and `cube pr stack leave --keep-lower-commits` returns a branch to today's behaviour. For Boss the switch is mono#6006's `stacked_dependent_work`, which decides whether the engine ever records a link.
+There is no switch. Cube is not the engine and has no flag registry, and the new paths are reached only for a branch with a link. No link exists until someone runs `cube pr stack set`, and `cube pr stack leave` followed by one restack returns a branch to today's behaviour. For Boss the switch is mono#6006's `stacked_dependent_work`, which decides whether the engine ever records a link.
 
 ### Consistency with mono#6006
 
-| mono#6006 task                                                    | Here                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Cube: recorded stack parent for a change                          | The link, in cube's store, set with `cube pr stack set`, not `cube change create`. The engine no longer has to report landings to cube.                                                                                                                                                        |
-| Record a stack parent on a change                                 | `cube pr stack set --parent-pr <n> --branch <b> --sits-on <commit>`, after the engine has positioned the workspace. The engine's own record wins: running `set` again restores cube's.                                                                                                         |
-| Open a PR from that parent; create or extend a GitHub stack       | `cube pr create` does both and returns the stack number or a typed reason. The engine asks again with `cube pr create` on the existing PR. No stack client is needed in `tools/boss/github`; the merge call and the base guard stay there.                                                     |
-| "`cube pr create` asks the engine whether the link is still open" | It asks GitHub, so it needs no engine. Once the lower PR is merged, or the link was left, the base is the default branch after the due restack.                                                                                                                                                |
-| Adopt GitHub's restack after an ancestor lands                    | `cube workspace local-rebase` and `cube workspace rebase` adopt. The engine decides when to run them.                                                                                                                                                                                          |
-| Restack a descendant when GitHub does not                         | The same two commands. The engine decides when, and handles the worker's history policy.                                                                                                                                                                                                       |
-| Stack test fixture                                                | The GitHub model is built here; the engine task adds merge and queue behaviour.                                                                                                                                                                                                                |
-| Ancestor closed unmerged; retarget to the default branch          | `cube pr stack leave`, run for each PR directly above the closed one, is the unstack, retarget, register-again sequence. The engine decides when and asks the owner. `--keep-lower-commits` is the owner's "keep the ancestor's change in this PR" answer; the default is "rework it without". |
-| Unstack before the older merge command (fallback)                 | `cube pr stack leave` on the lowest PR.                                                                                                                                                                                                                                                        |
-| Worker guard refuses the stack endpoints                          | mono#6006 changes the guard. Cube refuses `set` and `leave` in a worker session.                                                                                                                                                                                                               |
+| mono#6006 task                                                    | Here                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cube: recorded stack parent for a change                          | The link, in cube's store, set with `cube pr stack set`, not `cube change create`. The engine no longer has to report landings to cube.                                                                                                                                                                                                                                                                                                |
+| Record a stack parent on a change                                 | `cube pr stack set --parent-pr <n> --branch <b> --sits-on <commit>`, after the engine has positioned the workspace. The engine's own record wins: running `set` again restores cube's.                                                                                                                                                                                                                                                 |
+| Open a PR from that parent; create or extend a GitHub stack       | `cube pr create` does both and returns the stack number or a typed reason. The engine asks again with `cube pr create` on the existing PR. No stack client is needed in `tools/boss/github`; the merge call and the base guard stay there.                                                                                                                                                                                             |
+| "`cube pr create` asks the engine whether the link is still open" | It asks GitHub, so it needs no engine. Once the lower PR is merged, or the link was left, the base is the default branch after the due restack.                                                                                                                                                                                                                                                                                        |
+| Adopt GitHub's restack after an ancestor lands                    | `cube workspace local-rebase` and `cube workspace rebase` adopt. The engine decides when to run them.                                                                                                                                                                                                                                                                                                                                  |
+| Restack a descendant when GitHub does not                         | The same two commands. The engine decides when, and handles the worker's history policy.                                                                                                                                                                                                                                                                                                                                               |
+| Stack test fixture                                                | The GitHub model is built here; the engine task adds merge and queue behaviour.                                                                                                                                                                                                                                                                                                                                                        |
+| Ancestor closed unmerged; retarget to the default branch          | `cube pr stack leave`, run for each PR directly above the closed one, is the unstack, retarget, register-again sequence. The engine decides when and asks the owner. "Rework it without the ancestor's change" is the restack that follows a leave. "Keep the ancestor's change in this PR" is not covered by these five PRs (see "Options not taken"); mono#6006's task for a closed ancestor adds it if the owner keeps that answer. |
+| Unstack before the older merge command (fallback)                 | `cube pr stack leave` on the lowest PR.                                                                                                                                                                                                                                                                                                                                                                                                |
+| Worker guard refuses the stack endpoints                          | mono#6006 changes the guard. Cube refuses `set` and `leave` in a worker session.                                                                                                                                                                                                                                                                                                                                                       |
 
 ## Risks / open questions
 
@@ -467,7 +507,8 @@ There is no switch. Cube is not the engine and has no flag registry, and the new
 | A push lands inside the gap between GitHub's retarget and its force-push (not verified in mono#6006).               | jj's push is compare-and-swap, so the later writer fails and does not overwrite. Cube then adopts on the next rebase. Row 8 shows the nearby case is safe.                                                                                                           |
 | The link is per machine.                                                                                            | `status` reports `unrecorded`; `set --sits-on` recreates it. Boss runs on one machine.                                                                                                                                                                               |
 | Someone rebases a linked branch with raw jj onto a lower head that is later rewritten, before any cube command ran. | The own-commit set would then include the lower PR's commits from between. The restack result lists every commit it moved, so it is visible. Cube refreshes the sits-on commit on every restack and adoption, which closes the gap for anyone using cube's commands. |
-| `diverged` needs a person.                                                                                          | It arises only when published commits were rewritten locally and the remote was rewritten too. Boss fix runs are append-only, so they do not reach it.                                                                                                               |
+| `diverged` needs a person.                                                                                          | It arises when a published commit was edited locally and the remote was rewritten too, or when the published commit can no longer be read to compare. Stopping is the side of rule 4 that loses nothing. Boss fix runs are append-only, so they do not reach it.     |
+| Adoption brings back a published commit that was removed locally.                                                   | Cube cannot tell that removal from a fetch's. Only never-pushed commits and edits are protected; the result lists the head that was adopted.                                                                                                                         |
 | Checkleft in CI compares against the PR's base branch, not the sits-on commit.                                      | That is checkleft's PR-build path and outside cube. A stale upper PR can look larger in CI until restacked. mono#6006 owns CI behaviour for stacked PRs.                                                                                                             |
 | mono's own branch-protection checks on a mid-stack PR (not verified in mono#6006).                                  | Not needed by cube. The proof run uses the sandbox.                                                                                                                                                                                                                  |
 | A leave fails between unstack and re-registration.                                                                  | Every PR is then an ordinary PR on its recorded base, which is a supported state, and running leave again continues.                                                                                                                                                 |
@@ -484,6 +525,8 @@ No question in this design needs the owner beyond Decisions S1 and S2.
 - Syncing links between machines through a PR body marker.
 - Restacking every PR above the current one in one command.
 - Registering a whole unregistered chain bottom-up in one call.
+- `cube pr stack leave --keep-lower-commits`: delete the link at once so the PR keeps the lower PR's commits. mono#6006's "keep the ancestor's change in this PR" answer would use it.
+- Carrying a locally edited published commit onto a rewritten head automatically, in place of the `diverged` stop.
 
 ## Proposed implementation task breakdown
 
@@ -491,7 +534,7 @@ Breakdown size: 5 entries (5 in-scope, 0 deferred) — The entries follow cube's
 
 ### Cube stack link: record with `cube pr stack set`, report with `cube pr stack status`
 
-Delivers the "track" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "Where the link is stored", "1. Recording the link", "5. Reporting and leaving" (status only), "Boss workers" and "Code layout". Create the focused crate `tools/cube/stack` with the link type, the REST reads of a PR's stack membership, and the pure state classification (none, unrecorded, current, stale, landed, rewritten, lower_closed, left, base_mismatch). Add the additive link table to cube's store, keyed by GitHub `owner/name` and branch. Add `cube pr stack set --parent-pr <n> [--branch] [--sits-on]` with the refusals the design lists, including the refusal inside a Boss worker session, and `cube pr stack status [--branch] --json`, which makes at most two REST reads, does not fetch and changes nothing. No other command changes behaviour in this PR: a branch with or without a link still opens, pushes and rebases exactly as today. Tests: unit tests of the classification in the new crate; command tests for set and status with cube's scripted runner.
+Delivers the "track" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "Where the link is stored", "1. Recording the link", "5. Reporting and leaving" (status only), "Boss workers" and "Code layout". Create the focused crate `tools/cube/stack` with the link type, the REST reads of a PR's stack membership, and the pure state classification, which returns the first state that applies in the design's fixed order (none, unrecorded, base_mismatch, left, lower_closed, rewritten, landed, stale, current) and reports `needs_restack` and `needs_adopt` separately. Add the additive link table to cube's store, keyed by GitHub `owner/name` and branch. Add `cube pr stack set --parent-pr <n> [--branch] [--sits-on]` with the refusals the design lists, including the refusal inside a Boss worker session, and `cube pr stack status [--branch] --json`, which makes at most two REST reads, does not fetch and changes nothing. No other command changes behaviour in this PR: a branch with or without a link still opens, pushes and rebases exactly as today. Tests: unit tests of the classification in the new crate, including the cases where several states are true at once (a `left` link above a closed lower PR; a landed lower PR with a rewritten head); command tests for set and status with cube's scripted runner.
 
 Task kind: project_task
 
@@ -569,7 +612,7 @@ Dependencies: none
 
 ### Open a PR on the recorded lower branch, register the GitHub stack, and check only the PR's own files
 
-Delivers the "open ... native GitHub stacked PRs" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "2. Opening and registering" and "6. Pre-push checks". For a branch with a link, `cube pr create` opens the PR with the lower branch as base, then creates or extends the GitHub stack by the registration table; a refusal leaves an ordinary PR on that branch, exits 0 and reports a typed reason. The result gains the `stack` object. The existing-PR path compares the PR's base with the link and retries registration without pushing. `cube pr update` records the published head and the published change ids after a confirmed push, refuses when GitHub's head is neither the published head nor an ancestor of the local head, and retries registration while unregistered. The push gate passes the parent of the first own commit to `checkleft run --base-ref`. The registration decision and the stack write calls go in `tools/cube/stack`; `pr.rs` and `checkleft_gate.rs` get the branch points only. A branch with no link takes today's path and prints today's output, and the existing tests that pin the default-branch base keep passing unchanged. Tests use the stack fixture: registered, extended, each refusal reason, base mismatch, merged or left lower PR, and the file-count check seeing only own files.
+Delivers the "open ... native GitHub stacked PRs" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "2. Opening and registering" and "6. Pre-push checks". For a branch with a link, `cube pr create` opens the PR with the lower branch as base, then creates or extends the GitHub stack by the registration table; a refusal leaves an ordinary PR on that branch, exits 0 and reports a typed reason. The result gains the `stack` object. The existing-PR path compares the PR's base with the link and retries registration without pushing. `cube pr update` records the published head and the published commits (the change id and commit id of each own commit) after a confirmed push, refuses when GitHub's head is neither the published head nor an ancestor of the local head, and retries registration while unregistered. The push gate passes the parent of the first own commit to `checkleft run --base-ref`. The registration decision and the stack write calls go in `tools/cube/stack`; `pr.rs` and `checkleft_gate.rs` get the branch points only. A branch with no link takes today's path and prints today's output, and the existing tests that pin the default-branch base keep passing unchanged. Tests use the stack fixture: registered, extended, each refusal reason, base mismatch, a merged lower PR, a link in state `left` (decided before the lower PR's state), and the file-count check seeing only own files.
 
 Task kind: project_task
 
@@ -608,15 +651,15 @@ Dependencies: Cube stack link: record with `cube pr stack set`, report with `cub
 
 ### Restack only a PR's own commits and adopt a head GitHub rewrote
 
-Delivers the "restack" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "3. Restacking own commits", "4. Adopting a rewritten head" and "jj versions". For a branch with a link, `cube workspace local-rebase` and `cube workspace rebase` go through one function that (a) reads the lower and upper PRs from GitHub to choose the target: the lower branch while the lower PR is open, the default branch once it is merged or the link was left, and a stop with a named state when it was closed or the base does not match; (b) adopts a rewritten remote head by carrying never-pushed commits, found by jj change id, onto it, or stops with `diverged` and changes nothing; (c) moves only the own commits with `jj rebase -s ... -d ...` and updates the sits-on commit. The result keeps today's keys, conflict listing and `REBASED_CLEAN` / `REBASED_WITH_CONFLICTS` signals and adds a `stack` object. The link row is deleted once a restack onto the default branch has been pushed. If the upper PR's base is still the lower branch after the lower PR merged, `cube pr update` changes it to the default branch after its push. The `jj rebase -b @` path must be unreachable for a linked branch; a branch with no link keeps it unchanged. All jj invocations stay in 0.26 vocabulary through `jj_compat`, and `tools/cube/docs/jj-compatibility.md` lists the new ones. Tests use the stack fixture with real jj, one per state in the design's own-commits table, plus: squash-landed lower PR is never replayed; GitHub's force-push adopted with and without never-pushed commits; diverged leaves everything in place; conflicts reported in the existing form.
+Delivers the "restack" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "3. Restacking own commits", "4. Adopting a rewritten head" and "jj versions". For a branch with a link, `cube workspace local-rebase` and `cube workspace rebase` go through one function that does three things. (a) It reads the lower and upper PRs from GitHub and chooses the target by the design's seven ordered rules: a link in state `left` is decided first and targets the default branch whatever the lower PR's state and whether or not the upper PR exists; otherwise the lower branch while the lower PR is open, the default branch once it is merged, and a stop with `lower_closed` or `base_mismatch`. (b) It adopts a rewritten remote head. It sorts the local commits that the remote head does not contain into never pushed (change id not published), published and unmodified (the published commit id, or the same change id and description with an empty `jj interdiff` against the published commit), and published and rewritten. Any rewritten commit stops with `diverged` before anything moves, even when there is no other local work. Otherwise only the never-pushed commits are moved onto the remote head with `jj rebase -r`, and an unmodified published commit is never replayed. (c) It moves only the own commits with `jj rebase -s ... -d ...` and updates the sits-on commit. The result keeps today's keys, conflict listing and `REBASED_CLEAN` / `REBASED_WITH_CONFLICTS` signals and adds a `stack` object. The link row is deleted once the PR sits on the default branch after a landing or a leave, whether cube pushed that head or adopted it. If the upper PR's base is still the lower branch after the lower PR merged, `cube pr update` changes it to the default branch after its push. The `jj rebase -b @` path must be unreachable for a linked branch; a branch with no link keeps it unchanged. All jj invocations stay in 0.26 vocabulary through `jj_compat`, and `tools/cube/docs/jj-compatibility.md` lists the new ones. Tests use the stack fixture with real jj: one per state in the design's own-commits table and one per target rule, including a `left` link above a closed lower PR and a `left` link with no PR, which both restack onto the default branch. Adoption tests: a squash-landed lower PR is never replayed; GitHub's force-push adopted with no local work; adopted with one unmodified published commit and one never-pushed commit, where the newer commit is carried and the published one is not replayed; the same after a fetch abandoned the published commit; a published commit moved without a content change counts as unmodified; a published commit amended in place with no new commit stops with `diverged` and leaves everything where it was; an amended published commit beside a never-pushed commit also stops; conflicts are reported in the existing form.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Own-commit restack with the target read from GitHub, in both rebase commands
-2. Adoption of a rewritten remote head that never drops a local commit
-3. Real-jj tests for every after-fetch state the design names
+1. Own-commit restack with the target chosen by ordered rules from GitHub's state, in both rebase commands
+2. Adoption of a rewritten remote head that carries never-pushed commits, never replays published ones, and stops on a locally edited published commit
+3. Real-jj tests for every after-fetch state and every kind of local commit the design names
 
 Likely changed files:
 
@@ -636,9 +679,9 @@ Likely changed files:
 - `tools/cube/docs/jj-compatibility.md`
 - `tools/cube/docs/stacked-pull-requests.md`
 
-Estimated size: ~15 files / ~1450 changed lines
+Estimated size: ~15 files / ~1550 changed lines
 
-Reasoning: Restack and adoption share the fetch, the target decision and the own-commit set, and both edit the same two rebase commands, so one PR avoids two passes over the same code. It is useful alone: after it, an upper PR stays correct while the lower one changes or lands. Goal quote: "restack ... native GitHub stacked PRs from a jj workspace".
+Reasoning: Restack and adoption share the fetch, the target decision and the own-commit set, and both edit the same two rebase commands, so one PR avoids two passes over the same code. The adoption rules are where local work could be lost, so each kind of local commit has a test of its own. It is useful alone: after it, an upper PR stays correct while the lower one changes or lands. Goal quote: "restack ... native GitHub stacked PRs from a jj workspace".
 
 Scope: in-scope
 
@@ -648,7 +691,7 @@ Dependencies: Open a PR on the recorded lower branch, register the GitHub stack,
 
 ### `cube pr stack leave`, and a recorded run of two real stacked PRs
 
-Delivers the "leave" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss", and measures the whole goal. Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "5. Reporting and leaving" and "How success is measured". Add `cube pr stack leave [--branch] [--keep-lower-commits]`: unstack, change the PR's base to the default branch, register again each remaining run of two or more open PRs, then keep the link as `left` or delete it. Each step reads GitHub first and is skipped when already done, so a failed run can be repeated. On the lowest PR of a stack it only unstacks. It never moves a commit or deletes a branch, and it is refused in a Boss worker session. Tests use the stack fixture: middle, top and lowest PR; a run interrupted after each step; a PR queued for merge that GitHub leaves in place. Then make the proof run in `spinyfin/merge-probe-gh` with a cube built from this branch and no engine: open two PRs as a stack, change the lower and restack the upper, land the lower through the merge queue, adopt or restack the upper onto the default branch and land it. Record the commands and their `--json` results in `tools/cube/docs/stacked-pull-requests.md`, and fix anything the run shows to be wrong.
+Delivers the "leave" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss", and measures the whole goal. Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "5. Reporting and leaving" and "How success is measured". Add `cube pr stack leave [--branch]`: unstack, change the PR's base to the default branch, register again each remaining run of two or more open PRs, then set the link's state to `left`, which the restack PR's handling of a `left` link finishes by moving the own commits onto the default branch. Each step reads GitHub first and is skipped when already done, so a failed run can be repeated. On the lowest PR of a stack it only unstacks. It never moves a commit or deletes a branch, and it is refused in a Boss worker session. Tests use the stack fixture: middle, top and lowest PR; a run interrupted after each step; a PR queued for merge that GitHub leaves in place; and leave followed by a restack, end to end, ending with an ordinary PR on the default branch and no link. Then make the proof run in `spinyfin/merge-probe-gh` with a cube built from this branch and no engine: open two PRs as a stack, change the lower and restack the upper, land the lower through the merge queue, adopt or restack the upper onto the default branch and land it. Record the commands and their `--json` results in `tools/cube/docs/stacked-pull-requests.md`, and fix anything the run shows to be wrong.
 
 Task kind: project_task
 
@@ -673,7 +716,7 @@ Likely changed files:
 
 Estimated size: ~10 files / ~900 changed lines
 
-Reasoning: Leave is the last of the six operations and touches no code the restack PR touches, so it can be built beside it; the proof run needs every earlier PR and belongs with the last one to land. The measure is the one the ask names and is not met today, because `cube pr create` cannot open a PR on any base but the default branch. Goal quote: "leave native GitHub stacked PRs", and for the run, "usable with or without Boss".
+Reasoning: Leave is the last of the six operations, and it comes after the restack PR for three reasons: a leave is only finished by that PR's handling of a `left` link, both PRs edit the stack crate's root module, cube's test module list and the user doc, and the proof run needs every earlier PR, so it belongs with the last one to land. The measure is the one the ask names and is not met today, because `cube pr create` cannot open a PR on any base but the default branch. Goal quote: "leave native GitHub stacked PRs", and for the run, "usable with or without Boss".
 
 Scope: in-scope
 
