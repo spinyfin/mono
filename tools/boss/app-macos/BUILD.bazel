@@ -733,6 +733,17 @@ swift_library(
     deps = [":boss_mac_app_lib"],
 )
 
+swift_library(
+    name = "boss_mac_app_tests_large_message_render_support_lib",
+    testonly = True,
+    srcs = _LARGE_MESSAGE_RENDER_SUPPORT_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "BossTestsLargeMessageRenderSupport",
+    visibility = ["//visibility:private"],
+    deps = [":boss_mac_app_lib"],
+)
+
 macos_unit_test(
     name = "BossTestsLargeMessageRender",
     size = "small",
@@ -746,11 +757,14 @@ macos_unit_test(
 swift_library(
     name = "boss_mac_app_tests_large_message_render_lib",
     testonly = True,
-    srcs = _LARGE_MESSAGE_RENDER_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SUPPORT_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    srcs = _LARGE_MESSAGE_RENDER_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     linkopts = _COVERAGE_LINKOPTS,
     module_name = "BossTestsLargeMessageRender",
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":boss_mac_app_tests_large_message_render_support_lib",
+    ],
 )
 
 macos_unit_test(
@@ -767,12 +781,15 @@ macos_unit_test(
 swift_library(
     name = "boss_mac_app_tests_large_message_append_lib",
     testonly = True,
-    srcs = _LARGE_MESSAGE_APPEND_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SUPPORT_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    srcs = _LARGE_MESSAGE_APPEND_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     linkopts = _COVERAGE_LINKOPTS,
     module_name = "BossTestsLargeMessageAppend",
     visibility = ["//visibility:private"],
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":boss_mac_app_tests_large_message_render_support_lib",
+    ],
 )
 
 macos_unit_test(
@@ -789,12 +806,15 @@ macos_unit_test(
 swift_library(
     name = "boss_mac_app_tests_large_message_selection_lib",
     testonly = True,
-    srcs = _LARGE_MESSAGE_SELECTION_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SUPPORT_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    srcs = _LARGE_MESSAGE_SELECTION_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
     linkopts = _COVERAGE_LINKOPTS,
     module_name = "BossTestsLargeMessageSelection",
     visibility = ["//visibility:private"],
-    deps = [":boss_mac_app_lib"],
+    deps = [
+        ":boss_mac_app_lib",
+        ":boss_mac_app_tests_large_message_render_support_lib",
+    ],
 )
 
 # Hosted expand/collapse scroll-restoration cases take ~29s of XCTest wall by themselves.

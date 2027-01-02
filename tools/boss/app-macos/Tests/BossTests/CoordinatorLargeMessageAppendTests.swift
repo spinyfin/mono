@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import XCTest
 @testable import Boss
+@testable import BossTestsLargeMessageRenderSupport
 
 @MainActor
 final class CoordinatorLargeMessageAppendTests: XCTestCase {

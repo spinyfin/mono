@@ -3,6 +3,7 @@ import SwiftUI
 import Textual
 import XCTest
 @testable import Boss
+@testable import BossTestsLargeMessageRenderSupport
 
 @MainActor
 final class CoordinatorLargeMessageSelectionTests: XCTestCase {

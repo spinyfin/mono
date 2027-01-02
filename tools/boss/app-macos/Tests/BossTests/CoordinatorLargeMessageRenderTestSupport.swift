@@ -9,86 +9,10 @@ import XCTest
 /// so a run killed at the 60 s target limit still shows the active phase or wait.
 @MainActor
 enum CoordinatorLargeMessageRenderTestSupport {
-    static func entries(_ items: [CoordinatorChatItem]) -> [CoordinatorChatTimelineEntry] {
-        items.map { .item(CoordinatorChatTimelineItem(
-            id: $0.id, sessionId: "gen:live", generationId: "live", item: $0, isLive: true
-        )) }
-    }
-
     static func message(id: String, seq: UInt64, text: String) -> CoordinatorChatItem {
         CoordinatorChatItem(id: id, seq: seq, updatedSeq: seq, tsMs: 0,
             kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: text,
                 clientMessageId: nil, messageId: nil, sender: nil)))
-    }
-
-    static func assertVisible(
-        text: String,
-        minimumHeight: CGFloat,
-        testCase: XCTestCase,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) throws {
-        var timing = LargeMessageRenderPhaseTimer(testCase)
-        let model = CoordinatorLargeMessageFixture.model()
-        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
-            .preferredColorScheme(.light).frame(width: 480, height: 720))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = host
-        window.appearance = NSAppearance(named: .aqua)
-        defer { window.contentView = nil }
-        settle(host, wait: "mount", timing: timing, file: file, line: line)
-        timing.end("mount")
-        // Deliver after the first layout: preloading a large item before the
-        // window mounts does not reproduce the disappearing lazy row.
-        CoordinatorLargeMessageFixture.deliver(text, to: model)
-        settle(host, wait: "deliver", timing: timing, file: file, line: line)
-        timing.end("deliver")
-        try expandMessage(in: host, text: text, timing: timing, file: file, line: line)
-        timing.end("expand")
-        XCTAssertFalse(window.isVisible, file: file, line: line)
-        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host), file: file, line: line)
-        let document = try XCTUnwrap(scroll.documentView, file: file, line: line)
-        XCTAssertTrue(document.frame.height.isFinite, file: file, line: line)
-        XCTAssertGreaterThan(document.frame.height, minimumHeight, file: file, line: line)
-        XCTAssertGreaterThan(document.frame.width, 0, file: file, line: line)
-        let height = document.frame.height
-        // Check the automatic arrival position before manually scrolling.
-        XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, file: file, line: line)
-        timing.end("arrival_capture")
-        for fraction in [CGFloat(0), 0.5, 1] {
-            let offset = max(0, height - scroll.contentView.bounds.height) * fraction
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            settle(host, wait: "position_\(fraction)", timing: timing, file: file, line: line)
-            timing.end("position_\(fraction)_settle")
-            XCTAssertEqual(document.frame.height, height, accuracy: 1, "Scrolling changed the message extent",
-                           file: file, line: line)
-            XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1, file: file, line: line)
-            let ink = try visibleInk(in: host, scroll: scroll)
-            print("large message bytes=\(text.utf8.count) height=\(document.frame.height) position=\(fraction) ink=\(ink)")
-            XCTAssertGreaterThan(ink, 100, "Message is blank at \(fraction)", file: file, line: line)
-            timing.end("position_\(fraction)_capture")
-        }
-    }
-
-    static func expandMessage(
-        in host: NSView,
-        text: String,
-        timing: LargeMessageRenderPhaseTimer,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) throws {
-        guard CoordinatorChatLargeMessagePresentation(text: text).isCollapsible else { return }
-        try AccessibilityTestHelpers.withAccessibilityTree {
-            let toggle = try XCTUnwrap(AccessibilityTestHelpers.findButton(
-                labeled: CoordinatorChatLargeMessagePresentation(text: text).expandLabel, in: host),
-                file: file, line: line)
-            XCTAssertTrue(AccessibilityTestHelpers.performPress(toggle), file: file, line: line)
-            settle(host, wait: "expand", timing: timing, file: file, line: line)
-            XCTAssertNotNil(AccessibilityTestHelpers.findButton(labeled: "Collapse message", in: host),
-                            file: file, line: line)
-        }
     }
 
     static func visibleInk(in host: NSView, scroll: NSScrollView) throws -> Int {
@@ -101,44 +25,6 @@ enum CoordinatorLargeMessageRenderTestSupport {
         let bitmap = try XCTUnwrap(frameView.bitmapImageRepForCachingDisplay(in: rect))
         frameView.cacheDisplay(in: rect, to: bitmap)
         return try darkPixelCount(bitmap)
-    }
-
-    static func settle(
-        _ host: NSView,
-        wait: String,
-        timing: LargeMessageRenderPhaseTimer,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        // Textual layout and queued tail-follow can both change the document.
-        // Pump the run loop until its extent and viewport stabilize together.
-        let waitStarted = ContinuousClock.now
-        let deadline = Date().addingTimeInterval(5)
-        var previous: NSRect?
-        var stableTurns = 0
-        var turns = 0
-        fputs("LARGE_MESSAGE_RENDER_TIMING test=\(timing.test) phase=wait_start wait=\(wait) "
-            + "line=\(line) test_ms=\(timing.elapsedMs) \(scrollStateDescription(in: host))\n", stderr)
-        defer {
-            let waitMs = LargeMessageRenderPhaseTimer.milliseconds(ContinuousClock.now - waitStarted)
-            fputs("LARGE_MESSAGE_RENDER_TIMING test=\(timing.test) phase=wait_end wait=\(wait) "
-                + "line=\(line) wait_ms=\(waitMs) test_ms=\(timing.elapsedMs) turns=\(turns) "
-                + "stable_turns=\(stableTurns) settled=\(stableTurns == 3) "
-                + "\(scrollStateDescription(in: host))\n", stderr)
-        }
-        repeat {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            turns += 1
-            host.layoutSubtreeIfNeeded()
-            if let scroll = CoordinatorChatFollowFixture.findScroll(in: host),
-               let document = scroll.documentView {
-                let geometry = NSRect(origin: scroll.documentVisibleRect.origin, size: document.frame.size)
-                stableTurns = geometry == previous ? stableTurns + 1 : 0
-                previous = geometry
-            }
-        } while stableTurns < 3 && Date() < deadline
-        XCTAssertEqual(stableTurns, 3, "Transcript geometry did not settle: \(String(describing: previous))",
-                       file: file, line: line)
     }
 
     /// Waits for the transcript to show what was just applied: the document
