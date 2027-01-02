@@ -177,6 +177,7 @@ struct RecordingRuntime {
     db: WorkDb,
     data: InspectionData,
     admitted: Arc<Mutex<Vec<String>>>,
+    dispatched: Arc<Mutex<Vec<String>>>,
     deny: Arc<Mutex<Option<String>>>,
 }
 
@@ -223,6 +224,7 @@ impl OperatorRuntime for RecordingRuntime {
         peer_pid: Option<i32>,
         request: FrontendRequest,
     ) -> Result<FrontendEvent, Box<Status>> {
+        self.dispatched.lock().unwrap().push(format!("{request:?}"));
         self.admit_local_request(peer_pid, &request)?;
         Ok(match request {
             FrontendRequest::ListWorkerLiveStates => FrontendEvent::WorkerLiveStatesList {
@@ -331,6 +333,7 @@ struct Fixture {
     store: ClientAuthStore,
     flags: Arc<FeatureFlagsStore>,
     admitted: Arc<Mutex<Vec<String>>>,
+    dispatched: Arc<Mutex<Vec<String>>>,
     deny: Arc<Mutex<Option<String>>>,
     server: RunningServer,
     local: RunsServiceClient<Channel>,
@@ -344,6 +347,7 @@ impl Fixture {
         let store = ClientAuthStore::open(db.clone()).unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
         let admitted = Arc::new(Mutex::new(Vec::new()));
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
         let deny = Arc::new(Mutex::new(None));
         let (_status_tx, status_rx) = watch::channel(EngineStatus {
             health: EngineHealth::Healthy as i32,
@@ -355,6 +359,7 @@ impl Fixture {
             db,
             data: InspectionData::sample(),
             admitted: admitted.clone(),
+            dispatched: dispatched.clone(),
             deny: deny.clone(),
         });
         let tls_dir = dir.path().join("tls");
@@ -400,6 +405,7 @@ impl Fixture {
             store,
             flags,
             admitted,
+            dispatched,
             deny,
             server,
             local: RunsServiceClient::new(local_ch),
@@ -662,10 +668,11 @@ async fn all_inspection_rpcs_round_trip_and_admit_legacy_requests() {
     );
 
     let admitted = fx.admitted.lock().unwrap().clone();
+    let dispatched = fx.dispatched.lock().unwrap().clone();
+    assert!(!dispatched.is_empty());
     assert_eq!(
-        admitted.len(),
-        14,
-        "expected every dispatched request to be admitted: {admitted:?}"
+        admitted, dispatched,
+        "every dispatched request must be admitted exactly once, and nothing else"
     );
 
     // Admission refusal propagates as PermissionDenied.

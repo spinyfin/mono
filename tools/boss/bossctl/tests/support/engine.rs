@@ -21,15 +21,21 @@ use boss_protocol::{
     ExecutionStatus, ExperimentApplication, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, HostedPaneState,
     HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
     LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, MetricLiveEntry,
-    ProbeDeliveryState, ProbeResumeEvidence, SelectedProductState, StuckReport, TaskRuntime, TmuxAdoptionState,
-    TmuxWorkerStatus, WorkExecution, WorkRun, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry,
-    WorkspacePoolEntry,
+    ProbeDeliveryState, ProbeResumeEvidence, SelectedProductState, StuckReport, Task, TaskKind, TaskRuntime,
+    TaskStatus, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem, WorkRun, WorkerActivity,
+    WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 use boss_protocol_client::v1::ListAttachmentsResponse;
 use boss_work_db::WorkDb;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, watch};
 use tonic::Status;
+
+/// A work item with no live worker, for the work-item form of `agents status`.
+pub const PARKED_WORK_ITEM_ID: &str = "task_parity_parked";
+
+/// Worker-inspection requests in arrival order, `Debug`-formatted.
+type RequestLog = Arc<std::sync::Mutex<Vec<String>>>;
 
 type RetentionCalls = Arc<std::sync::Mutex<Vec<(RetentionPassTarget, Option<RetentionPassPolicy>, bool)>>>;
 
@@ -186,6 +192,26 @@ pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEve
                 .execution_status(ExecutionStatus::Running)
                 .build(),
         },
+        FrontendRequest::GetWorkItem { id } if id == PARKED_WORK_ITEM_ID => FrontendEvent::WorkItemResult {
+            item: WorkItem::Task(
+                Task::builder()
+                    .id(PARKED_WORK_ITEM_ID)
+                    .product_id("prod_parity")
+                    .kind(TaskKind::Task)
+                    .name("Parked parity task")
+                    .description("")
+                    .status(TaskStatus::Todo)
+                    .created_at("1800000000")
+                    .updated_at("1800000000")
+                    .build(),
+            ),
+        },
+        FrontendRequest::ListAttentionItemsForWorkItem { work_item_id } => {
+            FrontendEvent::AttentionItemsForWorkItemList {
+                work_item_id: work_item_id.clone(),
+                items: Vec::new(),
+            }
+        }
         FrontendRequest::WorkerPoolSummary => FrontendEvent::WorkerPoolSummaryResult {
             pools: vec![WorkerPoolEntry {
                 name: "main".to_owned(),
@@ -317,6 +343,7 @@ pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEve
 /// typed API surface.
 #[derive(bon::Builder)]
 struct EngineOperations {
+    api_inspection_log: RequestLog,
     reads: Arc<AtomicUsize>,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     retention_calls: RetentionCalls,
@@ -387,6 +414,7 @@ impl RuntimeExtension for EngineOperations {
         request: FrontendRequest,
     ) -> Result<FrontendEvent, Box<Status>> {
         if let Some(event) = fixture_inspection_reply(&request) {
+            self.api_inspection_log.lock().unwrap().push(format!("{request:?}"));
             self.reads.fetch_add(1, Ordering::SeqCst);
             return Ok(event);
         }
@@ -654,6 +682,10 @@ pub struct Engine {
     legacy_transcripts: Arc<AtomicUsize>,
     /// Calls that reached legacy worker-inspection frontend handlers.
     legacy_inspection: Arc<AtomicUsize>,
+    /// Worker-inspection requests served by the gRPC service handler.
+    api_inspection_log: RequestLog,
+    /// Worker-inspection requests served by the legacy frontend handler.
+    legacy_inspection_log: RequestLog,
     server: RunningServer,
     frontend_task: tokio::task::JoinHandle<()>,
 }
@@ -664,12 +696,15 @@ impl Engine {
         let live_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
         let legacy_transcripts = Arc::new(AtomicUsize::new(0));
         let legacy_inspection = Arc::new(AtomicUsize::new(0));
+        let api_inspection_log = RequestLog::default();
+        let legacy_inspection_log = RequestLog::default();
         let frontend_task = bind_fixture_frontend(
             &frontend,
             db.clone(),
             live_metrics.clone(),
             legacy_transcripts.clone(),
             legacy_inspection.clone(),
+            legacy_inspection_log.clone(),
         )
         .await;
         let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
@@ -682,6 +717,7 @@ impl Engine {
         });
         let (changes_tx, _) = broadcast::channel(16);
         let operations = EngineOperations::builder()
+            .api_inspection_log(api_inspection_log.clone())
             .reads(reads.clone())
             .live_metrics(live_metrics.clone())
             .retention_calls(retention_calls.clone())
@@ -726,6 +762,8 @@ impl Engine {
             .retention_calls(retention_calls)
             .legacy_transcripts(legacy_transcripts)
             .legacy_inspection(legacy_inspection)
+            .api_inspection_log(api_inspection_log)
+            .legacy_inspection_log(legacy_inspection_log)
             .server(server)
             .frontend_task(frontend_task)
             .build()
@@ -743,6 +781,16 @@ impl Engine {
         self.legacy_inspection.load(Ordering::SeqCst)
     }
 
+    /// Drain the worker-inspection requests the gRPC handler has served.
+    pub fn take_api_inspection_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.api_inspection_log.lock().unwrap())
+    }
+
+    /// Drain the worker-inspection requests the legacy handler has served.
+    pub fn take_legacy_inspection_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.legacy_inspection_log.lock().unwrap())
+    }
+
     pub async fn stop(self) {
         self.server.shutdown().await;
         self.frontend_task.abort();
@@ -755,6 +803,7 @@ async fn bind_fixture_frontend(
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     legacy_transcripts: Arc<AtomicUsize>,
     legacy_inspection: Arc<AtomicUsize>,
+    legacy_inspection_log: RequestLog,
 ) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
@@ -763,6 +812,7 @@ async fn bind_fixture_frontend(
             let live_metrics = live_metrics.clone();
             let legacy_transcripts = legacy_transcripts.clone();
             let legacy_inspection = legacy_inspection.clone();
+            let legacy_inspection_log = legacy_inspection_log.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
@@ -772,6 +822,7 @@ async fn bind_fixture_frontend(
                     };
                     let event = if let Some(event) = fixture_inspection_reply(&req.payload) {
                         legacy_inspection.fetch_add(1, Ordering::SeqCst);
+                        legacy_inspection_log.lock().unwrap().push(format!("{:?}", req.payload));
                         event
                     } else {
                         match req.payload {

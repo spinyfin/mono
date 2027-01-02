@@ -376,7 +376,11 @@ async fn resolve_execution_id(
         Ok(state) => Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone())),
         Err(err) => {
             if agent.starts_with("run_") {
-                return client.get_run(agent).await.map(|run| run.execution_id);
+                return client
+                    .get_run(agent)
+                    .await
+                    .map(|run| run.execution_id)
+                    .map_err(|err| err.into_anyhow("sending GetRun", "run lookup"));
             }
             let hosted = client.list_hosted_panes().await?;
             if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {

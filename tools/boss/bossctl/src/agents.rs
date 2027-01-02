@@ -391,7 +391,10 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
 
     // No live entry and the reference doesn't look like a name or
     // slot — assume it's a historical run id.
-    let run = client.get_run(&agent).await?;
+    let run = client
+        .get_run(&agent)
+        .await
+        .map_err(|err| err.into_anyhow("sending GetRun", "status"))?;
 
     // Prefer live worker state for activity. Keep the execution fallback for
     // legacy run rows closed at spawn and launches with lifetime tracking off.

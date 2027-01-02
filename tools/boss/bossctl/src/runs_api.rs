@@ -309,15 +309,14 @@ impl InspectionClient {
         }
     }
 
-    pub(crate) async fn get_run(&mut self, id: &str) -> Result<WorkRun> {
+    pub(crate) async fn get_run(&mut self, id: &str) -> Result<WorkRun, InspectionError> {
         let decision = if let Some(client) = self.runs_stub() {
             self.call_api(GET_RUN_PATH, || {
                 let mut client = client.clone();
                 let body = GetRunRequest { id: id.to_owned() };
                 async move { client.get_run(request(body)).await }
             })
-            .await
-            .map_err(|err| err.into_anyhow("sending GetRun", "status"))?
+            .await?
         } else {
             CallDecision::FallbackLegacy
         };
@@ -326,17 +325,16 @@ impl InspectionClient {
                 let proto = response
                     .into_inner()
                     .run
-                    .ok_or_else(|| anyhow::anyhow!("missing run in GetRun response"))?;
+                    .ok_or_else(|| InspectionError::Transport(anyhow::anyhow!("missing run in GetRun response")))?;
                 Ok(work_run_from_proto(proto))
             }
             CallDecision::FallbackLegacy => {
-                let legacy = self.legacy_client().await?;
-                Ok(typed_rpc_reply(
-                    legacy.call(rpc::GetRun { id: id.to_owned() }).await,
-                    "sending GetRun",
-                    "status",
-                )?
-                .run)
+                let legacy = self.legacy_client().await.map_err(InspectionError::Transport)?;
+                legacy
+                    .call(rpc::GetRun { id: id.to_owned() })
+                    .await
+                    .map(|reply| reply.run)
+                    .map_err(from_rpc_error)
             }
         }
     }

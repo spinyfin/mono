@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{FrontendEvent, FrontendRequestEnvelope};
 use boss_work_db::WorkDb;
-use bossctl_test_support::engine::{Engine, bossctl};
+use bossctl_test_support::engine::{Engine, PARKED_WORK_ITEM_ID, bossctl};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_stream::wrappers::UnixListenerStream;
+
+const UNKNOWN_RUN_PROMPT: &[&str] = &["agents", "prompt", "run_parity_missing"];
 
 const INSPECTION_COMMANDS: &[&[&str]] = &[
     &["agents", "status", "Data"],
@@ -21,6 +23,7 @@ const INSPECTION_COMMANDS: &[&[&str]] = &[
     &["agents", "pools"],
     &["agents", "prompt", "exec_parity_1"],
     &["agents", "prompt", "exec_parity_1", "--launch", "3"],
+    UNKNOWN_RUN_PROMPT,
     &["probe-status", "probe-1"],
     &["probe-status", "probe-missing"],
     &["live-status", "debug"],
@@ -87,7 +90,14 @@ async fn worker_inspection_commands_match_with_switch_on_and_off() {
                 legacy_before,
                 "switch ON must not hit legacy socket for {command:?} (json={json})"
             );
-            if *command == ["probe-status", "probe-missing"] {
+            if *command == UNKNOWN_RUN_PROMPT {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{command:?} (json={json})");
+                assert!(
+                    stderr.contains("engine rejected run lookup: unknown run: run_parity_missing"),
+                    "{command:?} (json={json}) stderr: {stderr}"
+                );
+            } else if *command == ["probe-status", "probe-missing"] {
                 assert!(!out.status.success(), "{command:?} (json={json})");
             } else {
                 assert!(
@@ -134,6 +144,57 @@ async fn worker_inspection_commands_match_with_switch_on_and_off() {
                 "stderr mismatch for {command:?} (json={json})"
             );
         }
+    }
+
+    engine.stop().await;
+}
+
+/// `agents status` on a work item with no live worker. The work-item lookup
+/// and attention read have no API method yet, so they use the older socket
+/// even with the switch on; the runtime read must follow the switch.
+#[tokio::test]
+async fn parked_work_item_status_follows_the_switch_for_task_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let engine = Engine::start(dir.path(), db).await;
+    let command = ["agents", "status", PARKED_WORK_ITEM_ID];
+    let served = |log: &[String], request: &str| log.iter().any(|entry| entry.starts_with(request));
+
+    for json in [false, true] {
+        engine.flags.set(CLIENT_OPERATOR_API_FLAG, true).unwrap();
+        let on_out = run_cmd(&engine.frontend, &command, json).await;
+        let on_api = engine.take_api_inspection_requests();
+        let on_legacy = engine.take_legacy_inspection_requests();
+        assert!(
+            on_out.status.success(),
+            "json={json} stderr: {}",
+            String::from_utf8_lossy(&on_out.stderr)
+        );
+        assert!(served(&on_api, "GetTaskRuntime"), "json={json}: {on_api:?}");
+        assert_eq!(on_legacy.len(), 2, "json={json}: {on_legacy:?}");
+        assert!(served(&on_legacy, "GetWorkItem"), "json={json}: {on_legacy:?}");
+        assert!(
+            served(&on_legacy, "ListAttentionItemsForWorkItem"),
+            "json={json}: {on_legacy:?}"
+        );
+
+        engine.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
+        let off_out = run_cmd(&engine.frontend, &command, json).await;
+        let off_api = engine.take_api_inspection_requests();
+        let off_legacy = engine.take_legacy_inspection_requests();
+        assert!(off_api.is_empty(), "json={json}: {off_api:?}");
+        assert!(served(&off_legacy, "GetTaskRuntime"), "json={json}: {off_legacy:?}");
+        assert_eq!(off_out.status.code(), on_out.status.code(), "json={json}");
+        assert_eq!(
+            String::from_utf8_lossy(&off_out.stdout),
+            String::from_utf8_lossy(&on_out.stdout),
+            "json={json}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&off_out.stderr),
+            String::from_utf8_lossy(&on_out.stderr),
+            "json={json}"
+        );
     }
 
     engine.stop().await;
