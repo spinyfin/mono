@@ -1226,7 +1226,7 @@ impl ExecutionCoordinator {
         // so the `request_recorded` event below can report "how many other
         // eligible rows this execution's dispatch class beat" without a
         // second query per row. `executions` is already sorted by
-        // `(DispatchClass, priority, created_at, id)` (see
+        // critical, high, `DispatchClass`, priority, age (see
         // `WorkDb::list_ready_executions`), so within a pool the row order
         // below IS the priority order — a class=1 row that appears first is
         // winning against every other row counted for its pool here.

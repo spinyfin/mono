@@ -1067,6 +1067,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
         || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
         || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
+        || name == boss_work_db::flags::HIGH_PRIORITY_DISPATCH_FIRST.name
     {
         server_state.work_db.set_metadata(name, &enabled.to_string())?;
         server_state.execution_coordinator.kick();

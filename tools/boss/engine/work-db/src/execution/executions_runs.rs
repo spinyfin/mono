@@ -1137,8 +1137,11 @@ impl WorkDb {
     /// by revision kind — highest priority first):
     ///
     /// ```text
-    /// (DispatchClass ASC, work_executions.priority DESC, created_at ASC, id ASC)
+    /// (critical first, high next, DispatchClass ASC, work_executions.priority DESC, created_at ASC, id ASC)
     /// ```
+    ///
+    /// The `high` key covers main-pool work only and is gated by the
+    /// `high_priority_dispatch_first` kill switch (see `dispatch_class.rs`).
     ///
     /// `DispatchClass` (see `dispatch_class.rs`) ranks 1=merge-conflict-fixing
     /// revision, 2=CI-fixing revision, 3=automated-PR-review-finding

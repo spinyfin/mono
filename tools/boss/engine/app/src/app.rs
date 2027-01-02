@@ -1619,6 +1619,12 @@ impl ServerState {
                 .is_enabled(&boss_work_db::flags::SCOPED_BOARD_REFRESH)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_work_db::flags::HIGH_PRIORITY_DISPATCH_FIRST.name,
+            &feature_flags
+                .is_enabled(&boss_work_db::flags::HIGH_PRIORITY_DISPATCH_FIRST)
+                .to_string(),
+        )?;
         engine_meta::push_router_flags(&work_db, &feature_flags)?;
         if let Err(err) =
             work_db.install_shadow_router(Arc::new(boss_engine_router_fleet::PolicyShadowRouter::default()))

@@ -26,6 +26,15 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
     };
+    /// Rank `high` work ahead of dispatch class in the ready queue.
+    pub const HIGH_PRIORITY_DISPATCH_FIRST: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "high_priority_dispatch_first",
+        category: "coordinator",
+        description: "Dispatch high-priority work straight after critical work, ahead of dispatch class, so it does not wait behind conflict, CI and review fixes for other PRs. Applies to the ready queue, admission and displacement, not to the review, automation or progression pools. DEFAULT ON. Turn off to order by dispatch class before priority.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+    };
     pub const SCOPED_BOARD_REFRESH: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "scoped_board_refresh",
         description: "Refresh only the board cards a change affects when a project, dependency, \
