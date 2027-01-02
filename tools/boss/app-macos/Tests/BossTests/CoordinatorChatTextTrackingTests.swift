@@ -25,11 +25,16 @@ final class CoordinatorChatTextTrackingTests: XCTestCase {
         defer { chat.close() }
         let atTail = chat.selectableText()
         XCTAssertTrue(atTail.contains { $0.contains("Row 39 section 3") }, "\(atTail)")
-        XCTAssertFalse(atTail.contains { $0.contains("Row 35 section 1") }, "Row 35 is off screen")
+        // The tail keeps the last `mountedRunLimit` (16) rows built. Row 26 is
+        // still in that suffix, so this checks tracking rather than lazy
+        // unmount, and it sits far enough above a 640pt viewport that a few
+        // shorter font metrics cannot bring it on screen. Row 35 is only four
+        // rows above the tail and can peek into view.
+        XCTAssertFalse(atTail.contains { $0.contains("Row 26 section 1") }, "Row 26 is off screen")
 
-        try chat.scroll(until: "Row 35 section 1")
+        try chat.scroll(until: "Row 26 section 1")
 
-        XCTAssertTrue(chat.selectableText().contains { $0.contains("Row 35 section 1") })
+        XCTAssertTrue(chat.selectableText().contains { $0.contains("Row 26 section 1") })
     }
 
     func testSelectionSurvivesScrollingOffScreenAndBack() throws {
