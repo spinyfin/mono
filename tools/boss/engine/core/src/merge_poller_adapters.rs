@@ -898,12 +898,11 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
 
 impl LoopPasses for CoreSweepHost {
     fn start_passes(&self) -> Box<dyn SweepPasses> {
-        Box::new(CorePasses::default())
+        Box::new(CorePasses)
     }
 }
 
 /// The engine's full-sweep pass runner. No optional passes are currently wired.
-#[derive(Default)]
 struct CorePasses;
 
 #[async_trait]

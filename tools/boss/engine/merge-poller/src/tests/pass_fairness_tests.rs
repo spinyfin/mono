@@ -566,9 +566,6 @@ impl CompletionRequests for SlowRecheckHandler {
         _observation_sequence: i64,
     ) {
     }
-    fn mechanical_rebase_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }

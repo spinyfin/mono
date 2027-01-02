@@ -802,9 +802,6 @@ impl CompletionRequests for WorkerCompletionHandler {
         WorkerCompletionHandler::release_ci_continuation(self, row).await;
     }
 
-    fn mechanical_rebase_enabled(&self) -> bool {
-        WorkerCompletionHandler::mechanical_rebase_enabled(self)
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         WorkerCompletionHandler::review_batch_enqueuer(self)
     }

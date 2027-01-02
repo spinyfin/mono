@@ -269,9 +269,6 @@ impl CompletionRequests for DeltaRoutingCompletionHandler {
         StopOutcome::AwaitingInput
     }
     fn reconcile_review_guide_source_from_probe(&self, _: &str, _: &str, _: &str, _: &str, _: i64) {}
-    fn mechanical_rebase_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }
