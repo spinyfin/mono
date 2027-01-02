@@ -320,7 +320,7 @@ fn append_started_resumed(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let noun = boss_protocol::work_item_kind_noun(&root.kind);
+        let noun = boss_protocol::work_item_kind_with_article(&root.kind);
         let title = if row.basis == START_EXECUTION_RUN_BASIS {
             // The engine is the writer of a run-start row, not necessarily
             // who asked for the run; the actor chips name the requester.
@@ -332,9 +332,9 @@ fn append_started_resumed(
         } else {
             let subject = boss_protocol::actor_subject_with_basis(&row.actor, Some(&row.basis));
             if kind == WorkItemHistoryEventKind::WorkItemStarted {
-                format!("{subject} started a {noun}")
+                format!("{subject} started {noun}")
             } else {
-                format!("{subject} resumed work on a {noun}")
+                format!("{subject} resumed work on {noun}")
             }
         };
         let (epoch, rfc, _) = row_time(row);

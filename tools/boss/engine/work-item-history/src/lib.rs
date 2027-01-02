@@ -16,8 +16,7 @@ use boss_engine_storage_values::work_item_history::{
 };
 use boss_protocol::{
     WorkItemHistory, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLink, WorkItemHistoryLinkKind,
-    WorkItemHistorySummary, WorkProvenanceAvailability, WorkProvenanceCreatorKind, actor_subject_with_basis,
-    creation_sentence, legacy_created_via_sentence,
+    WorkItemHistorySummary, actor_subject_with_basis, creation_sentence, legacy_created_via_sentence,
 };
 use serde_json::{Value, json};
 
@@ -297,7 +296,10 @@ pub fn build_work_item_history_with(
                 .maybe_work_item_short_id(snapshot.root.short_id)
                 .kind(WorkItemHistoryEventKind::WorkItemArchived)
                 .maybe_actor(snapshot.root.archived_by.clone())
-                .title(archive_provenance_title(snapshot.root.archived_by.as_deref()))
+                .title(archive_provenance_title(
+                    snapshot.root.archived_by.as_deref(),
+                    &snapshot.root.kind,
+                ))
                 .maybe_detail(snapshot.root.archived_reason.clone())
                 .metadata(metadata)
                 .maybe_occurred_at_epoch_s(ts.as_ref().map(|t| t.epoch_s))
@@ -585,14 +587,7 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
             metadata.insert("creator_actor".into(), json!(actor));
         }
         links.extend(provenance_links.clone());
-        if provenance.creator_kind == WorkProvenanceCreatorKind::LegacyUnknown
-            && provenance.availability == WorkProvenanceAvailability::Legacy
-            && provenance.sources.is_empty()
-        {
-            legacy_created_via_sentence(&root.created_via)
-        } else {
-            creation_sentence(provenance, &root.kind)
-        }
+        creation_sentence(provenance, &root.kind)
     } else if let Some(origin_label) = external_upstream.or(external_canonical) {
         if let Some(ref_kind) = &root.external_ref_kind {
             metadata.insert("external_ref_kind".into(), json!(ref_kind));
@@ -982,7 +977,7 @@ pub(crate) fn merge_intent_title(
     }
 }
 
-fn archive_provenance_title(mechanism: Option<&str>) -> String {
+fn archive_provenance_title(mechanism: Option<&str>, kind: &str) -> String {
     let actor = match mechanism {
         Some("manual_status_change" | "human") => Some("human"),
         Some("boss_status_change" | "boss") => Some("boss"),
@@ -998,18 +993,9 @@ fn archive_provenance_title(mechanism: Option<&str>) -> String {
         ) => Some("engine"),
         _ => None,
     };
-    archive_title(actor)
-}
-
-fn archive_title(actor: Option<&str>) -> String {
-    match actor.map(str::trim).filter(|actor| !actor.is_empty()) {
-        Some("human") => "You archived this work item".to_owned(),
-        Some("engine" | "progression") => "Boss archived this work item".to_owned(),
-        Some("boss") => "The Boss coordinator archived this work item".to_owned(),
-        Some("bg_coordinator") => "The background coordinator archived this work item".to_owned(),
-        Some("unknown") | None => "Work item archived".to_owned(),
-        Some(actor) => format!("{actor} archived this work item"),
-    }
+    let subject = actor_subject_with_basis(actor.unwrap_or(""), None);
+    let noun = boss_protocol::work_item_kind_with_article(kind);
+    format!("{subject} archived {noun}")
 }
 
 fn actor_phrase(actor: &str, basis: Option<&str>) -> String {
@@ -1418,11 +1404,11 @@ fn build_audit_event(
             let old = row.old_value.as_deref();
             let new = row.new_value.as_deref();
             let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
-            let noun = boss_protocol::work_item_kind_noun(item_kind);
+            let noun = boss_protocol::work_item_kind_with_article(item_kind);
             if new == Some("archived") && old != Some("archived") {
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
-                    format!("{subject} archived a {noun}"),
+                    format!("{subject} archived {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),
@@ -1431,7 +1417,7 @@ fn build_audit_event(
                 let target = new.unwrap_or("active");
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    format!("{subject} restored a {noun} to {}", humanize_code(target)),
+                    format!("{subject} restored {noun} to {}", humanize_code(target)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some(target.to_owned()),
                     Vec::new(),
@@ -1444,12 +1430,12 @@ fn build_audit_event(
             let old = row.old_value.as_deref().filter(|s| !s.is_empty());
             let new = row.new_value.as_deref().filter(|s| !s.is_empty());
             let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
-            let noun = boss_protocol::work_item_kind_noun(item_kind);
+            let noun = boss_protocol::work_item_kind_with_article(item_kind);
             if old.is_none() && new.is_some() {
                 metadata.insert("soft_deleted".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemDeleted,
-                    format!("{subject} deleted a {noun}"),
+                    format!("{subject} deleted {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("deleted".to_owned()),
                     Vec::new(),
@@ -1458,7 +1444,7 @@ fn build_audit_event(
                 metadata.insert("restored_from_delete".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    format!("{subject} restored a {noun}"),
+                    format!("{subject} restored {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("restored".to_owned()),
                     Vec::new(),
@@ -1475,13 +1461,16 @@ fn build_audit_event(
                 .unwrap_or(Value::Null);
             let event = payload.get("event").and_then(Value::as_str)?;
             let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
-            let noun = boss_protocol::work_item_kind_noun(item_kind);
+            let noun = boss_protocol::work_item_kind_with_article(item_kind);
             let title = match event {
-                "scheduled" => format!("{subject} parked a {noun} until a date"),
+                "scheduled" => format!("{subject} parked {noun} until a date"),
                 "changed" => format!("{subject} changed the wake time"),
                 "removed" => format!("{subject} removed the wake time"),
-                "woken" => format!("{subject} resumed a {noun} at the scheduled time"),
-                "started_early" => format!("{subject} started a parked {noun} early"),
+                "woken" => format!("{subject} resumed {noun} at the scheduled time"),
+                "started_early" => format!(
+                    "{subject} started a parked {} early",
+                    boss_protocol::work_item_kind_noun(item_kind)
+                ),
                 "held_by_project" => "Wake time passed while the project is parked".to_owned(),
                 "cancelled" => format!("{subject} cancelled the scheduled wake"),
                 _ => return None,

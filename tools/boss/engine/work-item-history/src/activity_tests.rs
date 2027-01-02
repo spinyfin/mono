@@ -1589,18 +1589,15 @@ fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
         assert_eq!(build(&snapshot).events[0].event.title, title);
     }
     for (actor, title) in [
-        (Some("manual_status_change"), "You archived this work item"),
-        (Some("engine_status_change"), "Boss archived this work item"),
-        (
-            Some("boss_status_change"),
-            "The Boss coordinator archived this work item",
-        ),
+        (Some("manual_status_change"), "Someone archived a task"),
+        (Some("engine_status_change"), "Boss engine archived a task"),
+        (Some("boss_status_change"), "Coordinator archived a task"),
         (
             Some("bg_coordinator_status_change"),
-            "The background coordinator archived this work item",
+            "Background coordinator archived a task",
         ),
-        (Some("unrecognised_mechanism"), "Work item archived"),
-        (None, "Work item archived"),
+        (Some("unrecognised_mechanism"), "Someone archived a task"),
+        (None, "Someone archived a task"),
     ] {
         let mut root = task("root", "chore", None);
         root.status = "archived".into();
@@ -1686,8 +1683,8 @@ fn created_event_uses_recorded_provenance_and_links_recorded_sources() {
 fn old_created_via_only_item_keeps_the_legacy_created_wording() {
     for (via, expected) in [
         ("cli", "Work item created from the command line"),
-        ("unknown", "Work item created"),
-        ("", "Work item created"),
+        ("unknown", "Origin unavailable (legacy item)"),
+        ("", "Origin unavailable (legacy item)"),
         ("engine_auto", "Work item created automatically"),
         ("mac_app", "Work item created in the Boss app"),
     ] {
@@ -1697,9 +1694,14 @@ fn old_created_via_only_item_keeps_the_legacy_created_wording() {
             boss_protocol::WorkProvenance::builder()
                 .creator_kind(boss_protocol::WorkProvenanceCreatorKind::LegacyUnknown)
                 .creator_label("Unknown")
-                .availability(boss_protocol::WorkProvenanceAvailability::Legacy)
+                .availability(if via.is_empty() || via == "unknown" {
+                    boss_protocol::WorkProvenanceAvailability::Legacy
+                } else {
+                    boss_protocol::WorkProvenanceAvailability::Unavailable
+                })
+                .created_via(via)
                 .created_at("1790000000")
-                .summary("Origin unavailable (legacy item)")
+                .summary(expected)
                 .build(),
         ));
         let rows = vec![row(1, "root", "status", None, Some("todo"))];
@@ -1932,4 +1934,31 @@ fn source_transcript_and_document_links_carry_owning_item_and_doc_context() {
     assert_eq!(doc_json["path"], "docs/plan.md");
     assert_eq!(doc_json["repo_remote_url"], "https://github.com/acme/repo");
     assert_eq!(doc_json["git_ref"], "main");
+}
+
+#[test]
+fn investigation_creation_and_archive_use_an_article() {
+    assert_eq!(
+        boss_protocol::direct_creation_sentence(
+            boss_protocol::WorkProvenanceCreatorKind::HumanApp,
+            Some("mac_app"),
+            "investigation",
+            None,
+        ),
+        "You created an investigation in the app"
+    );
+    let root = task("root", "investigation", None);
+    let mut archived = row(2, "root", "status", Some("todo"), Some("archived"));
+    archived.actor = "boss".into();
+    let feed = build(&snapshot(vec![archived], vec![root]));
+    let event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemArchived)
+        .unwrap();
+    assert_eq!(event.event.title, "Coordinator archived an investigation");
+    assert_eq!(
+        crate::archive_provenance_title(Some("manual_status_change"), "investigation"),
+        "Someone archived an investigation"
+    );
 }
