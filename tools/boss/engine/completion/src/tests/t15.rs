@@ -269,6 +269,22 @@ async fn inconclusive_revision_no_op_keeps_contradiction_and_validation_guards()
 }
 
 #[tokio::test]
+async fn absorbed_outside_head_does_not_refuse_no_op_as_a_contribution() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, execution_id) =
+        revision_fixture(workspace.path(), "https://github.com/spinyfin/mono/pull/1613", "before");
+    db.absorb_execution_pr_nudge_baseline(&execution_id, "after").unwrap();
+    db.set_revision_stop_contributed_head(&execution_id, "after").unwrap();
+    declare_no_changes_needed(&db, &execution_id);
+    let execution = db.get_execution(&execution_id).unwrap();
+    let handler = TestHarness::new(db, StubPrDetector::ok(None)).handler;
+    assert!(
+        handler.refuse_no_op_declaration(&execution).is_none(),
+        "an absorbed outside head matching the stamped contributed head is not this run's push"
+    );
+}
+
+#[tokio::test]
 async fn revision_no_op_requires_durable_declined_finding_record() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) =

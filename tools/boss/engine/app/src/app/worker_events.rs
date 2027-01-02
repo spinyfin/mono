@@ -1296,10 +1296,23 @@ async fn dispatch_live_worker_state_outcome_inner(
                 && boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
             {
                 let execution_id = run_id;
+                let pushed_head = pushed_ref_sha_from_push_output(&feed.output_text);
                 match server_state.work_db.get_execution(execution_id) {
                     Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
-                        server_state.background.staged_revision_pushes.record(execution_id);
-                        tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
+                        if let Some(head) = pushed_head.as_deref() {
+                            server_state
+                                .background
+                                .staged_revision_pushes
+                                .record_head(execution_id, head);
+                            tracing::info!(
+                                execution_id,
+                                pushed_head = %head,
+                                "revision_push_capture: staged pushed head evidence for revision",
+                            );
+                        } else {
+                            server_state.background.staged_revision_pushes.record(execution_id);
+                            tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
+                        }
                     }
                     _ => {}
                 }
@@ -1738,20 +1751,6 @@ pub(super) async fn dispatch_editorial_on_pretooluse(
         .await;
 }
 
-/// Resolve the driver's PR-URL capture feed for a completed tool observation.
-///
-/// Looks up the execution's driver slug and asks
-/// [`boss_engine_driver::AgentDriver::pr_url_capture_feed`]. When the slug is
-/// unknown, unregistered, or the DB lookup fails, falls back to
-/// [`boss_engine_driver::default_pr_url_capture_feed`] so Claude's historical
-/// object shape (and the Codex bare-string shape the default also
-/// understands) still capture — never poll GitHub for the branch's PR as
-/// a substitute.
-///
-/// Non-`Bash` tools never feed PR-URL capture under any current driver
-/// (the default feed and every override map command execution onto the
-/// Bash tool name). Return `None` before the DB/registry work so ordinary
-/// Read/Edit/etc. PostToolUse events do not pay a SQLite round-trip.
 /// Whether stdout/stderr from a URL-less direct push (`jj git push` /
 /// `git push`) positively shows a published ref update.
 ///
@@ -1797,6 +1796,7 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
         if line_lower.starts_with("changes pushed to ")
             || line_lower.starts_with("move forward bookmark ")
             || line_lower.starts_with("move sideways bookmark ")
+            || line_lower.starts_with("move backward bookmark ")
             || line_lower.starts_with("add bookmark ")
             || line_lower.starts_with("move forward branch ")
             || line_lower.starts_with("move sideways branch ")
@@ -1812,6 +1812,53 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
     })
 }
 
+/// The new ref SHA named by a push command's output, when one is readable.
+///
+/// `cube pr create|update` prints the GitHub-verified head (`head <sha>` or
+/// the JSON `head` field). Direct `git push` prints the updated ref as
+/// `<old>..<new>  <ref> -> <ref>`, and `jj git push` prints
+/// `Move forward bookmark <name> from <old> to <new>`. The pushed SHA is the
+/// publication evidence a finishing head is compared against; when the
+/// output names no commit the caller records only that a push was observed.
+fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
+    if let Some(published) = pr_status::parse_published_announcement(output) {
+        return Some(published.sha);
+    }
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if (lower.starts_with("move forward bookmark ")
+            || lower.starts_with("move sideways bookmark ")
+            || lower.starts_with("move backward bookmark "))
+            && let Some((_, new_ref)) = line.rsplit_once(" to ")
+            && let Some(sha) = pr_status::as_sha(new_ref)
+        {
+            return Some(sha);
+        }
+        if line.contains(" -> ")
+            && let Some((_, rest)) = line.split_once("...").or_else(|| line.split_once(".."))
+            && let Some(sha) = rest.split_whitespace().next().and_then(pr_status::as_sha)
+        {
+            return Some(sha);
+        }
+    }
+    None
+}
+
+/// Resolve the driver's PR-URL capture feed for a completed tool observation.
+///
+/// Looks up the execution's driver slug and asks
+/// [`boss_engine_driver::AgentDriver::pr_url_capture_feed`]. When the slug is
+/// unknown, unregistered, or the DB lookup fails, falls back to
+/// [`boss_engine_driver::default_pr_url_capture_feed`] so Claude's historical
+/// object shape (and the Codex bare-string shape the default also
+/// understands) still capture — never poll GitHub for the branch's PR as
+/// a substitute.
+///
+/// Non-`Bash` tools never feed PR-URL capture under any current driver
+/// (the default feed and every override map command execution onto the
+/// Bash tool name). Return `None` before the DB/registry work so ordinary
+/// Read/Edit/etc. PostToolUse events do not pay a SQLite round-trip.
 fn pr_url_capture_feed_for_execution(
     server_state: &ServerState,
     execution_id: &str,

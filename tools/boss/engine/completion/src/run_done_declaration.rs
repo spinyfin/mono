@@ -748,6 +748,35 @@ impl WorkerCompletionHandler {
             }
         }
 
+        // Metadata or queue evidence can permit delivery without a code contribution.
+        // Such a delivery must not take a review hold or stamp the absorbed head.
+        let attributed_revision = if execution.kind == ExecutionKind::RevisionImplementation
+            && self
+                .feature_flags
+                .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+        {
+            let retained = match self.retained_revision_contributed_head(&execution.id) {
+                Ok(head) => head,
+                Err(_) => return StopOutcome::DbError,
+            };
+            match verified_head.as_deref() {
+                Some(head) => {
+                    self.revision_head_is_known_publication(
+                        execution,
+                        head,
+                        &self.staged_revision_pushes.heads(&execution.id),
+                        retained.as_deref(),
+                    )
+                    .await
+                }
+                // Preserve the unreadable-head refusal below rather than
+                // treating a missing head as a metadata-only completion.
+                None => true,
+            }
+        } else {
+            true
+        };
+
         // The local completion write must preserve the same hold used by
         // Stop-triggered reviewer admission. Network-dependent refinement
         // and enqueue happen after teardown below. A PR that is already
@@ -756,7 +785,9 @@ impl WorkerCompletionHandler {
         let reviewer_triggering = !merged
             && !closed_unmerged
             && (should_enqueue_reviewer_for_primary(&execution.kind)
-                || (execution.kind == ExecutionKind::RevisionImplementation && self.enable_revision_triggered_reviews));
+                || (execution.kind == ExecutionKind::RevisionImplementation
+                    && self.enable_revision_triggered_reviews
+                    && attributed_revision));
         let target = if merged {
             WorkerPrCompletionTarget::Done
         } else if closed_unmerged {
@@ -829,6 +860,7 @@ impl WorkerCompletionHandler {
         // it before finalizing. A failed write retries with the declaration
         // still stamped.
         if holds_revision_for_review
+            && attributed_revision
             && let Some(head) = delivered_head.as_deref()
             && let Err(err) = self.work_db.set_revision_stop_contributed_head(&execution.id, head)
         {

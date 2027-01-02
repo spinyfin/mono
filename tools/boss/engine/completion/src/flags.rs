@@ -16,4 +16,13 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
     };
+    pub const ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION: boss_feature_flags::KillSwitch =
+        boss_feature_flags::KillSwitch {
+            name: "attribute_repair_head_to_known_publication",
+            category: "completion",
+            description: "Credit a revision's finishing PR head only when it matches a commit the run is known to have published (a pushed ref SHA from the run's push output, or a previously stamped contribution). Off restores first-Stop SHA-delta auto-credit and staged-URL live-head stamping.",
+            default_enabled: true,
+            capability_id: None,
+            added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+        };
 }

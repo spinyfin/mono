@@ -81,6 +81,7 @@ async fn ordinary_revision_completes_regardless_of_mergeability_at_every_boundar
                     Arc::new(FixedMergeabilityProbe { mergeability }),
                     "rebased-head",
                 ))
+                .with_staged_revision_pushes(staged_revision_push(&execution_id, "rebased-head"))
                 .with_conflict_unknown_backoff(std::time::Duration::ZERO);
             let outcome = match boundary {
                 "declared" => {
@@ -136,9 +137,13 @@ async fn ordinary_revision_requires_mergeability_when_flag_is_off() {
             verifier.set_head_oid(Ok("rebased-head".into())).await;
             let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
                 .handler
+                .with_staged_revision_pushes(staged_revision_push(&execution_id, "rebased-head"))
                 .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
                 .with_branch_verifier(verifier)
-                .with_merge_probe(Arc::new(FixedMergeabilityProbe { mergeability }))
+                .with_merge_probe(conflict_delivery::published_probe(
+                    Arc::new(FixedMergeabilityProbe { mergeability }),
+                    "rebased-head",
+                ))
                 .with_conflict_unknown_backoff(std::time::Duration::ZERO);
             let outcome = match boundary {
                 "declared" => {
@@ -207,6 +212,7 @@ async fn ordinary_revision_does_not_retry_unknown_when_flag_is_on_and_rechecks_w
     let probe = Arc::new(SettlingProbe(AtomicUsize::new(0)));
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_merge_probe(probe.clone())
         .with_conflict_unknown_backoff(std::time::Duration::ZERO);
     let outcome = handler
@@ -226,6 +232,7 @@ async fn ordinary_revision_does_not_retry_unknown_when_flag_is_on_and_rechecks_w
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_merge_probe(probe.clone())
         .with_conflict_unknown_backoff(std::time::Duration::ZERO);
     let outcome = handler
@@ -245,6 +252,7 @@ async fn ordinary_revision_delivers_with_recorded_head_when_probe_fails() {
     verifier.set_fresh_head_oid(Ok("pushed-head".into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_branch_verifier(verifier.clone())
         .with_merge_probe(Arc::new(NoopMergeProbe));
     let outcome = handler
@@ -291,6 +299,7 @@ async fn ordinary_revision_delivers_with_recorded_head_when_mergeability_times_o
     verifier.set_fresh_head_oid(Ok("pushed-head".into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_branch_verifier(verifier.clone())
         .with_merge_probe(Arc::new(HangingProbe));
     let outcome = handler
@@ -461,13 +470,15 @@ async fn ordinary_revision_declared_delivery_allows_metadata_without_head_move()
     );
 }
 
-struct QueuedUnmovedProbe;
+struct QueuedUnmovedProbe {
+    mergeability: OpenPrMergeability,
+}
 
 #[async_trait]
 impl MergeProbe for QueuedUnmovedProbe {
     async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
         let mut probe = FixedMergeabilityProbe {
-            mergeability: OpenPrMergeability::Conflict,
+            mergeability: self.mergeability,
         }
         .probe(url)
         .await?;
@@ -479,24 +490,37 @@ impl MergeProbe for QueuedUnmovedProbe {
 
 #[tokio::test]
 async fn ordinary_revision_declared_delivery_allows_queued_pr_without_head_move() {
-    let workspace = tempdir().unwrap();
-    let pr = "https://github.com/spinyfin/mono/pull/2070";
-    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
-    let verifier = StubBranchVerifier::ok("my-feature");
-    verifier.set_head_oid(Ok("old-head".into())).await;
-    verifier.set_fresh_head_oid(Ok("old-head".into())).await;
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_branch_verifier(verifier)
-        .with_merge_probe(Arc::new(QueuedUnmovedProbe));
-    let outcome = handler
-        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
-        .await;
-    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-    assert_eq!(
-        db.get_execution(&execution_id).unwrap().status,
-        ExecutionStatus::Completed
-    );
+    // The mergeability gate only clears a clean PR, so the gate-off case needs one.
+    for (skip_gate, mergeability) in [(true, OpenPrMergeability::Conflict), (false, OpenPrMergeability::Clean)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("old-head".into())).await;
+        verifier.set_fresh_head_oid(Ok("old-head".into())).await;
+        let flags = legacy_inference_flags(workspace.path());
+        flags
+            .set(
+                boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+                skip_gate,
+            )
+            .unwrap();
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(QueuedUnmovedProbe { mergeability }))
+            .with_feature_flags(flags);
+        report_pr_created(&db, &execution_id, pr);
+        crate::test_support::declare_delivered(&db, &execution_id);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Completed
+        );
+    }
 }
 
 #[tokio::test]
@@ -513,6 +537,7 @@ async fn ordinary_revision_uses_remote_head_when_github_head_reads_fail() {
         .handler
         .with_enable_revision_triggered_reviews(true)
         .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok("pushed-head")))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_merge_probe(Arc::new(NoopMergeProbe));
     let outcome = handler
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
@@ -599,11 +624,13 @@ async fn repaired_publication_requests_reconciliation_at_both_completion_boundar
         let (_dir, db, _, _, execution) = revision_fixture(workspace.path(), pr, "old-head");
         let verifier = StubBranchVerifier::ok("feature");
         verifier.set_head_oid(Ok("repaired-head".into())).await;
+        verifier.set_fresh_head_oid(Ok("repaired-head".into())).await;
         let harness = TestHarness::new(db, StubPrDetector::ok(None));
         let publisher = harness.publisher.clone();
         let handler = harness
             .handler
             .with_branch_verifier(verifier)
+            .with_staged_revision_pushes(staged_revision_push(&execution, "repaired-head"))
             .with_merge_probe(Arc::new(FixedMergeabilityProbe {
                 mergeability: OpenPrMergeability::Clean,
             }));
@@ -684,6 +711,7 @@ async fn trivial_review_fix_completion_advances_held_intent_and_wakes_reconcilia
             .handler
             .with_feature_flags(flags)
             .with_branch_verifier(verifier)
+            .with_staged_revision_pushes(staged_revision_push(&execution, "fixed-head"))
             .with_enable_revision_triggered_reviews(true)
             .with_min_review_changed_lines(20)
             .with_merge_probe(Arc::new(FixedMergeabilityProbe {
@@ -843,6 +871,7 @@ async fn ordinary_revision_declared_delivery_records_head_without_authority_rech
         .handler
         .with_feature_flags(recovery_flags_with_skip_gate(workspace.path(), true))
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "rebased-head"))
         .with_merge_probe(conflict_delivery::published_probe(
             Arc::new(FixedMergeabilityProbe {
                 mergeability: OpenPrMergeability::Clean,

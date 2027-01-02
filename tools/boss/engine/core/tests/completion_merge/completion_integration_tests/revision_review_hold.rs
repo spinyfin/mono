@@ -160,7 +160,7 @@ impl Scene {
         let verifier = StubBranchVerifier::ok("boss/test");
         let head = (*self.head.lock().unwrap()).to_owned();
         *verifier.head_oid_result.try_lock().unwrap() = Ok(head.clone());
-        *verifier.fresh_head_oid_result.try_lock().unwrap() = Ok(head);
+        *verifier.fresh_head_oid_result.try_lock().unwrap() = Ok(head.clone());
         engine_harness(self.db.clone(), StubPrDetector::ok(None))
             .handler
             .with_enable_revision_triggered_reviews(true)
@@ -169,6 +169,10 @@ impl Scene {
             .with_merge_probe(Arc::new(HeadProbe(self.head.clone())))
             .with_review_pool_size(review_pool_size)
             .with_review_batch_enqueuer(self.enqueuer())
+            .with_staged_revision_pushes(boss_engine_completion::test_support::staged_revision_push(
+                &self.execution_id,
+                &head,
+            ))
     }
 
     /// The worker declares its run delivered, the way a run normally ends.

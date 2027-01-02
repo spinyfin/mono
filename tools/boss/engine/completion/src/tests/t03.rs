@@ -418,7 +418,11 @@ async fn on_stop_staged_url_accepted_for_revision_chain_root_branch() {
 
     let detector = StubPrDetector::ok(None);
     let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_staged_pr_urls(staged_pr_urls.clone());
+    let handler = with_own_revision_push(
+        handler.with_staged_pr_urls(staged_pr_urls),
+        &execution_id,
+        "oid_unknown",
+    );
 
     let outcome = handler.on_stop(&execution_id).await;
 
@@ -548,7 +552,7 @@ async fn recheck_for_pr_unattributed_then_worker_own_stop_still_finalizes() {
     let detector = StubPrDetector::ok(None);
 
     let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_branch_verifier(verifier);
+    let handler = with_own_revision_push(handler.with_branch_verifier(verifier), &execution_id, PUSHED_HEAD);
 
     // A poller sweep races in first and defers.
     let recheck_outcome = handler.recheck_for_pr(&execution_id).await;
@@ -931,7 +935,7 @@ async fn revision_on_stop_sha_delta_contributed_finalizes_with_no_nudge() {
         probes,
         ..
     } = TestHarness::new(db.clone(), detector);
-    let handler = handler.with_branch_verifier(verifier);
+    let handler = with_own_revision_push(handler.with_branch_verifier(verifier), &execution_id, PUSHED_HEAD);
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
@@ -2712,6 +2716,7 @@ async fn on_stop_staged_url_stamps_contributed_head_before_transient_finalize_fa
     .with_branch_verifier(verifier.clone())
     .with_staged_pr_urls(staged_pr_urls.clone())
     .with_feature_flags(legacy_inference_flags(workspace.path()));
+    let handler = with_own_revision_push(handler, &execution_id, head_pushed);
 
     let outcome = handler.on_stop(&execution_id).await;
 

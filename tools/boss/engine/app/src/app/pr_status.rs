@@ -662,15 +662,17 @@ pub fn parse_published_head(output: &str) -> Option<String> {
     parse_published_announcement(output).map(|published| published.sha)
 }
 
+/// `value`, trimmed, when it looks like an abbreviated or full commit SHA.
+pub(super) fn as_sha(value: &str) -> Option<String> {
+    let sha = value.trim();
+    (6..=64)
+        .contains(&sha.len())
+        .then_some(sha)
+        .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+}
+
 pub fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncement> {
-    fn as_sha(value: &str) -> Option<String> {
-        let sha = value.trim();
-        (6..=64)
-            .contains(&sha.len())
-            .then_some(sha)
-            .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_owned)
-    }
     fn from_value(value: &serde_json::Value) -> Option<PublishedAnnouncement> {
         let sha = value
             .get("head")

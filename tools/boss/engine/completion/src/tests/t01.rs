@@ -1149,7 +1149,11 @@ async fn recheck_defers_revision_then_on_stop_finalizes_staged_url() {
     let handler = handler
         .with_staged_pr_urls(staged_pr_urls.clone())
         .with_live_worker_states(live_states.clone())
-        .with_branch_verifier(verifier);
+        .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(
+            &execution_id,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ));
 
     let recheck_outcome = handler.recheck_for_pr(&execution_id).await;
     assert_eq!(recheck_outcome, StopOutcome::AwaitingInput);

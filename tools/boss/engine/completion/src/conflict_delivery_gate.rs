@@ -4,6 +4,7 @@
 //! still proven independently of mergeability.
 use super::*;
 use crate::recovery::RecoverySource;
+use crate::revision_head_attribution::run_publication_under_live_head;
 
 /// Mode flags for [`WorkerCompletionHandler::conflict_delivery_decision_with_mode`].
 #[derive(bon::Builder)]
@@ -169,6 +170,7 @@ impl WorkerCompletionHandler {
             inner: self.merge_probe.as_ref(),
             head: std::sync::Mutex::new(None),
             base: std::sync::Mutex::new(None),
+            queued_for_merge: Default::default(),
         };
         let result = tokio::time::timeout(super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET, async {
             if !conflict_revision {
@@ -192,8 +194,19 @@ impl WorkerCompletionHandler {
         })
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued_for_merge = probe.queued_for_merge.into_inner();
         let delivered_head = match self
-            .recheck_and_record_delivered_head(execution, pr_url, observed_head.clone(), &mode)
+            .recheck_and_record_delivered_head(
+                execution,
+                pr_url,
+                observed_head.clone(),
+                &mode,
+                !mode.recheck_authority
+                    && !matches!(
+                        result,
+                        Ok(ConflictClearance::Merged | ConflictClearance::ClosedUnmerged)
+                    ),
+            )
             .await
         {
             Ok(head) => head,
@@ -202,6 +215,27 @@ impl WorkerCompletionHandler {
         let retry_key = format!("conflict-delivery:{}", execution.id);
         let reason = match &result {
             Ok(ConflictClearance::Cleared) => {
+                if !mode.is_no_op
+                    && !mode.recheck_authority
+                    && self
+                        .feature_flags
+                        .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+                    && let Some(detail) = self.ordinary_revision_unpublished_detail(
+                        execution,
+                        pr_url,
+                        delivered_head.as_deref(),
+                        queued_for_merge,
+                    )
+                {
+                    if !on_heap(|| {
+                        self.finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
+                    })
+                    .await
+                    {
+                        return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
+                    }
+                    return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
+                }
                 let verified_head = observed_head;
                 let current_base = probe.base.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(attempt) = self.queue_eviction_attempt_for_revision(&execution.work_item_id)
@@ -278,6 +312,10 @@ impl WorkerCompletionHandler {
     /// authority when requested, and persist `pr_head_after` for non-no-op
     /// deliveries.
     ///
+    /// When a declared delivery's live head is not this run's but the run did
+    /// push, the pushed commit is returned (and stamped when it is a full SHA)
+    /// so an outside push on top does not erase the run's publication.
+    ///
     /// Preserve publication evidence even if mergeability is unavailable or
     /// still conflicting. A gate failure must name that gate, not erase the
     /// push and turn the next run into another scope decision.
@@ -287,12 +325,91 @@ impl WorkerCompletionHandler {
         pr_url: &str,
         observed_head: Option<String>,
         mode: &ConflictDeliveryMode<'_>,
+        attribute_declared_publication: bool,
     ) -> Result<Option<String>, ConflictDeliveryDecision> {
         let delivered_head = if mode.is_no_op {
             observed_head
         } else {
             self.delivered_revision_head(execution, pr_url, observed_head).await
         };
+        let mut own_publication = None;
+        // A declared revision delivery reaches this funnel without
+        // any earlier Stop attribution. Establish publication evidence before
+        // the head is stamped or recorded: an unmatched moved head is absorbed
+        // into the nudge baseline, so the unpublished-delivery refusal below
+        // sees it unchanged and refuses. An unreadable head is retryable.
+        if !mode.is_no_op
+            && attribute_declared_publication
+            && self
+                .feature_flags
+                .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+            && let Some(head) = delivered_head.as_deref()
+        {
+            let push_heads = self.staged_revision_pushes.heads(&execution.id);
+            let retained_head = match self.retained_revision_contributed_head(&execution.id) {
+                Ok(head) => head,
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "declared delivery: could not read durable push evidence",
+                    );
+                    return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed));
+                }
+            };
+            match self
+                .attribute_revision_head_to_known_publication(
+                    &execution.id,
+                    execution,
+                    head,
+                    &push_heads,
+                    retained_head.as_deref(),
+                )
+                .await
+            {
+                crate::revision_head_attribution::RevisionHeadAttribution::OwnPush => {
+                    if let Err(err) = self.work_db.set_revision_stop_contributed_head(&execution.id, head) {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            ?err,
+                            "declared delivery: failed to stamp revision_stop_contributed_head",
+                        );
+                        return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DbError));
+                    }
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::Absorbed
+                | crate::revision_head_attribution::RevisionHeadAttribution::Unchanged => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        head,
+                        "declared delivery: live head is not this run's publication; absorbed",
+                    );
+                    let Some(own) = run_publication_under_live_head(execution, &push_heads, retained_head.as_deref())
+                    else {
+                        return Ok(Some(head.to_owned()));
+                    };
+                    // An abbreviated ref names no exact commit to stamp.
+                    if matches!(own.len(), 40 | 64)
+                        && let Err(err) = self.work_db.set_revision_stop_contributed_head(&execution.id, &own)
+                    {
+                        tracing::warn!(
+                            execution_id = %execution.id,
+                            ?err,
+                            "declared delivery: failed to stamp revision_stop_contributed_head",
+                        );
+                        return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DbError));
+                    }
+                    // Fall through: the authority recheck and head record below
+                    // apply to this run's commit, never the outside head.
+                    own_publication = Some(own);
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::Unread => {
+                    return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed));
+                }
+                crate::revision_head_attribution::RevisionHeadAttribution::LegacyProceed => {}
+            }
+        }
+        let delivered_head = own_publication.or(delivered_head);
         // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_after_contribution`).
         // Declared delivery uses the unguarded entry points and must keep
         // writing after GitHub IO even when the worker is still live or the
@@ -336,6 +453,7 @@ impl WorkerCompletionHandler {
             inner: self.merge_probe.as_ref(),
             head: std::sync::Mutex::new(None),
             base: std::sync::Mutex::new(None),
+            queued_for_merge: Default::default(),
         };
         let probe_result = tokio::time::timeout(
             super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET,
@@ -343,17 +461,15 @@ impl WorkerCompletionHandler {
         )
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued_for_merge = probe.queued_for_merge;
         let delivered_head = match self
-            .recheck_and_record_delivered_head(execution, pr_url, observed_head, mode)
+            .recheck_and_record_delivered_head(execution, pr_url, observed_head, mode, !mode.recheck_authority)
             .await
         {
             Ok(head) => head,
             Err(decision) => return decision,
         };
-        let queued_for_merge = match &probe_result {
-            Ok(Ok(probe)) => probe.in_merge_queue && probe.merge_queue_entry_state.as_deref() != Some("UNMERGEABLE"),
-            _ => false,
-        };
+        let queued_for_merge = queued_for_merge.into_inner();
         match probe_result {
             Ok(Ok(PrLifecycleProbe {
                 state: PrLifecycleState::Merged,
@@ -399,23 +515,25 @@ impl WorkerCompletionHandler {
         delivered_head: Option<&str>,
         queued_for_merge: bool,
     ) -> Option<String> {
-        if queued_for_merge {
-            return None;
-        }
-        match self.work_db.execution_metadata_fix_confirmed(&execution.id) {
-            Ok(true) => return None,
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    ?err,
-                    "ordinary revision publication: metadata_fix_confirmed read failed; \
-                     continuing other evidence checks",
-                );
+        if !self.is_merge_conflict_revision(execution) {
+            if queued_for_merge {
+                return None;
             }
-        }
-        if self.worker_signalled_no_op(&execution.id) {
-            return None;
+            match self.work_db.execution_metadata_fix_confirmed(&execution.id) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "ordinary revision publication: metadata_fix_confirmed read failed; \
+                         continuing other evidence checks",
+                    );
+                }
+            }
+            if self.worker_signalled_no_op(&execution.id) {
+                return None;
+            }
         }
         let baseline = match self.work_db.execution_pr_nudge_baseline(&execution.id) {
             Ok(baseline) => baseline
@@ -441,7 +559,10 @@ impl WorkerCompletionHandler {
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();
-                if !stamped.is_empty() && baseline.as_deref().is_none_or(|before| before != stamped) {
+                if !stamped.is_empty()
+                    && delivered_head == Some(stamped)
+                    && baseline.as_deref().is_none_or(|before| before != stamped)
+                {
                     return None;
                 }
             }
@@ -552,13 +673,16 @@ fn queue_eviction_reconciliation_error(
     ))
 }
 
-/// Keeps the head and base commits of the last answer the gate read, so a
-/// cleared delivery can name the commit it was verified at and verify head/base
-/// movement for queue-evicted conflicts without asking GitHub again.
+/// Keeps the head and base commits and merge-queue acceptance of the last answer
+/// the gate read, so a cleared delivery can name the commit it was verified at,
+/// verify head/base movement for queue-evicted conflicts and accept a queued PR
+/// without asking GitHub again.
 struct HeadRecordingProbe<'a> {
     inner: &'a dyn MergeProbe,
     head: std::sync::Mutex<Option<String>>,
     base: std::sync::Mutex<Option<String>>,
+    /// In the merge queue and not `UNMERGEABLE`.
+    queued_for_merge: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -569,6 +693,9 @@ impl MergeProbe for HeadRecordingProbe<'_> {
         let base = probe.base_ref_oid.clone().filter(|base| !base.trim().is_empty());
         *self.head.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = head;
         *self.base.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = base;
+        let queued = probe.in_merge_queue && probe.merge_queue_entry_state.as_deref() != Some("UNMERGEABLE");
+        self.queued_for_merge
+            .store(queued, std::sync::atomic::Ordering::Relaxed);
         Ok(probe)
     }
 }

@@ -173,11 +173,22 @@ impl WorkerCompletionHandler {
             return None;
         } else {
             match self.work_db.get_revision_stop_contributed_head(&execution.id) {
-                Ok(Some(head)) if execution.pr_head_before.as_deref() != Some(head.as_str()) => (
-                    "the claim is contradicted by an observed contribution",
-                    "this run was seen to add commits to the pull request, which contradicts having \
-                     nothing to change",
-                ),
+                Ok(Some(head)) => match self.work_db.execution_pr_nudge_baseline(&execution.id) {
+                    Ok(Some(before)) if before == head => return None,
+                    Ok(_) => (
+                        "the claim is contradicted by an observed contribution",
+                        "this run was seen to add commits to the pull request, which contradicts having \
+                         nothing to change",
+                    ),
+                    Err(err) => {
+                        tracing::warn!(execution_id = %execution.id, ?err,
+                            "no-op claim: nudge baseline read failed; refusing unverified claim");
+                        (
+                            "the contribution lookup failed, so the claim is unverified",
+                            "the engine could not check whether this run added commits to the pull request",
+                        )
+                    }
+                },
                 Err(err) => {
                     tracing::warn!(execution_id = %execution.id, ?err,
                         "no-op claim: contribution lookup failed; refusing unverified claim");
@@ -186,7 +197,7 @@ impl WorkerCompletionHandler {
                         "the engine could not check whether this run added commits to the pull request",
                     )
                 }
-                _ => return None,
+                Ok(None) => return None,
             }
         };
         tracing::warn!(execution_id = %execution.id, kind = %execution.kind, reason, ?unconfirmed, overflow,

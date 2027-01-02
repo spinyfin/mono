@@ -181,6 +181,7 @@ mod queue_ci_audit;
 mod recheck;
 mod release;
 mod remediation;
+mod revision_head_attribution;
 mod revision_review_hold;
 mod run_done_declaration;
 pub use run_done_declaration::MISSING_PR_CREATED_REPORT_REFUSAL;

@@ -4,6 +4,7 @@
 //! and free helpers this module reaches via `use super::*`.
 
 use super::*;
+use crate::revision_head_attribution::RevisionHeadAttribution;
 
 impl WorkerCompletionHandler {
     /// Handle a worker turn ending for `execution_id`. Returns the outcome
@@ -365,22 +366,41 @@ impl WorkerCompletionHandler {
         Ok(())
     }
 
-    /// Best-effort: resolve the PR head the given staged URL is about to be
-    /// finalized against and stamp `revision_stop_contributed_head`, so
-    /// `recheck_for_pr`'s exact-head recovery gate has evidence to recover
-    /// from if this Stop's own `finalize_pr_transition` write fails
-    /// transiently. Mirrors the stamp the SHA-delta arm performs for its own
-    /// path (below in this module); the staged-URL arm needs its own copy
-    /// because — for a revision — it is the dominant Stop path and the
-    /// SHA-delta arm is never reached from it. Failures here are logged and
-    /// swallowed: this is a best-effort recovery aid, not a precondition for
-    /// finalizing.
+    /// Resolve the PR head the given staged URL is about to be finalized
+    /// against and stamp `revision_stop_contributed_head` only when that head
+    /// is a commit this run published. An unmatched live head is absorbed as
+    /// an outside push so later SHA-delta / no-op checks do not treat it as
+    /// this run's contribution. Mirrors the stamp the SHA-delta arm performs
+    /// for its own path; the staged-URL arm needs its own copy because — for
+    /// a revision — it is the dominant Stop path and the SHA-delta arm is
+    /// never reached from it.
+    ///
+    /// The attribution kill switch is read first: when it is off, a failed
+    /// head read returns [`RevisionHeadAttribution::LegacyProceed`] so the
+    /// caller finalizes exactly as it did before the switch existed. When it
+    /// is on, an unreadable head is [`RevisionHeadAttribution::Unread`] and
+    /// the caller leaves finalization for a retry rather than absorbing.
     async fn stamp_revision_stop_contributed_head_from_staged_url(
         &self,
         execution_id: &str,
         execution: &crate::work::WorkExecution,
         staged_url: &str,
-    ) {
+    ) -> RevisionHeadAttribution {
+        let attribute_to_known_publication = self
+            .feature_flags
+            .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION);
+        let unreadable = |execution_id: &str, reason: &str| {
+            if attribute_to_known_publication {
+                RevisionHeadAttribution::Unread
+            } else {
+                tracing::warn!(
+                    execution_id,
+                    reason,
+                    "stop event: revision_stop_contributed_head not stamped (attribution flag off); finalization proceeds"
+                );
+                RevisionHeadAttribution::LegacyProceed
+            }
+        };
         let repo_slug = match parse_repo_slug(&execution.repo_remote_url) {
             Ok(slug) => slug,
             Err(err) => {
@@ -389,7 +409,7 @@ impl WorkerCompletionHandler {
                     ?err,
                     "stop event: cannot parse repo slug; revision_stop_contributed_head not stamped",
                 );
-                return;
+                return unreadable(execution_id, "cannot parse repo slug");
             }
         };
         let Some(pr_number) = pr_number_from_url(staged_url) else {
@@ -398,7 +418,7 @@ impl WorkerCompletionHandler {
                 staged_pr_url = %staged_url,
                 "stop event: cannot parse PR number from staged URL; revision_stop_contributed_head not stamped",
             );
-            return;
+            return unreadable(execution_id, "cannot parse PR number from staged URL");
         };
         let head_now = match self.branch_verifier.fetch_pr_head_oid(&repo_slug, pr_number).await {
             Ok(oid) => oid,
@@ -409,10 +429,40 @@ impl WorkerCompletionHandler {
                     ?err,
                     "stop event: failed to fetch PR head for revision_stop_contributed_head stamp",
                 );
-                return;
+                return unreadable(execution_id, "failed to fetch PR head");
             }
         };
-        if let Err(err) = self.work_db.set_revision_stop_contributed_head(execution_id, &head_now) {
+        if !attribute_to_known_publication {
+            if let Err(err) = self.work_db.set_revision_stop_contributed_head(execution_id, &head_now) {
+                tracing::warn!(
+                    execution_id,
+                    ?err,
+                    "stop event: failed to stamp revision_stop_contributed_head; \
+                     recheck_for_pr transient-failure recovery may not fire",
+                );
+            }
+            return RevisionHeadAttribution::LegacyProceed;
+        }
+        let push_heads = self.staged_revision_pushes.heads(execution_id);
+        let retained_head = match self.retained_revision_contributed_head(execution_id) {
+            Ok(head) => head,
+            Err(err) => {
+                tracing::warn!(execution_id, ?err, "stop event: could not read durable push evidence");
+                return RevisionHeadAttribution::Unread;
+            }
+        };
+        let attribution = self
+            .attribute_revision_head_to_known_publication(
+                execution_id,
+                execution,
+                &head_now,
+                &push_heads,
+                retained_head.as_deref(),
+            )
+            .await;
+        if attribution == RevisionHeadAttribution::OwnPush
+            && let Err(err) = self.work_db.set_revision_stop_contributed_head(execution_id, &head_now)
+        {
             tracing::warn!(
                 execution_id,
                 ?err,
@@ -420,6 +470,7 @@ impl WorkerCompletionHandler {
                  recheck_for_pr transient-failure recovery may not fire",
             );
         }
+        attribution
     }
 
     /// Stage a PR URL the worker delivered over the **structured-output file
@@ -662,10 +713,8 @@ impl WorkerCompletionHandler {
 
         // Capture whether stop_seen was already set BEFORE stamping it so the
         // SHA-delta gate below can distinguish "first stop" from "subsequent
-        // stop". For revision_implementation executions the gate uses this to
-        // decide whether to require explicit push evidence (already_stop_seen=true
-        // means this is a multi-turn stop where a parent push could have moved
-        // the head without the revision contributing).
+        // stop" when `attribute_repair_head_to_known_publication` is off.
+        // With the flag on, attribution uses known publication instead.
         let already_stop_seen = self.work_db.execution_stop_seen(execution_id).unwrap_or(false);
 
         // Also cover runs that were already live when the schema upgraded.
@@ -1058,15 +1107,37 @@ impl WorkerCompletionHandler {
             // fingerprint exists to detect. Retire that cycle before the
             // run_done hold or finalization, matching the staged-URL arm.
             self.retire_produce_pr_nudge(execution_id);
-            if execution.kind == ExecutionKind::RevisionImplementation {
-                on_heap(|| {
+            let skip_revision_url_finalize = if execution.kind == ExecutionKind::RevisionImplementation {
+                match on_heap(|| {
                     self.stamp_revision_stop_contributed_head_from_staged_url(
                         execution_id,
                         &execution,
                         &proposed_pr_url,
                     )
                 })
-                .await;
+                .await
+                {
+                    RevisionHeadAttribution::OwnPush
+                    | RevisionHeadAttribution::Unchanged
+                    | RevisionHeadAttribution::LegacyProceed => false,
+                    RevisionHeadAttribution::Absorbed => {
+                        tracing::info!(
+                            execution_id,
+                            pr_url = %proposed_pr_url,
+                            "stop event: proposal-URL live head is not this run's publication; \
+                             falling through to SHA-delta / no-op / nudge path",
+                        );
+                        true
+                    }
+                    RevisionHeadAttribution::Unread => {
+                        tracing::warn!(
+                            execution_id,
+                            pr_url = %proposed_pr_url,
+                            "stop event: could not read proposal-URL live head; leaving finalization for retry",
+                        );
+                        return StopOutcome::DetectorFailed;
+                    }
+                }
             } else if !self.primary_staged_url_may_finalize(
                 execution_id,
                 &proposed_pr_url,
@@ -1083,26 +1154,30 @@ impl WorkerCompletionHandler {
                      finalization",
                 );
                 return on_heap(|| self.await_run_done_declaration(&execution, &proposed_pr_url, true)).await;
-            }
-            let proposal_outcome = on_heap(|| {
-                self.finalize_automatic_pr_transition(
+            } else {
+                false
+            };
+            if !skip_revision_url_finalize {
+                let proposal_outcome = on_heap(|| {
+                    self.finalize_automatic_pr_transition(
+                        execution_id,
+                        proposed_pr_url.clone(),
+                        WorkerPrCompletionTarget::InReview,
+                        PR_CREATED_PROPOSAL_STOP_SOURCE,
+                    )
+                })
+                .await;
+                if execution.kind != ExecutionKind::RevisionImplementation
+                    || !matches!(proposal_outcome, StopOutcome::AwaitingInput)
+                {
+                    return proposal_outcome;
+                }
+                tracing::info!(
                     execution_id,
-                    proposed_pr_url.clone(),
-                    WorkerPrCompletionTarget::InReview,
-                    PR_CREATED_PROPOSAL_STOP_SOURCE,
-                )
-            })
-            .await;
-            if execution.kind != ExecutionKind::RevisionImplementation
-                || !matches!(proposal_outcome, StopOutcome::AwaitingInput)
-            {
-                return proposal_outcome;
+                    pr_url = %proposed_pr_url,
+                    "stop event: proposal-URL finalize refused by revision contribution gate; falling through to SHA-delta / no-op / nudge path (incident-004 AI-3)",
+                );
             }
-            tracing::info!(
-                execution_id,
-                pr_url = %proposed_pr_url,
-                "stop event: proposal-URL finalize refused by revision contribution gate; falling through to SHA-delta / no-op / nudge path (incident-004 AI-3)",
-            );
         }
 
         // A remote worker writes this artifact on its own host; collect it
@@ -1166,39 +1241,63 @@ impl WorkerCompletionHandler {
             // expires it needs the stamped head to recover promptly rather
             // than finalizing against stale evidence.
             if execution.kind == ExecutionKind::RevisionImplementation {
-                on_heap(|| {
+                let skip_revision_url_finalize = match on_heap(|| {
                     self.stamp_revision_stop_contributed_head_from_staged_url(execution_id, &execution, &staged_url)
                 })
-                .await;
-                // incident-004 AI-3: staged URL + publish arm is not enough.
-                // If the contribution gate refuses (sha_unchanged, no
-                // metadata, no explicit no-op), fall through to the SHA-delta
-                // / no-op / nudge path rather than returning a quiet
-                // AwaitingInput that strands the worker without a probe.
-                let staged_outcome = on_heap(|| {
-                    self.finalize_automatic_pr_transition(
-                        execution_id,
-                        staged_url.clone(),
-                        WorkerPrCompletionTarget::InReview,
+                .await
+                {
+                    RevisionHeadAttribution::OwnPush
+                    | RevisionHeadAttribution::Unchanged
+                    | RevisionHeadAttribution::LegacyProceed => false,
+                    RevisionHeadAttribution::Absorbed => {
+                        tracing::info!(
+                            execution_id,
+                            pr_url = %staged_url,
+                            "stop event: staged-URL live head is not this run's publication; \
+                             falling through to SHA-delta / no-op / nudge path",
+                        );
+                        true
+                    }
+                    RevisionHeadAttribution::Unread => {
+                        tracing::warn!(
+                            execution_id,
+                            pr_url = %staged_url,
+                            "stop event: could not read staged-URL live head; leaving finalization for retry",
+                        );
+                        return StopOutcome::DetectorFailed;
+                    }
+                };
+                if !skip_revision_url_finalize {
+                    // incident-004 AI-3: staged URL + publish arm is not enough.
+                    // If the contribution gate refuses (sha_unchanged, no
+                    // metadata, no explicit no-op), fall through to the SHA-delta
+                    // / no-op / nudge path rather than returning a quiet
+                    // AwaitingInput that strands the worker without a probe.
+                    let staged_outcome = on_heap(|| {
+                        self.finalize_automatic_pr_transition(
+                            execution_id,
+                            staged_url.clone(),
+                            WorkerPrCompletionTarget::InReview,
+                            "stop_staged",
+                        )
+                    })
+                    .await;
+                    self.record_pr_created_fallback_after_success(
+                        &execution,
                         "stop_staged",
-                    )
-                })
-                .await;
-                self.record_pr_created_fallback_after_success(
-                    &execution,
-                    "stop_staged",
-                    pr_created_proposal_row_existed,
-                    &staged_outcome,
-                );
-                if !matches!(staged_outcome, StopOutcome::AwaitingInput) {
-                    return staged_outcome;
+                        pr_created_proposal_row_existed,
+                        &staged_outcome,
+                    );
+                    if !matches!(staged_outcome, StopOutcome::AwaitingInput) {
+                        return staged_outcome;
+                    }
+                    tracing::info!(
+                        execution_id,
+                        pr_url = %staged_url,
+                        "stop event: staged-URL finalize refused by revision contribution gate; \
+                         falling through to SHA-delta / no-op / nudge path (incident-004 AI-3)",
+                    );
                 }
-                tracing::info!(
-                    execution_id,
-                    pr_url = %staged_url,
-                    "stop event: staged-URL finalize refused by revision contribution gate; \
-                     falling through to SHA-delta / no-op / nudge path (incident-004 AI-3)",
-                );
             } else {
                 // The declaration remains required (design doc, "Run
                 // completion"): a captured/verified PR URL is evidence the
@@ -1328,42 +1427,62 @@ impl WorkerCompletionHandler {
         // on-Stop machinery), use that URL as the authoritative
         // identifier — never branch-search. If the bound PR's head
         // SHA moved since the last Stop boundary (captured in
-        // the separate nudge baseline) AND the revision has push evidence
-        // (it ran `jj git push` in this turn, or this is the first stop
-        // boundary), stamp `revision_stop_contributed_head` and finalize.
-        // Without push evidence on a subsequent stop, the head movement
-        // is attributed to the concurrently-active parent worker and we
-        // absorb the new baseline without finalizing so the revision can
-        // push on its next turn.
+        // the separate nudge baseline) AND that live head is a commit
+        // this run is known to have published (staged push output or a
+        // previously stamped contribution), stamp
+        // `revision_stop_contributed_head` and finalize. An unmatched
+        // live head is absorbed as an outside push. The first-stop
+        // auto-credit (`!already_stop_seen`) is restored only when
+        // `attribute_repair_head_to_known_publication` is off.
         match on_heap(|| self.evaluate_sha_delta_gate(execution_id, &execution)).await {
             ShaDeltaGateOutcome::Contributed { pr_url, head_now } => {
                 if execution.kind == ExecutionKind::RevisionImplementation {
-                    let push_staged = self.staged_revision_pushes.take(execution_id);
-                    // For the first stop (already_stop_seen=false) treat the push as
-                    // the revision's own contribution even without an explicit push
-                    // event — single-turn revisions push and stop in one turn, and the
-                    // pre-first-Stop window was already guarded by recheck_for_pr.
-                    // For subsequent stops (already_stop_seen=true) require push
-                    // evidence, because the parent worker may have pushed between turns.
+                    let push_staged = self.staged_revision_pushes.contains(execution_id);
+                    let push_heads = self.staged_revision_pushes.heads(execution_id);
                     // A prior Stop may have consumed the event and then failed
                     // finalization. Reuse only that exact durable head, never a
                     // push flag for an arbitrary later commit.
-                    let retained_head = if self
-                        .feature_flags
-                        .is_enabled(&crate::flags::RETAIN_REPAIR_PUSH_EVIDENCE)
-                    {
-                        match self.work_db.get_revision_stop_contributed_head(execution_id) {
-                            Ok(head) => head,
-                            Err(err) => {
-                                tracing::warn!(execution_id, ?err, "stop event: could not read durable push evidence");
-                                return StopOutcome::DbError;
-                            }
+                    let retained_head = match self.retained_revision_contributed_head(execution_id) {
+                        Ok(head) => head,
+                        Err(err) => {
+                            tracing::warn!(execution_id, ?err, "stop event: could not read durable push evidence");
+                            return StopOutcome::DbError;
                         }
+                    };
+                    let attribution = if self
+                        .feature_flags
+                        .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+                    {
+                        Some(
+                            self.attribute_revision_head_to_known_publication(
+                                execution_id,
+                                &execution,
+                                &head_now,
+                                &push_heads,
+                                retained_head.as_deref(),
+                            )
+                            .await,
+                        )
                     } else {
                         None
                     };
-                    let is_revision_contribution =
-                        push_staged || !already_stop_seen || retained_head.as_deref() == Some(head_now.as_str());
+                    let is_revision_contribution = match attribution {
+                        Some(RevisionHeadAttribution::OwnPush) => true,
+                        Some(RevisionHeadAttribution::Absorbed | RevisionHeadAttribution::Unchanged) => false,
+                        Some(RevisionHeadAttribution::Unread) => {
+                            tracing::warn!(
+                                execution_id,
+                                "stop event: could not attribute live head; leaving finalization for retry",
+                            );
+                            return StopOutcome::DetectorFailed;
+                        }
+                        Some(RevisionHeadAttribution::LegacyProceed) => unreachable!("flag-on attribution"),
+                        // Off: first stop auto-credits any moved head; later
+                        // stops still need a staged push or the retained SHA.
+                        None => {
+                            push_staged || !already_stop_seen || retained_head.as_deref() == Some(head_now.as_str())
+                        }
+                    };
                     if is_revision_contribution {
                         // Stamp the head we're about to finalize on; recheck_for_pr
                         // uses this to recover if finalization fails transiently.
@@ -1374,7 +1493,9 @@ impl WorkerCompletionHandler {
                                 "stop event: failed to stamp revision_stop_contributed_head; \
                                  recheck_for_pr transient-failure recovery may not fire",
                             );
+                            return StopOutcome::DbError;
                         }
+                        self.staged_revision_pushes.take_entry(execution_id);
                         let sha_outcome = on_heap(|| {
                             self.finalize_automatic_pr_transition(
                                 execution_id,
@@ -1395,7 +1516,10 @@ impl WorkerCompletionHandler {
                     // No evidence for this exact head: retain the immutable
                     // start and advance only the nudge baseline. This also
                     // records an outside/unknown movement for merge evidence.
-                    if let Err(err) = self.work_db.absorb_execution_pr_nudge_baseline(execution_id, &head_now) {
+                    // Flag-on attribution already absorbed the movement.
+                    if !matches!(attribution, Some(RevisionHeadAttribution::Absorbed))
+                        && let Err(err) = self.work_db.absorb_execution_pr_nudge_baseline(execution_id, &head_now)
+                    {
                         tracing::warn!(
                             execution_id,
                             ?err,
@@ -1403,6 +1527,7 @@ impl WorkerCompletionHandler {
                         );
                         return StopOutcome::DbError;
                     }
+                    self.staged_revision_pushes.take_entry(execution_id);
                     // Fall through to the NoContribution arm's nudge logic.
                     // We reach the nudge_or_park below directly.
                     let _pr_url_for_nudge = pr_url;

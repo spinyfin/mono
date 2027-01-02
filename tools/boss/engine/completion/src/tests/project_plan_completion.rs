@@ -54,12 +54,19 @@ async fn staged_design_requires_plan(revision: bool) {
     ));
     flags.set("worker_terminal_protocol", false).unwrap();
     let branch = expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None);
-    let handler = handler
+    let verifier = StubBranchVerifier::ok(&branch);
+    if revision {
+        verifier.set_head_oid(Ok("after".into())).await;
+    }
+    let mut handler = handler
         .with_enable_revision_triggered_reviews(true)
         .with_review_batch_enqueuer(Arc::new(PlanReviewEnqueuer))
         .with_feature_flags(flags)
         .with_staged_pr_urls(staged)
-        .with_branch_verifier(StubBranchVerifier::ok(&branch));
+        .with_branch_verifier(verifier);
+    if revision {
+        handler = handler.with_staged_revision_pushes(staged_revision_push(&execution, "after"));
+    }
     if revision {
         let outcome = handler
             .finalize_pr_transition(

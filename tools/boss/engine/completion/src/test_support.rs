@@ -46,6 +46,28 @@ pub fn legacy_inference_flags(path: &std::path::Path) -> Arc<crate::feature_flag
     flags
 }
 
+/// Common pushed repair head used by own-push attribution tests.
+pub const PUSHED_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// Stage a `cube pr update` / URL-less push event for `execution_id`.
+pub fn staged_revision_push(
+    execution_id: &str,
+    pushed_head: &str,
+) -> Arc<crate::pr_url_capture::StagedRevisionPushCache> {
+    let cache = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
+    cache.record_head(execution_id, pushed_head);
+    cache
+}
+
+/// Attach staged own-push evidence so Stop attributes the live head to this run.
+pub fn with_own_revision_push(
+    handler: crate::WorkerCompletionHandler,
+    execution_id: &str,
+    pushed_head: &str,
+) -> crate::WorkerCompletionHandler {
+    handler.with_staged_revision_pushes(staged_revision_push(execution_id, pushed_head))
+}
+
 /// Open a fresh file-backed [`WorkDb`] under a throwaway [`TempDir`], stamped
 /// with [`FIXTURE_BUILD_IDENTITY`]. The returned `TempDir` must outlive the
 /// `WorkDb`: dropping it deletes the backing `state.db`.

@@ -1445,6 +1445,7 @@ async fn full_produce_review_revise_re_review_loop_converges() {
         .handler
         .with_staged_pr_urls(rev_staged)
         .with_branch_verifier(rev_verifier)
+        .with_staged_revision_pushes(staged_revision_push(&rev_exec.id, "oid_unknown"))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(true);
 
@@ -1535,6 +1536,10 @@ async fn revision_push_triggers_exactly_one_review() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(
+            &execution_id,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(true);
 
@@ -1567,6 +1572,10 @@ async fn revision_push_triggers_exactly_one_review() {
     let handler_off = TestHarness::new(db2.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier2)
+        .with_staged_revision_pushes(staged_revision_push(
+            &execution_id2,
+            "cccccccccccccccccccccccccccccccccccccccc",
+        ))
         .with_pr_state_checker(open_pr_checker());
     let outcome_off = handler_off.on_stop(&execution_id2).await;
     assert!(
@@ -1605,6 +1614,10 @@ async fn revision_triggered_review_catches_motivating_duplication_case() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(
+            &execution_id,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(true);
 
@@ -1772,6 +1785,7 @@ async fn pure_rebase_skip_gate_skips_conflict_resolution_with_identical_diff() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(conflict_delivery::published_verifier(verifier.clone(), Ok(head_after)))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, head_after))
         .with_pr_state_checker(open_pr_checker())
         .with_merge_probe(conflict_delivery::published_probe(
             Arc::new(FixedMergeabilityProbe {
@@ -1848,6 +1862,7 @@ async fn pure_rebase_skip_gate_does_not_skip_when_content_differs() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok(head_after)))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, head_after))
         .with_pr_state_checker(open_pr_checker())
         .with_merge_probe(conflict_delivery::published_probe(
             Arc::new(FixedMergeabilityProbe {
@@ -1906,6 +1921,7 @@ async fn pure_rebase_skip_gate_skips_ci_fix_via_live_base_ref() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier.clone())
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, head_after))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(true);
 
@@ -1949,6 +1965,7 @@ async fn pure_rebase_skip_gate_fails_open_on_base_ref_error() {
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, head_after))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(true);
 
@@ -2153,6 +2170,7 @@ async fn pure_rebase_skip_gate_ignores_attempt_row_not_owned_by_this_revision() 
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(conflict_delivery::published_verifier(verifier.clone(), Ok(head_after)))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, head_after))
         .with_pr_state_checker(open_pr_checker())
         .with_merge_probe(conflict_delivery::published_probe(
             Arc::new(FixedMergeabilityProbe {
@@ -2904,7 +2922,7 @@ async fn on_stop_revision_own_push_post_stop_finalizes_and_reaps() {
     // Stage push evidence exactly as the PostToolUse dispatcher does
     // when it sees the worker's `cube pr update` Bash call.
     let staged_pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
-    staged_pushes.record(&execution_id);
+    staged_pushes.record_head(&execution_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
     let handler = WorkerCompletionHandler::new(
         db.clone(),

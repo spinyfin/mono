@@ -44,6 +44,7 @@ async fn conflict_delivery_requires_github_mergeability_even_after_head_moves() 
             verifier.set_head_oid(Ok("pushed-head".into())).await;
             let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
                 .handler
+                .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
                 .with_branch_verifier(published_verifier(verifier, Ok("pushed-head")))
                 .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
                     crate::work::PrOpenState::Open,
@@ -721,6 +722,7 @@ async fn queue_eviction_conflict_delivery_gate_requires_head_movement() {
     verifier.set_head_oid(Ok("head-rebased".into())).await;
     let handler_moved = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "head-rebased"))
         .with_branch_verifier(published_verifier(verifier, Ok("head-rebased")))
         .with_merge_probe(Arc::new(ShaMergeabilityProbe {
             mergeability: OpenPrMergeability::Clean,

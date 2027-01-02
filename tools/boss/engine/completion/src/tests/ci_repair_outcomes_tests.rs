@@ -172,7 +172,8 @@ async fn bandaid_classification_runs_through_declared_delivery_and_stop_routes()
 
             let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
                 .handler
-                .with_branch_verifier(verifier.clone());
+                .with_branch_verifier(verifier.clone())
+                .with_staged_revision_pushes(staged_revision_push(&exec_id, "repair-sha"));
 
             let outcome = if declared {
                 handler
@@ -260,6 +261,7 @@ async fn pure_rebase_exclusion_is_independent_of_reviewer_enqueue() {
                 let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
                     .handler
                     .with_branch_verifier(verifier)
+                    .with_staged_revision_pushes(staged_revision_push(&exec_id, "rebased-sha"))
                     .with_enable_revision_triggered_reviews(false);
 
                 let handler = if matches!(gate, Gate::Merged) {
@@ -473,7 +475,8 @@ async fn rebased_bandaid_compare_isolates_worker_change_via_base_ref() {
 
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR_URL)))
         .handler
-        .with_branch_verifier(verifier);
+        .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&exec_id, "rebased-fix-sha"));
 
     let outcome = handler
         .finalize_declared_delivery(&db.get_execution(&exec_id).unwrap())

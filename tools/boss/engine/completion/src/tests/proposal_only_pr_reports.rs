@@ -177,6 +177,12 @@ async fn applied_report_survives_restart_duplicate_submission_and_declared_deliv
         assert_eq!(report_pr(&db, &execution, &item).id, original.id);
         assert_eq!(original.state, ProposalState::Applied);
         declare_delivery(&db, &execution, &item);
+        if revision {
+            // Durable Stop-stamped publication evidence survives the restart
+            // alongside the applied reports; in-memory staging does not.
+            db.set_revision_stop_contributed_head(&execution, "published-head")
+                .unwrap();
+        }
         let flags = normal_flags(workspace.path());
         flags.set("proposal_only_pr_reports", false).unwrap();
         flags.set("proposal_only_pr_reports", true).unwrap();
