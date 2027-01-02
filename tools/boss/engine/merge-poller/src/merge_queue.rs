@@ -145,14 +145,42 @@ pub(crate) async fn fetch_merge_queue_dequeue_observations_batch(
     out
 }
 
+/// Transport used by all dequeue queries within a poller pass.
+#[async_trait]
+pub trait DequeueRunner: Send + Sync {
+    async fn output(&self, query: &str) -> std::io::Result<std::process::Output>;
+}
+
+pub struct GithubDequeueRunner;
+
+#[async_trait]
+impl DequeueRunner for GithubDequeueRunner {
+    async fn output(&self, query: &str) -> std::io::Result<std::process::Output> {
+        let query_arg = format!("query={query}");
+        gh_output(&["api", "graphql", "-f", &query_arg]).await
+    }
+}
+
+tokio::task_local! {
+    // Scoped to the awaited pass so nested queue reads use its transport too.
+    pub(crate) static DEQUEUE_RUNNER: Arc<dyn DequeueRunner>;
+}
+
 async fn dequeue_output(query: &str) -> std::io::Result<std::process::Output> {
-    let query_arg = format!("query={query}");
-    let args = ["api", "graphql", "-f", &query_arg];
     #[cfg(test)]
     if let Ok(runner) = TEST_DEQUEUE_RUNNER.try_with(Clone::clone) {
-        return runner(args.iter().map(|arg| (*arg).to_owned()).collect()).await;
+        return runner(vec![
+            "api".into(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+        ])
+        .await;
     }
-    gh_output(&args).await
+    if let Ok(runner) = DEQUEUE_RUNNER.try_with(Clone::clone) {
+        return runner.output(query).await;
+    }
+    GithubDequeueRunner.output(query).await
 }
 
 /// Parse the lifecycle evidence carried beside the timeline. The dequeue

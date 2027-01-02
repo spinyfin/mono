@@ -392,9 +392,9 @@ async fn requested_reconcile_still_probes_while_sweep_is_off() {
 }
 
 /// Full, Adaptive and keyed passes are catalogued for fixture drivers and
-/// the full pass attributes real work-db statements with injected fakes.
+/// each pass attributes real statements, including open-PR dequeue reads.
 #[tokio::test]
-async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
+async fn fixture_passes_attribute_statements_and_keyed_requests_bypass_probe_backoff() {
     use std::time::Duration;
 
     use crate::trunk_queue_poller::TrunkQueueApi;
@@ -406,6 +406,21 @@ async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
         GetQueueRequest, ListPullRequestsRequest, ListPullRequestsResponse, SubmitPullRequestRequest, TrunkError,
         TrunkPrLookup, TrunkPullRequest, TrunkQueue,
     };
+
+    struct FakeDequeueRunner(AtomicUsize);
+    #[async_trait]
+    impl DequeueRunner for FakeDequeueRunner {
+        async fn output(&self, query: &str) -> std::io::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(query.contains("RemovedFromMergeQueueEvent"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: br#"{"data":{}}"#.to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
 
     struct NoopCompletion;
     struct NoopEnqueuer;
@@ -492,7 +507,11 @@ async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
 
     let dir = tempdir().unwrap();
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
-    make_chore_in_review(&db, "fixture full pass", "https://github.com/spinyfin/mono/pull/1");
+    let pr = "https://github.com/spinyfin/mono/pull/1";
+    make_chore_in_review(&db, "fixture full pass", pr);
+    let probe = StubProbe::new();
+    probe.set(pr, PrLifecycleState::Open(OpenPrStatus::clean()));
+    let dequeues = Arc::new(FakeDequeueRunner(AtomicUsize::new(0)));
     let metrics = Registry::new();
     crate::init(&metrics);
     let kick = Arc::new(tokio::sync::Notify::new());
@@ -502,7 +521,7 @@ async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
     let handle = registry.sync_scope(|| {
         spawn_loop(
             db.clone(),
-            Arc::new(boss_observation_contracts::NoopMergeProbe),
+            probe.clone(),
             Arc::new(RecordingPublisher::default()),
             LoopServices::builder()
                 .cube_client(Arc::new(NoopCubeClient))
@@ -512,6 +531,7 @@ async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
                 .active_products(Arc::new(EveryProductActive))
                 .detection_stall(detection_stall_signal())
                 .rate_limit_budget(Arc::new(NoopRateLimitBudget))
+                .dequeue_runner(dequeues.clone())
                 .pr_state_checker(Arc::new(crate::work::StaticPrStateChecker(
                     crate::work::PrOpenState::Open,
                 )))
@@ -521,28 +541,60 @@ async fn fixture_full_pass_attributes_database_statements_with_fake_services() {
             (kick, sub),
         )
     });
-    for name in [
-        "merge_poller",
-        "merge_poller_full",
-        "merge_poller_adaptive",
-        "merge_poller_requested",
-    ] {
-        assert!(
-            !registry.find_by_name(name).is_empty(),
-            "fixture catalog must list {name}"
-        );
-    }
     let coverage = Arc::new(StatementCoverage::new());
     let driver = FixtureDriver::new(registry.clone(), coverage.clone());
     let full = registry
         .find_by_name("merge_poller_full")
         .pop()
         .expect("full pass registration");
-    let completion = driver.invoke(full.id()).await.unwrap();
-    assert!(completion.outcome.error.is_none());
+    let adaptive = registry
+        .find_by_name("merge_poller_adaptive")
+        .pop()
+        .expect("adaptive registration");
+    let requested = registry
+        .find_by_name("merge_poller_requested")
+        .pop()
+        .expect("keyed registration");
+    for registration in [&full, &adaptive, &requested] {
+        probe.calls.lock().unwrap().clear();
+        let before = dequeues.0.load(Ordering::SeqCst);
+        let completion = driver.invoke(registration.id()).await.unwrap();
+        assert!(completion.outcome.error.is_none());
+        assert!(
+            coverage.statement_count(registration.id()) > 0,
+            "pass must attribute work-db statements"
+        );
+        assert_eq!(*probe.calls.lock().unwrap(), [pr.to_owned()]);
+        assert!(
+            dequeues.0.load(Ordering::SeqCst) > before,
+            "open PR must use the fake dequeue transport"
+        );
+    }
+
+    // A real failed full probe arms permanent backoff in the shared pass state.
+    probe.set_err(
+        pr,
+        &format!("{} inaccessible", crate::probe::INACCESSIBLE_PROBE_ERROR_PREFIX),
+    );
+    assert!(driver.invoke(full.id()).await.unwrap().outcome.error.is_none());
+    probe.set(pr, PrLifecycleState::Open(OpenPrStatus::clean()));
+    probe.calls.lock().unwrap().clear();
+    assert!(driver.invoke(adaptive.id()).await.unwrap().outcome.error.is_none());
     assert!(
-        coverage.statement_count(full.id()) > 0,
-        "full pass must attribute work-db statements"
+        probe.calls.lock().unwrap().is_empty(),
+        "adaptive request must respect armed backoff"
+    );
+    assert!(driver.invoke(requested.id()).await.unwrap().outcome.error.is_none());
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [pr.to_owned()],
+        "keyed request must bypass backoff"
+    );
+    probe.calls.lock().unwrap().clear();
+    assert!(driver.invoke(adaptive.id()).await.unwrap().outcome.error.is_none());
+    assert!(
+        probe.calls.lock().unwrap().is_empty(),
+        "keyed success must not clear shared backoff memory"
     );
     handle.abort();
     let _ = handle.await;

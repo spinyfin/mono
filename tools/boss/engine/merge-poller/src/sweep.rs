@@ -199,6 +199,30 @@ pub(crate) async fn reconcile_batch_with_state(
     pass_state: Option<&crate::PassState>,
     pr_urls: &[String],
 ) -> (SweepOutcome, Vec<PollObservation>) {
+    reconcile_batch_with_context(
+        work_db,
+        probe,
+        publisher,
+        handlers,
+        ReconcileContext {
+            pass_state,
+            checker: pass_state
+                .map(crate::PassState::pr_state_checker)
+                .unwrap_or(&GhPrStateChecker),
+        },
+        pr_urls,
+    )
+    .await
+}
+
+pub(crate) async fn reconcile_batch_with_context(
+    work_db: &WorkDb,
+    probe: &dyn MergeProbe,
+    publisher: &dyn ExecutionPublisher,
+    handlers: SweepHandlers<'_>,
+    context: ReconcileContext<'_>,
+    pr_urls: &[String],
+) -> (SweepOutcome, Vec<PollObservation>) {
     with_pr_apply_locks(
         work_db,
         pr_urls,
@@ -207,7 +231,7 @@ pub(crate) async fn reconcile_batch_with_state(
             probe,
             publisher,
             handlers,
-            pass_state,
+            context,
             pr_urls,
             "adaptive_batch",
         )),
@@ -220,10 +244,11 @@ pub(crate) async fn reconcile_batch_unlocked(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     handlers: SweepHandlers<'_>,
-    pass_state: Option<&crate::PassState>,
+    context: ReconcileContext<'_>,
     pr_urls: &[String],
     caller: &'static str,
 ) -> (SweepOutcome, Vec<PollObservation>) {
+    let ReconcileContext { pass_state, checker } = context;
     let SweepHandlers {
         cube_client,
         completion_handler,
@@ -549,9 +574,6 @@ pub(crate) async fn reconcile_batch_unlocked(
 
     let reviewer_stale_secs: u64 = 10 * 60;
     let skip_unbatched_review_holds = completion_handler.is_some();
-    let checker: &dyn PrStateChecker = pass_state
-        .map(crate::PassState::pr_state_checker)
-        .unwrap_or(&GhPrStateChecker);
     match work_db.list_tasks_with_stalled_reviewer(reviewer_stale_secs) {
         Ok(stalled) => {
             for (task_id, product_id, stalled_pr_url, review_result_written) in

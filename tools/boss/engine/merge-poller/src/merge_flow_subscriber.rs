@@ -438,7 +438,10 @@ async fn reconcile_item_unlocked(
             host: Some(services.host.as_ref()),
             parked_ids: None,
         },
-        Some(&services.pass_state),
+        crate::schedule::ReconcileContext {
+            pass_state: Some(&services.pass_state),
+            checker: services.pass_state.pr_state_checker(),
+        },
         &urls,
         boss_work_db::MERGE_FLOW_EVENT_CALLER,
     )

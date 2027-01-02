@@ -33,6 +33,12 @@ impl<C: CompletionRequests> PollCallbacks<C> {
     // Box the large reconciliation operations below so constructing a registered
     // pass does not copy their state machines through the callback stack.
     pub async fn run(&self, request: PollRequest) -> PollResult {
+        crate::merge_queue::DEQUEUE_RUNNER
+            .scope(self.services.dequeue_runner.clone(), self.run_scoped(request))
+            .await
+    }
+
+    async fn run_scoped(&self, request: PollRequest) -> PollResult {
         let work_db = &self.work_db;
         let probe = &self.probe;
         let publisher = &self.publisher;
@@ -167,7 +173,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                     .completion_handler(completion_handler.as_ref())
                     .host(host.as_ref())
                     .due(due)
-                    .pass_state(pass_state)
+                    .pr_state_checker(pr_state_checker.as_ref())
                     .build();
                 let observations = Box::pin(handle_pr_reconcile_request(event, &mut closed, services, metrics)).await;
                 PollResult::Requested(closed, observations)

@@ -1,5 +1,6 @@
 mod callbacks;
 use super::*;
+pub use crate::merge_queue::{DequeueRunner, GithubDequeueRunner};
 use callbacks::{PollCallbacks, PollRequest, PollResult};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -715,6 +716,15 @@ pub struct LoopServices<C> {
     /// PR-lifecycle collaborator. Production talks to GitHub; tests inject a fake.
     #[builder(default = default_pr_state_checker())]
     pub pr_state_checker: Arc<dyn PrStateChecker>,
+    /// GraphQL transport for merge-queue timeline reads, scoped to each pass.
+    #[builder(default = Arc::new(crate::merge_queue::GithubDequeueRunner))]
+    pub dequeue_runner: Arc<dyn crate::merge_queue::DequeueRunner>,
+}
+
+/// Keep PR-state reads independent of optional adaptive backoff memory.
+pub(crate) struct ReconcileContext<'a> {
+    pub pass_state: Option<&'a crate::PassState>,
+    pub checker: &'a dyn PrStateChecker,
 }
 
 /// Services for the keyed request path, also used by event-driven regressions.
@@ -728,7 +738,7 @@ pub struct PrReconcileServices<'a> {
     host: Option<&'a dyn SweepHost>,
     #[builder(default)]
     due: Vec<String>,
-    pass_state: Option<&'a PassState>,
+    pr_state_checker: Option<&'a dyn PrStateChecker>,
 }
 
 /// Reconcile a keyed readiness event independently of broad-sweep quiescence.
@@ -757,7 +767,7 @@ pub async fn handle_pr_reconcile_request(
         metrics,
         gh_scope(
             callers::MERGE_POLLER_REQUESTED,
-            crate::sweep::reconcile_batch_with_state(
+            crate::sweep::reconcile_batch_with_context(
                 services.work_db,
                 services.probe,
                 services.publisher,
@@ -767,7 +777,10 @@ pub async fn handle_pr_reconcile_request(
                     host: services.host,
                     parked_ids: None,
                 },
-                services.pass_state,
+                ReconcileContext {
+                    pass_state: None,
+                    checker: services.pr_state_checker.unwrap_or(&GhPrStateChecker),
+                },
                 &requested,
             ),
         ),
