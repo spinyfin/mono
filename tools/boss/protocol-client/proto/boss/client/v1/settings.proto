@@ -720,6 +720,12 @@ enum BedrockBudgetState {
   BEDROCK_BUDGET_STATE_UNAVAILABLE = 4;
 }
 
+message DriverTokenUsage {
+  uint64 total_tokens = 1;
+  uint64 cached_tokens = 2;
+  uint32 runs_without_tokens = 3;
+}
+
 message BedrockMonthlyBudgetStatus {
   string month_key = 1;
   optional uint32 limit_usd = 2;
@@ -732,6 +738,7 @@ message BedrockMonthlyBudgetStatus {
   uint32 unmeasured_runs = 9;
   repeated string unpriced_models = 10;
   uint32 legacy_attributed_runs = 11;
+  optional DriverTokenUsage token_usage = 12;
 }
 
 enum OpenRouterBudgetState {
@@ -756,6 +763,7 @@ message OpenRouterWeeklyBudgetStatus {
   int64 resets_at_epoch_s = 11;
   uint32 uncosted_runs = 12;
   uint32 unmeasured_runs = 13;
+  optional DriverTokenUsage token_usage = 14;
 }
 
 enum DriverPacingOverrideMode {
