@@ -1065,6 +1065,12 @@ struct TokenUsageWindow: View {
         if dimension == .driver {
             return TokenUsageFormatter.driverGroupLabel(value: value.value, engineLabel: value.label)
         }
+        if dimension == .harness {
+            return TokenUsageFormatter.harnessGroupLabel(value: value.value, engineLabel: value.label)
+        }
+        if dimension == .modelVendor {
+            return TokenUsageFormatter.modelVendorGroupLabel(value: value.value, engineLabel: value.label)
+        }
         return value.label
     }
 

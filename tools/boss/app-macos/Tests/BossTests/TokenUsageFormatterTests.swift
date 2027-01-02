@@ -994,3 +994,46 @@ final class TokenUsageFormatterTests: XCTestCase {
         )
     }
 }
+
+extension TokenUsageFormatterTests {
+    func testHarnessAndModelVendorDimensionPickerLabels() {
+        XCTAssertEqual(UsageDimension.harness.rawValue, "harness")
+        XCTAssertEqual(UsageDimension.harness.pickerLabel, "Harness")
+        XCTAssertEqual(UsageDimension.modelVendor.rawValue, "model_vendor")
+        XCTAssertEqual(UsageDimension.modelVendor.pickerLabel, "Model vendor")
+        XCTAssertTrue(UsageDimension.allCases.contains(.harness))
+        XCTAssertTrue(UsageDimension.allCases.contains(.modelVendor))
+    }
+
+    func testHarnessAndModelVendorGroupLabels() {
+        XCTAssertEqual(TokenUsageFormatter.harnessLabel("claude"), "Claude Code")
+        XCTAssertEqual(TokenUsageFormatter.harnessLabel("agy"), "Antigravity")
+        XCTAssertEqual(TokenUsageFormatter.harnessLabel("opencode"), "OpenCode")
+        XCTAssertEqual(TokenUsageFormatter.harnessLabel(nil), "not recorded")
+        XCTAssertEqual(
+            TokenUsageFormatter.harnessGroupLabel(value: "agy", engineLabel: "agy"),
+            "Antigravity"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.harnessGroupLabel(value: "agy", engineLabel: "Antigravity"),
+            "Antigravity"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.harnessGroupLabel(value: "(none)", engineLabel: nil),
+            "not recorded"
+        )
+
+        XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("anthropic"), "Anthropic")
+        XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("openai"), "OpenAI")
+        XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("xai"), "xAI")
+        XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("other"), "Other")
+        XCTAssertEqual(
+            TokenUsageFormatter.modelVendorGroupLabel(value: "anthropic", engineLabel: "anthropic"),
+            "Anthropic"
+        )
+        XCTAssertEqual(
+            TokenUsageFormatter.modelVendorGroupLabel(value: "(none)", engineLabel: nil),
+            "no model recorded"
+        )
+    }
+}

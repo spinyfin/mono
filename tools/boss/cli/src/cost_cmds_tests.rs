@@ -789,3 +789,43 @@ fn a_capped_listing_is_announced_and_says_the_totals_are_complete() {
     report.truncated = false;
     assert_eq!(listing_capped_warning(&report), None);
 }
+
+#[test]
+fn harness_and_model_vendor_dimensions_parse_in_cli_requests() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Rows {
+        #[command(flatten)]
+        args: CostRowsArgs,
+    }
+    let rows = Rows::try_parse_from([
+        "rows",
+        "--since",
+        "14d",
+        "--group-by",
+        "harness,model_vendor",
+        "--filter",
+        "model_vendor=anthropic,openai",
+    ])
+    .unwrap();
+    assert_eq!(
+        rows.args.group_by,
+        vec![
+            boss_protocol::UsageDimension::Harness,
+            boss_protocol::UsageDimension::ModelVendor
+        ]
+    );
+    assert_eq!(
+        rows.args.filters[0].dimension,
+        boss_protocol::UsageDimension::ModelVendor
+    );
+    assert_eq!(rows.args.filters[0].values, ["anthropic", "openai"]);
+
+    #[derive(Parser)]
+    struct Series {
+        #[command(flatten)]
+        args: CostSeriesArgs,
+    }
+    let series = Series::try_parse_from(["series", "--since", "14d", "--group-by", "harness"]).unwrap();
+    assert_eq!(series.args.group_by, Some(boss_protocol::UsageDimension::Harness));
+}

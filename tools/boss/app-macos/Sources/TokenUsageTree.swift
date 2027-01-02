@@ -1117,6 +1117,12 @@ enum TokenUsageTree {
         if leaf.dimension == .driver {
             return TokenUsageFormatter.driverGroupLabel(value: leaf.value, engineLabel: leaf.label)
         }
+        if leaf.dimension == .harness {
+            return TokenUsageFormatter.harnessGroupLabel(value: leaf.value, engineLabel: leaf.label)
+        }
+        if leaf.dimension == .modelVendor {
+            return TokenUsageFormatter.modelVendorGroupLabel(value: leaf.value, engineLabel: leaf.label)
+        }
         return leaf.label
     }
 
