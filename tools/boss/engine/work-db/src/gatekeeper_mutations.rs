@@ -39,8 +39,7 @@ fn refuse_forbidden_create_fields(label: &str, checks: &[(&str, bool)]) -> Resul
 /// Where a background creation lands. A request that names another product, or
 /// a repository, is routed to the one active product that owns it, and the
 /// input is rewritten to that product; anything else stays in the asking
-/// product. With `bg_cross_product_creation` off, only the asking product is
-/// accepted.
+/// product.
 fn route_creation(
     tx: &Connection,
     event: &boss_protocol::GatekeeperEvent,

@@ -12,7 +12,7 @@
 //! the replacement is outside the project.
 
 use super::*;
-use crate::bg_cross_product_target::{creation_allowed, declare_target_repo_in_tx, resolve_creation_target};
+use crate::bg_cross_product_target::{declare_target_repo_in_tx, resolve_creation_target};
 use crate::gatekeeper_guard::{ACTOR, refuse};
 use boss_protocol::{FrontendEvent, GatekeeperActionKind as Kind, GatekeeperEvent, GatekeeperRefusal as Refusal};
 
@@ -114,12 +114,6 @@ impl WorkDb {
         let reason = reason.trim();
         if reason.is_empty() {
             return Err(refuse(Refusal::InvalidResolution, "A repair requires a reason."));
-        }
-        if !creation_allowed(tx)? {
-            return Err(refuse(
-                Refusal::Scope,
-                "Background repair of a misfiled item is disabled (`bg_cross_product_creation` is off).",
-            ));
         }
         let old = crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(tx, event, item_id, false)?;
         let queued = check_repairable(tx, event, &old)?;

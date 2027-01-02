@@ -49,7 +49,7 @@ fn assert_held(db: &WorkDb, driver: &str, held: bool) {
 }
 
 #[test]
-fn weekly_refusal_lifts_on_next_credit_observation_and_flag_rollback_restores_it() {
+fn weekly_refusal_lifts_on_next_credit_observation() {
     for driver in ["claude", "codex"] {
         let (_dir, db) = crate::test_support::open_db();
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -63,10 +63,6 @@ fn weekly_refusal_lifts_on_next_credit_observation_and_flag_rollback_restores_it
             .unwrap();
         assert_held(&db, driver, false);
         assert!(db.list_driver_exhaustion().unwrap().contains_key(driver));
-        db.set_usage_credit_refusal_recovery(false).unwrap();
-        assert_held(&db, driver, true);
-        db.set_usage_credit_refusal_recovery(true).unwrap();
-        assert_held(&db, driver, false);
     }
 }
 
@@ -89,7 +85,7 @@ fn weekly_refusal_needs_enabled_payable_credits_with_headroom() {
 }
 
 #[test]
-fn refusal_on_credits_survives_failed_observations_and_runtime_rollback() {
+fn refusal_on_credits_survives_failed_observations() {
     for driver in ["claude", "codex"] {
         for hard in [false, true] {
             let (_dir, db) = crate::test_support::open_db();
@@ -105,7 +101,6 @@ fn refusal_on_credits_survives_failed_observations_and_runtime_rollback() {
                 reason: "probe timed out".into(),
             };
             db.record_quota_snapshot(&failed, now).unwrap();
-            db.set_usage_credit_refusal_recovery(false).unwrap();
             if hard {
                 super::super::record_hard_driver_refusal_in(
                     &db.connect().unwrap(),
@@ -122,7 +117,6 @@ fn refusal_on_credits_survives_failed_observations_and_runtime_rollback() {
                 db.record_driver_exhaustion(driver, "credit-run", &weekly_refusal(now), now - 1)
                     .unwrap();
             }
-            db.set_usage_credit_refusal_recovery(true).unwrap();
             db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
                 .unwrap();
             assert_held(&db, driver, true);
@@ -293,19 +287,36 @@ fn refusal_after_credits_become_available_mid_run_still_holds() {
 }
 
 #[test]
-fn usage_credit_refusal_evidence_survives_recovery_disabled_mid_run() {
-    for driver in ["claude", "codex"] {
-        let (_dir, db) = crate::test_support::open_db();
-        let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        db.check_provider_before_launch("subscription-run", driver).unwrap();
-        db.set_usage_credit_refusal_recovery(false).unwrap();
-        db.record_quota_snapshot(&weekly_snapshot(driver, now - 1, true), now)
-            .unwrap();
-        db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
-            .unwrap();
-        assert_held(&db, driver, true);
-        db.set_usage_credit_refusal_recovery(true).unwrap();
-        assert_held(&db, driver, true);
+fn expired_or_disabled_prelaunch_credits_do_not_stamp_credit_refusals() {
+    for driver in ["claude", "codex", "agy", "agy-3p"] {
+        for disabled in [false, true] {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            let observed = if disabled { now } else { now - 86400 };
+            if disabled {
+                set_credit_aware(&db, driver, false);
+            }
+            let sample = credit_snapshot(driver, observed);
+            let conn = db.connect().unwrap();
+            if crate::agy_credits::is_agy(driver) {
+                crate::agy_credits::record(&conn, &sample.entries[0], now).unwrap();
+            } else {
+                super::record(&conn, &sample.entries[0], now).unwrap();
+            }
+            drop(conn);
+            // Exercise the exact stored launch context without requiring plan
+            // capacity from the deliberately exhausted subscription fixture.
+            super::super::credit_refusals::remember_execution(&db.connect().unwrap(), "subscription-run", driver, now)
+                .unwrap();
+            db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+                .unwrap();
+            assert_held(&db, driver, true);
+            if disabled {
+                set_credit_aware(&db, driver, true);
+            }
+            db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
+            assert_held(&db, driver, false);
+        }
     }
 }
 
@@ -341,40 +352,6 @@ fn set_credit_aware(db: &WorkDb, driver: &str, enabled: bool) {
         _ => db.set_agy_credit_aware(enabled),
     }
     .unwrap();
-}
-
-#[test]
-fn expired_or_disabled_prelaunch_credits_do_not_stamp_credit_refusals() {
-    for driver in ["claude", "codex", "agy", "agy-3p"] {
-        for disabled in [false, true] {
-            let (_dir, db) = crate::test_support::open_db();
-            let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let observed = if disabled { now } else { now - 86400 };
-            if disabled {
-                set_credit_aware(&db, driver, false);
-            }
-            let sample = credit_snapshot(driver, observed);
-            let conn = db.connect().unwrap();
-            if crate::agy_credits::is_agy(driver) {
-                crate::agy_credits::record(&conn, &sample.entries[0], now).unwrap();
-            } else {
-                super::record(&conn, &sample.entries[0], now).unwrap();
-            }
-            drop(conn);
-            // Exercise the exact stored launch context without requiring plan
-            // capacity from the deliberately exhausted subscription fixture.
-            super::super::credit_refusals::remember_execution(&db.connect().unwrap(), "subscription-run", driver, now)
-                .unwrap();
-            db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
-                .unwrap();
-            assert_held(&db, driver, true);
-            if disabled {
-                set_credit_aware(&db, driver, true);
-            }
-            db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
-            assert_held(&db, driver, false);
-        }
-    }
 }
 
 #[test]
@@ -443,16 +420,6 @@ fn credit_covered_probe_reservations_preserve_expired_raw_refusal() {
         assert_eq!(
             serde_json::to_value(db.list_driver_exhaustion().unwrap()).unwrap(),
             before
-        );
-        db.set_usage_credit_refusal_recovery(false).unwrap();
-        // An expired refusal with no reported reset admits one serialized
-        // probe on rollback; the preserved raw refusal must reserve it again.
-        assert!(super::super::reserve_probe(&db.connect().unwrap(), "rollback-probe", driver).unwrap());
-        assert_eq!(
-            db.list_driver_exhaustion().unwrap()[driver]
-                .refusal_probe_execution_id
-                .as_deref(),
-            Some("rollback-probe")
         );
     }
 }

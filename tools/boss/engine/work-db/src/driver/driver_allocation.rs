@@ -145,24 +145,6 @@ pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result
 /// and eligibility live on the collected [`boss_feature_flags::RouteTrialSpec`].
 pub use boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG;
 
-/// Live kill switch for unpinned automation triage. Absent or anything other
-/// than `"false"` is on (the registry default), matching Bedrock's mirror.
-pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "unpin_automation_triage")
-}
-
-/// Live kill switch for the zero-share capability fallback. Absent or
-/// anything other than `"false"` is on (the registry default).
-pub(crate) fn zero_share_capability_fallback_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "zero_share_capability_fallback")
-}
-
-/// Live kill switch for skipping traffic-split drivers that no enabled host
-/// can run. Absent or anything other than `"false"` is on.
-pub(crate) fn traffic_split_host_capability_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "traffic_split_host_capability")
-}
-
 /// Live kill switch for keeping drivers that cannot launch remotely off remote
 /// hosts. Absent or anything other than `"false"` is on.
 pub(crate) fn local_only_driver_host_placement_enabled(conn: &Connection) -> Result<bool> {
@@ -622,12 +604,6 @@ impl WorkDb {
         load_driver_traffic_split_conn(&conn)
     }
 
-    /// Live `unpin_automation_triage` kill switch. Missing metadata is on.
-    pub fn unpin_automation_triage_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        unpin_automation_triage_enabled(&conn)
-    }
-
     /// Persist `split`, or fail without writing anything when it does not
     /// sum to exactly 100. Nothing is clamped, redistributed, or normalised
     /// — an invalid split is the caller's error to surface, and
@@ -890,9 +866,7 @@ fn standard_path_independently_enabled_at_zero_share_conn(
 
 fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -> Result<Vec<&'static str>> {
     let mut dropped = Vec::new();
-    if traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-    {
+    if let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)? {
         dropped = drivers
             .iter()
             .copied()
@@ -903,18 +877,8 @@ fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -
     Ok(dropped)
 }
 
-fn sole_capable_driver(
-    capable: &[&'static str],
-    launchable_capable: &[&'static str],
-    eligible: &[&'static str],
-    zero_share_capability_fallback: bool,
-) -> Option<&'static str> {
-    let sole_capable = if zero_share_capability_fallback {
-        launchable_capable
-    } else {
-        capable
-    };
-    if let [driver] = sole_capable
+fn sole_capable_driver(launchable_capable: &[&'static str], eligible: &[&'static str]) -> Option<&'static str> {
+    if let [driver] = launchable_capable
         && eligible.contains(driver)
     {
         Some(*driver)
@@ -928,10 +892,8 @@ fn zero_share_fallback_driver(
     capable: &[&'static str],
     launchable_capable: &[&'static str],
     eligible: &[&'static str],
-    zero_share_capability_fallback: bool,
 ) -> Option<&'static str> {
-    if zero_share_capability_fallback
-        && !eligible.is_empty()
+    if !eligible.is_empty()
         && !launchable_capable.is_empty()
         && capable.iter().all(|driver| split.share_for(driver) == Some(0))
     {
@@ -986,17 +948,8 @@ fn capability_fallback_still_targets_driver_conn(
         launchable_capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
         capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
     }
-    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
-    let target =
-        sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback).or_else(|| {
-            zero_share_fallback_driver(
-                split,
-                &capable,
-                &launchable_capable,
-                &eligible,
-                zero_share_capability_fallback,
-            )
-        });
+    let target = sole_capable_driver(&launchable_capable, &eligible)
+        .or_else(|| zero_share_fallback_driver(split, &capable, &launchable_capable, &eligible));
     Ok(target == Some(driver))
 }
 
@@ -1263,13 +1216,11 @@ pub(crate) fn decide_execution_driver_for_probe(
     // Guides have a fixed Codex profile, including when their comparison id
     // has no task row. Revalidate that driver instead of clearing its hold
     // through the missing-task default path.
-    let unpin_automation = unpin_automation_triage_enabled(conn)?;
-    if let Some(pool_driver) =
-        boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(&kind, unpin_automation)
-            .or_else(|| {
-                (kind == ExecutionKind::PrReviewGuide)
-                    .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
-            })
+    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
+        .or_else(|| {
+            (kind == ExecutionKind::PrReviewGuide)
+                .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
+        })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             crate::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
@@ -1556,10 +1507,6 @@ fn allocate_from_task_kind(
     probe: Option<&str>,
 ) -> Result<ProbeDriverRouting> {
     let bedrock_traffic = bedrock_traffic_allocation_enabled(conn)?;
-    // Kill switch: off restores strict "zero means zero" routing, where a
-    // sole capable driver is pinned only by the capability gate alone and
-    // no zero-share fallback exists.
-    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     // Both arms and treatment overflow use the same host-capable pool. A
     // family cannot enter a trial whose candidate has no enabled host.
@@ -1609,8 +1556,7 @@ fn allocate_from_task_kind(
         launchable_capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
         capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
     }
-    if let Some(driver) = sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback)
-    {
+    if let Some(driver) = sole_capable_driver(&launchable_capable, &eligible) {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
         return enforce_concurrency_limit(
             conn,
@@ -1642,13 +1588,7 @@ fn allocate_from_task_kind(
         // funded driver is capability-eligible but excluded by a kill
         // switch, launch restriction, model override, or tier restriction:
         // those remain real zeroes for ordinary work.
-        if let Some(driver) = zero_share_fallback_driver(
-            split,
-            &capable,
-            &launchable_capable,
-            &eligible,
-            zero_share_capability_fallback,
-        ) {
+        if let Some(driver) = zero_share_fallback_driver(split, &capable, &launchable_capable, &eligible) {
             let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
             return enforce_concurrency_limit(
                 conn,
@@ -1910,9 +1850,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                 let now = now_epoch_s;
                 let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
                 let refusals = crate::driver_cli_admission::refusals(conn)?;
-                if traffic_split_host_capability_enabled(conn)?
-                    && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-                {
+                if let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)? {
                     for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
                         if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
                             exclusions.push(host_capability_exclusion(driver));

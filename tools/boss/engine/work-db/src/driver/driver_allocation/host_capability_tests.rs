@@ -39,26 +39,6 @@ fn split_skips_unhosted_driver_and_redistributes() {
 }
 
 #[test]
-fn kill_switch_off_restores_picking_an_unhosted_driver() {
-    let (_dir, db) = open_db();
-    db.set_driver_traffic_split(claude_bedrock_split()).unwrap();
-    db.set_metadata("traffic_split_host_capability", "false").unwrap();
-    mark_local_probed(&db, &[DRIVER_SLUG_CLAUDE]);
-    let product = create_test_product(&db);
-    let mut saw_bedrock = false;
-    for index in 0..24 {
-        let task = create_test_chore(&db, &product.id, format!("kill switch off {index}"));
-        let execution = create_ready_chore_execution(&db, &task.id);
-        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
-        saw_bedrock |= decision.driver.as_deref() == Some(DRIVER_SLUG_BEDROCK);
-    }
-    assert!(
-        saw_bedrock,
-        "with the kill switch off, a 50/50 split must still land on unhosted bedrock"
-    );
-}
-
-#[test]
 fn unprobed_hosts_fail_open() {
     let (_dir, db) = open_db();
     db.set_driver_traffic_split(claude_bedrock_split()).unwrap();

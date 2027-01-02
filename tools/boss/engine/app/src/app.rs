@@ -1515,9 +1515,6 @@ impl ServerState {
         )?;
         work_db.set_claude_credit_aware(feature_flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG))?;
         work_db.set_codex_credit_aware(feature_flags.is_enabled(boss_feature_flags::CODEX_CREDIT_AWARE_FLAG))?;
-        work_db.set_usage_credit_refusal_recovery(
-            feature_flags.is_enabled(boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG),
-        )?;
         work_db
             .set_bedrock_concurrency_cap(feature_flags.is_enabled(boss_feature_flags::BEDROCK_CONCURRENCY_CAP_FLAG))?;
         work_db.set_metadata(
@@ -1574,24 +1571,6 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
-            boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
-            boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
-            boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG,
-            &feature_flags
-                .is_enabled(boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG)
-                .to_string(),
-        )?;
-        work_db.set_metadata(
             boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG)
@@ -1633,12 +1612,6 @@ impl ServerState {
         {
             tracing::warn!(?err, "router shadow: not installed; no shadow decisions are recorded");
         }
-        work_db.set_cross_product_dependencies_enabled(
-            feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
-        )?;
-        work_db.set_bg_cross_product_creation_enabled(
-            feature_flags.is_enabled(boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG),
-        )?;
         match work_db.backfill_released_revision_comments() {
             Ok(resolved) if resolved > 0 => {
                 tracing::info!(resolved, "startup: resolved comments on already-released revisions");

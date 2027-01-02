@@ -39,7 +39,7 @@ use crate::work::{
     PinSource, REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE,
     REASON_TRIAL, WorkDb, WorkExecution, WorkItem, resolve_honourable_pin,
 };
-use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
+use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewModelTier, ReviewReportProposalPayload,
@@ -767,8 +767,6 @@ struct MainPoolSpawnParams<'a> {
     product_default_model: Option<&'a str>,
     product_default_driver: Option<&'a str>,
     allocated_driver: Option<&'a str>,
-    #[builder(default = true)]
-    unpin_automation_triage: bool,
 }
 
 /// Pure predicate check shared by treatment selection and launch-time
@@ -837,7 +835,7 @@ fn resolve_main_pool_spawn_config(
     codex_reasoning_effort: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
-    let is_unpinned_triage = params.unpin_automation_triage && params.execution.kind == ExecutionKind::AutomationTriage;
+    let is_unpinned_triage = params.execution.kind == ExecutionKind::AutomationTriage;
     let (row_effort, row_reasoning) = if is_unpinned_triage {
         let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
         (Some(effort), Some(reasoning))
@@ -1261,10 +1259,9 @@ pub async fn compose_worker_spawn(
     // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
     // main-pool and automation-pool workers, which dispatch on the row's
     // own `driver` column / allocated driver.
-    let unpin_automation = work_db.unpin_automation_triage_enabled().unwrap_or(true);
     let pool_policy = batch_member
         .is_none()
-        .then(|| pool_dispatch_policy_for_worker_id_with(worker_id, unpin_automation))
+        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
         .flatten();
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this
@@ -1303,7 +1300,6 @@ pub async fn compose_worker_spawn(
         .maybe_product_default_model(product_default_model.as_deref())
         .maybe_product_default_driver(product_default_driver.as_deref())
         .maybe_allocated_driver(allocated_driver.as_deref())
-        .unpin_automation_triage(unpin_automation)
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {

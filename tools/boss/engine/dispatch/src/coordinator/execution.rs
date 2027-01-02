@@ -438,10 +438,7 @@ impl ExecutionCoordinator {
         {
             return Ok(Some(slug));
         }
-        let unpin_automation = self.work_db.unpin_automation_triage_enabled()?;
-        if let Some(policy) =
-            boss_execution_contracts::pool_dispatch_policy_for_worker_id_with(worker_id, unpin_automation)
-        {
+        if let Some(policy) = boss_execution_contracts::pool_dispatch_policy_for_worker_id(worker_id) {
             return Ok(Some(policy.driver.to_owned()));
         }
         self.work_db.get_execution_driver_slug(&execution.id)

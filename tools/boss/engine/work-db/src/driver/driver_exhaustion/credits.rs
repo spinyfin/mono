@@ -122,7 +122,6 @@ pub(super) fn project_refusal_coverage(
 ) -> Result<()> {
     if provider(driver).is_some() {
         entry.credits_available = available(conn, driver, now)?
-            && super::credit_refusals::enabled(conn)?
             && !boss_engine_driver::provider_limit::is_credit_refusal_text(entry.effective_refusal_message());
     }
     Ok(())
@@ -166,11 +165,6 @@ impl WorkDb {
     /// The Codex counterpart of [`Self::set_claude_credit_aware`].
     pub fn set_codex_credit_aware(&self, enabled: bool) -> Result<()> {
         self.set_usage_credit_flag(CODEX.flag_key, enabled)
-    }
-
-    /// Restore legacy refusal holds immediately without discarding raw evidence.
-    pub fn set_usage_credit_refusal_recovery(&self, enabled: bool) -> Result<()> {
-        self.set_usage_credit_flag(super::credit_refusals::FLAG, enabled)
     }
 
     fn set_usage_credit_flag(&self, flag_key: &str, enabled: bool) -> Result<()> {

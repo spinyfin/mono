@@ -732,18 +732,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && !enabled
                 && should_recover_terminal_after_disabling_chat(&server_state);
             let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
-            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
-                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
-                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1128,18 +1116,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 source = %source,
                 "feature-flags: flag override cleared",
             );
-            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
-                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
-                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1191,9 +1167,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG
         || name == boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
-        || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
-        || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
-        || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
         || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
         || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
         || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
@@ -1204,11 +1177,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
     }
     if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
         server_state.work_db.set_driver_credential_availability(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
-    if name == boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG {
-        server_state.work_db.set_usage_credit_refusal_recovery(enabled)?;
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }

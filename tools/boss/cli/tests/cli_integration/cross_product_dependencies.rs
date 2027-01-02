@@ -1,8 +1,8 @@
 //! Edges that cross products, driven through the public CLI.
 use anyhow::Result;
 use boss_client::BossClient;
-use boss_protocol::{FrontendEvent, FrontendRequest, Product, Task};
-use common::{run_boss, run_boss_expect_failure, run_boss_human};
+use boss_protocol::{Product, Task};
+use common::{run_boss, run_boss_human};
 use harness::{TestEngine, create_chore, create_product, create_project, create_task};
 use serde_json::Value;
 
@@ -86,36 +86,4 @@ async fn every_dependency_surface_names_a_peer_from_another_product() -> Result<
     )?;
     assert_eq!(row(&listing, "tasks", &cutover.id)["product_slug"], home.slug);
     Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn turning_the_flag_off_refuses_new_cross_product_edges_without_a_restart() -> Result<()> {
-    let engine = TestEngine::spawn().await?;
-    let socket = engine.socket_str();
-    let mut client = BossClient::connect_socket(socket).await?;
-    let home = create_product(&mut client, "Harbor").await?;
-    let other = create_product(&mut client, "Lighthouse").await?;
-    let dependent = create_chore(&mut client, &home.id, "Dependent").await?;
-    let prerequisite = create_chore(&mut client, &other.id, "Prerequisite").await?;
-    let add = ["task", "depend", "add", dependent.id.as_str(), prerequisite.id.as_str()];
-
-    set_flag(&mut client, false).await?;
-    let refusal = run_boss_expect_failure(socket, &add)?;
-    assert!(refusal.contains("within a single product"), "{refusal}");
-
-    set_flag(&mut client, true).await?;
-    run_boss(socket, &add)?;
-    Ok(())
-}
-
-async fn set_flag(client: &mut BossClient, enabled: bool) -> Result<()> {
-    let request = FrontendRequest::SetFeatureFlag {
-        name: "cross_product_dependencies".to_owned(),
-        enabled,
-        source: None,
-    };
-    match client.send_request(&request).await? {
-        FrontendEvent::FeatureFlagSet { .. } => Ok(()),
-        other => anyhow::bail!("unexpected response to SetFeatureFlag: {other:?}"),
-    }
 }

@@ -69,26 +69,18 @@ pub struct PoolDispatchPolicy {
     pub model_tier: PoolModelTier,
 }
 
-/// Returns the live pool-level dispatch policy for `worker_id` (automation
-/// triage unpinned). See [`pool_dispatch_policy_for_worker_id_with`].
-pub fn pool_dispatch_policy_for_worker_id(worker_id: &str) -> Option<PoolDispatchPolicy> {
-    pool_dispatch_policy_for_worker_id_with(worker_id, true)
-}
-
 /// Returns the pool-level dispatch policy for the given `worker_id`, or
-/// `None` for pools that have no override (main, progression, and — when
-/// `unpin_automation` is true — automation): those dispatch on the row's
-/// own `driver` / effort-driven model, falling through to the product/engine
-/// default.
+/// `None` for pools that have no override (main, progression, automation):
+/// those dispatch on the row's own `driver` / effort-driven model, falling
+/// through to the product/engine default.
 ///
 /// **Single resolution point** for review-pool dispatch policy — no other
 /// call site should special-case a driver for pool dispatch. The review pool
 /// (`review-N`) always dispatches on [`REVIEWER_POOL_DRIVER`] at
 /// [`PoolModelTier::Strong`] (Opus), per the automated-reviewer design §5.
-/// When `unpin_automation` is true (the live default), automation-pool slots
-/// (`auto-worker-N`) have no policy: triage and automation-produced work take
-/// the driver and model their own row allocated, the same way main-pool work
-/// does. When it is false, those slots restore the previous Claude/Opus pin.
+/// Automation-pool slots (`auto-worker-N`) have no policy: triage and
+/// automation-produced work take the driver and model their own row
+/// allocated, the same way main-pool work does.
 ///
 /// This function takes only `worker_id` — deliberately, not the reviewed
 /// row's `driver` column — so the reviewer's dispatch policy cannot vary
@@ -97,8 +89,7 @@ pub fn pool_dispatch_policy_for_worker_id(worker_id: &str) -> Option<PoolDispatc
 /// on Opus exactly like a Claude-authored one, never a codex reviewer that
 /// inherited the row's own driver (the original bug: a hard-coded `"opus"`
 /// model string reaching whatever driver the reviewed row happened to carry,
-/// which 400s instantly against a non-Claude CLI). That independence is a
-/// review concern; it does not apply to automation triage.
+/// which 400s instantly against a non-Claude CLI).
 ///
 /// The model half is a driver-relative [`PoolModelTier`] rather than a
 /// literal model slug, resolved against [`REVIEWER_POOL_DRIVER`]'s menu by
@@ -108,9 +99,8 @@ pub fn pool_dispatch_policy_for_worker_id(worker_id: &str) -> Option<PoolDispatc
 /// Follow-on work (configurable reviewer model, load balancing across
 /// reviewer models, two-party review with two distinct reviewers on one PR)
 /// only needs to change what this function returns.
-pub fn pool_dispatch_policy_for_worker_id_with(worker_id: &str, unpin_automation: bool) -> Option<PoolDispatchPolicy> {
-    let pin_automation = !unpin_automation && worker_id.starts_with(AUTOMATION_WORKER_ID_PREFIX);
-    if worker_id.starts_with(REVIEW_WORKER_ID_PREFIX) || pin_automation {
+pub fn pool_dispatch_policy_for_worker_id(worker_id: &str) -> Option<PoolDispatchPolicy> {
+    if worker_id.starts_with(REVIEW_WORKER_ID_PREFIX) {
         Some(PoolDispatchPolicy {
             driver: REVIEWER_POOL_DRIVER,
             model_tier: PoolModelTier::Strong,
@@ -133,22 +123,17 @@ pub fn pool_dispatch_policy_for_worker_id_with(worker_id: &str, unpin_automation
 /// that does not describe where the worker actually ran.
 ///
 /// `pr_review` (review pool) is the kind that is *always* pool-bound by kind
-/// alone. When `unpin_automation` is true (the live default),
-/// `automation_triage` prefers the automation pool but is not driver-pinned:
-/// traffic allocation places it on the split like other unpinned work, and a
-/// claimed `auto-worker-N` slot does not override that choice. When it is
-/// false, triage records the previous Claude pool pin. Ordinary work
-/// originating from an automation also prefers the automation pool, but can
-/// spill to an ordinary `worker-N` slot, so provenance alone is not a
-/// pool-driver guarantee and is intentionally not included here.
+/// alone. `automation_triage` prefers the automation pool but is not
+/// driver-pinned: traffic allocation places it on the split like other
+/// unpinned work, and a claimed `auto-worker-N` slot does not override that
+/// choice. Ordinary work originating from an automation also prefers the
+/// automation pool, but can spill to an ordinary `worker-N` slot, so
+/// provenance alone is not a pool-driver guarantee and is intentionally not
+/// included here.
 pub fn kind_always_dispatches_on_pool_driver(kind: &ExecutionKind) -> bool {
-    kind_always_dispatches_on_pool_driver_with(kind, true)
-}
-
-pub fn kind_always_dispatches_on_pool_driver_with(kind: &ExecutionKind, unpin_automation: bool) -> bool {
     match kind {
         ExecutionKind::PrReview => true,
-        ExecutionKind::AutomationTriage => !unpin_automation,
+        ExecutionKind::AutomationTriage => false,
         // Pool-bound (review pool) but NOT on `REVIEWER_POOL_DRIVER`
         // ("claude") — this kind pins its own fixed `codex`/`gpt-6-astra`
         // profile in `compose_worker_spawn`, independent of this generic
@@ -175,18 +160,13 @@ pub fn kind_always_dispatches_on_pool_driver_with(kind: &ExecutionKind, unpin_au
 /// callers that have a kind but no worker id (notably
 /// `crate::work::driver_lookup`'s events-socket resolver).
 ///
-/// Returns [`REVIEWER_POOL_DRIVER`] for `pr_review` (and, when the kill
-/// switch is off, for `automation_triage`) and `None` for kinds that are
-/// not pool-pinned. Matches what [`pool_dispatch_policy_for_worker_id_with`]
+/// Returns [`REVIEWER_POOL_DRIVER`] for `pr_review` and `None` for kinds that
+/// are not pool-pinned. Matches what [`pool_dispatch_policy_for_worker_id`]
 /// returns for a `review-*` slot today, so a reviewed row's live
 /// `tasks.driver` pin cannot select the wrong normaliser for the reviewer
 /// worker's hook stream.
 pub fn pool_driver_slug_for_execution_kind(kind: &ExecutionKind) -> Option<&'static str> {
-    pool_driver_slug_for_execution_kind_with(kind, true)
-}
-
-pub fn pool_driver_slug_for_execution_kind_with(kind: &ExecutionKind, unpin_automation: bool) -> Option<&'static str> {
-    kind_always_dispatches_on_pool_driver_with(kind, unpin_automation).then_some(REVIEWER_POOL_DRIVER)
+    kind_always_dispatches_on_pool_driver(kind).then_some(REVIEWER_POOL_DRIVER)
 }
 
 /// Default value for the engine's `max_review_cycles` setting. Matches the
@@ -213,29 +193,17 @@ mod tests {
     use boss_protocol::ExecutionKind;
 
     #[test]
-    fn kill_switch_off_restores_the_automation_pool_claude_pin() {
+    fn automation_pool_slots_are_not_driver_pinned() {
         let pinned = PoolDispatchPolicy {
             driver: REVIEWER_POOL_DRIVER,
             model_tier: PoolModelTier::Strong,
         };
-        assert_eq!(
-            pool_dispatch_policy_for_worker_id_with("auto-worker-1", false),
-            Some(pinned)
-        );
-        assert_eq!(pool_dispatch_policy_for_worker_id_with("auto-worker-1", true), None);
         assert_eq!(pool_dispatch_policy_for_worker_id("auto-worker-1"), None);
         assert_eq!(pool_dispatch_policy_for_worker_id("review-1"), Some(pinned));
-        assert!(kind_always_dispatches_on_pool_driver_with(
-            &ExecutionKind::AutomationTriage,
-            false
-        ));
-        assert!(!kind_always_dispatches_on_pool_driver_with(
-            &ExecutionKind::AutomationTriage,
-            true
-        ));
+        assert!(!kind_always_dispatches_on_pool_driver(&ExecutionKind::AutomationTriage));
         assert_eq!(
-            pool_driver_slug_for_execution_kind_with(&ExecutionKind::AutomationTriage, false),
-            Some(REVIEWER_POOL_DRIVER)
+            pool_driver_slug_for_execution_kind(&ExecutionKind::AutomationTriage),
+            None
         );
     }
 }

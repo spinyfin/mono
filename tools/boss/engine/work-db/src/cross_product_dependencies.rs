@@ -1,24 +1,10 @@
-//! Dependency edges whose two ends belong to different products: the runtime
-//! switch for creating them, the peer descriptions a board needs because it
-//! does not hold the other product's rows, and which other boards a change to
-//! an item must refresh.
+//! Dependency edges whose two ends belong to different products: the peer
+//! descriptions a board needs because it does not hold the other product's
+//! rows, and which other boards a change to an item must refresh.
 
 use super::*;
 use boss_protocol::ExternalDependencyRef;
 use std::collections::{BTreeSet, HashSet};
-
-/// `metadata` key mirroring the engine's `cross_product_dependencies` flag.
-const ENABLED_METADATA_KEY: &str = "cross_product_dependencies";
-
-/// Whether new edges may join two products. A database that was never told
-/// otherwise allows them.
-pub(crate) fn edges_allowed(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [ENABLED_METADATA_KEY],
-        |row| row.get(0),
-    )?)
-}
 
 /// Describe every endpoint of `dependencies` that belongs to a product other
 /// than `product_id`, sorted by id. Soft-deleted rows are included because
@@ -71,10 +57,6 @@ pub(crate) fn collect_external_dependency_refs<'a>(
 }
 
 impl WorkDb {
-    pub fn set_cross_product_dependencies_enabled(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(ENABLED_METADATA_KEY, &enabled.to_string())
-    }
-
     /// Items at the far end of `item_id`'s dependency edges, in either
     /// direction. Read this before an operation that removes those edges.
     pub fn dependency_peer_item_ids(&self, item_id: &str) -> Result<Vec<String>> {

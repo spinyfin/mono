@@ -1497,9 +1497,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
                 .unwrap_or("weekly dollar limit reached")
         ));
     }
-    if crate::driver_allocation::traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-    {
+    if let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)? {
         for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
             if configured.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
                 available.retain(|candidate| *candidate != driver);
