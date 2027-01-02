@@ -114,21 +114,16 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    # External suites link this library through the testonly `app-fixtures` facade.
+    visibility = [
+        "//tools/boss/engine/app-fixtures:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
     zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
     deps = APP_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
-)
-
-# External suites use the same app rlib and production service identities.
-# Fixture recipes and guarded control adapters remain in testonly crates.
-alias(
-    name = "app_test_support",
-    testonly = True,
-    actual = ":app",
-    visibility = ["//tools/boss/engine/app-fixtures:__pkg__"],
 )
 
 _FRONTEND_SESSION_DEPS = [

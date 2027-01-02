@@ -27,7 +27,7 @@ rust_test(
 )
 ```
 
-Both settings are empty in an ordinary build, so opting in does not change the target's action or its cache key. The engine `app` library, `app_test` and `app_test_support` have opted in.
+Both settings are empty in an ordinary build, so opting in does not change the target's action or its cache key. The engine `app` library and `app_test` have opted in.
 
 ## Read the summary
 

@@ -14,7 +14,6 @@ _PROD_DEPS = [
     "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/merge-poller-fixture-recipes",
     "//tools/boss/engine/completion-service-fixtures",
-    "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/work-db-test-support",
@@ -33,8 +32,14 @@ _PROD_DEPS = [
     "//tools/boss/protocol",
 ]
 
-# Test-only adapter crate that operates strictly on production service and
-# runtime library types (no `*_test_support` aliases).
+# Neutral fixture helpers. This edge transitively links the test-support
+# variants of `core:runtime` and `execution-contracts`.
+_TEST_SUPPORT_DEPS = [
+    "//tools/boss/engine/engine-test-support",
+]
+
+# Test-only adapter crate whose adapters operate on production service and
+# runtime library types. It declares no `*_test_support` aliases of its own.
 rust_library(
     name = "service-fixture-adapters",
     testonly = True,
@@ -46,7 +51,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/app-fixtures:__pkg__",
     ],
-    deps = _PROD_DEPS + all_crate_deps(
+    deps = _PROD_DEPS + _TEST_SUPPORT_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
