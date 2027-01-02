@@ -218,6 +218,7 @@ mod create_target_repo_tests;
 mod request_critical_tests;
 #[cfg(test)]
 mod set_doc_parse_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod work_item_id_surface_tests;
