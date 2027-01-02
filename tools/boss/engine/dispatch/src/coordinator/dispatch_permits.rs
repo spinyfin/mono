@@ -66,7 +66,10 @@ impl ExecutionCoordinator {
             .publisher
             .feature_flag_enabled(crate::flags::WORKER_START_PACING.name);
         let start = if pacing {
-            let Some(start) = self.start_pacer.try_begin(&execution.id) else {
+            let Some(start) = self
+                .start_pacer
+                .try_begin(&execution.id, self.dispatch_pool_for(execution))
+            else {
                 self.record_permit_miss(
                     execution,
                     serde_json::json!({

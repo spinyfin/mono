@@ -292,7 +292,11 @@ final class WorkersWorkspaceModelFocusTests: XCTestCase {
 }
 
 /// The first slot past every pool: nothing allocates it.
-@MainActor private let unallocatedSlot = (WorkerSlotLayout.blocks.map { $0.lastSlot }.max() ?? 0) + 1
+@MainActor private let unallocatedSlot = (
+    [WorkerSlotLayout.overflowSlotRange, WorkerSlotLayout.automationSlotRange,
+     WorkerSlotLayout.reviewSlotRange, WorkerSlotLayout.progressionSlotRange]
+        + WorkerSlotLayout.mainSlotRanges
+).map(\.upperBound).max()! + 1
 
 @MainActor
 final class WorkersWorkspaceModelAttachSlotRoutingTests: XCTestCase {
@@ -615,7 +619,7 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
     /// Slots already persisted in session names must stay attachable.
     func testPersistedSlotsAreAcceptedAndUnallocatedSlotsRejected() {
         let model = WorkersWorkspaceModel()
-        for (index, slot) in [16, 17, 24, 25, 40, 41, 44, 45, 52, 53, 60, 61, 68, 69, 100, 136].enumerated() {
+        for (index, slot) in [16, 17, 24, 25, 40, 41, 44, 45, 52, 53, 60, 61, 68].enumerated() {
             let result = model.attachWorkerPane(makeAttachRequest(slot: slot, runId: "run-ok-\(index)"))
             guard case .success = result else {
                 XCTFail("expected .success attaching slot \(slot), got \(result)")

@@ -263,9 +263,9 @@ pub struct WorkerPoolEntry {
     pub claims: Vec<WorkerPoolClaimEntry>,
     /// The live interactive-pool concurrency cap (see
     /// `bossctl dispatch concurrency`), set only on the `"main"` pool entry.
-    /// `capacity` is the physical 32-slot interactive pool size; this is the
+    /// `capacity` is the physical `MAIN_WORKER_CAPACITY`-slot interactive pool size; this is the
     /// separate, operator-settable ceiling `drain_ready_queue` actually
-    /// enforces — without it, a reader sees `capacity: 32` with no way to
+    /// enforces — without it, a reader sees the full `MAIN_WORKER_CAPACITY` with no way to
     /// tell dispatch is being held at a lower live-worker count. `None` for
     /// the `"automation"` and `"review"` entries, which are not gated by this
     /// cap.

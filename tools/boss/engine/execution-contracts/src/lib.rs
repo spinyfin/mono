@@ -1270,9 +1270,8 @@ impl RevisionSource for AtomicU64 {
 
 /// Result of a successful `ExecutionCoordinator::set_max_concurrent_interactive_workers`
 /// call. `applied` is the value actually stored; `clamped_from` is `Some(requested)`
-/// when the caller's request was above [`MAX_WORKER_POOL_SIZE`] and got rounded
-/// down, so the RPC/CLI layer can surface a clear message rather than
-/// pretending the request was honored verbatim.
+/// when a smaller live pool lowers the requested value. Requests above
+/// [`MAX_WORKER_POOL_SIZE`] are refused rather than clamped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetConcurrencyCapOutcome {
     pub applied: usize,

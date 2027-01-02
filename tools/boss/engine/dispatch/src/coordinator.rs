@@ -886,9 +886,9 @@ pub struct ExecutionCoordinator {
     /// override via [`Self::with_max_concurrent_leases_per_repo`].
     #[builder(skip = lease_limiter::RepoLeaseLimiter::new(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO))]
     pub(crate) repo_lease_limiter: lease_limiter::RepoLeaseLimiter,
-    /// Bound on workers that are starting at once, applied by the drain when
-    /// the `worker_start_pacing` switch is on. A permit is taken before the
-    /// slot claim and freed when the runner reports the worker up.
+    /// Bound on workers starting through the drain or explicit launches when
+    /// `worker_start_pacing` is on. Freed when the runner reports the worker up;
+    /// main starts leave headroom for the other pools.
     #[builder(skip = start_pacer::StartPacer::new(
         start_pacer::MAX_CONCURRENT_WORKER_STARTS,
         start_pacer::MAX_WORKER_START_HOLD
@@ -1055,7 +1055,7 @@ mod run;
 mod scheduler;
 mod spoke_in_doubt;
 mod start_pacer;
-pub use start_pacer::MAX_CONCURRENT_WORKER_STARTS;
+pub use start_pacer::{MAX_CONCURRENT_WORKER_STARTS, RESERVED_NON_MAIN_STARTS};
 mod unexplained_wait;
 use unexplained_wait::UnexplainedWaitWatch;
 

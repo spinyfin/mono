@@ -731,6 +731,7 @@ async fn repeated_lease_timeouts_back_off_for_longer_each_time() {
 
 /// Holds every spawn until the test opens the gate for it.
 struct GatedRunner {
+    entered: std::sync::atomic::AtomicUsize,
     gate: Semaphore,
     inner: FakeExecutionRunner,
 }
@@ -745,6 +746,7 @@ impl ExecutionRunner for GatedRunner {
         workspace_path: &Path,
         cube_change_id: Option<&str>,
     ) -> Result<RunOutcome> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
         self.gate.acquire().await.expect("the gate stays open").forget();
         self.inner
             .run_execution(worker_id, execution, work_item, workspace_path, cube_change_id)
@@ -778,7 +780,7 @@ async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
     let product = create_test_product(&db);
     // Ready rows are minted directly: reconciliation admits only as many
     // chores as the default concurrency limit, fewer than this backlog needs.
-    let execution_ids: Vec<String> = (0..MAX_CONCURRENT_WORKER_STARTS + HELD)
+    let execution_ids: Vec<String> = (0..(MAX_CONCURRENT_WORKER_STARTS - RESERVED_NON_MAIN_STARTS) + HELD)
         .map(|i| {
             let chore = create_test_chore_manual(&db, product.id.clone(), format!("Start storm {i}"));
             create_ready_chore_execution(&db, chore.id).id
@@ -786,6 +788,7 @@ async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
         .collect();
 
     let runner = Arc::new(GatedRunner {
+        entered: std::sync::atomic::AtomicUsize::new(0),
         gate: Semaphore::new(0),
         inner: FakeExecutionRunner::default(),
     });
@@ -808,7 +811,7 @@ async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
     let occupancy = coordinator.worker_pool().occupancy().await;
     assert_eq!(
         occupancy.working + occupancy.lease_pending,
-        MAX_CONCURRENT_WORKER_STARTS,
+        (MAX_CONCURRENT_WORKER_STARTS - RESERVED_NON_MAIN_STARTS),
         "a held row must not claim a slot"
     );
     for id in &execution_ids {
@@ -827,4 +830,126 @@ async fn start_pacing_holds_the_backlog_until_a_worker_is_up() {
 
     runner.gate.add_permits(execution_ids.len());
     wait_for_ready_rows(&db, &execution_ids, 0).await;
+}
+
+#[tokio::test]
+async fn concurrent_explicit_launches_share_start_headroom() {
+    explicit_launch_start_headroom(false).await;
+}
+
+#[tokio::test]
+async fn concurrent_board_launches_share_start_headroom() {
+    explicit_launch_start_headroom(true).await;
+}
+
+async fn explicit_launch_start_headroom(board: bool) {
+    let bound = MAX_CONCURRENT_WORKER_STARTS - RESERVED_NON_MAIN_STARTS;
+    let dir = tempdir().unwrap();
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+    let product = create_test_product(&db);
+    let ids: Vec<_> = (0..bound + 2)
+        .map(|i| {
+            let chore = create_test_chore_manual(&db, product.id.clone(), format!("Explicit launch {i}"));
+            create_ready_chore_execution(&db, chore.id).id
+        })
+        .collect();
+    let runner = Arc::new(GatedRunner {
+        entered: std::sync::atomic::AtomicUsize::new(0),
+        gate: Semaphore::new(0),
+        inner: FakeExecutionRunner::default(),
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::with_publisher(
+            db.clone(),
+            WorkerPool::new(MAX_WORKER_POOL_SIZE),
+            Arc::new(FakeCubeClient::default()),
+            runner.clone(),
+            Arc::new(RecordingPublisher::with_enabled_flag("worker_start_pacing")),
+        )
+        .with_max_concurrent_leases_per_repo(ids.len()),
+    );
+    let mut launches = Vec::new();
+    for id in &ids {
+        let coordinator = coordinator.clone();
+        let id = id.clone();
+        let item = db.get_execution(&id).unwrap().work_item_id;
+        launches.push((
+            id.clone(),
+            tokio::spawn(async move {
+                if board {
+                    coordinator
+                        .launch_from_board_move(
+                            RequestExecutionInput::builder().work_item_id(item).build(),
+                            Arc::new(boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry::new()),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    coordinator
+                        .force_dispatch(&id, DispatchAdmission::OperatorForced)
+                        .await
+                        .map(|_| ())
+                }
+            }),
+        ));
+    }
+    for _ in 0..500 {
+        if ids
+            .iter()
+            .filter(|id| {
+                db.get_execution(id).unwrap().dispatch_wait_reason.as_deref() == Some(WAITING_FOR_WORKER_STARTS_REASON)
+            })
+            .count()
+            == 2
+            && runner.entered.load(Ordering::SeqCst) == bound
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runner.entered.load(Ordering::SeqCst), bound);
+    assert_eq!(
+        ids.iter()
+            .filter(|id| db.get_execution(id).unwrap().dispatch_wait_reason.as_deref()
+                == Some(WAITING_FOR_WORKER_STARTS_REASON))
+            .count(),
+        2
+    );
+    runner.gate.add_permits(1);
+    for _ in 0..500 {
+        if runner.entered.load(Ordering::SeqCst) == bound + 1 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runner.entered.load(Ordering::SeqCst), bound + 1);
+    let cancelled = ids
+        .iter()
+        .find(|id| {
+            let row = db.get_execution(id).unwrap();
+            row.status == ExecutionStatus::Claimed
+                && row.dispatch_wait_reason.as_deref() == Some(WAITING_FOR_WORKER_STARTS_REASON)
+        })
+        .expect("one launch still waits")
+        .clone();
+    assert!(db.cancel_running_execution(&cancelled).unwrap());
+    runner.gate.add_permits(ids.len());
+    for (id, launch) in launches {
+        let result = launch.await.unwrap();
+        if id == cancelled && !board {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+    for _ in 0..500 {
+        if runner.inner.calls.lock().await.len() == ids.len() - 1 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(runner.entered.load(Ordering::SeqCst), ids.len() - 1);
+    assert!(!runner.inner.calls.lock().await.iter().any(|call| call.1 == cancelled));
 }

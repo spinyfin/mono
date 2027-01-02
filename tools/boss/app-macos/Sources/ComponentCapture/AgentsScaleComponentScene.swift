@@ -16,7 +16,7 @@ enum AgentsScaleComponentScene {
         // oldest-first order puts them on the last pages.
         let newestFirst = state == "100-past-roster"
         let roster = TrekPortraitGrid.workerNames
-        let slots = WorkersWorkspaceModel.mainSlotRanges.flatMap { Array($0) }
+        let slots = WorkerSlotLayout.mainSlotRanges.flatMap { Array($0) }
         let workspace = WorkersWorkspaceModel(diagnostics: SpawnDiagnosticsLog(directory: nil))
         let workers = slots.prefix(count).enumerated().map { index, slot in
             let order = newestFirst ? count - index : index

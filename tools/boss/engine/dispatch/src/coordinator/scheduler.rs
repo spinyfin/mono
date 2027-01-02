@@ -193,10 +193,6 @@ impl ExecutionCoordinator {
                         .unwrap_or_default();
                     stranded.retain(|(id, _)| !held.contains(id));
                 }
-                // So is a row queued behind the bound on worker starts.
-                if coordinator.start_pacer.is_pacing(interval) {
-                    stranded.clear();
-                }
                 if !stranded.is_empty() {
                     tracing::warn!(
                         count = stranded.len(),
@@ -240,6 +236,9 @@ impl ExecutionCoordinator {
         ready
             .iter()
             .filter_map(|exec| {
+                if exec.dispatch_wait_reason.as_deref() == Some(WAITING_FOR_WORKER_STARTS_REASON) {
+                    return None;
+                }
                 let created_at_secs: u64 = exec.created_at.parse().ok()?;
                 let age_ms = now_secs.saturating_sub(created_at_secs).saturating_mul(1000);
                 if age_ms < cutoff_ms {

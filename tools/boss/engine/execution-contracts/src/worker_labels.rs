@@ -1,7 +1,7 @@
 //! Slot display labels for dispatch JSON and `bossctl dispatch diagnose`.
 
 use boss_protocol::DispatchPool;
-use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool, is_overflow_slot, main_ordinal_for_index};
+use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool, is_overflow_slot, ordinal_for_main_index};
 
 use crate::{MAX_WORKER_POOL_SIZE, WORKER_PAGE_SIZE};
 
@@ -17,7 +17,7 @@ pub fn worker_page_label(slot_id: u8) -> Option<String> {
     if identity.pool != WorkerSlotPool::Local(DispatchPool::Main) {
         return None;
     }
-    let ordinal = main_ordinal_for_index(identity.index.get())?;
+    let ordinal = ordinal_for_main_index(identity.index.get())?;
     if ordinal >= MAX_WORKER_POOL_SIZE {
         return None;
     }

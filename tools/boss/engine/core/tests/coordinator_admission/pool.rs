@@ -958,8 +958,7 @@ async fn raised_cap_fills_every_main_worker() {
     assert_eq!(slots.len(), TOTAL, "every main worker holds a distinct slot");
     assert!(
         slots.iter().all(|slot| {
-            boss_protocol::worker_identity::MAIN_SLOT_RANGES
-                .iter()
+            boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Main, false)
                 .any(|range| range.contains(slot))
         }),
         "main slots must stay in the main ranges, got {slots:?}"
@@ -2034,6 +2033,14 @@ async fn stranded_ready_executions_only_returns_rows_past_the_threshold() {
         "with min_age_ms=0 the helper must surface the freshly-inserted ready row; \
              got {any:?}",
     );
+    let mut paced = ready[0].clone();
+    paced.id = "paced-row".to_owned();
+    paced.dispatch_wait_reason = Some(WAITING_FOR_WORKER_STARTS_REASON.to_owned());
+    let mut mixed = ready.clone();
+    mixed.push(paced);
+    let stranded = coordinator.stranded_ready_executions_for_test(&mixed, 0);
+    assert!(stranded.iter().any(|(id, _)| id == &execution_id));
+    assert!(!stranded.iter().any(|(id, _)| id == "paced-row"));
 }
 
 #[test]

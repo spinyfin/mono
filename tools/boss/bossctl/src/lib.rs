@@ -466,14 +466,17 @@ enum LiveStatusAction {
 /// Where the interactive pool sits, from the shared slot layout, so the help
 /// follows the pool without an edit here.
 fn interactive_pool_layout_help() -> String {
-    let ranges: Vec<String> = boss_protocol::worker_identity::MAIN_SLOT_RANGES
-        .iter()
+    let ranges: Vec<String> = boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Main, false)
         .map(|range| format!("{}–{}", range.start(), range.end()))
         .collect();
     format!(
-        "The {}-slot interactive pool is slots {}. The review pool (slots 25–40) is separate.",
+        "The {}-slot interactive pool is slots {}. The review pool (slots {}) is separate.",
         boss_protocol::worker_identity::MAIN_WORKER_CAPACITY,
         ranges.join(", "),
+        boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Review, false)
+            .map(|range| format!("{}–{}", range.start(), range.end()))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 }
 

@@ -3,6 +3,7 @@
 use boss_feature_flags::{FlagDate, KillSwitch};
 
 boss_feature_flags::declare_flags! {
+    pub const PRE_BRIEF_LAUNCH_RETRY: KillSwitch = KillSwitch {
         name: "pre_brief_launch_retry",
         description: "Retry a stopped worker launch only when the launcher proves no brief paste was attempted, using the existing pre-start counter and backoff. Off restores terminal spawn failures.",
         category: "workers",
