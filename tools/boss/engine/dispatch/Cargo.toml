@@ -38,3 +38,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 boss-work-db-test-support = { path = "../work-db-test-support" }
 tempfile = { workspace = true }
+# test-util: the worker start pacer tests drive tokio's paused clock.
+tokio = { workspace = true, features = ["test-util"] }

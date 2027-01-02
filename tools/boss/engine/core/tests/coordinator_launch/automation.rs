@@ -105,10 +105,9 @@ async fn automation_produced_task_routes_to_automation_pool() {
 
 /// When the coordinator dispatches an automation-pool execution the
 /// `worker_id` passed to the runner must carry the `"auto-worker-"`
-/// prefix and decode (via `slot_id_from_worker_id`) to a slot id
-/// that is strictly greater than `MAX_WORKER_POOL_SIZE` — i.e. it
-/// must land in the automation-pool slot range (Kira/Dax/Bashir),
-/// not the regular-pool range (Riker … O'Brien). This is the pane-
+/// prefix and decode (via `slot_id_from_worker_id`) to a slot id in
+/// the automation-pool slot range (Kira/Dax/Bashir), not a main slot
+/// (Riker … O'Brien). This is the pane-
 /// spawn correctness regression test for the slot-decoding incident where
 /// `auto-worker-1` was decoded as slot 1 (Riker) instead of slot
 /// 9 (Kira).

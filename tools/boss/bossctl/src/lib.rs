@@ -463,6 +463,23 @@ enum LiveStatusAction {
     Debug,
 }
 
+/// Where the interactive pool sits, from the shared slot layout, so the help
+/// follows the pool without an edit here.
+fn interactive_pool_layout_help() -> String {
+    let ranges: Vec<String> = boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Main, false)
+        .map(|range| format!("{}–{}", range.start(), range.end()))
+        .collect();
+    format!(
+        "The {}-slot interactive pool is slots {}. The review pool (slots {}) is separate.",
+        boss_protocol::worker_identity::MAIN_WORKER_CAPACITY,
+        ranges.join(", "),
+        boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Review, false)
+            .map(|range| format!("{}–{}", range.start(), range.end()))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 #[derive(Subcommand, Debug)]
 enum DispatchAction {
     /// Show or set the eight-way driver traffic split. 0% is off for allocated work.
@@ -626,18 +643,19 @@ enum DispatchAction {
     },
     /// Get or set the interactive-pool concurrency cap — the ceiling
     /// `drain_ready_queue` enforces on live interactive-pool workers
-    /// separately from the underlying 32-slot interactive pool (legacy
-    /// slots 1–16 and 45–60, main workers 1–32). Raising it lets dispatch
-    /// use more of those 32 slots instead of holding rows once 8 are live;
-    /// lowering it takes effect on the very next drain pass. Persisted to
-    /// `state.db`, so a change survives an engine restart. Does not affect
-    /// the review pool (slots 25–40), which always dispatches from its own
-    /// pool. With no `--set`, prints the current cap.
+    /// separately from the size of the interactive pool. Raising it lets
+    /// dispatch use more of the pool's slots instead of holding rows once the
+    /// cap is reached; lowering it takes effect on the very next drain pass.
+    /// Persisted to `state.db`, so a change survives an engine restart. Does
+    /// not affect the review pool, which always dispatches from its own
+    /// slots. With no `--set`, prints the current cap and the maximum.
+    #[command(after_long_help = interactive_pool_layout_help())]
     Concurrency {
         /// Set the cap to this value instead of just printing it. Must be
-        /// at least 1; values above the 32-slot worker-pool ceiling are
-        /// clamped down to it. Raising the cap immediately kicks the
-        /// scheduler so newly-available capacity is used right away.
+        /// at least 1 and at most the worker-pool ceiling; the engine refuses
+        /// anything else and names the allowed range. Raising the cap
+        /// immediately kicks the scheduler so newly-available capacity is
+        /// used right away.
         #[arg(long)]
         set: Option<usize>,
     },

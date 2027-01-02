@@ -25,15 +25,21 @@ struct AgentPageSelectors<Chip: View>: View {
 
 extension AgentPageSelectors where Chip == AgentPageSelectorChip {
     init(layout: PaneLayoutModel, onSelect: @escaping (Int) -> Void) {
+        let compact = layout.pageSelectors.count > AgentPageSelectorChip.maxDetailedPages
         self.init(layout: layout, onSelect: onSelect) { selector, selected, action in
-            AgentPageSelectorChip(selector: selector, isSelected: selected, onSelect: action)
+            AgentPageSelectorChip(selector: selector, isSelected: selected, isCompact: compact, onSelect: action)
         }
     }
 }
 
 struct AgentPageSelectorChip: View {
+    /// Past this many pages the chips drop their agent counts, so a full pool's
+    /// pages still fit in the toolbar.
+    static let maxDetailedPages = 6
+
     let selector: PageSelector
     let isSelected: Bool
+    var isCompact = false
     let onSelect: () -> Void
 
     var body: some View {
@@ -41,11 +47,13 @@ struct AgentPageSelectorChip: View {
             HStack(spacing: 4) {
                 Text(pageLabel)
                     .font(.caption.weight(.semibold))
-                Text("·")
-                    .foregroundStyle(.secondary)
-                Text(occupiedLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if !isCompact {
+                    Text("·")
+                        .foregroundStyle(.secondary)
+                    Text(occupiedLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if selector.hasWaiting {
                     Circle()
                         .fill(Color.orange)
@@ -65,6 +73,7 @@ struct AgentPageSelectorChip: View {
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .help("Page \(selector.index + 1): \(occupiedLabel)")
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
         .accessibilityLabel("Page \(selector.index + 1), \(selector.occupiedCount) agents")
     }

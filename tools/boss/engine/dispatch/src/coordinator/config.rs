@@ -96,6 +96,10 @@ impl ExecutionCoordinator {
             pause_state_changed: tokio::sync::watch::channel(0).0,
             pre_start_streaks: Arc::default(),
             repo_lease_limiter: super::lease_limiter::RepoLeaseLimiter::new(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO),
+            start_pacer: super::start_pacer::StartPacer::new(
+                super::start_pacer::MAX_CONCURRENT_WORKER_STARTS,
+                super::start_pacer::MAX_WORKER_START_HOLD,
+            ),
             cube_lease_timeout: CUBE_LEASE_TIMEOUT,
             driving_runs: std::sync::Mutex::new(DrivingRuns::default()),
             in_doubt_sweep_active: AtomicBool::new(false),
@@ -297,7 +301,8 @@ impl ExecutionCoordinator {
         spilled: bool,
         admission: DispatchAdmission,
     ) {
-        self.dispatch_claimed_execution(execution, worker_id, pool_label, spilled, admission, None)
+        let permits = super::dispatch_permits::DispatchPermits::default();
+        self.dispatch_claimed_execution(execution, worker_id, pool_label, spilled, admission, permits)
             .await
     }
 
@@ -756,14 +761,16 @@ impl ExecutionCoordinator {
 
     /// Live-set the interactive-pool concurrency cap. `0` is rejected
     /// outright with `Err` — it would wedge all mainline dispatch with no
-    /// error surface — and anything above the live main-pool capacity
+    /// error surface — and so is anything above [`MAX_WORKER_POOL_SIZE`],
+    /// the number of main slots that exist at all.
+    ///
+    /// A value within that range but above the live main-pool capacity
     /// (`self.worker_pool.capacity_sync()`, the same number
     /// `handle_worker_pool_summary` reports and the value
     /// `config.worker_pool_size`/`BOSS_WORKER_POOL_SIZE` produces at
     /// construction) is clamped down to it, since there are no backing slots
     /// or panes above that on this instance. Clamping against the live pool
-    /// rather than the compile-time [`MAX_WORKER_POOL_SIZE`] ceiling avoids
-    /// accepting a cap the configured pool can never fill, which would
+    /// avoids accepting a cap the configured pool can never fill, which would
     /// otherwise reproduce the same capacity-vs-cap contradiction a
     /// shrunk-and-capped pool is meant to avoid. Reported via
     /// `Ok(SetConcurrencyCapOutcome::clamped_from)` so the caller can still
@@ -781,6 +788,11 @@ impl ExecutionCoordinator {
             return Err(
                 "interactive concurrency cap must be at least 1 (0 would wedge all mainline dispatch)".to_string(),
             );
+        }
+        if requested > MAX_WORKER_POOL_SIZE {
+            return Err(format!(
+                "interactive concurrency cap must be between 1 and {MAX_WORKER_POOL_SIZE} (got {requested})"
+            ));
         }
         let ceiling = self.worker_pool.capacity_sync().min(MAX_WORKER_POOL_SIZE);
         let applied = requested.min(ceiling);

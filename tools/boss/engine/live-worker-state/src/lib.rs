@@ -8,9 +8,8 @@
 //! per-connection ingress tasks happen to finish — see
 //! [`LiveWorkerStateRegistry::apply_sequenced_event`].
 //!
-//! Keyed by slot id (the interactive pool spans slots 1..=16 and 45..=60
-//! across four pages, with automation/review/progression in 17..=44 and
-//! explicit main overflow in 61..=68; 69..=199 are unallocated), not
+//! Keyed by slot id (`boss_protocol::worker_identity` holds the layout of
+//! the main, automation, review, progression and overflow slots), not
 //! run id — run records finalise quickly after spawn (they model the spawn
 //! act, not the worker's life). Two consecutive runs in the same slot reuse
 //! the slot key.

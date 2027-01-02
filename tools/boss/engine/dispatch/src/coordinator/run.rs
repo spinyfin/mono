@@ -219,6 +219,11 @@ impl ExecutionCoordinator {
                     change.as_ref().map(|c| c.change_id.as_str()),
                 )
                 .await;
+            // The host answered, so this worker is no longer starting,
+            // whatever it answered.
+            if self.start_pacer.release(&execution.id) {
+                self.kick();
+            }
             let uncertain = match outcome.as_ref().err() {
                 None => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -1817,6 +1822,10 @@ struct DrivingRunGuard {
 impl Drop for DrivingRunGuard {
     fn drop(&mut self) {
         self.coordinator.forget_driving_run(&self.execution_id);
+        // Covers a run that ended without ever reaching the spawn.
+        if self.coordinator.start_pacer.release(&self.execution_id) {
+            self.coordinator.kick();
+        }
     }
 }
 

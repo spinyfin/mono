@@ -79,7 +79,11 @@ final class WorkersWorkspaceModel: ObservableObject {
         refreshExecutionLabels(forReleasedRuns: releasedLabelRunIds.sorted())
     }
 
-    init() {
+    /// Where viewer attach requests are recorded.
+    private let diagnostics: SpawnDiagnosticsLog
+
+    init(diagnostics: SpawnDiagnosticsLog = .shared) {
+        self.diagnostics = diagnostics
         self.runtime = GhosttyRuntime.shared
     }
 
@@ -298,7 +302,7 @@ final class WorkersWorkspaceModel: ObservableObject {
             taskTitle: request.taskTitle
         )
 
-        SpawnDiagnosticsLog.shared.spawnRequested(
+        diagnostics.spawnRequested(
             runId: request.runId,
             slotId: slotId,
             sessionName: request.sessionName,

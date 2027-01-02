@@ -196,6 +196,10 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     @Published var surfaceFailure: String?
     @Published var childExited = false
     @Published var paneMonitorState: PaneMonitorState = .unavailable
+    /// Set the first time something needs to draw this pane. A worker pane
+    /// that was never shown has no terminal surface, so opening the Agents
+    /// view costs one page of surfaces however many workers are running.
+    @Published private(set) var surfaceRequested = false
 
     weak var hostView: GhosttyTerminalHostView?
     /// Agents-owned container the host view returns to when Navigator
@@ -237,6 +241,12 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
         self.paneMonitorTracker = PaneMonitorTracker(spec: paneMonitorSpec)
         self.displayTitle = role == .boss ? role.defaultTitle : "Worker \(id.hasPrefix("run-") ? String(id.dropFirst(4)) : id)"
         self.workingDirectory = launchSpec.workingDirectory
+    }
+
+    /// Ask for this pane's terminal surface to be created and kept.
+    func requestSurface() {
+        guard !surfaceRequested else { return }
+        surfaceRequested = true
     }
 
     func setTitle(_ title: String) {

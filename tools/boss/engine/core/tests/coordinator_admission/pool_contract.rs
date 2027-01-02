@@ -18,10 +18,10 @@ fn regular_slots(pool: DispatchPool) -> Vec<u8> {
 async fn backend_pool_geometry_is_fixed() {
     assert_eq!(MAX_CONCURRENT_INTERACTIVE_WORKERS, 8);
     for (pool, dispatch_pool) in [
-        (WorkerPool::new(100), DispatchPool::Main),
-        (WorkerPool::new_automation(100), DispatchPool::Automation),
-        (WorkerPool::new_review(100), DispatchPool::Review),
-        (WorkerPool::new_progression(100), DispatchPool::Progression),
+        (WorkerPool::new(usize::MAX), DispatchPool::Main),
+        (WorkerPool::new_automation(usize::MAX), DispatchPool::Automation),
+        (WorkerPool::new_review(usize::MAX), DispatchPool::Review),
+        (WorkerPool::new_progression(usize::MAX), DispatchPool::Progression),
     ] {
         let slots = regular_slots(dispatch_pool);
         assert_eq!(pool.capacity().await, slots.len());

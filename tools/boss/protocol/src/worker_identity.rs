@@ -26,6 +26,14 @@ pub fn is_overflow_slot(slot: u8) -> bool {
     layout::block_for_slot(slot).is_some_and(|block| block.overflow)
 }
 
+/// Allocated slot ranges for a pool, derived from the authoritative layout.
+pub fn slot_ranges(pool: DispatchPool, overflow: bool) -> impl Iterator<Item = std::ops::RangeInclusive<u8>> {
+    layout::BLOCKS
+        .iter()
+        .filter(move |block| block.pool == slot_pool(pool) && block.overflow == overflow)
+        .map(|block| block.first_slot..=block.last_slot())
+}
+
 /// Pool-local index of the `ordinal`-th allocated slot of `pool`.
 /// Regular blocks are visited in table order, then overflow.
 /// `ordinal` is 0-based and matches a worker pool's slot-vector position.

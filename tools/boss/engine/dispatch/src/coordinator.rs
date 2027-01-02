@@ -144,7 +144,7 @@ enum PreemptionAttempt {
 
 pub use boss_execution_contracts::{
     DEFAULT_REVIEW_POOL_SIZE, MAX_AUTOMATION_POOL_SIZE, MAX_PROGRESSION_POOL_SIZE, MAX_REVIEW_POOL_SIZE,
-    MAX_WORKER_POOL_SIZE, WORKER_PAGE_COUNT, WORKER_PAGE_SIZE,
+    MAX_WORKER_POOL_SIZE, WORKER_PAGE_SIZE,
 };
 
 /// Default (and compile-time floor) for the interactive-pool concurrency
@@ -177,12 +177,12 @@ pub use boss_execution_contracts::{
 /// `drain_ready_queue` is what keeps mainline from starving behind spilled
 /// automation at the cap — a preemption is a trade (one live worker for
 /// another), so it can reclaim a slot from spilled automation without ever
-/// pushing the live count past the cap. The interactive pool has 32 slots
-/// across four pages of 8 (legacy slots 1..=16 and 45..=60); the
+/// pushing the live count past the cap. The interactive pool has
+/// [`MAX_WORKER_POOL_SIZE`] slots in pages of [`WORKER_PAGE_SIZE`]; the
 /// 2026-07-15 full-fleet saturation experiment (22 live workers, load
 /// average ~152) pushed individual task times past an hour and broke pane
 /// spawn acks, which is why dispatch defaults to one page's worth (8)
-/// even though all 32 slots exist.
+/// even though many more slots exist.
 ///
 /// The live cap is settable at runtime via
 /// [`ExecutionCoordinator::set_max_concurrent_interactive_workers`]
@@ -212,8 +212,9 @@ pub const MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO: usize = 2;
 pub use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, DISPATCH_WAIT_REASON_AWAITING_PREDECESSOR_PRESERVATION,
     DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED, DISPATCH_WAIT_REASON_FOCUS_MODE,
-    DISPATCH_WAIT_REASON_POOL_EXHAUSTED, DISPATCH_WAIT_REASON_PROGRESSION_UNAVAILABLE, WAITING_FOR_WORKSPACE_REASON,
-    interactive_cap_wait_reason, is_capacity_wait_reason,
+    DISPATCH_WAIT_REASON_POOL_EXHAUSTED, DISPATCH_WAIT_REASON_PROGRESSION_UNAVAILABLE,
+    WAITING_FOR_WORKER_STARTS_REASON, WAITING_FOR_WORKSPACE_REASON, interactive_cap_wait_reason,
+    is_capacity_wait_reason,
 };
 
 use boss_engine_storage_values::pool_policy::{
@@ -885,6 +886,14 @@ pub struct ExecutionCoordinator {
     /// override via [`Self::with_max_concurrent_leases_per_repo`].
     #[builder(skip = lease_limiter::RepoLeaseLimiter::new(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO))]
     pub(crate) repo_lease_limiter: lease_limiter::RepoLeaseLimiter,
+    /// Bound on workers starting through the drain or explicit launches when
+    /// `worker_start_pacing` is on. Freed when the runner reports the worker up;
+    /// main starts leave headroom for the other pools.
+    #[builder(skip = start_pacer::StartPacer::new(
+        start_pacer::MAX_CONCURRENT_WORKER_STARTS,
+        start_pacer::MAX_WORKER_START_HOLD
+    ))]
+    pub(crate) start_pacer: start_pacer::StartPacer,
     /// Outer bound on a single `cube workspace lease` invocation. Defaults
     /// to [`CUBE_LEASE_TIMEOUT`]. Tests override via
     /// [`Self::with_cube_lease_timeout`] so a hang can fire without waiting
@@ -1033,6 +1042,7 @@ mod allocation_refusal;
 mod blocked_workspace;
 mod config;
 mod dispatch_admission;
+mod dispatch_permits;
 mod execution;
 mod launch;
 mod lease_limiter;
@@ -1044,6 +1054,8 @@ mod queued_display_refresh;
 mod run;
 mod scheduler;
 mod spoke_in_doubt;
+mod start_pacer;
+pub use start_pacer::{MAX_CONCURRENT_WORKER_STARTS, RESERVED_NON_MAIN_STARTS};
 mod unexplained_wait;
 use unexplained_wait::UnexplainedWaitWatch;
 

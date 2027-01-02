@@ -172,6 +172,7 @@ enum ComponentCaptureRegistry {
         WorkerPaneHeaderComponentScene.scene,
         ToolRunComponentScene.scene,
         TaskChecklistComponentScene.scene,
+        AgentsScaleComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

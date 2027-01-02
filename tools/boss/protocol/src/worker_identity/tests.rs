@@ -94,7 +94,7 @@ fn canonical_indexes_are_positive_and_independent_of_legacy_capacity() {
     ];
     for pool in pools {
         assert_eq!(WorkerSlotIdentity::new(pool, 0), None);
-        for index in [33, 64, 256, 1024, u32::MAX] {
+        for index in [33, 109, 256, 1024, u32::MAX] {
             let identity = WorkerSlotIdentity::new(pool, index).unwrap();
             let json = serde_json::to_string(&identity).unwrap();
             assert_eq!(serde_json::from_str::<WorkerSlotIdentity>(&json).unwrap(), identity);

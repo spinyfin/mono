@@ -563,11 +563,12 @@ macro_rules! rpc_reply_list {
         DispatchAdmissionEvaluated { admission: DispatchAdmission },
         /// Response to [`FrontendRequest::SetDispatchConcurrency`] and
         /// [`FrontendRequest::GetDispatchConcurrency`]. `limit` is the current
-        /// effective interactive-pool concurrency cap; `max` is the hard
-        /// ceiling (`MAX_WORKER_POOL_SIZE`) any requested value clamps to.
-        /// `clamped_from` is `Some(requested)` when the most recent `Set` call
-        /// asked for more than `max` and got rounded down; always `None` on a
-        /// `Get` or an unclamped `Set`.
+        /// effective interactive-pool concurrency cap; `max` is the largest
+        /// value this engine's main pool can hold. `clamped_from` is
+        /// `Some(requested)` when the most recent `Set` call asked for more
+        /// than a pool configured below the ceiling holds and got rounded
+        /// down; always `None` on a `Get` or an unclamped `Set`. A request
+        /// above `MAX_WORKER_POOL_SIZE` is refused, not rounded.
         #[worker(passthrough)]
         DispatchConcurrencyResult {
             limit: usize,

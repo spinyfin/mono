@@ -327,6 +327,28 @@ private struct AgentsPaneSizeKey: PreferenceKey {
     }
 }
 
+/// Builds a pane's terminal surface the first time its cell draws it, and
+/// keeps it mounted from then on.
+private struct DeferredTerminalSurface<Content: View>: View {
+    @ObservedObject var session: TerminalPaneSession
+    let isDrawn: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Group {
+            if isDrawn || session.surfaceRequested {
+                content()
+            } else {
+                Color.black
+            }
+        }
+        // Keyed on the session too: a re-attach replaces it under the same cell.
+        .onChange(of: isDrawn ? ObjectIdentifier(session) : nil, initial: true) { _, drawn in
+            if drawn != nil { session.requestSurface() }
+        }
+    }
+}
+
 /// One worker slot. Equatable over `WorkerSlotSnapshot` so
 /// `.equatable()` at the call site skips body evaluation when this
 /// slot's own data has not changed. Closures are outside `==`.
@@ -458,7 +480,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         // The surface stays mounted at opacity 0 under a placeholder or
         // viewer-missing card; only its rendering stops.
         let surfaceVisible = Self.surfaceVisible(isCellVisible: isCellVisible, bodyKind: snapshot.bodyKind)
-        return Group {
+        return DeferredTerminalSurface(session: session, isDrawn: surfaceVisible) {
             if let terminalContent {
                 terminalContent(runtime, session, snapshot.live != nil, surfaceVisible)
             } else {
@@ -532,25 +554,41 @@ struct WorkerSlotView: View, @MainActor Equatable {
 
     @ViewBuilder
     private func personaPortrait(large: Bool) -> some View {
-        if let nsImage = TrekIconAssets.portrait(forPersona: snapshot.live?.name ?? snapshot.cachedPersona) {
+        if let nsImage = TrekIconAssets.portrait(forPersona: persona) {
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.none)
                 .aspectRatio(contentMode: .fit)
                 .frame(maxWidth: large ? 220 : 96, maxHeight: large ? 240 : 120)
                 .opacity(0.85)
+        } else if persona != nil {
+            fallbackPortrait(size: large ? 96 : 64)
+                .foregroundStyle(Color.white.opacity(0.4))
         }
+    }
+
+    private var persona: String? { snapshot.live?.name ?? snapshot.cachedPersona }
+
+    /// For the names past the portrait roster.
+    private func fallbackPortrait(size: CGFloat) -> some View {
+        Image(systemName: "person.crop.circle.fill")
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
     }
 
     private var slotHeader: some View {
         HStack(spacing: 8) {
-            if let nsImage = TrekIconAssets.portrait(forPersona: snapshot.live?.name ?? snapshot.cachedPersona) {
+            if let nsImage = TrekIconAssets.portrait(forPersona: persona) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .interpolation(.none)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 28, height: 28)
                     .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            } else if persona != nil {
+                fallbackPortrait(size: 28)
+                    .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 1) {

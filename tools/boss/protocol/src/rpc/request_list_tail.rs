@@ -1492,13 +1492,13 @@ SetDescriptionChecklistItem {
 },
 #[rpc(reply = DispatchConcurrencyResult, contract = ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny), background = false)]
 /// Set the interactive-pool concurrency cap that `drain_ready_queue`
-/// enforces separately from the underlying 32-slot interactive pool
-/// (legacy slots 1–16 and 45–60; see `MAX_CONCURRENT_INTERACTIVE_WORKERS`).
-/// `limit` must be at least 1 — `0` is rejected with
-/// [`FrontendEvent::WorkError`], since it would wedge all mainline
-/// dispatch with no error surface; values above `MAX_WORKER_POOL_SIZE`
-/// (there are no backing slots or panes above that) are clamped down to
-/// it. Persisted to `state.db` so it survives an engine restart.
+/// enforces separately from the size of the underlying interactive pool
+/// (see `MAX_CONCURRENT_INTERACTIVE_WORKERS`). `limit` must be at least 1 —
+/// `0` would wedge all mainline dispatch with no error surface — and at most
+/// `MAX_WORKER_POOL_SIZE`, above which there are no backing slots; either is
+/// rejected with [`FrontendEvent::WorkError`]. A value within that range but
+/// above a smaller configured pool is clamped down to the pool. Persisted to
+/// `state.db` so it survives an engine restart.
 /// Raising the cap kicks the scheduler so newly-available capacity is
 /// used immediately rather than sitting idle until the next
 /// naturally-triggered drain pass; lowering it takes effect on the very

@@ -1301,6 +1301,12 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        // Before anything is spawned: children, the tmux server among them,
+        // inherit this limit.
+        if feature_flags.is_enabled(&boss_engine_dispatch::flags::WORKER_FILE_LIMIT_HEADROOM) {
+            let raised = boss_engine_utils::file_limit::raise_open_file_limit();
+            tracing::info!(?raised, "engine: open-file limit");
+        }
         let work_db = match work_db_override {
             Some(db) => db,
             None => WorkDb::open_with_floor_check(
@@ -2342,13 +2348,13 @@ impl ServerState {
         // scheduler kick so the cap is in place before the first drain pass.
         let dispatch_concurrency_limit = load_dispatch_concurrency_limit(&server_state.work_db);
         if dispatch_concurrency_limit != boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS {
-            // `load_dispatch_concurrency_limit` already filters out 0, so
-            // this can only fail to apply verbatim by clamping — never by
-            // rejecting outright.
+            // The loader already filters out 0, and the ceiling is applied
+            // here, so a stored value is never rejected outright.
             match server_state
                 .execution_coordinator
-                .set_max_concurrent_interactive_workers(dispatch_concurrency_limit)
-            {
+                .set_max_concurrent_interactive_workers(
+                    dispatch_concurrency_limit.min(boss_execution_contracts::MAX_WORKER_POOL_SIZE),
+                ) {
                 Ok(outcome) => tracing::info!(
                     ?outcome,
                     "dispatch: restoring persisted interactive concurrency cap from state.db",

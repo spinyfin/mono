@@ -269,7 +269,6 @@ final class GhosttyTerminalHostSurfaceFailureDiagnosticTests: XCTestCase {
 final class WorkersWorkspaceModelFocusTests: XCTestCase {
     func testFocusUnknownSlotReturnsUnknownSlot() {
         let model = WorkersWorkspaceModel()
-        // Interactive slots are 1...16 and 45...60; 99 has no slot at all.
         let result = model.focusWorkerPane(runId: "unknown")
         guard case .failure(.unknownSlot) = result else {
             XCTFail("expected .unknownSlot for nonexistent slot, got \(result)")
@@ -292,6 +291,13 @@ final class WorkersWorkspaceModelFocusTests: XCTestCase {
     }
 }
 
+/// The first slot past every pool: nothing allocates it.
+@MainActor private let unallocatedSlot = (
+    [WorkerSlotLayout.overflowSlotRange, WorkerSlotLayout.automationSlotRange,
+     WorkerSlotLayout.reviewSlotRange, WorkerSlotLayout.progressionSlotRange]
+        + WorkerSlotLayout.mainSlotRanges
+).map(\.upperBound).max()! + 1
+
 @MainActor
 final class WorkersWorkspaceModelAttachSlotRoutingTests: XCTestCase {
     func testProgressionSlotsAttachAndRejectAnOccupiedSlot() {
@@ -309,7 +315,7 @@ final class WorkersWorkspaceModelAttachSlotRoutingTests: XCTestCase {
             }
         }
         XCTAssertEqual(Set(model.listHostedPanes().map(\.slotId)), Set(41...44))
-        guard case .failure(.internalFailure) = model.attachWorkerPane(makeAttachRequest(slot: 69)) else {
+        guard case .failure(.internalFailure) = model.attachWorkerPane(makeAttachRequest(slot: unallocatedSlot)) else {
             return XCTFail("slots outside every allocated range must be rejected")
         }
     }
@@ -421,9 +427,9 @@ final class WorkersWorkspaceModelAttachSlotRoutingTests: XCTestCase {
             XCTFail("expected .internalFailure for slot 0, got \(zeroResult)")
             return
         }
-        let highResult = model.attachWorkerPane(makeAttachRequest(slot: 99))
+        let highResult = model.attachWorkerPane(makeAttachRequest(slot: unallocatedSlot))
         guard case .failure(.internalFailure) = highResult else {
-            XCTFail("expected .internalFailure for slot 99, got \(highResult)")
+            XCTFail("expected .internalFailure for slot \(unallocatedSlot), got \(highResult)")
             return
         }
     }
@@ -460,8 +466,11 @@ final class WorkersWorkspaceModelViewerAttachTests: XCTestCase {
 
     func testOutOfRangeSlotAndBadSocketRecordReasons() {
         let model = WorkersWorkspaceModel()
-        _ = model.attachWorkerPane(makeAttachRequest(slot: 99, runId: "run-range"))
-        XCTAssertEqual(model.viewerAttachFailuresByRunId["run-range"], "engine requested unknown slot 99")
+        _ = model.attachWorkerPane(makeAttachRequest(slot: unallocatedSlot, runId: "run-range"))
+        XCTAssertEqual(
+            model.viewerAttachFailuresByRunId["run-range"],
+            "engine requested unknown slot \(unallocatedSlot)"
+        )
 
         _ = model.attachWorkerPane(EngineAttachRequest(
             runId: "run-socket", slotId: 1, sessionName: "boss-1-run-socket",

@@ -43,10 +43,9 @@ const ANCESTOR_WALK_DEPTH: usize = 16;
 /// A remote worker holds no libghostty pane, so the spawn flow never
 /// allocates a real pool slot for it. But the live-status surface is
 /// slot-keyed, so the dispatcher assigns each live remote run a synthetic
-/// slot from a high range that cannot collide with the local worker pool
-/// (slots 1..=16 and 45..=60 — main workers 1..=32) or the automation, review and
-/// progression pools (slots 17..=44), or main overflow (slots 61..=68).
-/// Slots 69..=199 remain unallocated. 200 leaves generous
+/// slot from a high range that cannot collide with any local slot: the main
+/// pool, the automation, review and progression pools, and main overflow
+/// (`boss_protocol::worker_identity` holds the layout). 200 leaves generous
 /// headroom below for pool growth and 56 ids above for concurrent remote
 /// runs — far more than any real deployment. See
 /// [`WorkerRegistry::get_or_allocate_remote_slot`].

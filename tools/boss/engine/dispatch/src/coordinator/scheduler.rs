@@ -1,6 +1,7 @@
 //! The dispatch scheduler loop: kick/heartbeat wakeups, the ready-queue
 //! drain, chain-serialization holds, and automation preemption. Part of the
 //! `coordinator` module split; see [`super`] for the struct and shared types.
+use super::dispatch_permits::DispatchPermits;
 use super::predecessor_hold::PredecessorHold;
 use super::*;
 
@@ -235,6 +236,9 @@ impl ExecutionCoordinator {
         ready
             .iter()
             .filter_map(|exec| {
+                if exec.dispatch_wait_reason.as_deref() == Some(WAITING_FOR_WORKER_STARTS_REASON) {
+                    return None;
+                }
                 let created_at_secs: u64 = exec.created_at.parse().ok()?;
                 let age_ms = now_secs.saturating_sub(created_at_secs).saturating_mul(1000);
                 if age_ms < cutoff_ms {
@@ -1549,8 +1553,8 @@ impl ExecutionCoordinator {
                 // permit frees.
                 let cap_hold_reason =
                     occupancy_at_cap_check.map(|occ| interactive_cap_wait_reason(occ.working, occ.lease_pending));
-                let Some(lease_attempt) = self
-                    .begin_repo_lease_or_wait(&execution, &mut changed_waits, cap_hold_reason.as_deref())
+                let Some(permits) = self
+                    .begin_dispatch_permits(&execution, &mut changed_waits, cap_hold_reason.as_deref())
                     .await
                 else {
                     continue;
@@ -1606,7 +1610,7 @@ impl ExecutionCoordinator {
                     is_critical,
                     pause_bypass_admitted.contains(&execution.id),
                 );
-                self.dispatch_claimed_execution(&execution, &worker_id, pool_label, false, admission, lease_attempt)
+                self.dispatch_claimed_execution(&execution, &worker_id, pool_label, false, admission, permits)
                     .await;
                 continue;
             }
@@ -1907,10 +1911,7 @@ impl ExecutionCoordinator {
             // that miss stay `ready` with a workspace wait reason; the
             // attempt guard kicks the scheduler when an in-flight lease
             // ends so they retry.
-            let Some(lease_attempt) = self
-                .begin_repo_lease_or_wait(&execution, &mut changed_waits, None)
-                .await
-            else {
+            let Some(permits) = self.begin_dispatch_permits(&execution, &mut changed_waits, None).await else {
                 continue;
             };
 
@@ -2047,7 +2048,7 @@ impl ExecutionCoordinator {
                 pause_bypass_admitted.contains(&execution.id),
             );
             dispatch_claim.disarm();
-            self.dispatch_claimed_execution(&execution, &worker_id, pool_label, false, admission, lease_attempt)
+            self.dispatch_claimed_execution(&execution, &worker_id, pool_label, false, admission, permits)
                 .await;
         }
 
@@ -2061,10 +2062,7 @@ impl ExecutionCoordinator {
         // mainline work.
         for execution in spill_candidates {
             let preferred_workspace_id = execution.preferred_workspace_id.clone();
-            let Some(lease_attempt) = self
-                .begin_repo_lease_or_wait(&execution, &mut changed_waits, None)
-                .await
-            else {
+            let Some(permits) = self.begin_dispatch_permits(&execution, &mut changed_waits, None).await else {
                 continue;
             };
             // Re-read the cap per candidate so a runtime change to it is
@@ -2151,7 +2149,7 @@ impl ExecutionCoordinator {
                 false,
                 pause_bypass_admitted.contains(&execution.id),
             );
-            self.dispatch_claimed_execution(&execution, &worker_id, "automation", true, admission, lease_attempt)
+            self.dispatch_claimed_execution(&execution, &worker_id, "automation", true, admission, permits)
                 .await;
         }
 
@@ -2488,95 +2486,6 @@ impl ExecutionCoordinator {
         }
     }
 
-    /// Take a per-repo lease-attempt permit, or record a workspace wait
-    /// and return `None`. The permit covers a new cube lease only; it is
-    /// released as soon as `schedule_execution`'s lease call returns.
-    /// A spoke lease the host has not answered is a retry of the stored
-    /// command, so it proceeds without a permit (`Some(None)`) and does
-    /// not pin the bound while the host is silent. `miss_reason` overrides
-    /// the recorded wait text when another constraint (the interactive
-    /// cap) is also holding the row.
-    async fn begin_repo_lease_or_wait(
-        self: &Arc<Self>,
-        execution: &WorkExecution,
-        changed_waits: &mut Vec<WorkExecution>,
-        miss_reason: Option<&str>,
-    ) -> Option<Option<super::lease_limiter::LeaseAttemptGuard>> {
-        if self.spoke_lease_retry_skips_repo_bound(execution) {
-            return Some(None);
-        }
-        match self
-            .repo_lease_limiter
-            .try_begin(&execution.repo_remote_url, &execution.id)
-        {
-            // The kick is attached only in `dispatch_claimed_execution`,
-            // once a slot is claimed. A permit dropped here without a
-            // claimed slot must not kick: that would re-enter the drain for
-            // rows that cannot dispatch.
-            Some(guard) => Some(Some(guard)),
-            None => {
-                tracing::info!(
-                    execution_id = %execution.id,
-                    work_item_id = %execution.work_item_id,
-                    repo = %execution.repo_remote_url,
-                    bound = MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO,
-                    "spawn_attempt status=ready -> held reason=repo_lease_bound"
-                );
-                self.dispatch_events
-                    .emit(
-                        DispatchEvent::new(Stage::WorkerClaimed, DispatchOutcome::Skipped, &execution.id)
-                            .with_work_item(&execution.work_item_id)
-                            .with_details(serde_json::json!({
-                                "reason": "repo_lease_bound",
-                                "repo": execution.repo_remote_url,
-                                "bound": self.repo_lease_limiter_bound(),
-                            })),
-                    )
-                    .await;
-                changed_waits.extend(self.record_dispatch_wait_reason(
-                    execution,
-                    miss_reason.unwrap_or(WAITING_FOR_WORKSPACE_REASON),
-                    None,
-                ));
-                None
-            }
-        }
-    }
-
-    /// Retries of a stored spoke lease the host has not answered are not
-    /// new cube leases, so they must not occupy the per-repo bound. A spawn
-    /// that is in doubt already holds a lease; that wait is not a lease retry.
-    pub(super) fn spoke_lease_retry_skips_repo_bound(&self, execution: &WorkExecution) -> bool {
-        match self.work_db.spoke_assignment_for_execution(&execution.id) {
-            Ok(Some(assignment)) if assignment.lease_id.is_none() && !assignment.resolved => {
-                match self.work_db.spoke_execution_in_doubt(&execution.id) {
-                    Ok(in_doubt) => in_doubt,
-                    Err(error) => {
-                        tracing::warn!(
-                            execution_id = %execution.id,
-                            error = %format!("{error:#}"),
-                            "could not read whether the spoke assignment is in doubt; taking a lease permit"
-                        );
-                        false
-                    }
-                }
-            }
-            Ok(_) => false,
-            Err(error) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    error = %format!("{error:#}"),
-                    "could not read the spoke assignment; taking a lease permit"
-                );
-                false
-            }
-        }
-    }
-
-    pub(super) fn repo_lease_limiter_bound(&self) -> usize {
-        self.repo_lease_limiter.max()
-    }
-
     /// Shared tail of a successful claim: record the landing slot, clear
     /// the wait reason, reserve the dispatch, and hand `schedule_execution`
     /// off to a concurrent task so a slow row cannot stall the rest of the
@@ -2597,13 +2506,16 @@ impl ExecutionCoordinator {
         pool_label: &str,
         spilled: bool,
         admission: DispatchAdmission,
-        lease_attempt: Option<super::lease_limiter::LeaseAttemptGuard>,
+        permits: DispatchPermits,
     ) {
-        // Kick bound-waiters when this permit frees (lease returned, or an
-        // early return below). Attached here rather than at try_begin so a
-        // drain that took a permit and then missed a slot does not
+        // Kick bound-waiters when a permit frees (lease returned, worker up,
+        // or an early return below). Attached here rather than at try_begin
+        // so a drain that took a permit and then missed a slot does not
         // re-enter the scheduler from Drop.
-        let lease_attempt = lease_attempt.map(|guard| guard.with_kick(Arc::clone(self)));
+        let DispatchPermits {
+            lease: lease_attempt,
+            start: start_permit,
+        } = permits.with_kick(self);
         // Cover paths that skip the drain-loop pickup claim (preemption,
         // automation spill, force_dispatch's sibling). AlreadyHeld is the
         // drain-loop case that claimed earlier and disarmed its Drop guard.
@@ -2799,6 +2711,13 @@ impl ExecutionCoordinator {
                         .await;
                     coordinator.recover_failed_dispatch(&execution, &worker_id, &err).await;
                 }
+            }
+            // A run still being driven frees its start permit itself once
+            // the runner reports the worker up (see `run_execution`).
+            if let Some(start) = start_permit
+                && coordinator.is_driving_run(&execution.id)
+            {
+                start.detach();
             }
         });
     }

@@ -1240,19 +1240,18 @@ pub use boss_engine_storage_values::pool_policy::{
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
-/// zero or unallocated slots (69 through 199). Slots 61..=68 name main overflow.
+/// zero or unallocated slots.
 pub fn try_worker_id_for_slot(slot_id: u8) -> Option<String> {
     boss_protocol::worker_identity::WorkerSlotIdentity::from_legacy_slot(slot_id)
         .and_then(|identity| identity.to_legacy_worker_id())
 }
 
-/// Format a valid legacy slot using the shared protocol codec, including
-/// main overflow slots 61..=68.
+/// Format a valid legacy slot using the shared protocol codec, including the
+/// main overflow slots.
 ///
 /// # Panics
-/// Panics for zero or unallocated slots (69 through 199). Use
-/// [`try_worker_id_for_slot`] when accepting untrusted or unvalidated slot
-/// numbers.
+/// Panics for zero or unallocated slots. Use [`try_worker_id_for_slot`] when
+/// accepting untrusted or unvalidated slot numbers.
 pub fn worker_id_for_slot(slot_id: u8) -> String {
     try_worker_id_for_slot(slot_id).expect("invalid legacy worker slot")
 }
@@ -1271,9 +1270,8 @@ impl RevisionSource for AtomicU64 {
 
 /// Result of a successful `ExecutionCoordinator::set_max_concurrent_interactive_workers`
 /// call. `applied` is the value actually stored; `clamped_from` is `Some(requested)`
-/// when the caller's request was above [`MAX_WORKER_POOL_SIZE`] and got rounded
-/// down, so the RPC/CLI layer can surface a clear message rather than
-/// pretending the request was honored verbatim.
+/// when a smaller live pool lowers the requested value. Requests above
+/// [`MAX_WORKER_POOL_SIZE`] are refused rather than clamped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetConcurrencyCapOutcome {
     pub applied: usize,

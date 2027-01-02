@@ -1150,8 +1150,12 @@ fn dispatch_concurrency_help_uses_current_pool_layout() {
         .expect_err("--help should display help without dispatching");
     assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
     let help = error.to_string();
-    assert!(help.contains("32-slot interactive pool"), "{help}");
-    assert!(help.contains("slots 1–16 and 45–60"), "{help}");
+    let capacity = boss_protocol::worker_identity::MAIN_WORKER_CAPACITY;
+    assert!(help.contains(&format!("{capacity}-slot interactive pool")), "{help}");
+    for range in boss_protocol::worker_identity::slot_ranges(boss_protocol::DispatchPool::Main, false) {
+        let range = format!("{}–{}", range.start(), range.end());
+        assert!(help.contains(&range), "{range} missing: {help}");
+    }
     assert!(help.contains("review pool (slots 25–40)"), "{help}");
     assert!(!help.contains("Bridge Crew"), "{help}");
     assert!(!help.contains("Lower Decks"), "{help}");
