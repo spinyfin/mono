@@ -36,12 +36,19 @@ include:
 # Inherit compilation mode and pipelining from the workspace/CI flags. Forcing
 # either here discards analysis and makes dependencies differ from normal builds.
 # A workspace that enables pipelined_compilation gets metadata-only dependency
-# builds for Clippy natively from the rules_rs-pinned rules_rust;
-# this repository's CI checkleft steps (checks.sh and integrity-checkleft.sh)
+# builds for Clippy natively from the rules_rs-pinned rules_rust.
+# This repository's Darwin checkleft steps (checks.sh and integrity-checkleft.sh)
 # pass fastbuild + pipelined_compilation=true via CI_BAZEL_CHECKLEFT=1 in
-# bazel-step-flags.sh. External consumers whose CI sets --compilation_mode=opt
-# in CI_BAZEL_FLAGS inherit opt unless their CI step configures fastbuild /
-# pipelining explicitly.
+# bazel-step-flags.sh, matching macOS bazel-build-test. Linux checkleft steps
+# pass fastbuild only; pipelining stays off (`build:linux`). That is not the
+# same target configuration as Linux bazel-build-test, which also passes
+# --config=ci-strip (CI_BAZEL_VERIFY_ONLY=1). Clippy in checks therefore does
+# not share those compiles. //tools/checkleft:checkleft_opt is already
+# unpipelined: its opt transition forces pipelined_compilation=False.
+# Clippy does not require pipelining: without it the aspect consumes
+# .rlib objects (third_party/patches/tests/clippy_metadata). External consumers
+# whose CI sets --compilation_mode=opt in CI_BAZEL_FLAGS inherit opt unless
+# their CI step configures fastbuild / pipelining explicitly.
 #
 # Scope note: clippy diagnoses the whole owning crate, so artifacts may carry
 # findings for files that did not change. The runner's change-scope filter

@@ -14,8 +14,8 @@ set -euo pipefail
 # nothing it passes to bazel is a credential. checkleft and
 # repobin build the tools they then run, which downloads those outputs as usual.
 #
-# Use the same shared checkleft step configuration as checks.sh (fastbuild +
-# pipelined Rust compilation across bootstrap and provisioning;
+# Use the same shared checkleft step configuration as checks.sh (fastbuild;
+# Darwin also pipelined Rust compilation, Linux follows build:linux;
 # //tools/checkleft:checkleft_opt keeps Wasmtime in opt via a target-level
 # transition). Clippy runs in integrity-bazel. Do not set CI_BAZEL_VERIFY_ONLY.
 CI_BAZEL_CHECKLEFT=1

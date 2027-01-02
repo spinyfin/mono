@@ -124,13 +124,23 @@ fi
 # Tool-install gets the same config through ci_resolve_bazel_step_flags when
 # the step sets CI_BAZEL_VERIFY_ONLY=1. Assert the emitted flags, not a
 # search of bazel-step-flags.sh (its header comment contains the same text).
-verify_only_flags="$(
-  export CI_BAZEL_VERIFY_ONLY=1
-  unset CI_BAZEL_STEP_FLAGS CI_BAZEL_CHECKLEFT CI_BAZEL_REAL_BUILD_IDENTITY
-  ci_resolve_bazel_step_flags
-)"
-if [[ "$verify_only_flags" != "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true" ]]; then
-  fail "CI_BAZEL_VERIFY_ONLY=1 must emit ci-strip + fastbuild + pipelined_compilation + the placeholder build identity, got '${verify_only_flags}'"
+# Darwin keeps pipelined_compilation=true; Linux omits it so it matches
+# build:linux in .bazelrc. Pin OS_TYPE so the host cannot hide a mismatch.
+resolve_verify_only() {
+  (
+    export CI_BAZEL_VERIFY_ONLY=1
+    unset CI_BAZEL_STEP_FLAGS CI_BAZEL_CHECKLEFT CI_BAZEL_REAL_BUILD_IDENTITY OS_TYPE
+    export OS_TYPE="$1"
+    ci_resolve_bazel_step_flags
+  )
+}
+verify_only_darwin="$(resolve_verify_only darwin)"
+verify_only_linux="$(resolve_verify_only linux)"
+if [[ "$verify_only_darwin" != "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true" ]]; then
+  fail "CI_BAZEL_VERIFY_ONLY=1 on Darwin must emit ci-strip + fastbuild + pipelined_compilation + the placeholder build identity, got '${verify_only_darwin}'"
+fi
+if [[ "$verify_only_linux" != "--config=ci-strip --compilation_mode=fastbuild --//tools/boss/installer:placeholder_build_identity=true" ]]; then
+  fail "CI_BAZEL_VERIFY_ONLY=1 on Linux must emit ci-strip + fastbuild + the placeholder build identity without pipelined_compilation, got '${verify_only_linux}'"
 fi
 
 # A release step must never pick the strip config up through the shared
