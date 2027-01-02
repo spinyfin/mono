@@ -394,7 +394,10 @@ fn sample_review_execution() -> WorkExecution {
         .build()
 }
 
-fn handle_moved_request(fixture: &OperatorFixture, request: FrontendRequest) -> Result<FrontendEvent, FrontendRequest> {
+fn handle_moved_request(
+    fixture: &OperatorFixture,
+    request: FrontendRequest,
+) -> Result<FrontendEvent, Box<FrontendRequest>> {
     Ok(match request {
         FrontendRequest::ListFeatureFlags => FrontendEvent::FeatureFlagsList {
             flags: fixture.flags.snapshot_all(None).into_iter().map(wire_flag).collect(),
@@ -497,7 +500,7 @@ fn handle_moved_request(fixture: &OperatorFixture, request: FrontendRequest) -> 
                 ..MergeClickHistoryReport::default()
             },
         },
-        other => return Err(other),
+        other => return Err(Box::new(other)),
     })
 }
 
@@ -590,7 +593,7 @@ impl RuntimeExtension for EngineOperations {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 Ok(event)
             }
-            Err(other) => match fixture_operator_event(other) {
+            Err(other) => match fixture_operator_event(*other) {
                 Some(event) => {
                     self.reads.fetch_add(1, Ordering::SeqCst);
                     Ok(event)
@@ -1057,7 +1060,7 @@ async fn bind_fixture_frontend(
                                     legacy_operator.fetch_add(1, Ordering::SeqCst);
                                     event
                                 }
-                                Err(other) => match fixture_operator_event(other) {
+                                Err(other) => match fixture_operator_event(*other) {
                                     Some(event) => {
                                         legacy_transcripts.fetch_add(1, Ordering::SeqCst);
                                         event
