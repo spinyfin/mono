@@ -548,6 +548,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 }
                 server_state.broadcast_engine_health().await;
             }
+            if name == boss_work_db::flags::SCOPED_MERGE_REVIEWER_STATUS.name
+                && let Err(err) = server_state.work_db.set_scoped_merge_reviewer_status(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
                     send_work_error(&sink, &request_id, &err);
@@ -915,6 +921,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                     return;
                 }
                 server_state.broadcast_engine_health().await;
+            }
+            if name == boss_work_db::flags::SCOPED_MERGE_REVIEWER_STATUS.name
+                && let Err(err) = server_state.work_db.set_scoped_merge_reviewer_status(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
             }
             if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
                 if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {

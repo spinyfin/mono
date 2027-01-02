@@ -9,7 +9,8 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
     DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, actor_for_wait_reason,
 };
-use boss_protocol::MergePopoverStage as Stage;
+#[path = "merge_popover_states.rs"]
+mod states;
 use boss_protocol::{
     MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
@@ -24,10 +25,10 @@ use boss_protocol::{
     MERGE_POPOVER_ACTION_UNPARK_PROJECT, MergeIntent, MergePopoverStatus, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL,
     NEXT_ACTOR_HUMAN, Task, TaskRuntime, TaskStatus,
 };
+use states::Presentation;
 use std::collections::HashMap;
-type Label<'a> = (Stage, &'a str);
 
-fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(Label<'static>, &'static str, MergeStep)> {
+fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(Presentation, &'static str, MergeStep)> {
     if !intent.is_active() || intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         return None;
     }
@@ -39,13 +40,13 @@ fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(Label<'static>,
     }
     if detail.contains("found issues") {
         Some((
-            (Stage::Ended, "Merge: review findings need attention"),
+            Presentation::ReviewFindingsNeedAttention,
             "The AI review found issues that were not addressed. Open the review findings and address them before the merge can continue.",
             MergeStep::Human(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS),
         ))
     } else {
         Some((
-            (Stage::Ended, "Merge: automatic repair review needs attention"),
+            Presentation::AutomaticRepairReviewNeedsAttention,
             "Automatic repair review could not complete. Open the pull request and resolve the review failure. The merge request stays active and Boss will retry the automatic review when it can start.",
             ON_PULL_REQUEST,
         ))
@@ -141,15 +142,15 @@ fn can_request_merge(task: &Task) -> bool {
 /// The only place a [`MergePopoverStatus`] is built.
 fn build(
     task: &Task,
-    summary: Label<'_>,
+    summary: Presentation,
     detail: impl Into<String>,
     tone: &str,
     next: MergeStep,
 ) -> MergePopoverStatus {
     let status = MergePopoverStatus::builder()
         .request_merge(false)
-        .stage(summary.0)
-        .summary(summary.1)
+        .stage(summary.stage())
+        .summary(summary.summary())
         .detail(detail)
         .tone(tone);
     match next {
@@ -182,11 +183,11 @@ fn build(
 /// A merge that has not been requested waits on the person when the card can
 /// take the request. On a card that cannot (the item is not in review yet),
 /// nothing is pending, and the text must not suggest a request it would refuse.
-fn unrequested(task: &Task, summary: Label<'_>, detail: &str, tone: &str) -> MergePopoverStatus {
+fn unrequested(task: &Task, summary: Presentation, detail: &str, tone: &str) -> MergePopoverStatus {
     if let Some(signoff) = task.design_plan_signoff.as_ref().filter(|signoff| signoff.blocks_merge) {
         return build(
             task,
-            (Stage::HumanReview, "Merge: plan review pending"),
+            Presentation::PlanReviewPending,
             format!("Plan: {}\n{}", signoff.size_summary, signoff.approval_statement),
             "progress",
             MergeStep::Boss,
@@ -206,7 +207,7 @@ fn unrequested(task: &Task, summary: Label<'_>, detail: &str, tone: &str) -> Mer
     {
         return build(
             task,
-            (Stage::Unrequested, "Merge: conflict cleared"),
+            Presentation::ConflictCleared,
             "The pull request no longer conflicts. Boss is returning this item to review, where the merge can be requested.",
             "progress",
             MergeStep::Boss,
@@ -271,7 +272,9 @@ pub(crate) fn attach(
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) {
-    attach_background_review(conn, tasks, chores);
+    let review_triggers = attach_background_review(conn, tasks, chores);
+    let scoped_reviewer =
+        crate::placement_switch::enabled(conn, crate::flags::SCOPED_MERGE_REVIEWER_STATUS.name).unwrap_or(true);
     let heads = load_current_heads(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, "could not load pr heads for merge popovers");
         HashMap::new()
@@ -325,12 +328,14 @@ pub(crate) fn attach(
         card.merge_popover_status = ((card.pr_url.is_some() || card.revision_parent_pr_url.is_some())
             && !card.status.is_terminal())
         .then(|| {
-            let mut status = resolve_with_admission_and_note(
+            let mut status = resolve_with_reviewer_scope(
                 card,
                 hold,
                 current_head,
                 admissions.iter().any(|candidate| candidate.task_id == card.id),
                 ended_note,
+                scoped_reviewer,
+                review_triggers.get(&card.id).copied(),
             );
             if let Some(repair) = running_repairs.get(&card.id)
                 && (status.running_revision_id.is_none() || repairs_with_their_own_card.contains(repair.as_str()))
@@ -444,8 +449,12 @@ pub(crate) fn attach(
 /// Reuse the active-event index in one batch over the displayed cards. This
 /// projection runs on the response copy, including incremental board reads,
 /// so a resolved event cannot leave a cached card waiting for the reviewer.
-fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], chores: &mut [Task]) {
-    let load = || -> anyhow::Result<HashMap<String, boss_protocol::GatekeeperEventState>> {
+fn attach_background_review(
+    conn: &rusqlite::Connection,
+    tasks: &mut [Task],
+    chores: &mut [Task],
+) -> HashMap<String, boss_protocol::GatekeeperTriggerKind> {
+    let load = || -> anyhow::Result<HashMap<String, (boss_protocol::GatekeeperEventState, boss_protocol::GatekeeperTriggerKind)>> {
         if !crate::schema_init::table_exists(conn, "gatekeeper_events")? {
             return Ok(HashMap::new());
         }
@@ -456,17 +465,21 @@ fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], cho
             .map(|card| &card.id)
             .collect();
         let mut stmt = conn.prepare(
-            "SELECT e.work_item_id, e.state FROM json_each(?1) wanted
+            "SELECT e.work_item_id, e.state, e.trigger_kind FROM json_each(?1) wanted
              JOIN gatekeeper_events e ON e.work_item_id = wanted.value
              WHERE e.state IN ('queued', 'evaluating')",
         )?;
         let rows = stmt.query_map([serde_json::to_string(&ids)?], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
         })?;
         let mut states = HashMap::new();
         for row in rows {
-            let (id, state) = row?;
-            states.insert(id, state.parse().map_err(anyhow::Error::msg)?);
+            let (id, state, trigger) = row?;
+            let trigger: boss_protocol::GatekeeperTriggerKind = trigger.parse().map_err(anyhow::Error::msg)?;
+            // A blocking CI judgement must survive unrelated queued triage.
+            if !states.get(&id).is_some_and(|(_, kind): &(_, boss_protocol::GatekeeperTriggerKind)| kind.is_ci_judgement()) {
+                states.insert(id, (state.parse().map_err(anyhow::Error::msg)?, trigger));
+            }
         }
         Ok(states)
     };
@@ -475,8 +488,9 @@ fn attach_background_review(conn: &rusqlite::Connection, tasks: &mut [Task], cho
         HashMap::new()
     });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
-        card.background_review_state = states.get(&card.id).copied();
+        card.background_review_state = states.get(&card.id).map(|(state, _)| *state);
     }
+    states.into_iter().map(|(id, (_, trigger))| (id, trigger)).collect()
 }
 
 // Keep this head source identical to merge_blocking::load_signals:
@@ -681,13 +695,7 @@ fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     ));
     let detail =
         format!("{REPAIR_UNCONFIRMED}\nOpen the pull request to inspect the changes, then request the merge again.");
-    let mut status = build(
-        task,
-        (Stage::Ended, "Merge: review needed"),
-        detail,
-        "attention",
-        ASK_AGAIN,
-    );
+    let mut status = build(task, Presentation::ReviewNeeded, detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());
     status
 }
@@ -713,13 +721,7 @@ fn review_status_for_kind(
     let cause = sanitize_cause(review.primary_concern.as_deref().unwrap_or(&review.summary));
     review.primary_concern = Some(cause);
     let detail = format!("{lead}\nOpen the pull request to inspect the changes, then request the merge again.");
-    let mut status = build(
-        task,
-        (Stage::Ended, "Merge: review needed"),
-        detail,
-        "attention",
-        ASK_AGAIN,
-    );
+    let mut status = build(task, Presentation::ReviewNeeded, detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());
     status
 }
@@ -752,6 +754,7 @@ fn resolve_with_admission(
     resolve_with_admission_and_note(task, review_hold, current_head, admission_pending, None)
 }
 
+#[cfg(test)]
 fn resolve_with_admission_and_note(
     task: &Task,
     review_hold: Option<&TaskRuntime>,
@@ -759,19 +762,49 @@ fn resolve_with_admission_and_note(
     admission_pending: bool,
     ended_note: Option<&boss_protocol::MergeRequestEnded>,
 ) -> MergePopoverStatus {
+    resolve_with_reviewer_scope(
+        task,
+        review_hold,
+        current_head,
+        admission_pending,
+        ended_note,
+        true,
+        None,
+    )
+}
+
+fn resolve_with_reviewer_scope(
+    task: &Task,
+    review_hold: Option<&TaskRuntime>,
+    current_head: Option<&str>,
+    admission_pending: bool,
+    ended_note: Option<&boss_protocol::MergeRequestEnded>,
+    scoped_reviewer: bool,
+    review_trigger: Option<boss_protocol::GatekeeperTriggerKind>,
+) -> MergePopoverStatus {
     let status =
-        |summary: Label<'_>, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
-    // The background reviewer's line replaces the card's merge story, except
+        |summary: Presentation, detail: &str, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
+    // Held work and CI judgements own the next step. Follow-up triage
+    // and other non-blocking events leave the underlying merge story intact.
+    // The background reviewer's line replaces the held card's merge story, except
     // that a failed auto-merge disarm and an already-merged pull request outrank
     // it when a pull request exists: the owner must act on the former and the
     // latter is final. Without a pull request the reviewer line stands.
+    let judging_failed_checks = scoped_reviewer
+        && task.ci_required_state.as_deref() == Some("fail")
+        && review_trigger.is_some_and(|trigger| trigger.is_ci_judgement());
     let reviewer_active = !task.status.is_terminal()
-        && (task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
-            || task.background_review_state.is_some_and(|state| state.is_active()));
+        && (judging_failed_checks
+            || task.blocked_reason.as_deref() == Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            || (!scoped_reviewer && task.background_review_state.is_some_and(|state| state.is_active())));
     let reviewer_line = || {
         status(
-            (Stage::AiReview, "Merge: awaiting background review"),
-            "The background reviewer is evaluating. Boss will continue after the review.",
+            Presentation::AwaitingBackgroundReview,
+            if judging_failed_checks {
+                "The background reviewer is deciding how to handle the failed checks. Nothing is needed from you."
+            } else {
+                "The background reviewer is evaluating. Boss will continue after the review."
+            },
             "progress",
             MergeStep::Boss,
         )
@@ -781,7 +814,7 @@ fn resolve_with_admission_and_note(
     }
     if task.pr_url.is_none() && task.revision_parent_pr_url.is_some() {
         return status(
-            (Stage::Unrequested, "Merge: parent pull request"),
+            Presentation::ParentPullRequest,
             "This revision updates the parent pull request. Open the pull request for its current merge status.",
             "neutral",
             MergeStep::Nobody,
@@ -789,7 +822,7 @@ fn resolve_with_admission_and_note(
     }
     if task.pr_url.is_none() {
         return status(
-            (Stage::Unrequested, "Merge: no pull request"),
+            Presentation::NoPullRequest,
             "A pull request is needed before merging.",
             "neutral",
             MergeStep::Nobody,
@@ -807,7 +840,7 @@ fn resolve_with_admission_and_note(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
     if queue_detail.as_ref().and_then(|d| d["disarm_error"].as_str()).is_some() {
         return status(
-            (Stage::Ended, "Merge: could not pause merging"),
+            Presentation::CouldNotPauseMerging,
             "Boss could not withdraw the merge from GitHub. Open the pull request to check whether it is still queued or set to merge automatically.",
             "attention",
             ON_PULL_REQUEST,
@@ -815,7 +848,7 @@ fn resolve_with_admission_and_note(
     }
     if queue == Some("merged") || queue_detail.as_ref().and_then(|d| d["state"].as_str()) == Some("merged") {
         return status(
-            (Stage::Merged, "Merge: merged"),
+            Presentation::Merged,
             "The pull request has been merged.",
             "good",
             MergeStep::Nobody,
@@ -826,7 +859,7 @@ fn resolve_with_admission_and_note(
         && field("status_label") == Some("Merged on GitHub before auto-merge could be turned off")
     {
         return status(
-            (Stage::Merged, "Merge: merged before pause"),
+            Presentation::MergedBeforePause,
             "The pull request merged before Boss could turn off automatic merging. No further merge action is needed.",
             "good",
             MergeStep::Nobody,
@@ -837,7 +870,7 @@ fn resolve_with_admission_and_note(
     }
     if field("rearm_error").is_some() {
         return status(
-            (Stage::Ended, "Merge: could not resume merging"),
+            Presentation::CouldNotResumeMerging,
             "Boss could not turn automatic merging back on after the earlier request stopped. Check the pull request, then request the merge again.",
             "attention",
             ASK_AGAIN,
@@ -850,7 +883,7 @@ fn resolve_with_admission_and_note(
         blocking.filter(|b| b.popover_title.as_deref() == Some(crate::merge_blocking::HALTED_CONFLICT_FIX_TITLE))
     {
         return status(
-            (Stage::Ended, "Merge: conflict fix stopped"),
+            Presentation::ConflictFixStopped,
             &with_action(&halted.tooltip, halted.next_step.as_deref().unwrap_or_default()),
             "attention",
             MergeStep::Human(MERGE_POPOVER_ACTION_OPEN_REVISION),
@@ -866,12 +899,7 @@ fn resolve_with_admission_and_note(
             Some(work) => format!("Boss is fixing the merge conflict ({work})."),
             None => "Boss is fixing the merge conflict.".to_owned(),
         };
-        let mut s = status(
-            (Stage::ConflictResolution, "Merge: resolving conflicts"),
-            &detail,
-            "progress",
-            MergeStep::Boss,
-        );
+        let mut s = status(Presentation::ResolvingConflicts, &detail, "progress", MergeStep::Boss);
         s.running_revision_id = blocking.and_then(|b| b.active_revision_id.clone());
         return s;
     }
@@ -901,12 +929,7 @@ fn resolve_with_admission_and_note(
         {
             let mut result = build(
                 task,
-                (
-                    Stage::Ended,
-                    &note
-                        .summary()
-                        .replacen("Merge request ended:", "Merge: request ended —", 1),
-                ),
+                Presentation::RecordedRequestEnded,
                 if note.reason == boss_protocol::MergeRequestEndReason::MissingMainSnapshot {
                     "Open the pull request to inspect the rebased changes, then request the merge again."
                 } else {
@@ -916,6 +939,9 @@ fn resolve_with_admission_and_note(
                 ASK_AGAIN,
             );
             result.request_merge = can_request_merge(task);
+            result.summary = note
+                .summary()
+                .replacen("Merge request ended:", "Merge: request ended —", 1);
             result.ended_request = Some(note.clone());
             result.details.push(note.detail.clone());
             return result;
@@ -933,7 +959,7 @@ fn resolve_with_admission_and_note(
         } else {
             "The automatic conflict fix stopped. Request merge to retry the conflict fix.".to_owned()
         };
-        let mut s = status((Stage::Ended, "Merge: paused"), &detail, "attention", ASK_AGAIN);
+        let mut s = status(Presentation::Paused, &detail, "attention", ASK_AGAIN);
         if is_conflict_pause {
             if let Some(label) = field("paused_label") {
                 s.details.push(label.into());
@@ -965,7 +991,7 @@ fn resolve_with_admission_and_note(
         {
             return unrequested(
                 task,
-                (Stage::ConflictResolution, "Merge: waiting to resolve conflicts"),
+                Presentation::WaitingToResolveConflicts,
                 "Request the merge when ready. Boss will then try to resolve the conflicts.",
                 "neutral",
             );
@@ -974,7 +1000,7 @@ fn resolve_with_admission_and_note(
             // The failed conflict-fix attempt resumes or restarts when merge is
             // requested again.
             let mut s = status(
-                (Stage::Ended, "Merge: conflict fix failed"),
+                Presentation::ConflictFixFailed,
                 "The automatic conflict fix stopped. Request merge to retry the conflict fix.",
                 "attention",
                 ASK_AGAIN,
@@ -986,7 +1012,7 @@ fn resolve_with_admission_and_note(
             return s;
         }
         let mut result = status(
-            (Stage::Ended, "Merge: conflict needs attention"),
+            Presentation::ConflictNeedsAttention,
             "The pull request conflicts with its base branch.\nRequest merge so Boss can resolve the conflict.",
             "attention",
             ASK_AGAIN,
@@ -1006,10 +1032,16 @@ fn resolve_with_admission_and_note(
         let reason = summary.and_then(|s| s.dispatch_wait_reason.as_deref());
         let next = if reason == Some(DISPATCH_WAIT_REASON_DISPATCH_PAUSED) {
             MergeStep::Human(MERGE_POPOVER_ACTION_RESUME_DISPATCH)
-        } else if task.in_revision_blocked_only || actor == Some(NEXT_ACTOR_HUMAN) {
+        } else if actor == Some(NEXT_ACTOR_HUMAN) || (task.in_revision_blocked_only && actor.is_none()) {
             MergeStep::Human(MERGE_POPOVER_ACTION_OPEN_REVISION)
         } else if actor == Some(NEXT_ACTOR_EXTERNAL) {
-            MergeStep::External("the revision's dispatch hold")
+            MergeStep::External(if reason.is_some() {
+                "the revision's dispatch hold"
+            } else if summary.is_some_and(|s| !s.blockers.is_empty()) {
+                "the other change"
+            } else {
+                "an external dependency"
+            })
         } else {
             MergeStep::Boss
         };
@@ -1029,6 +1061,9 @@ fn resolve_with_admission_and_note(
                     }
                     parts.join("\n")
                 }
+                None if !matches!(next, MergeStep::Human(_)) => summary
+                    .map(|s| s.summary.clone())
+                    .unwrap_or_else(|| "The revision is waiting.".to_owned()),
                 None => "Work on the requested changes is blocked. Open the blocked revision to inspect its status."
                     .to_owned(),
             }
@@ -1042,13 +1077,15 @@ fn resolve_with_admission_and_note(
         };
         let mut popover = status(
             if nothing_needed {
-                (Stage::Revision, "Merge: waiting on another change")
+                Presentation::WaitingOnAnotherChange
             } else if matches!(next, MergeStep::Human(_)) {
-                (Stage::Ended, "Merge: changes need attention")
+                Presentation::ChangesNeedAttention
+            } else if task.in_revision_blocked_only {
+                Presentation::WaitingForRevision
             } else if held_for_review_fix {
-                (Stage::Revision, "Merge: held for review fix")
+                Presentation::HeldForReviewFix
             } else {
-                (Stage::BaseUpdate, "Merge: updating the pull request")
+                Presentation::UpdatingThePullRequest
             },
             &detail,
             if matches!(next, MergeStep::Human(_)) {
@@ -1060,9 +1097,6 @@ fn resolve_with_admission_and_note(
         );
         if let Some(wait) = blocked_wait {
             popover.blockers = wait.blockers.clone();
-        }
-        if nothing_needed {
-            popover.next_step = Some(crate::wait_root::NOTHING_NEEDED_STEP.to_owned());
         }
         // A named wait already carries its explanation in the primary text;
         // otherwise the recorded prose is evidence.
@@ -1077,7 +1111,7 @@ fn resolve_with_admission_and_note(
     let requested = crate::merge_blocking::has_requested_merge(task);
     let repairing_checks = || {
         status(
-            (Stage::CiRepair, "Merge: repairing checks"),
+            Presentation::RepairingChecks,
             "Boss is repairing the failing checks. Your merge request remains active and you do not need to do anything.",
             "progress",
             MergeStep::Boss,
@@ -1095,7 +1129,7 @@ fn resolve_with_admission_and_note(
         });
         if auto_retry {
             return status(
-                (Stage::CiRepair, "Merge: retrying checks"),
+                Presentation::RetryingChecks,
                 "Boss is retrying failed checks automatically.",
                 "progress",
                 MergeStep::Boss,
@@ -1103,14 +1137,14 @@ fn resolve_with_admission_and_note(
         }
         if field("source") == Some("ci_repair") {
             return status(
-                (Stage::CiRepair, "Merge: repairing checks"),
+                Presentation::RepairingChecks,
                 "Boss is arranging an automatic repair for the failed checks. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             );
         }
         return status(
-            (Stage::Ended, "Merge: checks failed"),
+            Presentation::ChecksFailed,
             if requested {
                 "Required checks failed. Open the pull request to inspect the failures. The merge request remains active."
             } else {
@@ -1122,7 +1156,7 @@ fn resolve_with_admission_and_note(
     }
     if field("source") == Some("ci_repair") && field("paused_label").is_some() {
         return status(
-            (Stage::CiRepair, "Merge: repairing checks"),
+            Presentation::RepairingChecks,
             "Boss is arranging an automatic repair for the failed checks. Your merge request remains active.",
             "progress",
             MergeStep::Boss,
@@ -1139,7 +1173,7 @@ fn resolve_with_admission_and_note(
     });
     if task.review_required_state.as_deref() == Some("changes_requested") {
         return status(
-            (Stage::Ended, "Merge: changes requested"),
+            Presentation::ChangesRequested,
             "A reviewer requested changes. Address the review comments before requesting the merge again.",
             "attention",
             ON_PULL_REQUEST,
@@ -1150,7 +1184,7 @@ fn resolve_with_admission_and_note(
         Some("review_gave_up" | "review_unreviewed_after_reap")
     ) {
         return status(
-            (Stage::Ended, "Merge: AI review needs attention"),
+            Presentation::AiReviewNeedsAttention,
             "AI review could not finish. Open the pull request and review the latest changes before requesting the merge again.",
             "attention",
             ASK_AGAIN,
@@ -1178,7 +1212,7 @@ fn resolve_with_admission_and_note(
     {
         let (next, action, tone) = review_hold_next(reason);
         return status(
-            (Stage::AiReview, "Merge: AI review has not started"),
+            Presentation::AiReviewHasNotStarted,
             &format!("AI review is waiting: {hold}. {action}"),
             tone,
             next,
@@ -1217,7 +1251,11 @@ fn resolve_with_admission_and_note(
     }) {
         let boss = blocking.next_actor.as_deref() == Some(NEXT_ACTOR_BOSS);
         return status(
-            (Stage::Revision, blocking.popover_title.as_deref().unwrap()),
+            if blocking.popover_title.as_deref() == Some("Merge: held for review fix") {
+                Presentation::HeldForReviewFix
+            } else {
+                Presentation::ReviewFixNeedsAttention
+            },
             &with_action(&blocking.status_line, blocking.next_step.as_deref().unwrap_or_default()),
             if boss { "progress" } else { "attention" },
             if boss { MergeStep::Boss } else { ON_PULL_REQUEST },
@@ -1226,7 +1264,7 @@ fn resolve_with_admission_and_note(
     match task.ai_review_state.as_deref() {
         Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
-                (Stage::AiReview, "Merge: waiting for AI review"),
+                Presentation::WaitingForAiReview,
                 if task.ai_review_state.as_deref() == Some("review_queued") {
                     "AI review is waiting to start."
                 } else {
@@ -1238,7 +1276,7 @@ fn resolve_with_admission_and_note(
         }
         Some("reviewed_with_findings") => {
             return status(
-                (Stage::Ended, "Merge: review findings need attention"),
+                Presentation::ReviewFindingsNeedAttention,
                 "The AI review found issues. Open the review findings and address them before requesting the merge again.",
                 "attention",
                 MergeStep::Human(MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS),
@@ -1252,7 +1290,7 @@ fn resolve_with_admission_and_note(
         .is_some_and(|i| i.is_active() && i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW))
     {
         return status(
-            (Stage::AiReview, "Merge: reviewing automatic fix"),
+            Presentation::ReviewingAutomaticFix,
             "Boss is running an automatic AI review on the automatic fix before continuing the merge. You do not need to do anything yet.",
             "progress",
             MergeStep::Boss,
@@ -1260,21 +1298,21 @@ fn resolve_with_admission_and_note(
     }
     if let Some(blocking) = blocking {
         if blocking.next_actor.as_deref() == Some("boss") {
-            if let Some(title) = blocking.popover_title.as_deref()
+            if blocking.popover_title.is_some()
                 && task
                     .merge_intent
                     .as_ref()
                     .is_some_and(|intent| intent.reason.as_deref() == Some("waiting_for_main_snapshot"))
             {
                 return status(
-                    (Stage::BaseUpdate, title),
+                    Presentation::CheckingRebase,
                     &with_action(&blocking.status_line, blocking.next_step.as_deref().unwrap_or("")),
                     "progress",
                     MergeStep::Boss,
                 );
             }
             return status(
-                (Stage::Requested, "Merge: waiting for Boss"),
+                Presentation::WaitingForBoss,
                 "Boss is working on the requirements for merging.",
                 "progress",
                 MergeStep::Boss,
@@ -1293,14 +1331,14 @@ fn resolve_with_admission_and_note(
         if let Some(gate) = blocking.status_line.strip_prefix("Merge blocked: ") {
             if gate == "review needed" {
                 return status(
-                    (Stage::Ended, "Merge: review needed"),
+                    Presentation::ReviewNeeded,
                     "Boss fixed the merge conflict. Start AI review of the latest changes before merging.",
                     "attention",
                     MergeStep::Human(MERGE_POPOVER_ACTION_START_REVIEW),
                 );
             }
             return status(
-                (Stage::Ended, "Merge: needs attention"),
+                Presentation::NeedsAttention,
                 "Boss fixed the merge conflict, but the pull request is not ready to merge.\nCheck the pull request, then request the merge again.",
                 "attention",
                 ASK_AGAIN,
@@ -1327,7 +1365,7 @@ fn resolve_with_admission_and_note(
                 .as_deref()
                 .unwrap_or("Open the pull request to inspect the queue rejection, then request the merge again.");
             return status(
-                (Stage::Ended, "Merge: queue rejected"),
+                Presentation::QueueRejected,
                 &format!(
                     "{}\n{}",
                     blocking.status_line,
@@ -1349,7 +1387,7 @@ fn resolve_with_admission_and_note(
             }
         };
         let mut result = status(
-            (Stage::Ended, "Merge: needs attention"),
+            Presentation::NeedsAttention,
             explanation,
             "attention",
             if held_for_review_fix {
@@ -1378,9 +1416,9 @@ fn resolve_with_admission_and_note(
             .filter(|label| !label.is_empty());
         let detail = requeue_label.unwrap_or("The pull request has been added to the merge queue.");
         let summary = if requeue_label.is_some() {
-            (Stage::InQueue, "Merge: requeued after failure")
+            Presentation::RequeuedAfterFailure
         } else {
-            (Stage::InQueue, "Merge: in queue")
+            Presentation::InQueue
         };
         let mut result = status(summary, detail, "progress", MergeStep::External("the merge queue"));
         if let Some(continued) = continued_review_fix_detail {
@@ -1390,7 +1428,7 @@ fn resolve_with_admission_and_note(
     }
     if task.review_required_state.as_deref() == Some("required") {
         return status(
-            (Stage::HumanReview, "Merge: approval required"),
+            Presentation::ApprovalRequired,
             &approval_required_detail(task, requested, false),
             "attention",
             ON_PULL_REQUEST,
@@ -1404,9 +1442,9 @@ fn resolve_with_admission_and_note(
             .and_then(|i| i.detail.as_deref())
         {
             let summary = if detail.starts_with("GitHub rate limit;") {
-                (Stage::GithubRetry, "Merge: GitHub rate limit")
+                Presentation::GithubRateLimit
             } else {
-                (Stage::GithubRetry, "Merge: GitHub unavailable")
+                Presentation::GithubUnavailable
             };
             return status(summary, detail, "progress", MergeStep::Boss);
         }
@@ -1419,7 +1457,7 @@ fn resolve_with_admission_and_note(
             freshness_detail.filter(|d| d.starts_with(crate::merge_freshness::MERGE_FRESHNESS_UPDATING_PREFIX))
         {
             return status(
-                (Stage::BaseUpdate, "Merge: updating the pull request"),
+                Presentation::UpdatingThePullRequest,
                 updating,
                 "progress",
                 MergeStep::Boss,
@@ -1429,7 +1467,7 @@ fn resolve_with_admission_and_note(
             freshness_detail.filter(|d| d.starts_with(crate::merge_freshness::MERGE_FRESHNESS_UPDATED_PREFIX));
         if let Some(continued) = continued_review_fix_detail {
             let mut result = status(
-                (Stage::Requested, "Merge: continued"),
+                Presentation::Continued,
                 "The automatic review fix was minor. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
@@ -1439,19 +1477,19 @@ fn resolve_with_admission_and_note(
         }
         return match task.ai_review_state.as_deref() {
             Some("stale" | "not_reviewed") if admission_pending => status(
-                (Stage::AiReview, "Merge: waiting for AI review"),
+                Presentation::WaitingForAiReview,
                 "Boss is scheduling AI review of the latest changes. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             ),
             Some("stale" | "not_reviewed") => status(
-                (Stage::AiReview, "Merge: AI review has not started"),
+                Presentation::AiReviewHasNotStarted,
                 "The latest changes need an AI review, but none is pending. Start AI review to continue the merge request.",
                 "attention",
                 MergeStep::Human(MERGE_POPOVER_ACTION_START_REVIEW),
             ),
             _ if task.ci_required_state.as_deref() == Some("in_progress") => status(
-                (Stage::Checks, "Merge: waiting for checks"),
+                Presentation::WaitingForChecks,
                 if let Some(updated) = updated_detail {
                     updated
                 } else if held_for_review_fix {
@@ -1463,13 +1501,13 @@ fn resolve_with_admission_and_note(
                 MergeStep::External("required checks"),
             ),
             _ if held_for_review_fix => status(
-                (Stage::Revision, "Merge: held for review fix"),
+                Presentation::HeldForReviewFix,
                 "Boss is checking whether the review fix is minor before continuing your merge request. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
             ),
             _ => status(
-                (Stage::Requested, "Merge: requested"),
+                Presentation::Requested,
                 "Boss is checking that the pull request is ready to merge. Your merge request remains active.",
                 "progress",
                 MergeStep::Boss,
@@ -1479,14 +1517,14 @@ fn resolve_with_admission_and_note(
     if task.pr_mergeable_state.as_deref() == Some("mergeable") {
         return unrequested(
             task,
-            (Stage::Unrequested, "Merge: no conflicts"),
+            Presentation::NoConflicts,
             "Request the merge when you are ready.",
             "good",
         );
     }
     unrequested(
         task,
-        (Stage::Unrequested, "Merge: not requested"),
+        Presentation::NotRequested,
         "Request the merge when you are ready.",
         "neutral",
     )
@@ -1542,7 +1580,7 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
     };
     let mut result = build(
         task,
-        (Stage::Ended, "Merge: request ended"),
+        Presentation::RequestEnded,
         format!("{cause}\n{work}. {action}"),
         tone,
         next,
@@ -1565,14 +1603,14 @@ pub(crate) fn resolve_ended_intent(
     default_tone: &str,
 ) -> MergePopoverStatus {
     let status =
-        |summary: Label<'_>, detail: String, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
+        |summary: Presentation, detail: String, tone: &str, next: MergeStep| build(task, summary, detail, tone, next);
     let raw = intent.detail.as_deref().or(fallback_cause).unwrap_or("").trim();
     // Automatic CI repairs ran out. The recorded reason decides this (as does
     // the sentence on a row written before the reason existed), so the
     // status does not hang on how the stored sentence is worded.
     if intent.is_branch_ci_budget_exhausted() {
         return status(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             CI_REPAIRS_SPENT.into(),
             "attention",
             ON_PULL_REQUEST,
@@ -1580,7 +1618,7 @@ pub(crate) fn resolve_ended_intent(
     }
     if intent.is_queue_ci_budget_exhausted() {
         return status(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             QUEUE_CI_REPAIRS_SPENT.into(),
             "attention",
             ON_PULL_REQUEST,
@@ -1594,7 +1632,7 @@ pub(crate) fn resolve_ended_intent(
                 .filter(|bounce| Some(bounce.current_head.as_str()) == intent.decided_head_sha.as_deref())
             {
                 return status(
-                    (Stage::Ended, "Merge: review needed"),
+                    Presentation::ReviewNeeded,
                     intent.detail.clone().unwrap_or_else(|| {
                         format!(
                             "{}\nDecide whether these changes should be included, then request the merge again.",
@@ -1612,7 +1650,7 @@ pub(crate) fn resolve_ended_intent(
                 "The pull request changed without an automatic fix."
             };
             return status(
-                (Stage::Ended, "Merge: review needed"),
+                Presentation::ReviewNeeded,
                 format!(
                     "{cause}\nReview the current pull request and decide whether its changes should be included, then request the merge again."
                 ),
@@ -1622,7 +1660,7 @@ pub(crate) fn resolve_ended_intent(
         }
         Some(MERGE_INTENT_REASON_REMERGE_LIMIT) => {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "Boss retried the merge automatically several times, but it did not complete.\nOpen the pull request to see what prevented merging, then request the merge again."
                     .into(),
                 "attention",
@@ -1636,7 +1674,7 @@ pub(crate) fn resolve_ended_intent(
                 "The previous merge attempt did not complete, and the pull request has not changed."
             };
             return status(
-                (Stage::Ended, "Merge: request ended"),
+                Presentation::RequestEnded,
                 format!("{cause}\nCheck the pull request, then request the merge again when ready."),
                 default_tone,
                 ASK_AGAIN,
@@ -1649,7 +1687,7 @@ pub(crate) fn resolve_ended_intent(
                 "GitHub temporarily unavailable"
             };
             return status(
-                (Stage::Ended, "Merge: retry limit reached"),
+                Presentation::RetryLimitReached,
                 format!("{cause} after six attempts. Merge again to retry."),
                 "attention",
                 ASK_AGAIN,
@@ -1663,7 +1701,7 @@ pub(crate) fn resolve_ended_intent(
                 return known;
             }
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "GitHub refused the automatic merge request.\nOpen the pull request on GitHub to check why it could not merge, then request the merge again."
                     .into(),
                 "attention",
@@ -1672,7 +1710,7 @@ pub(crate) fn resolve_ended_intent(
         }
         Some(MERGE_INTENT_REASON_REMERGE_UNANSWERED) => {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "GitHub did not answer repeated automatic merge requests.\nCheck the pull request on GitHub, then request the merge again when ready."
                     .into(),
                 "attention",
@@ -1681,7 +1719,7 @@ pub(crate) fn resolve_ended_intent(
         }
         Some(MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE) => {
             return status(
-                (Stage::Ended, "Merge: removed from queue"),
+                Presentation::RemovedFromQueue,
                 "The pull request was removed from the merge queue.\nCheck why it was removed from the merge queue, then request the merge again."
                     .into(),
                 "attention",
@@ -1709,7 +1747,7 @@ pub(crate) fn resolve_ended_intent(
                 )
             };
             return status(
-                (Stage::Ended, "Merge: request ended"),
+                Presentation::RequestEnded,
                 format!("The merge request ended because this item was parked.\n{step}"),
                 "neutral",
                 next,
@@ -1717,7 +1755,7 @@ pub(crate) fn resolve_ended_intent(
         }
         Some(MERGE_INTENT_REASON_CHANGES_REQUESTED) => {
             return status(
-                (Stage::Ended, "Merge: changes requested"),
+                Presentation::ChangesRequested,
                 "A reviewer requested changes after the merge was requested.\nAddress the requested changes, then request the merge again."
                     .into(),
                 "attention",
@@ -1727,7 +1765,7 @@ pub(crate) fn resolve_ended_intent(
         Some(MERGE_INTENT_REASON_BLOCKED) => {
             if !ended_request_still_blocked(task) {
                 let mut resolved = status(
-                    (Stage::Ended, "Merge: request again"),
+                    Presentation::RequestAgain,
                     "The merge request ended because this item became blocked.\nThe blocker has since been resolved. Request the merge again when ready.".into(),
                     "pending",
                     ASK_AGAIN,
@@ -1736,7 +1774,7 @@ pub(crate) fn resolve_ended_intent(
                 return resolved;
             }
             let mut result = status(
-                (Stage::Ended, "Merge: request ended"),
+                Presentation::RequestEnded,
                 if task.blocked_detail.as_deref().is_some_and(|detail| !detail.trim().is_empty()) {
                     "The merge request ended because this item became blocked. Resolve the item's blocker (see Details), then request the merge again."
                 } else {
@@ -1752,7 +1790,7 @@ pub(crate) fn resolve_ended_intent(
         }
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
             let mut result = status(
-                (Stage::Ended, "Merge: request ended"),
+                Presentation::RequestEnded,
                 "The merge request ended because a revision ran after the merge was requested.\nReview the updated pull request, then request the merge again.".into(),
                 "attention",
                 ASK_AGAIN,
@@ -1773,7 +1811,7 @@ pub(crate) fn resolve_ended_intent(
 
     // Unknown or historical prose is evidence, never the primary message.
     let mut result = status(
-        (Stage::Ended, "Merge: request ended"),
+        Presentation::RequestEnded,
         "The previous merge request is no longer active. Open the pull request, then request the merge again when ready.".into(),
         default_tone,
         ASK_AGAIN,
@@ -1828,47 +1866,47 @@ const RECORDED_PAUSES: &[(&str, &str, MergeStep)] = &[
 /// `None` for prose it does not recognise.
 fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> {
     let status_for =
-        |summary: Label<'_>, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
-    let status = |summary: Label<'_>, detail: String| status_for(summary, detail, ASK_AGAIN);
+        |summary: Presentation, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
+    let status = |summary: Presentation, detail: String| status_for(summary, detail, ASK_AGAIN);
     let lower = rest.to_ascii_lowercase();
     if lower.contains("approving review") {
         return Some(status_for(
-            (Stage::HumanReview, "Merge: approval required"),
+            Presentation::ApprovalRequired,
             approval_required_detail(task, false, true),
             ON_PULL_REQUEST,
         ));
     }
     if lower.contains("requested review changes") {
         return Some(status_for(
-            (Stage::Ended, "Merge: changes requested"),
+            Presentation::ChangesRequested,
             "A reviewer requested changes.\nAddress the review comments, then request the merge again.".into(),
             ON_PULL_REQUEST,
         ));
     }
     if lower.contains("the pr changed") || lower.contains("changed since the merge was requested") {
         return Some(status(
-            (Stage::Ended, "Merge: review needed"),
+            Presentation::ReviewNeeded,
             "The pull request changed after the merge was requested.\nReview the current pull request and decide whether its changes should be included, then request the merge again."
                 .into(),
         ));
     }
     if lower.contains("has not finished checking mergeability") {
         return Some(status(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "GitHub has not finished checking whether the pull request can merge.\nWait a moment or check the pull request on GitHub, then request the merge again."
                 .into(),
         ));
     }
     if lower.contains("ci-fix budget is spent") || lower.contains("reached their attempt limit") {
         return Some(status_for(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             CI_REPAIRS_SPENT.into(),
             ON_PULL_REQUEST,
         ));
     }
     if lower.contains("automatic ci repairs were stopped") {
         return Some(status_for(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "Automatic CI repairs were stopped for this pull request.\nFix the failing checks, then request the merge again."
                 .into(),
             ON_PULL_REQUEST,
@@ -1876,14 +1914,14 @@ fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> 
     }
     if lower.contains("automatic pr repairs are disabled") {
         return Some(status_for(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "Automatic pull request repairs are disabled.\nFix the pull request, then request the merge again.".into(),
             ON_PULL_REQUEST,
         ));
     }
     if lower.contains("needs an update from its base branch") {
         return Some(status_for(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "This pull request needs an update from its base branch.\nUpdate the branch, then request the merge again."
                 .into(),
             ON_PULL_REQUEST,
@@ -1891,7 +1929,7 @@ fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> 
     }
     if lower.contains("mark the pr ready for review") {
         return Some(status_for(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "This pull request is still a draft.\nMark it ready for review, then request the merge again.".into(),
             ON_PULL_REQUEST,
         ));
@@ -1899,15 +1937,15 @@ fn recorded_pause_status(task: &Task, rest: &str) -> Option<MergePopoverStatus> 
     RECORDED_PAUSES
         .iter()
         .find(|(cause, ..)| lower.contains(cause))
-        .map(|(_, detail, next)| status_for((Stage::Ended, "Merge: paused"), (*detail).into(), *next))
+        .map(|(_, detail, next)| status_for(Presentation::Paused, (*detail).into(), *next))
 }
 
 fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
     // Every outcome here waits on the person. Unless a case says the first
     // step is on the pull request, the step is requesting the merge again.
     let status_for =
-        |summary: Label<'_>, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
-    let status = |summary: Label<'_>, detail: String| status_for(summary, detail, ASK_AGAIN);
+        |summary: Presentation, detail: String, next: MergeStep| build(task, summary, detail, "attention", next);
+    let status = |summary: Presentation, detail: String| status_for(summary, detail, ASK_AGAIN);
     let mut text = raw.trim();
     let normalized_older_head;
     if text.starts_with("For older head ")
@@ -1935,7 +1973,7 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         } else {
             "The merge request was cancelled. Open the pull request, then request the merge again."
         };
-        let mut result = status((Stage::Ended, "Merge: paused"), detail.into());
+        let mut result = status(Presentation::Paused, detail.into());
         result.details.push(cause);
         return result;
     }
@@ -1944,7 +1982,7 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
             return result;
         }
         let mut result = status(
-            (Stage::Ended, "Merge: paused"),
+            Presentation::Paused,
             "The merge request is paused. Open the pull request, then request the merge again.".into(),
         );
         result.details.push(sanitize_cause(rest));
@@ -1954,42 +1992,38 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         let lower = rest.to_ascii_lowercase();
         if lower.contains("left the queue on failed checks") {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "The pull request left the merge queue after checks failed and no automatic fix started.\nCheck the failing checks, then request the merge again."
                     .into(),
             );
         }
         if lower.contains("could not be confirmed unchanged") {
             return status(
-                (Stage::Ended, "Merge: review needed"),
+                Presentation::ReviewNeeded,
                 "The previous merge ended and the pull request could not be confirmed unchanged.\nReview the pull request, then request the merge again."
                     .into(),
             );
         }
         if lower.contains("automatic pr maintenance is off") {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "Automatic pull request maintenance is off, so the failed merge will not be retried.\nCheck the failing checks, then request the merge again."
                     .into(),
             );
         }
         if lower.contains("ci-fix budget is spent") {
-            return status_for(
-                (Stage::Ended, "Merge: paused"),
-                QUEUE_CI_REPAIRS_SPENT.into(),
-                ON_PULL_REQUEST,
-            );
+            return status_for(Presentation::Paused, QUEUE_CI_REPAIRS_SPENT.into(), ON_PULL_REQUEST);
         }
         if lower.contains("already had a ci fix") {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "This pull request already had an automatic CI fix after a merge-queue failure.\nCheck the pull request, then request the merge again."
                     .into(),
             );
         }
         if lower.contains("automatic ci fixes are suppressed") {
             return status(
-                (Stage::Ended, "Merge: paused"),
+                Presentation::Paused,
                 "Automatic CI fixes are paused for this pull request.\nCheck the failing checks, then request the merge again when ready."
                     .into(),
             );
@@ -2007,25 +2041,23 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
     }
     if let Some(rest) = labelled(text, "Review before merging") {
         if rest.trim_start().starts_with("Can't verify rebase equivalence.") {
-            let mut status = status_for(
-                (Stage::Ended, "Merge: can't verify rebase equivalence"),
+            return status_for(
+                Presentation::CannotVerifyRebaseEquivalence,
                 "Boss could not verify that the rebase preserves the approved change. The merge request is held. Inspect the approved and current pull request changes, then confirm or decline the merge decision in Boss.".into(),
                 ON_PULL_REQUEST,
             );
-            status.next_step = Some("Review the changes, then answer the merge decision in Boss.".into());
-            return status;
         }
         let lower = rest.to_ascii_lowercase();
         if lower.contains("significance review of the review fix did not finish") {
             return status(
-                (Stage::Ended, "Merge: review needed"),
+                Presentation::ReviewNeeded,
                 "Automatic significance review of the review fix did not finish, so the updated pull request has not been verified as minor.\nCompare the updated commits with the approved changes, then request the merge again."
                     .into(),
             );
         }
         if lower.contains("significance review of the review fix failed three times") {
             return status(
-                (Stage::Ended, "Merge: review needed"),
+                Presentation::ReviewNeeded,
                 "Automatic significance review of the review fix failed after three attempts, so the updated pull request has not been verified as minor.\nCompare the updated commits with the approved changes, then request the merge again."
                     .into(),
             );
@@ -2290,3 +2322,11 @@ mod tests;
 #[cfg(test)]
 #[path = "merge_popover_invariant_tests.rs"]
 mod invariant_tests;
+
+#[cfg(test)]
+#[path = "merge_popover_state_tests.rs"]
+mod state_tests;
+
+#[cfg(test)]
+#[path = "merge_popover_reviewer_wait_tests.rs"]
+mod reviewer_wait_tests;

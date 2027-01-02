@@ -633,15 +633,12 @@ struct WorkCardStatusDetail: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let review = status.repairReview {
-                MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions, detailsExpanded: showingDetails)
+                MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions, detailsExpanded: showingDetails, extraDetails: status.findingDetails)
             }
-            if !status.findingDetails.isEmpty || status.findingSummary?.isEmpty == false {
+            if status.repairReview == nil && !status.findingDetails.isEmpty {
                 DisclosureGroup("Details", isExpanded: $showingDetails) {
                     DisclosureContentScrollView(maxHeight: 320) {
                         VStack(alignment: .leading, spacing: 8) {
-                            if let summary = status.findingSummary, !summary.isEmpty {
-                                MergeGateFindingText(summary, textStyle: .callout)
-                            }
                             ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
                                 MergeGateFindingText(line, textStyle: .caption)
                                     .fixedSize(horizontal: false, vertical: true)

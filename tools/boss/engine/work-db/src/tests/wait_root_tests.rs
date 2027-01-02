@@ -1188,7 +1188,16 @@ fn waiting_on_ci_running_and_merge_queue_say_nothing_needed_from_you() {
             .expect("merge popover");
         assert_eq!(merge_popover.detail, "Waiting for mono#5437 to merge\nVia: Follow-up");
         assert_eq!(merge_popover.summary, "Merge: waiting on another change");
-        assert_eq!(merge_popover.next_step.as_deref(), Some("Nothing is needed from you."));
+        assert_eq!(merge_popover.next_actor, rev_status.next_actor);
+        assert_eq!(merge_popover.action, None);
+        assert_eq!(
+            merge_popover.next_step.as_deref(),
+            Some(if rev_status.next_actor.as_deref() == Some("boss") {
+                "Waiting on Boss. Nothing is needed from you."
+            } else {
+                "Waiting on the other change. Nothing is needed from you."
+            })
+        );
         assert_eq!(merge_popover.blockers, rev_status.blockers);
     }
 }

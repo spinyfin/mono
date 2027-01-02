@@ -164,7 +164,7 @@ const UNREQUESTED: &[&str] = &[
     "Merge: waiting to resolve conflicts",
 ];
 
-fn card() -> Task {
+pub(super) fn card() -> Task {
     Task::builder()
         .id("card")
         .product_id("product")
@@ -178,7 +178,12 @@ fn card() -> Task {
         .build()
 }
 
-fn ended_intent(status: &str, reason: Option<&str>, detail: Option<&str>, decided: Option<&str>) -> MergeIntent {
+pub(super) fn ended_intent(
+    status: &str,
+    reason: Option<&str>,
+    detail: Option<&str>,
+    decided: Option<&str>,
+) -> MergeIntent {
     MergeIntent::builder()
         .id("request")
         .work_item_id("card")
@@ -228,7 +233,7 @@ fn describe(task: &Task, hold: Option<&TaskRuntime>) -> String {
 }
 
 /// The invariant. `task` is the card as the popover saw it.
-fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &MergePopoverStatus) {
+pub(super) fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &MergePopoverStatus) {
     let context = || format!("{status:#?}\n{}", describe(task, hold));
     let summary = status.summary.as_str();
     assert!(
@@ -716,7 +721,6 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
     let details = stopped_request_details();
     let reasons = reasons();
     let mut sampler = Sampler(0x9E37_79B9_7F4A_7C15);
-    let mut summaries = BTreeSet::new();
     let mut actors = BTreeSet::new();
     let mut actions = BTreeSet::new();
     let mut gates = BTreeSet::new();
@@ -724,7 +728,6 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
         let (mut task, signals, hold) = sampled_card(&mut sampler, &details, &reasons);
         let popover = through_the_gate(&mut task, &signals, hold.as_ref());
         assert_someone_acts_next(&task, hold.as_ref(), &popover);
-        summaries.insert(popover.summary.clone());
         actors.insert(popover.next_actor.clone());
         actions.extend(popover.action.clone());
         gates.extend(task.merge_blocking_state.as_ref().map(|gate| gate.kind.clone()));
@@ -759,40 +762,6 @@ fn no_card_state_leaves_a_blocked_merge_with_nobody_to_act() {
         "merge_paused",
     ] {
         assert!(gates.contains(kind), "the sample never reached the {kind} gate");
-    }
-    for summary in [
-        "Merge: review needed",
-        "Merge: request ended",
-        "Merge: paused",
-        "Merge: needs attention",
-        "Merge: checks failed",
-        "Merge: changes requested",
-        "Merge: approval required",
-        "Merge: conflict needs attention",
-        "Merge: conflict fix failed",
-        "Merge: AI review needs attention",
-        "Merge: AI review has not started",
-        "Merge: waiting for AI review",
-        "Merge: waiting for Boss",
-        "Merge: in queue",
-        "Merge: removed from queue",
-        "Merge: review findings need attention",
-        "Merge: changes need attention",
-        "Merge: could not pause merging",
-        "Merge: could not resume merging",
-        "Merge: conflict cleared",
-        "Merge: resolving conflicts",
-        "Merge: waiting to resolve conflicts",
-        "Merge: retrying checks",
-        "Merge: repairing checks",
-        "Merge: updating the pull request",
-        "Merge: waiting for checks",
-        "Merge: requested",
-    ] {
-        assert!(
-            summaries.contains(summary),
-            "the sample never reached {summary:?}: {summaries:?}"
-        );
     }
 }
 
@@ -1159,13 +1128,18 @@ fn typed_ended_request_reasons_keep_recorded_prose_in_details() {
 }
 
 #[test]
-fn background_reviewer_states_name_the_actor_without_an_owner_action() {
+fn only_held_background_review_owns_the_merge_next_step() {
     use boss_protocol::GatekeeperEventState;
     for state in GatekeeperEventState::ALL {
         let mut task = card();
         task.background_review_state = Some(*state);
         let popover = resolve(&task, None);
         assert_someone_acts_next(&task, None, &popover);
+        assert!(!popover.detail.contains("background reviewer"));
+        assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER.into());
+        let popover = resolve(&task, None);
         match state {
             GatekeeperEventState::Queued | GatekeeperEventState::Evaluating => {
                 assert!(popover.detail.contains("background reviewer is evaluating"));
@@ -1173,7 +1147,9 @@ fn background_reviewer_states_name_the_actor_without_an_owner_action() {
                 assert!(popover.action.is_none());
             }
             GatekeeperEventState::Resolved | GatekeeperEventState::Passthrough => {
-                assert!(!popover.detail.contains("background reviewer"));
+                // A held question remains authoritative until the block clears.
+                assert!(popover.detail.contains("background reviewer"));
+                assert!(popover.action.is_none());
             }
         }
     }
@@ -1184,6 +1160,88 @@ fn background_reviewer_states_name_the_actor_without_an_owner_action() {
     assert_someone_acts_next(&task, None, &popover);
     assert!(popover.detail.contains("background reviewer is evaluating"));
     assert!(popover.action.is_none());
+}
+
+#[test]
+fn queued_followup_triage_preserves_underlying_merge_status_and_action() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT, trigger_kind TEXT);
+         INSERT INTO gatekeeper_events VALUES ('card', 'queued', 'followup_proposals');",
+    )
+    .unwrap();
+    let mut mergeable = card();
+    mergeable.pr_mergeable_state = Some("mergeable".into());
+    let expected = resolve(&mergeable, None);
+    assert_eq!(expected.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
+    let mut tasks = vec![mergeable.clone()];
+    attach_background_review(&conn, &mut tasks, &mut []);
+    assert_eq!(
+        tasks[0].background_review_state,
+        Some(boss_protocol::GatekeeperEventState::Queued)
+    );
+    assert_eq!(resolve(&tasks[0], None), expected);
+    assert_someone_acts_next(&tasks[0], None, &expected);
+    capture_reviewer_projection("mergeable", &tasks[0]);
+
+    let mut conflict = mergeable.clone();
+    conflict.pr_mergeable_state = Some("conflicting".into());
+    let mut failed = mergeable.clone();
+    failed.ci_required_state = Some("fail".into());
+    let mut queued = mergeable.clone();
+    queued.merge_queue_state = Some("queued".into());
+    let mut ended = mergeable;
+    ended.merge_intent = Some(ended_intent(
+        MERGE_INTENT_LAPSED,
+        Some(MERGE_INTENT_REASON_ATTEMPT_ENDED),
+        None,
+        None,
+    ));
+    for (name, task) in [
+        ("conflict", conflict),
+        ("failed-checks", failed),
+        ("queued", queued),
+        ("ended", ended),
+    ] {
+        let expected = resolve(&task, None);
+        let mut tasks = vec![task];
+        attach_background_review(&conn, &mut tasks, &mut []);
+        assert_eq!(resolve(&tasks[0], None), expected);
+        capture_reviewer_projection(name, &tasks[0]);
+    }
+}
+
+fn capture_reviewer_projection(name: &str, task: &Task) {
+    if let Ok(output) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+        for (prefix, scoped) in [("before", false), ("after", true)] {
+            let mut task = task.clone();
+            task.merge_popover_status = Some(resolve_with_reviewer_scope(
+                &task, None, None, false, None, scoped, None,
+            ));
+            std::fs::write(
+                std::path::Path::new(&output).join(format!("reviewer-{prefix}-{name}.json")),
+                serde_json::to_vec_pretty(
+                    &serde_json::json!({ "caption": format!("Follow-up triage: {name}"), "task": task }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn reviewer_scope_kill_switch_restores_the_legacy_override() {
+    let mut task = card();
+    task.background_review_state = Some(boss_protocol::GatekeeperEventState::Queued);
+    let legacy = resolve_with_reviewer_scope(&task, None, None, false, None, false, None);
+    assert!(legacy.detail.contains("background reviewer"));
+    assert_eq!(legacy.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+    assert!(legacy.action.is_none());
+    assert_eq!(
+        resolve(&task, None).action.as_deref(),
+        Some(MERGE_POPOVER_ACTION_REQUEST_MERGE)
+    );
 }
 
 #[test]
@@ -1214,13 +1272,16 @@ fn active_background_review_never_masks_a_failed_disarm_or_a_merged_pull_request
 #[test]
 fn background_review_projection_drops_resolved_events() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT);")
+    conn.execute_batch("CREATE TABLE gatekeeper_events(work_item_id TEXT, state TEXT, trigger_kind TEXT);")
         .unwrap();
     let mut tasks = vec![card()];
     for state in boss_protocol::GatekeeperEventState::ALL {
         conn.execute("DELETE FROM gatekeeper_events", []).unwrap();
-        conn.execute("INSERT INTO gatekeeper_events VALUES ('card', ?1)", [state.as_str()])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events VALUES ('card', ?1, 'followup_proposals')",
+            [state.as_str()],
+        )
+        .unwrap();
         attach_background_review(&conn, &mut tasks, &mut []);
         assert_eq!(tasks[0].background_review_state, state.is_active().then_some(*state));
         assert_someone_acts_next(&tasks[0], None, &resolve(&tasks[0], None));

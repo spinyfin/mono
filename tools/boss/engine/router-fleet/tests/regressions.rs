@@ -334,7 +334,8 @@ fn cli_retry_deadline_uses_the_snapshot_clock() {
 #[test]
 fn included_budget_tracks_cost_window_and_kiro_amounts_separately_from_dispatch_role() {
     let db = open_db();
-    let now = now();
+    // Keep the sample in the period before the fixed January reset.
+    let now = 1_796_083_200;
     insert(
         &db,
         reading(

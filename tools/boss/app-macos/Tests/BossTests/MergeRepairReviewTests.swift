@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class MergeRepairReviewTests: XCTestCase {
+    func testRepairAndAdditionalEvidenceShareOneDetailsDisclosure() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            for count in [0, 1, 3] {
+                var status = BossMergeRepairCapture.status(count: count)
+                status.findingDetails = ["Additional ended-request evidence"]
+                let host = NSHostingView(rootView: WorkCardStatusPopoverContent(status: status, detailsExpanded: true))
+                host.frame = NSRect(x: 0, y: 0, width: 440, height: 800)
+                host.layoutSubtreeIfNeeded()
+                var disclosures: [NSObject] = []
+                AccessibilityTestHelpers.walk(host) { node in
+                    if AccessibilityTestHelpers.role(of: node) == "AXDisclosureTriangle",
+                       AccessibilityTestHelpers.label(of: node) == "Details" { disclosures.append(node) }
+                }
+                XCTAssertEqual(disclosures.count, 1)
+                let text = accessibilityText(in: host)
+                XCTAssertTrue(text.contains("Additional ended-request evidence"), text)
+                XCTAssertTrue(text.contains(try XCTUnwrap(status.repairReview).primaryConcern
+                    ?? status.repairReview!.summary), text)
+            }
+        }
+    }
+
     func testDetailWindowIsIndependentOfTransientBoardPopover() throws {
         let popover = NSPopover()
         popover.behavior = .transient

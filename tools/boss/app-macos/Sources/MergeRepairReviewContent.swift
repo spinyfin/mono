@@ -53,16 +53,18 @@ struct WorkMergeRepairReview: Hashable {
 struct MergeRepairReviewContent: View {
     let review: WorkMergeRepairReview
     let explanation: String
+    var extraDetails: [String] = []
     var prURL: URL? = nil
     var actions: MergeRepairReviewActions? = nil
     @State private var showingDetails: Bool
 
     init(review: WorkMergeRepairReview, explanation: String, prURL: URL? = nil,
-         actions: MergeRepairReviewActions? = nil, detailsExpanded: Bool = false) {
+         actions: MergeRepairReviewActions? = nil, detailsExpanded: Bool = false, extraDetails: [String] = []) {
         self.review = review
         self.explanation = explanation
         self.prURL = prURL
         self.actions = actions
+        self.extraDetails = extraDetails
         _showingDetails = State(initialValue: detailsExpanded)
     }
 
@@ -91,6 +93,10 @@ struct MergeRepairReviewContent: View {
                         }
                         if !review.additionalDetail.isEmpty {
                             Text(review.additionalDetail).font(.caption).textSelection(.enabled)
+                        }
+                        ForEach(Array(extraDetails.enumerated()), id: \.offset) { _, line in
+                            MergeGateFindingText(line, textStyle: .caption)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         HStack(spacing: 12) {
                             Button("View full details") { MergeRepairReviewWindow.show(review: review, prURL: prURL, actions: actions) }

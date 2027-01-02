@@ -157,29 +157,16 @@ final class WorkCardStatusInvariantTests: XCTestCase {
                     XCTAssertFalse(primary.contains(unshown), "\(kind): \(primary)")
                 }
                 if row.ownerActs {
-                    switch kind {
-                    case .ci: XCTAssertTrue(status.grantCiFixWorkItemID != nil || status.link != nil)
-                    case .aiReview: XCTAssertTrue(status.startAIReviewTarget != nil || status.mergeAction != nil || status.link != nil)
-                    case .merge:
-                        let action = try XCTUnwrap(status.mergeAction)
-                        let model = ChatViewModel(socketPath: "/tmp/boss-popover-actions-\(UUID().uuidString).sock")
-                        let renderedRow = WorkBoardCardStatusRow.forNavigator(statuses: [status], task: row.task, model: model)
-                        if action == .openPullRequest {
-                            XCTAssertNotNil(status.link)
-                        } else {
-                            XCTAssertNotNil(WorkCardMergeNextStep.offeredButton(status: status, handlers: renderedRow.mergeActions))
-                        }
-                    case .worker: XCTAssertNotNil(status.workerRunID)
-                    case .revision: XCTAssertTrue(row.task.hasInProgressRevision)
-                    }
+                    try StatusPopoverTestSupport.assertOwnerAction(status: status, task: row.task)
                 }
             }
         }
     }
 
-    func testBackgroundReviewerOwnsQueuedEvaluatingAndHeldQuestions() throws {
+    func testBackgroundReviewerOnlyOwnsTheHeldWorkerQuestion() throws {
         for state in ["queued", "evaluating", "awaiting_gatekeeper"] {
             var task = card()
+            let baseline = WorkCardStatus.build(task: task, context: .init(column: .review))
             if state == "awaiting_gatekeeper" {
                 task.status = "blocked"
                 task.blockedReason = state
@@ -187,11 +174,16 @@ final class WorkCardStatusInvariantTests: XCTestCase {
                 task.backgroundReviewState = state
             }
             for status in WorkCardStatus.build(task: task, context: .init(column: .review)) {
-                XCTAssertTrue(status.nextStep?.contains("background reviewer is evaluating") == true)
-                XCTAssertFalse(status.waitsOnPerson)
-                XCTAssertNil(status.mergeAction)
-                XCTAssertNil(status.startAIReviewTarget)
-                XCTAssertFalse(status.requestMerge)
+                if state == "awaiting_gatekeeper" && status.id == .worker {
+                    XCTAssertEqual(status.presentationState(task: task, context: .init(column: .review)), .workerQuestionHeld)
+                    XCTAssertTrue(status.nextStep?.contains("evaluating why this work stopped") == true)
+                    XCTAssertFalse(status.waitsOnPerson)
+                } else {
+                    let before = try XCTUnwrap(baseline.first { $0.id == status.id })
+                    XCTAssertEqual(status.nextStep, before.nextStep)
+                    XCTAssertEqual(status.mergeAction, before.mergeAction)
+                    XCTAssertEqual(status.startAIReviewTarget, before.startAIReviewTarget)
+                }
             }
         }
     }
@@ -284,4 +276,274 @@ final class WorkCardStatusInvariantTests: XCTestCase {
         XCTAssertFalse(openedDetails)
     }
 
+}
+
+@MainActor
+enum StatusPopoverTestSupport {
+    static func content(status: WorkCardStatus, task: WorkTask) -> WorkCardStatusPopoverContent {
+        let model = ChatViewModel(socketPath: "/tmp/boss-status-actions-\(UUID().uuidString).sock")
+        let row = WorkBoardCardStatusRow.forNavigator(statuses: [status], task: task, model: model)
+        return WorkCardStatusPopoverContent(
+            status: status, onRequestMerge: row.onRequestMerge, onFocusAgent: row.onFocusAgent,
+            onRevealFindings: row.onRevealFindings, onRevealRevision: row.onRevealRevision,
+            onGrantCiFixAttempt: row.onGrantCiFixAttempt, onStartAIReview: row.onStartAIReview,
+            mergeActions: row.mergeActions
+        )
+    }
+
+    static func assertAction(_ title: String, status: WorkCardStatus, task: WorkTask,
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let host = NSHostingView(rootView: content(status: status, task: task))
+            host.frame = NSRect(x: 0, y: 0, width: 440, height: 800)
+            host.layoutSubtreeIfNeeded()
+            let control = try XCTUnwrap(AccessibilityTestHelpers.findFirst(in: host) {
+                ["AXButton", "AXLink"].contains(AccessibilityTestHelpers.role(of: $0) ?? "")
+                    && AccessibilityTestHelpers.label(of: $0) == title
+            }, "Missing rendered action \(title): \(status)", file: file, line: line)
+            XCTAssertTrue(AccessibilityTestHelpers.isEnabled(control), title, file: file, line: line)
+        }
+    }
+
+    static func assertOwnerAction(status: WorkCardStatus, task: WorkTask,
+                                  file: StaticString = #filePath, line: UInt = #line) throws {
+        let title: String
+        if let action = status.mergeAction {
+            title = action.buttonTitle(retryConflictFix: status.retryConflictFix) ?? "Open pull request"
+        } else {
+            switch status.id {
+            case .ci: title = status.grantCiFixWorkItemID != nil ? "Try again" : "Open checks and builds"
+            case .aiReview:
+                title = status.startAIReviewTarget != nil ? "Start review"
+                    : task.aiReviewState == "reviewed_with_findings" ? "Read findings" : "Open pull request"
+            case .revision: title = "Show revisions"
+            case .worker: title = "View agent"
+            case .merge: return XCTFail("Owner action missing", file: file, line: line)
+            }
+        }
+        try assertAction(title, status: status, task: task, file: file, line: line)
+    }
+}
+
+@MainActor
+final class WorkCardStatusStateTests: XCTestCase {
+    private struct Fixture {
+        var task = WorkTask(id: "status", productID: "fixture", projectID: nil, kind: "chore",
+            name: "Change", description: "", status: "in_review", priority: "medium", ordinal: nil,
+            prURL: "https://github.com/example/repo/pull/42", deletedAt: nil, createdAt: "", updatedAt: "")
+        var context = WorkCardSnapshotContext(column: .review)
+        var kind = WorkCardStatus.Kind.ci
+        var actor = "Boss"
+        var button: String?
+    }
+
+    private func fixture(_ state: WorkCardStatus.NextStepState) -> Fixture {
+        var row = Fixture()
+        switch state {
+        case .merge:
+            row.kind = .merge
+            row.actor = "Waiting on you"
+            row.button = "Request merge"
+            row.task.mergePopoverStatus = WorkMergePopoverStatus(summary: "Merge: no conflicts",
+                detail: "Request the merge when ready.", tone: "good", nextActor: "human",
+                nextStep: "Waiting on you. Request merge when ready.", action: "request_merge")
+        case .ciRetry, .ciRetryStarting:
+            row.task.ciRequiredState = "fail"
+            row.task.blockedReason = "ci_failure_exhausted"
+            if state == .ciRetryStarting {
+                row.context.ciFailureBadge = CiFailureBadge(state: .exhausted, attemptsUsed: 1, budget: 1, grantRequestID: "grant")
+            } else {
+                row.actor = "Waiting on you"
+                row.button = "Try again"
+            }
+        case .ciRepairHuman, .ciRepairExternal:
+            row.task.ciRequiredState = "fail"
+            row.task.hasInProgressCiFixRevision = true
+            row.task.hasInProgressRevision = true
+            row.task.inProgressRevisionStatus = StatusReasonSummary(tone: "attention", summary: "Revision waiting",
+                nextActor: state == .ciRepairHuman ? "human" : "external")
+            row.actor = state == .ciRepairHuman ? "Waiting on you" : "external dependency"
+            row.button = state == .ciRepairHuman ? "Show revisions" : nil
+        case .ciRunning: row.task.ciRequiredState = "in_progress"
+        case .ciFailure:
+            row.task.ciRequiredState = "fail"
+            row.context.ciRepairStatus = "failed"
+            row.actor = "Waiting on you"
+            row.button = "Open checks and builds"
+        case .ciPassed:
+            row.task.ciRequiredState = "success"
+            row.actor = "No CI action"
+        case .ciNone: row.actor = "No CI run"
+        case .reviewStart, .reviewStarting:
+            row.kind = .aiReview
+            row.task.aiReviewState = "review_not_required"
+            row.context.aiReviewStartInFlight = state == .reviewStarting
+            if state == .reviewStart { row.actor = "Waiting on you"; row.button = "Start review" }
+        case .reviewDispatchPaused, .reviewProvider, .reviewPending:
+            row.kind = .aiReview
+            row.task.aiReviewState = "not_reviewed"
+            let reason = state == .reviewDispatchPaused ? "dispatch_paused" : "provider_rate_limit"
+            row.context.runtime = WorkTaskRuntime(workItemID: row.task.id, executionStatus: "queued",
+                runStatus: nil, executionID: nil, dispatchRetryAt: nil, dispatchWaitReason: reason,
+                dispatchWaitSince: nil, dispatchWaitLabel: "Review is waiting",
+                nextActor: state == .reviewProvider ? "external" : nil)
+            if state == .reviewDispatchPaused { row.actor = "Waiting on you"; row.button = "Resume dispatch" }
+            if state == .reviewProvider { row.actor = "review provider" }
+        case .reviewRevisionHuman, .reviewRevisionExternal:
+            row.kind = .aiReview
+            row.task.hasInProgressRevision = true
+            row.task.inProgressRevisionStatus = StatusReasonSummary(tone: "attention", summary: "Revision waiting",
+                nextActor: state == .reviewRevisionHuman ? "human" : "external")
+            row.actor = state == .reviewRevisionHuman ? "Waiting on you" : "external dependency"
+            row.button = state == .reviewRevisionHuman ? "Show revisions" : nil
+        case .reviewRunning:
+            row.kind = .aiReview
+            row.task.aiReviewState = "reviewing"
+        case .reviewFindings:
+            row.kind = .aiReview
+            row.task.aiReviewState = "reviewed_with_findings"
+            row.actor = "Waiting on you"
+            row.button = "Read findings"
+        case .reviewFailure:
+            row.kind = .aiReview
+            row.task.reviewBlockedCategory = "review_gave_up"
+            row.actor = "Waiting on you"
+            row.button = "Open pull request"
+        case .reviewClean:
+            row.kind = .aiReview
+            row.task.aiReviewState = "reviewed_all_clear"
+            row.actor = "No review action"
+        case .reviewNone:
+            row.kind = .aiReview
+            row.actor = "No AI review"
+        case .workerHuman, .workerRunning:
+            row.kind = .worker
+            row.context.liveState = WorkerLiveState(name: "Spock", slotId: 1, runId: "worker", model: "gpt-6",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil,
+                activity: state == .workerHuman ? .waitingForInput : .working,
+                liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true)
+            row.actor = state == .workerHuman ? "Waiting on you" : "worker"
+            row.button = state == .workerHuman ? "View agent" : nil
+        case .workerNone:
+            row.kind = .worker
+            row.actor = "No worker"
+        case .workerQuestionHeld:
+            row.kind = .worker
+            row.task.status = "blocked"
+            row.task.blockedReason = "awaiting_gatekeeper"
+            row.actor = "background reviewer"
+        case .revisionHuman, .revisionExternal, .revisionRunning:
+            row.kind = .revision
+            row.task.hasInProgressRevision = true
+            let actor = state == .revisionHuman ? "human" : state == .revisionExternal ? "external" : "boss"
+            row.task.inProgressRevisionStatus = StatusReasonSummary(tone: "attention", summary: "Revision waiting", nextActor: actor)
+            row.actor = state == .revisionHuman ? "Waiting on you" : state == .revisionExternal ? "external dependency" : "Boss"
+            row.button = state == .revisionHuman ? "Show revisions" : nil
+        case .revisionNone:
+            row.kind = .revision
+            row.actor = "No revision"
+        }
+        return row
+    }
+
+    func testEveryPresentationHasAnActorAndItsRenderedAction() throws {
+        for state in WorkCardStatus.NextStepState.allCases {
+            let row = fixture(state)
+            let status = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == row.kind })
+            XCTAssertEqual(status.presentationState(task: row.task, context: row.context), state)
+            XCTAssertTrue(status.nextStep?.contains(row.actor) == true, "\(state): \(status)")
+            XCTAssertEqual(status.waitsOnPerson, row.button != nil, "\(state)")
+            if let button = row.button {
+                XCTAssertTrue(status.nextStep?.lowercased().contains(button.lowercased().replacingOccurrences(of: "the ", with: "")) == true
+                    || (button == "Open pull request" && status.nextStep?.contains("Open the pull request") == true), "\(state): \(status)")
+                try StatusPopoverTestSupport.assertAction(button, status: status, task: row.task)
+            }
+        }
+    }
+
+    func testEveryReviewPhaseHasABehaviorRow() throws {
+        for phase in WorkCardStatus.ReviewPhase.allCases {
+            let expected: WorkCardStatus.NextStepState
+            switch phase {
+            case .clean, .cleanPending: expected = .reviewClean
+            case .findings: expected = .reviewFindings
+            case .running, .queued: expected = .reviewRunning
+            case .notRequired: expected = .reviewStart
+            case .stale, .notReviewed, .unknown: expected = .reviewNone
+            }
+            var row = fixture(expected)
+            row.task.aiReviewState = phase.rawValue
+            let status = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == .aiReview })
+            XCTAssertEqual(status.presentationState(task: row.task, context: row.context), expected, "\(phase)")
+            if let button = row.button { try StatusPopoverTestSupport.assertAction(button, status: status, task: row.task) }
+        }
+    }
+
+    func testEveryCIPhaseAndRepairStateHasABehaviorRow() throws {
+        for phase in WorkCardStatus.CIPhase.allCases {
+            let expected: WorkCardStatus.NextStepState
+            switch phase {
+            case .passed: expected = .ciPassed
+            case .failed, .running: expected = .ciRunning
+            case .unknown: expected = .ciNone
+            }
+            var row = fixture(expected)
+            row.task.ciRequiredState = phase.rawValue
+            let status = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == .ci })
+            XCTAssertEqual(status.presentationState(task: row.task, context: row.context), expected, "\(phase)")
+        }
+        for repair in WorkCardStatus.CIRepairState.allCases {
+            let expected: WorkCardStatus.NextStepState
+            switch repair {
+            case .exhausted: expected = .ciRetry
+            case .stopped: expected = .ciFailure
+            case .repairing, .undiagnosed: expected = .ciRunning
+            }
+            var row = fixture(expected)
+            row.task.ciRequiredState = "fail"
+            if repair == .repairing { row.task.blockedReason = "ci_failure" }
+            let status = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == .ci })
+            XCTAssertEqual(status.presentationState(task: row.task, context: row.context), expected, "\(repair)")
+            if let button = row.button { try StatusPopoverTestSupport.assertAction(button, status: status, task: row.task) }
+        }
+    }
+
+    func testEveryWorkerActivityHasABehaviorRow() throws {
+        for activity in WorkerActivity.allCases {
+            let expected: WorkCardStatus.NextStepState
+            switch activity {
+            case .waitingForInput, .waitOverdue, .errored: expected = .workerHuman
+            case .terminated: expected = .workerNone
+            case .spawning, .working, .waitingOnWork, .idle: expected = .workerRunning
+            }
+            var row = fixture(.workerRunning)
+            row.context.liveState = WorkerLiveState(name: "Spock", slotId: 1, runId: "worker", model: "gpt-6",
+                shellPid: 0, lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: activity,
+                liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true)
+            let status = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == .worker })
+            XCTAssertEqual(status.presentationState(task: row.task, context: row.context), expected, "\(activity)")
+            if expected == .workerHuman { try StatusPopoverTestSupport.assertAction("View agent", status: status, task: row.task) }
+        }
+    }
+
+    func testActiveReviewerPreservesUnrelatedOwnerActions() throws {
+        for state in [WorkCardStatus.NextStepState.workerHuman, .ciFailure, .ciRetry, .revisionHuman,
+                      .reviewStart, .reviewDispatchPaused, .reviewRevisionHuman] {
+            for event in ["queued", "evaluating", "awaiting_gatekeeper"] {
+                var row = fixture(state)
+                let before = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == row.kind })
+                if event == "awaiting_gatekeeper" {
+                    row.task.status = "blocked"
+                    row.task.blockedReason = event
+                    if state == .ciRetry { row.task.reviewBlockedCategory = "ci_fix_exhausted" }
+                } else { row.task.backgroundReviewState = event }
+                let after = try XCTUnwrap(WorkCardStatus.build(task: row.task, context: row.context).first { $0.id == row.kind })
+                XCTAssertEqual(after.nextStep, before.nextStep, "\(state), \(event)")
+                XCTAssertEqual(after.mergeAction, before.mergeAction)
+                XCTAssertEqual(after.startAIReviewTarget, before.startAIReviewTarget)
+                XCTAssertTrue(after.waitsOnPerson)
+                try StatusPopoverTestSupport.assertAction(try XCTUnwrap(row.button), status: after, task: row.task)
+            }
+        }
+    }
 }

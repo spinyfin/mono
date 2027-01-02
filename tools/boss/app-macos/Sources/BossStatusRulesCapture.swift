@@ -7,8 +7,20 @@ import SwiftUI
 enum BossStatusRulesCapture {
     private static var window: NSWindow?
 
+    static let scene = ComponentCaptureScene(
+        name: "worker-status-rules",
+        summary: "Worker status popovers and their labels",
+        defaultSize: CGSize(width: 1100, height: 650),
+        states: ["worker"],
+        makeView: { _ in AnyView(makeView(statusKind: .worker)) }
+    )
+
     static func start(path: String, kind: String) {
         guard let statusKind = WorkCardStatus.Kind(rawValue: kind) else { exit(1) }
+        render(makeView(statusKind: statusKind), path: path)
+    }
+
+    private static func makeView(statusKind: WorkCardStatus.Kind) -> some View {
         let rows: [(String, [String: Any])]
         switch statusKind {
         case .ci:
@@ -33,9 +45,7 @@ enum BossStatusRulesCapture {
                 ]])
             }
         case .worker:
-            rows = [("None", [:]), ("Question held", ["status": "blocked", "blocked_reason": "awaiting_gatekeeper"]),
-                    ("Reviewer queued", ["background_review_state": "queued"]),
-                    ("Reviewer evaluating", ["background_review_state": "evaluating"])]
+            rows = [("None", [:]), ("Work held", ["status": "blocked", "blocked_reason": "awaiting_gatekeeper"])]
         case .merge:
             rows = [("Review details", ["merge_popover_status": [
                 "summary": "Merge: review needed", "tone": "attention", "next_actor": "human",
@@ -55,8 +65,8 @@ enum BossStatusRulesCapture {
                   let status = WorkCardStatus.build(task: task, context: .init(column: .review)).first(where: { $0.id == statusKind }) else { exit(1) }
             return (row.0, status)
         }
-        let view = VStack(alignment: .leading, spacing: 14) {
-            Text("\(kind) status popovers").font(.title2.bold())
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("\(statusKind.rawValue) status popovers").font(.title2.bold())
             VStack(alignment: .leading, spacing: 22) {
                 ForEach(0..<((statuses.count + 2) / 3), id: \.self) { group in
                     HStack(alignment: .top, spacing: 22) {
@@ -80,6 +90,9 @@ enum BossStatusRulesCapture {
             }
         }.padding(24)
             .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private static func render(_ view: some View, path: String) {
         let host = NSHostingView(rootView: view)
         let size = host.fittingSize
         let capture = NSWindow(contentRect: NSRect(origin: .zero, size: size),
