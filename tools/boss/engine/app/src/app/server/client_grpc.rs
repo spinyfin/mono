@@ -647,7 +647,7 @@ async fn subscribe_product(
     });
 }
 
-pub(super) async fn start(
+pub(in crate::app) async fn start(
     state: Arc<ServerState>,
     socket: &std::path::Path,
     isolation: &IsolationPaths,

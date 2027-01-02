@@ -38,6 +38,7 @@ use tonic::{Code, Request, Status};
 mod app_update;
 mod hosts;
 mod metrics;
+mod request_admission;
 mod retention;
 
 type AdmitDenialCheck = Box<dyn Fn(&FrontendRequest) -> Option<String> + Send + Sync>;
@@ -87,6 +88,33 @@ struct TestRuntime {
 
 #[async_trait::async_trait]
 impl OperatorRuntime for TestRuntime {
+    async fn dispatch_local_request(
+        &self,
+        peer_pid: Option<i32>,
+        request: FrontendRequest,
+    ) -> Result<boss_protocol::FrontendEvent, Box<Status>> {
+        self.admit_local_request(peer_pid, &request)?;
+        Ok(match request {
+            FrontendRequest::GetDispatchConcurrency => boss_protocol::FrontendEvent::DispatchConcurrencyResult {
+                limit: 4,
+                max: 32,
+                clamped_from: None,
+            },
+            FrontendRequest::RetryCiJob { reason, .. } => boss_protocol::FrontendEvent::CiJobRetried {
+                receipt: boss_protocol::CiJobRetryReceipt::builder()
+                    .classification_verdict("infra")
+                    .evidence("disk full")
+                    .job_id("job-1")
+                    .job_name("checks")
+                    .pr_url("https://github.com/spinyfin/mono/pull/1")
+                    .provider_output("retried")
+                    .reason(reason)
+                    .build(),
+            },
+            _ => return Err(Box::new(Status::unimplemented("unexpected request"))),
+        })
+    }
+
     fn host_db(&self) -> WorkDb {
         self.db.clone()
     }
@@ -181,7 +209,10 @@ struct TestHooks {
     app_update: Arc<std::sync::Mutex<AppUpdateScript>>,
 }
 
+#[derive(bon::Builder)]
 struct TestClients {
+    ci_remote: boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient<Channel>,
+    ci: boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient<Channel>,
     local: WorkCatalogServiceClient<Channel>,
     remote: WorkCatalogServiceClient<Channel>,
     hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient<Channel>,
@@ -278,6 +309,13 @@ impl Fixture {
                 retention_report,
             },
             TestClients {
+                ci_remote:
+                    boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient::new(
+                        remote.clone(),
+                    ),
+                ci: boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient::new(
+                    local.clone(),
+                ),
                 hosts: boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient::new(
                     local.clone(),
                 ),

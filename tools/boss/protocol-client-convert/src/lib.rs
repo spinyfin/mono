@@ -74,7 +74,9 @@ macro_rules! proto_enum {
 }
 
 pub mod comments;
+mod dispatch;
 pub mod review;
+pub use dispatch::*;
 
 /// Every non-zero value the protobuf enum declares must map to a domain value
 /// and back to itself.
@@ -91,7 +93,7 @@ pub(crate) fn assert_enum_round_trips<D, P: TryFrom<i32> + Into<i32>>(
     }
 }
 
-fn u64_to_usize(field: &'static str, value: u64) -> Result<usize, ConvertError> {
+pub(crate) fn u64_to_usize(field: &'static str, value: u64) -> Result<usize, ConvertError> {
     usize::try_from(value).map_err(|_| ConvertError::OutOfRange { field, value })
 }
 

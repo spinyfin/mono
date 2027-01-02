@@ -121,6 +121,21 @@ fn spawn_isolated_frontend(
     })
 }
 
+/// Frontend socket plus the client API beside it (`<stem>.grpc.sock`), matching
+/// a real isolated engine so `bossctl conditions` can use GetConditions.
+async fn spawn_isolated_engine(
+    socket: &std::path::Path,
+    server_state: Arc<ServerState>,
+) -> (tokio::task::JoinHandle<()>, boss_client_grpc::RunningServer) {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let frontend = spawn_isolated_frontend(listener, server_state.clone());
+    let isolation = crate::app::isolation::IsolationPaths::derive(&socket.to_string_lossy());
+    let client_api = crate::app::server::client_grpc::start(server_state, socket, &isolation)
+        .await
+        .expect("isolated client API");
+    (frontend, client_api)
+}
+
 fn write_capture_fixture(name: &str, state: &Arc<ServerState>) {
     let Ok(output_dir) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") else {
         return;
@@ -333,8 +348,7 @@ async fn switching_driver_traffic_to_off_withdraws_standard_banner_generically_a
 async fn isolated_nonprod_socket_bossctl_level_off_withdraws_bedrock_condition_and_covers_reenable_recovery() {
     let (state, dir) = test_server_state();
     let socket = dir.path().join("isolated-nonprod.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let server = spawn_isolated_frontend(listener, state.clone());
+    let (server, _client_api) = spawn_isolated_engine(&socket, state.clone()).await;
 
     let out = run_isolated_bossctl(&socket, &["dispatch", "traffic-split", "--level", "claude=normal"]).await;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

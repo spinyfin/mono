@@ -367,4 +367,76 @@ impl SettingsService for SettingsServiceImpl {
             .await
             .map_err(|error| *error)
     }
+
+    async fn get_dispatch_state(
+        &self,
+        request: Request<proto::GetDispatchStateRequest>,
+    ) -> Result<Response<proto::GetDispatchStateResponse>, Status> {
+        crate::settings_dispatch::get_dispatch_state(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_dispatch_paused(
+        &self,
+        request: Request<proto::SetDispatchPausedRequest>,
+    ) -> Result<Response<proto::DispatchPauseState>, Status> {
+        crate::settings_dispatch::set_dispatch_paused(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_automation_paused(
+        &self,
+        request: Request<proto::SetAutomationPausedRequest>,
+    ) -> Result<Response<proto::AutomationPauseState>, Status> {
+        crate::settings_dispatch::set_automation_paused(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn update_dispatch_focus(
+        &self,
+        request: Request<proto::UpdateDispatchFocusRequest>,
+    ) -> Result<Response<proto::DispatchFocusState>, Status> {
+        crate::settings_dispatch::update_dispatch_focus(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_dispatch_concurrency(
+        &self,
+        request: Request<proto::SetDispatchConcurrencyRequest>,
+    ) -> Result<Response<proto::SetDispatchConcurrencyResponse>, Status> {
+        crate::settings_dispatch::set_dispatch_concurrency(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_conditions(
+        &self,
+        request: Request<proto::GetConditionsRequest>,
+    ) -> Result<Response<proto::GetConditionsResponse>, Status> {
+        crate::settings_dispatch::get_conditions(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn get_stuck_report(
+        &self,
+        request: Request<proto::GetStuckReportRequest>,
+    ) -> Result<Response<proto::GetStuckReportResponse>, Status> {
+        crate::settings_dispatch::get_stuck_report(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn set_setting(
+        &self,
+        request: Request<proto::SetSettingRequest>,
+    ) -> Result<Response<proto::SetSettingResponse>, Status> {
+        crate::settings_dispatch::set_setting(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
 }

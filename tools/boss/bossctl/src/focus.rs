@@ -6,10 +6,16 @@
 //! rewritten, so clearing focus leaves every row exactly as it was. The
 //! engine owns the semantics; this file is the command surface.
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use boss_protocol::{DispatchFocusAction, DispatchFocusState, rpc};
+use boss_protocol_client_convert::{dispatch_focus_action_to_proto, dispatch_focus_state_from_proto};
+use boss_protocol_client_operator::v1 as proto;
 
+use super::api_client::{ApiClient, PermissionHint, operator_rpc_error, request, take_operator_outcome};
+use super::pause::try_dispatch_snapshot;
 use super::{connect, typed_rpc_reply};
+
+const UPDATE_DISPATCH_FOCUS_PATH: &str = "/boss.client.v1.SettingsService/UpdateDispatchFocus";
 
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum FocusAction {
@@ -62,6 +68,46 @@ pub(crate) async fn get_focus(socket_path: &Option<String>) -> Result<DispatchFo
     .focus)
 }
 
+async fn update_focus(
+    socket_path: &Option<String>,
+    action: DispatchFocusAction,
+    targets: Vec<String>,
+) -> Result<DispatchFocusState> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    let body = proto::UpdateDispatchFocusRequest {
+        action: dispatch_focus_action_to_proto(action) as i32,
+        targets: targets.clone(),
+    };
+    match take_operator_outcome(
+        UPDATE_DISPATCH_FOCUS_PATH,
+        api.call_outcome_with_status(UPDATE_DISPATCH_FOCUS_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move {
+                client
+                    .update_dispatch_focus(request(body))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| operator_rpc_error("UpdateDispatchFocus", &api, UPDATE_DISPATCH_FOCUS_PATH, status),
+    )? {
+        Some(response) => dispatch_focus_state_from_proto(response)
+            .map_err(|error| anyhow!("engine rejected UpdateDispatchFocus: {error}")),
+        None => {
+            let mut client = connect(socket_path).await?;
+            Ok(typed_rpc_reply(
+                client.call(rpc::UpdateDispatchFocus { action, targets }).await,
+                "sending dispatch focus request",
+                "UpdateDispatchFocus",
+            )?
+            .focus)
+        }
+    }
+}
+
 pub(crate) use bossctl_render::focus_lines;
 
 pub(crate) fn focus_json(focus: &DispatchFocusState) -> serde_json::Value {
@@ -69,24 +115,24 @@ pub(crate) fn focus_json(focus: &DispatchFocusState) -> serde_json::Value {
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FocusAction) -> Result<()> {
-    let mut client = connect(socket_path).await?;
     let focus = match action.mutation() {
-        Some((action, targets)) => {
-            typed_rpc_reply(
-                client.call(rpc::UpdateDispatchFocus { action, targets }).await,
-                "sending dispatch focus request",
-                "UpdateDispatchFocus",
-            )?
-            .focus
-        }
-        None => {
-            typed_rpc_reply(
-                client.call(rpc::GetDispatchFocus).await,
-                "sending dispatch focus request",
-                "GetDispatchFocus",
-            )?
-            .focus
-        }
+        Some((action, targets)) => update_focus(socket_path, action, targets).await?,
+        None => match try_dispatch_snapshot(socket_path).await? {
+            Some(snapshot) => match (snapshot.focus, snapshot.focus_error) {
+                (Some(focus), None) => focus,
+                (_, Some(error)) => bail!("{error}"),
+                (None, None) => bail!("focus unavailable"),
+            },
+            None => {
+                let mut client = connect(socket_path).await?;
+                typed_rpc_reply(
+                    client.call(rpc::GetDispatchFocus).await,
+                    "sending dispatch focus request",
+                    "GetDispatchFocus",
+                )?
+                .focus
+            }
+        },
     };
     if json {
         println!("{}", focus_json(&focus));

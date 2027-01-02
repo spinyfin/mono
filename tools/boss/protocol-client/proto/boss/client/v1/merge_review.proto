@@ -26,6 +26,12 @@ service MergeReviewService {
   rpc GetReviewScopeStats(GetReviewScopeStatsRequest) returns (GetReviewScopeStatsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Bounded failing-job log excerpt. Same tail limit as the older request.
+  rpc ReadCiJobLog(ReadCiJobLogRequest) returns (ReadCiJobLogResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Not replay-safe: a second call can retry the job twice.
+  rpc RetryCiJob(RetryCiJobRequest) returns (RetryCiJobResponse);
 }
 
 enum ReviewProfile {
@@ -341,4 +347,78 @@ message GetReviewScopeStatsResponse {
   repeated ReviewScopeProductStats products = 3;
   ReviewScopeStatsBucket totals = 4;
   repeated ReviewScopeFindingRow rows = 5;
+}
+
+enum CiRetryTarget {
+  CI_RETRY_TARGET_UNSPECIFIED = 0;
+  CI_RETRY_TARGET_JOB = 1;
+  CI_RETRY_TARGET_BUILD = 2;
+}
+
+message CiJobTargetDetail {
+  string label = 1;
+  string status = 2;
+  optional string error = 3;
+}
+
+message CiJobFailureClassification {
+  string verdict = 1;
+  string source = 2;
+  optional string evidence = 3;
+  optional string matched_signature = 4;
+  optional string signal_label = 5;
+}
+
+message CiJobLogExcerpt {
+  repeated string available_jobs = 1;
+  CiJobFailureClassification classification = 2;
+  string conclusion = 3;
+  string job_name = 4;
+  string pr_url = 5;
+  string provider = 6;
+  repeated CiJobTargetDetail targets = 7;
+  string url = 8;
+  optional string agent = 9;
+  optional string build_id = 10;
+  optional string head_sha = 11;
+  optional string job_id = 12;
+  optional string log_tail = 13;
+  optional string os = 14;
+}
+
+message CiJobRetryReceipt {
+  string classification_verdict = 1;
+  string evidence = 2;
+  string job_id = 3;
+  string job_name = 4;
+  string pr_url = 5;
+  string provider_output = 6;
+  string reason = 7;
+  optional string build_id = 8;
+  optional string gatekeeper_action_id = 9;
+  optional string head_sha = 10;
+  optional string matched_signature = 11;
+  optional string retry_job_id = 12;
+  optional string signal_label = 13;
+  CiRetryTarget retry_target = 14;
+}
+
+message ReadCiJobLogRequest {
+  optional string run_id = 1;
+  string pr = 2;
+  optional string job = 3;
+}
+
+message ReadCiJobLogResponse {
+  CiJobLogExcerpt log = 1;
+}
+
+message RetryCiJobRequest {
+  string pr = 1;
+  string job = 2;
+  string reason = 3;
+}
+
+message RetryCiJobResponse {
+  CiJobRetryReceipt receipt = 1;
 }

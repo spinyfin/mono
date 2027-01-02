@@ -1,7 +1,8 @@
 //! `bossctl devices` — set up the engine's Tailscale listener and manage the
 //! devices paired with it.
 //!
-//! The listener setting goes through `SetSetting` on the frontend socket.
+//! The listener setting goes through `SetSetting` on the operator API,
+//! falling back to the frontend socket when `client_operator_api` is off.
 //! Pairing, listing and revocation use `SessionService` on the engine's local
 //! `*.grpc.sock` through [`crate::api_client`]; the engine owns every piece of
 //! pairing state.
@@ -9,7 +10,7 @@
 use std::io::IsTerminal as _;
 
 use anyhow::{Context, Result, bail};
-use boss_client::{BossClient, RpcCallError};
+use boss_client::RpcCallError;
 use boss_protocol::{FrontendEvent, rpc};
 use boss_protocol_client::v1::session_service_client::SessionServiceClient;
 use boss_protocol_client::v1::{
@@ -20,9 +21,13 @@ use qrcode::render::unicode::Dense1x2;
 use qrcode::{EcLevel, QrCode};
 use serde_json::json;
 
-use crate::api_client::{ApiClient, PermissionHint, request};
+use crate::api_client::{ApiClient, PermissionHint, request, take_operator_outcome};
+use boss_protocol_client_convert::setting_set_from_proto;
+use boss_protocol_client_operator::v1 as proto;
+use tonic::Code;
 
 const LISTEN_SETTING: &str = "client_api.listen";
+const SET_SETTING_PATH: &str = "/boss.client.v1.SettingsService/SetSetting";
 const DEFAULT_PORT: u16 = 9443;
 const CREATE_PAIRING_INVITE_PATH: &str = "/boss.client.v1.SessionService/CreatePairingInvite";
 const LIST_PAIRED_DEVICES_PATH: &str = "/boss.client.v1.SessionService/ListPairedDevices";
@@ -65,17 +70,8 @@ pub(crate) enum DevicesAction {
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: DevicesAction) -> Result<()> {
     let output = match action {
-        DevicesAction::EnableListener { port } => {
-            set_listener(
-                &mut super::connect(socket_path).await?,
-                json,
-                format!("tailscale:{port}"),
-            )
-            .await?
-        }
-        DevicesAction::DisableListener => {
-            set_listener(&mut super::connect(socket_path).await?, json, String::new()).await?
-        }
+        DevicesAction::EnableListener { port } => set_listener(socket_path, json, format!("tailscale:{port}")).await?,
+        DevicesAction::DisableListener => set_listener(socket_path, json, String::new()).await?,
         action => {
             let api = ApiClient::connect(socket_path, PermissionHint::OperatorOnly).await?;
             match action {
@@ -90,29 +86,63 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Device
     Ok(())
 }
 
-async fn set_listener(client: &mut BossClient, json: bool, value: String) -> Result<String> {
-    let saved = match client
-        .call(rpc::SetSetting {
-            key: LISTEN_SETTING.to_owned(),
-            enabled: None,
-            value: Some(value),
-            int_value: None,
+fn listener_status_error(api: &ApiClient, status: tonic::Status) -> anyhow::Error {
+    match status.code() {
+        Code::PermissionDenied => anyhow::anyhow!("setting change refused: {}", status.message()),
+        Code::FailedPrecondition => anyhow::anyhow!("saving {LISTEN_SETTING} failed: {}", status.message()),
+        _ => api.explain_call_status(SET_SETTING_PATH, status),
+    }
+}
+
+async fn set_listener(socket_path: &Option<String>, json: bool, value: String) -> Result<String> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    let body = proto::SetSettingRequest {
+        key: LISTEN_SETTING.to_owned(),
+        enabled: None,
+        value: Some(value.clone()),
+        int_value: None,
+    };
+    let saved = match take_operator_outcome(
+        SET_SETTING_PATH,
+        api.call_outcome_with_status(SET_SETTING_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move { client.set_setting(request(body)).await.map(|reply| reply.into_inner()) }
         })
-        .await
-    {
-        Ok(reply) => reply.value.unwrap_or_default(),
-        Err(RpcCallError::Transport(error)) => {
-            return Err(error).context("saving the listener setting");
+        .await,
+        |status| listener_status_error(&api, status),
+    )? {
+        Some(response) => setting_set_from_proto(response)
+            .map_err(|error| anyhow::anyhow!("saving {LISTEN_SETTING} failed: {error}"))?
+            .value
+            .unwrap_or_default(),
+        None => {
+            let mut client = super::connect(socket_path).await?;
+            match client
+                .call(rpc::SetSetting {
+                    key: LISTEN_SETTING.to_owned(),
+                    enabled: None,
+                    value: Some(value),
+                    int_value: None,
+                })
+                .await
+            {
+                Ok(reply) => reply.value.unwrap_or_default(),
+                Err(RpcCallError::Transport(error)) => {
+                    return Err(error).context("saving the listener setting");
+                }
+                Err(RpcCallError::Reply(event)) => match *event {
+                    FrontendEvent::WorkerTierDenied { denial } => {
+                        bail!("setting change refused: {}", denial.message)
+                    }
+                    FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                        bail!("saving {LISTEN_SETTING} failed: {message}")
+                    }
+                    other => bail!("engine returned unexpected response: {other:?}"),
+                },
+            }
         }
-        Err(RpcCallError::Reply(event)) => match *event {
-            FrontendEvent::WorkerTierDenied { denial } => {
-                bail!("setting change refused: {}", denial.message)
-            }
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("saving {LISTEN_SETTING} failed: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
-        },
     };
     if json {
         return Ok(json!({ "key": LISTEN_SETTING, "value": saved, "restart_required": true }).to_string());
