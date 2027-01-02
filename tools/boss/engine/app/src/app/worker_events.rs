@@ -1824,14 +1824,6 @@ fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
     if let Some(published) = pr_status::parse_published_announcement(output) {
         return Some(published.sha);
     }
-    let as_sha = |value: &str| -> Option<String> {
-        let sha = value.trim();
-        (6..=64)
-            .contains(&sha.len())
-            .then_some(sha)
-            .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_owned)
-    };
     for raw_line in output.lines() {
         let line = raw_line.trim();
         let lower = line.to_ascii_lowercase();
@@ -1839,13 +1831,13 @@ fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
             || lower.starts_with("move sideways bookmark ")
             || lower.starts_with("move backward bookmark "))
             && let Some((_, new_ref)) = line.rsplit_once(" to ")
-            && let Some(sha) = as_sha(new_ref)
+            && let Some(sha) = pr_status::as_sha(new_ref)
         {
             return Some(sha);
         }
         if line.contains(" -> ")
             && let Some((_, rest)) = line.split_once("...").or_else(|| line.split_once(".."))
-            && let Some(sha) = rest.split_whitespace().next().and_then(as_sha)
+            && let Some(sha) = rest.split_whitespace().next().and_then(pr_status::as_sha)
         {
             return Some(sha);
         }

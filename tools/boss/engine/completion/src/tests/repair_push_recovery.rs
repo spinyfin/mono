@@ -270,6 +270,62 @@ async fn declared_delivery_does_not_credit_an_outside_head_without_a_prior_stop(
     }
 }
 
+/// A declared delivery whose run pushed P before an outside push moved the PR
+/// head to H completes on P, without stamping or recording H.
+#[tokio::test]
+async fn declared_delivery_credits_the_runs_own_push_under_an_outside_head() {
+    for (conflict, skip_gate) in [(false, true), (false, false), (true, true)] {
+        for pushed in [OWN_PUSH, &OWN_PUSH[..12]] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, run) = if conflict {
+                let (dir, db, _, _, _, run, _) = conflict_revision_fixture(workspace.path(), PR, START);
+                (dir, db, run)
+            } else {
+                let (dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+                (dir, db, run)
+            };
+            let flags = legacy_inference_flags(workspace.path());
+            flags
+                .set(
+                    boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+                    skip_gate,
+                )
+                .unwrap();
+            db.pin_execution_pr_head_before(&run).unwrap();
+            let verifier = StubBranchVerifier::ok("boss/parent");
+            verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+            verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+                .handler
+                .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok(OUTSIDE)))
+                .with_merge_probe(conflict_delivery::published_probe(
+                    Arc::new(FixedMergeabilityProbe {
+                        mergeability: boss_observation_contracts::OpenPrMergeability::Clean,
+                    }),
+                    OUTSIDE,
+                ))
+                .with_staged_revision_pushes(staged_revision_push(&run, pushed))
+                .with_feature_flags(flags);
+
+            report_pr_created(&db, &run, PR);
+            crate::test_support::declare_delivered(&db, &run);
+            let outcome = handler
+                .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
+                .await;
+            let case = format!("conflict={conflict} skip_gate={skip_gate} pushed={pushed}");
+            assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{case}: {outcome:?}");
+            let execution = db.get_execution(&run).unwrap();
+            assert_eq!(execution.status, ExecutionStatus::Completed, "{case}");
+            assert_eq!(execution.pr_head_after.as_deref(), Some(pushed), "{case}");
+            assert_eq!(
+                db.get_revision_stop_contributed_head(&run).unwrap().as_deref(),
+                (pushed == OWN_PUSH).then_some(OWN_PUSH),
+                "{case}"
+            );
+        }
+    }
+}
+
 /// C2: the run pushes P, then another party moves the PR head to H before
 /// Stop. The staged push SHA proves P only, so H is absorbed on every Stop
 /// route instead of being stamped as this run's contribution.

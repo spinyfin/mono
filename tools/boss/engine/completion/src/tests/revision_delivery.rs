@@ -470,13 +470,15 @@ async fn ordinary_revision_declared_delivery_allows_metadata_without_head_move()
     );
 }
 
-struct QueuedUnmovedProbe;
+struct QueuedUnmovedProbe {
+    mergeability: OpenPrMergeability,
+}
 
 #[async_trait]
 impl MergeProbe for QueuedUnmovedProbe {
     async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
         let mut probe = FixedMergeabilityProbe {
-            mergeability: OpenPrMergeability::Conflict,
+            mergeability: self.mergeability,
         }
         .probe(url)
         .await?;
@@ -488,24 +490,37 @@ impl MergeProbe for QueuedUnmovedProbe {
 
 #[tokio::test]
 async fn ordinary_revision_declared_delivery_allows_queued_pr_without_head_move() {
-    let workspace = tempdir().unwrap();
-    let pr = "https://github.com/spinyfin/mono/pull/2070";
-    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
-    let verifier = StubBranchVerifier::ok("my-feature");
-    verifier.set_head_oid(Ok("old-head".into())).await;
-    verifier.set_fresh_head_oid(Ok("old-head".into())).await;
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_branch_verifier(verifier)
-        .with_merge_probe(Arc::new(QueuedUnmovedProbe));
-    let outcome = handler
-        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
-        .await;
-    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
-    assert_eq!(
-        db.get_execution(&execution_id).unwrap().status,
-        ExecutionStatus::Completed
-    );
+    // The mergeability gate only clears a clean PR, so the gate-off case needs one.
+    for (skip_gate, mergeability) in [(true, OpenPrMergeability::Conflict), (false, OpenPrMergeability::Clean)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("old-head".into())).await;
+        verifier.set_fresh_head_oid(Ok("old-head".into())).await;
+        let flags = legacy_inference_flags(workspace.path());
+        flags
+            .set(
+                boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+                skip_gate,
+            )
+            .unwrap();
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(QueuedUnmovedProbe { mergeability }))
+            .with_feature_flags(flags);
+        report_pr_created(&db, &execution_id, pr);
+        crate::test_support::declare_delivered(&db, &execution_id);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Completed
+        );
+    }
 }
 
 #[tokio::test]

@@ -33,6 +33,26 @@ fn is_push_sha(sha: &str) -> bool {
     (6..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The commit this run published, when the live PR head is someone else's: the
+/// latest pushed ref SHA, else the retained contribution, that is not the
+/// commit the run started from.
+pub(super) fn run_publication_under_live_head(
+    execution: &crate::work::WorkExecution,
+    push_heads: &[String],
+    retained_head: Option<&str>,
+) -> Option<String> {
+    let start = execution.pr_head_before.as_deref().unwrap_or_default().trim();
+    let start = start.to_ascii_lowercase();
+    push_heads
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .chain(retained_head)
+        .map(str::trim)
+        .find(|sha| is_push_sha(sha) && !start.starts_with(&sha.to_ascii_lowercase()))
+        .map(str::to_owned)
+}
+
 impl WorkerCompletionHandler {
     /// The retained contributed head when durable push evidence is enabled.
     pub(super) fn retained_revision_contributed_head(&self, execution_id: &str) -> Result<Option<String>> {
