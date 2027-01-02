@@ -1845,11 +1845,13 @@ async fn every_kind_can_be_submitted() {
             continue;
         }
         if kind == ProposalKind::ProjectPlan {
-            // A plain chore run is refused: project plans require a design task.
+            // A plain chore with no approved design to correct cannot submit a plan.
             let error = rejected(response);
             assert_eq!(error.code, ProposalErrorCode::ValidationFailed);
             assert!(
-                error.message.contains("require a design task execution"),
+                error
+                    .message
+                    .contains("0 designs with plans and this follow-up does not identify one"),
                 "{kind}: {}",
                 error.message
             );

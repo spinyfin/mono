@@ -272,8 +272,13 @@ async fn follow_up_breakdown_gate(head_section: &'static str, expect_refusal: bo
     });
     let conn = db.connect().unwrap();
     conn.execute(
-        "UPDATE tasks SET kind = 'design', project_id = ?2, status = 'done' WHERE id = ?1",
-        rusqlite::params![design, project.id],
+        "UPDATE tasks SET kind = 'design', project_id = ?2, status = 'done', pr_url = ?3 WHERE id = ?1",
+        rusqlite::params![design, project.id, "https://github.com/spinyfin/mono/pull/826"],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE projects SET design_doc_path = 'docs/design.md' WHERE id = ?1",
+        [&project.id],
     )
     .unwrap();
     conn.execute(
@@ -385,6 +390,11 @@ async fn follow_up_that_does_not_change_the_breakdown_releases_holds_while_the_p
     });
     let conn = db.connect().unwrap();
     conn.execute(
+        "UPDATE projects SET design_doc_path = 'docs/design.md' WHERE id = ?1",
+        [&project.id],
+    )
+    .unwrap();
+    conn.execute(
         "UPDATE tasks SET kind = 'design', project_id = ?2, status = 'done', pr_url = ?3 WHERE id = ?1",
         rusqlite::params![design, project.id, design_pr],
     )
@@ -418,6 +428,32 @@ async fn follow_up_that_does_not_change_the_breakdown_releases_holds_while_the_p
         [&execution],
     )
     .unwrap();
+    conn.execute(
+        "INSERT INTO work_item_creation_triggers (work_item_id, kind, trigger_json, recorded_at)
+         VALUES (?1, 'review_findings', ?2, '1')
+         ON CONFLICT(work_item_id) DO UPDATE SET kind = excluded.kind, trigger_json = excluded.trigger_json",
+        rusqlite::params![
+            work_item,
+            serde_json::to_string(&boss_protocol::CreationTrigger::ReviewFindings {
+                pr: boss_protocol::TriggerPullRequest {
+                    url: Some(design_pr.into()),
+                    ..Default::default()
+                },
+                review_batch_id: None,
+                proposal_id: None,
+                review_run_id: None,
+                post_merge: true,
+            })
+            .unwrap()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&execution).unwrap(),
+        boss_work_db::DispatchClaimOutcome::Won
+    );
+    let conn = db.connect().unwrap();
     conn.execute(
         "UPDATE work_executions SET status = 'running' WHERE id = ?1",
         [&execution],
