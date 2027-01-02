@@ -30,6 +30,47 @@ struct ActivityFeedWindow: View {
         }
         .equatable()
     }
+
+    enum LinkAction: Equatable {
+        case openURL(URL)
+        case revealProject(id: String)
+        case revealWorkItem(id: String)
+        case openDocument(WorkItemHistoryLink.DocumentTarget, workItemId: String)
+        case openCoordinator(target: String)
+        case openTranscript(taskId: String, executionId: String)
+        case none
+    }
+
+    static func resolveLinkAction(
+        _ link: WorkItemHistoryLink,
+        eventWorkItemId: String,
+        isKnownProject: (String) -> Bool
+    ) -> LinkAction {
+        switch link.kind {
+        case "pull_request", "origin":
+            if let url = URL(string: link.target), let scheme = url.scheme, ["https", "http"].contains(scheme) {
+                return .openURL(url)
+            }
+            if link.kind == "origin", isKnownProject(link.target) {
+                return .revealProject(id: link.target)
+            }
+            return .revealWorkItem(id: link.target)
+        case "work_item":
+            return .revealWorkItem(id: link.target)
+        case "document":
+            return .openDocument(link.documentTarget(), workItemId: eventWorkItemId)
+        case "coordinator_chat", "thread":
+            return .openCoordinator(target: link.target)
+        case "transcript":
+            guard let target = link.transcriptTarget() else { return .none }
+            return .openTranscript(
+                taskId: target.workItemId ?? eventWorkItemId,
+                executionId: target.executionId
+            )
+        default:
+            return .none
+        }
+    }
 }
 
 private struct ActivityFeedWindowIdentity: Equatable {
@@ -347,49 +388,8 @@ private struct ActivityFeedWindowContent: View {
         .accessibilityIdentifier("activity-feed-back-to-latest")
     }
 
-    enum LinkAction: Equatable {
-        case openURL(URL)
-        case revealProject(id: String)
-        case revealWorkItem(id: String)
-        case openDocument(WorkItemHistoryLink.DocumentTarget, workItemId: String)
-        case openCoordinator(target: String)
-        case openTranscript(taskId: String, executionId: String)
-        case none
-    }
-
-    static func resolveLinkAction(
-        _ link: WorkItemHistoryLink,
-        eventWorkItemId: String,
-        isKnownProject: (String) -> Bool
-    ) -> LinkAction {
-        switch link.kind {
-        case "pull_request", "origin":
-            if let url = URL(string: link.target), let scheme = url.scheme, ["https", "http"].contains(scheme) {
-                return .openURL(url)
-            }
-            if link.kind == "origin", isKnownProject(link.target) {
-                return .revealProject(id: link.target)
-            }
-            return .revealWorkItem(id: link.target)
-        case "work_item":
-            return .revealWorkItem(id: link.target)
-        case "document":
-            return .openDocument(link.documentTarget(), workItemId: eventWorkItemId)
-        case "coordinator_chat", "thread":
-            return .openCoordinator(target: link.target)
-        case "transcript":
-            guard let target = link.transcriptTarget() else { return .none }
-            return .openTranscript(
-                taskId: target.workItemId ?? eventWorkItemId,
-                executionId: target.executionId
-            )
-        default:
-            return .none
-        }
-    }
-
     private func open(_ link: WorkItemHistoryLink, row: ActivityFeedRow) {
-        switch Self.resolveLinkAction(
+        switch ActivityFeedWindow.resolveLinkAction(
             link,
             eventWorkItemId: row.event.event.workItemId,
             isKnownProject: { model.project(withID: $0) != nil }
