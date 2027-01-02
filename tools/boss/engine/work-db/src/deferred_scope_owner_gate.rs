@@ -1234,17 +1234,14 @@ pub(crate) fn raise_pending_major_deferrals_in_tx(
             }
             MajorDeferralRoute::Queued { .. } => {}
             MajorDeferralRoute::OriginUnavailable => {
-                let followup = crate::left_out_proposals::file_major(
-                    tx,
-                    pending,
-                    &execution_id,
-                    &proposal_id,
-                    &marker_line,
-                    boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-                )?;
+                let followup =
+                    crate::left_out_proposals::preserve_major(tx, pending, &execution_id, &proposal_id, &marker_line)?;
                 tx.execute(
                     "UPDATE worker_proposals SET applied_ref = COALESCE(?2, applied_ref) WHERE id = ?1",
-                    params![proposal_id, followup],
+                    params![
+                        proposal_id,
+                        followup.or(crate::left_out_proposals::candidate_for_proposal(tx, &proposal_id)?)
+                    ],
                 )?;
             }
         }
@@ -1264,12 +1261,8 @@ pub(crate) fn raise_pending_major_deferrals_after_question_close(
     crate::left_out_work::raise_leftover_in_tx(pending, conn, &origin_id, &now_string())
 }
 
-/// File a follow-up for every recorded remaining slice when a merge is about
-/// to finish a card that still has an open major deferred-scope owner
-/// question. Call this **before** the status write that withdraws the
-/// question (`operator_questions_task_override`). After the origin is
-/// terminal, [`raise_pending_major_deferrals_in_tx`] files follow-ups for
-/// queued `pending-major-deferral:` rows via [`MajorDeferralRoute::OriginUnavailable`].
+/// Save remaining slices before merging withdraws the major-deferral question.
+/// The merged item's leftover card asks the owner whether to file or drop them.
 pub(crate) fn preserve_major_deferred_scope_on_merge_in_tx(
     tx: &Connection,
     pending: &mut PendingEvents,
@@ -1281,13 +1274,12 @@ pub(crate) fn preserve_major_deferred_scope_on_merge_in_tx(
     };
     let mut first_followup_id = None;
     for scope in decision.all_scopes() {
-        let followup = crate::left_out_proposals::file_major(
+        let followup = crate::left_out_proposals::preserve_major(
             tx,
             pending,
             &scope.execution_id,
             &scope.proposal_id,
             &scope.marker_line,
-            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
         )?;
         if first_followup_id.is_none() {
             first_followup_id = followup;

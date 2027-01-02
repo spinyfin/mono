@@ -12,9 +12,31 @@ pub const GUIDE_DISPATCH_FAILED_BASIS: &str = "stamp_dispatch_failed_preserving_
 /// stamps `dispatch_failed_reason` on its PR-bound owning item.
 pub const PR_REVIEW_DISPATCH_FAILED_BASIS: &str = "pr_review_dispatch_failed";
 
+/// Audit basis of the status write made when a run starts.
+pub const START_EXECUTION_RUN_BASIS: &str = "start_execution_run_on_host_with_tmux_hosting";
+
+/// Recorded in `reason_code` and `basis` for a write that reached the ledger
+/// without going through a status-audit helper. Schema triggers write this
+/// literal; Activity must not treat it as the coordinator acting.
+pub const UNATTRIBUTED_WRITE: &str = "unattributed_write";
+
 pub const QUESTION_CARD_SCOPE_GATE_PREFIX: &str = "pr_review:scope:";
 
 pub const QUESTION_CARD_MERGE_DECISION_PREFIX: &str = "merge_intent:decision:";
+
+/// The work item a question-only card was raised about, as recorded in the
+/// card's `created_via`. `None` for any other provenance.
+pub fn question_card_owner_id(created_via: &str) -> Option<&str> {
+    let owner = if let Some(rest) = created_via.strip_prefix(QUESTION_CARD_SCOPE_GATE_PREFIX) {
+        rest.rsplit_once(':')?.0
+    } else {
+        created_via
+            .strip_prefix(QUESTION_CARD_MERGE_DECISION_PREFIX)?
+            .split(':')
+            .next()?
+    };
+    (!owner.is_empty()).then_some(owner)
+}
 
 pub const QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE: &str = "operator_question_archive";
 
@@ -69,6 +91,70 @@ pub struct WorkItemHistorySnapshot {
     pub cost_records: Vec<CostRunRecord>,
     #[builder(default)]
     pub cost_revisions_included: u32,
+}
+
+/// One run of an execution that can put a character on an Activity entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityRunRecord {
+    pub persona: String,
+    pub agent_type: Option<String>,
+    /// Epoch seconds when the run was created.
+    pub created_at: i64,
+    /// Epoch seconds of the Started entry this run belongs to. Usually this
+    /// is `created_at`; a run that replaced a launch deferred before reaching
+    /// a worker carries the first cancelled attempt's `created_at`, so the
+    /// Started row written for that attempt can still find its worker.
+    pub started_at: i64,
+    pub source: boss_protocol::ActivityActorRun,
+}
+
+/// A run of an execution that worked on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityPrRun {
+    pub pr_url: String,
+    pub run: ActivityRunRecord,
+}
+
+/// One run of a review-batch member. The list these sit in holds all launched
+/// runs of every attempt, newest attempt first within a batch and role, so
+/// the reader must pick the run that was current at the time it is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityReviewRun {
+    pub batch_id: String,
+    pub role: String,
+    pub reported: bool,
+    pub run: ActivityRunRecord,
+}
+
+/// A work item filed by a coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCoordinatorCreation {
+    pub work_item_id: String,
+    /// The background coordinator, not the one in the chat.
+    pub background: bool,
+}
+
+/// A run that a coordinator's explicit start request caused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCoordinatorStart {
+    pub run_id: String,
+    /// The background coordinator, not the one in the chat.
+    pub background: bool,
+}
+
+/// What the database records about who was behind a page of Activity rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityActorFacts {
+    /// Runs of the items that a page shows as started. A replacement for a
+    /// deferred pre-launch attempt carries that attempt's `started_at`.
+    pub started_runs: Vec<ActivityRunRecord>,
+    /// Oldest run first.
+    pub pr_runs: Vec<ActivityPrRun>,
+    pub review_runs: Vec<ActivityReviewRun>,
+    /// Work items whose recorded creator is either coordinator.
+    pub coordinator_created: Vec<ActivityCoordinatorCreation>,
+    /// Those of `started_runs` that a coordinator asked for.
+    pub coordinator_started: Vec<ActivityCoordinatorStart>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]

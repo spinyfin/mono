@@ -7,7 +7,7 @@ import sys
 import unittest
 
 SYMBOL_PATTERN = re.compile(
-    r"\b(?:__fixture_control|LiveWorkerFixtureControl|RunCostFixtureControl|"
+    r"\b(?:__fixture_\w+|LiveWorkerFixtureControl|RunCostFixtureControl|"
     r"CoordinatorFixtureControl|BuildInfoFixtureControl)\b"
 )
 APP_TEST_API_PATTERN = re.compile(
@@ -16,6 +16,12 @@ APP_TEST_API_PATTERN = re.compile(
 APP_GLOB_REEXPORT = re.compile(r"pub\s+use\s+boss_engine_app::app::\*")
 CORE_TEST_API_PATTERN = re.compile(r"\bboss_engine::app::test_api\b")
 PROVIDERS = {
+    "core/src/audit.rs": None,
+    "dispatch/src/coordinator/config.rs": None,
+    "execution-contracts/src/lib.rs": None,
+    "completion/src/review_guide_capture.rs": None,
+    "completion/src/review_guide_wait.rs": None,
+    "completion/src/handler_build.rs": None,
     "live-worker-state/src/lib.rs": "LiveWorkerFixtureControl",
     "core/src/run_cost_adapter.rs": "RunCostFixtureControl",
     "dispatch/src/coordinator.rs": "CoordinatorFixtureControl",
@@ -122,6 +128,9 @@ def _approved_spans(
             or (match["kind"] == "fn" and match["name"] == "__fixture_control"
                 and "#[doc(hidden)]" in attrs)
         )
+        seam = seam or (relative in PROVIDERS and match["kind"] == "fn"
+                            and match["name"].startswith("__fixture_")
+                            and "#[doc(hidden)]" in attrs)
         test_api_decl = (
             is_app_provider
             and match["kind"] == "mod"
@@ -147,7 +156,7 @@ def _approved_spans(
             span = (match.start(), end)
         else:
             continue
-        if test_only or seam:
+        if test_only or seam or fixture_def:
             approved_symbols.append(span)
         if test_only or test_api_decl:
             approved_test_api.append(span)
@@ -316,6 +325,17 @@ class BoundaryRegressionTests(unittest.TestCase):
         }'''
         self.assertEqual(violations(source, "core/src/run_cost_adapter.rs"), [6])
 
+    def test_hidden_accessor_references_are_restricted_in_all_provider_files(self):
+        source = '''#[doc(hidden)]
+        pub fn __fixture_idle_count(&self) { self.inner.len() }
+        fn ordinary(pool: &WorkerPool) { pool.__fixture_idle_count(); }
+        '''
+        self.assertEqual(violations(source, "execution-contracts/src/lib.rs"), [3])
+        self.assertEqual(violations(
+            "use boss_engine_runtime::audit::__fixture_lock_audit_globals_for_tests;",
+            "core/src/other.rs",
+        ), [1])
+
     def test_core_ordinary_function_is_checked(self):
         self.assertEqual(violations(
             'fn ordinary() { coordinator.__fixture_control(); }',
@@ -432,6 +452,14 @@ class BoundaryRegressionTests(unittest.TestCase):
         for provider, name in [
             ("live-status-runtime/src/live_status_loop.rs", "__fixture_has_slot"),
             ("merge-poller/src/lib.rs", "__fixture_sweep_deferred_review_admission"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_pushes"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_pushes_of_class"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_full_assemblies"),
+            ("core/src/board_invalidation_metrics.rs", "__fixture_runtime_patches"),
+            ("rpc-session-queue/src/frontend_metrics.rs", "__fixture_test_registry"),
+            ("rpc-session-queue/src/session_queue.rs", "__fixture_next"),
+            ("rpc-session-queue/src/session_queue.rs", "__fixture_backdate_oldest_bulk_entry"),
+            ("execution-contracts/src/lib.rs", "__fixture_claim_working"),
         ]:
             source = ('#[doc(hidden)]\n#[doc(alias = "fixture_control")]\n'
                       f'pub fn {name}() {{}}\n'
@@ -497,7 +525,8 @@ def _scan_file(
 
 
 def main() -> int:
-    packages = sys.argv[1:]
+    manifest = sys.argv[1]
+    packages = sys.argv[2:]
     if not packages:
         print("ERROR: expected package names as arguments", file=sys.stderr)
         return 1
@@ -508,7 +537,12 @@ def main() -> int:
         return 1
     root = _workspace_root()
     engine = root / "tools/boss/engine"
-    cfg_test_files = _collect_cfg_test_files(engine, packages)
+    manifest_paths = (root / manifest).read_text().splitlines()
+    graph_packages = sorted({
+        path.split("/")[3] for path in manifest_paths
+        if path.startswith("tools/boss/engine/") and "/src/" in path
+    })
+    cfg_test_files = _collect_cfg_test_files(engine, sorted(set(packages) | set(graph_packages)))
     fixture_names = _collect_fixture_control_names(engine, packages)
     if not fixture_names:
         print("ERROR: no #[doc(alias = \"fixture_control\")] markers found in provider sources", file=sys.stderr)
@@ -569,6 +603,16 @@ def main() -> int:
             relative = path.relative_to(root).as_posix()
             scanned += 1
             failures.extend(_scan_file(path, relative, cfg_test_files, fixture_names, fixture_pattern))
+    # The real dependency graph covers additional callers of broadly shared
+    # providers such as execution-contracts, without maintaining source lists.
+    for short_path in manifest_paths:
+        path = root / short_path
+        if not path.is_file():
+            print(f"ERROR: missing production source {short_path}", file=sys.stderr)
+            return 1
+        relative = path.relative_to(engine).as_posix() if path.is_relative_to(engine) else short_path
+        scanned += 1
+        failures.extend(_scan_file(path, relative, cfg_test_files, fixture_names, fixture_pattern))
     if failures:
         print("Production fixture-control references:\n" + "\n".join(failures), file=sys.stderr)
         return 1

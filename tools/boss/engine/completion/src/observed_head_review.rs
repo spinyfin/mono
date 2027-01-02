@@ -44,12 +44,8 @@ impl WorkerCompletionHandler {
         }
         let repo = self.work_db.resolve_repo_for_task(root)?.unwrap_or_default();
         let (_, last_reviewed_head) = self.work_db.get_task_review_cycle_state(root)?;
-        let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
-            &self.work_db,
-            &self.feature_flags,
-            root,
-            Some(head),
-        );
+        let merge_request_authorizes =
+            super::run_done_declaration::merge_request_authorizes_review(&self.work_db, root, Some(head));
         let reviewed_head = if merge_request_authorizes {
             last_reviewed_head
         } else {
@@ -79,16 +75,11 @@ impl WorkerCompletionHandler {
         else {
             return Ok(());
         };
-        let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
-            &self.work_db,
-            &self.feature_flags,
-            root,
-            Some(head),
-        );
+        let merge_request_authorizes =
+            super::run_done_declaration::merge_request_authorizes_review(&self.work_db, root, Some(head));
         if let Some(baseline) = baseline {
             crate::review_skip::record_skip(
                 &self.work_db,
-                self.feature_flags.is_enabled("review_skip_settlement"),
                 &review_execution,
                 root,
                 Some(head),
@@ -105,10 +96,6 @@ impl WorkerCompletionHandler {
                     pr_url,
                     head,
                     Some(boss_work_db::ReviewSkipReason::PureRebase.as_str()),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
                 ) {
                     Ok(true) => {
                         self.publisher.request_pr_reconcile(pr_url).await;
@@ -128,7 +115,6 @@ impl WorkerCompletionHandler {
         } else if !merge_request_authorizes && (cycle as usize >= self.max_review_cycles || exempt) {
             crate::review_skip::record_skip(
                 &self.work_db,
-                self.feature_flags.is_enabled("review_skip_settlement"),
                 &review_execution,
                 root,
                 Some(head),
@@ -140,12 +126,8 @@ impl WorkerCompletionHandler {
             anyhow::ensure!(!repo.is_empty(), "PR owner has no repository");
             let decision = crate::pr_transition::delta_rereview_decision(&self.work_db, root);
             let eligible = || {
-                let authorizes = super::run_done_declaration::merge_request_authorizes_review(
-                    &self.work_db,
-                    &self.feature_flags,
-                    root,
-                    Some(head),
-                );
+                let authorizes =
+                    super::run_done_declaration::merge_request_authorizes_review(&self.work_db, root, Some(head));
                 self.work_db
                     .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)
                     .is_ok_and(|candidate| {

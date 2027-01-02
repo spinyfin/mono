@@ -648,8 +648,7 @@ async fn do_scan_pr(pr_url: &str) -> Result<PrScanResult> {
 /// scans so the gh shell-out lives in exactly one place; the doc-selection
 /// logic differs only in which [`parse_pr_scan_matching`] matcher each
 /// caller applies. Delegates the shellout/parse boilerplate to
-/// [`boss_github::pr_files::fetch_pr_view_json`], shared with `runner.rs`
-/// and `stacked_pr_structuring.rs`.
+/// [`boss_github::pr_files::fetch_pr_view_json`], shared with `runner.rs`.
 async fn fetch_pr_view_json(pr_url: &str) -> Result<serde_json::Value> {
     boss_gh_telemetry::scope(
         boss_gh_telemetry::callers::DESIGN_DETECTOR,

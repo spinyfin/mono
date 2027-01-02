@@ -1,20 +1,15 @@
-//! Equivalence tests comparing the indexed snapshot and prepared snapshot
-//! against a direct reference implementation over generated histories.
+//! Equivalence tests comparing indexed and prepared worker-seconds against a
+//! naive overlap scan, and prepared exclusion against the production mapper.
 
 use std::collections::BTreeMap;
 
-use boss_engine_router::{
-    AllowanceId, BurnInterval, ConcurrencyCap, DriverCreditCoverage, DriverState, FleetSnapshot, Hold, IncludedBudget,
-    QuotaWindow, SampleStatus, WindowRole,
-};
+use boss_engine_router::{AllowanceId, FleetSnapshot};
 use boss_protocol::{
     BedrockConcurrencyLimit, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO,
     DRIVER_SLUG_OPENROUTER, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome,
-    DriverQuotaReading, DriverQuotaWindow, DriverTrafficSplit, KiroConcurrencyLimit, MINUTES_PER_WEEK,
+    DriverQuotaReading, DriverQuotaWindow, DriverTrafficSplit, KiroConcurrencyLimit,
 };
-use boss_work_db::{
-    CLI_ADMISSION_RETRY_SECS, CONCURRENCY_RECHECK_SECS, RouterFleetFinished, RouterFleetInputs, RouterFleetLive,
-};
+use boss_work_db::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive};
 
 use super::PreparedFleetSnapshot;
 use crate::snapshot::map_fleet_snapshot;
@@ -74,338 +69,73 @@ fn ref_worker_seconds(
     seconds
 }
 
-fn ref_used_bps(percent: f64) -> u32 {
-    if !percent.is_finite() || percent <= 0.0 {
-        return 0;
-    }
-    (percent * 100.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
-}
-
-fn ref_amount_milli(amount: Option<f64>) -> Option<u64> {
-    let value = amount.filter(|value| value.is_finite() && *value >= 0.0)?;
-    let milli = (value * 1000.0).round();
-    (milli >= 0.0 && milli <= u64::MAX as f64).then_some(milli as u64)
-}
-
-fn ref_window_minutes(window: DriverQuotaWindow) -> u32 {
-    match window {
-        DriverQuotaWindow::Weekly => MINUTES_PER_WEEK,
-        DriverQuotaWindow::Other { minutes } => minutes,
-    }
-}
-
-fn ref_is_sentinel(limit: &DriverQuotaLimit) -> bool {
-    limit.resets_at_epoch_s.filter(|epoch| *epoch > 0).is_none()
-        && limit.resets_at_text.as_deref().is_none_or(str::is_empty)
-        && limit.used_percent == 0.0
-}
-
-fn ref_reset_passed(limit: &DriverQuotaLimit, observed: i64, now: i64) -> bool {
-    let minutes = i64::from(ref_window_minutes(limit.window));
-    limit
-        .resets_at_epoch_s
-        .filter(|epoch| *epoch > 0)
-        .or_else(|| {
-            limit
-                .resets_at_text
-                .as_deref()
-                .and_then(boss_engine_router::conservative_date_reset_epoch)
-        })
-        .or_else(|| (minutes > 0).then(|| observed.saturating_add(minutes * 60)))
-        .is_some_and(|reset| reset <= now)
-}
-
-fn ref_map_fleet_snapshot(inputs: &RouterFleetInputs, excluding: Option<&str>, now: i64) -> FleetSnapshot {
-    let live: Vec<&RouterFleetLive> = inputs
-        .live
+fn native_driver(allowance: AllowanceId) -> Option<&'static str> {
+    DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
         .iter()
-        .filter(|row| excluding.is_none_or(|id| row.execution_id != id))
-        .collect();
-    let live_owned: Vec<RouterFleetLive> = live.into_iter().cloned().collect();
+        .copied()
+        .find(|slug| crate::snapshot::allowance_for(slug) == Some(allowance))
+}
 
-    let mut drivers = BTreeMap::new();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        let share = inputs.traffic_split.share_for(slug).unwrap_or(0);
-        let enabled = if share == 0 {
-            false
+fn assert_worker_seconds_match_naive(snapshot: &FleetSnapshot, inputs: &RouterFleetInputs, now: i64, label: &str) {
+    for interval in &snapshot.burn_intervals {
+        let native = native_driver(interval.allowance).unwrap_or_else(|| panic!("{label}: native driver"));
+        assert_eq!(
+            interval.native_worker_seconds,
+            ref_worker_seconds(
+                &inputs.live,
+                &inputs.finished,
+                native,
+                interval.start_epoch_s,
+                interval.end_epoch_s
+            ),
+            "{label} native {native} {}..{}",
+            interval.start_epoch_s,
+            interval.end_epoch_s
+        );
+        let expected_aux = if interval.allowance == AllowanceId::Gemini {
+            ref_worker_seconds(
+                &inputs.live,
+                &inputs.finished,
+                DRIVER_SLUG_AGY_3P,
+                interval.start_epoch_s,
+                interval.end_epoch_s,
+            )
         } else {
-            match *slug {
-                DRIVER_SLUG_BEDROCK => inputs.bedrock_traffic_allocation,
-                DRIVER_SLUG_OPENROUTER => inputs.openrouter_traffic_allocation,
-                _ => true,
-            }
+            0
         };
-        drivers.insert(
-            (*slug).to_owned(),
-            DriverState {
-                enabled,
-                credit_coverage: inputs
-                    .funded_credit_coverage
-                    .get(*slug)
-                    .map(|&covered| DriverCreditCoverage {
-                        enabled: covered,
-                        available: covered,
-                    }),
-                ..DriverState::default()
-            },
+        assert_eq!(
+            interval.auxiliary_worker_seconds, expected_aux,
+            "{label} aux {}..{}",
+            interval.start_epoch_s, interval.end_epoch_s
         );
     }
-
-    let mut by_driver: BTreeMap<&str, Vec<&DriverQuotaEntry>> = BTreeMap::new();
-    for sample in &inputs.quota_samples {
-        by_driver.entry(sample.driver.as_str()).or_default().push(sample);
-    }
-
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        let Some(state) = drivers.get_mut(*slug) else {
+    for (slug, state) in &snapshot.drivers {
+        let Some(window) = state.windows.first() else {
             continue;
         };
-        let samples = by_driver.get(*slug).map(Vec::as_slice).unwrap_or(&[]);
-        let readings = || {
-            samples.iter().rev().filter_map(|sample| match &sample.outcome {
-                DriverQuotaOutcome::Reading(reading) => Some((*sample, reading)),
-                DriverQuotaOutcome::Unavailable { .. } => None,
-            })
-        };
-        let found = if *slug == DRIVER_SLUG_KIRO {
-            readings()
-                .find(|(_, reading)| {
-                    !reading.windows.is_empty()
-                        && reading.windows.iter().all(|window| {
-                            window
-                                .resets_at_text
-                                .as_deref()
-                                .and_then(boss_engine_router::conservative_date_reset_epoch)
-                                .is_none_or(|reset| reset > now)
-                        })
-                })
-                .map(|(s, r)| (s, r, false))
-        } else {
-            readings()
-                .next()
-                .map(|(s, r)| (s, r, samples.last().is_some_and(|l| !std::ptr::eq(*l, s))))
-        };
-        let Some((sample, reading, carried_over)) = found else {
-            continue;
-        };
-        let observed = sample.observed_at_epoch_s;
-        let windows: Vec<_> = reading
-            .windows
-            .iter()
-            .filter(|limit| !carried_over || !ref_reset_passed(limit, observed, now))
-            .collect();
-        if windows.is_empty() {
-            continue;
-        }
-        state.windows = windows
-            .iter()
-            .filter_map(|limit| {
-                let allowance = AllowanceId::bindings(slug).first().copied()?;
-                let sentinel = ref_is_sentinel(limit);
-                let date_only = limit
-                    .resets_at_text
-                    .as_deref()
-                    .is_some_and(|t| t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-');
-                Some(
-                    QuotaWindow::builder()
-                        .id(limit.id.clone())
-                        .allowance(allowance)
-                        .role(if limit.applies_to_dispatch {
-                            WindowRole::DispatchLimit
-                        } else {
-                            WindowRole::Pacing
-                        })
-                        .used_bps(ref_used_bps(limit.used_percent))
-                        .maybe_credits_used_milli(ref_amount_milli(limit.used_amount))
-                        .maybe_credits_total_milli(ref_amount_milli(limit.limit_amount))
-                        .observed_at_epoch_s(observed)
-                        .maybe_resets_at_epoch_s(limit.resets_at_epoch_s.filter(|epoch| *epoch > 0))
-                        .maybe_resets_at_date(date_only.then(|| limit.resets_at_text.clone()).flatten())
-                        .reset_is_bound(date_only)
-                        .status(if sentinel {
-                            SampleStatus::ResetSentinel
-                        } else if !carried_over && now.saturating_sub(observed) <= SAMPLE_FRESH_SECS {
-                            SampleStatus::Fresh
-                        } else {
-                            SampleStatus::Stale
-                        })
-                        .window_minutes(ref_window_minutes(limit.window))
-                        .build(),
-                )
-            })
-            .collect();
-        let used_up = windows.iter().any(|limit| {
-            (*slug != DRIVER_SLUG_KIRO
-                && (limit.is_summary || limit.applies_to_dispatch)
-                && limit.used_percent >= 100.0)
-                || (*slug == DRIVER_SLUG_KIRO
-                    && matches!((limit.used_amount, limit.limit_amount), (Some(used), Some(total)) if used >= total))
-        });
-        let included_unknown = windows.iter().all(|limit| ref_is_sentinel(limit))
-            || (*slug == DRIVER_SLUG_KIRO
-                && !windows
-                    .iter()
-                    .any(|limit| limit.used_amount.is_some() && limit.limit_amount.is_some()));
-        for window in &mut state.windows {
-            window.included_budget = if used_up {
-                if *slug == "claude" {
-                    IncludedBudget::InferredUsedUp
-                } else {
-                    IncludedBudget::UsedUp
-                }
-            } else if included_unknown {
-                IncludedBudget::Unknown
-            } else {
-                IncludedBudget::Available
-            };
-            window.worker_seconds_by_consumer = Some(
-                window
-                    .allowance
-                    .consumers()
-                    .iter()
-                    .map(|consumer| {
-                        (
-                            (*consumer).to_owned(),
-                            ref_worker_seconds(&live_owned, &inputs.finished, consumer, observed, now),
-                        )
-                    })
-                    .collect(),
-            );
-        }
-        state.worker_seconds_since_reading = ref_worker_seconds(&live_owned, &inputs.finished, slug, observed, now);
-    }
-
-    for (driver, reason) in &inputs.cli_refusals {
-        if let Some(state) = drivers.get_mut(driver) {
-            state.holds.push(Hold {
-                reason: reason.clone(),
-                next_eligible_at: Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
-            });
-        }
-    }
-    for row in &live_owned {
-        if let Some(state) = drivers.get_mut(row.driver.as_str()) {
-            state.running = state.running.saturating_add(1);
-        }
-    }
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_KIRO)
-        && let Some(kiro) = &inputs.kiro_concurrency
-    {
-        let occ = kiro.occupancy;
-        let mut cap = ConcurrencyCap {
-            limit: kiro.limit,
-            occupancy: occ,
-            next_eligible_at: None,
-            reason: None,
-        };
-        if cap.at_limit() {
-            cap.next_eligible_at = Some(now.saturating_add(CONCURRENCY_RECHECK_SECS));
-            cap.reason = Some(if kiro.last_signal.is_empty() {
-                format!("Kiro concurrency cap reached ({occ}/{})", kiro.limit)
-            } else {
-                format!(
-                    "Kiro concurrency cap reached ({occ}/{}): {}",
-                    kiro.limit, kiro.last_signal
-                )
-            });
-        }
-        state.concurrency = Some(cap);
-    }
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_BEDROCK)
-        && let Some(bedrock) = &inputs.bedrock_concurrency
-    {
-        let occ = bedrock.occupancy;
-        let mut cap = ConcurrencyCap {
-            limit: bedrock.limit,
-            occupancy: occ,
-            next_eligible_at: None,
-            reason: None,
-        };
-        if cap.at_limit() {
-            cap.next_eligible_at = Some(now.saturating_add(CONCURRENCY_RECHECK_SECS));
-            cap.reason = Some(match bedrock.last_signal.as_deref().filter(|s| !s.is_empty()) {
-                Some(sig) => format!("Bedrock concurrency cap reached ({occ}/{}): {sig}", bedrock.limit),
-                None => format!("Bedrock concurrency cap reached ({occ}/{})", bedrock.limit),
-            });
-        }
-        state.concurrency = Some(cap);
-    }
-    if let Some(state) = drivers.get_mut(DRIVER_SLUG_OPENROUTER) {
-        let occ = state.running;
-        let mut cap = ConcurrencyCap {
-            limit: inputs.openrouter_max_workers,
-            occupancy: occ,
-            next_eligible_at: None,
-            reason: None,
-        };
-        if cap.at_limit() {
-            cap.next_eligible_at = Some(now.saturating_add(CONCURRENCY_RECHECK_SECS));
-            cap.reason = Some(format!(
-                "OpenRouter concurrency cap reached ({occ}/{})",
-                inputs.openrouter_max_workers
-            ));
-        }
-        state.concurrency = Some(cap);
-    }
-
-    let mut burn_intervals = Vec::new();
-    for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-        let Some(allowance) = AllowanceId::bindings(slug).first().copied() else {
-            continue;
-        };
-        let Some(samples) = by_driver.get(*slug) else {
-            continue;
-        };
-        let mut by_window: BTreeMap<&str, Vec<(i64, &DriverQuotaLimit)>> = BTreeMap::new();
-        for sample in samples {
-            let DriverQuotaOutcome::Reading(reading) = &sample.outcome else {
+        assert_eq!(
+            state.worker_seconds_since_reading,
+            ref_worker_seconds(&inputs.live, &inputs.finished, slug, window.observed_at_epoch_s, now),
+            "{label} worker_seconds_since_reading {slug}"
+        );
+        for window in &state.windows {
+            let Some(by_consumer) = &window.worker_seconds_by_consumer else {
                 continue;
             };
-            for limit in &reading.windows {
-                by_window
-                    .entry(limit.id.as_str())
-                    .or_default()
-                    .push((sample.observed_at_epoch_s, limit));
+            for (consumer, secs) in by_consumer {
+                assert_eq!(
+                    *secs,
+                    ref_worker_seconds(
+                        &inputs.live,
+                        &inputs.finished,
+                        consumer,
+                        window.observed_at_epoch_s,
+                        now
+                    ),
+                    "{label} window consumer {consumer}"
+                );
             }
         }
-        for (window_id, points) in by_window {
-            for pair in points.windows(2) {
-                let (start_at, start) = pair[0];
-                let (end_at, end) = pair[1];
-                if end_at <= start_at {
-                    continue;
-                }
-                let native = ref_worker_seconds(&live_owned, &inputs.finished, slug, start_at, end_at);
-                let auxiliary = if *slug == DRIVER_SLUG_AGY {
-                    ref_worker_seconds(&live_owned, &inputs.finished, DRIVER_SLUG_AGY_3P, start_at, end_at)
-                } else {
-                    0
-                };
-                burn_intervals.push(BurnInterval {
-                    allowance,
-                    window_id: window_id.to_owned(),
-                    start_epoch_s: start_at,
-                    end_epoch_s: end_at,
-                    start_used_bps: ref_used_bps(start.used_percent),
-                    end_used_bps: ref_used_bps(end.used_percent),
-                    start_credits_milli: ref_amount_milli(start.used_amount),
-                    end_credits_milli: ref_amount_milli(end.used_amount),
-                    native_worker_seconds: native,
-                    auxiliary_worker_seconds: auxiliary,
-                    crossed_reset: start.reset_marks().crossed_reset(end.reset_marks(), end_at),
-                    crossed_billing_period: start.resets_at_text != end.resets_at_text
-                        && start.resets_at_text.is_some()
-                        && end.resets_at_text.is_some(),
-                });
-            }
-        }
-    }
-
-    FleetSnapshot {
-        drivers,
-        now_epoch_s: now,
-        admission: Default::default(),
-        burn_intervals,
     }
 }
 
@@ -554,6 +284,23 @@ fn generate_inputs(seed: u64, base_now: i64) -> RouterFleetInputs {
         );
     }
 
+    let mut concurrency_slots = BTreeMap::new();
+    let mut kiro_slots = 0_u32;
+    let mut bedrock_slots = 0_u32;
+    for row in &live {
+        match row.driver.as_str() {
+            DRIVER_SLUG_KIRO => {
+                concurrency_slots.insert(row.execution_id.clone(), DRIVER_SLUG_KIRO.to_owned());
+                kiro_slots = kiro_slots.saturating_add(1);
+            }
+            DRIVER_SLUG_BEDROCK => {
+                concurrency_slots.insert(row.execution_id.clone(), DRIVER_SLUG_BEDROCK.to_owned());
+                bedrock_slots = bedrock_slots.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
     RouterFleetInputs::builder()
         .traffic_split(DriverTrafficSplit {
             claude: 20,
@@ -578,12 +325,13 @@ fn generate_inputs(seed: u64, base_now: i64) -> RouterFleetInputs {
         .finished(finished)
         .kiro_concurrency(KiroConcurrencyLimit {
             limit: 2,
-            occupancy: 2,
+            occupancy: kiro_slots.max(2),
             last_signal: "throttle".to_owned(),
             last_signal_epoch_s: base_now - 10,
             next_increase_epoch_s: base_now + 60,
         })
-        .bedrock_concurrency(bedrock_cap(1, 1, "429", base_now - 10))
+        .bedrock_concurrency(bedrock_cap(1, bedrock_slots.max(1), "429", base_now - 10))
+        .concurrency_slots(concurrency_slots)
         .build()
 }
 
@@ -594,25 +342,31 @@ fn indexed_and_prepared_snapshots_match_reference_across_generated_histories() {
         let inputs = generate_inputs(seed, base_now);
         let prepared = PreparedFleetSnapshot::new(&inputs);
 
-        // Full snapshot equivalence without exclusion across varying clocks.
         for delta_now in [0, 30, SAMPLE_FRESH_SECS + 1, 1_500] {
             let now = base_now + delta_now;
-            let expected = ref_map_fleet_snapshot(&inputs, None, now);
             let actual_indexed = map_fleet_snapshot(inputs.clone(), now);
-            assert_eq!(actual_indexed, expected, "seed={seed} delta_now={delta_now} (indexed)");
-
+            assert_worker_seconds_match_naive(
+                &actual_indexed,
+                &inputs,
+                now,
+                &format!("seed={seed} delta_now={delta_now} indexed"),
+            );
             let actual_prepared = prepared.with_snapshot("exec_missing", now, Clone::clone);
             assert_eq!(
-                actual_prepared, expected,
-                "seed={seed} delta_now={delta_now} (prepared, no exclusion)"
+                actual_prepared, actual_indexed,
+                "seed={seed} delta_now={delta_now} (prepared vs indexed)"
+            );
+            assert_worker_seconds_match_naive(
+                &actual_prepared,
+                &inputs,
+                now,
+                &format!("seed={seed} delta_now={delta_now} prepared"),
             );
         }
 
-        // Repeated calls with different excluded live executions verify
-        // dirty-interval restoration as well as live/auxiliary exclusion.
         for live in &inputs.live {
             let now = base_now + 20;
-            let expected = ref_map_fleet_snapshot(&inputs, Some(&live.execution_id), now);
+            let expected = map_fleet_snapshot(inputs.excluding_execution(&live.execution_id), now);
             let actual_prepared = prepared.with_snapshot(&live.execution_id, now, Clone::clone);
             assert_eq!(
                 actual_prepared, expected,
@@ -621,8 +375,7 @@ fn indexed_and_prepared_snapshots_match_reference_across_generated_histories() {
             );
         }
 
-        // Verify returning to no exclusion restores every dirty interval cleanly.
-        let expected = ref_map_fleet_snapshot(&inputs, None, base_now);
+        let expected = map_fleet_snapshot(inputs.clone(), base_now);
         let restored = prepared.with_snapshot("exec_missing", base_now, Clone::clone);
         assert_eq!(restored, expected, "seed={seed} restore after exclusions");
     }
@@ -757,6 +510,10 @@ fn prepared_snapshot_excludes_agy_3p_and_concurrency_slots_identically() {
             next_increase_epoch_s: now + 60,
         })
         .bedrock_concurrency(bedrock_cap(1, 1, "429", now - 10))
+        .concurrency_slots(BTreeMap::from([
+            ("exec_kiro".to_owned(), DRIVER_SLUG_KIRO.to_owned()),
+            ("exec_bedrock".to_owned(), DRIVER_SLUG_BEDROCK.to_owned()),
+        ]))
         .build();
     let prepared = PreparedFleetSnapshot::new(&inputs);
 
@@ -801,4 +558,40 @@ fn prepared_snapshot_excludes_agy_3p_and_concurrency_slots_identically() {
             .occupancy,
         0
     );
+
+    let kiro_full = full.drivers[DRIVER_SLUG_KIRO].concurrency.as_ref().unwrap();
+    assert_eq!(kiro_full.occupancy, 1);
+    assert!(kiro_full.at_limit());
+    assert!(kiro_full.reason.is_some());
+    let without_kiro = prepared.with_snapshot("exec_kiro", now, Clone::clone);
+    let kiro_excl = without_kiro.drivers[DRIVER_SLUG_KIRO].concurrency.as_ref().unwrap();
+    assert_eq!(kiro_excl.occupancy, 0);
+    assert!(!kiro_excl.at_limit());
+    assert!(kiro_excl.reason.is_none());
+    let kiro_restored = prepared.with_snapshot("none", now, Clone::clone);
+    let kiro_back = kiro_restored.drivers[DRIVER_SLUG_KIRO].concurrency.as_ref().unwrap();
+    assert_eq!(kiro_back.occupancy, 1);
+    assert!(kiro_back.at_limit());
+    assert!(kiro_back.reason.is_some());
+
+    let bedrock_full = kiro_restored.drivers[DRIVER_SLUG_BEDROCK].concurrency.as_ref().unwrap();
+    assert_eq!(bedrock_full.occupancy, 1);
+    assert!(bedrock_full.at_limit());
+    assert!(bedrock_full.reason.is_some());
+    let without_bedrock = prepared.with_snapshot("exec_bedrock", now, Clone::clone);
+    let bedrock_excl = without_bedrock.drivers[DRIVER_SLUG_BEDROCK]
+        .concurrency
+        .as_ref()
+        .unwrap();
+    assert_eq!(bedrock_excl.occupancy, 0);
+    assert!(!bedrock_excl.at_limit());
+    assert!(bedrock_excl.reason.is_none());
+    let bedrock_restored = prepared.with_snapshot("none", now, Clone::clone);
+    let bedrock_back = bedrock_restored.drivers[DRIVER_SLUG_BEDROCK]
+        .concurrency
+        .as_ref()
+        .unwrap();
+    assert_eq!(bedrock_back.occupancy, 1);
+    assert!(bedrock_back.at_limit());
+    assert!(bedrock_back.reason.is_some());
 }

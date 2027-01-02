@@ -71,7 +71,7 @@ fn assert_arm_size_mismatch(verdict: &ExperimentVerdict) {
 }
 
 #[test]
-fn live_capture_cannot_flip_a_completed_sample_and_rollback_reproduces_the_flip() {
+fn live_capture_cannot_flip_a_completed_sample() {
     let mut families = families();
     let options = options();
     let baseline = verdict(&families, &options);
@@ -86,24 +86,6 @@ fn live_capture_cannot_flip_a_completed_sample_and_rollback_reproduces_the_flip(
     live.cache_read_tokens = None;
     families[0].post_merge_runs.push(live);
     assert_eq!(verdict(&families, &options), baseline);
-    let live_sample = ExperimentOutcomesOptions {
-        legacy_live_verdict: true,
-        ..options.clone()
-    };
-    // The live sample picks up the run without tokens. One run in 61 is within
-    // the tolerance, so it is reported as left out.
-    assert_eq!(
-        verdict(&families, &live_sample).caveats,
-        ["Left out for missing or partial token data: 1 of 31 treatment and 0 of 30 control runs."]
-    );
-    let legacy = ExperimentOutcomesOptions {
-        legacy_verdict_rules: true,
-        ..live_sample
-    };
-    assert_eq!(
-        verdict(&families, &legacy).state,
-        ExperimentVerdictState::NoClearDifference
-    );
     for status in ["running", "waiting_human", "waiting_review", "waiting_merge"] {
         let live = families[0].post_merge_runs.last_mut().unwrap();
         live.execution_status = status.into();
@@ -293,28 +275,9 @@ fn sonnet_gate_counts_exclude_live_runs_and_families_until_settled_on_both_paths
             event_records: use_event_records.then_some(events.as_slice()),
             ..options()
         };
-        let legacy_opts = ExperimentOutcomesOptions {
-            legacy_live_verdict: true,
-            ..settled_opts.clone()
-        };
 
-        // Flag off (legacy): live runs and live-only families advance both gates
-        // and the unmeasured live run suppresses the verdict.
-        let before = super::super::build_experiment_outcomes_with_options(&families, &legacy_opts)
-            .health
-            .unwrap()
-            .overall;
-        assert_eq!(before.arms[0].comparison_projection.observed, 32);
-        assert_eq!(before.arms[0].guardrail_projection.as_ref().unwrap().observed, 33);
-        assert_eq!(before.arms[1].comparison_projection.observed, 31);
-        assert_eq!(before.arms[1].guardrail_projection.as_ref().unwrap().observed, 31);
-        assert_eq!(
-            before.verdict.as_ref().unwrap().cannot_tell_reason.as_deref(),
-            Some("too much token data is missing")
-        );
-
-        // Flag on (settled): live runs and live-only families leave both gates
-        // and the verdict unchanged.
+        // Live runs and live-only families leave both gates and the verdict
+        // unchanged until they settle.
         let after = super::super::build_experiment_outcomes_with_options(&families, &settled_opts)
             .health
             .unwrap()
@@ -393,18 +356,6 @@ fn family_guardrails_and_reached_stage_comparison_exclude_live_runs_until_settle
             until_epoch_s: Some(1_000),
             ..Default::default()
         };
-        let legacy_opts = ExperimentOutcomesOptions {
-            legacy_live_verdict: true,
-            ..settled_opts.clone()
-        };
-
-        let legacy_arm = &super::super::build_experiment_outcomes_with_options(&families, &legacy_opts)
-            .health
-            .unwrap()
-            .overall
-            .arms[0];
-        assert_eq!(legacy_arm.comparison_projection.observed, 1);
-        assert_eq!(legacy_arm.guardrail_projection.as_ref().unwrap().observed, 2);
 
         let settled_arm = &super::super::build_experiment_outcomes_with_options(&families, &settled_opts)
             .health

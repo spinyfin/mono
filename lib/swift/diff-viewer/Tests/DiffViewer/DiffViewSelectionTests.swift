@@ -74,4 +74,48 @@ final class DiffViewSelectionTests: XCTestCase {
         XCTAssertEqual(reported, [second])
         XCTAssertEqual(view.visibleFile, second)
     }
+
+    func testPickedRangeBindingEnablesPickingAndReportsPicks() {
+        let document = diffDocument(addedFile("a.swift", lines: ["one", "two"]))
+        let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 2)
+        var picked: DiffLineRange?
+        var reported: [DiffPickedLines] = []
+        let wrapper = DiffView(document: document,
+                               pickedRange: Binding(get: { picked }, set: { picked = $0 }),
+                               onPickedLinesChange: { if let pick = $0 { reported.append(pick) } })
+        let coordinator = wrapper.makeCoordinator()
+        let view = wrapper.makeView(coordinator: coordinator)
+        view.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+        wrapper.update(view, coordinator: coordinator)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(view.linePickingEnabled)
+
+        view.canvas.pick(address, extending: false)
+        XCTAssertEqual(picked, DiffLineRange(first: address, last: address))
+        XCTAssertEqual(reported.first?.firstText, "two")
+        XCTAssertEqual(reported.first?.hunkID, document.files[0].hunks[0].id)
+
+        picked = nil
+        wrapper.update(view, coordinator: coordinator)
+        XCTAssertNil(view.pickedRange)
+    }
+
+    func testMarksReachTheViewAndClicksComeBack() {
+        let document = diffDocument(addedFile("a.swift", lines: ["one"]))
+        let address = DiffLineAddress(file: document.files[0].id, side: .new, lineNumber: 1)
+        let marks = [DiffLineMark(id: "m", address: address, symbol: "!", accessibilityLabel: "Question")]
+        var clicked: [String] = []
+        let wrapper = DiffView(document: document, marks: marks, onMarkClick: { clicked.append($0.id) })
+        let coordinator = wrapper.makeCoordinator()
+        let view = wrapper.makeView(coordinator: coordinator)
+        view.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+        wrapper.update(view, coordinator: coordinator)
+        view.layoutSubtreeIfNeeded()
+        _ = view.bitmap(scale: 1)
+        XCTAssertEqual(view.marks, marks)
+        let hit = view.canvas.gutterMarkHits.first { $0.value.id == "m" }
+        XCTAssertNotNil(hit)
+        view.canvas.onMarkClick?(marks[0])
+        XCTAssertEqual(clicked, ["m"])
+    }
 }

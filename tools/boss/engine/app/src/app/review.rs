@@ -164,7 +164,7 @@ pub(super) struct MergeExecutionInput {
 /// standing request is separate (`merge_intent::review_section_allows_settle`)
 /// and still holds the merge until the current head's AI review clears.
 /// Keep this distinction documented in `tools/boss/docs/merge-intent.md`.
-pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: boss_protocol::rpc::MergeWhenReady) {
     let Dispatch {
         server_state,
         work_db,
@@ -175,14 +175,11 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
         session_id,
         ..
     } = ctx;
-    let FrontendRequest::MergeWhenReady {
+    let boss_protocol::rpc::MergeWhenReady {
         work_item_id,
         confirmed_revisions,
         design_plan_consent,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let basis = resolve_write_basis(
         &server_state,
         peer_pid,
@@ -849,11 +846,6 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     .maybe_pinned_design_plan_head_sha(pinned_design_plan_head_sha)
                     .maybe_caller_expected_head_sha(expected_head_sha)
                     .recv_instant(recv_instant)
-                    .transient_retry_enabled(
-                        server_state
-                            .feature_flags
-                            .is_enabled(boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG),
-                    )
                     .build();
                 // Spawn the GitHub interaction so the main loop isn't blocked.
                 boss_task_scope::spawn(async move {
@@ -942,10 +934,6 @@ pub(super) struct DirectMergeArmRequest {
     /// transition.
     #[builder(default)]
     pub reply_already_sent: bool,
-    /// Mirrors the `merge_transient_retry` feature flag. When false, temporary
-    /// GitHub failures refuse the request immediately without scheduling a retry.
-    #[builder(default = merge_when_ready::merge_transient_retry_enabled())]
-    pub transient_retry_enabled: bool,
 }
 
 /// Persist confirmation, call `gh pr merge --auto --squash`, record the
@@ -973,7 +961,6 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         caller_expected_head_sha,
         recv_instant,
         reply_already_sent,
-        transient_retry_enabled,
     } = req;
     tracing::info!(
         work_item_id = %work_item_id,
@@ -1287,7 +1274,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
             }
             tracing::info!(request_id = %request_id, elapsed_ms = publication_started.elapsed().as_secs_f64() * 1000.0, "merge request board publication completed");
         }
-        Err(err) if err.is::<merge_when_ready::MergeNotAnswered>() && transient_retry_enabled => {
+        Err(err) if err.is::<merge_when_ready::MergeNotAnswered>() => {
             let error = err
                 .downcast_ref::<merge_when_ready::MergeNotAnswered>()
                 .expect("typed temporary error");
@@ -2604,7 +2591,7 @@ pub(super) fn refuse_merge_when_ready_typed(
     );
 }
 
-pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: boss_protocol::rpc::OpenReviewTerminal) {
     let Dispatch {
         server_state,
         work_db,
@@ -2612,9 +2599,7 @@ pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequ
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::OpenReviewTerminal { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::OpenReviewTerminal { work_item_id } = req;
     let progress = TerminalPreparation::new(sink.clone(), request_id.clone(), work_item_id.clone());
     let details = progress
         .run("Finding PR workspace details", async {
@@ -2672,7 +2657,10 @@ pub(super) async fn handle_open_review_terminal(ctx: Dispatch, req: FrontendRequ
 /// own pane is already using. Sending back the path is enough; there is
 /// no matching release handler because the lease belongs to the worker,
 /// not to this terminal window.
-pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_open_live_workspace_terminal(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::OpenLiveWorkspaceTerminal,
+) {
     let Dispatch {
         server_state,
         work_db,
@@ -2680,9 +2668,7 @@ pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: Fron
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::OpenLiveWorkspaceTerminal { work_item_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::OpenLiveWorkspaceTerminal { work_item_id } = req;
     let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
@@ -2736,11 +2722,9 @@ pub(super) async fn handle_open_live_workspace_terminal(ctx: Dispatch, req: Fron
     );
 }
 
-pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_release_review_terminal(ctx: Dispatch, req: boss_protocol::rpc::ReleaseReviewTerminal) {
     let Dispatch { server_state, .. } = ctx;
-    let FrontendRequest::ReleaseReviewTerminal { lease_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::ReleaseReviewTerminal { lease_id } = req;
     {
         let cube_client = server_state.cube_client.clone();
         boss_task_scope::spawn(async move {

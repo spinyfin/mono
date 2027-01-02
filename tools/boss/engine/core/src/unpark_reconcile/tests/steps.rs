@@ -73,6 +73,7 @@ async fn a_conflicting_pr_enters_the_conflict_resolution_path() {
     let pr = "https://github.com/foo/bar/pull/7203";
     let chore = f.chore_in_review("conflicting", pr);
     f.park(&chore);
+    f.db.record_merge_intent(&chore, pr, None).unwrap();
     f.probe.set_with_base_head(pr, open_conflicting(), "base-1", "head-1");
     assert!(f.db.active_conflict_resolution_for_work_item(&chore).unwrap().is_none());
 
@@ -98,12 +99,13 @@ async fn a_conflicting_pr_enters_the_conflict_resolution_path() {
 }
 
 #[tokio::test]
-async fn with_the_mechanical_rebase_rung_on_the_conflict_goes_to_the_poller_remediator() {
+async fn with_the_poller_remediator_the_conflict_goes_to_the_bounded_queue() {
     let ladder = Arc::new(RecordingLadder::default());
     let f = Fixture::with_ladder(ladder.clone());
     let pr = "https://github.com/foo/bar/pull/7212";
     let chore = f.chore_in_review("ladder", pr);
     f.park(&chore);
+    f.db.record_merge_intent(&chore, pr, None).unwrap();
     f.probe.set_with_base_head(pr, open_conflicting(), "base-1", "head-1");
 
     let outcome = f.unpark_and_reconcile(&chore).await;
@@ -134,6 +136,7 @@ async fn a_conflict_already_being_resolved_is_reported_not_routed_again() {
     let f = Fixture::new();
     let pr = "https://github.com/foo/bar/pull/7204";
     let chore = f.chore_in_review("conflict-in-flight", pr);
+    f.db.record_merge_intent(&chore, pr, None).unwrap();
     f.probe.set_with_base_head(pr, open_conflicting(), "base-1", "head-1");
     // The poller finds the conflict before the park and a worker takes the fix.
     reconcile_one(

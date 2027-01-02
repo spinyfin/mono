@@ -12,8 +12,23 @@ struct DemoError: Error {
 }
 
 struct DemoOptions {
+    struct LineSpec: Equatable {
+        var path: String
+        var side: DiffSide
+        var first: Int
+        var last: Int
+    }
+
+    struct MarkSpec: Equatable {
+        var path: String
+        var side: DiffSide
+        var line: Int
+        var symbol: String
+        var count: Int?
+    }
+
     enum Command: String {
-        case capture, bench, time
+        case capture, bench, time, context
     }
 
     enum Appearance: String {
@@ -28,6 +43,7 @@ struct DemoOptions {
            diff_viewer_demo capture <old> <new> --output <png> [options]
            diff_viewer_demo bench <patch> [--output <json>] [options]
            diff_viewer_demo time <old> <new> [--runs <n>]
+           diff_viewer_demo context <corpus.json> [--output <json>]
 
     A patch alone is coloured from its hunks. Two files have their diff computed.
 
@@ -47,9 +63,21 @@ struct DemoOptions {
       --scroll-to <path>       bring a file to the top
       --scroll-by <x>,<y>      then scroll by this many points
       --select <x>,<y>,<x>,<y> then select between two points of the view
+      --pick <path>:<side>:<line>[-<last>]
+                               pick lines, on old or new side
+      --hover <path>:<side>:<line>
+                               show the add button on a line
+      --mark <path>:<side>:<line>:<symbol>[:<count>]
+                               add a gutter mark; repeatable
+      --inline-content <path>:<side>:<line>[-<last>]
+                               show an example conversation below a line or
+                               range; repeatable
+      --keys <characters>     send keys before capture (enables line picking)
       --moves on|off           show moved code as moves, default on
       --wrap on|off            wrap Markdown and prose in comments/strings,
                                default on
+      --context patch|syntax   initial unchanged context, default patch
+      --inline-count <n>       bench only: insert n example conversations
       --expand closed|step|all after the view settles, leave gaps closed,
                                open 20 lines in each, or open them fully
       --runs <n>               times to compute the diff, default 20
@@ -74,8 +102,45 @@ struct DemoOptions {
     var select: (from: CGPoint, to: CGPoint)?
     var showsMoves = true
     var wrapsLines = true
+    var contextPolicy = DiffContextPolicy.patch
     /// Nil leaves gaps as the view loaded them.
     var expand: DiffContextExpand?
+    var keys = ""
+    var pick: LineSpec?
+    var hover: LineSpec?
+    var marks: [MarkSpec] = []
+    var inlineContent: [LineSpec] = []
+    var inlineCount = 0
+
+    private static func side(_ text: Substring, invalid: DemoError) throws -> DiffSide {
+        switch text {
+        case "old": return .old
+        case "new": return .new
+        default: throw invalid
+        }
+    }
+
+    private static func lineSpec(_ value: String, invalid: DemoError) throws -> LineSpec {
+        let parts = value.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty else { throw invalid }
+        let lines = parts[2].split(separator: "-", omittingEmptySubsequences: false)
+        guard lines.count <= 2,
+              let first = Int(lines[0]), first > 0,
+              let last = lines.count == 1 ? first : Int(lines[1]), last >= first
+        else { throw invalid }
+        return LineSpec(path: String(parts[0]), side: try side(parts[1], invalid: invalid),
+                        first: first, last: last)
+    }
+
+    private static func markSpec(_ value: String, invalid: DemoError) throws -> MarkSpec {
+        let parts = value.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false)
+        guard parts.count >= 4, !parts[0].isEmpty, !parts[3].isEmpty,
+              let line = Int(parts[2]), line > 0 else { throw invalid }
+        let count = parts.count == 5 ? Int(parts[4]) : nil
+        guard parts.count == 4 || count != nil else { throw invalid }
+        return MarkSpec(path: String(parts[0]), side: try side(parts[1], invalid: invalid),
+                        line: line, symbol: String(parts[3]), count: count)
+    }
 
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
@@ -95,8 +160,10 @@ struct DemoOptions {
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
             let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
-                              "--size", "--scale", "--moves", "--wrap"]
-            if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
+                              "--size", "--scale", "--moves", "--wrap", "--context", "--inline-count"]
+            let captureOnlyRejected = ["--highlight", "--inline-count"]
+            if command == .bench ? !benchmarks.contains(argument)
+                : captureOnlyRejected.contains(argument) {
                 throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
             }
             switch argument {
@@ -140,12 +207,28 @@ struct DemoOptions {
                 let parts = value.split(separator: ",").compactMap { Double($0) }
                 guard parts.count == 4 else { throw invalid }
                 select = (CGPoint(x: parts[0], y: parts[1]), CGPoint(x: parts[2], y: parts[3]))
+            case "--keys":
+                keys = value
+            case "--pick":
+                pick = try Self.lineSpec(value, invalid: invalid)
+            case "--hover":
+                hover = try Self.lineSpec(value, invalid: invalid)
+            case "--mark":
+                marks.append(try Self.markSpec(value, invalid: invalid))
+            case "--inline-content":
+                inlineContent.append(try Self.lineSpec(value, invalid: invalid))
+            case "--inline-count":
+                guard let number = Int(value), (0...1_000).contains(number) else { throw invalid }
+                inlineCount = number
             case "--moves":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 showsMoves = value == "on"
             case "--wrap":
                 guard ["on", "off"].contains(value) else { throw invalid }
                 wrapsLines = value == "on"
+            case "--context":
+                guard ["patch", "syntax"].contains(value) else { throw invalid }
+                contextPolicy = value == "syntax" ? .syntax() : .patch
             case "--expand":
                 switch value {
                 case "closed": expand = nil
@@ -156,6 +239,11 @@ struct DemoOptions {
             default:
                 throw DemoError.usage("unknown option '\(argument)'")
             }
+        }
+        if command == .context {
+            guard inputs.count == 1 else { throw DemoError.usage("context needs a corpus file") }
+            self.output = output.map(url)
+            return
         }
         if command == .time {
             guard inputs.count == 2 else { throw DemoError.usage("'time' needs an old and a new file") }

@@ -290,8 +290,8 @@ impl WorkerCompletionHandler {
 
         // Whether the health-alone arm may carry the finalize decision
         // *at all* for this run, on top of `health_alone_satisfies`'s
-        // per-kind evidence question. With `run_done_proposals_seam` on,
-        // it may not until the worker has said so itself.
+        // per-kind evidence question. It may not until the worker has
+        // said so itself.
         //
         // This health-alone gate does not apply to merged, merge-queue,
         // or conflict-cleared evidence. Those arms still pass through the
@@ -330,30 +330,25 @@ impl WorkerCompletionHandler {
         // non-revision run that declared `no_changes_needed`, even when its
         // PR has merged. With the switch off a merged PR still finalizes such
         // a run to `done`.
-        let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
-        let (declared_delivered, declared_at_all) = if declaration_required {
-            match self.work_db.execution_run_done_outcome(execution_id) {
-                Ok(outcome) => (
-                    outcome == Some(boss_protocol::RunDoneOutcome::Delivered),
-                    outcome.is_some(),
-                ),
-                Err(err) => {
-                    // Fails OPEN, matching every other proposals-first read
-                    // in this subsystem: a storage error must not be able to
-                    // hold a finished run open forever. The legacy inference
-                    // carries the decision for this Stop and the WARN says
-                    // it did.
-                    tracing::warn!(
-                        execution_id,
-                        ?err,
-                        "run_done gate: declaration lookup failed; allowing the legacy health-alone \
-                         inference to carry this Stop rather than holding the run open",
-                    );
-                    (true, true)
-                }
+        let (declared_delivered, declared_at_all) = match self.work_db.execution_run_done_outcome(execution_id) {
+            Ok(outcome) => (
+                outcome == Some(boss_protocol::RunDoneOutcome::Delivered),
+                outcome.is_some(),
+            ),
+            Err(err) => {
+                // Fails OPEN, matching every other proposals-first read
+                // in this subsystem: a storage error must not be able to
+                // hold a finished run open forever. The legacy inference
+                // carries the decision for this Stop and the WARN says
+                // it did.
+                tracing::warn!(
+                    execution_id,
+                    ?err,
+                    "run_done gate: declaration lookup failed; allowing the legacy health-alone \
+                     inference to carry this Stop rather than holding the run open",
+                );
+                (true, true)
             }
-        } else {
-            (true, true)
         };
 
         let inner = match probe.state {
@@ -658,15 +653,12 @@ impl WorkerCompletionHandler {
     /// recovery and its accounting). A stamped outcome other than
     /// `delivered` still returns false, so those declarations stay with
     /// [`Self::await_run_done_declaration`] rather than completing as a
-    /// successful delivery. With it off, retains the legacy early gate.
+    /// successful delivery.
     ///
-    /// Shares the exact `worker_proposals` + `run_done_proposals_seam` gate
-    /// [`Self::evaluate_satisfied_deliverable_on_stop`]'s health-alone arm
-    /// uses (see that function's `declaration_required` comment for the
-    /// full rationale): with the seam off, every declaration read is a
-    /// no-op and this always returns `true` — the legacy inference-only
-    /// behaviour. With the seam on, only a `delivered` declaration may
-    /// carry a primary execution's staged-URL finalize.
+    /// Shares the health-alone declaration gate
+    /// [`Self::evaluate_satisfied_deliverable_on_stop`] uses: only a
+    /// `delivered` declaration may carry a primary execution's staged-URL
+    /// finalize.
     pub(super) fn primary_staged_url_may_finalize(
         &self,
         execution_id: &str,
@@ -674,7 +666,6 @@ impl WorkerCompletionHandler {
         source: crate::recovery::RecoverySource,
     ) -> bool {
         let recovery_only = self.feature_flags.worker_terminal_policy().inference_recovery_only;
-        let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         match self.work_db.execution_run_done_outcome(execution_id) {
             Ok(outcome) => {
                 if recovery_only {
@@ -693,9 +684,6 @@ impl WorkerCompletionHandler {
                         );
                     }
                     return allowed;
-                }
-                if !declaration_required {
-                    return true;
                 }
                 outcome == Some(boss_protocol::RunDoneOutcome::Delivered)
             }

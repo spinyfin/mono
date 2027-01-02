@@ -15,23 +15,22 @@
 //! [`MAX_AUTOMATIC_MERGES`]; new equivalent repairs get a fresh allowance.
 
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
-    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
+    MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED, MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED,
     MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
 };
 
 use crate::merge_conflict_handoff::{ConflictReport, ConflictReportOutcome, ConflictSource, report_conflict};
 use crate::merge_mechanism::MergeMechanism;
 use crate::merge_when_ready::{
-    DirectMergeExecutor, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict,
-    merge_transient_retry_enabled, schedule_merge_retry,
+    DirectMergeExecutor, DirectMergeSuccess, MergeNotAnswered, MergeabilityUnsettled, WaitingForChecks,
+    is_merge_conflict, schedule_merge_retry,
 };
 use crate::work::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentEnd, MergeIntentRearm,
@@ -46,17 +45,6 @@ const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 pub struct SettleOptions {
     /// Automatically re-review a head published by engine repairs.
     pub auto_review_bounce: bool,
-    /// End scope/decision escalations on the Ready card instead of asking.
-    pub repair_return_to_ready: bool,
-    /// Whether `merge_intent_keep_minor_review_fix` is enabled.
-    pub keep_minor_review_fix: bool,
-    /// Whether `merge_intent_delta_ai_review` is enabled.
-    pub delta_ai_review: bool,
-    /// Whether `merge_flow_review_wakeup` is enabled. When on, bounce
-    /// settlement continues in the same pass after attaching an already-
-    /// completed full-pair review, and recorded delta batches use retry backoff.
-    /// When off, bounce only records progress and failed batches retry immediately.
-    pub review_wakeup: bool,
 }
 
 /// Runtime options pairing [`SettleOptions`] with the
@@ -131,53 +119,6 @@ impl DeltaReviewDispatcher for LiveDeltaReviewDispatcher {
 /// Each automatic fix is already bounded by its own budget; this bounds a
 /// merge that keeps being accepted and keeps not completing.
 pub(crate) const MAX_AUTOMATIC_MERGES: i64 = 3;
-
-/// How many settles in a row may find GitHub unreachable before the request
-/// ends, when `merge_transient_retry` is off. A momentary outage must not
-/// cancel a person's Merge click; an outage that outlasts this many settles
-/// is reported as what it is. When the flag is on, durable bounded retries
-/// replace this in-memory allowance.
-pub(crate) const MAX_UNANSWERED_REMERGES: u32 = 5;
-
-/// One request's run of unanswered re-requests, with what it takes to tell
-/// whether the request still stands.
-struct UnansweredRemerges {
-    work_item_id: String,
-    pr_url: String,
-    tries: u32,
-}
-
-/// Consecutive re-requests that got no answer from GitHub, per request id.
-/// Kept in memory: a restart gives a request a fresh allowance, which only
-/// delays the sentence a long outage ends with. Entries for requests that
-/// ended some other way (a new head, withdrawn, merged) are dropped the next
-/// time any request records a try, so the map only ever holds live requests.
-static UNANSWERED_REMERGES: LazyLock<Mutex<HashMap<String, UnansweredRemerges>>> = LazyLock::new(Default::default);
-
-fn note_unanswered_remerge(db: &WorkDb, intent: &MergeIntent) -> u32 {
-    let mut counts = UNANSWERED_REMERGES.lock().unwrap_or_else(|e| e.into_inner());
-    counts.retain(|id, run| {
-        id == &intent.id
-            || matches!(
-                db.active_merge_intent(&run.work_item_id, &run.pr_url),
-                Ok(Some(active)) if active.id == *id
-            )
-    });
-    let run = counts.entry(intent.id.clone()).or_insert_with(|| UnansweredRemerges {
-        work_item_id: intent.work_item_id.clone(),
-        pr_url: intent.pr_url.clone(),
-        tries: 0,
-    });
-    run.tries += 1;
-    run.tries
-}
-
-fn forget_unanswered_remerges(intent_id: &str) {
-    UNANSWERED_REMERGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(intent_id);
-}
 
 /// Why a merge may be requested again without asking the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,10 +222,10 @@ enum Outcome {
 struct Facts {
     /// The fixes it started since the merge was requested.
     remediation: MergeIntentRemediation,
-    /// A finished repair (or automatic review-finding revision when enabled)
-    /// records the current head. A started or failed attempt alone cannot
-    /// account for it. Semantic review compares the whole repaired patch with
-    /// the original approval before submission.
+    /// A finished repair (or automatic review-finding revision) records the
+    /// current head. A started or failed attempt alone cannot account for it.
+    /// Semantic review compares the whole repaired patch with the original
+    /// approval before submission.
     head_accounted_for: bool,
     /// `current_head` was durably re-approved by an automatic delta review or
     /// trivial review-fix skip (`delta_review_approved`).
@@ -296,9 +237,6 @@ struct Facts {
     /// The product's Trunk submission was cancelled for a review fix and is
     /// kept until the hold is released, so there is something to resubmit.
     held_submission: bool,
-    /// Whether the kill switch `merge_intent_keep_minor_review_fix` is enabled.
-    /// Default false falls back to ending the request on any review-finding revision.
-    keep_minor_review_fix: bool,
 }
 
 fn short(sha: &str) -> &str {
@@ -371,17 +309,6 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     };
     let has_review_fix = remediation.review_fix_revisions > 0
         || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
-    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) && !facts.keep_minor_review_fix {
-        return Outcome::Return(MergeIntentEnd {
-            status: MERGE_INTENT_INVALIDATED,
-            reason: MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-            detail: Some(
-                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
-                    .to_owned(),
-            ),
-            decided_head_sha: current_head.map(str::to_owned),
-        });
-    }
     let unchanged = approved == current;
     // A submission taken out of the queue for a review fix goes back in even
     // when the fix left the approved head as it was.
@@ -784,31 +711,6 @@ async fn settle(
 }
 
 #[cfg(test)]
-async fn settle_with_options(
-    db: &WorkDb,
-    candidate: &PendingMergeCheck,
-    executor: &dyn DirectMergeExecutor,
-    review: &dyn boss_engine_merge_intent_review::RepairReview,
-    keep_minor_review_fix: bool,
-) -> anyhow::Result<Option<Settled>> {
-    settle_with_delta_options(
-        db,
-        candidate,
-        executor,
-        review,
-        None,
-        SettleOptions {
-            auto_review_bounce: false,
-            repair_return_to_ready: false,
-            keep_minor_review_fix,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
-    )
-    .await
-}
-
-#[cfg(test)]
 async fn settle_with_delta_options(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
@@ -1046,18 +948,14 @@ async fn settle_with_remediation_options(
         return end_request(db, &intent, end, parked_trunk.as_ref());
     }
 
-    // The bounce switch owns retries of reviews it admitted, independently of
-    // the older semantic-delta switch. Turning it off stops new bounce batches.
-    // A stale bounce after approval or a later head move must not redirect.
+    // The bounce switch owns retries of reviews it admitted. Turning it off
+    // stops new bounce batches, so delta review is only available when no
+    // bounce is live for this head. A stale bounce after approval or a later
+    // head move must not redirect.
     let bounce_for_head = intent
         .head_bounce
         .as_ref()
         .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
-    let delta_ai_review = if bounce_for_head.is_some() {
-        options.auto_review_bounce
-    } else {
-        options.delta_ai_review
-    };
     let delta_review = delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
     if !options.auto_review_bounce
         && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -1113,10 +1011,7 @@ async fn settle_with_remediation_options(
         observe_wait(db, &candidate.work_item_id, not_ready_wait_reason(&task));
         return Ok(None);
     }
-    if delta_ai_review
-        && delta_review.is_some()
-        && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())?
-    {
+    if delta_review.is_some() && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())? {
         let head = current_head
             .as_deref()
             .expect("recoverable diff-check hold verified current head");
@@ -1153,7 +1048,7 @@ async fn settle_with_remediation_options(
     }
     if review_fix_settlement
         && let Some(head) = current_head.as_deref()
-        && db.merge_intent_review_fix_skip_allowed(&intent, options.keep_minor_review_fix, options.delta_ai_review)
+        && db.merge_intent_review_fix_skip_allowed(&intent)
         && matches!(
             intent.reason.as_deref(),
             Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX | MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -1166,8 +1061,6 @@ async fn settle_with_remediation_options(
             &candidate.pr_url,
             head,
             None,
-            options.keep_minor_review_fix,
-            options.delta_ai_review,
         )?;
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
             return Ok(Some(Settled::ReviewProgress));
@@ -1253,7 +1146,7 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
-                        if delta_ai_review && let Some(dispatcher) = delta_review {
+                        if let Some(dispatcher) = delta_review {
                             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
                                 db.report_merge_intent_delta_review_failure(&intent.id, &format!(
                                 "Automatic repair review failed after {attempts} batches on commit {head}; last batch: {batch_id}. Restore review after resolving the review failure."
@@ -1261,14 +1154,8 @@ async fn settle_with_remediation_options(
                                 return Ok(None);
                             }
                             return Ok(
-                                match continuation::dispatch_delta_review_for_head(
-                                    db,
-                                    &intent,
-                                    head,
-                                    dispatcher,
-                                    options.review_wakeup,
-                                )
-                                .await?
+                                match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                    .await?
                                 {
                                     continuation::Assessment::Unchanged => None,
                                     _ => Some(Settled::ReviewProgress),
@@ -1277,19 +1164,13 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::NotDispatched => {
-                        if delta_ai_review && let Some(dispatcher) = delta_review {
+                        if let Some(dispatcher) = delta_review {
                             let head_accounted = db.merge_intent_repaired_head(&intent, head)?
                                 || db.merge_intent_review_fix_head_accounted(&intent, head)?;
                             if head_accounted {
                                 return Ok(
-                                    match continuation::dispatch_delta_review_for_head(
-                                        db,
-                                        &intent,
-                                        head,
-                                        dispatcher,
-                                        options.review_wakeup,
-                                    )
-                                    .await?
+                                    match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
+                                        .await?
                                     {
                                         continuation::Assessment::Unchanged => None,
                                         _ => Some(Settled::ReviewProgress),
@@ -1321,7 +1202,6 @@ async fn settle_with_remediation_options(
         })
         .can_remerge(merges_directly(db, &candidate.product_id))
         .held_submission(held_submission)
-        .keep_minor_review_fix(options.keep_minor_review_fix)
         .build();
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => {
@@ -1332,7 +1212,6 @@ async fn settle_with_remediation_options(
             if db.is_merge_intent_awaiting_owner_decision(&intent.id, head.as_deref())? {
                 return Ok(None);
             }
-            forget_unanswered_remerges(&intent.id);
             let held = db.hold_merge_intent_for_owner_decision(&intent.id, head.as_deref(), cause, &detail, false)?;
             Ok(held.then_some(Settled::ReviewProgress))
         }
@@ -1354,14 +1233,6 @@ async fn settle_with_remediation_options(
             end_request(db, &intent, end, parked_trunk.as_ref())
         }
         Outcome::Return(mut end) => {
-            if end.reason == MERGE_INTENT_REASON_NON_REMEDIATION_REVISION
-                && let Ok(ctx) = db.merge_intent_review_fix_context(&intent)
-                && let Some(name) = ctx.latest_revision_name
-            {
-                end.detail = Some(format!(
-                    "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
-                ));
-            }
             if end.reason == MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION
                 && let Some(head) = current_head.as_deref()
             {
@@ -1379,7 +1250,7 @@ async fn settle_with_remediation_options(
                             &intent,
                             &head,
                             review,
-                            delta_ai_review.then_some(delta_review).flatten(),
+                            delta_review,
                             RemediationSettleOptions {
                                 settle: options,
                                 remediation_diff_review,
@@ -1465,7 +1336,6 @@ fn end_request(
     end: MergeIntentEnd,
     parked_trunk: Option<&crate::work::TrunkMergeIntent>,
 ) -> anyhow::Result<Option<Settled>> {
-    forget_unanswered_remerges(&intent.id);
     let ended = db.end_merge_intent(&intent.id, &end)?;
     if ended && let Some(parked) = parked_trunk {
         // The request is over, so the parked submission has nothing left to
@@ -1516,6 +1386,114 @@ fn merges_directly(db: &WorkDb, product_id: &str) -> bool {
     }
 }
 
+/// What became of a standing request's submit attempt.
+#[derive(Debug)]
+enum StandingSubmit {
+    Submitted(DirectMergeSuccess),
+    HeldForBaseUpdate,
+}
+
+/// Submit `head` through the same executor path a repair remerge uses. The
+/// caller owns the surrounding policy: repair resubmission, queue-failure
+/// requeue, or any other standing-request continuation.
+async fn submit_merge_request_at_head(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+    basis: &str,
+) -> anyhow::Result<StandingSubmit> {
+    // An old base is brought up to date first; the request keeps waiting.
+    if executor.hold_before_submit(candidate, head).await {
+        return Ok(StandingSubmit::HeldForBaseUpdate);
+    }
+    Ok(StandingSubmit::Submitted(
+        submit_head_now(db, candidate, executor, head, basis).await?,
+    ))
+}
+
+/// Submit `head` without consulting `hold_before_submit`. Queue-failure
+/// requeue uses this so the failed head goes back unchanged.
+async fn submit_head_now(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+    basis: &str,
+) -> anyhow::Result<DirectMergeSuccess> {
+    db.observe_merge_lifecycle(&candidate.work_item_id, MergeLedgerEvent::MergeAttempted, basis);
+    executor.execute_matching_head(&candidate.pr_url, Some(head)).await
+}
+
+/// Put the head of a failed merge-queue construction back into the queue once,
+/// under the person's still-active merge request.
+///
+/// `NoActiveRequest` means there is nothing safe to submit. An error means
+/// GitHub was called and did not accept, or an accepted merge could not be
+/// recorded, so the caller must fall back to the ordinary repair path without
+/// leaving the PR stranded.
+pub(crate) async fn requeue_after_queue_failure(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    head: &str,
+) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
+    use boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission;
+    let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
+    };
+    if db.active_merge_intent_is_requested_by_person(&candidate.work_item_id, &candidate.pr_url)? != Some(true) {
+        return Ok(QueueRequeueSubmission::NoActiveRequest);
+    }
+    // Capture the GitHub submission this request already owns so a failed
+    // rearm after GitHub accepts can disarm that row instead of treating it
+    // as a newer request that should keep the merge armed.
+    let prior_github = db
+        .get_active_github_merge_intent(&candidate.work_item_id, &candidate.pr_url)?
+        .map(|github| github.id);
+    let result = submit_head_now(db, candidate, executor, head, "merge_queue_requeue").await;
+    let _failure = result.as_ref().err().map(|err| {
+        crate::merge_when_ready::FailedMergeObservation::new(
+            db,
+            candidate,
+            err,
+            Some(head),
+            "merge_queue_requeue_error",
+        )
+    });
+    let accepted = result?;
+    match db.record_merge_queue_requeue_rearm(&intent.id, &accepted.head_sha) {
+        Ok(MergeIntentRearm::Recorded { .. } | MergeIntentRearm::Superseded) => Ok(QueueRequeueSubmission::Submitted),
+        Ok(MergeIntentRearm::Ended) => {
+            // The request ended while GitHub was being called. Do not leave
+            // an untracked queue entry behind, and do not report a requeue.
+            db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            )?;
+            Ok(QueueRequeueSubmission::RequestEnded)
+        }
+        Err(err) => {
+            if let Err(disarm_err) = db.record_unrecorded_merge_disarm(
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                &accepted.head_sha,
+                prior_github.as_deref(),
+            ) {
+                tracing::warn!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    ?disarm_err,
+                    "merge intent: could not record a disarm after an unrecorded merge-queue requeue",
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Request the merge again for a request that still stands, pinned to the
 /// head that was just checked, and record the submission against it.
 async fn remerge(
@@ -1534,19 +1512,15 @@ async fn remerge(
         None
     };
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if merge_transient_retry_enabled() && !db.merge_retry_due(&intent.id, now)? {
+    if !db.merge_retry_due(&intent.id, now)? {
         return Ok(None);
     }
     // An old base is brought up to date first; the request keeps waiting.
-    if executor.hold_before_submit(candidate, &head).await {
-        return Ok(None);
-    }
-    db.observe_merge_lifecycle(
-        &candidate.work_item_id,
-        MergeLedgerEvent::MergeAttempted,
-        basis.as_str(),
-    );
-    let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
+    let result = match submit_merge_request_at_head(db, candidate, executor, &head, basis.as_str()).await {
+        Ok(StandingSubmit::Submitted(accepted)) => Ok(accepted),
+        Ok(StandingSubmit::HeldForBaseUpdate) => return Ok(None),
+        Err(err) => Err(err),
+    };
     let _failure = result.as_ref().err().map(|err| {
         crate::merge_when_ready::FailedMergeObservation::new(db, candidate, err, Some(&head), "remerge_error")
     });
@@ -1561,14 +1535,12 @@ async fn remerge(
             head_sha: Some(&head),
         };
         if let ConflictReportOutcome::Owed { card_changed } = report_conflict(db, &report)? {
-            forget_unanswered_remerges(&intent.id);
             return Ok(card_changed.then_some(Settled::ConflictHandedOff));
         }
     }
     let accepted = match result {
         Ok(accepted) => accepted,
         Err(err) if resolving && is_merge_conflict(&err) => {
-            forget_unanswered_remerges(&intent.id);
             crate::merge_when_ready::note_conflict_continuation_refusal(
                 &candidate.work_item_id,
                 Some(intent.id.clone()),
@@ -1577,10 +1549,9 @@ async fn remerge(
             return Ok(None);
         }
         Err(err) if resolving && (err.is::<WaitingForChecks>() || err.is::<MergeabilityUnsettled>()) => {
-            forget_unanswered_remerges(&intent.id);
             return Ok(None);
         }
-        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() && merge_transient_retry_enabled() => {
+        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             let error = err.downcast_ref::<MergeNotAnswered>().expect("typed temporary error");
             tracing::warn!(
                 work_item_id = %candidate.work_item_id,
@@ -1592,7 +1563,6 @@ async fn remerge(
             if schedule_merge_retry(db, &intent.id, error, now)? {
                 return Ok(Some(Settled::RetryScheduled));
             }
-            forget_unanswered_remerges(&intent.id);
             let end = MergeIntentEnd {
                 status: MERGE_INTENT_NEEDS_REVIEW,
                 reason: MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
@@ -1605,38 +1575,7 @@ async fn remerge(
             let settled = db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end));
             return Ok(settled);
         }
-        Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
-            // Kill switch off: restore the pre-retry in-memory allowance so an
-            // outage does not lapse the request on the first unanswered attempt.
-            let message = format!("{err:#}");
-            let tries = note_unanswered_remerge(db, intent);
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                head_sha = %head,
-                error = %message,
-                tries,
-                "merge intent: GitHub did not answer the merge requested again for a standing request",
-            );
-            if tries < MAX_UNANSWERED_REMERGES {
-                return Ok(None);
-            }
-            forget_unanswered_remerges(&intent.id);
-            let end = MergeIntentEnd {
-                status: MERGE_INTENT_LAPSED,
-                reason: MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-                detail: Some(format!(
-                    "Merge again when ready: GitHub did not answer {tries} automatic requests to merge at {} ({}).",
-                    short(&head),
-                    first_line(&message)
-                )),
-                decided_head_sha: Some(head.clone()),
-            };
-            let settled = db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end));
-            return Ok(settled);
-        }
         Err(err) => {
-            forget_unanswered_remerges(&intent.id);
             // GitHub's answer is the reason; the card shows its first line.
             let message = format!("{err:#}");
             tracing::warn!(
@@ -1660,7 +1599,6 @@ async fn remerge(
             return Ok(settled);
         }
     };
-    forget_unanswered_remerges(&intent.id);
     match db.record_merge_intent_rearm(&intent.id, &accepted.head_sha) {
         Ok(MergeIntentRearm::Recorded { automatic_merges }) => Ok(Some(Settled::Remerged {
             head: accepted.head_sha,

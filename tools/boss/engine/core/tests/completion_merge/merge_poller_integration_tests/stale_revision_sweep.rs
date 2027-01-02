@@ -100,6 +100,16 @@ async fn stale_conflict(
 ) -> (String, String) {
     let (_product, chore) = make_chore_in_review(db, name, pr);
     put(probe, pr, OpenPrStatus::conflict_only(), "head-1", &[]);
+    // A merge requested on GitHub releases this conflict for resolution.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .get_mut(pr)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .auto_merge_enabled = true;
     assert_eq!(
         run_one_pass(db, probe, publisher, None, None, Some(&core_host()))
             .await
@@ -148,6 +158,16 @@ async fn conflicting_pr_with_green_ci_closes_stale_ci_fix_revision() {
 
     // The head moved to a green commit, but the PR now conflicts with base.
     put(&probe, pr, OpenPrStatus::conflict_only(), "head-2", &[]);
+    // GitHub auto-merge supplies the request to resolve this conflict.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .get_mut(pr)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .auto_merge_enabled = true;
     run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
 
     assert_eq!(status(&db, &revision), TaskStatus::Archived);

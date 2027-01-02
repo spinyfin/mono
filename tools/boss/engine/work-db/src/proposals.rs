@@ -91,7 +91,7 @@ pub struct SubmitWorkerProposalOutcome {
     #[builder(default)]
     pub preserved_attentions: Vec<(Attention, AttentionGroup)>,
     /// Present only for a fresh `effort_escalation` proposal that was
-    /// synchronously auto-applied (`auto_apply_effort_escalation` enabled).
+    /// synchronously auto-applied.
     /// The `engine-audit.log` record is already staged inside work-db when the
     /// escalation applies, so callers must not write a second one. Threaded
     /// out so `app::proposals::handle_submit_proposal` can publish
@@ -292,24 +292,17 @@ impl WorkDb {
     }
 
     /// Observe question-worker liveness before applying a validated submission.
-    /// `pr_created_proposals_seam_enabled` is the caller's composed
-    /// `worker_proposals && pr_created_proposals_seam` value; only
-    /// [`proposal_apply::apply_pr_created`] reads it.
     pub fn submit_worker_proposal_with_guide_and_liveness(
         &self,
         input: SubmitWorkerProposalInput<'_>,
         guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
         pid_is_alive: &dyn Fn(Option<i64>) -> bool,
-        pr_created_proposals_seam_enabled: bool,
     ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
         self.submit_worker_proposal_with_guide_liveness_and_flags(
             input,
             guide,
             pid_is_alive,
-            ProposalApplyFlags {
-                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                ..ProposalApplyFlags::default()
-            },
+            ProposalApplyFlags::default(),
         )
     }
 
@@ -476,7 +469,7 @@ impl WorkDb {
             // acts on the group. The staged (member, group) is threaded back
             // out to the caller so it can publish `AttentionCreated` once the
             // transaction commits (see `SubmitWorkerProposalOutcome::staged_followup`).
-            let staged_followup = if input.kind == ProposalKind::FollowupTask && !flags.candidate_tasks {
+            let staged_followup = if input.kind == ProposalKind::FollowupTask {
                 Some(proposal_apply::stage_followup_task_in_transaction(
                     &tx,
                     input.work_item_id,
@@ -491,16 +484,7 @@ impl WorkDb {
             // and the `worker_proposals` row it is `applied_ref`-linked from
             // land in the same `INSERT`, so a reader can never observe one
             // without the other.
-            let apply_decision = if input.kind == ProposalKind::FollowupTask && flags.candidate_tasks {
-                Some(crate::candidate_tasks::stage_proposal(
-                    &tx,
-                    input.work_item_id,
-                    &id,
-                    input.payload_json,
-                    input.execution_id,
-                    flags.background_coordinator,
-                )?)
-            } else if input.kind == ProposalKind::ReviewOutcomes {
+            let apply_decision = if input.kind == ProposalKind::ReviewOutcomes {
                 Some(super::review_outcomes::accept(
                     &tx,
                     &input,
@@ -721,32 +705,21 @@ impl WorkDb {
         state: Option<ProposalState>,
     ) -> Result<Vec<WorkerProposal>> {
         let conn = self.connect()?;
-        let include_parent_design_plan = crate::project_plans::project_plan_review_delivery_enabled(&conn)?;
-        let sql = if include_parent_design_plan {
-            format!(
-                "{SELECT_WORKER_PROPOSAL}
-                 WHERE (
-                     work_item_id = ?1
-                     OR id IN (
-                         SELECT p.proposal_id
-                         FROM project_plan_proposals p
-                         JOIN tasks r ON r.parent_task_id = p.design_task_id
-                         WHERE r.id = ?1 AND r.kind = 'revision'
-                     )
+        let sql = format!(
+            "{SELECT_WORKER_PROPOSAL}
+             WHERE (
+                 work_item_id = ?1
+                 OR id IN (
+                     SELECT p.proposal_id
+                     FROM project_plan_proposals p
+                     JOIN tasks r ON r.parent_task_id = p.design_task_id
+                     WHERE r.id = ?1 AND r.kind = 'revision'
                  )
-                   AND (?2 IS NULL OR kind = ?2)
-                   AND (?3 IS NULL OR state = ?3)
-                 ORDER BY created_at DESC, id DESC"
-            )
-        } else {
-            format!(
-                "{SELECT_WORKER_PROPOSAL}
-                 WHERE work_item_id = ?1
-                   AND (?2 IS NULL OR kind = ?2)
-                   AND (?3 IS NULL OR state = ?3)
-                 ORDER BY created_at DESC, id DESC"
-            )
-        };
+             )
+               AND (?2 IS NULL OR kind = ?2)
+               AND (?3 IS NULL OR state = ?3)
+             ORDER BY created_at DESC, id DESC"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![work_item_id, kind.map(|k| k.as_str()), state.map(|s| s.as_str())],
@@ -1234,36 +1207,23 @@ mod test_support {
         /// [`Self::submit_worker_proposal_with_guide`] for that kind. Submitting
         /// one here is an error and stores nothing.
         ///
-        /// Equivalent to [`Self::submit_worker_proposal_with_flags`] with
-        /// `pr_created_proposals_seam_enabled: false` — the pre-migration apply
-        /// behaviour (see [`proposal_apply::apply_pr_created`]'s doc). Test-only
-        /// convenience; production submits go through the guide+liveness variant
-        /// with the live flag value.
+        /// Test-only convenience; production submits go through the
+        /// guide+liveness variant.
         #[doc(hidden)]
         pub fn submit_worker_proposal(
             &self,
             input: SubmitWorkerProposalInput<'_>,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_flags(input, false)
+            self.submit_worker_proposal_with_flags(input)
         }
 
         #[doc(hidden)]
-        /// See [`Self::submit_worker_proposal`]. `pr_created_proposals_seam_enabled`
-        /// is the caller's already-composed `worker_proposals && pr_created_proposals_seam`
-        /// value; only [`proposal_apply::apply_pr_created`] reads it, and every
-        /// other proposal kind ignores it.
+        /// See [`Self::submit_worker_proposal`].
         pub fn submit_worker_proposal_with_flags(
             &self,
             input: SubmitWorkerProposalInput<'_>,
-            pr_created_proposals_seam_enabled: bool,
         ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-            self.submit_worker_proposal_with_apply_flags(
-                input,
-                ProposalApplyFlags {
-                    pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                    ..ProposalApplyFlags::default()
-                },
-            )
+            self.submit_worker_proposal_with_apply_flags(input, ProposalApplyFlags::default())
         }
 
         #[doc(hidden)]
@@ -1786,9 +1746,13 @@ mod tests {
         let (_dir, db) = open_db();
         let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
 
-        // Spread across kinds so the per-kind cap never fires first.
+        // Spread across kinds so the per-kind cap never fires first. An effort
+        // escalation applies once; repeating the same level is refused.
         let mut submitted = 0usize;
-        for &kind in ProposalKind::ALL.iter().filter(|kind| !kind.is_progression_verb()) {
+        for &kind in ProposalKind::ALL
+            .iter()
+            .filter(|kind| !kind.is_progression_verb() && **kind != ProposalKind::EffortEscalation)
+        {
             let room = PROPOSAL_CAP_TOTAL_PER_EXECUTION - submitted;
             let take = room.min(PROPOSAL_CAP_PER_KIND_PER_EXECUTION);
             fill(&db, &execution_id, &chore_id, kind, take);
@@ -2568,13 +2532,7 @@ mod tests {
 
     /// A declaration must not replace an existing binding. Rejecting it keeps
     /// the durable proposal state aligned with the completion reader, which
-    /// must never finalize against a URL the applier declined to bind. This
-    /// hardening is gated on `pr_created_proposals_seam` (see
-    /// `proposal_apply::apply_pr_created`'s doc) — call
-    /// `submit_worker_proposal_with_flags` directly with the flag on so this
-    /// test actually exercises the hardened branch, rather than the
-    /// pre-migration one `submit_worker_proposal` (and every other test
-    /// using the `submit` helper) reproduces.
+    /// must never finalize against a URL the applier declined to bind.
     #[test]
     fn pr_created_does_not_overwrite_an_already_bound_pr_url() {
         let (_dir, db) = open_db();
@@ -2588,16 +2546,13 @@ mod tests {
             .unwrap();
 
         let outcome = db
-            .submit_worker_proposal_with_flags(
-                SubmitWorkerProposalInput {
-                    execution_id: &execution_id,
-                    work_item_id: &chore_id,
-                    kind: ProposalKind::PrCreated,
-                    payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
-                    idempotency_key: "key-1",
-                },
-                true,
-            )
+            .submit_worker_proposal_with_flags(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &chore_id,
+                kind: ProposalKind::PrCreated,
+                payload_json: r#"{"pr_url":"https://github.com/spinyfin/mono/pull/2"}"#,
+                idempotency_key: "key-1",
+            })
             .unwrap()
             .unwrap();
         assert_eq!(outcome.proposal.state, ProposalState::Rejected);

@@ -248,6 +248,11 @@ pub fn spawn_loop(
     })
 }
 
+#[derive(Clone)]
+struct OrphanSweepEvent {
+    task_id: String,
+}
+
 /// Subscribe to [`Event::ExecutionTerminal`] and redispatch the
 /// terminated execution's work item immediately if it is now orphaned
 /// (`active`, no live execution). This is the event-driven fast path
@@ -268,12 +273,46 @@ pub fn spawn_event_subscriber(
     convergence: Arc<dyn LiveWorkerConvergence>,
     event_bus: Arc<EventBus>,
 ) -> tokio::task::JoinHandle<()> {
+    // Keep the event-driven path on the shared registration too. The fixture
+    // driver can invoke the exact per-event handler with a synthetic event,
+    // while production delivers the real one through the same control.
+    let adapter = boss_engine_callback_registry::current_registry().map(|registry| {
+        let handler_db = Arc::clone(&work_db);
+        let handler_coordinator = Arc::clone(&coordinator);
+        let handler_events = Arc::clone(&dispatch_events);
+        let handler_convergence = Arc::clone(&convergence);
+        boss_engine_callback_registry::EventSubscriberAdapter::register(
+            &registry,
+            "orphan_sweep_event",
+            Some(OrphanSweepEvent {
+                task_id: "__boss_fixture_missing_task__".to_owned(),
+            }),
+            move |event: OrphanSweepEvent| {
+                let work_db = Arc::clone(&handler_db);
+                let coordinator = Arc::clone(&handler_coordinator);
+                let dispatch_events = Arc::clone(&handler_events);
+                let convergence = Arc::clone(&handler_convergence);
+                async move {
+                    run_one_pass_for_item(
+                        work_db.as_ref(),
+                        coordinator,
+                        dispatch_events.as_ref(),
+                        convergence.as_ref(),
+                        &event.task_id,
+                    )
+                    .await;
+                }
+            },
+        )
+    });
+
     boss_event_bus::spawn_supervised("orphan_sweep_event", move || {
         let work_db = Arc::clone(&work_db);
         let coordinator = Arc::clone(&coordinator);
         let dispatch_events = Arc::clone(&dispatch_events);
         let convergence = Arc::clone(&convergence);
         let event_bus = Arc::clone(&event_bus);
+        let adapter = adapter.clone();
         async move {
             run_one_pass(
                 work_db.as_ref(),
@@ -288,14 +327,18 @@ pub fn spawn_event_subscriber(
                 let Event::ExecutionTerminal { task_id, .. } = event else {
                     continue;
                 };
-                run_one_pass_for_item(
-                    work_db.as_ref(),
-                    Arc::clone(&coordinator),
-                    dispatch_events.as_ref(),
-                    convergence.as_ref(),
-                    &task_id,
-                )
-                .await;
+                if let Some(adapter) = &adapter {
+                    adapter.dispatch(OrphanSweepEvent { task_id }).await;
+                } else {
+                    run_one_pass_for_item(
+                        work_db.as_ref(),
+                        Arc::clone(&coordinator),
+                        dispatch_events.as_ref(),
+                        convergence.as_ref(),
+                        &task_id,
+                    )
+                    .await;
+                }
             }
         }
     })

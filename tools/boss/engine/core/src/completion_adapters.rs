@@ -13,7 +13,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use boss_observation_contracts::{AttentionsCreated, AttentionsDetection, DesignDetection};
 use boss_pr_review_sources::SourcePacket;
-use boss_review_guide::ConciseCheckPolicy;
 
 use crate::completion::{CompletionCollaborators, ReviewGuideValidation};
 use crate::durable_liveness::WorkerProcess;
@@ -166,17 +165,6 @@ impl AttentionsDetection for CoreDocDetection {
         attentions_detector::reconcile_design_doc_questions(work_db, task_id, project_id, pr_url, merged).await
     }
 
-    async fn extract_doc_questions_backstop(
-        &self,
-        work_db: &WorkDb,
-        task_id: &str,
-        project_id: &str,
-        pr_url: &str,
-        merged: bool,
-    ) -> AttentionsCreated {
-        attentions_detector::extract_doc_questions_backstop(work_db, task_id, project_id, pr_url, merged).await
-    }
-
     async fn reconcile_task_followups(
         &self,
         work_db: &WorkDb,
@@ -198,9 +186,8 @@ impl ReviewGuideValidation for CoreReviewGuideValidation {
         execution_id: &str,
         raw: &str,
         packet: &SourcePacket,
-        check_policy: ConciseCheckPolicy,
     ) -> Result<boss_review_guide::ValidatedGuide> {
-        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet, check_policy)
+        review_guide_validation::validate_at_workspace(db, execution_id, raw, packet)
     }
 }
 

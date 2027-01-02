@@ -917,22 +917,6 @@ struct DispatchAdmission: Codable, Hashable {
     }
 }
 
-extension EngineClient {
-    /// Repository suggestions are an on-demand history consumer, separate
-    /// from the board. Decode only their URL strings, never historical cards.
-    static func repositoryURLs(in payload: [String: Any]) -> [String] {
-        let product = payload["product"] as? [String: Any] ?? [:]
-        let rows = (payload["tasks"] as? [[String: Any]] ?? []) + (payload["chores"] as? [[String: Any]] ?? [])
-        let sorted = rows.sorted { ($0["updated_at"] as? String ?? "") > ($1["updated_at"] as? String ?? "") }
-        var seen: Set<String> = []
-        return ([product] + sorted).compactMap {
-            guard let url = ($0["repo_remote_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !url.isEmpty, seen.insert(url).inserted else { return nil }
-            return url
-        }
-    }
-}
-
 /// These exact calendar boundaries are sent to the engine and used locally.
 /// In particular, calendar days across DST are not assumed to be 86,400 seconds.
 struct WorkDoneSelection: Equatable, Sendable {
@@ -1062,7 +1046,6 @@ struct WorkDoneMetadata {
     var countsOnly = false
     var deltaSequence: UInt64?
     var deltaBaseSequence: UInt64?
-    var repositoryURLs: [String]?
     /// Ids of the work items a `work_tree_update` delta changed; `nil` for a
     /// full snapshot, which carries no such information.
     var changedItemIDs: Set<String>?
@@ -1076,7 +1059,6 @@ final class WorkDoneRequests: Sendable {
         var pinned: [String: Set<String>] = [:]
         var selections: [String: WorkDoneSelection] = [:]
         var requests: [String: (selection: WorkDoneSelection, issued: Date)] = [:]
-        var repositoryRequests: Set<String> = []
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -1107,7 +1089,7 @@ final class WorkDoneRequests: Sendable {
         }
     }
 
-    func selection(productID: String, requestID: String, repositoryHistory: Bool = false) -> WorkDoneSelection {
+    func selection(productID: String, requestID: String) -> WorkDoneSelection {
         state.withLock {
             var selection = WorkDoneSelection()
             selection.expanded.formUnion($0.pinned[productID] ?? [])
@@ -1117,23 +1099,16 @@ final class WorkDoneRequests: Sendable {
                 selection.expanded = ["merging"]
                 selection.visibleRevisionRoots = true
             }
-            if repositoryHistory || $0.fullHistory.contains(productID) {
+            if $0.fullHistory.contains(productID) {
                 selection.expanded = Set(selection.buckets.map(\.id) + ["merging"])
             }
-            if !repositoryHistory { $0.selections[productID] = selection }
+            $0.selections[productID] = selection
             // Only outstanding requests need their boundary definition retained.
             let now = Date()
             $0.requests = $0.requests.filter { now.timeIntervalSince($0.value.issued) < 300 }
-            $0.repositoryRequests.formIntersection($0.requests.keys)
-            if repositoryHistory { $0.repositoryRequests.insert(requestID) }
             $0.requests[requestID] = (selection, now)
             return selection
         }
-    }
-
-    func takeRepositoryRequest(_ requestID: String?) -> Bool {
-        guard let requestID else { return false }
-        return state.withLock { $0.repositoryRequests.remove(requestID) != nil }
     }
 
     func take(requestID: String?) -> WorkDoneSelection? {

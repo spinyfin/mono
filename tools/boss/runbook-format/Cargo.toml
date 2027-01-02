@@ -1,0 +1,17 @@
+[package]
+name = "boss-runbook-format"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[[bin]]
+name = "boss-runbook-json"
+path = "json_cli/main.rs"
+
+[dependencies]
+bon = { workspace = true }
+pulldown-cmark = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }

@@ -1,9 +1,7 @@
 use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
-use crate::metrics::Registry;
 use anyhow::Result;
 use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, CubeRepoSummary, CubeWorkspaceStatus, ExecutionPublisher};
@@ -98,22 +96,7 @@ pub struct NoopSweepHost {
 struct NoopSweepPasses;
 
 #[async_trait]
-impl SweepPasses for NoopSweepPasses {
-    async fn run_speculative_pass(&mut self, _: &WorkDb, _: &dyn CubeClient, _: &Registry, _: &[PendingMergeCheck]) {}
-
-    fn stacking_pass_due(&self, _: Instant) -> bool {
-        false
-    }
-
-    async fn run_stacking_pass(
-        &mut self,
-        _: &WorkDb,
-        _: &dyn ExecutionPublisher,
-        _: &Registry,
-        _: &[PendingMergeCheck],
-    ) {
-    }
-}
+impl SweepPasses for NoopSweepPasses {}
 
 #[async_trait]
 impl ConflictHandling for NoopSweepHost {

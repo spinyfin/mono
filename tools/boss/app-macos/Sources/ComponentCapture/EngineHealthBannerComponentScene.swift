@@ -29,16 +29,6 @@ enum EngineHealthBannerComponentScene {
 
     static func makeView(context: ComponentCaptureContext) throws -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: true,
-                capabilityPresent: true
-            ),
-        ]
 
         if let fixturePath = context.fixtureFile {
             let data = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
@@ -60,8 +50,7 @@ enum EngineHealthBannerComponentScene {
                     DriverTrafficLevelsControl()
                 }
                 CurrentConditionsSection(
-                    conditions: model.engineConditions,
-                    enabled: model.engineConditionsEnabled
+                    conditions: model.engineConditions
                 )
             }
             .formStyle(.grouped)
@@ -99,12 +88,10 @@ enum EngineHealthBannerComponentScene {
             }
             let rawConditions = report["conditions"] as? [[String: Any]] ?? []
             let conditions = rawConditions.compactMap(EngineCondition.decode)
-            let enabled = EngineClient.optionalBool(from: report, key: "conditions_enabled") ?? true
             model.applyEventForTest(.engineHealthResult(
                 apiKeyPresent: apiKeyPresent,
                 issues: issues,
-                conditions: conditions,
-                conditionsEnabled: enabled
+                conditions: conditions
             ))
         }
     }
@@ -194,8 +181,7 @@ enum EngineHealthBannerComponentScene {
             model.applyEventForTest(.engineHealthResult(
                 apiKeyPresent: true,
                 issues: [bedrockIssue],
-                conditions: [bedrockCondition],
-                conditionsEnabled: true
+                conditions: [bedrockCondition]
             ))
         case "traffic-off-cleared":
             model.applyEventForTest(.driverTrafficSplitResult(
@@ -206,8 +192,7 @@ enum EngineHealthBannerComponentScene {
             model.applyEventForTest(.engineHealthResult(
                 apiKeyPresent: true,
                 issues: [],
-                conditions: [],
-                conditionsEnabled: true
+                conditions: []
             ))
         case "independent-path-preserved":
             model.applyEventForTest(.driverTrafficSplitResult(
@@ -218,8 +203,7 @@ enum EngineHealthBannerComponentScene {
             model.applyEventForTest(.engineHealthResult(
                 apiKeyPresent: true,
                 issues: [codexGuideIssue],
-                conditions: [codexGuideCondition],
-                conditionsEnabled: true
+                conditions: [codexGuideCondition]
             ))
         default:
             model.applyEventForTest(.driverTrafficSplitResult(
@@ -230,8 +214,7 @@ enum EngineHealthBannerComponentScene {
             model.applyEventForTest(.engineHealthResult(
                 apiKeyPresent: true,
                 issues: [bedrockIssue],
-                conditions: [bedrockCondition],
-                conditionsEnabled: true
+                conditions: [bedrockCondition]
             ))
         }
     }

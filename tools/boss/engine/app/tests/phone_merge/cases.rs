@@ -673,8 +673,8 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
     executor.set_next_failure(MergeFailure::BranchRules);
     expect_refused(gh_refused, "sha-227", ClientMergeRefusalReason::GithubRefused).await;
 
-    // A separate running repair is different from disabled maintenance.
-    state.work_db.set_merge_conflict_engine_owned(false).unwrap();
+    // A running repair is accepted as resolving conflicts, unlike disabled
+    // maintenance which is still refused above.
     let repairing = seed_ready_chore(&state.work_db, &product.id, 228, Some("sha-repair"));
     state
         .work_db
@@ -699,16 +699,41 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
         })
         .unwrap()
         .unwrap();
-    expect_refused(repairing, "sha-repair", ClientMergeRefusalReason::RepairInProgress).await;
+    req_seq += 1;
+    let repairing_resp = runtime
+        .merge_when_ready(
+            caller.clone(),
+            ClientMergeWhenReadyRequest {
+                work_item_id: repairing,
+                client_request_id: format!("repair-{req_seq}"),
+                expected_head_sha: "sha-repair".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        repairing_resp.outcome,
+        i32::from(ClientMergeOutcome::Accepted),
+        "a running repair is attached, not refused: {repairing_resp:?}"
+    );
+    assert!(
+        repairing_resp.detail.contains("Boss is resolving merge conflicts"),
+        "detail: {}",
+        repairing_resp.detail
+    );
 
     // Verify every defined non-Unspecified enum number was exercised.
+    // RepairInProgress remains on the wire for stability but is no longer
+    // produced; skip it so the walk still fails if any live reason is missed.
     let mut num = 1i32;
     while let Ok(variant) = ClientMergeRefusalReason::try_from(num) {
-        let bucket = refusal_bucket(variant).expect("non-zero variant must have a bucket");
-        assert!(
-            observed_reasons.contains(bucket),
-            "missing test coverage for refusal reason {variant:?}"
-        );
+        if variant != ClientMergeRefusalReason::RepairInProgress {
+            let bucket = refusal_bucket(variant).expect("non-zero variant must have a bucket");
+            assert!(
+                observed_reasons.contains(bucket),
+                "missing test coverage for refusal reason {variant:?}"
+            );
+        }
         num += 1;
     }
 }

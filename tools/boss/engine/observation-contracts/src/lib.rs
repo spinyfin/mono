@@ -601,13 +601,6 @@ pub enum StopOutcome {
     /// any positive result would race against its own in-flight push.
     /// Quiet outcome — no probe, no publish, no transition.
     RunningNoStagedPr,
-    /// The human has flipped the
-    /// `detect_pr_cold_fallback` feature flag OFF via the debug pane,
-    /// so the cold-path fallback is suppressed. With no staged URL
-    /// the engine treats the empty staging as "no PR pushed" — the
-    /// chore stays in `waiting_human` for the human to resolve by
-    /// hand. Quiet outcome — no probe, no publish, no transition.
-    FallbackDisabledByFlag,
     /// PR detected; work item moved to `in_review` and execution finalised.
     PrDetected { pr_url: String },
     /// PR detected and already merged at Stop time; work item moved
@@ -956,9 +949,6 @@ pub trait CompletionRequests: Send + Sync {
         _observed_generation: Option<i64>,
     ) {
     }
-    fn speculative_conflict_prediction_enabled(&self) -> bool;
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool;
-    fn mechanical_rebase_enabled(&self) -> bool;
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer;
     /// Admission-time `delta_rereview` decision for an automatic pre-merge
     /// review of `work_item_id` (whether to admit the single-reviewer
@@ -1175,18 +1165,6 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
         T::reconcile_observed_head_review(self.as_ref(), root, pr_url, head, observed_generation).await;
     }
 
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        T::speculative_conflict_prediction_enabled(self.as_ref())
-    }
-
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        T::stacked_pr_auto_structuring_enabled(self.as_ref())
-    }
-
-    fn mechanical_rebase_enabled(&self) -> bool {
-        T::mechanical_rebase_enabled(self.as_ref())
-    }
-
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         T::review_batch_enqueuer(self.as_ref())
     }
@@ -1254,22 +1232,12 @@ pub type AttentionsCreated = Option<(AttentionGroup, Vec<Attention>)>;
 
 /// Design-question and follow-up attention extraction that runs when a
 /// worker's PR completes. [`Self::reconcile_design_doc_questions`] is the
-/// primary questions channel; [`Self::extract_doc_questions_backstop`] is
-/// the supervisor-extraction fallback the caller gates behind a feature
-/// flag. Follow-ups come from `boss propose followup-task` and the
-/// structured-output artifact — worker transcripts are not scanned.
+/// questions channel (sibling `.attentions.json` manifest). Follow-ups
+/// come from `boss propose followup-task` and the structured-output
+/// artifact — worker transcripts are not scanned.
 #[async_trait]
 pub trait AttentionsDetection: Send + Sync {
     async fn reconcile_design_doc_questions(
-        &self,
-        work_db: &WorkDb,
-        task_id: &str,
-        project_id: &str,
-        pr_url: &str,
-        merged: bool,
-    ) -> AttentionsCreated;
-
-    async fn extract_doc_questions_backstop(
         &self,
         work_db: &WorkDb,
         task_id: &str,
@@ -1305,17 +1273,6 @@ impl DesignDetection for NoopDocDetection {
 #[async_trait]
 impl AttentionsDetection for NoopDocDetection {
     async fn reconcile_design_doc_questions(
-        &self,
-        _: &WorkDb,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: bool,
-    ) -> AttentionsCreated {
-        None
-    }
-
-    async fn extract_doc_questions_backstop(
         &self,
         _: &WorkDb,
         _: &str,

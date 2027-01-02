@@ -139,20 +139,3 @@ fn a_cycle_that_spans_two_products_is_refused() {
         "{err:#}"
     );
 }
-
-#[test]
-fn the_flag_gates_new_cross_product_edges_only() {
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("cross-product-flag")).unwrap();
-    let (dependent, prerequisite) = two_products(&db);
-
-    db.set_cross_product_dependencies_enabled(false).unwrap();
-    let refusal = blocks(&db, &dependent, &prerequisite).unwrap_err().to_string();
-    assert!(refusal.contains("within a single product"), "{refusal}");
-
-    db.set_cross_product_dependencies_enabled(true).unwrap();
-    blocks(&db, &dependent, &prerequisite).unwrap();
-
-    // An edge made while the flag was on still holds once it is off.
-    db.set_cross_product_dependencies_enabled(false).unwrap();
-    assert_eq!(chore(&db, &dependent.id).status, TaskStatus::Blocked);
-}

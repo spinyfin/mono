@@ -12,7 +12,6 @@ fn design_revision_prompt_requires_resubmission_of_unapproved_or_missing_plans()
             .work_item(&work_item)
             .workspace_path(Path::new("/tmp/workspace"))
             .revision_parent_is_design(true)
-            .project_plan_keep_approved_entries(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
             .build(),
     );
@@ -23,7 +22,7 @@ fn design_revision_prompt_requires_resubmission_of_unapproved_or_missing_plans()
 }
 
 #[test]
-fn project_plan_value_requirements_follow_the_kill_switch() {
+fn project_plan_value_and_scope_requirements_are_always_present() {
     for (kind, work_item) in [
         (ExecutionKind::ProjectDesign, design_task()),
         (
@@ -31,44 +30,29 @@ fn project_plan_value_requirements_follow_the_kill_switch() {
             chore_with_pr("https://github.com/org/repo/pull/42"),
         ),
     ] {
-        for enabled in [true, false] {
-            let mut execution = base_execution();
-            execution.kind = kind.clone();
-            let prompt = compose_execution_prompt(
-                ExecutionPromptParams::builder()
-                    .review_signal_checks(|_| &[])
-                    .execution(&execution)
-                    .work_item(&work_item)
-                    .workspace_path(Path::new("/tmp/workspace"))
-                    .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
-                    .project_plan_value_review(enabled)
-                    .project_plan_scope_review(enabled)
-                    .project_plan_unrequested_scope_review(enabled)
-                    .project_plan_keep_approved_entries(enabled)
-                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                    .build(),
-            );
-            assert_eq!(
-                prompt.contains(super::super::design::PROJECT_PLAN_VALUE_REQUIREMENTS),
-                enabled
-            );
-            assert_eq!(
-                prompt.contains(&super::super::design::project_plan_revision_unchanged_entries()),
-                enabled && kind == ExecutionKind::RevisionImplementation
-            );
-            if kind == ExecutionKind::ProjectDesign {
-                assert_eq!(
-                    prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK),
-                    enabled
-                );
-                assert!(!prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT));
-            } else {
-                assert_eq!(
-                    prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK),
-                    enabled
-                );
-                assert!(!prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS));
-            }
+        let mut execution = base_execution();
+        execution.kind = kind.clone();
+        let prompt = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&work_item)
+                .workspace_path(Path::new("/tmp/workspace"))
+                .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert!(prompt.contains(super::super::design::PROJECT_PLAN_VALUE_REQUIREMENTS));
+        assert_eq!(
+            prompt.contains(&super::super::design::project_plan_revision_unchanged_entries()),
+            kind == ExecutionKind::RevisionImplementation
+        );
+        if kind == ExecutionKind::ProjectDesign {
+            assert!(prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
+            assert!(!prompt.contains(super::super::design::SCOPE_VS_ASK_SECTION_REQUIREMENT));
+        } else {
+            assert!(prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK));
+            assert!(!prompt.contains(super::super::design::PROJECT_PLAN_SCOPE_REQUIREMENTS));
         }
     }
 }
@@ -92,16 +76,11 @@ fn unrequested_scope_review_flag_restores_previous_scope_instructions() {
                     .work_item(&work_item)
                     .workspace_path(Path::new("/tmp/workspace"))
                     .revision_parent_is_design(kind == ExecutionKind::RevisionImplementation)
-                    .project_plan_value_review(true)
-                    .project_plan_scope_review(true)
                     .project_plan_unrequested_scope_review(unrequested_enabled)
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
-            assert_eq!(
-                prompt.contains("A question in a brief") || prompt.contains("A question in the brief"),
-                unrequested_enabled
-            );
+            assert_eq!(prompt.contains("A question in the original ask"), unrequested_enabled);
             assert_eq!(
                 prompt.contains(
                     "Removing something the user never asked for from an earlier draft is not a scope change"

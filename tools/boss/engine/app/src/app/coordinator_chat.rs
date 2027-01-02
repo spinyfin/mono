@@ -1504,7 +1504,7 @@ pub(super) async fn is_app_session(server_state: &ServerState, session_id: &str)
         .is_some_and(|handle| handle.session_id == session_id)
 }
 
-pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: boss_protocol::rpc::CoordinatorChat) {
     let Dispatch {
         server_state,
         work_db,
@@ -1513,9 +1513,7 @@ pub(super) async fn handle_coordinator_chat(ctx: Dispatch, req: FrontendRequest)
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::CoordinatorChat { mut operation } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::CoordinatorChat { mut operation } = req;
     if !is_app_session(&server_state, &session_id).await {
         send_response(
             &sink,

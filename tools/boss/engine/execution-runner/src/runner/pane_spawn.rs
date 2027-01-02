@@ -511,18 +511,6 @@ fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::dri
     }
 }
 
-/// The worker's `CUBE_FETCH_COALESCING` directive. Cube coalesces fetches by
-/// default, so an enabled flag unsets any ambient value and a disabled one
-/// sets `0`, which makes every cube command the worker runs fetch on its own.
-fn fetch_coalescing_env_directive(enabled: bool) -> crate::driver::EnvDirective {
-    let key = crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned();
-    if enabled {
-        crate::driver::EnvDirective::Unset(key)
-    } else {
-        crate::driver::EnvDirective::Set(key, "0".to_owned())
-    }
-}
-
 /// Resolve per-run launch options, PreToolUse checkleft guard wiring, and the
 /// checkleft-gate env directive from the recorded experiment arms and
 /// composition-time treatment applications.
@@ -577,12 +565,7 @@ fn worker_launch_options_in(
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver.descriptor().name == "claude";
-    let uses_codex_harness = driver.descriptor().uses_harness(crate::driver::HARNESS_CODEX);
     crate::driver::LaunchOptions {
-        codex_background_terminal_timeout_ms: (uses_codex_harness
-            && standard_worker
-            && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
-        .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
         skip_prepush_checkleft_gate: false,
         exploration_subagent: is_claude
             && standard_worker
@@ -1172,16 +1155,15 @@ impl ExecutionRunner for PaneSpawnRunner {
         // collaborator lookups (parent project, conflict / CI attempt,
         // crash-recovery branch, automation-triage preamble).
         let editorial_enabled = self.feature_flags.is_enabled("editorial_controls");
-        // Automation outcomes and completion declarations retain their migration gates.
-        let automation_outcome_proposals_seam_enabled = self.feature_flags.is_enabled("worker_proposals")
-            && self.feature_flags.is_enabled("automation_outcome_proposals_seam");
+        // Automation outcomes retain their migration gate.
+        let automation_outcome_proposals_seam_enabled =
+            self.feature_flags.is_enabled("automation_outcome_proposals_seam");
         let terminal_policy = self.feature_flags.worker_terminal_policy();
         let worker_terminal_protocol = if terminal_policy.normal_instructions {
             crate::worker_setup::WorkerTerminalProtocol::Normal
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         };
-        let run_done_proposals_seam_enabled = terminal_policy.run_done;
         // Experiment arms are resolved inside `compose_worker_spawn` once the
         // launch driver is known, so driver-scoped experiments record
         // `not_applicable` for inapplicable launches and the brief, launch
@@ -1189,7 +1171,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         let compose_began = std::time::Instant::now();
         let ComposedWorkerSpawn {
             prompt_text,
-            mut applications,
+            applications,
             ci_build: _,
             evidence_arms,
             spawn_config,
@@ -1207,7 +1189,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .editorial_enabled(editorial_enabled)
                 .max_embed_diff_lines(self.cfg.max_review_embed_diff_lines)
                 .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .maybe_repo_guidance(spawner.repo_guidance())
                 .feature_flags(self.feature_flags.clone())
@@ -1460,12 +1441,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             &applications,
             checkleft_guard_script,
         );
-        launch_options.restore_in_turn_polling = !self
-            .feature_flags
-            .is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG);
-        launch_options.disable_native_command_waiting = !self
-            .feature_flags
-            .is_enabled(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG);
 
         // Permission artifacts (Codex: hooks + trust attest into CODEX_HOME;
         // Claude: empty — settings still come from worker_setup).
@@ -1491,7 +1466,10 @@ impl ExecutionRunner for PaneSpawnRunner {
             path_guard_script: path_guard_script.clone(),
             checkleft_guard_script: checkleft_guard_script.clone(),
             git_store_guard_script: git_store_guard_script.clone(),
-            codex_sandbox_enforced: self.feature_flags.is_enabled("codex_sandbox_enforced"),
+            codex_sandbox_enforced: self
+                .feature_flags
+                .experiment_state(crate::feature_flags::ExperimentKey::CODEX_SANDBOX_ENFORCED.as_str())
+                .is_running(),
         };
         let permission_config_began = std::time::Instant::now();
         let permission_artifacts = driver
@@ -1506,19 +1484,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             })?;
         pre_pane.permission_config = permission_config_began.elapsed();
 
-        if spawn_config.driver != "claude" {
-            super::worker_spawn::application::decision(
-                &mut applications,
-                crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
-                launch_options.codex_background_terminal_timeout_ms.is_some(),
-                Some("launch_option"),
-                if matches!(worker_kind, crate::worker_setup::WorkerKind::Standard) {
-                    "driver"
-                } else {
-                    "worker_kind"
-                },
-            );
-        }
         launch_options.boundary_control = Some(crate::driver::BoundaryControlOptions {
             attribute_native_turns: self.feature_flags.is_enabled("kiro_native_turn_attribution"),
             kiro_probe_delivery: self
@@ -1537,15 +1502,10 @@ impl ExecutionRunner for PaneSpawnRunner {
             &launch_options,
         );
         spawn_plan.env.push(checkleft_gate_env);
-        // Cube commands the worker runs follow the fetch-coalescing kill
-        // switch, including changes made while this pane is running.
-        spawn_plan.env.push(fetch_coalescing_env_directive(
-            self.feature_flags
-                .is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG),
-        ));
-        spawn_plan.env.push(crate::driver::EnvDirective::Set(
-            "CUBE_FETCH_COALESCING_FLAGS".to_owned(),
-            self.feature_flags.path().display().to_string(),
+        // Cube commands the worker runs always coalesce fetches, whatever the
+        // ambient environment says.
+        spawn_plan.env.push(crate::driver::EnvDirective::Unset(
+            crate::driver::CUBE_FETCH_COALESCING_ENV.to_owned(),
         ));
         // Merge permission-policy env (e.g. Codex CODEX_HOME) without
         // duplicating keys the spawn plan already set.
@@ -1696,7 +1656,7 @@ impl ExecutionRunner for PaneSpawnRunner {
 
         let recorded_launch_options = boss_protocol::LaunchOptionsSummary {
             lean_environment: false,
-            codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
+            codex_background_terminal_timeout_ms: None,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };
         let experiment_directives = launch_experiment_directives(driver.as_ref(), &applications);
@@ -1742,8 +1702,9 @@ impl ExecutionRunner for PaneSpawnRunner {
                             boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
                             worker_bin_dir.display().to_string(),
                         ));
-                        env.extend(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(
-                            &self.feature_flags,
+                        env.push((
+                            crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
+                            crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
                         ));
                         env
                     })
@@ -1767,7 +1728,6 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .driver(driver.clone())
                     .tmux_host(tmux_host.clone())
                     .automation_outcome_proposals_seam_enabled(automation_outcome_proposals_seam_enabled)
-                    .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .is_review_supervisor(is_review_supervisor)
                     .is_post_merge_reviewer(is_post_merge_reviewer)

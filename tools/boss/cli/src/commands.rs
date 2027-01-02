@@ -108,6 +108,11 @@ pub(crate) enum Commands {
     },
     /// Print authoritative Boss CLI reference documentation.
     Reference,
+    /// Inspect routing decisions and current router capacity.
+    Route {
+        #[command(subcommand)]
+        command: crate::route_cmds::RouteCommand,
+    },
     /// Query execution history across work items and products.
     Execution {
         #[command(subcommand)]

@@ -5,6 +5,7 @@ mod failed_conflict_badge_tests;
 mod merge_ended_revision_tests;
 mod merge_evidence_tests;
 mod parent_revision_reconcile_tests;
+mod runbooks_tests;
 mod worker_run_lifetime_tests;
 
 use crate::test_support::*;
@@ -620,6 +621,7 @@ mod preserved_cleanup_tests;
 mod progression_candidates_tests;
 mod project_membership_move_tests;
 mod provider_credit_tests;
+mod question_card_archive_tests;
 mod remediation_state;
 mod resolve_repo_tests;
 mod review_batch_remint_tests;

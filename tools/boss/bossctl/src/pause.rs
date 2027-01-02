@@ -3,13 +3,17 @@
 //! automation-pause state, including the operator-supplied reason a pause
 //! must carry (see [`boss_protocol::PauseReason`] at the engine layer).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use boss_client::RpcCallError;
 use boss_protocol::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
-    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, FrontendEvent, FrontendRequest, SpawnFailureStreak,
+    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
 };
 
-use super::{PauseArg, PauseSystem, connect};
+use super::{PauseArg, PauseSystem, connect, typed_rpc_reply};
+
+const ALL_SPAWNS_UNCONFIRMED: &str = "engine did not confirm an operator all_spawns pause; \
+     update the running engine and retry --all-spawns, then verify with dispatch state";
 
 /// Require an operator-supplied `--reason` before `bossctl pause`
 /// actually pauses anything. `Command::Pause::reason` stays
@@ -47,44 +51,37 @@ pub(super) struct DispatchPauseState {
 }
 
 impl DispatchPauseState {
-    /// Build from the engine's reply. An engine that predates the scope and
-    /// origin fields only had the two historical pauses, which
+    /// Build from the engine's typed reply. An engine that predates the scope
+    /// and origin fields only had the two historical pauses, which
     /// `reviews_exempt` tells apart: an exempting pause was the operator's
     /// default, a reviews-holding one the breaker's.
-    pub(super) fn from_event(event: FrontendEvent, what: &str) -> Result<Self> {
-        match event {
-            FrontendEvent::DispatchStateResult {
-                paused,
-                paused_since_epoch_s,
-                reviews_exempt,
-                reason,
-                scope,
-                origin,
-            } => {
-                let (scope, origin) = if paused {
-                    (
-                        Some(scope.unwrap_or(if reviews_exempt {
-                            DispatchPauseScope::NewWork
-                        } else {
-                            DispatchPauseScope::AllSpawns
-                        })),
-                        Some(origin.unwrap_or_else(|| if reviews_exempt { "operator" } else { "breaker" }.to_owned())),
-                    )
+    pub(super) fn from_reply(reply: rpc::replies::DispatchStateResult) -> Self {
+        let rpc::replies::DispatchStateResult {
+            paused,
+            paused_since_epoch_s,
+            reviews_exempt,
+            reason,
+            scope,
+            origin,
+        } = reply;
+        let (scope, origin) = if paused {
+            (
+                Some(scope.unwrap_or(if reviews_exempt {
+                    DispatchPauseScope::NewWork
                 } else {
-                    (None, None)
-                };
-                Ok(DispatchPauseState {
-                    paused,
-                    paused_since_epoch_s,
-                    reason,
-                    scope,
-                    origin,
-                })
-            }
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected {what}: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
+                    DispatchPauseScope::AllSpawns
+                })),
+                Some(origin.unwrap_or_else(|| if reviews_exempt { "operator" } else { "breaker" }.to_owned())),
+            )
+        } else {
+            (None, None)
+        };
+        DispatchPauseState {
+            paused,
+            paused_since_epoch_s,
+            reason,
+            scope,
+            origin,
         }
     }
 
@@ -137,40 +134,56 @@ async fn set_dispatch_paused_raw(
 ) -> Result<DispatchPauseState> {
     let paused = reason.is_some();
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::SetDispatchPaused {
-            paused,
-            reason,
-            scope: (paused && scope == DispatchPauseScope::AllSpawns).then_some(scope),
-        })
-        .await
-        .context("sending SetDispatchPaused")?;
-    validate_dispatch_pause_reply(response, paused && scope == DispatchPauseScope::AllSpawns)
+    let require_all_spawns = paused && scope == DispatchPauseScope::AllSpawns;
+    set_dispatch_paused_from_call(
+        client
+            .call(rpc::SetDispatchPaused {
+                paused,
+                reason,
+                scope: require_all_spawns.then_some(scope),
+            })
+            .await,
+        require_all_spawns,
+    )
+}
+
+/// Map a SetDispatchPaused wire result. An all-spawns pause that the engine
+/// does not confirm — Error, WorkError, a worker-tier denial, or any other
+/// non-DispatchStateResult reply — keeps the previous recovery advice.
+/// Transport errors and non-all-spawns replies stay on the typed-RPC path.
+pub(super) fn set_dispatch_paused_from_call(
+    result: Result<rpc::replies::DispatchStateResult, RpcCallError>,
+    require_all_spawns: bool,
+) -> Result<DispatchPauseState> {
+    let response = match result {
+        Err(RpcCallError::Reply(_)) if require_all_spawns => bail!("{ALL_SPAWNS_UNCONFIRMED}"),
+        other => typed_rpc_reply(other, "sending SetDispatchPaused", "SetDispatchPaused")?,
+    };
+    validate_dispatch_pause_reply(response, require_all_spawns)
 }
 
 pub(super) fn validate_dispatch_pause_reply(
-    response: FrontendEvent,
+    response: rpc::replies::DispatchStateResult,
     require_all_spawns: bool,
 ) -> Result<DispatchPauseState> {
     if require_all_spawns
-        && !matches!(&response, FrontendEvent::DispatchStateResult {
-        paused: true, scope: Some(DispatchPauseScope::AllSpawns), origin: Some(origin), ..
-    } if origin == "operator")
+        && !(response.paused
+            && response.scope == Some(DispatchPauseScope::AllSpawns)
+            && response.origin.as_deref() == Some("operator"))
     {
-        bail!(
-            "engine did not confirm an operator all_spawns pause; update the running engine and retry --all-spawns, then verify with dispatch state"
-        );
+        bail!("{ALL_SPAWNS_UNCONFIRMED}");
     }
-    DispatchPauseState::from_event(response, "SetDispatchPaused")
+    Ok(DispatchPauseState::from_reply(response))
 }
 
 async fn get_dispatch_state_raw(socket_path: &Option<String>) -> Result<DispatchPauseState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetDispatchState)
-        .await
-        .context("sending GetDispatchState")?;
-    DispatchPauseState::from_event(response, "GetDispatchState")
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetDispatchState).await,
+        "sending GetDispatchState",
+        "GetDispatchState",
+    )?;
+    Ok(DispatchPauseState::from_reply(reply))
 }
 
 /// `reason` is `Some` to pause (with that reason) and `None` to resume.
@@ -180,48 +193,38 @@ async fn set_automation_paused_raw(
 ) -> Result<AutomationPauseState> {
     let paused = reason.is_some();
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::SetAutomationPaused { paused, reason })
-        .await
-        .context("sending SetAutomationPaused")?;
-    match response {
-        FrontendEvent::AutomationStateResult {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        } => Ok(AutomationPauseState {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected SetAutomationPaused: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let rpc::replies::AutomationStateResult {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    } = typed_rpc_reply(
+        client.call(rpc::SetAutomationPaused { paused, reason }).await,
+        "sending SetAutomationPaused",
+        "SetAutomationPaused",
+    )?;
+    Ok(AutomationPauseState {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    })
 }
 
 async fn get_automation_state_raw(socket_path: &Option<String>) -> Result<AutomationPauseState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetAutomationState)
-        .await
-        .context("sending GetAutomationState")?;
-    match response {
-        FrontendEvent::AutomationStateResult {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        } => Ok(AutomationPauseState {
-            paused,
-            paused_since_epoch_s,
-            reason,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetAutomationState: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let rpc::replies::AutomationStateResult {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    } = typed_rpc_reply(
+        client.call(rpc::GetAutomationState).await,
+        "sending GetAutomationState",
+        "GetAutomationState",
+    )?;
+    Ok(AutomationPauseState {
+        paused,
+        paused_since_epoch_s,
+        reason,
+    })
 }
 
 /// The scope block `dispatch state` prints under a live pause: who paused,
@@ -540,17 +543,13 @@ pub(super) fn format_state_summary(paused: bool, paused_since_epoch_s: Option<u6
 /// notices come from the same report the app's banner renders.
 async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHealthReport> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetEngineHealth)
-        .await
-        .context("sending GetEngineHealth")?;
-    match response {
-        FrontendEvent::EngineHealthResult { report } => Ok(report),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetEngineHealth: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let report = typed_rpc_reply(
+        client.call(rpc::GetEngineHealth).await,
+        "sending GetEngineHealth",
+        "GetEngineHealth",
+    )?
+    .report;
+    Ok(report)
 }
 
 /// Desired vs. running coordinator configuration fetched from
@@ -559,17 +558,12 @@ async fn get_engine_health_raw(socket_path: &Option<String>) -> Result<EngineHea
 /// of `bossctl state`.
 async fn get_coordinators_config_raw(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetEnginePoolConfig)
-        .await
-        .context("sending GetEnginePoolConfig")?;
-    match response {
-        FrontendEvent::EnginePoolConfig { coordinators, .. } => Ok(coordinators),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetEnginePoolConfig: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetEnginePoolConfig).await,
+        "sending GetEnginePoolConfig",
+        "GetEnginePoolConfig",
+    )?;
+    Ok(reply.coordinators)
 }
 
 async fn coordinators_report(socket_path: &Option<String>) -> Result<Option<CoordinatorsConfigSnapshot>, String> {
@@ -848,17 +842,12 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
 
 async fn fetch_conditions(socket_path: &Option<String>) -> Result<(bool, Vec<boss_protocol::EngineCondition>)> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetConditions)
-        .await
-        .context("sending GetConditions")?;
-    match response {
-        FrontendEvent::ConditionsResult { enabled, conditions } => Ok((enabled, conditions)),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetConditions: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::GetConditions).await,
+        "sending GetConditions",
+        "GetConditions",
+    )?;
+    Ok((reply.enabled, reply.conditions))
 }
 
 /// Fetch and render live engine conditions (`bossctl conditions [--json]`).
@@ -868,7 +857,7 @@ pub(super) async fn run_conditions(socket_path: &Option<String>, json: bool) -> 
         println!("{}", conditions_json(enabled, &conditions));
     } else {
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
-        for line in format_conditions_lines(enabled, &conditions, now) {
+        for line in format_conditions_lines(&conditions, now) {
             println!("{line}");
         }
     }
@@ -882,14 +871,7 @@ pub(super) fn conditions_json(enabled: bool, conditions: &[boss_protocol::Engine
     })
 }
 
-pub(super) fn format_conditions_lines(
-    enabled: bool,
-    conditions: &[boss_protocol::EngineCondition],
-    now_epoch_s: i64,
-) -> Vec<String> {
-    if !enabled {
-        return vec!["conditions: disabled (feature flag `current_conditions_feed` is off)".to_owned()];
-    }
+pub(super) fn format_conditions_lines(conditions: &[boss_protocol::EngineCondition], now_epoch_s: i64) -> Vec<String> {
     if conditions.is_empty() {
         return vec!["conditions: none active".to_owned()];
     }
@@ -941,7 +923,7 @@ mod conditions_tests {
                 .recommended_handling("Inspect recovery diagnostics")
                 .build()
         });
-        let text = format_conditions_lines(true, &conditions, 130).join("\n");
+        let text = format_conditions_lines(&conditions, 130).join("\n");
         let json = conditions_json(true, &conditions);
         for (index, condition) in conditions.iter().enumerate() {
             assert!(text.contains(condition.kind.as_str()));
@@ -952,15 +934,8 @@ mod conditions_tests {
     }
 
     #[test]
-    fn conditions_cli_renders_disabled_empty_and_active_in_text_and_json() {
-        assert_eq!(
-            format_conditions_lines(false, &[], 1_000),
-            vec!["conditions: disabled (feature flag `current_conditions_feed` is off)"]
-        );
-        assert_eq!(
-            format_conditions_lines(true, &[], 1_000),
-            vec!["conditions: none active"]
-        );
+    fn conditions_cli_renders_empty_and_active_in_text_and_json() {
+        assert_eq!(format_conditions_lines(&[], 1_000), vec!["conditions: none active"]);
 
         let cond = EngineCondition::builder()
             .kind(ConditionKind::CiInfrastructureFailure)
@@ -970,7 +945,7 @@ mod conditions_tests {
             .evidence("disk full (disk_full) across 2 open PR(s); latest log: No space left on device")
             .recommended_handling("Retry or wait for the Buildkite job retry — do not escalate.")
             .build();
-        let text = format_conditions_lines(true, std::slice::from_ref(&cond), 1_180);
+        let text = format_conditions_lines(std::slice::from_ref(&cond), 1_180);
         assert_eq!(text[0], "conditions: 1 active");
         assert!(text[1].contains("[ci_infrastructure_failure] scope=host:rascal"));
         assert!(text[2].contains("No space left on device"));
@@ -992,7 +967,7 @@ mod conditions_tests {
             .evidence("3 open PR(s) waiting on required CI checks with no check or job state change since 1970-01-01T00:16:40Z (spinyfin/mono#1, spinyfin/mono#2, spinyfin/mono#3)")
             .recommended_handling("Inspect CI provider/runner status; condition clears automatically when any check moves.")
             .build();
-        let stalled_text = format_conditions_lines(true, std::slice::from_ref(&stalled), 2_860);
+        let stalled_text = format_conditions_lines(std::slice::from_ref(&stalled), 2_860);
         assert_eq!(stalled_text[0], "conditions: 1 active");
         assert!(stalled_text[1].contains("[ci_stalled] scope=queue:ci"));
         assert!(stalled_text[2].contains("3 open PR(s) waiting"));
@@ -1024,7 +999,7 @@ mod conditions_tests {
             .recommended_handling("ci")
             .build();
 
-        let conditions_text = format_conditions_lines(true, std::slice::from_ref(&storm), 1_100);
+        let conditions_text = format_conditions_lines(std::slice::from_ref(&storm), 1_100);
         assert!(
             conditions_text[1].contains("[driver_throttling_storm] scope=driver:bedrock"),
             "{conditions_text:?}"

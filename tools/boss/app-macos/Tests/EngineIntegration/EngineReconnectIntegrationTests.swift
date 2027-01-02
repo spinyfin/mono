@@ -259,6 +259,7 @@ final class EngineReconnectIntegrationTests: XCTestCase {
                 "trigger": ["kind": "schedule", "cron": "0 0 * * *", "timezone": "UTC"],
                 "target": ["column": "doing"], "idempotency_token": UUID().uuidString,
                 "run_id": "missing", "expected_spawn_token": "missing",
+                "line": 1, "checked": true, "seen_description": "- [ ] fixture",
             ]
             if kind == "set_experiment_state" { payload["state"] = "off" }
             // Out of bounds, so the fixture engine refuses it and stores nothing.

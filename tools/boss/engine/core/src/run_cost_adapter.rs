@@ -48,11 +48,7 @@ impl boss_run_cost_capture::RunCostPersistence for WorkDbRunCostPersistence<'_> 
         if is_openrouter {
             return Ok(boss_engine_driver::opencode::openrouter::enabled());
         }
-        let value = self
-            .work_db
-            .get_metadata(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
-            .map_err(|error| CaptureError::Transient(error.to_string()))?;
-        Ok(value.as_deref() != Some("false"))
+        Ok(true)
     }
 
     fn transcript_read_limit(&self, transcript_path: &Path) -> Result<Option<u64>, CaptureError> {
@@ -303,8 +299,8 @@ impl RunCostCapture {
     }
 
     /// Await delayed recapture tasks for one execution (tests).
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn drain_delayed_recapture(&self, execution_id: &str) {
+    #[doc(hidden)]
+    pub async fn __fixture_drain_delayed_recapture(&self, execution_id: &str) {
         let handles = self
             .delayed
             .lock()
@@ -314,6 +310,11 @@ impl RunCostCapture {
         for handle in handles {
             let _ = handle.await;
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn drain_delayed_recapture(&self, execution_id: &str) {
+        self.__fixture_drain_delayed_recapture(execution_id).await
     }
 
     /// Settlement state of the parent transcript's latest turn.

@@ -14,11 +14,9 @@
 //! boolean / count back.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_metrics::Registry;
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 use boss_work_db::{CiContinuation, DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
@@ -31,9 +29,9 @@ use boss_work_db::{CiContinuation, DraftWatch, PendingMergeCheck, PrStateChecker
 /// inline, is the host's decision; these are only the inputs the sweep owns.
 #[derive(Clone, Copy)]
 pub struct ConflictResponse<'a> {
-    /// The mechanical-rebase ladder is enabled (the `conflict_ladder_mechanical_rebase`
-    /// flag as the completion service reports it). `false` takes the worker-only
-    /// path: the conflict revision is spawned directly.
+    /// Whether this observation should run the mechanical-rebase ladder.
+    /// Fresh conflicts always enable it. Recovery re-arm uses [`Self::WORKER_ONLY`]
+    /// so a stranded parent respawns the worker without another engine rebase.
     pub ladder_enabled: bool,
     /// The cube client the sweep was given, for a host with no background
     /// remediator wired to fall back to running the ladder inline. `None` (and no
@@ -187,34 +185,10 @@ pub trait PopulationRequests: Send + Sync {
     fn enqueue_from_merge(&self, work_db: &WorkDb, request: PopulationRequest);
 }
 
-/// The optional passes that ride the loop's full-sweep cadence — speculative
-/// conflict prediction and stacked-PR auto-structuring. Each keeps its own
-/// throttle schedule, so the loop owns one runner for its lifetime.
+/// The optional passes that ride the loop's full-sweep cadence. Each keeps its
+/// own throttle schedule, so the loop owns one runner for its lifetime.
 #[async_trait]
-pub trait SweepPasses: Send {
-    /// Predict conflicts for `candidates` (the caller has checked the feature flag).
-    async fn run_speculative_pass(
-        &mut self,
-        work_db: &WorkDb,
-        cube_client: &dyn CubeClient,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    );
-
-    /// Whether the stacking pass's own throttle allows a pass at `now`. The loop
-    /// asks before reading candidates, so throttled ticks cost no database read.
-    fn stacking_pass_due(&self, now: Instant) -> bool;
-
-    /// Offer stacked-PR restructuring for `candidates` (the caller has checked the
-    /// feature flag and [`Self::stacking_pass_due`]).
-    async fn run_stacking_pass(
-        &mut self,
-        work_db: &WorkDb,
-        publisher: &dyn ExecutionPublisher,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    );
-}
+pub trait SweepPasses: Send {}
 
 /// Hands the loop its pass runner.
 pub trait LoopPasses: Send + Sync {
@@ -257,6 +231,14 @@ impl ActiveProducts for EveryProductActive {
 /// optional passes.
 #[async_trait]
 pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + LoopPasses {
+    /// The standing-merge-request submit path, when this host has one. The
+    /// merge poller uses it to requeue a failed merge-queue construction once
+    /// before minting a repair. Hosts without a merge path return `None`,
+    /// leaving the ordinary repair behavior in place.
+    fn queue_requeuer(&self) -> Option<&dyn crate::queue_ci_contract::QueueRequeuer> {
+        None
+    }
+
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
 

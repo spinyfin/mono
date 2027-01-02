@@ -114,7 +114,7 @@ enum BedrockConcurrencyComponentScene {
             budget["spend_incomplete"] = true
             budget["state"] = "unavailable"
             budget["held"] = true
-            budget["reason"] = "Cannot establish Bedrock monthly spend: Bedrock usage capture is off (bedrock_usage_capture=false), so monthly spend cannot be established."
+            budget["reason"] = "Cannot establish Bedrock monthly spend: unpriced Bedrock model(s): unknown-bedrock-model. Failing closed until usage can be measured."
         default:
             break
         }
@@ -157,16 +157,6 @@ enum BedrockConcurrencyComponentScene {
     /// The levels control is the default Driver Traffic variant; every other
     /// state renders the percentage rows.
     private static func showLevels(_ model: ChatViewModel) {
-        model.featureFlags = [
-            FeatureFlag(
-                name: "driver_traffic_levels",
-                description: "",
-                category: "dispatch",
-                defaultEnabled: true,
-                enabled: true,
-                capabilityPresent: true
-            ),
-        ]
         model.driverTrafficLevels = DriverTrafficLevelsStatus(
             custom: false, lastOn: nil,
             levels: DriverTrafficLevels(

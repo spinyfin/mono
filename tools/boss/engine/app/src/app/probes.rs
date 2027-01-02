@@ -1810,16 +1810,10 @@ impl ServerState {
     }
 
     pub(super) fn project_plan_review_probe_is_deliverable(&self, run_id: &str) -> bool {
-        !self
-            .feature_flags
-            .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
-            || self.live_worker_states.activity_for_run(run_id) != Some(boss_protocol::WorkerActivity::Working)
+        self.live_worker_states.activity_for_run(run_id) != Some(boss_protocol::WorkerActivity::Working)
     }
 
     pub(super) fn has_mid_turn_deliverable_pending_probe(&self, run_id: &str) -> bool {
-        let plan_review_defers = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG);
         self.pane
             .pending_probes
             .lock()
@@ -1827,8 +1821,7 @@ impl ServerState {
             .get(run_id)
             .is_some_and(|queue| {
                 queue.iter().any(|probe| {
-                    !probe.requires_turn_boundary
-                        && (!plan_review_defers || !matches!(probe.origin, ProbeOrigin::ProjectPlanReview))
+                    !probe.requires_turn_boundary && !matches!(probe.origin, ProbeOrigin::ProjectPlanReview)
                 })
             })
     }

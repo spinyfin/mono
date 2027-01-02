@@ -150,15 +150,13 @@ pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool 
 /// Prepare any active human merge request on `(root_id, pr_url)` before
 /// inserting a review-finding revision in the same transaction.
 ///
-/// - When `hold_enabled` is `true` and the revision is an automatic pre-merge
+/// - When `hold_enabled` is true and the revision is an automatic pre-merge
 ///   review-finding revision: holds the active human intent with
 ///   `reason = 'waiting_for_review_fix'` so the trigger keeps it active, and
 ///   marks any live `github_merge_intents` submission `disarm_pending` so
 ///   GitHub auto-merge cannot merge the revision's push before CI, re-review,
-///   and significance review pass.
-/// - When `hold_enabled` is `false` (default / kill switch off): clears any
-///   prior `waiting_for_review_fix` hold reason so the trigger immediately
-///   ends the request with today's behaviour.
+///   and significance review pass. Generic revision creation passes false:
+///   its revision ends the request through the normal revision trigger.
 ///
 /// - When `post_cap_release_max_cycles` is `Some(max_cycles)` and post-cap
 ///   findings churn is already exhausted on an active `waiting_for_review_fix`
@@ -1381,7 +1379,7 @@ impl WorkDb {
     /// Retire a rejected Trunk intent whose repair will never be minted:
     /// left active and `failed`, it reads as Boss still repairing. The queue
     /// columns are left for the Trunk poller, which clears them and publishes
-    /// the change. No-ops when the kill switch is off.
+    /// the change.
     fn retire_declined_trunk_intent(
         &self,
         work_item_id: &str,
@@ -1389,7 +1387,7 @@ impl WorkDb {
         why: MergeIntentCiFixDecline,
     ) -> Result<()> {
         // An episode already handled has its own attempt, live or stopped.
-        if matches!(why, MergeIntentCiFixDecline::EpisodeAlreadyHandled) || !self.merge_conflict_engine_owned()? {
+        if matches!(why, MergeIntentCiFixDecline::EpisodeAlreadyHandled) {
             return Ok(());
         }
         let Some(intent) = self.get_active_trunk_merge_intent(work_item_id)? else {
@@ -1410,6 +1408,24 @@ impl WorkDb {
     /// (see [`MergeIntentRearm`]). `approved_head_sha` keeps the head the
     /// person approved; `decided_head_sha` records the head merged instead.
     pub fn record_merge_intent_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, false)
+    }
+
+    /// Record the same rearm for the one merge-queue requeue of a failed queue
+    /// construction. The failed-checks dequeue stamped this request as owed a
+    /// CI fix; the requeue answers that obligation without a `ci_remediations`
+    /// row, so the stamp is cleared in the same transaction. Remerge callers
+    /// keep their existing behaviour through [`Self::record_merge_intent_rearm`].
+    pub fn record_merge_queue_requeue_rearm(&self, intent_id: &str, head_sha: &str) -> Result<MergeIntentRearm> {
+        self.record_merge_intent_rearm_inner(intent_id, head_sha, true)
+    }
+
+    fn record_merge_intent_rearm_inner(
+        &self,
+        intent_id: &str,
+        head_sha: &str,
+        clears_fix_owed: bool,
+    ) -> Result<MergeIntentRearm> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(intent) = query_intent(&tx, "id = ?1", [intent_id])? else {
@@ -1457,12 +1473,16 @@ impl WorkDb {
         } else {
             1
         };
+        let clear_fix_owed = if clears_fix_owed { ", fix_owed_since = NULL" } else { "" };
         tx.execute(
-            "UPDATE merge_intents
+            &format!(
+                "UPDATE merge_intents
              SET automatic_merges = ?3,
                  decided_head_sha = ?2,
                  reason = CASE WHEN reason = ?4 THEN NULL ELSE reason END
-             WHERE id = ?1",
+                 {clear_fix_owed}
+             WHERE id = ?1"
+            ),
             params![
                 intent_id,
                 head_sha,

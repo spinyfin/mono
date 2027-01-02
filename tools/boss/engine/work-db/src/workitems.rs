@@ -2186,8 +2186,7 @@ impl WorkDb {
     /// Declare a `relation` edge from `dependent` to `prerequisite`.
     /// Validates both endpoints resolve to live work items, refuses
     /// self-edges and cycles, and is idempotent on a re-add of an
-    /// existing edge. The endpoints may belong to different products
-    /// unless the `cross_product_dependencies` flag is off.
+    /// existing edge. The endpoints may belong to different products.
     ///
     /// v1 ships only `relation = 'blocks'`. The CLI accepts an
     /// explicit `--relation` flag but rejects anything else; the

@@ -149,49 +149,6 @@ fn design_revision_that_changes_an_entry_is_reviewed_normally() {
 }
 
 #[test]
-fn identical_resubmission_after_a_review_rule_change_keeps_the_earlier_approval() {
-    let (_dir, db, design, execution) = fixture();
-    // Round 1 returns findings; round 2 approves under the earlier rules.
-    db.set_project_plan_value_review(false).unwrap();
-    db.set_project_plan_scope_review(false).unwrap();
-    submit_with_bg(&db, &design, &execution, &plan("Draft"), "round-1");
-    resolve_review(&db, &design, ProjectPlanReviewVerdict::RequestChanges);
-    let approved_plan = plan("Native diff viewer");
-    submit_with_bg(&db, &design, &execution, &approved_plan, "round-2");
-    resolve_review(&db, &design, ProjectPlanReviewVerdict::Approve);
-    let events_before = review_event_count(&db, &design);
-
-    // The plan-review rules change, then a revision resubmits the same entries.
-    db.set_project_plan_value_review(true).unwrap();
-    db.set_project_plan_scope_review(true).unwrap();
-    let (revision, revision_execution) = design_revision_execution(&db, &design);
-    move_pr_head(&db, &design, "head-2");
-    let resubmitted = submit_with_bg(&db, &design, &revision_execution, &approved_plan, "round-3");
-
-    assert_eq!(resubmitted.state, ProposalState::Applied);
-    assert_eq!(review_event_count(&db, &design), events_before);
-    assert_approval_kept(&db, &design, &revision, &revision_execution, 2);
-}
-
-#[test]
-fn kill_switch_off_restores_re_review_of_an_identical_plan_on_a_new_head() {
-    let (_dir, db, design, execution) = fixture();
-    db.set_project_plan_keep_approved_entries(false).unwrap();
-    let approved_plan = plan("Native diff viewer");
-    submit_with_bg(&db, &design, &execution, &approved_plan, "design-plan");
-    resolve_review(&db, &design, ProjectPlanReviewVerdict::Approve);
-
-    let (_revision, revision_execution) = design_revision_execution(&db, &design);
-    move_pr_head(&db, &design, "head-2");
-    submit_with_bg(&db, &design, &revision_execution, &approved_plan, "revision-plan");
-
-    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    assert_eq!(stored.review.status, ProjectPlanReviewStatus::Pending);
-    assert_eq!(stored.review.round, 2);
-    assert!(db.get_active_gatekeeper_event_for_item(&design).unwrap().is_some());
-}
-
-#[test]
 fn notes_and_confidence_do_not_count_as_plan_changes() {
     let approved = plan("Native diff viewer");
     let mut reworded = approved.clone();
@@ -205,40 +162,4 @@ fn notes_and_confidence_do_not_count_as_plan_changes() {
         prerequisite: "task-1".into(),
     });
     assert!(!keep_approved::same_plan_entries(&approved, &added_edge));
-}
-
-#[test]
-fn same_head_approval_rebinds_with_keep_entries_switch_off() {
-    let (_dir, db, design, execution) = fixture();
-    db.set_project_plan_keep_approved_entries(false).unwrap();
-    let approved_plan = plan("Native diff viewer");
-    let original = submit_with_bg(&db, &design, &execution, &approved_plan, "design-plan");
-    resolve_review(&db, &design, ProjectPlanReviewVerdict::Approve);
-    let before = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    let events_before = review_event_count(&db, &design);
-    let (revision, revision_execution) = design_revision_execution(&db, &design);
-
-    let resubmitted = submit_with_bg(&db, &design, &revision_execution, &approved_plan, "revision-plan");
-
-    assert_eq!(resubmitted.state, ProposalState::Applied);
-    assert_eq!(
-        db.find_worker_proposal(&original.id).unwrap().unwrap().state,
-        ProposalState::Superseded
-    );
-    assert_eq!(review_event_count(&db, &design), events_before);
-    assert_approval_kept(&db, &design, &revision, &revision_execution, 1);
-    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
-    let stored_proposal: String = db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
-            [&design],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stored_proposal, resubmitted.id);
-    assert_eq!(stored.pr_head_sha, before.pr_head_sha);
-    assert_eq!(stored.plan, before.plan);
-    assert_eq!(stored.review, before.review);
 }

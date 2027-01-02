@@ -566,15 +566,6 @@ impl CompletionRequests for SlowRecheckHandler {
         _observation_sequence: i64,
     ) {
     }
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        false
-    }
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        false
-    }
-    fn mechanical_rebase_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }

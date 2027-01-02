@@ -73,10 +73,9 @@ pub struct ComposeRemoteSpawn<'a> {
     /// and agent-rules. `None` uses [`crate::driver::DriverRegistry::default`].
     pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
     /// The hub's feature-flags store: snapshotted into the spoke replica
-    /// payload (`BOSS_FEATURE_FLAGS_TOML` / `BOSS_FEATURE_FLAGS_GENERATION`)
-    /// and read for the launch kill switch. Kept separate from
-    /// [`WorkerSpawnOpts::feature_flags`] so spoke spawns never enrol in
-    /// experiments.
+    /// payload (`BOSS_FEATURE_FLAGS_TOML` / `BOSS_FEATURE_FLAGS_GENERATION`).
+    /// Kept separate from [`WorkerSpawnOpts::feature_flags`] so spoke spawns
+    /// never enrol in experiments.
     pub replica_feature_flags: Option<&'a crate::feature_flags::FeatureFlagsStore>,
 }
 
@@ -166,13 +165,6 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         bail!("{reason}");
     }
     opts.remote_workspace = true;
-    // Spoke spawns leave `WorkerSpawnOpts::feature_flags` unset so they do
-    // not enrol in experiments. Copy the waiting kill switches from the hub
-    // replica store so prompt composition still rolls back when they are off.
-    opts.restore_in_turn_polling =
-        replica_feature_flags.is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG));
-    opts.disable_native_command_waiting =
-        replica_feature_flags.is_some_and(|flags| !flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG));
     let mut composed = compose_worker_spawn(
         db,
         worker_id,
@@ -215,7 +207,6 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
             .prompt_text(composed.prompt_text)
             .maybe_embedded_output_path(composed.embedded_output_path.as_deref())
             .maybe_driver_registry(driver_registry)
-            .maybe_kill_switches(replica_feature_flags)
             .build(),
     )?;
 
@@ -243,11 +234,11 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
             });
         }
     }
-    if let Some((name, value)) =
-        replica_feature_flags.and_then(boss_feature_flags::flags::checkleft_no_progress_ui::worker_env)
-        && seen.insert(name.clone())
-    {
-        env.push(Env { name, value });
+    if seen.insert(boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned()) {
+        env.push(Env {
+            name: boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV.into(),
+            value: boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_VALUE.into(),
+        });
     }
     if seen.insert("BOSS_RUN_ID".to_owned()) {
         env.push(Env {
@@ -281,7 +272,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         ),
         driver.descriptor().name,
     );
-    let remote_rules = boss_execution_runner::turn_end_wording::apply(&remote_rules, &launch_options);
+    let remote_rules = boss_execution_runner::turn_end_wording::apply(&remote_rules);
 
     let mut spawn = Spawn {
         lease_id: lease_id.to_owned(),
@@ -378,10 +369,6 @@ pub(crate) struct RemoteLaunchInput<'a> {
     /// Registry used to resolve `driver_slug`. `None` uses
     /// [`crate::driver::DriverRegistry::default`].
     pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
-    /// The hub's feature-flags store, read for launch kill switches. Separate
-    /// from [`WorkerSpawnOpts::feature_flags`], which also enables experiment
-    /// arm resolution and so stays unset on remote spawns.
-    pub kill_switches: Option<&'a crate::feature_flags::FeatureFlagsStore>,
 }
 
 /// Shared prompt relocation, remote eligibility and driver settings policy.
@@ -400,7 +387,6 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         prompt_text,
         embedded_output_path,
         driver_registry,
-        kill_switches,
     } = input;
     let mut prompt_text = prompt_text;
     if let Some(local_path) = embedded_output_path {
@@ -448,7 +434,6 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .execution_kind(execution.kind.as_str().to_owned())
         .maybe_task_kind(crate::runner::work_item_task_kind(item).map(str::to_owned))
         .worker_kind(worker_kind_for_execution(&execution.kind))
-        .run_done_proposals_seam_enabled(opts.run_done_proposals_seam_enabled)
         .worker_terminal_protocol(opts.worker_terminal_protocol)
         .is_review_supervisor(review_batch_member_role == Some(boss_protocol::ReviewBatchMemberRole::Supervisor))
         .is_post_merge_reviewer(
@@ -456,14 +441,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
-    let waiting_flags = kill_switches.or(opts.feature_flags.as_deref());
-    let remote_launch_options = crate::driver::LaunchOptions {
-        restore_in_turn_polling: waiting_flags
-            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
-        disable_native_command_waiting: waiting_flags
-            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
-        ..crate::driver::LaunchOptions::default()
-    };
+    let remote_launch_options = crate::driver::LaunchOptions::default();
     let settings_json =
         render_remote_settings_json_with_options(&settings_input, driver.as_ref(), &remote_launch_options);
 
@@ -566,47 +544,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_waiting_kill_switches_roll_back_prompt_and_rules() {
+    async fn remote_waiting_uses_native_policy() {
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
-        let flags = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("flags.toml"));
-        for native in [true, false] {
-            flags
-                .set(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG, native)
-                .unwrap();
-            let spawn = compose_remote_spawn(
-                ComposeRemoteSpawn::builder()
-                    .db(&db)
-                    .worker_id("worker")
-                    .host_id("spoke")
-                    .execution(&execution)
-                    .item(&item)
-                    .workspace_path(workspace.path())
-                    .events_socket_path(Path::new("/spoke/events.sock"))
-                    .lease_id("lease")
-                    .workspace_id("workspace")
-                    .opts(opts(Some(true)))
-                    .replica_feature_flags(&flags)
-                    .build(),
-            )
-            .await
-            .unwrap();
-            let prompt = String::from_utf8(spawn.prompt_utf8.clone()).unwrap();
-            let rules = spawn.agent_rules.as_ref().expect("remote spawn ships agent rules");
-            for text in [&prompt, rules] {
-                assert_eq!(
-                    text.contains("propose wait --reason"),
-                    !native,
-                    "native={native}:\n{text}"
-                );
-            }
-        }
-        flags
-            .set(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG, false)
-            .unwrap();
-        flags
-            .set(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG, false)
-            .unwrap();
         let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
@@ -619,7 +559,6 @@ mod tests {
                 .lease_id("lease")
                 .workspace_id("workspace")
                 .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
                 .build(),
         )
         .await
@@ -627,10 +566,8 @@ mod tests {
         let prompt = String::from_utf8(spawn.prompt_utf8).unwrap();
         let rules = spawn.agent_rules.expect("remote spawn ships agent rules");
         for text in [&prompt, &rules] {
-            assert!(
-                text.contains("keep polling"),
-                "in-turn polling wording missing:\n{text}"
-            );
+            assert!(!text.contains("propose wait --reason"), "{text}");
+            assert!(!text.contains("keep polling"), "{text}");
         }
     }
 
@@ -1449,16 +1386,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compose_remote_spawn_sets_checkleft_show_progress_when_flag_enabled_and_omits_when_disabled() {
-        use boss_feature_flags::flags::checkleft_no_progress_ui::{
-            CHECKLEFT_NO_PROGRESS_UI_FLAG, CHECKLEFT_SHOW_PROGRESS_ENV,
-        };
+    async fn compose_remote_spawn_hides_checkleft_progress() {
+        use boss_engine_driver::CHECKLEFT_SHOW_PROGRESS_ENV;
 
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, item) = chore_fixture(workspace.path());
-        let flags = crate::feature_flags::FeatureFlagsStore::new(workspace.path().join("feature-flags.toml"));
 
-        let spawn_enabled = compose_remote_spawn(
+        let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
                 .worker_id("worker-1")
@@ -1470,45 +1404,18 @@ mod tests {
                 .lease_id("lease-1")
                 .workspace_id("ws-1")
                 .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
                 .build(),
         )
         .await
         .unwrap();
         assert_eq!(
-            spawn_enabled
+            spawn
                 .env
                 .iter()
                 .find(|entry| entry.name == CHECKLEFT_SHOW_PROGRESS_ENV)
                 .map(|entry| entry.value.as_str()),
             Some("false"),
-            "default-ON checkleft_no_progress_ui flag must populate CHECKLEFT_SHOW_PROGRESS=false on spoke spawn",
-        );
-
-        flags.set(CHECKLEFT_NO_PROGRESS_UI_FLAG, false).unwrap();
-        let spawn_disabled = compose_remote_spawn(
-            ComposeRemoteSpawn::builder()
-                .db(&db)
-                .worker_id("worker-2")
-                .host_id("spoke-1")
-                .execution(&execution)
-                .item(&item)
-                .workspace_path(workspace.path())
-                .events_socket_path(Path::new("/spoke/run/events.sock"))
-                .lease_id("lease-2")
-                .workspace_id("ws-1")
-                .opts(opts(Some(true)))
-                .replica_feature_flags(&flags)
-                .build(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            !spawn_disabled
-                .env
-                .iter()
-                .any(|entry| entry.name == CHECKLEFT_SHOW_PROGRESS_ENV),
-            "disabling checkleft_no_progress_ui must omit CHECKLEFT_SHOW_PROGRESS from spoke spawn",
+            "spoke spawns must set CHECKLEFT_SHOW_PROGRESS=false",
         );
     }
 }

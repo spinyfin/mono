@@ -8,9 +8,12 @@ package enum DiffRowAnchor: Equatable {
     case hunkHeader(file: Int, hunk: Int)
     /// `fromAbove` is how many lines of the gap were already shown above the
     /// control, so a fully opened gap can land on the line that took its place.
-    case contextGap(file: Int, gap: Int, fromAbove: Int)
+    case contextGap(file: Int, oldStart: Int, fromAbove: Int)
     /// A file header or notice, which sits at the same row in both modes.
     case fixed(DiffRowPosition)
+    /// Host content, with the line to use if its own row is gone. The content
+    /// itself is never moved to that fallback line.
+    case inlineContent(file: Int, id: String, side: DiffSide, number: Int)
 }
 
 extension DiffLayout {
@@ -36,7 +39,13 @@ extension DiffLayout {
             return .hunkHeader(file: position.file, hunk: hunk)
         case let .contextGap(gap):
             let fromAbove = expansion(ofFile: position.file)?.revealed[gap].fromAbove ?? 0
-            return .contextGap(file: position.file, gap: gap, fromAbove: fromAbove)
+            return .contextGap(file: position.file, oldStart: contextGap(gap, inFile: position.file)?.oldStart ?? 1,
+                               fromAbove: fromAbove)
+        case let .inlineContent(row):
+            guard let first = row.items.first else { return .fixed(position) }
+            return .inlineContent(
+                file: position.file, id: first.id,
+                side: first.address.side, number: first.address.lineNumber)
         case .fileHeader, .notice:
             return .fixed(position)
         }
@@ -60,22 +69,28 @@ extension DiffLayout {
                 return found
             }
             return firstLine(ofHunk: hunk, inFile: file)
-        case let .contextGap(file, gap, fromAbove):
+        case let .contextGap(file, oldStart, fromAbove):
             guard file < fileCount else { return nil }
-            for index in 0..<rowCount(inFile: file) {
-                let position = DiffRowPosition(file: file, row: index)
-                if self[position] == .contextGap(gap: gap) { return position }
+            if let expansion = expansion(ofFile: file),
+               let gap = expansion.gaps.firstIndex(where: { $0.oldStart == oldStart }) {
+                for index in 0..<rowCount(inFile: file) {
+                    let position = DiffRowPosition(file: file, row: index)
+                    if self[position] == .contextGap(gap: gap) { return position }
+                }
             }
-            guard let start = contextGap(gap, inFile: file) else { return nil }
-            let number = start.oldStart + fromAbove
+            let number = oldStart + fromAbove
             if let row = row(side: .old, lineNumber: number, inFile: file) {
                 return DiffRowPosition(file: file, row: row)
             }
-            return firstLine(ofHunk: gap, inFile: file)
+            return coveringGapRow(file: file, side: .old, lineNumber: number)
                 ?? nearestShownLine(file: file, side: .old, number: number)
         case let .fixed(position):
             guard position.file < fileCount else { return nil }
             return position.row < rowCount(inFile: position.file) ? position : nil
+        case let .inlineContent(file, id, side, number):
+            guard file < fileCount else { return nil }
+            if let position = inlinePosition(of: id) { return position }
+            return position(of: .line(file: file, side: side, number: number))
         }
     }
 

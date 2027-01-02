@@ -5,9 +5,7 @@
 //! action item #5. Any engine behaviour that is optional-for-correctness
 //! and carries non-trivial blast radius when wrong should be gated by a
 //! flag the human can flip from a debug pane without rebuilding the
-//! engine. The first such flag is `detect_pr_cold_fallback`, which
-//! gates the `detect_pr` fallback that mis-attributed sibling-worker
-//! PRs in the incident.
+//! engine.
 //!
 //! ## Adding a flag
 //!
@@ -23,7 +21,7 @@
 //! key-value pair per flag, with the key being the flag name:
 //!
 //! ```toml
-//! detect_pr_cold_fallback = true
+//! example_kill_switch = true
 //! ```
 //!
 //! Writes go through a temp-then-rename so a partial write is never
@@ -157,43 +155,6 @@ fn rank_trials(entries: &[(u32, RouteTrialSpec)]) -> Vec<RouteTrialSpec> {
 /// Kill switch for the provider-quota background sampler. See the registry
 /// entry. App-driven probes persist regardless of this flag.
 pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
-
-/// Whether just-in-time conflict resolution is on for every PR.
-///
-/// The value is a pure function of the deferral flag. It is also written onto
-/// each `conflict_resolutions` row at detection time so the row records
-/// whether the conflict was deferred when it was detected, even if the flag
-/// later changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictDeferralArm {
-    /// Deferral is off: every conflict is resolved on detection.
-    Off,
-    /// The conflict is recorded and resolved only once the PR is otherwise
-    /// ready to merge or a human asks.
-    Deferred,
-}
-
-impl ConflictDeferralArm {
-    /// Map the deferral flag onto whether conflicts wait. With deferral on,
-    /// every PR is deferred.
-    pub fn assign(deferral_enabled: bool) -> Self {
-        if deferral_enabled { Self::Deferred } else { Self::Off }
-    }
-
-    /// Whether a conflict waits for the PR to be ready.
-    pub fn defers(self) -> bool {
-        matches!(self, Self::Deferred)
-    }
-
-    /// Stable value for the ledger's `deferral_arm` column. `None` while
-    /// deferral is off, so rows written with the flag off stay unlabelled.
-    pub fn ledger_label(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Deferred => Some("deferred"),
-        }
-    }
-}
 
 /// Snapshot of one flag's current state for the wire / debug pane.
 /// Mirrors the protocol type one-for-one so the engine can return the
@@ -651,11 +612,14 @@ impl FeatureFlagsStore {
     }
 
     /// Convenience for the consumer-side one-line check.
-    /// Treats an unknown name as `false` — there is no caller-side
-    /// "default true" for an unknown flag, since an unknown flag must
-    /// be a typo on the consumer side that wasn't caught by review.
+    ///
+    /// String names missing from this store's registry are `false` (unknown
+    /// names are treated as typos). A typed flag whose name is not in the
+    /// registry — including a `FeatureFlagsStore::new` store that only knows
+    /// the legacy list — falls back to the declaration's `default_enabled`.
     pub fn is_enabled(&self, flag: impl FlagQuery) -> bool {
-        self.get(flag.name()).unwrap_or(false)
+        self.get(flag.name())
+            .unwrap_or_else(|| flag.declared_default().unwrap_or(false))
     }
 
     /// Read `name` from the override file without loading or writing the
@@ -687,12 +651,6 @@ impl FeatureFlagsStore {
             inner.overrides.get(name).copied().unwrap_or(default),
             inner.generations.get(name).copied().unwrap_or(0),
         )
-    }
-
-    /// Whether just-in-time conflict resolution is on right now, from the
-    /// live value of the deferral flag.
-    pub fn conflict_deferral_arm(&self) -> ConflictDeferralArm {
-        ConflictDeferralArm::assign(self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG))
     }
 
     /// Override `name` to `enabled` and atomically persist the new

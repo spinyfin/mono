@@ -921,15 +921,9 @@ pub(crate) fn insert_validated_dependency_edge(
                 "cannot add dependency on archived work item {prerequisite_id}: archived work items cannot be prerequisites"
             );
         }
-        // Both ids must resolve. The two may belong to different products
-        // unless the `cross_product_dependencies` feature flag is off.
-        let dependent_product = product_id_for_work_item(conn, dependent_id)?;
-        let prerequisite_product = product_id_for_work_item(conn, prerequisite_id)?;
-        if dependent_product != prerequisite_product && !crate::cross_product_dependencies::edges_allowed(conn)? {
-            bail!(
-                "dependency edges must stay within a single product while the `cross_product_dependencies` feature flag is off"
-            );
-        }
+        // Both ids must resolve. They may belong to different products.
+        product_id_for_work_item(conn, dependent_id)?;
+        product_id_for_work_item(conn, prerequisite_id)?;
     }
     let (edge, _outcome): (WorkItemDependency, EdgeInsertOutcome) =
         deps::insert_edge(conn, dependent_id, prerequisite_id, relation, now_epoch)?;

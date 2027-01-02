@@ -186,6 +186,8 @@ mod output;
 mod project_create_args;
 mod project_deps;
 mod report;
+mod route_cmds;
+mod route_format;
 mod selector_scope;
 mod status_args;
 mod task_list;
@@ -476,6 +478,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Report { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             report::run(command, &ctx).await
+        }
+        Commands::Route { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            route_cmds::run(command, &ctx).await
         }
         Commands::Execution { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

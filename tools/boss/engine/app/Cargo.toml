@@ -21,6 +21,7 @@ boss-engine-propose-agent = { path = "../propose-agent" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
 boss-command-runner = { path = "../../command-runner" }
 boss-engine-runtime = { path = "../core/runtime" }
+boss-engine-callback-registry = { path = "../callback-registry" }
 boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-research-workspace = { path = "../research-workspace" }
@@ -100,14 +101,6 @@ tracing = { workspace = true }
 rusqlite = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 sha2 = { workspace = true }
-
-[features]
-test-support = [
-  "boss-engine-completion/test-support",
-  "boss-engine-live-worker-state/test-support",
-  "boss-engine-runtime/test-support",
-  "boss-rpc-session-queue/test-support",
-]
 
 [dev-dependencies]
 syn = { workspace = true, features = ["visit"] }

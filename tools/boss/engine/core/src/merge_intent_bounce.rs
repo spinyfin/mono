@@ -16,8 +16,7 @@ pub(super) enum ReconcileOutcome {
     /// Bounce attached an already-completed full pair review and held the
     /// intent as `awaiting_delta_review`; reload the intent and continue
     /// settling in the same pass so the completed verdict can proceed without
-    /// waiting for another poll or review event. Returned only when
-    /// `SettleOptions::review_wakeup` is on.
+    /// waiting for another poll or review event.
     ContinueWithCompletedReview,
     /// Bounce produced a settled outcome for this pass.
     Settled(Settled),
@@ -31,7 +30,6 @@ pub(super) async fn reconcile(
     dispatcher: &dyn DeltaReviewDispatcher,
     full_options: RemediationSettleOptions,
 ) -> anyhow::Result<ReconcileOutcome> {
-    let options = full_options.settle;
     let ReconcileInput {
         task,
         head,
@@ -44,7 +42,7 @@ pub(super) async fn reconcile(
     if (intent.reason.is_some()
         && !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
             && intent.decided_head_sha.as_deref() != Some(head))
-        && !(options.keep_minor_review_fix && waiting_for_review_fix))
+        && !waiting_for_review_fix)
         || db.merge_intent_repair_pending(intent)?
     {
         return Ok(ReconcileOutcome::NotApplicable);
@@ -60,7 +58,6 @@ pub(super) async fn reconcile(
     if !automatic {
         if db.merge_intent_review_fix_head_accounted(intent, head)?
             || db.merge_bounce_has_legacy_receipt(intent, head)?
-            || db.merge_bounce_falls_back_to_attempt_receipt(intent, head)?
         {
             return Ok(ReconcileOutcome::NotApplicable);
         }
@@ -123,12 +120,8 @@ pub(super) async fn reconcile(
             if !(awaiting_delta && intent.decided_head_sha.as_deref() == Some(head)) {
                 let _ = db.hold_merge_intent_for_delta_review(&intent.id, head)?;
             }
-            if options.review_wakeup {
-                return Ok(ReconcileOutcome::ContinueWithCompletedReview);
-            }
-            return Ok(ReconcileOutcome::Settled(Settled::ReviewProgress));
-        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher, options.review_wakeup)
-            .await?
+            return Ok(ReconcileOutcome::ContinueWithCompletedReview);
+        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher).await?
             != continuation::Assessment::Unchanged
         {
             progress = true;

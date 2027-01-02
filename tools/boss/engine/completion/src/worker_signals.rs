@@ -42,9 +42,8 @@ pub(crate) fn is_unresolved_worker_signal(item: &boss_protocol::WorkAttentionIte
 
 impl WorkerCompletionHandler {
     /// Stage a tool call that had no completion at its turn boundary, or
-    /// return `None` for an agy call that cannot change files and under the
-    /// legacy end-turn waiting policy. Native waiting never treats a
-    /// declaration as evidence of command completion.
+    /// return `None` for an agy call that cannot change files. A declared wait
+    /// is liveness protection, never evidence of command completion.
     ///
     /// Still staged regardless of a wait: a tool the harness refused, a
     /// `boss propose` submission (its result must be observed), and anything
@@ -67,24 +66,6 @@ impl WorkerCompletionHandler {
                 execution_id,
                 command,
                 "unobserved_command: call cannot change files; not staged",
-            );
-            return None;
-        }
-        let excused = self
-            .feature_flags
-            .is_enabled(feature_flags::END_TURN_WHILE_WAITING_FLAG)
-            && !self
-                .feature_flags
-                .is_enabled(feature_flags::NATIVE_COMMAND_WAITING_FLAG)
-            && !command.starts_with(driver::agy::REFUSED_TOOL_PREFIX)
-            && !crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
-            && !self.worker_signalled_no_op(execution_id)
-            && matches!(self.active_completion_wait(execution_id), Ok(Some(_)));
-        if excused {
-            tracing::info!(
-                execution_id,
-                command,
-                "unobserved_command: command left running under a declared wait; not staged",
             );
             return None;
         }
@@ -375,11 +356,8 @@ impl WorkerCompletionHandler {
             StopOutcome::PrDetected { .. } | StopOutcome::PrMerged { .. } | StopOutcome::ReviewerEnqueued { .. }
         );
         let terminal_policy = self.feature_flags.worker_terminal_policy();
-        if terminal_policy.pr_created
-            // Legacy revision prompts do not teach PR reporting.
-            && (terminal_policy.normal_instructions
-                || execution.kind != ExecutionKind::RevisionImplementation)
-            && finalized
+        // Legacy revision prompts do not teach PR reporting.
+        if (terminal_policy.normal_instructions || execution.kind != ExecutionKind::RevisionImplementation) && finalized
         {
             self.record_pr_created_fallback_hit(execution, source, row_existed);
         }
@@ -665,10 +643,9 @@ impl WorkerCompletionHandler {
     /// The only channel is the typed declaration: a `run_done` proposal
     /// carrying [`boss_protocol::RunDoneOutcome::NoChangesNeeded`]
     /// (`boss propose done --outcome no-changes-needed`), read from the
-    /// durable stamp `apply_run_done` writes unconditionally — so this does
-    /// not depend on the `run_done_proposals_seam` flag. That flag only
-    /// governs whether the early Stop-boundary branch accepts the
-    /// declaration; revisions take their own gated path.
+    /// durable stamp `apply_run_done` writes. The early Stop-boundary branch
+    /// accepts the declaration for non-revision runs; revisions take their
+    /// own gated path.
     ///
     /// The worker's prose is never consulted: a run that stops
     /// without declaring is "gave up / not done" and falls through to the

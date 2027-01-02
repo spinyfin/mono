@@ -620,7 +620,7 @@ impl ExecutionCoordinator {
     /// draining faster than any single dispatch takes).
     fn inflight_chain_siblings(&self, execution: &WorkExecution) -> Result<Vec<WorkExecution>> {
         let mut siblings = Vec::new();
-        // An engine rebase of the chain (conflict ladder, speculative probe)
+        // An engine rebase of the chain (conflict ladder)
         // rewrites the PR branch in the shared jj store, so no worker may
         // start on the chain until it finishes. The engine holds the chain
         // for the whole rebase, which a database-liveness check cannot see.

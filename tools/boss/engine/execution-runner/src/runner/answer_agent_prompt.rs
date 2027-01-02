@@ -132,19 +132,40 @@ pub(crate) async fn compose_answer_agent_prompt(work_db: &WorkDb, execution: &Wo
         }
     }
 
-    prompt.push_str(&format!(
+    prompt.push_str(&document_answer_task());
+    prompt
+}
+
+fn document_answer_task() -> String {
+    format!(
         "## Your task\n\n\
          Answer the question above as thoroughly and accurately as you can. You may read \
          anything the engine can see and read code in your leased workspace, but \
          you may not edit, push, or mutate any state. When you have a complete answer, post \
          it with:\n\n\
          ```\n{cmd} --body \"<your comprehensive answer>\"\n```\n\n\
-         Post exactly one reply, then stop. Your answer may include a concrete proposed edit \
-         as a prose sketch, but you have no mechanism to apply it — do not attempt to.\n",
+         {proposal}",
         cmd = crate::answer_agent::THREAD_REPLY_COMMAND,
-    ));
+        proposal = proposed_edit_reply_instructions(
+            "document",
+            "The owner can approve, edit then approve, or dismiss the proposal. You remain read-only and must never approve your own proposal.",
+        ),
+    )
+}
 
-    prompt
+/// Shared `--proposed-edit` paragraph for document and review-guide answer prompts.
+fn proposed_edit_reply_instructions(target: &str, approver: &str) -> String {
+    format!(
+        "When recommending a change to this {target}, include --proposed-edit with a JSON object \
+         alongside --body: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}. \
+         Prefer `--proposed-edit -` and pipe the JSON on stdin (not a file path). If you quote the JSON inline, \
+         escape each apostrophe as '\\'' so the single-quoted shell string does not end early. \
+         The instruction must cover everything your answer recommends, including related changes \
+         elsewhere in the {target}, not only the quoted sentence. Optional replacements contain \
+         path, old_text, and new_text strings; include them only when confident. \
+         Keep the complete written answer in --body. {approver} \
+         Post exactly one reply, then stop.\n"
+    )
 }
 
 /// A diagnosable fallback prompt for when the comment/target this run was
@@ -324,14 +345,12 @@ async fn compose_guide_answer_prompt(
          {task_instruction} You may not edit, push, \
          or mutate any state. When you have a complete answer, post it with:\n\n\
          ```\n{cmd} --body \"<your comprehensive answer>\"\n```\n\n\
-         When recommending a change to this PR, add --proposed-edit with a JSON object \
-         alongside --body: {{\"version\":1,\"title\":\"Short edit title\",\"instruction\":\"What to change, where, and why\",\"replacements\":[]}}. \
-         Prefer `--proposed-edit -` and pipe that JSON on stdin (not a file path). If you quote the JSON inline, \
-         escape each apostrophe as '\\'' so the single-quoted shell string does not end early. \
-         Optional replacements contain path, old_text, and new_text strings; include them only when confident. \
-         Keep the full prose answer in --body. The reviewer must approve the proposal; you must not edit the branch. \
-         Post exactly one reply, then stop.\n",
+         {proposal}",
         cmd = crate::answer_agent::THREAD_REPLY_COMMAND,
+        proposal = proposed_edit_reply_instructions(
+            "PR",
+            "The reviewer must approve the proposal; you must not edit the branch.",
+        ),
     ));
     prompt
 }
@@ -344,6 +363,18 @@ mod tests {
     };
     use crate::work::{ExecutionKind, ExecutionStatus, PublishReviewGuideOutcome};
     use boss_protocol::{CommentAnchor, CreateCommentInput, WorkItemPatch};
+
+    #[test]
+    fn document_answer_task_requires_complete_structured_proposal_and_owner_approval() {
+        let prompt = document_answer_task();
+        assert!(prompt.contains("--proposed-edit -"));
+        assert!(prompt.contains("everything your answer recommends"));
+        assert!(prompt.contains("elsewhere in the document"));
+        assert!(prompt.contains("complete written answer in --body"));
+        assert!(prompt.contains("never approve your own proposal"));
+        assert!(prompt.contains(r"'\''"), "inline JSON needs apostrophe escaping");
+        assert!(!prompt.contains("no mechanism to apply"));
+    }
 
     fn seed_guide_comment(db: &WorkDb) -> (String, boss_protocol::WorkComment) {
         let (root, series) = seed_published_guide(db, 9);
@@ -416,6 +447,8 @@ mod tests {
             "proposal JSON should support stdin"
         );
         assert!(prompt.contains(r"'\''"), "inline JSON needs apostrophe escaping");
+        assert!(prompt.contains("everything your answer recommends"));
+        assert!(prompt.contains("elsewhere in the PR"));
         // No `AnswerAgentRun` was ever stamped `workspace_positioned = true`
         // for this execution (the coordinator's dispatch/goto path never ran
         // in this unit test), so the prompt must not claim the checkout is on

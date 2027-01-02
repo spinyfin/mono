@@ -1,11 +1,8 @@
 //! `bossctl comments` — read-only inspection of `work_comments` and
-//! `answer_agent_runs` rows.
+//! `answer_agent_runs` rows through the engine's client API.
 //!
-//! Asks the engine over its API. While the `client_operator_api` flag is off
-//! the engine refuses, and these commands read `state.db` directly via
-//! [`super::resolve_db_path`]. Exists so diagnosing a stuck comment thread or
-//! a missing answer-agent reply doesn't require raw `sqlite3` against
-//! `state.db`.
+//! Exists so diagnosing a stuck comment thread or a missing answer-agent reply
+//! doesn't require raw `sqlite3` against `state.db`.
 
 use std::{
     collections::HashMap,
@@ -24,7 +21,6 @@ use boss_protocol_client_operator::v1::comment_answer_run::Workspace;
 use clap::Subcommand;
 use tonic::transport::Channel;
 
-use super::open_state_db;
 use crate::api_client::{ApiClient, MAX_REPLY_BYTES, PermissionHint, request};
 use bossctl_offline_args::parse_duration_ms;
 
@@ -175,9 +171,6 @@ pub(crate) async fn comments_list(
             async move { client.list_comments(request(body)).await }
         })
         .await?;
-    let Some(response) = response else {
-        return comments_list_from_db(json, state_root, artifact, &filters);
-    };
     let response = response.into_inner();
     let comments = response
         .comments
@@ -186,56 +179,18 @@ pub(crate) async fn comments_list(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let scope = response.artifact.map(|artifact| (artifact.kind, artifact.id));
     let hint = response.pr_doc_hint;
-    print_comment_list(json, scope, comments, &filters, |_| Ok(hint))
-}
-
-/// [`comments_list`] from `state.db`, for while the engine has the read off.
-fn comments_list_from_db(
-    json: bool,
-    state_root: Option<PathBuf>,
-    artifact: Option<(String, String)>,
-    filters: &CommentsListFilters,
-) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    // `pr_doc` artifact ids are stored with the repo component as the full
-    // git remote URL, but a human-supplied `--artifact` routinely spells it
-    // as an `owner/repo` slug (what `gh`, PR links, and chat all show) —
-    // resolve to the stored key so either spelling finds the same rows.
-    let (scope, comments) = match artifact {
-        Some((kind, id)) => {
-            let resolved_id = if kind == "pr_doc" {
-                db.resolve_pr_doc_artifact_id(&id)
-                    .context("resolving pr_doc artifact id")?
-            } else {
-                id
-            };
-            let comments = db
-                .list_comments_with_thread(&kind, &resolved_id, filters.include_resolved)
-                .context("listing comments")?;
-            (Some((kind, resolved_id)), comments)
-        }
-        None => (
-            None,
-            db.list_all_comments_with_thread(filters.include_resolved)
-                .context("listing comments across all artifacts")?,
-        ),
-    };
-    print_comment_list(json, scope, comments, filters, |resolved_id| {
-        db.pr_doc_artifact_hint(resolved_id)
-            .context("looking up pr_doc artifact hint")
-    })
+    print_comment_list(json, scope, comments, &filters, hint)
 }
 
 /// Apply the question filters and print. `scope` is the artifact that was
 /// queried, `None` for all of them; `hint` names a same-document `pr_doc` id
-/// under another repository spelling, and is only asked for when nothing
-/// matched.
+/// under another repository spelling when nothing matched.
 fn print_comment_list(
     json: bool,
     scope: Option<(String, String)>,
     mut comments: Vec<CommentWithThread>,
     filters: &CommentsListFilters,
-    hint: impl FnOnce(&str) -> Result<Option<String>>,
+    hint: Option<String>,
 ) -> Result<()> {
     let CommentsListFilters {
         intent,
@@ -282,7 +237,7 @@ fn print_comment_list(
             Some((kind, resolved_id)) => {
                 println!("no comments on {kind}:{resolved_id}");
                 if kind == "pr_doc"
-                    && let Some(hint) = hint(&resolved_id)?
+                    && let Some(hint) = hint
                 {
                     println!(
                         "  hint: a row exists with the same branch + path under a different repo spelling: {hint}"
@@ -377,9 +332,6 @@ pub(crate) async fn comments_show(
             async move { client.get_comment(request(body)).await }
         })
         .await?;
-    let Some(response) = response else {
-        return comments_show_from_db(json, state_root, comment_id);
-    };
     let response = response.into_inner();
     let comment = comment_from_proto(response.comment.context("the engine sent no comment")?)?;
     let thread = response
@@ -391,23 +343,6 @@ pub(crate) async fn comments_show(
     print_comment_show(json, &comment, &thread, &runs, &|run| {
         reported_workspace(&workspaces, run)
     });
-    Ok(())
-}
-
-/// [`comments_show`] from `state.db`, for while the engine has the read off.
-fn comments_show_from_db(json: bool, state_root: Option<PathBuf>, comment_id: &str) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let comment = db
-        .get_comment(comment_id)
-        .context("fetching comment")?
-        .ok_or_else(|| anyhow::anyhow!("unknown comment: {comment_id}"))?;
-    let thread = db
-        .list_comment_thread_entries(comment_id)
-        .context("listing comment thread entries")?;
-    let runs = db
-        .list_answer_agent_runs_for_comment(comment_id)
-        .context("listing answer-agent runs")?;
-    print_comment_show(json, &comment, &thread, &runs, &|run| answer_agent_workspace(&db, run));
     Ok(())
 }
 
@@ -485,14 +420,6 @@ fn print_comment_detail(c: &WorkComment) {
     }
 }
 
-fn answer_agent_workspace(db: &boss_engine::work::WorkDb, run: &AnswerAgentRun) -> Option<String> {
-    let execution_id = run.execution_id.as_deref()?;
-    match db.get_execution(execution_id) {
-        Ok(execution) => execution.cube_workspace_id,
-        Err(err) => unreadable_workspace(run, &format!("{err:#}")),
-    }
-}
-
 fn answer_agent_run_views(runs: &[AnswerAgentRun], workspace_of: WorkspaceOf<'_>) -> Vec<serde_json::Value> {
     runs.iter()
         .map(|run| {
@@ -547,24 +474,8 @@ pub(crate) async fn comments_runs(
             async move { client.list_comment_answer_runs(request(body)).await }
         })
         .await?;
-    let Some(response) = response else {
-        return comments_runs_from_db(json, state_root, comment_id);
-    };
     let (runs, workspaces) = answer_runs_from_proto(response.into_inner().answer_runs)?;
     print_comment_runs(json, comment_id, &runs, &|run| reported_workspace(&workspaces, run));
-    Ok(())
-}
-
-/// [`comments_runs`] from `state.db`, for while the engine has the read off.
-fn comments_runs_from_db(json: bool, state_root: Option<PathBuf>, comment_id: &str) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    db.get_comment(comment_id)
-        .context("fetching comment")?
-        .ok_or_else(|| anyhow::anyhow!("unknown comment: {comment_id}"))?;
-    let runs = db
-        .list_answer_agent_runs_for_comment(comment_id)
-        .context("listing answer-agent runs")?;
-    print_comment_runs(json, comment_id, &runs, &|run| answer_agent_workspace(&db, run));
     Ok(())
 }
 

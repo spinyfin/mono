@@ -97,7 +97,6 @@ merge_failures! {
     ReviewRequired => NotAConflict, "review_required",
     ChangesRequested => NotAConflict, "changes_requested",
     FailedChecks => NotAConflict, "failed_checks",
-    ProbeUnavailable => NotAConflict, "probe_unavailable",
     ProbeAccessDenied => NotAConflict, "probe_access_denied",
     IncompletePr => NotAConflict, "incomplete_pr",
     MissingHead => NotAConflict, "missing_head",
@@ -136,25 +135,21 @@ fn is_merge_method_not_allowed(text: &str) -> bool {
         || (text.contains("merge method") && text.contains("not allowed"))
 }
 
+/// GitHub not answering (including a rate limit) is terminal: trying
+/// another merge mechanism would only spend more of the same exhausted
+/// mutation budget.
 fn is_terminal_without_fallback(err: &MergeFailure) -> bool {
-    is_terminal_without_fallback_guarded(err, boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled())
-}
-
-/// With `guard` on, GitHub not answering (including a rate limit) is
-/// terminal: trying another merge mechanism would only spend more of the
-/// same exhausted mutation budget.
-fn is_terminal_without_fallback_guarded(err: &MergeFailure, guard: bool) -> bool {
-    (guard && matches!(err, MergeFailure::NotAnswered(_)))
-        || matches!(
-            err,
-            MergeFailure::Conflict
-                | MergeFailure::Closed
-                | MergeFailure::Permission
-                | MergeFailure::HeadChanged
-                | MergeFailure::PushRestriction { .. }
-                | MergeFailure::BehindBase
-                | MergeFailure::MergeMethodNotAllowed
-        )
+    matches!(
+        err,
+        MergeFailure::NotAnswered(_)
+            | MergeFailure::Conflict
+            | MergeFailure::Closed
+            | MergeFailure::Permission
+            | MergeFailure::HeadChanged
+            | MergeFailure::PushRestriction { .. }
+            | MergeFailure::BehindBase
+            | MergeFailure::MergeMethodNotAllowed
+    )
 }
 
 impl MergeFailure {
@@ -235,9 +230,6 @@ impl std::fmt::Display for MergeFailure {
             Self::ChangesRequested => "Address the requested review changes before merging again.",
             Self::FailedChecks => "This PR’s required checks failed; fix them before merging again.",
             Self::HeadChanged => "This PR changed since the merge was requested; review it and merge again.",
-            Self::ProbeUnavailable => {
-                "Could not read the PR from GitHub; check your connection and sign-in, then try again."
-            }
             Self::ProbeAccessDenied => {
                 "Could not read the PR from GitHub; check your connection and repository access, then try again."
             }
@@ -449,12 +441,11 @@ mod rate_limit_guard_tests {
     use super::*;
 
     #[test]
-    fn unanswered_is_terminal_only_with_the_guard_on() {
+    fn unanswered_is_terminal() {
         let rate_limited = MergeFailure::NotAnswered("gh pr merge failed: API rate limit already exceeded".into());
-        assert!(is_terminal_without_fallback_guarded(&rate_limited, true));
-        assert!(!is_terminal_without_fallback_guarded(&rate_limited, false));
-        assert!(!is_terminal_without_fallback_guarded(&MergeFailure::Pending, true));
-        assert!(is_terminal_without_fallback_guarded(&MergeFailure::Conflict, false));
+        assert!(is_terminal_without_fallback(&rate_limited));
+        assert!(!is_terminal_without_fallback(&MergeFailure::Pending));
+        assert!(is_terminal_without_fallback(&MergeFailure::Conflict));
     }
 
     #[tokio::test]

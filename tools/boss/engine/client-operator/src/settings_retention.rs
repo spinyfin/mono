@@ -1,13 +1,10 @@
 //! On-demand retention over the typed operator API.
 //!
 //! The engine runs the same pass implementations as its hourly sweep, under
-//! the same lock. The `operator_retention_pass` switch returns a
-//! disabled-by-flag response so `bossctl` can run its previous in-process
-//! path while that path still exists.
+//! the same lock.
 
 use crate::{OperatorRuntime, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
-use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, disabled_by_flag_status};
-use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, OPERATOR_RETENTION_PASS_FLAG};
+use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
 use boss_protocol::CoordinatorAccess;
 use boss_protocol_client_operator::v1::{self as proto};
 use std::sync::Arc;
@@ -21,7 +18,7 @@ pub const POLICIES: &[MethodPolicy] = &[MethodPolicy {
         access: CoordinatorAccess::Allow,
         is_read: false,
     },
-    kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    kill_switch: None,
 }];
 
 fn target_from_proto(target: i32) -> Result<RetentionPassTarget, Box<Status>> {
@@ -60,9 +57,6 @@ pub(crate) async fn run_retention_pass(
     runtime: &Arc<dyn OperatorRuntime>,
     request: Request<proto::RunRetentionPassRequest>,
 ) -> Result<Response<proto::RunRetentionPassResponse>, Box<Status>> {
-    if !runtime.retention_pass_enabled() {
-        return Err(Box::new(disabled_by_flag_status(OPERATOR_RETENTION_PASS_FLAG)));
-    }
     let body = request.into_inner();
     let target = target_from_proto(body.target)?;
     let policy = body.policy.map(|policy| RetentionPassPolicy {

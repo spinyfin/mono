@@ -210,6 +210,16 @@ final class CommentLayer: NSObject, ObservableObject {
             ).origin
             if regionContains(windowPoint: windowPoint) { return true }
         }
+        return viewIntersectsScope(view)
+    }
+
+    /// Whether `view`'s visible rect intersects this layer's bound scope.
+    /// Unbound layers (`scopeView == nil`) treat every view as in-region.
+    private func viewIntersectsScope(_ view: NSView) -> Bool {
+        guard isActive else { return false }
+        guard let scopeView else { return true }
+        guard scopeView.window != nil, !scopeView.isHiddenOrHasHiddenAncestor else { return false }
+        guard view.window === scopeView.window else { return false }
         let visible = view.convert(view.visibleRect, to: nil)
         let scope = scopeView.convert(scopeView.bounds, to: nil)
         return visible.intersects(scope)
@@ -780,8 +790,7 @@ final class CommentLayer: NSObject, ObservableObject {
             }
         }
         if localizesDates,
-           let parsed = try? AttributedStringMarkdownParser.markdown(baseURL: baseURL)
-               .attributedString(for: source)
+           let parsed = try? CommentProjection.parsed(for: source, baseURL: baseURL)
         {
             return Self.captureAnchor(
                 quoted: quoted, occurrenceIndex: pendingOccurrenceIndex,
@@ -824,8 +833,16 @@ final class CommentLayer: NSObject, ObservableObject {
     ) -> Range<String.Index>? {
         guard !plain.isEmpty else { return nil }
         let ranges = HighlightingMarkdownParser.flexibleMatchRanges(of: quoted, in: plain)
-        guard occurrenceIndex >= 0, occurrenceIndex < ranges.count else { return nil }
-        return ranges[occurrenceIndex]
+        if occurrenceIndex >= 0, occurrenceIndex < ranges.count {
+            return ranges[occurrenceIndex]
+        }
+        // Unknown occurrence (`-1` from a failed chunk map): still usable
+        // when the quote appears exactly once. Ambiguous or absent quotes
+        // keep the context-free `{exact}` fallback.
+        if occurrenceIndex < 0, ranges.count == 1 {
+            return ranges[0]
+        }
+        return nil
     }
 
     private static func anchor(forCharacterRange range: Range<Int>, in plain: String) -> CommentAnchor? {
@@ -944,6 +961,16 @@ final class CommentLayer: NSObject, ObservableObject {
 
     func showIntentRetryNotice(commentId: String) {
         intentRefusals[commentId] = "Will send on Retry."
+    }
+
+    func showReviseRetryNotice() {
+        reviseDocMessage = "Will send on Retry."
+    }
+
+    func clearReviseRetryNotice() {
+        if reviseDocMessage == "Will send on Retry." {
+            reviseDocMessage = nil
+        }
     }
 
     /// The engine refused the last kind change on `commentId`: the picker
@@ -1088,6 +1115,16 @@ final class CommentLayer: NSObject, ObservableObject {
 
     func isRetryingRevision(for comment: Comment) -> Bool {
         retryingRevisionCommentIDs.contains(comment.id)
+    }
+
+    /// Caption for an unclaimed revision comment that is not failed, reopened,
+    /// or queued on a review guide. `IntentBadge` renders `"Starting revision…"`
+    /// only for a `pendingIntent == .revision`, and `"Retrying revision…"`
+    /// while a retry is in flight — never inferred from the global
+    /// `auto_comment_revision` flag, which can be on while nothing is
+    /// dispatching this comment.
+    var unclaimedRevisionWaitingCaption: String {
+        isEngineBacked ? "Waiting for Revise" : "Revision pending"
     }
 
     /// Retry creating a revision for a single comment whose revision creation
@@ -1517,15 +1554,25 @@ final class CommentLayer: NSObject, ObservableObject {
                 return responder
             }
         }
-        guard let root = scopeView ?? targetWindow?.contentView,
+        // A focused text input (field editor, TextEditor, or a selectable
+        // NSTextView) owns typing and its own selection. Never override it with
+        // a document Textual host that retained a selection after focus moved.
+        if targetWindow?.firstResponder is NSText {
+            return nil
+        }
+        // Search the window content view, not `scopeView`: the binder view
+        // has no descendants. Restrict hosts to this layer's region so a
+        // sibling viewer in the same window cannot supply the selection.
+        guard let root = targetWindow?.contentView,
               !root.isHiddenOrHasHiddenAncestor
         else { return nil }
-        return Self.descendants(of: root, as: (any TextualSelectionHost).self)
+        return root.descendants(as: (any TextualSelectionHost).self)
             .filter { host in
                 guard !host.isHiddenOrHasHiddenAncestor,
-                      let selected = host.selectedProjectionText
+                      let selected = host.selectedProjectionText,
+                      Self.trimWhitespace(from: selected) != nil
                 else { return false }
-                return Self.trimWhitespace(from: selected) != nil
+                return viewIntersectsScope(host)
             }
             .max(by: { $0.selectionOrder < $1.selectionOrder })
     }
@@ -1533,7 +1580,7 @@ final class CommentLayer: NSObject, ObservableObject {
     private func hasChunkRangeMarkers() -> Bool {
         let targetWindow = hostWindow ?? NSApp.keyWindow
         guard let root = targetWindow?.contentView else { return false }
-        return !Self.descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self).isEmpty
+        return !root.descendants(as: MarkdownChunkRangeMarkerNSView.self).isEmpty
     }
 
     /// Resolves the `MarkdownChunkRangeMarkerNSView` enclosing `targetHost`
@@ -1551,7 +1598,7 @@ final class CommentLayer: NSObject, ObservableObject {
         for targetHost: any TextualSelectionHost,
         in root: NSView
     ) -> MarkdownChunkRangeMarkerNSView? {
-        let markers = descendants(of: root, as: MarkdownChunkRangeMarkerNSView.self)
+        let markers = root.descendants(as: MarkdownChunkRangeMarkerNSView.self)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.projectionStartOffset != nil }
         guard !markers.isEmpty else { return nil }
 
@@ -1616,7 +1663,7 @@ final class CommentLayer: NSObject, ObservableObject {
             if !hostMatches.isEmpty {
                 let matchIndex: Int
                 if hostMatches.count > 1, let root {
-                    let matchingSiblings = descendants(of: root, as: (any TextualSelectionHost).self)
+                    let matchingSiblings = root.descendants(as: (any TextualSelectionHost).self)
                         .filter { candidate in
                             !candidate.isHiddenOrHasHiddenAncestor
                                 && candidate.fullProjectionText == hostFullText
@@ -1726,7 +1773,7 @@ final class CommentLayer: NSObject, ObservableObject {
     ) -> Int? {
         let targetWindow = hostWindow ?? NSApp.keyWindow
         guard let root = targetWindow?.contentView else { return nil }
-        let matching = Self.descendants(of: root, as: (any TextualSelectionHost).self)
+        let matching = root.descendants(as: (any TextualSelectionHost).self)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.fullProjectionText == chunkText }
             .sorted { lhs, rhs in
                 let lhsTop = lhs.convert(NSPoint(x: 0, y: lhs.isFlipped ? 0 : lhs.bounds.maxY), to: root)
@@ -1764,17 +1811,6 @@ final class CommentLayer: NSObject, ObservableObject {
             trimmed: String(text[firstNonWS..<afterLast]),
             trailing: String(text[afterLast...])
         )
-    }
-
-    private static func descendants<T>(of root: NSView, as _: T.Type) -> [T] {
-        var result: [T] = []
-        for subview in root.subviews {
-            if let match = subview as? T {
-                result.append(match)
-            }
-            result.append(contentsOf: descendants(of: subview, as: T.self))
-        }
-        return result
     }
 
     // MARK: - Event handling (called from monitor closures via MainActor.assumeIsolated)

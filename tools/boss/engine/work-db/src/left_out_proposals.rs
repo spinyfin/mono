@@ -134,6 +134,50 @@ pub(crate) fn decorate_major(
     Ok(())
 }
 
+/// Preserve undecided work without treating an engine observation as an owner answer.
+pub(crate) fn preserve_major(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    execution: &str,
+    proposal: &str,
+    marker: &str,
+) -> Result<Option<String>> {
+    if crate::left_out_work::enabled(conn)? {
+        let run = crate::query_execution(conn, execution)?.context("execution missing")?;
+        let root = crate::chain_helpers::chain_root(conn, &run.work_item_id)?;
+        let available = crate::query_task(conn, &root)?
+            .is_some_and(|origin| origin.deleted_at.is_none() && origin.status != TaskStatus::Archived);
+        if available
+            && let Some(payload) = major_later_payload(conn, proposal)?
+            && let CandidateIntakeOutcome::DuplicateTask(id) =
+                prepare_major_payload(conn, execution, proposal, &payload)?
+        {
+            return Ok(Some(id));
+        }
+        if let Some(id) = candidate_for_proposal(conn, proposal)? {
+            let candidate = crate::candidate_tasks::get_candidate_in_tx(conn, &id)?.context("candidate missing")?;
+            if candidate.accepted_task_id.is_some() {
+                return Ok(candidate.accepted_task_id);
+            }
+            // An owner's drop is final, including when its origin disappears.
+            // Deleting the last origin closes a candidate automatically; that
+            // closure is not an owner's decision to drop the remaining work.
+            let closed_by_decision = candidate
+                .closure_reason
+                .as_deref()
+                .is_some_and(|reason| reason != "origins_deleted");
+            if candidate.state == "rejected" || closed_by_decision || available {
+                return Ok(None);
+            }
+        }
+    }
+    // An unavailable origin cannot host a decision card. Retain the legacy
+    // held follow-up, whose autostart is disabled until triage decides.
+    Ok(Some(
+        crate::deferred_scope::create_followup_in_tx(conn, Some(pending), execution, proposal, marker)?.id,
+    ))
+}
+
 pub(crate) fn file_major(
     conn: &Connection,
     pending: &mut PendingEvents,

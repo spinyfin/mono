@@ -1391,7 +1391,6 @@ fn is_token_experiment_flag_derives_from_registry_and_excludes_non_experiments()
         "token_experiments",
         "coordinator_config_writes",
         "background_coordinator",
-        "worker_rpc_tier",
         "not_a_real_flag",
     ] {
         assert!(!is_token_experiment_flag(non_experiment), "{non_experiment}");

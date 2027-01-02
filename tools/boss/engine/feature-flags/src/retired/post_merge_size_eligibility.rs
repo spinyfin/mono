@@ -4,7 +4,7 @@ use crate::{
     RetiredExperimentOutcome,
 };
 
-pub const ORDER: u32 = 210;
+pub const ORDER: u32 = 212;
 
 pub const RETIRED: RetiredExperiment = RetiredExperiment {
     reporting_focus: Some(ExperimentFocus {

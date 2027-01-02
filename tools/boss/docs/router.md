@@ -41,7 +41,7 @@ Each row in the `route_decisions` table of the engine database has the router's 
 
 `legacy.driver` is null when the legacy path is waiting or refused. An execution the legacy path records nothing for, such as an answer agent, reports reason `default` and the driver it launches on: for an answer agent, the default driver of the product that owns the document, else the engine default. The router gets that product and its defaults too.
 
-`snapshot_json` is cleared after 30 days. The other columns live as long as the execution. No command reads these rows yet.
+`snapshot_json` is cleared after 30 days. The other columns live as long as the execution. Use the commands below to read them without accessing the database.
 
 ## Launch outcome
 
@@ -59,3 +59,31 @@ A router error or panic is logged as a warning starting `router shadow failed`, 
 
 - Declared experiment route effects are not applied, so a shadow choice can differ from what an experiment arm would require, and shadow routing enrols no family in an experiment.
 - The policy's parameters are starting values that have not been calibrated.
+
+## Inspecting decisions from the CLI
+
+All three commands support `--json` and read engine-owned state without probing providers or changing routing:
+
+```sh
+boss route decisions --since 24h
+boss route decisions --since 7d --class revision_ci --group-by driver,basis
+boss route decisions --since 24h --group-by class,mode --json
+boss route explain exec_example
+boss route state --json
+```
+
+`decisions` lists newest rows first. Exact-match filters are `--driver` (the router's chosen driver), `--class` (also `--work-class`), `--band`, `--basis`, `--mode`, `--trial-key` and `--launch-outcome`; filters combine with AND. `--since` and `--until` are inclusive decision-time bounds accepting RFC3339, a UTC date (midnight), or a duration ago such as `24h` or `7d`. To include an entire day, use a timestamp ending at `23:59:59Z` for `--until`.
+
+`--group-by` accepts `class`, `driver`, `basis` and `mode`, including comma-separated combinations. Grouping by class exposes demand from review, revision and other router work classes. Counts represent **decision rows**, not unique executions or launches: one execution can have several decisions. The default limit is 200 rows for a list and 10,000 for grouping; `--limit` accepts 1–10,000. Groups cover only the returned newest rows. At the limit, text warns and JSON sets `possibly_truncated: true`; narrow the time range before treating counts as complete. A missing chosen driver is `(unset)` in text and `null` in JSON. JSON includes `returned`, `limit`, `group_by`, `groups` and `decisions` (empty when grouped).
+
+`explain` takes an execution id from the list and shows its full recorded history, oldest first. Read one decision in this order:
+
+1. Check the mode and policy digest. A `shadow` choice is a recommendation, not the driver that launched.
+2. Read the work class, band, tier, saved signals, routing overrides and overlays. These are the inputs recorded for that decision.
+3. Read the chosen driver/model/effort and basis. For example, `weighted` means weighted selection among eligible candidates; `wait` means no candidate could be selected now.
+4. Read every candidate's verdict, reason, weight and capacity details. A rejected candidate might report a provider cooldown; an admissible candidate was eligible but not selected. The saved weighted selection identifies its group and selection point.
+5. Compare the legacy driver and launch outcome with the recommendation. If waiting, check the reason and next eligible epoch time.
+
+After snapshot retention clears the inputs and candidates, `explain` still prints the durable decision and explicitly reports the missing snapshot. Malformed or unrecognized snapshots are also reported, without inventing reasons. JSON preserves each stored row and adds the parsed `snapshot` and `snapshot_status` (`available`, `unavailable` or `invalid`).
+
+`state` shows the current policy digest, driver enablement, health and holds, concurrency occupancy, running workers, effective capacity bands, sustainable workers, allowance windows and burn sources. Sustainable capacity is in thousandths of a worker; window usage is in basis points, and credit fields are in thousandths of a credit. Unknown values remain explicit. Single-driver classes describe policy fit regardless of temporary health or capacity. State is a current observation, not a reconstruction of the fleet at the time of an old decision.

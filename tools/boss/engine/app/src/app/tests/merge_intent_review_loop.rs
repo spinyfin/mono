@@ -59,7 +59,7 @@ async fn assess(agent: Arc<dyn RepairReviewAgent>) -> Result<Decision, Transient
         .with_main_snapshot_recovery_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_repair_review_agent(agent)
-        .assess_for_merge_intent_with(
+        .assess_for_ready_with(
             &Fetcher,
             PR_URL,
             "approved",

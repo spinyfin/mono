@@ -481,11 +481,11 @@ async fn open_deferred_scope_question_files_a_marker_when_a_review_would_otherwi
     );
 }
 
-/// Regression test for the recheck-vs-Stop declaration-gate asymmetry: with
-/// both `worker_proposals` and `run_done_proposals_seam` on, a primary
-/// (non-revision) execution with an armed staged PR URL but NO `run_done`
-/// declaration must be held by `recheck_for_pr` exactly like `on_stop_inner`
-/// holds it — never finalized purely on the staged URL's say-so.
+/// Regression test for the recheck-vs-Stop declaration-gate asymmetry: a
+/// primary (non-revision) execution with an armed staged PR URL but NO
+/// `run_done` declaration must be held by `recheck_for_pr` exactly like
+/// `on_stop_inner` holds it — never finalized purely on the staged URL's
+/// say-so.
 #[tokio::test]
 async fn recheck_for_pr_defers_an_undeclared_primary_staged_url_instead_of_finalizing() {
     let workspace = tempdir().unwrap();
@@ -497,8 +497,6 @@ async fn recheck_for_pr_defers_an_undeclared_primary_staged_url_instead_of_final
 
     let flags_dir = tempdir().unwrap();
     let flags = empty_flags(flags_dir.path());
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
 
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
     let handler = handler

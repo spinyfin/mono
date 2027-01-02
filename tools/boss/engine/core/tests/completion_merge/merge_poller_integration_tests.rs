@@ -28,7 +28,8 @@ use boss_engine_runtime::work::{
 use boss_engine_test_support::*;
 
 /// The sweep host a production loop runs against, without a background
-/// remediator: a conflict observed with the ladder enabled runs it inline.
+/// remediator. Fresh conflicts with a cube client run the ladder inline;
+/// tests that omit the cube client take the worker path.
 fn core_host() -> CoreSweepHost {
     CoreSweepHost::with_remediation(None)
 }

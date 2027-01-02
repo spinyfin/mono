@@ -241,3 +241,43 @@ async fn consecutive_shutdowns_with_a_stuck_task_pay_one_timeout() {
         "second shutdown must return immediately"
     );
 }
+
+#[tokio::test]
+async fn detached_children_keep_the_registry_but_not_the_parent_invocation() {
+    use boss_engine_callback_registry::{
+        CallbackKind, CallbackOutcome, CallbackRegistry, FixtureDriver, RegistrationSpec, Schedule, StatementCoverage,
+        current_invocation, current_registry, observe_statement,
+    };
+    use std::sync::Arc;
+
+    let registry = CallbackRegistry::new();
+    let (child_done, child_finished) = oneshot::channel();
+    let child_done = Arc::new(tokio::sync::Mutex::new(Some(child_done)));
+    let registration = registry.register_fn(
+        RegistrationSpec::new("parent", CallbackKind::Sweep, Schedule::Manual),
+        move |_request| {
+            let child_done = Arc::clone(&child_done);
+            async move {
+                spawn(async move {
+                    assert!(current_registry().is_some(), "registry must cross a detached spawn");
+                    assert!(
+                        current_invocation().is_none(),
+                        "a detached child must not keep the parent's invocation open"
+                    );
+                    observe_statement("SELECT detached_child");
+                    let _ = child_done.lock().await.take().unwrap().send(());
+                });
+                observe_statement("SELECT parent");
+                CallbackOutcome::active()
+            }
+        },
+    );
+    let coverage = Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry, coverage.clone());
+
+    let completion = driver.invoke(registration.id()).await.unwrap();
+    child_finished.await.unwrap();
+
+    assert_eq!(completion.statement_count, 1, "only the parent's statement is counted");
+    assert_eq!(coverage.statement_count(registration.id()), 1);
+}

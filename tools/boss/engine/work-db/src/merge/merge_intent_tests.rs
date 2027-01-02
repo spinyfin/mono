@@ -1242,15 +1242,13 @@ fn delta_dispatch_due_paces_failed_batches_but_not_the_first_hold() {
     let f = fixture();
     let intent = f.request();
     assert!(
-        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", true)
-            .unwrap(),
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
         "missing attempt row is due"
     );
 
     assert!(f.db.hold_merge_intent_for_delta_review(&intent.id, "head-1").unwrap());
     assert!(
-        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", true)
-            .unwrap(),
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
         "first hold with attempts=0 must still be due"
     );
 
@@ -1263,24 +1261,15 @@ fn delta_dispatch_due_paces_failed_batches_but_not_the_first_hold() {
         )
         .unwrap();
     assert!(
-        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", true)
-            .unwrap(),
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
         "a significance-review claim with empty detail must still be due"
     );
 
     f.db.record_merge_intent_delta_review_batch(&intent.id, "head-1", "batch-1")
         .unwrap();
     assert!(
-        !f.db
-            .merge_intent_delta_dispatch_due(&intent.id, "head-1", true)
-            .unwrap(),
+        !f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
         "a just-recorded batch must wait out the attempt-scaled delay"
-    );
-
-    assert!(
-        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", false)
-            .unwrap(),
-        "turning off batch pacing restores immediate redispatch"
     );
 
     f.db.connect()
@@ -1291,8 +1280,7 @@ fn delta_dispatch_due_paces_failed_batches_but_not_the_first_hold() {
         )
         .unwrap();
     assert!(
-        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", true)
-            .unwrap(),
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
         "after the delay the next batch is due"
     );
 }
@@ -1313,21 +1301,65 @@ fn delta_dispatch_due_caps_only_dispatch_errors() {
             [&intent.id],
         )
         .unwrap();
-    for pace_batches in [true, false] {
-        assert!(
-            f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1", pace_batches)
-                .unwrap(),
-            "missing or stale batch must not silently exhaust dispatch"
-        );
-    }
+    assert!(
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "missing or stale batch must not silently exhaust dispatch"
+    );
     f.db.record_merge_intent_delta_dispatch_error(&intent.id, "head-1", "dispatch unavailable")
         .unwrap();
-    for pace_batches in [true, false] {
-        assert!(
-            !f.db
-                .merge_intent_delta_dispatch_due(&intent.id, "head-1", pace_batches)
-                .unwrap(),
-            "dispatch error cap is preserved regardless of the batch pacing switch"
-        );
-    }
+    assert!(
+        !f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "dispatch error cap is preserved"
+    );
+}
+
+#[test]
+fn a_merge_queue_requeue_rearm_clears_the_owed_ci_fix_but_a_remerge_does_not() {
+    let f = fixture();
+    let intent = f.request();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET fix_owed_since = '123' WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert_eq!(
+        f.db.record_merge_queue_requeue_rearm(&intent.id, "head-2").unwrap(),
+        MergeIntentRearm::Recorded { automatic_merges: 1 }
+    );
+    let owed: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT fix_owed_since FROM merge_intents WHERE id = ?1",
+                [&intent.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(owed, None, "the requeue answers the failed-checks obligation");
+
+    let f = fixture();
+    let intent = f.request();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET fix_owed_since = '123' WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert_eq!(
+        f.db.record_merge_intent_rearm(&intent.id, "head-2").unwrap(),
+        MergeIntentRearm::Recorded { automatic_merges: 1 }
+    );
+    let owed: Option<String> =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT fix_owed_since FROM merge_intents WHERE id = ?1",
+                [&intent.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(owed.as_deref(), Some("123"), "remerge callers keep their behaviour");
 }

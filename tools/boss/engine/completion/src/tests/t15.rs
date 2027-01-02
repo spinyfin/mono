@@ -315,8 +315,6 @@ async fn revision_run_done_no_changes_needed_files_declined_finding_record() {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     let verifier = StubBranchVerifier::ok("boss/exec_parent");
     verifier.set_head_oid(Err("network unavailable".into())).await;
     let handler = handler.with_feature_flags(flags).with_branch_verifier(verifier);
@@ -400,8 +398,6 @@ async fn chore_run_done_no_changes_needed_does_not_file_revision_declined_record
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     let handler = handler.with_feature_flags(flags);
     assert_eq!(
         handler
@@ -446,8 +442,6 @@ async fn declared_no_changes_cannot_close_a_chore_with_a_bound_open_pr() {
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         workspace.path().join("feature-flags.toml"),
     ));
-    flags.set("worker_proposals", true).unwrap();
-    flags.set("run_done_proposals_seam", true).unwrap();
     let handler = handler.with_feature_flags(flags);
     assert_eq!(
         handler

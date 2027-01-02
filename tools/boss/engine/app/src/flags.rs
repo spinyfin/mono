@@ -7,6 +7,14 @@ use boss_feature_flags::{
 };
 
 boss_feature_flags::declare_flags! {
+    pub const DOCUMENT_ANSWER_PROPOSALS: KillSwitch = KillSwitch {
+        name: "document_answer_proposals",
+        category: "comments",
+        description: "Allow owners to approve structured document answers through the document revision flow. Turn off to restore prose-only document answers: new document proposals are not stored, existing document proposal cards are hidden, and document approval is refused. Review-guide proposals are unchanged.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2027, 1, 1),
+    };
     pub const HUMAN_TASK_PLACEMENT: KillSwitch = KillSwitch {
         name: "human_task_placement",
         category: "coordinator",
@@ -27,12 +35,25 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: FlagDate::new(2026, 12, 31),
     };
+
+    pub const DESCRIPTION_CHECKLIST_TICKING: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "description_checklist_ticking",
+        category: "app",
+        description: "Let a checklist item in a task description be ticked, changing only its `[ ]` to `[x]`. OFF refuses the tick and leaves the description to ordinary edits.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
 }
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     FLAG_DECLARATION,
+    boss_engine_merge_poller::FLAG_DECLARATION,
     boss_experiments::FLAG_DECLARATION,
+    boss_work_db::flags::FLAG_DECLARATION,
     boss_work_db::human_setup::FLAG_DECLARATION,
+    boss_rpc_reporting::FLAG_DECLARATION,
+    boss_ci_log_reader::flags::FLAG_DECLARATION,
 ];
 
 /// Legacy ordering is preserved; new declarations follow in joined-slice order.

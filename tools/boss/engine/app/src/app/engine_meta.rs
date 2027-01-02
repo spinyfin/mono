@@ -37,11 +37,6 @@ pub(super) fn mirror_project_plan_flags(
     work_db: &WorkDb,
     feature_flags: &boss_feature_flags::FeatureFlagsStore,
 ) -> Result<()> {
-    work_db.set_project_plan_review_delivery(
-        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG),
-    )?;
-    work_db
-        .set_project_plan_value_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG))?;
     work_db.set_metadata(
         boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG,
         if feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG) {
@@ -50,11 +45,6 @@ pub(super) fn mirror_project_plan_flags(
             "false"
         },
     )?;
-    work_db.set_project_plan_keep_approved_entries(
-        feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG),
-    )?;
-    work_db
-        .set_project_plan_scope_review(feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG))?;
     work_db.set_project_plan_unrequested_scope_review(
         feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG),
     )?;
@@ -434,26 +424,8 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == "review_skip_settlement"
-                && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG
                 && let Err(err) = server_state.work_db.set_driver_cli_admission_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG
-                && let Err(err) = server_state.work_db.set_review_driver_recovery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
-                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -463,9 +435,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
-                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
                 boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
@@ -493,12 +462,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
-                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
-            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
-                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
-            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -521,12 +484,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_question_repair(enabled)
             {
@@ -535,6 +492,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
             }
             if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_work_db::flags::RUNBOOK_SURFACE.name
+                && let Err(err) = server_state.work_db.set_runbook_surface(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -589,24 +552,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_infra_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
             {
@@ -638,11 +583,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 }
                 server_state.broadcast_engine_health().await;
             }
-            if name == boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG
-                && let Err(err) = server_state.work_db.set_cost_review_attribution_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
+            if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
+                if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.broadcast_engine_health().await;
             }
             if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
                 && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
@@ -654,12 +600,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -684,12 +624,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_review_fix_settlement(enabled)
             {
@@ -705,12 +639,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG
-                && let Err(err) = server_state.work_db.set_merge_conflict_engine_owned(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG
                 && let Err(err) = server_state
                     .work_db
@@ -719,40 +647,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_review_delivery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_keep_approved_entries(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_value_review(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -826,18 +724,6 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 && !enabled
                 && should_recover_terminal_after_disabling_chat(&server_state);
             let broadcast_coordinator_config = name == boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG;
-            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
-                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
-                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -949,38 +835,18 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == "review_skip_settlement"
-                && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG
                 && let Err(err) = server_state.work_db.set_driver_cli_admission_enabled(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG
-                && let Err(err) = server_state.work_db.set_review_driver_recovery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG
-                && let Err(err) = server_state.work_db.set_light_review_agy_fallback(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
+
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG
                 && let Err(err) = server_state.work_db.set_agy_credit_aware(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
-            }
-            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
-                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::RESTRICTED_POSTURE_DRIVER_GATE_FLAG {
                 boss_engine_driver::set_restricted_posture_gate_enabled(enabled);
@@ -1008,12 +874,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG {
-                boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(enabled);
-            }
-            if name == boss_feature_flags::MERGE_TRANSIENT_RETRY_FLAG {
-                boss_engine_runtime::merge_when_ready::set_merge_transient_retry_enabled(enabled);
-            }
             if name == boss_feature_flags::MERGE_POLLER_SWEEP_FLAG {
                 boss_engine_merge_poller::set_sweep_enabled(enabled);
             }
@@ -1036,12 +896,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_resume_answers(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_RESUME_QUESTION_REPAIR_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_resume_question_repair(enabled)
             {
@@ -1050,6 +904,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_work_db::flags::RUNBOOK_SURFACE.name
+                && let Err(err) = server_state.work_db.set_runbook_surface(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1104,24 +964,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_infra_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
-                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
-                && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::CHURN_GUARD_IGNORES_ACCEPTED_SPLITS_FLAG
                 && let Err(err) = server_state.work_db.set_churn_guard_ignores_accepted_splits(enabled)
             {
@@ -1153,11 +995,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 }
                 server_state.broadcast_engine_health().await;
             }
-            if name == boss_feature_flags::COST_REVIEW_ATTRIBUTION_FLAG
-                && let Err(err) = server_state.work_db.set_cost_review_attribution_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
+            if name == boss_work_db::flags::OWNER_QUESTION_NEUTRAL_RUN.name {
+                if let Err(err) = server_state.work_db.set_owner_question_neutral_run(enabled) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                server_state.broadcast_engine_health().await;
             }
             if name == boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG
                 && let Err(err) = server_state.work_db.set_work_item_provenance_enabled(enabled)
@@ -1169,12 +1012,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1199,12 +1036,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
-                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_review_fix_settlement(enabled)
             {
@@ -1220,12 +1051,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG
-                && let Err(err) = server_state.work_db.set_merge_conflict_engine_owned(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG
                 && let Err(err) = server_state
                     .work_db
@@ -1234,40 +1059,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
-            if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
-                && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_review_delivery(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if name == boss_feature_flags::PROJECT_PLAN_TARGET_REPOSITORY_FLAG
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_KEEP_APPROVED_ENTRIES_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_keep_approved_entries(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_VALUE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_value_review(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::PROJECT_PLAN_SCOPE_REVIEW_FLAG
-                && let Err(err) = server_state.work_db.set_project_plan_scope_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1305,18 +1100,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 source = %source,
                 "feature-flags: flag override cleared",
             );
-            if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
-                && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
-                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
-            {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
             if let Err(err) = apply_driver_flags(&server_state, &name, enabled).await {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1350,11 +1133,6 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
 }
 
 async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled: bool) -> anyhow::Result<()> {
-    if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG {
-        server_state.work_db.set_bedrock_usage_capture(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
     if name == boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG
         || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
         || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
@@ -1373,10 +1151,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::OPENROUTER_TRAFFIC_ALLOCATION_FLAG
         || name == boss_feature_flags::OPENROUTER_MODEL_SCOPED_HOLDS_FLAG
         || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
-        || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
-        || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
-        || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
-        || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
         || name == boss_feature_flags::LOCAL_ONLY_DRIVER_HOST_PLACEMENT_FLAG
         || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
         || name == boss_feature_flags::REVIEW_BATCH_HEAD_FRESHNESS_FLAG
@@ -1390,11 +1164,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
-    if name == boss_feature_flags::USAGE_CREDIT_REFUSAL_RECOVERY_FLAG {
-        server_state.work_db.set_usage_credit_refusal_recovery(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
     if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
         server_state.work_db.set_claude_credit_aware(enabled)?;
         server_state.execution_coordinator.kick();
@@ -1402,11 +1171,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
     }
     if name == boss_feature_flags::CODEX_CREDIT_AWARE_FLAG {
         server_state.work_db.set_codex_credit_aware(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
-    if name == boss_feature_flags::DRIVER_SHORT_WINDOW_PACING_FLAG {
-        server_state.work_db.set_driver_short_window_pacing(enabled)?;
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
@@ -1446,11 +1210,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
 async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
     if matches!(
         name,
-        boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG
-            | boss_feature_flags::PAGED_DONE_HISTORY_FLAG
-            | boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG
-            | boss_feature_flags::MERGE_CLICK_HISTORY_FLAG
-            | boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG
+        boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG
             | boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG
             | boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG
             | boss_feature_flags::MACOS_EXPLICIT_SHADOW_PATHS_FLAG

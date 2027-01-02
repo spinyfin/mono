@@ -62,20 +62,9 @@ macro_rules! stub_cube_client {
     // macro emits nothing and the default applies — matching how the many
     // pre-ladder stubs behave (they never drive rung 1).
     (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace async fn rebase_workspace $a:tt -> $r:ty $b:block $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace $a -> $r $b] @rebase_workspace_no_push $($rest)*);
+        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace $a -> $r $b] @push_resolution $($rest)*);
     };
     (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)*] @rebase_workspace_no_push $($rest)*);
-    };
-
-    // ── rebase_workspace_no_push ────────────────────────────────────────────
-    // Also has a trait default (erroring) — same "unlisted keeps the default"
-    // behaviour as `rebase_workspace`, used by the speculative-conflict
-    // prediction sweep.
-    (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace_no_push async fn rebase_workspace_no_push $a:tt -> $r:ty $b:block $($rest:tt)*) => {
-        $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)* async fn rebase_workspace_no_push $a -> $r $b] @push_resolution $($rest)*);
-    };
-    (@munch [$($contracts:tt)*] $ty:ty [$($acc:tt)*] @rebase_workspace_no_push $($rest:tt)*) => {
         $crate::stub_cube_client!(@munch [$($contracts)*] $ty [$($acc)*] @push_resolution $($rest)*);
     };
 

@@ -1,0 +1,38 @@
+load("@mono_crates_rs//boss-engine-callback-loops:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "callback-loops",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_callback_loops",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = [
+        "//tools/boss/engine/callback-registry",
+        "//tools/boss/engine/event-bus",
+        "//tools/boss/engine/task-scope",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "loops_test",
+    size = "small",
+    srcs = ["tests/loops.rs"],
+    crate_root = "tests/loops.rs",
+    edition = "2024",
+    deps = [
+        ":callback-loops",
+        "//tools/boss/engine/callback-registry",
+        "//tools/boss/engine/event-bus",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

@@ -143,9 +143,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
     let merge_probe = server_state.merge_probe.clone();
     let cube_client = server_state.cube_client.clone();
     let publisher = server_state.publisher.clone();
-    let mechanical_rebase_enabled = server_state
-        .feature_flags
-        .is_enabled("conflict_ladder_mechanical_rebase");
     let carry_policy = boss_engine_runtime::conflict_ladder::DraftCarryForwardPolicy::from_feature_flags(Some(
         server_state.feature_flags.as_ref(),
     ));
@@ -287,16 +284,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
             );
             return;
         }
-        if !mechanical_rebase_enabled {
-            refuse_merge_when_ready_typed(
-                &sink,
-                &request_id,
-                &work_item_id,
-                boss_client_grpc::ClientMergeRefusalReason::ConflictMaintenanceDisabled,
-                "This PR needs an update before merging, and automatic rebasing is disabled; enable automatic rebasing or push an updated branch, then request merge again.".to_owned(),
-            );
-            return;
-        }
         // Guard against double-clicking Merge before GitHub surfaces the head
         // pushed by an already-completed rebase click.
         if let Some(existing) = existing_rebase
@@ -386,9 +373,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 // The conflict is already being resolved, so the request only
                 // has to be attached to that resolution. Asking for a second
                 // click would hand the conflict back to the person.
-                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution
-                    if work_db.merge_conflict_engine_owned().unwrap_or(true) =>
-                {
+                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
                     tracing::info!(%work_item_id, %reason, "Merge request attached to the running conflict resolution");
                     super::review_conflict_merge::handle_known_conflict_merge(
                         &server_state,
@@ -399,16 +384,6 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                         (&confirmed_revisions, merge_when_ready::MergeAction::ResolvingConflicts),
                     )
                     .await;
-                }
-                boss_engine_runtime::conflict_watch::CiMergeRebaseBusy::UnrelatedConflictResolution => {
-                    tracing::info!(%work_item_id, %reason, "Merge click refused; unrelated conflict resolution is active");
-                    refuse_merge_when_ready_typed(
-                        &sink,
-                        &request_id,
-                        &work_item_id,
-                        boss_client_grpc::ClientMergeRefusalReason::RepairInProgress,
-                        "Boss is resolving conflicts on this PR; click Merge again once it finishes.".to_owned(),
-                    );
                 }
             }
             return;

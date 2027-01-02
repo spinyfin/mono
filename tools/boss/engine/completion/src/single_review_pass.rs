@@ -74,7 +74,7 @@ pub(super) async fn exempts_admission(
     pr_url: &str,
     head: &str,
 ) -> bool {
-    if super::run_done_declaration::merge_request_authorizes_review(work_db, flags, root, Some(head)) {
+    if super::run_done_declaration::merge_request_authorizes_review(work_db, root, Some(head)) {
         return false;
     }
     if exempts_head(work_db, flags, root, head) {

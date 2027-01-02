@@ -296,3 +296,50 @@ async fn custom_production_cube_inherits_stub_and_trait_defaults() {
 }
 
 mod app_fixture_controls;
+
+#[tokio::test]
+async fn pool_observation_preserves_idle_overflow_slots() {
+    use boss_service_fixture_adapters::WorkerPoolFixtureExt;
+    let pool = WorkerPool::new(1);
+    for index in 0..pool.hard_cap() {
+        pool.claim_worker_force(&format!("busy-{index}"), None).await.unwrap();
+    }
+    let overflow = pool
+        .claim_worker_force_with_overflow("overflow", None, true)
+        .await
+        .unwrap();
+    assert_eq!(pool.idle_count().await, 0);
+    pool.release_worker(&overflow, None).await;
+    // The public scheduling view intentionally hides overflow; the fixture
+    // observation must retain the original all-slots accounting semantics.
+    assert!(pool.slot_views().await.iter().all(|slot| slot.occupied));
+    assert_eq!(pool.idle_count().await, 1);
+}
+
+#[tokio::test]
+async fn recapture_drain_awaits_only_the_selected_execution() {
+    use boss_service_fixture_adapters::RunCostFixtureExt;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    let capture = Arc::new(RunCostCapture::new());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    capture.track_delayed_recapture(
+        "selected",
+        tokio::spawn(async move {
+            wait.await.unwrap();
+        }),
+    );
+    let (other_release, other_wait) = tokio::sync::oneshot::channel();
+    capture.track_delayed_recapture(
+        "other",
+        tokio::spawn(async move {
+            other_wait.await.unwrap();
+        }),
+    );
+    let mut draining = std::pin::pin!(capture.drain_delayed_recapture("selected"));
+    assert!(poll_fn(|cx| Poll::Ready(draining.as_mut().poll(cx).is_pending())).await);
+    release.send(()).unwrap();
+    draining.await;
+    other_release.send(()).unwrap();
+    capture.drain_delayed_recapture("other").await;
+}

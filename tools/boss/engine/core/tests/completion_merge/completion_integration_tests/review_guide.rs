@@ -282,7 +282,6 @@ fn submit_guide_outcome(
             payload_json: &serde_json::json!({"body_markdown": markdown}).to_string(),
             idempotency_key: "guide",
         },
-        false,
     )
     .unwrap()
 }

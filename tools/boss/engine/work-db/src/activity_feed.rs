@@ -7,8 +7,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, bail};
 use boss_activity_ledger::ActivityTarget;
 use boss_engine_storage_values::work_item_history::{
-    ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord,
-    QUESTION_CARD_MERGE_DECISION_PREFIX, QUESTION_CARD_SCOPE_GATE_PREFIX,
+    ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord, question_card_owner_id,
 };
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -154,16 +153,7 @@ fn load_related_question_card_tasks(
 ) -> Result<Vec<HistoryTaskRecord>> {
     let mut ids = HashSet::new();
     for task in tasks.values() {
-        let via = task.created_via.as_str();
-        if let Some(rest) = via.strip_prefix(QUESTION_CARD_SCOPE_GATE_PREFIX)
-            && let Some((cycle_root, _)) = rest.rsplit_once(':')
-            && !cycle_root.is_empty()
-        {
-            ids.insert(cycle_root.to_owned());
-        } else if let Some(rest) = via.strip_prefix(QUESTION_CARD_MERGE_DECISION_PREFIX)
-            && let Some(owner) = rest.split(':').next()
-            && !owner.is_empty()
-        {
+        if let Some(owner) = question_card_owner_id(&task.created_via) {
             ids.insert(owner.to_owned());
         }
     }

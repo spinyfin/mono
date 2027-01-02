@@ -1,5 +1,5 @@
 use super::*;
-use boss_protocol::{DispatchPauseScope, WorkerActivity};
+use boss_protocol::{DispatchPauseScope, WorkerActivity, WorkerTierDenial, WorkerTierDenialReason};
 
 #[test]
 fn clear_predecessor_requires_explicit_discard_opt_in() {
@@ -351,18 +351,14 @@ fn dispatch_pause_state_json_reflects_the_chosen_scope() {
 #[test]
 fn dispatch_pause_state_infers_scope_from_a_legacy_engine_reply() {
     let legacy = |paused, reviews_exempt| {
-        pause::DispatchPauseState::from_event(
-            FrontendEvent::DispatchStateResult {
-                paused,
-                paused_since_epoch_s: None,
-                reviews_exempt,
-                reason: None,
-                scope: None,
-                origin: None,
-            },
-            "test",
-        )
-        .unwrap()
+        pause::DispatchPauseState::from_reply(rpc::replies::DispatchStateResult {
+            paused,
+            paused_since_epoch_s: None,
+            reviews_exempt,
+            reason: None,
+            scope: None,
+            origin: None,
+        })
     };
     let exempting = legacy(true, true);
     assert_eq!(exempting.scope, Some(DispatchPauseScope::NewWork));
@@ -973,9 +969,8 @@ fn every_id_shaped_arg_is_marked_or_allowlisted() {
     );
 }
 
-/// Each handler module that serves WORK_ITEM_ID surfaces must call the
-/// shared WorkDb choke point (`resolve_work_item_ref` /
-/// `resolve_work_item_ref_strict` / `resolve_diagnose_id`).
+/// Each handler module that serves WORK_ITEM_ID surfaces must route through
+/// the shared WorkDb choke point (directly or via the engine's client API).
 #[test]
 fn every_work_item_id_surface_routes_through_shared_resolver() {
     use clap::CommandFactory;
@@ -986,27 +981,11 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
         .collect();
     assert!(!marked.is_empty(), "expected WORK_ITEM_ID surfaces on bossctl");
 
-    const HANDLER_MODULES: &[(&str, &str, &[&str])] = &[
-        (
-            "lib.rs",
-            include_str!("lib.rs"),
-            &[
-                "resolve_work_item_ref_strict",
-                "resolve_work_item_ref",
-                "resolve_diagnose_id",
-            ],
-        ),
-        (
-            "agents.rs",
-            include_str!("agents.rs"),
-            &["resolve_work_item_ref", "GetWorkItem"],
-        ),
-        (
-            "review.rs",
-            include_str!("review.rs"),
-            &["resolve_work_item_ref_strict", "resolve_work_item_ref"],
-        ),
-    ];
+    const HANDLER_MODULES: &[(&str, &str, &[&str])] = &[(
+        "agents.rs",
+        include_str!("agents.rs"),
+        &["resolve_work_item_ref", "GetWorkItem"],
+    )];
     for (name, src, symbols) in HANDLER_MODULES {
         let reachable = symbols.iter().any(|sym| src.contains(sym));
         assert!(
@@ -1020,7 +999,7 @@ fn every_work_item_id_surface_routes_through_shared_resolver() {
 #[test]
 fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
     for reviews_exempt in [true, false] {
-        let reply = boss_protocol::FrontendEvent::DispatchStateResult {
+        let reply = rpc::replies::DispatchStateResult {
             paused: true,
             paused_since_epoch_s: Some(7),
             reviews_exempt,
@@ -1030,7 +1009,7 @@ fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
         };
         assert!(pause::validate_dispatch_pause_reply(reply, true).is_err());
     }
-    let reply = boss_protocol::FrontendEvent::DispatchStateResult {
+    let reply = rpc::replies::DispatchStateResult {
         paused: true,
         paused_since_epoch_s: Some(7),
         reviews_exempt: false,
@@ -1039,6 +1018,56 @@ fn all_spawns_mutation_requires_explicit_operator_acknowledgment() {
         origin: Some("operator".into()),
     };
     assert!(pause::validate_dispatch_pause_reply(reply, true).is_ok());
+}
+
+#[test]
+fn all_spawns_error_or_denial_reply_keeps_confirmation_message() {
+    const EXPECTED: &str = "engine did not confirm an operator all_spawns pause; update the running engine and retry --all-spawns, then verify with dispatch state";
+    let replies = [
+        FrontendEvent::Error {
+            message: "unknown request".into(),
+        },
+        FrontendEvent::WorkError {
+            message: "older engine has no all_spawns scope".into(),
+        },
+        FrontendEvent::WorkerTierDenied {
+            denial: WorkerTierDenial::closed("SetDispatchPaused", WorkerTierDenialReason::CoordinatorOnly),
+        },
+    ];
+    for event in replies {
+        let err = match pause::set_dispatch_paused_from_call(Err(RpcCallError::Reply(Box::new(event))), true) {
+            Err(err) => err,
+            Ok(_) => panic!("expected all-spawns wire refusal to fail"),
+        };
+        assert_eq!(err.to_string(), EXPECTED);
+    }
+
+    let default_err = match pause::set_dispatch_paused_from_call(
+        Err(RpcCallError::Reply(Box::new(FrontendEvent::Error {
+            message: "unknown request".into(),
+        }))),
+        false,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("expected default-scope error reply to fail"),
+    };
+    assert!(
+        default_err
+            .to_string()
+            .contains("engine rejected SetDispatchPaused: unknown request"),
+        "{default_err}"
+    );
+
+    let transport_err = match pause::set_dispatch_paused_from_call(
+        Err(RpcCallError::Transport(anyhow::anyhow!("connection reset"))),
+        true,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("expected transport error to fail"),
+    };
+    let transport = format!("{transport_err:#}");
+    assert!(transport.contains("sending SetDispatchPaused"), "{transport}");
+    assert!(transport.contains("connection reset"), "{transport}");
 }
 
 #[test]

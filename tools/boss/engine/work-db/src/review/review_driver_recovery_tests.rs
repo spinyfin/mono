@@ -1,12 +1,11 @@
 use super::*;
+use crate::WorkDb;
 use crate::test_support::{create_test_chore_manual, create_test_product};
 use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
 use boss_protocol::*;
 
 fn database() -> WorkDb {
     let db = WorkDb::open_in_memory().unwrap().with_review_pool_size(8);
-    // Exercise the legacy long-hold policy with the broader resolver disabled.
-    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 34, 33, 33))
         .unwrap();
     db.set_review_drivers(ReviewDrivers {
@@ -68,6 +67,47 @@ fn batch_with_single(db: &WorkDb, single: bool) -> ReviewBatch {
         .unwrap()
     else {
         panic!("batch not admitted")
+    };
+    batch
+}
+
+fn post_merge_batch(db: &WorkDb) -> ReviewBatch {
+    let product = create_test_product(db);
+    let root = create_test_chore_manual(db, &product.id, "post merge review routing");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status='done',pr_url='https://github.com/spinyfin/mono/pull/5020',pr_head_sha='head' WHERE id=?1",
+            [&root.id],
+        )
+        .unwrap();
+    let input = crate::ReviewBatchCreateInput::builder()
+        .cycle_root_id(root.id)
+        .base_sha("base")
+        .target_sha("head")
+        .merge_sha("head")
+        .pr_url("https://github.com/spinyfin/mono/pull/5020")
+        .pr_number(5020)
+        .phase(ReviewBatchPhase::PostMerge)
+        .classification(
+            ReviewClassification::builder()
+                .changed_files(vec!["src/lib.rs".into()])
+                .complexity_flags(vec![])
+                .has_production_code(true)
+                .metadata_missing(vec![])
+                .production_languages(vec![ReviewLanguageBucket::Rust])
+                .profile(ReviewProfile::Standard)
+                .subsystem_buckets(vec!["engine".into()])
+                .additions(10)
+                .deletions(1)
+                .build(),
+        )
+        .build();
+    let crate::ReviewBatchDispatch::Created { batch, .. } = db
+        .create_post_merge_review_batch(input, "https://github.com/spinyfin/mono")
+        .unwrap()
+    else {
+        panic!("post-merge batch not admitted")
     };
     batch
 }
@@ -150,15 +190,14 @@ fn long_hold_uses_an_unused_driver_at_creation_and_does_not_return_on_recovery()
 #[test]
 fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
     let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
-    hold(&db, "claude", Some(4 * 86400));
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
+    hold(&db, "agy", Some(4 * 86400));
+    hold(&db, "claude", Some(4 * 86400));
     assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
-    db.set_review_driver_recovery(true).unwrap();
     db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
     let moved = agy_slot(&db, &batch);
+    // Pre-merge resolution moves the member onto codex.
     assert_eq!(moved.requested_driver, "codex");
     assert_ne!(moved.resolved_model, "test-model");
     assert!(
@@ -179,12 +218,30 @@ fn waiting_member_can_share_a_driver_and_manual_restart_applies_the_rule() {
 fn short_throttle_and_exact_threshold_keep_assigned_driver() {
     for seconds in [8, 2 * 3600 + 48 * 60 + 22, HOLD_THRESHOLD_SECS] {
         let db = database();
-        hold(&db, "agy", Some(seconds));
-        let batch = batch(&db);
-        assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
+        let batch = post_merge_batch(&db);
+        let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+        let initial_driver = member.requested_driver.clone();
+        hold(&db, &initial_driver, Some(seconds));
+        let error = resolve(&db.connect().unwrap(), &member, member.execution_id.as_deref().unwrap()).unwrap_err();
+        let wait = error.downcast_ref::<crate::DriverAllocationWait>().unwrap();
+        assert!(wait.drivers.iter().any(|driver| driver == &initial_driver), "{wait:?}");
         db.reconcile_review_batches_for_quota().unwrap();
-        assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
+        let after = db.review_batch_members(&batch.id).unwrap().remove(0);
+        assert_eq!(after.requested_driver, initial_driver);
     }
+}
+
+#[test]
+fn long_hold_moves_post_merge_member_to_another_driver() {
+    let db = database();
+    let batch = post_merge_batch(&db);
+    let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+    let initial_driver = member.requested_driver.clone();
+    hold(&db, &initial_driver, Some(HOLD_THRESHOLD_SECS + 60));
+    db.reconcile_review_batches_for_quota().unwrap();
+    let after = db.review_batch_members(&batch.id).unwrap().remove(0);
+    assert_ne!(after.requested_driver, initial_driver);
+    assert!(has_event(&db.connect().unwrap(), &after, "reassigned").unwrap());
 }
 
 #[test]
@@ -283,7 +340,6 @@ fn completed_report_finishes_all_held_batch_and_retains_findings() {
         "static_evidence":"The index comes from input","needs_runtime_verification":false}]),
     ] {
         let db = database();
-        db.set_review_driver_recovery(false).unwrap();
         let batch = batch(&db);
         report(&db, &batch, findings.clone());
         for driver in ["agy", "codex", "claude"] {
@@ -300,7 +356,6 @@ fn completed_report_finishes_all_held_batch_and_retains_findings() {
                 [&held_execution],
             )
             .unwrap();
-        db.set_review_driver_recovery(true).unwrap();
         db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
         let run = db.list_runs(&held_execution).unwrap().remove(0);
         let execution = db.get_execution(&held_execution).unwrap();
@@ -357,12 +412,10 @@ fn completed_report_finishes_all_held_batch_and_retains_findings() {
 #[test]
 fn cancelled_pending_member_is_recreated_and_reassigned() {
     let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
+    hold(&db, "agy", Some(4 * 86400));
     let before = agy_slot(&db, &batch);
-    db.set_review_driver_recovery(true).unwrap();
     let cancelled = db.cancel_execution(before.execution_id.as_ref().unwrap()).unwrap();
     assert_eq!(cancelled.status, ExecutionStatus::Cancelled);
     db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
@@ -374,22 +427,7 @@ fn cancelled_pending_member_is_recreated_and_reassigned() {
 }
 
 #[test]
-fn kill_switch_keeps_long_held_member_even_when_another_reported() {
-    let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
-    let batch = batch(&db);
-    report(&db, &batch, serde_json::json!([]));
-    db.reevaluate_review_batch_for_pool(&batch.id, 8).unwrap();
-    assert_eq!(agy_slot(&db, &batch).requested_driver, "agy");
-    assert_eq!(agy_slot(&db, &batch).status, ReviewBatchMemberStatus::Pending);
-    assert_eq!(
-        db.review_batch(&batch.id).unwrap().unwrap().status,
-        ReviewBatchStatus::Collecting
-    );
-}
 
-#[test]
 fn credential_hold_moves_and_records_a_safe_reason() {
     let db = database();
     db.record_driver_credential_failure(&boss_engine_driver::DriverCredentialsUnavailable::new(
@@ -468,10 +506,29 @@ fn warm_board_refreshes_when_a_driver_waits_and_then_moves() {
 #[test]
 fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
     let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
     let batch = batch(&db);
+    // Model a persisted batch with a third leaf; new batches use two leaves.
+    let remaining = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(&batch.cycle_root_id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_batch_members
+             (id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id)
+             VALUES ('remaining-leaf',?1,1,'1','medium','claude','test-model','claude_reviewer','pending','1',?2)",
+            params![batch.id, remaining.id],
+        )
+        .unwrap();
     report(&db, &batch, serde_json::json!([]));
+    // Keep Claude available so cancellation cannot finish the batch yet.
+    hold(&db, "agy", Some(4 * 86400));
     let before = agy_slot(&db, &batch);
     db.cancel_execution_with_provenance(
         before.execution_id.as_ref().unwrap(),
@@ -480,17 +537,22 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
         Default::default(),
     )
     .unwrap();
-    db.set_review_driver_recovery(true).unwrap();
+    assert_eq!(agy_slot(&db, &batch).status, ReviewBatchMemberStatus::Pending);
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        ReviewBatchStatus::Collecting
+    );
+    hold(&db, "claude", Some(4 * 86400));
+    hold(&db, "codex", Some(4 * 86400));
     let mut conn = db.connect().unwrap();
     let tx = conn.transaction().unwrap();
     let mut pending = crate::PendingEvents::new();
     assert!(super::super::review_driver_completion::finish_if_all_held(&tx, &batch, &mut pending).unwrap());
-    assert!(
-        !pending
-            .into_events()
-            .iter()
-            .any(|event| matches!(event, boss_event_bus::Event::ExecutionTerminal { .. }))
-    );
+    assert!(!pending.into_events().iter().any(|event| matches!(
+        event,
+        boss_event_bus::Event::ExecutionTerminal { execution_id, .. }
+            if Some(execution_id) == before.execution_id.as_ref()
+    )));
     tx.commit().unwrap();
     drop(conn);
     let after = agy_slot(&db, &batch);
@@ -505,11 +567,9 @@ fn explicit_cancel_with_a_completed_report_drops_the_member_and_finishes() {
 #[test]
 fn explicit_cancel_with_nothing_completed_is_recreated() {
     let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    hold(&db, "agy", Some(4 * 86400));
     let batch = batch(&db);
+    hold(&db, "agy", Some(4 * 86400));
     let before = agy_slot(&db, &batch);
-    db.set_review_driver_recovery(true).unwrap();
     db.cancel_execution_with_provenance(
         before.execution_id.as_ref().unwrap(),
         crate::CancelExecutionOpts::builder().build(),
@@ -551,19 +611,6 @@ fn reparking_an_unchanged_hold_does_not_bump_the_board_epoch() {
     assert!(!reason.contains("resets in"), "{reason}");
 }
 
-#[test]
-fn tooltip_hides_parked_reason_when_recovery_is_off() {
-    let db = database();
-    db.set_review_driver_recovery(false).unwrap();
-    for driver in ["agy", "codex", "claude"] {
-        hold(&db, driver, Some(4 * 86400));
-    }
-    let batch = batch(&db);
-    db.reconcile_review_batches_for_quota().unwrap();
-    let tooltip = badge(&db, &batch, "review_queued").tooltip;
-    assert!(!tooltip.contains("errorreport.go"), "{tooltip}");
-}
-
 #[path = "review_current_pair_tests.rs"]
 mod current_pair_tests;
 
@@ -572,7 +619,6 @@ fn terminal_run_closure_disabled_cancels_held_reviewer_without_closing_run_or_te
     let db = database();
     db.set_metadata(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG, "false")
         .unwrap();
-    db.set_review_driver_recovery(false).unwrap();
     let batch = batch(&db);
     report(&db, &batch, serde_json::json!([]));
     for driver in ["agy", "codex", "claude"] {

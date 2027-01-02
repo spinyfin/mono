@@ -23,9 +23,8 @@ use crate::owner_questions;
 use crate::review_guide::{chunks_from_response, refuse_unary_oversize};
 use crate::stream_gate::{RemoteStreamGate, gated_replay};
 use boss_feature_flags::{
-    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OPERATOR_API_FLAG,
-    CLIENT_OWNER_QUESTIONS_FLAG, CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG,
-    CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
+    CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
+    CLIENT_REVIEW_GUIDE_FLAG, CLIENT_WORK_ITEM_DOCUMENT_FLAG, CLIENT_WORK_ITEM_SCREENSHOTS_FLAG,
 };
 use boss_protocol::CoordinatorAccess;
 use boss_protocol_client::Validate;
@@ -61,7 +60,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
             access: CoordinatorAccess::Allow,
             is_read: true,
         },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+        kill_switch: None,
     },
 ];
 
@@ -738,12 +737,12 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         let flags = self.auth.flags.clone();
-        let include_questions = filter.needs_attention && flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
+        let questions_enabled = flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG);
         for frame in &mut catch_up {
             if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                 strip_merge_from_frame(frame);
             }
-            owner_questions::strip_owner_questions_from_frame(frame, include_questions);
+            owner_questions::strip_owner_questions_from_frame(frame, filter.needs_attention, questions_enabled);
         }
         let mut cursor_state = StreamCursor::default();
         for frame in &catch_up {
@@ -788,7 +787,8 @@ impl board_service_server::BoardService for Boards {
                                 }
                                 owner_questions::strip_owner_questions_from_frame(
                                     &mut frame,
-                                    filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                    filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                                 );
                                 cursor_state.observe_frame(&frame);
                                 gate.check().map_err(|error| *error)?;
@@ -802,7 +802,8 @@ impl board_service_server::BoardService for Boards {
                         }
                         owner_questions::strip_owner_questions_from_frame(
                             &mut frame,
-                            filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                            filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                         );
                         cursor_state.observe_frame(&frame);
                         yield frame;
@@ -818,7 +819,8 @@ impl board_service_server::BoardService for Boards {
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
-                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                             );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
@@ -837,7 +839,8 @@ impl board_service_server::BoardService for Boards {
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
-                                filter.needs_attention && stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
+                                filter.needs_attention,
+                                    stream_flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG),
                             );
                             cursor_state.observe_frame(&frame);
                             gate.check().map_err(|error| *error)?;
@@ -1412,11 +1415,13 @@ pub fn navigator_card_from_task_with_facts(
         .map(|status| status.tone.clone())
         .unwrap_or_default();
     let merge = merge_facts.map(|facts| crate::merge_status::work_item_merge_from_task(task, facts));
+    // Keep all open questions ("0|" and "1|") strictly ahead of human tasks.
+    // Also carried on the card so that stripping questions can keep it.
+    let human_task_sort_key = is_human_task_attention.then(|| format!("2|{}", root.sort_key));
     let sort_key = if has_open_questions {
         owner_questions::sort_key(owner_questions, &projection.root_task_id)
-    } else if is_human_task_attention {
-        // Keep all open questions ("0|" and "1|") strictly ahead of human tasks.
-        format!("2|{}", root.sort_key)
+    } else if let Some(key) = &human_task_sort_key {
+        key.clone()
     } else {
         merge
             .as_ref()
@@ -1445,6 +1450,7 @@ pub fn navigator_card_from_task_with_facts(
         merge,
         owner_questions: owner_questions.to_vec(),
         human_driven: task.human_driven,
+        human_task_sort_key,
     })
 }
 
@@ -1523,6 +1529,7 @@ mod tests {
             merge: None,
             owner_questions: vec![],
             human_driven: false,
+            human_task_sort_key: None,
         }
     }
 

@@ -390,8 +390,8 @@ fn resolve_path() -> Option<PathBuf> {
 /// into that shared file while one of them is trying to read back exactly
 /// what it just wrote. Must be held for the whole test, not just around one
 /// call — see `AUDIT_GLOBALS_LOCK`'s docs for the flake this prevents.
-#[cfg(any(test, feature = "test-support"))]
-pub fn lock_audit_globals_for_tests() -> std::sync::MutexGuard<'static, ()> {
+#[doc(hidden)]
+pub fn __fixture_lock_audit_globals_for_tests() -> std::sync::MutexGuard<'static, ()> {
     /// Serializes the audit tests that mutate process-global state — the
     /// `AUDIT_PATH_ENV` env var, the `AUDIT_PATH` `OnceLock`, and the
     /// `START_EPOCH_S` / `SHUTDOWN_EMITTED` statics. These are shared
@@ -404,6 +404,11 @@ pub fn lock_audit_globals_for_tests() -> std::sync::MutexGuard<'static, ()> {
     AUDIT_GLOBALS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn lock_audit_globals_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    __fixture_lock_audit_globals_for_tests()
 }
 
 fn append_to(path: &Path, value: &Value) -> std::io::Result<()> {

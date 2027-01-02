@@ -365,22 +365,30 @@ Keys: `=` / `+` open 20 more lines at the nearest gap, `*` the rest of that gap,
 
 ### Future extensibility
 
-Nothing here is built or planned in this version for annotations or find-in-diff. Line wrapping for Markdown and expanding unchanged context are in the library.
+Line picking, marks, line wrapping, expanding unchanged context and inline host content between lines are built; find-in-diff remains a future addition.
 
-Line and range annotations would attach at these points:
+Line picking and marks are built and attach at these points:
 
-| Need                | What already supports it                                                                                                                                        |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Anchor a comment    | `DiffLineAddress` names a file, side and line independent of layout; a range is two addresses on one side; `DiffHunkID` detects that a hunk changed             |
-| Space between lines | Rows already differ in height, and the index updates one file without rebuilding the rest; an inserted row would be a new row kind holding a host-supplied view |
-| Marks in the gutter | Gutter drawing is a per-row step with its own area, so a decoration lookup by address can be added                                                              |
-| Public API          | `DiffView` would gain an optional annotation source keyed by address, leaving existing callers unchanged                                                        |
+| Need                | What supports it                                                                                                                                                         |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Anchor a comment    | `DiffLineAddress` names a file, side and line independent of layout; a `DiffLineRange` is two addresses on one side; `DiffHunkID` detects that a hunk changed            |
+| Exact text          | `DiffPickedLines` carries the range, the exact content of both end lines and the first line's hunk identity                                                              |
+| Marks in the gutter | Gutter drawing looks marks up by address, so they survive collapsing, mode switches and wrapping; each has an identifier, symbol, accessibility label and optional count |
+| Public API          | `DiffView` takes an optional `pickedRange` binding, `onPickedLinesChange`, `marks` and `onMarkClick`; `DiffNSView` exposes the same operations and no row index          |
 
-Find-in-diff would build on these parts:
+Pointing at a line shows an add button; clicking picks the line, dragging in the gutter or Shift-clicking extends it, and Escape clears it. `j` and `k` move a visible gutter cursor (announced to VoiceOver), `s` switches sides in side-by-side view, `x` and `X` pick and extend from the keyboard, `m` and `M` move between marks, and VoiceOver exposes pick/extend and mark actions on each row. With no host supplied picking or marks, the viewer reserves no gutter and draws as before.
+
+Inline host content is built as the first inserted row kind. A host gives a stable identifier, a `DiffLineAddress` or a `DiffLineRange`, and a SwiftUI view (or an `NSView`). The row is `inlineContent`, holding the items addressed to the line row it follows; a range is anchored below its last line, and items for one line keep the host's order. The viewer never interprets the view. It measures the view at the column width and stores the height in the same per-file height index, so a growing text field or streaming answer rebuilds only its own file's offsets. The row at the top of the viewport is anchored by address, so a height change leaves the line being read and the hosted view in place. Hosted views are kept by identifier, so scrolling, unified/side-by-side switches, expansion and a replacement document preserve their focus, text, cursor and selection. A new document reports identifiers whose line is known to be gone; a line outside the patch's hunks whose file contents have not arrived is unknown, so its content is kept and is not reported missing until contents arrive. It never snaps content to a nearby line. Side by side, an item sits under its side and the row is as tall as the taller side; content is measured at its column width rather than its unconstrained ideal width, so AppKit content that still needs more than its code column makes the row span both columns while wrapping text stays under its side. Keys go to the hosted view while it has focus, Escape returns to the diff, VoiceOver reads the hosted view immediately after its line, and selection/copy skip it. Collapsing a file hides its content and the file header draws a bubble indicator. With no content, the projection has no inserted rows and no extra layout, drawing or memory.
+
+The remaining addition would build on these parts:
 
 | Addition     | What already supports it                                                                                                                                       | What would be new                                                                                                    |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Find-in-diff | Text is held as searchable bytes with a range per line; a match becomes a `DiffLineAddress`, which already maps to a row in either mode and can be scrolled to | Background search, match backgrounds drawn like changed words, opening a collapsed file that has a match, a find bar |
+
+Line wrapping is also built; its remaining work is measuring wrapped heights off the main thread. A side-by-side row already takes the taller of its two sides.
+
+Expanding context is another reason to accept file contents: with a patch alone, the hidden lines are unknown and the control would not appear.
 
 Three rules keep this open. The projections, not the drawing code, decide which rows exist. No public API exposes a row index. The drawing code takes every row's height from the height index and never assumes that one line is one fixed-height row.
 

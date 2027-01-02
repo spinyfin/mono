@@ -112,10 +112,6 @@ pub fn build_experiment_outcomes_in_window(
 /// arms, qualifying families, and per-run stage statistics.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ExperimentOutcomesOptions<'a> {
-    /// Emergency rollback for the completed-execution verdict sample. The
-    /// default excludes live token counters and launch-only coverage gaps.
-    #[builder(default)]
-    pub legacy_live_verdict: bool,
     /// Judge verdicts by the earlier rules, where any missing data or class
     /// difference reads "No clear difference".
     #[builder(default)]
@@ -154,7 +150,6 @@ pub struct ExperimentOutcomesOptions<'a> {
 impl Default for ExperimentOutcomesOptions<'_> {
     fn default() -> Self {
         Self {
-            legacy_live_verdict: false,
             legacy_verdict_rules: false,
             event_records: None,
             guardrail: None,

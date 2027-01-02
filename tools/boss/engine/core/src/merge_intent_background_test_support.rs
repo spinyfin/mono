@@ -24,7 +24,7 @@ pub(super) fn background(db: &WorkDb, inner: Arc<dyn RepairReview>) -> Backgroun
 
 /// Wait until no execution for these heads is queued or running.
 pub(super) async fn finished(review: &dyn RepairReview, pr_url: &str, approved: &str, repaired: &str) {
-    let kinds = [AssessmentKind::Repair, AssessmentKind::Ready, AssessmentKind::ReviewFix];
+    let kinds = [AssessmentKind::Ready, AssessmentKind::ReviewFix];
     while kinds
         .iter()
         .any(|kind| review.review_state(pr_url, approved, repaired, *kind) == ReviewRunState::Pending)

@@ -138,7 +138,6 @@ async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_n
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("followup_proposals_seam", true).unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
     let metrics = Arc::new(Registry::new());
@@ -197,7 +196,6 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("worker_proposals", true).unwrap();
     flags.set("followup_proposals_seam", true).unwrap();
     flags.set("pr_inference_recovery_only", false).unwrap();
     let metrics = Arc::new(Registry::new());

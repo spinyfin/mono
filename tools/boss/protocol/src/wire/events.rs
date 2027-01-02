@@ -16,11 +16,6 @@ use crate::{
 // permanent exemption for future fields. Transformations live in worker-policy.
 
 crate::rpc::rpc_events! {
-    /// Engine confirms the calling session is now the registered app
-    /// session, and any prior registration was invalidated.
-    #[worker(passthrough)]
-    AppSessionRegistered,
-
     /// Snapshot of an `automation_runs` row. Used to surface individual
     /// run records over the wire (e.g. for future CLI `boss automation runs`).
     #[worker(passthrough)]
@@ -46,11 +41,9 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
     },
-
     /// Typed capture refusal. Fleet secrets are never included.
     #[worker(passthrough)]
     CaptureRefused { refusal: crate::CaptureRefusal },
-
     /// Activity-feed push: the engine observed the parent PR back at
     /// CI clean and cleared the `blocked: ci_failure` status, but there
     /// was no active remediation attempt to retire (the prior attempt was
@@ -72,7 +65,6 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<EngineAttemptListEntry>,
     },
-
     /// Soft alert (design §Phase 12 #39): a PR's required CI has been
     /// `InFlight` continuously for the duration named in `level`
     /// without producing a definitive result — most commonly because
@@ -91,7 +83,6 @@ crate::rpc::rpc_events! {
         level: String,
         elapsed_seconds: i64,
     },
-
     /// Activity-feed push: a CI-remediation attempt was abandoned
     /// (engine declined to spawn — opt-out, suppression, or
     /// budget-related path).
@@ -104,7 +95,6 @@ crate::rpc::rpc_events! {
         pr_url: String,
         failure_reason: String,
     },
-
     /// Activity-feed push: the engine has given up auto-fixing this
     /// PR's CI. The parent is now `blocked: ci_failure_exhausted` and
     /// the user is the next actor — typically via
@@ -150,7 +140,6 @@ crate::rpc::rpc_events! {
         pr_url: String,
         new_run_id: String,
     },
-
     /// Activity-feed push: a fresh CI-remediation attempt has been
     /// created for an in-review PR (design §"CI worker spawn",
     /// Phase 8 #22). `attempt_kind` is `"fix"` or `"retrigger"` —
@@ -176,7 +165,6 @@ crate::rpc::rpc_events! {
         attempt_id: String,
         pr_url: String,
     },
-
     /// Activity-feed push: a conflict-resolution attempt terminated in
     /// `abandoned`. Distinct from `failed` in that the engine stepped
     /// away on purpose (PR closed, parent merged externally, manual
@@ -206,24 +194,6 @@ crate::rpc::rpc_events! {
         pr_url: String,
         failure_reason: String,
     },
-    /// Response to [`FrontendRequest::AbandonConflictResolution`]: the
-    /// row after the flip to `abandoned`.
-    #[worker(passthrough)]
-    ConflictResolutionMarkedAbandoned { attempt: ConflictResolution },
-    /// Response to
-    /// [`FrontendRequest::MarkConflictResolutionFailed`]: the
-    /// post-update `conflict_resolutions` row. Carries the full row
-    /// so the CLI can pretty-print "attempt foo flipped to failed,
-    /// reason bar" without a follow-up `get`.
-    #[worker(passthrough)]
-    ConflictResolutionMarkedFailed { attempt: ConflictResolution },
-    /// Response to [`FrontendRequest::RetryConflictResolution`]: the
-    /// row after the reset to `pending`. The engine has already
-    /// re-flipped the parent work item back to `blocked:
-    /// merge_conflict` so the dispatcher can pick up the new attempt.
-    #[worker(passthrough)]
-    ConflictResolutionRetried { attempt: ConflictResolution },
-
     /// Activity-feed push: a fresh conflict-resolution attempt has been
     /// created for an in-review PR and a worker is about to take over
     /// (Phase 4 / design Q8). Broadcast on the parent product's
@@ -250,66 +220,9 @@ crate::rpc::rpc_events! {
         attempt_id: String,
         pr_url: String,
     },
-
-    /// Reply for [`FrontendRequest::CoordinatorChat`].
-    #[worker(passthrough)]
-    CoordinatorChatResult { outcome: CoordinatorChatOutcome },
-
-    /// Reply for [`FrontendRequest::SetCoordinatorHandoff`] when
-    /// `coordinator_handoff_cas` is enabled and the caller's expected write id
-    /// no longer matches the stored handoff.
-    #[worker(passthrough)]
-    CoordinatorHandoffConflict {
-        current_write_id: String,
-        current_body: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<crate::types::CoordinatorHandoffConflictDetail>,
-    },
-    /// Reply for [`FrontendRequest::GetCoordinatorHandoff`]. `handoff` is
-    /// `None` only when no coordinator session has ever written one; a
-    /// stored-but-undecodable handoff is reported as `WorkError` instead.
-    /// `authorization_delivery` is present only for a caller with
-    /// coordinator ancestry who explicitly asks the engine to redeliver
-    /// the handoff write credential to the main session's inbox; it
-    /// reports whether that redelivery was accepted or which step failed.
-    #[worker(passthrough)]
-    CoordinatorHandoffResult {
-        handoff: Option<CoordinatorHandoffView>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        authorization_delivery: Option<CoordinatorHandoffAuthorizationDelivery>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        structured: Option<crate::types::StructuredHandoffView>,
-    },
-    /// Reply for [`FrontendRequest::SetCoordinatorHandoff`]: the handoff
-    /// as persisted, stamped with the write time and writer session.
-    #[worker(passthrough)]
-    CoordinatorHandoffSet {
-        handoff: CoordinatorHandoffView,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mutation_result: Option<crate::types::CoordinatorHandoffMutationResult>,
-    },
-    /// Response to [`FrontendRequest::RecreateCoordinator`] once the
-    /// replacement coordinator session exists. Carries the request's id so
-    /// the app can settle its in-flight/retry ledger; the attachment itself
-    /// is a separate engine->app request.
-    #[worker(passthrough)]
-    CoordinatorRecreated,
-
     /// A dependency was refused because it closes a dispatch-gating cycle.
     #[worker(passthrough)]
     DependencyCycleRejected { error: crate::DependencyCycleError },
-
-    /// Reply for [`FrontendRequest::EvaluateDispatchAdmission`].
-    #[worker(passthrough)]
-    DispatchAdmissionEvaluated { admission: DispatchAdmission },
-
-    /// Engine acknowledges an open-document request — the macOS app
-    /// has opened (or focused an already-open window for) the
-    /// document renderer for `path`. Response to
-    /// [`FrontendRequest::OpenDocument`].
-    #[worker(passthrough)]
-    DocumentOpened { path: String },
-
     /// Engine asks the registered app session to perform a pane
     /// operation. The app must reply with a
     /// [`FrontendRequest::EngineResponse`] carrying the same
@@ -319,25 +232,8 @@ crate::rpc::rpc_events! {
         request_id: String,
         request: EngineToAppRequest,
     },
-
     #[worker(passthrough)]
     Error { message: String },
-    /// Engine confirms an execution has been cancelled. The cancelled
-    /// row's status is now `cancelled`; resource teardown (pane
-    /// release, cube workspace release) is asynchronous.
-    #[worker(transform = execution_cancelled)]
-    ExecutionCancelled { execution: WorkExecution },
-    #[worker(transform = execution_created)]
-    ExecutionCreated { execution: WorkExecution },
-    /// Response to [`FrontendRequest::ResolveExecutionLabels`]: one
-    /// [`crate::ExecutionWorkLabel`] per requested execution id, in request
-    /// order.
-    #[worker(passthrough)]
-    ExecutionLabelsResolved { labels: Vec<crate::ExecutionWorkLabel> },
-
-    #[worker(transform = execution_requested)]
-    ExecutionRequested { execution: WorkExecution },
-
     #[worker(passthrough)]
     GatekeeperRejected {
         event_id: Option<String>,
@@ -346,59 +242,8 @@ crate::rpc::rpc_events! {
     },
     #[worker(passthrough)]
     GatekeeperSupersededByOperator { event_id: String },
-
     #[worker(passthrough)]
     Hello { session_id: String },
-    /// Reply to [`FrontendRequest::ListHostedPaneStatuses`]. Empty when
-    /// the app hosts no panes at all.
-    #[worker(passthrough)]
-    HostedPaneStatusList { panes: Vec<HostedPaneStatus> },
-    /// Response to [`FrontendRequest::RemoveHost`]: the host has been
-    /// deleted. `id` is the id that was removed.
-    #[worker(passthrough)]
-    HostRemoved { id: String },
-
-    /// Response to [`FrontendRequest::SetHostEnabled`],
-    /// [`FrontendRequest::AddHostTag`], or
-    /// [`FrontendRequest::RemoveHostTag`]: the updated host snapshot.
-    #[worker(passthrough)]
-    HostUpdated { host: HostSnapshot },
-    /// Response to [`FrontendRequest::OpenLiveWorkspaceTerminal`]: the
-    /// work item has a live execution with an already-leased cube
-    /// workspace at `workspace_path`. The app should open a Ghostty
-    /// terminal window rooted there. There is no matching "release"
-    /// request — the lease belongs to the running worker, not to this
-    /// terminal window, so it is left untouched when the window closes.
-    #[worker(passthrough)]
-    LiveWorkspaceTerminalReady {
-        work_item_id: String,
-        workspace_path: String,
-    },
-
-    /// No merge was initiated. Resend with these revisions only after
-    /// explicit confirmation that merging should proceed while fixes are
-    /// outstanding.
-    #[worker(passthrough)]
-    MergeConfirmationRequired {
-        work_item_id: String,
-        revisions: Vec<crate::OpenMergeRevision>,
-    },
-    /// Response to the merge request: a neutral acknowledgement of the current
-    /// merge status, not necessarily a new submission. Values from the engine's
-    /// MergeAction::as_str are: "merge_requested" (GitHub accepted the request),
-    /// "trunk_enqueued" (submitted to Trunk), "trunk_already_enqueued" (already
-    /// live in Trunk; no resubmission), "resolving_conflicts" (conflict resolution
-    /// requested), "merge_request_recorded" (a standing request is retained,
-    /// including a failed or conflict-superseded intent), "already_merged",
-    /// "rebasing_onto_base", "rebase_waiting_for_checks", and "merge_in_progress".
-    /// The last three report preparation already underway or waiting on checks.
-    #[worker(passthrough)]
-    MergeWhenReadyAccepted {
-        work_item_id: String,
-        pr_url: String,
-        action: String,
-    },
-
     /// Full open-decision snapshot on the global `work.decisions` topic.
     /// Sent at subscription and whenever the set or its display text changes.
     #[worker(passthrough)]
@@ -407,63 +252,6 @@ crate::rpc::rpc_events! {
     },
     #[worker(passthrough)]
     OperatorQuestionError { error: crate::OperatorQuestionError },
-
-    /// Engine acknowledges a [`FrontendRequest::RetirePane`] — the
-    /// husk pane in `slot_id` has been instructed to tear down (or the
-    /// app reported the slot as already unknown/idle) and any
-    /// lingering engine-side bookkeeping for the slot has been
-    /// cleared.
-    #[worker(passthrough)]
-    PaneRetired { slot_id: u8 },
-
-    /// Reply for [`FrontendRequest::GetPrChecks`]: the caller's own PR's
-    /// CI observation from the shared merge poller.
-    #[worker(passthrough)]
-    PrChecksResult { checks: PrChecksView },
-    /// Engine **finished** delivering an interrupting probe and is reporting
-    /// what actually happened, answering a
-    /// [`crate::FrontendRequest::ProbeRun`] with `interrupt: true`.
-    ///
-    /// This is the honest counterpart to [`Self::ProbeQueued`]. `ProbeQueued`
-    /// reports an intention — a boundary the engine expects to use — and the
-    /// caller has to poll to learn whether it worked. This reports the
-    /// settled [`ProbeDeliveryState`], because the interrupting path runs
-    /// synchronously inside the RPC: it cuts the worker's turn short,
-    /// confirms the turn ended, writes the text, and waits for confirmation
-    /// before answering. A caller receiving this needs no follow-up
-    /// `ProbeStatus` query for the delivery verdict.
-    ///
-    /// `state` is authoritative, including when it is a failure:
-    /// [`ProbeDeliveryState::InterruptFailed`] means the turn would not end
-    /// and **nothing was typed into the pane**. `interrupt` says what was
-    /// done about the in-flight turn to get there, and `interrupt_attempts`
-    /// how many of the driver's declared attempts were spent — `0` when no
-    /// gesture was sent at all.
-    #[worker(passthrough)]
-    ProbeDelivered {
-        run_id: String,
-        probe_id: String,
-        /// Echoes the `urgent` flag from the originating `ProbeRun` request.
-        #[serde(default)]
-        urgent: bool,
-        /// The delivery state the engine actually recorded, not an
-        /// expectation. `consumed`/`buffered` mean the worker has the text;
-        /// `unconfirmed` means it was written but not proven; the
-        /// undeliverable states mean it was not.
-        state: ProbeDeliveryState,
-        /// What the engine did about the worker's in-flight turn.
-        interrupt: ProbeInterruptOutcome,
-        /// How many interrupt attempts were spent. `0` when the worker was
-        /// already parked, when it reached a boundary on its own first, or
-        /// when its driver declares no interrupt mechanism.
-        #[serde(default)]
-        interrupt_attempts: u8,
-        /// Operator-facing note about how the probe reached `state` — the
-        /// same text `bossctl probe-status` would show. `None` when the state
-        /// speaks for itself.
-        #[serde(default)]
-        detail: Option<String>,
-    },
     /// Push: a mid-turn probe write could not be confirmed delivered.
     /// NOT proof of loss — left `Unconfirmed` (not auto-re-queued, to
     /// avoid duplicate delivery); the observer decides on redelivery.
@@ -473,55 +261,6 @@ crate::rpc::rpc_events! {
         probe_id: String,
         reason: String,
     },
-    /// Engine **accepted** a probe for the given run, having first checked
-    /// that it can actually be delivered. The engine-minted `probe_id` lets
-    /// callers correlate the probe with the eventual
-    /// [`FrontendEvent::ProbeReplied`] push (on the [`probe_topic`] for
-    /// `run_id`) and query progress via [`FrontendRequest::ProbeStatus`].
-    ///
-    /// An undeliverable probe produces [`FrontendEvent::ProbeRefused`]
-    /// instead, so receiving this event means the engine has named a specific
-    /// delivery boundary rather than merely having stored the text. Naming a
-    /// boundary is not the same as guaranteeing one arrives: check
-    /// [`ProbeDeliveryExpectation::is_best_effort`] on `expected_delivery`
-    /// and surface the caveat, because a caller told only "accepted" for a
-    /// best-effort probe will assume the text landed.
-    #[worker(passthrough)]
-    ProbeQueued {
-        run_id: String,
-        probe_id: String,
-        /// Echoes the `urgent` flag from the originating `ProbeRun`
-        /// request. When `true`, the probe was pushed to the front of the
-        /// run's queue. It does not select a delivery boundary — see
-        /// `expected_delivery` for that.
-        #[serde(default)]
-        urgent: bool,
-        /// Which boundary the engine expects to deliver at, evaluated against
-        /// the worker's live activity and its driver at accept time. `None`
-        /// only when decoding a payload from an engine predating this field —
-        /// a live engine always states an expectation, since accepting
-        /// without one is what made the old reporting dishonest.
-        #[serde(default)]
-        expected_delivery: Option<ProbeDeliveryExpectation>,
-    },
-    /// Engine **refused** a probe: it evaluated delivery and concluded the
-    /// text would never reach the worker, so nothing was queued and no
-    /// `probe_id` was minted. `reason` is operator-facing and names the
-    /// blocking condition (no live pane, a terminal worker, …). A probe that
-    /// merely has to wait — a driver that takes no mid-turn input, a worker
-    /// still spawning — is accepted with the matching
-    /// [`ProbeDeliveryExpectation`], not refused: there is a live worker and
-    /// a boundary to aim at.
-    ///
-    /// Refusing the waiting case instead would remove the surface without
-    /// fixing the capability, which is why it is reported through
-    /// [`ProbeDeliveryExpectation::is_best_effort`] rather than as a failure.
-    ///
-    /// Clients must treat this as a failure — a non-zero exit for a CLI. An
-    /// accepted-but-undeliverable probe is indistinguishable from one about
-    /// to arrive, so a refusal must be reported as a refusal.
-    #[worker(passthrough)]
-    ProbeRefused { run_id: String, reason: String },
     /// Push: the worker for `run_id` has replied to a previously
     /// dispatched probe. Emitted on the Stop boundary that follows
     /// the dispatch (so callers can correlate "probe goes in" with
@@ -536,66 +275,6 @@ crate::rpc::rpc_events! {
         probe_id: String,
         text: String,
     },
-    /// Current delivery state of the probe named by `probe_id`, answering
-    /// [`FrontendRequest::ProbeStatus`].
-    #[worker(passthrough)]
-    ProbeStatusResult {
-        run_id: String,
-        probe_id: String,
-        state: ProbeDeliveryState,
-        /// Echoes whether the probe was queued as urgent.
-        #[serde(default)]
-        urgent: bool,
-        /// Optional operator-facing note about how the probe reached `state`
-        /// — e.g. why a write came back unconfirmed. `None` when the state
-        /// speaks for itself.
-        #[serde(default)]
-        detail: Option<String>,
-        /// Structured form of the interrupting-delivery evidence: whether the
-        /// text was submitted into the pane. `None` for probes that did not
-        /// go through the interrupting path.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        submitted: Option<bool>,
-        /// Whether the worker was seen resuming on the submitted text. `None`
-        /// when nothing was submitted.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resumed: Option<ProbeResumeEvidence>,
-    },
-
-    /// Reply for [`FrontendRequest::GetPrStatus`]: the caller's own PR's
-    /// mergeability as Boss last observed it (or, with `refresh: true` and
-    /// budget available, a fresh on-demand probe).
-    #[worker(passthrough)]
-    PrStatusResult { status: PrStatusView },
-
-    /// Response to [`FrontendRequest::GenerateReviewGuide`] when the work
-    /// item is not eligible for a review guide. A permanent, structured
-    /// refusal — clients should not retry it and should hide the affordance
-    /// from `Task::review_guide_eligible`. Distinct from
-    /// [`Self::WorkError`], which covers operational/transient failures.
-    #[worker(passthrough)]
-    ReviewGuideGenerationRefused {
-        /// Echoed from the request so the caller can clear its in-flight
-        /// guard for the card it asked about.
-        root_task_id: String,
-        reason: ReviewGuideIneligibleReason,
-        /// Final user-facing text; the engine owns the wording.
-        message: String,
-    },
-    /// Response to [`FrontendRequest::RetryReviewGuide`]. `already_requested`
-    /// is `true` when the supplied idempotency token matched an existing
-    /// attempt rather than creating a new one — mirrors
-    /// [`Self::ProposalSubmitted`]'s `already_submitted`.
-    #[worker(passthrough)]
-    ReviewGuideRetryQueued {
-        /// Echoed from the request so the client can clear its own
-        /// per-task "retry in flight" guard without having to resolve a
-        /// series id back to a root task id itself.
-        root_task_id: String,
-        attempt: ReviewGuideAttempt,
-        already_requested: bool,
-    },
-
     /// Ordered intermediate response; does not complete the open request.
     #[worker(passthrough)]
     ReviewTerminalProgress {
@@ -605,96 +284,6 @@ crate::rpc::rpc_events! {
         elapsed_ms: u64,
         error: Option<String>,
     },
-    /// Response to [`FrontendRequest::OpenReviewTerminal`]: the engine
-    /// has leased a workspace, fetched the PR branch, and created a new
-    /// jj commit atop `<branch>@origin`. The app should open a Ghostty
-    /// terminal window rooted at `workspace_path` and send
-    /// [`FrontendRequest::ReleaseReviewTerminal`] with `lease_id` when
-    /// the window closes to avoid leaking the lease.
-    #[worker(passthrough)]
-    ReviewTerminalReady {
-        work_item_id: String,
-        workspace_path: String,
-        lease_id: String,
-    },
-
-    #[worker(transform = run_created)]
-    RunCreated { run: WorkRun },
-    /// Engine acknowledges a [`FrontendRequest::HoldRun`] — the run is
-    /// now exempt from the idle-park and auto-reap sweeps. `reason`
-    /// echoes back whatever the caller supplied, if any.
-    #[worker(passthrough)]
-    RunHeld {
-        run_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-
-    /// Engine acknowledges a [`FrontendRequest::ReleaseHoldRun`] — the
-    /// idle-park/auto-reap sweeps' normal behavior is restored for the
-    /// run.
-    #[worker(passthrough)]
-    RunHoldReleased { run_id: String },
-    /// Engine confirms a manual orphan reap. The execution row is now
-    /// in the terminal `orphaned` status; its cube workspace lease has
-    /// intentionally been left intact so a fresh execution can resume
-    /// against the same branch.
-    #[worker(transform = run_reaped)]
-    RunReaped { run_id: String, execution: WorkExecution },
-
-    /// Engine acknowledges a stop request — the pane release has
-    /// been kicked off and (if applicable) the cube workspace lease
-    /// released. The reply does not wait for the tmux session
-    /// teardown to finish; teardown is asynchronous.
-    #[worker(passthrough)]
-    RunStopped { run_id: String },
-
-    /// Response to [`FrontendRequest::Shutdown`] when the supplied
-    /// token matched the engine's. The engine sends this immediately
-    /// before starting graceful shutdown so the caller has a
-    /// well-defined "accepted, you should now wait for the socket to
-    /// close" signal.
-    #[worker(passthrough)]
-    ShutdownAccepted,
-    /// Response to [`FrontendRequest::Shutdown`] when the supplied
-    /// token did not match. The engine logs an audit record and keeps
-    /// running. `reason` is a short stable label
-    /// (`token_mismatch`, `token_missing`) so callers can distinguish
-    /// auth failures from unrelated socket errors without parsing a
-    /// human string.
-    #[worker(passthrough)]
-    ShutdownRejected { reason: String },
-
-    /// Advisory push for automatic PR stacking: two
-    /// *in-flight* PR branches are predicted to conflict with each other —
-    /// their changed-file sets overlap on non-mechanical files — so the
-    /// engine offers to restack the newer PR (`dependent`) on top of the
-    /// older one (`base`), turning the would-be conflict into an ordered
-    /// stack the `auto_rebase` machinery keeps in sync. Purely advisory:
-    /// nothing is mutated and no PR is retargeted until the offer is
-    /// accepted (the accept-and-convert step lands with the `auto_rebase`
-    /// flow, which is designed but not yet shipped). `base` is the PR with
-    /// the lower number (the older, likelier-to-merge-first branch);
-    /// `dependent` is the higher-numbered one that would rebase onto it.
-    #[worker(passthrough)]
-    StackProposalOffered {
-        product_id: String,
-        base_pr_url: String,
-        base_pr_number: i64,
-        dependent_pr_url: String,
-        dependent_pr_number: i64,
-        overlapping_files: Vec<String>,
-    },
-
-    #[worker(passthrough)]
-    Subscribed { topics: Vec<String>, current_revision: u64 },
-
-    /// On-demand tmux evidence for the current live-worker snapshot. Kept
-    /// separate from [`Self::WorkerLiveStatesList`] so hook broadcasts do not
-    /// run external tmux probes.
-    #[worker(passthrough)]
-    TmuxWorkerStatusesList { statuses: Vec<TmuxWorkerStatus> },
-
     #[worker(passthrough)]
     TopicEvent {
         topic: String,
@@ -703,67 +292,15 @@ crate::rpc::rpc_events! {
         origin_request_id: Option<String>,
         event: TopicEventPayload,
     },
-
-    #[worker(passthrough)]
-    Unsubscribed { topics: Vec<String> },
-
     /// Spoke-local receipt or revisioned cached read. Never implies hub acceptance.
     #[worker(passthrough)]
     WorkerGatewayResult { status: String, value: serde_json::Value },
-    /// Engine acknowledges a `SendInputToWorker` request — the text
-    /// has been written into the worker pane via the same surface a
-    /// user-typed keystroke takes. Carries the resolved `slot_id` so
-    /// the caller (e.g. `bossctl agents send`) can confirm which
-    /// pane was targeted when the agent reference was a crew name
-    /// or run id.
-    #[worker(passthrough)]
-    WorkerInputSent {
-        run_id: String,
-        slot_id: u8,
-        /// Busy-worker nudge receipt, queryable with ProbeStatus.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        probe_id: Option<String>,
-    },
     /// Changed workers since the preceding session-local sequence. Missing a
     /// base requires ListWorkerLiveStates before applying further deltas.
     #[worker(passthrough)]
     WorkerLiveStatesDelta {
         update: crate::worker_live_delta::WorkerLiveDelta,
     },
-    /// Snapshot of every allocated worker slot's live state. Used as
-    /// both the response to [`FrontendRequest::ListWorkerLiveStates`]
-    /// and the body of pushes on the `worker.live_states` topic. The
-    /// list is authoritative and establishes the base for subsequent deltas.
-    #[worker(passthrough)]
-    WorkerLiveStatesList {
-        #[serde(default)]
-        sequence: u64,
-        states: Vec<LiveWorkerState>,
-        /// Board payload keyed by owning work-item id. Replaces the entire
-        /// prior map; absent keys mean Queued, independent of dispatch status.
-        /// Computed by the engine, including comparison-to-card attribution.
-        #[serde(default)]
-        doing_sections: std::collections::BTreeMap<String, crate::DoingSection>,
-        /// Dispatch order for queued cards, keyed like `doing_sections`. Only
-        /// cards with a pending execution appear; absent keys have no position.
-        #[serde(default)]
-        queued_dispatch: std::collections::BTreeMap<String, crate::QueuedDispatch>,
-    },
-    /// Engine acknowledges a focus request — the worker pane has
-    /// been raised in the macOS app. Carries the resolved `slot_id`
-    /// so the caller (e.g. `bossctl agents focus`) can confirm which
-    /// slot was raised when the agent reference was a crew name or
-    /// run id.
-    #[worker(passthrough)]
-    WorkerPaneFocused { run_id: String, slot_id: u8 },
-    /// Engine acknowledges an interrupt request — an Esc keystroke
-    /// has been delivered to the worker pane's pty. Carries the
-    /// resolved `slot_id` so the caller can confirm which slot was
-    /// interrupted when the agent reference was a crew name or run
-    /// id.
-    #[worker(passthrough)]
-    WorkerPaneInterrupted { run_id: String, slot_id: u8 },
-
     #[worker(passthrough)]
     WorkError { message: String },
     /// Refusal reply to *any* [`FrontendRequest`] that a worker-tier
@@ -778,7 +315,6 @@ crate::rpc::rpc_events! {
     /// engine-enforced.
     #[worker(passthrough)]
     WorkerTierDenied { denial: WorkerTierDenial },
-
     /// Returned instead of `WorkError` when a create is rejected because
     /// a non-deleted task/chore in the same product has an identical name
     /// and was created within the last 60 seconds. Carries enough info for
@@ -796,7 +332,6 @@ crate::rpc::rpc_events! {
         /// Seconds elapsed since the existing row was created.
         age_secs: i64,
     },
-
     /// A board gesture (`MoveWorkItemOnBoard`) was refused or reverted by
     /// the engine. Sent instead of [`Self::WorkError`] so the app can show
     /// `message` on the card that was dragged (`id`) and offer
@@ -811,7 +346,6 @@ crate::rpc::rpc_events! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suggested_action: Option<BoardRefusalAction>,
     },
-
 }
 
 impl FrontendEvent {

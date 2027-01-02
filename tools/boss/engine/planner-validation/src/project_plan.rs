@@ -10,10 +10,7 @@ use boss_protocol::{
     EffortLevel, ProjectPlan, ProjectPlanValidationContext, ProposalFieldError, ProposedEdge, TaskKind,
 };
 
-use super::{
-    DEFAULT_MAX_TASKS, detect_cycle,
-    footprint::{TaskFootprintValidationOptions, validate_task_footprint_with_options},
-};
+use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::validate_task_footprint_with_bypass_source};
 
 /// Validate every rule of the project-plan contract, accumulating all
 /// violations so a design worker can fix the whole plan in one retry.
@@ -36,7 +33,7 @@ pub fn validate_project_plan_with_max_tasks(
 }
 
 /// Opt-in semantics for re-validating an already-stored plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProjectPlanValidationOptions {
     /// `--force` semantics: a plan entry whose title matches a non-design
     /// existing task will be deduplicated onto that row by the Materializer.
@@ -45,20 +42,6 @@ pub struct ProjectPlanValidationOptions {
     /// duplicate-title and alias errors for that pairing. Design-task title
     /// collisions are never deduplicated.
     pub force_dedup_existing_titles: bool,
-    /// When true, a recorded mechanical-refactor bypass in the entry
-    /// description skips only the estimated-file limit. Defaults on to match
-    /// the engine flag; off restores over-limit rejection and ignores bypass
-    /// text.
-    pub allow_mechanical_refactor_file_count_bypass: bool,
-}
-
-impl Default for ProjectPlanValidationOptions {
-    fn default() -> Self {
-        Self {
-            force_dedup_existing_titles: false,
-            allow_mechanical_refactor_file_count_bypass: true,
-        }
-    }
 }
 
 /// Validate with explicit options for a stored-plan force re-populate.
@@ -220,15 +203,9 @@ pub fn validate_project_plan_with_options(
         // structured block. Scan the free-form description only for a
         // mechanical-refactor bypass so labels or fences in the prose cannot
         // duplicate or hide required fields.
-        let extra_bypass = options
-            .allow_mechanical_refactor_file_count_bypass
-            .then_some(entry.description.as_str());
-        if let Err(reasons) = validate_task_footprint_with_options(
+        if let Err(reasons) = validate_task_footprint_with_bypass_source(
             &entry.render_footprint_markdown(),
-            extra_bypass,
-            TaskFootprintValidationOptions {
-                allow_mechanical_refactor_file_count_bypass: options.allow_mechanical_refactor_file_count_bypass,
-            },
+            Some(entry.description.as_str()),
         ) {
             for reason in reasons {
                 errors.push(ProposalFieldError::new(
@@ -485,7 +462,6 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
-                ..Default::default()
             },
         );
         assert!(forced.is_empty(), "unexpected force-validation errors: {forced:?}");
@@ -507,7 +483,6 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
-                ..Default::default()
             },
         );
         assert!(message(&errors, "entries[0].title").contains("duplicates existing task"));
@@ -533,7 +508,6 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
-                ..Default::default()
             },
         );
         assert!(message(&errors, "edges").contains("dependency cycle detected"));
@@ -649,32 +623,6 @@ mod tests {
                 "{description}"
             );
         }
-    }
-
-    #[test]
-    fn mechanical_bypass_kill_switch_ignores_description_bypass() {
-        let mut moved = entry("Extract handlers");
-        moved.estimated_changed_files = 60;
-        moved.description =
-            "Move handlers.\n- `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into their own crate`"
-                .to_owned();
-        let plan = ProjectPlan {
-            entries: vec![moved],
-            edges: vec![],
-            merge_order_hints: vec![],
-            confidence: Default::default(),
-            notes: "One mechanical extraction.".to_owned(),
-        };
-        let errors = validate_project_plan_with_options(
-            &plan,
-            &context(&[]),
-            DEFAULT_MAX_TASKS,
-            ProjectPlanValidationOptions {
-                allow_mechanical_refactor_file_count_bypass: false,
-                ..Default::default()
-            },
-        );
-        assert!(message(&errors, "entries[0]").contains("exceeds limit"));
     }
 
     #[test]

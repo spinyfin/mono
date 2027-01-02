@@ -634,7 +634,6 @@ fn abandoned_never_started_among(conn: &Connection, ids: &[&str]) -> Result<Hash
 pub(crate) struct ReviewAttentionHolds {
     human: HashSet<String>,
     pub(crate) capacity: HashSet<String>,
-    settle_skips: bool,
     merge_request_authorized_roots: HashSet<String>,
     /// The `review_waiting_on_person_in_ready` kill switch, read by the same
     /// statement as the holds.
@@ -649,7 +648,6 @@ pub(crate) fn review_attention_holds_among(
     let mut holds = ReviewAttentionHolds {
         human: HashSet::new(),
         capacity: HashSet::new(),
-        settle_skips: true,
         merge_request_authorized_roots: HashSet::new(),
         waiting_in_ready: true,
     };
@@ -676,9 +674,7 @@ pub(crate) fn review_attention_holds_among(
          WHERE active_mi.status = 'active'
            AND NULLIF(TRIM(owner.pr_head_sha), '') IS NOT NULL
            AND {authorizes}
-         UNION ALL SELECT NULL, '', '', {enabled}
          UNION ALL SELECT NULL, 'waiting_in_ready', '', {waiting}",
-        enabled = super::review_skip_policy::ENABLED_SQL,
         waiting = super::review_waiting::ENABLED_SQL
     ))?;
     let rows = stmt.query_map(
@@ -700,8 +696,6 @@ pub(crate) fn review_attention_holds_among(
         let Some(card) = card else {
             if kind == "waiting_in_ready" {
                 holds.waiting_in_ready = own;
-            } else {
-                holds.settle_skips = own;
             }
             continue;
         };
@@ -1058,7 +1052,6 @@ fn classify_review(
     let ReviewAttentionHolds {
         human,
         capacity: pool_full,
-        settle_skips,
         merge_request_authorized_roots,
         waiting_in_ready,
     } = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
@@ -1068,22 +1061,8 @@ fn classify_review(
     owners.dedup();
     // Fetch skip state only for human holds, avoiding an extra current-head
     // query on boards without them. Reuse the result for the labels below.
-    if !settle_skips {
-        rest.retain(|task| {
-            if human.contains(&task.id) && !merge_request_authorized_roots.contains(&roots[&task.id]) {
-                let ci = ci_names_if_outstanding(task);
-                name_human_review_or_ci(waits, task, ci.as_deref(), HUMAN_HOLD_WAIT_LABEL);
-                false
-            } else {
-                true
-            }
-        });
-    }
-    if rest.is_empty() {
-        return Ok(());
-    }
     let mut reviews = None;
-    if settle_skips && !human.is_empty() {
+    if !human.is_empty() {
         let skip_reviews = super::review_badge::fetch_current_heads(conn, &owners, ReviewKey::Owner)?;
         rest.retain(|task| {
             let skip = skip_reviews
@@ -1350,7 +1329,7 @@ fn classify_review(
     let mut merging = Vec::new();
     for task in undecided {
         let state = task.review_required_state.as_deref();
-        if reserved.contains(&task.id) || (!settle_skips && pool_full.contains(&task.id)) {
+        if reserved.contains(&task.id) {
             waits.insert(
                 task.id.clone(),
                 DispatchWait {

@@ -92,9 +92,7 @@ pub fn hook_event(event: WorkerEvent, run_id: Option<String>, transcript_path: O
 pub use boss_work_db_test_support::report_pr_created;
 
 boss_execution_fixture_recipes::session_sink_adapter!(boss_rpc_session_queue, ProductionSession, {
-    let metrics = Arc::new(boss_metrics::Registry::new());
-    boss_rpc_session_queue::frontend_metrics::register_metrics(&metrics);
-    metrics
+    boss_rpc_session_queue::frontend_metrics::__fixture_test_registry()
 });
 
 pub mod merge_poller;
@@ -104,3 +102,13 @@ pub fn has_live_status_slot(manager: &boss_engine_runtime::live_status_loop::Liv
 pub fn handoff_config() -> (Arc<boss_engine_runtime::config::RuntimeConfig>, tempfile::TempDir) {
     boss_engine_app_test_support::handoff_config!(boss_engine_runtime)
 }
+
+// Compatibility vocabulary for external app suites; the underlying types are
+// re-exports of the production runtime, never another runtime compilation.
+pub use boss_engine_runtime::*;
+mod runtime_compat;
+pub use runtime_compat::{audit, board_invalidation_metrics, build_info, frontend_metrics, test_support};
+mod extensions;
+pub use extensions::*;
+
+pub use boss_execution_fixture_recipes::stub_cube_client;

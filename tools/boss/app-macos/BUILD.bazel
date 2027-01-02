@@ -215,8 +215,8 @@ sh_test(
 # risks that shard alone approaching the timeout. MarkdownDocumentChromeTests
 # is its own shard: bundled with the other AppKit render suites it reached
 # 26.8 s of XCTest wall (57.0 s bazel wall) in an isolated uncached run, which
-# is too close to the 60 s budget. The remaining table-overflow and revision-
-# footer suites stay in the Render shard. The remaining files are split into
+# is too close to the 60 s budget. The table-overflow, revision-footer and
+# checklist suites stay in the Render shard. The remaining files are split into
 # the explicit source groups below plus a catch-all that is distributed
 # across four further bundles. Every new test file is included automatically.
 #
@@ -270,6 +270,9 @@ _WORK_SWITCHER_SHARD_SRCS = [
 ]
 
 _RENDER_SHARD_SRCS = [
+    # Listed here, not left to the catch-all, so it does not reshuffle the
+    # round-robin shards.
+    "Tests/BossTests/MarkdownTaskChecklistTests.swift",
     "Tests/BossTests/MarkdownTableOverflowTests.swift",
     "Tests/BossTests/RevisionFooterRenderTests.swift",
 ]
@@ -1405,6 +1408,8 @@ sh_test(
     srcs = ["coordinator_chat_component_capture_test.sh"],
     args = ["$(rootpath :component_capture)"],
     data = [":component_capture"],
+    exec_properties = {"cpu_count": "8"},
+    tags = ["cpu:8"],
     target_compatible_with = ["@platforms//os:macos"],
     visibility = ["//visibility:private"],
 )

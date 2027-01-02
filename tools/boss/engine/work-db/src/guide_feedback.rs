@@ -185,7 +185,7 @@ impl WorkDb {
     }
 
     /// The revision an already-approved proposal created, if any.
-    fn approved_proposal_revision(&self, entry_id: &str) -> Result<Option<String>> {
+    pub(crate) fn approved_proposal_revision(&self, entry_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
         let entry = comment_thread_entries::load_entry(&conn, entry_id)?;
         let Some(proposal) = entry.proposed_edit else {

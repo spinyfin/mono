@@ -83,12 +83,11 @@ impl CubeClient for NoopCube {
 /// and **must appear in the trait's declaration order** (the order the
 /// arms below enumerate: `ensure_repo`, `lease_workspace`, `create_change`,
 /// `goto_workspace`, `goto_workspace_revision`, `rebase_workspace`,
-/// `rebase_workspace_no_push`, `push_resolution`, `release_workspace`,
+/// `push_resolution`, `release_workspace`,
 /// `workspace_status`, `heartbeat_lease`, `force_release_lease`,
 /// `list_workspaces`, `list_repos`).
-/// `goto_workspace_revision`, `rebase_workspace`, `rebase_workspace_no_push`,
-/// and `push_resolution` all have trait defaults (erroring), so leaving any
-/// unlisted keeps that default rather than an
+/// `goto_workspace_revision`, `rebase_workspace`, and `push_resolution` all
+/// have trait defaults (erroring), so leaving any unlisted keeps that default rather than an
 /// `unimplemented!()`. The macro emits the `#[async_trait]` impl for you.
 ///
 /// ```ignore

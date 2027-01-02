@@ -54,7 +54,7 @@
 //!
 //! The bare interactive TUI session — the one and only shape `CodexDriver`
 //! ships (`codex --strict-config --no-alt-screen -a never …`, see
-//! `build_codex_command_with_options`). There is no `codex exec` pane to support, so no
+//! `build_codex_command`). There is no `codex exec` pane to support, so no
 //! markers are declared for one.
 //!
 //! Codex's markers are Codex's own. They are deliberately **not** merged into

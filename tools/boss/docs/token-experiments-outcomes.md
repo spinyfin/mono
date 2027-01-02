@@ -6,7 +6,9 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-31, recording the decision to drop `post_merge_size_eligibility`: the saving is too small, and it skips reviews that find serious problems. The flag was already off; the treated path and flags are now retired.
+**As of:** 2027-01-01, recording the decision to drop `blocking_waits`: the paused trial never recovered, and its last readout showed higher token use, slower merges and a lower merge rate. The flag was already off; the treated path and flags are now retired.
+
+**Previous update:** 2026-12-31, recording the decision to drop `post_merge_size_eligibility`: the saving is too small, and it skips reviews that find serious problems. The flag was already off; the treated path and flags are now retired.
 
 **Previous update:** 2026-12-28, recording that the repo owner stopped `ci_fix_detailed_brief` (failed, no meaningful effect; removal of code and flags under way). Other decisions are unchanged.
 
@@ -54,7 +56,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `post_merge_review_sonnet`         | Adopted (all)                               | Adopted (all), 2026-12-15                                  | Post-merge review per run −$0.83 (−47%), median −1.37M tokens; findings 3.57 vs 3.58; agy SRM p=0.0046 caveat.                                                                                                      |
 | `slim_worker_brief`                | Adopted (all)                               | Adopted (all), 2026-12-15                                  | `filed_work` per run −$1.48 mean / −$1.85 median (−4.49M / −5.25M tokens); merge rate +8.5 pp; findings/PR −0.43.                                                                                                   |
 | `review_guide_when_ready`          | Retired (permanent)                         | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                                                                                                          |
-| `blocking_waits`                   | `off` (paused)                              | Paused 2026-12-03; stays off 2026-12-15                    | 21/20 families; `filed_work` +5.2M tokens/merged family, median time to merge +2h 34m, merge rate −9.5 pp.                                                                                                          |
+| `blocking_waits`                   | Retired (dropped)                           | Dropped, 2026-12-30                                        | 21/20 families; `filed_work` +5.2M tokens/merged family, median time to merge +2h 34m, merge rate −9.5 pp.                                                                                                          |
 | `revision_gate_bar`                | Retired (permanent)                         | Adopted and made permanent, 2026-12-10                     | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                                                                                                    |
 | `min_review_changed_lines`         | Retired (dropped 2026-12-15)                | Dropped (`off`), 2026-12-15                                | `pre_merge_review` per run +$0.04; stage tokens +67K; re-review batches 0.86 vs 0.87; first-CI −4.8 pp; post-merge +0.80. Retired; uses the operator threshold unconditionally and historical arms remain readable. |
 | `min_review_changed_lines_v2`      | Retired to control (`off`; removal pending) | Retired to control, 2026-12-22                             | Fewer review batches (2.26 vs 2.39) bought no clear affected-stage mean savings (+16%). Quality sample threshold met; incomplete coverage, no proven harm.                                                          |
@@ -455,13 +457,13 @@ Post-merge review tokens per merged family were about 7% lower in treatment; no 
 
 - **Decision:** **Adopted (all)**, 2026-12-15 (~00:15 CST), by the repo owner.
 
-### `blocking_waits` (paused 2026-12-03)
+### `blocking_waits` (retired: dropped 2026-12-30)
 
-- **Lane:** `worker_prompt`; reassigned to `terse_worker_output_instructions` (developer/system-instruction delivery).
+- **Lane:** none. It no longer occupies `worker_prompt`.
 - **What it is:** longer blocking waits on Codex and background waits on Claude; see [`token-experiments.md`](token-experiments.md#blocking_waits).
-- **Status:** `off` (paused 2026-12-03; stays off as of 2026-12-15).
-- **Outcome so far** (2026-12-14 ~23:57 CST): 21 treatment / 20 control families; `filed_work` +5.2M tokens per merged family, median time to merge +2h 34m, merge rate −9.5 pp.
-- **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner; **stays off** as of 2026-12-15 (~00:15 CST). The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today, and duration deltas are not comparable because the launch driver was not recorded.
+- **Status:** retired. The treated path, the flags and the registry entry are gone. `boss cost experiment blocking_waits` still reads the arms recorded while it ran. Stored launch records still carry `codex_background_terminal_timeout_ms` when they recorded it.
+- **Outcome at the decision** (2026-12-14 ~23:57 CST): 21 treatment / 20 control families; `filed_work` +5.2M tokens per merged family, median time to merge +2h 34m, merge rate −9.5 pp.
+- **Decision:** **Dropped (`off`)**, 2026-12-30, by the repo owner. The trial had been paused on 2026-12-03 without an outcome. Claude traffic was too sparse while Claude was ramped down in the driver split, and the last readout pointed the wrong way. The flags and treated path have since been retired.
 
 <a id="revision_gate_bar"></a>
 
@@ -617,7 +619,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `ci_as_checkleft`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `ci_fix_detailed_brief`, so it is held while any of them is splitting). The default CI build workflow does not hold the lane.
+- **Lane:** `worker_prompt` (registered after `ci_fix_detailed_brief`, so it is held while that is splitting). The default CI build workflow does not hold the lane.
 - **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
 - **Outcome so far:** none.
@@ -688,7 +690,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `review_fix_evidence_v1`
 
-- **Lane:** `worker_prompt` (priority 190, registered after `blocking_waits`, `ci_fix_detailed_brief`, `ci_as_checkleft` and `containing_project_slim_v2`).
+- **Lane:** `worker_prompt` (priority 190, registered after `ci_fix_detailed_brief`, `ci_as_checkleft` and `containing_project_slim_v2`).
 - **What it is:** injects a SHA-pinned `## Pinned review-fix evidence` packet into pre-merge review-finding revision prompts from local artifacts only (reviewed commit SHA and comparison merge-base, one-line-per-finding anchor index, validated unified diff hunks at the reviewed commit, and recorded CI/check outcomes pinned to that SHA), with explicit stale/unavailable handling and control fallback on missing core provenance. See [`token-experiments.md`](token-experiments.md#review_fix_evidence_v1).
 - **Status:** registered, not started (`off`; ships inert). The repo owner switches `review_fix_evidence_v1` on (with `review_fix_evidence_v1_ab_split` default on and `token_experiments` on) to start the split.
 - **Outcome so far:** none.

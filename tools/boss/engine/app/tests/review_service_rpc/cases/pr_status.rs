@@ -825,16 +825,6 @@ async fn status_and_body_resolve_pr_via_chain_root_for_revision_execution() {
         "ordinary review/fix revision does not require rebasing a mergeable PR"
     );
     assert!(status.rebase_required_reason.is_none());
-    server_state
-        .feature_flags
-        .set(boss_feature_flags::APPEND_FIX_COMMITS_FLAG, false)
-        .unwrap();
-    let status = status_view(call_status(&server_state, Some(self_pid()), &execution.id, false).await);
-    assert!(
-        !status.append_only,
-        "runtime kill switch restores the previous publication policy"
-    );
-
     db.set_execution_pr_body_before(&execution.id, "## Summary\nFixed it.")
         .unwrap();
     db.set_execution_pr_title_before(&execution.id, "Fix the thing")

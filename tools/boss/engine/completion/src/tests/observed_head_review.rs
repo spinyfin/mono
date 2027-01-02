@@ -484,20 +484,14 @@ async fn delivering_a_review_fix_admits_a_review_only_in_the_control_arm() {
 #[tokio::test]
 async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_delivery() {
     // 1. Observed-head reconciliation at `review_cycle >= max_review_cycles` (and under `single_review_pass`).
-    for (has_merge_request, flag_enabled, expect_review) in
-        [(false, true, false), (true, false, false), (true, true, true)]
-    {
+    for (has_merge_request, expect_review) in [(false, false), (true, true)] {
         let flags_dir = tempdir().unwrap();
         let (_dir, db, root, producer) = setup(Some(ExecutionKind::RevisionImplementation), 3);
         produced_by(&db, &producer, "pr_review:exec");
-        db.set_merge_request_current_head_review(flag_enabled).unwrap();
         if has_merge_request {
             db.record_merge_intent(&root, PR, Some("old")).unwrap();
         }
         let flags = arm_flags(flags_dir.path(), true);
-        flags
-            .set(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG, flag_enabled)
-            .unwrap();
         let verifier = StubBranchVerifier::ok("branch");
         verifier.set_base_ref(Ok("main".into())).await;
         for (head, diff) in [("old", "unfixed"), ("new", "fixed")] {
@@ -512,7 +506,7 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
 
         handler.reconcile_observed_head_review(&root, PR, "new", None).await;
 
-        let case = format!("has_merge_request={has_merge_request} flag_enabled={flag_enabled}");
+        let case = format!("has_merge_request={has_merge_request}");
         let batches = db.review_batches_for_cycle_root(&root).unwrap();
         assert_eq!(batches.len(), usize::from(expect_review), "{case}");
         if expect_review {
@@ -613,9 +607,6 @@ async fn observed_clean_rebase_approves_waiting_review_fix_and_requests_reconcil
     }
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
-    flags
-        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
-        .unwrap();
     let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let publisher = harness.publisher.clone();
     let handler = harness

@@ -20,6 +20,19 @@ use serde::{Deserialize, Serialize};
 /// version other than 1 still does.
 pub const NAVIGATOR_PROJECTION_VERSION: u32 = 1;
 
+/// Backend projection for human-driven runbooks, independent of UI rendering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct NavigatorRunbook {
+    pub applicable_total: u32,
+    pub checked: u32,
+    pub unverifiable_done: u32,
+    pub regressed: u32,
+    pub awaiting_approval: u32,
+    pub active_actions: u32,
+    pub can_complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigatorProjection {
     pub version: u32,
@@ -34,6 +47,9 @@ pub struct NavigatorProjection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct NavigatorRoot {
+    /// Active runbook counts; absent when the runbook surface is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<NavigatorRunbook>,
     /// Open actionable references, most urgent first. A question survives here
     /// even when a running agent keeps the row in Working.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

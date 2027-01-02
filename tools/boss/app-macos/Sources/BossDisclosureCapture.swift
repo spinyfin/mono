@@ -47,6 +47,17 @@ enum BossDisclosureCapture {
         }
     }
 
+    /// Press a real control in a headless component capture.
+    static func pressButton(_ label: String, in root: NSView) -> Bool {
+        let enhanced = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        _ = NSApp.perform(enhanced, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        defer { _ = NSApp.perform(enhanced, with: NSNumber(value: false), with: "AXEnhancedUserInterface") }
+        guard let button = labeledButton(label, in: root), press(button) else { return false }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+        root.layoutSubtreeIfNeeded()
+        return true
+    }
+
     private static func press(_ node: NSObject) -> Bool {
         let selector = NSSelectorFromString("accessibilityPerformPress")
         guard node.responds(to: selector) else { return false }

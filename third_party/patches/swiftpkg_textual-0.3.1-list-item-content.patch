@@ -1,0 +1,78 @@
+diff --git a/Sources/Textual/StructuredText/Style/ListItemStyle.swift b/Sources/Textual/StructuredText/Style/ListItemStyle.swift
+--- a/Sources/Textual/StructuredText/Style/ListItemStyle.swift
++++ b/Sources/Textual/StructuredText/Style/ListItemStyle.swift
+@@ -29,6 +29,21 @@
+     public let block: Block
+     /// The indentation level of the list item within the document structure.
+     public let indentationLevel: Int
++    /// The attributed content that `block` renders.
++    public let content: AttributedSubstring
++    /// The list item's block intent, under which `content` is rendered.
++    public let intent: PresentationIntent.IntentType?
++    /// Whether the item belongs to an ordered list.
++    public let isOrdered: Bool
++
++    /// `block` without the first `count` characters of its content.
++    @MainActor public func block(droppingFirst count: Int) -> Block {
++      let start =
++        content.characters.index(
++          content.startIndex, offsetBy: count, limitedBy: content.endIndex
++        ) ?? content.endIndex
++      return Block(BlockContent(parent: intent, content: content[start...]))
++    }
+   }
+ 
+   /// A style that controls how `StructuredText` lays out list items.
+@@ -45,6 +60,22 @@
+   }
+ }
+ 
++extension TextualNamespace where Base: View {
++  /// Keeps the text selection overlay off this view so it receives pointer input,
++  /// for example a control drawn inside a list item.
++  @MainActor public func selectionExcluded() -> some View {
++    base.background(
++      GeometryReader { geometry in
++        Color.clear
++          .preference(
++            key: OverflowFrameKey.self,
++            value: [geometry.frame(in: .textContainer)]
++          )
++      }
++    )
++  }
++}
++
+ extension EnvironmentValues {
+   @usableFromInline
+   @Entry var listItemStyle: any StructuredText.ListItemStyle = .default
+diff --git a/Sources/Textual/Internal/StructuredText/UnorderedList.swift b/Sources/Textual/Internal/StructuredText/UnorderedList.swift
+--- a/Sources/Textual/Internal/StructuredText/UnorderedList.swift
++++ b/Sources/Textual/Internal/StructuredText/UnorderedList.swift
+@@ -57,7 +57,10 @@
+             content: content
+           )
+         ),
+-        indentationLevel: indentationLevel
++        indentationLevel: indentationLevel,
++        content: content,
++        intent: intent,
++        isOrdered: false
+       )
+       let resolvedStyle = listItemStyle.resolve(configuration: configuration)
+ 
+diff --git a/Sources/Textual/Internal/StructuredText/OrderedList.swift b/Sources/Textual/Internal/StructuredText/OrderedList.swift
+--- a/Sources/Textual/Internal/StructuredText/OrderedList.swift
++++ b/Sources/Textual/Internal/StructuredText/OrderedList.swift
+@@ -72,7 +72,10 @@
+             content: content
+           )
+         ),
+-        indentationLevel: indentationLevel
++        indentationLevel: indentationLevel,
++        content: content,
++        intent: intent,
++        isOrdered: true
+       )
+       let resolvedStyle = listItemStyle.resolve(configuration: configuration)
+ 

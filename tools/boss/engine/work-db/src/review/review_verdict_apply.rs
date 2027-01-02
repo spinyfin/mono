@@ -66,7 +66,6 @@ struct ReviewFindingsMaterialization<'a> {
     created_via: &'a str,
     title: &'a str,
     instructions: &'a str,
-    hold_merge_intent_for_review_fix: bool,
     post_cap_release_max_cycles: Option<usize>,
 }
 
@@ -129,7 +128,6 @@ pub struct ActiveRemediationFindingFilter<'a> {
 /// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy`].
 #[derive(Default)]
 pub struct ReviewVerdictApplyPolicy<'a> {
-    pub hold_merge_intent_for_review_fix: bool,
     pub remediation_finding_filter: Option<ActiveRemediationFindingFilter<'a>>,
 }
 
@@ -207,13 +205,11 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
     ) -> Result<ReviewVerdictApplication> {
         self.apply_observed_review_verdict_proposal_reporting_with_max_cycles(
             proposal_id,
             pr_checker,
             observation,
-            hold_merge_intent_for_review_fix,
             boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
         )
     }
@@ -226,17 +222,13 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
-        hold_merge_intent_for_review_fix: bool,
         max_review_cycles: usize,
     ) -> Result<ReviewVerdictApplication> {
         self.apply_observed_review_verdict_proposal_inner(
             proposal_id,
             pr_checker,
             observation,
-            ReviewVerdictApplyPolicy {
-                hold_merge_intent_for_review_fix,
-                remediation_finding_filter: None,
-            },
+            ReviewVerdictApplyPolicy::default(),
             max_review_cycles,
             || {},
         )
@@ -321,7 +313,6 @@ impl WorkDb {
         max_review_cycles: usize,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
-        let hold_merge_intent_for_review_fix = policy.hold_merge_intent_for_review_fix;
         let nothing = ReviewVerdictApplication {
             changed_pr: None,
             attentions: Vec::new(),
@@ -739,7 +730,6 @@ impl WorkDb {
                     created_via: &created_via,
                     title: &title,
                     instructions: &instructions,
-                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix && is_pre_merge,
                     post_cap_release_max_cycles: is_pre_merge.then_some(max_review_cycles),
                 },
                 pr_checker,
@@ -1064,7 +1054,6 @@ impl WorkDb {
                 .reasoning(ReasoningMode::Standard)
                 .build(),
             pr_checker,
-            input.hold_merge_intent_for_review_fix,
             input.post_cap_release_max_cycles,
         ) {
             Ok(task) => Ok(task),

@@ -5,7 +5,7 @@
 //! merging conflicts again after every resolution, and each one costs a
 //! rebase, a worker, a build gate and a force-push that restarts CI
 //! (`docs/investigations/merge-conflict-sources-and-remedies.md`, Finding 2
-//! and idea E4). With deferral on, [`gate`] sits at the front of
+//! and idea E4). [`gate`] sits at the front of
 //! `conflict_watch::on_conflict_detected_with` and answers one question for
 //! a PR GitHub reports as conflicting: resolve now, or record and wait?
 //!
@@ -13,7 +13,6 @@
 //!
 //! Only when all of these hold:
 //!
-//! - deferral is on ([`ConflictDeferralArm::defers`]);
 //! - no merge has been requested for it ([`merge_requested`]);
 //! - its work item is `in_review`, with no resolution already in flight or
 //!   owed (no live attempt, no live conflict revision, no `merge_conflict`
@@ -45,12 +44,11 @@
 //! over and over, so keying on them would resolve exactly the conflicts
 //! deferral exists to skip.
 //!
-//! See `tools/boss/docs/conflict-resolution-deferral.md` for how to turn
-//! deferral on and how a deferred conflict shows on the board, in the ledger
+//! See `tools/boss/docs/conflict-resolution-deferral.md` for how a deferred
+//! conflict shows on the board, in the ledger
 //! and in the stuck report.
 
 use boss_execution_contracts::ExecutionPublisher;
-use boss_feature_flags::ConflictDeferralArm;
 
 use crate::merge_poller::{PrLifecycleProbe, stored_pr_number};
 use crate::work::{
@@ -157,28 +155,7 @@ pub(crate) async fn gate(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    arm: ConflictDeferralArm,
 ) -> Gate {
-    if !arm.defers() {
-        // Deferral is off (flag off). The only thing left to do is release
-        // a conflict deferred earlier, so switching the flag off drains every
-        // held conflict within a pass.
-        let held = work_db
-            .open_conflict_deferral(&candidate.work_item_id)
-            .unwrap_or_else(|err| {
-                tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    ?err,
-                    "conflict_deferral: could not look up an open deferral; proceeding to resolve",
-                );
-                None
-            });
-        if held.is_some() {
-            end(work_db, publisher, candidate, ConflictDeferralEnd::DeferralDisabled, "").await;
-        }
-        return Gate::Proceed;
-    }
-
     let state = match work_db.conflict_deferral_state(&candidate.work_item_id, &candidate.pr_url) {
         Ok(state) => state,
         Err(err) => {
@@ -276,11 +253,8 @@ pub(crate) async fn gate(
 
 /// Label a freshly inserted resolution attempt with whether the conflict was
 /// deferred at detection time.
-pub(crate) fn label_attempt(work_db: &WorkDb, attempt: &ConflictResolution, arm: ConflictDeferralArm) {
-    let Some(label) = arm.ledger_label() else {
-        return;
-    };
-    if let Err(err) = work_db.stamp_conflict_resolution_deferral_arm(&attempt.id, label) {
+pub(crate) fn label_attempt(work_db: &WorkDb, attempt: &ConflictResolution) {
+    if let Err(err) = work_db.stamp_conflict_resolution_deferral_arm(&attempt.id, "deferred") {
         tracing::warn!(
             attempt_id = %attempt.id,
             ?err,

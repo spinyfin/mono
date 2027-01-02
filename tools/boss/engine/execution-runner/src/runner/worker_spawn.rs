@@ -9,7 +9,7 @@ mod codex_review_sol;
 mod compact_build;
 
 #[cfg(test)]
-mod agy_helium_review_flag_tests;
+mod agy_review_model_tests;
 #[cfg(test)]
 mod ci_release_tests;
 #[cfg(test)]
@@ -39,7 +39,7 @@ use crate::work::{
     PinSource, REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE,
     REASON_TRIAL, WorkDb, WorkExecution, WorkItem, resolve_honourable_pin,
 };
-use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id_with};
+use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
 use boss_protocol::{
     EffortLevel, ExecutionKind, ProposalKind, ProposalState, ReasoningMode, ReviewBatchMember, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewModelTier, ReviewReportProposalPayload,
@@ -49,10 +49,10 @@ use boss_protocol::{
 use super::answer_agent_prompt::compose_answer_agent_prompt;
 use super::progression_prompt::compose_progression_prompt;
 use super::prompt::{
-    ExecutionPromptParams, append_bazel_caching_rule, compose_execution_prompt, designated_output_kind,
-    render_merge_order_preservation_lines, with_bazel_caching_rule,
+    ExecutionPromptParams, compose_execution_prompt, designated_output_kind, render_merge_order_preservation_lines,
+    with_bazel_caching_rule,
 };
-use super::review_guide_prompt::compose_review_guide_prompt_in;
+use super::review_guide_prompt::compose_review_guide_prompt;
 use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via, work_item_task_kind_enum};
 
 /// Composed worker prompt + resolved effort/model config, the output of
@@ -88,15 +88,10 @@ pub struct ComposedWorkerSpawn {
 
 /// Editorial + worker-proposal-seam knobs [`compose_worker_spawn`] threads
 /// into prompt composition, bundled into one named struct (rather than
-/// positional bools) so call sites state what they are setting. Each
-/// `*_proposals_seam_enabled` field mirrors a feature flag of the same name
-/// gating one seam of the worker-proposal-API migration; see
-/// [`super::prompt::ExecutionPromptParams`]'s matching fields for what each
-/// one does to the rendered prompt. Feature flags default OFF; the merge-review
-/// policy is required so every caller explicitly chooses which checks are human-gated.
+/// positional bools) so call sites state what they are setting.
 ///
-/// `automation_outcome_proposals_seam_enabled` is the odd one out: it does
-/// not feed `ExecutionPromptParams` at all (triage executions render
+/// `automation_outcome_proposals_seam_enabled` does not feed
+/// `ExecutionPromptParams` at all (triage executions render
 /// [`crate::automation_triage::render_triage_preamble`] directly, bypassing
 /// the standard prompt composition), and it ALSO gates the triage worker's
 /// CLAUDE.md (`crate::automation_triage::render_triage_claude_md`, threaded
@@ -113,8 +108,6 @@ pub struct WorkerSpawnOpts {
     pub max_embed_diff_lines: u64,
     #[builder(default)]
     pub automation_outcome_proposals_seam_enabled: bool,
-    #[builder(default)]
-    pub run_done_proposals_seam_enabled: bool,
     /// Internal selection shared by prompt and rules preparation; not a runtime flag.
     #[builder(default)]
     pub worker_terminal_protocol: crate::worker_setup::WorkerTerminalProtocol,
@@ -145,16 +138,6 @@ pub struct WorkerSpawnOpts {
     /// [`compose_worker_spawn`] after the launch driver is known, rather than
     /// using [`Self::experiment_arms`].
     pub feature_flags: Option<std::sync::Arc<crate::feature_flags::FeatureFlagsStore>>,
-    /// Remote spawns leave [`Self::feature_flags`] unset so they do not enrol
-    /// in experiments. Carry the waiting kill-switch snapshot here instead.
-    /// True restores in-turn polling wording when native waiting is also off.
-    #[builder(default)]
-    pub restore_in_turn_polling: bool,
-    /// Remote spawns leave [`Self::feature_flags`] unset so they do not enrol
-    /// in experiments. Carry the waiting kill-switch snapshot here instead.
-    /// True restores legacy waiting guidance; false (the default) is native.
-    #[builder(default)]
-    pub disable_native_command_waiting: bool,
     /// Override for GitHub history and diff fetches on solo delta re-review
     /// spawns. `None` uses the production `gh` helpers.
     pub delta_diff_source: Option<std::sync::Arc<dyn DeltaDiffSource>>,
@@ -219,8 +202,7 @@ async fn fetch_pr_review_context(pr_url: &str) -> Option<crate::pr_review::PrRev
     let pr_number = boss_github::pr_url::pr_number_from_url(pr_url)?;
 
     // Shellout + exit-code/parse boilerplate lives once in
-    // `boss_github::pr_files`, shared with `design_detector.rs` and
-    // `stacked_pr_structuring.rs`.
+    // `boss_github::pr_files`, shared with `design_detector.rs`.
     let root =
         boss_github::pr_files::fetch_pr_view_json(pr_url, "baseRefOid,headRefOid,files,title,body,commits,comments")
             .await
@@ -702,12 +684,12 @@ fn render_batch_supervisor_prompt_with_remediation(
 ///
 /// Supervisors always use the driver's Balanced review tier, regardless of the
 /// batch profile persisted in the member row. Every non-supervisor agy member
-/// re-resolves its family from the live descriptor at compose time so
-/// `agy_helium_default` can revert queued, quota-parked, recovery-moved, and
-/// retried members without a database edit. Compose is the launch, so this
-/// rewrite is independent of execution `started_at` (dispatch stamps that
-/// before compose). Other leaf reviewers keep their assigned models; the
-/// launch record carries the model that actually ran.
+/// re-resolves its family from the `agy` descriptor at compose time so stale
+/// persisted rows launch on the current Helium family without a database edit.
+/// Compose is the launch, so this rewrite is independent of execution
+/// `started_at` (dispatch stamps that before compose). Other leaf reviewers
+/// keep their assigned models; the launch record carries the model that
+/// actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
 /// persisted ordinary policy. A Claude post-merge reviewer always resolves to
@@ -777,8 +759,6 @@ struct MainPoolSpawnParams<'a> {
     product_default_model: Option<&'a str>,
     product_default_driver: Option<&'a str>,
     allocated_driver: Option<&'a str>,
-    #[builder(default = true)]
-    unpin_automation_triage: bool,
 }
 
 /// Pure predicate check shared by treatment selection and launch-time
@@ -847,7 +827,7 @@ fn resolve_main_pool_spawn_config(
     codex_reasoning_effort: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> anyhow::Result<SpawnConfig> {
-    let is_unpinned_triage = params.unpin_automation_triage && params.execution.kind == ExecutionKind::AutomationTriage;
+    let is_unpinned_triage = params.execution.kind == ExecutionKind::AutomationTriage;
     let (row_effort, row_reasoning) = if is_unpinned_triage {
         let (effort, reasoning) = boss_engine_effort::automation_triage_model_defaults();
         (Some(effort), Some(reasoning))
@@ -1109,15 +1089,12 @@ pub async fn compose_worker_spawn(
         editorial_enabled,
         max_embed_diff_lines,
         automation_outcome_proposals_seam_enabled,
-        run_done_proposals_seam_enabled,
         worker_terminal_protocol,
         bazel_workspace,
         repo_guidance,
         remote_workspace,
         experiment_arms,
         feature_flags,
-        restore_in_turn_polling,
-        disable_native_command_waiting,
         delta_diff_source,
     } = editorial_opts;
     let batch_member = if execution.kind == ExecutionKind::PrReview {
@@ -1273,10 +1250,9 @@ pub async fn compose_worker_spawn(
     // `pool_dispatch_policy_for_worker_id`'s doc comment. `None` for
     // main-pool and automation-pool workers, which dispatch on the row's
     // own `driver` column / allocated driver.
-    let unpin_automation = work_db.unpin_automation_triage_enabled().unwrap_or(true);
     let pool_policy = batch_member
         .is_none()
-        .then(|| pool_dispatch_policy_for_worker_id_with(worker_id, unpin_automation))
+        .then(|| pool_dispatch_policy_for_worker_id(worker_id))
         .flatten();
     // Fail closed when persisted batch ownership and this execution disagree.
     // Legacy admission rejects live batches transactionally, but retain this
@@ -1315,7 +1291,6 @@ pub async fn compose_worker_spawn(
         .maybe_product_default_model(product_default_model.as_deref())
         .maybe_product_default_driver(product_default_driver.as_deref())
         .maybe_allocated_driver(allocated_driver.as_deref())
-        .unpin_automation_triage(unpin_automation)
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
@@ -1354,7 +1329,6 @@ pub async fn compose_worker_spawn(
         &experiment_arms,
         remote_workspace && feature_flags.is_none() && experiment_arms.is_empty(),
     )?;
-    let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let exploration_subagent = experiment_arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT);
     let ci_release = experiment_arms.is_treated(crate::feature_flags::FREE_WORKERS_DURING_CI_EXPERIMENT)
         && feature_flags
@@ -1472,11 +1446,6 @@ pub async fn compose_worker_spawn(
                 embedded_output_path = None;
                 compose_execution_prompt(
                     ExecutionPromptParams::builder()
-                        .append_fix_commits(
-                            feature_flags
-                                .as_ref()
-                                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
-                        )
                         .review_signal_checks(review_signal_checks)
                         .execution(execution)
                         .work_item(prompt_work_item)
@@ -1494,7 +1463,6 @@ pub async fn compose_worker_spawn(
                         .maybe_design_guidance(product_design_guidance.as_deref())
                         .pr_template_set(&pr_template_set)
                         .editorial_enabled(editorial_enabled)
-                        .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                         .worker_terminal_protocol(worker_terminal_protocol)
                         .maybe_bazel_workspace(bazel_workspace)
                         .remote_workspace(remote_workspace)
@@ -1515,11 +1483,6 @@ pub async fn compose_worker_spawn(
             embedded_output_path = None;
             compose_execution_prompt(
                 ExecutionPromptParams::builder()
-                    .append_fix_commits(
-                        feature_flags
-                            .as_ref()
-                            .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
-                    )
                     .review_signal_checks(review_signal_checks)
                     .execution(execution)
                     .work_item(prompt_work_item)
@@ -1537,7 +1500,6 @@ pub async fn compose_worker_spawn(
                     .maybe_design_guidance(product_design_guidance.as_deref())
                     .pr_template_set(&pr_template_set)
                     .editorial_enabled(editorial_enabled)
-                    .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                     .worker_terminal_protocol(worker_terminal_protocol)
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
@@ -2062,25 +2024,9 @@ pub async fn compose_worker_spawn(
         // (exact versioned template + embedded source packet) instead of
         // the ordinary implementer prompt. Its `work_item_id` is the
         // comparison id (see `WorkDb::create_pr_review_guide_execution`).
-        let guide_format = boss_review_guide::GuideFormat::from_flag(
-            feature_flags
-                .as_deref()
-                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG)),
-        );
-        let prompt = compose_review_guide_prompt_in(
-            guide_format,
-            work_db,
-            execution,
-            workspace_path,
-            slim_project,
-            &mut applications,
-        )?;
-        // A guide run only reads source, so the concise format leaves out the
-        // build-caching rule it has no use for.
-        append_effort_escalation_directive(match guide_format {
-            boss_review_guide::GuideFormat::Concise => prompt,
-            boss_review_guide::GuideFormat::Previous => append_bazel_caching_rule(prompt),
-        })
+        let prompt = compose_review_guide_prompt(work_db, execution, workspace_path, slim_project, &mut applications)?;
+        // A guide run only reads source, so it omits the build-caching rule.
+        append_effort_escalation_directive(prompt)
     } else {
         let review_finding_ids = work_db
             .assigned_review_finding_ids(&execution.id)
@@ -2152,20 +2098,10 @@ pub async fn compose_worker_spawn(
         };
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
-                .append_fix_commits(
-                    feature_flags
-                        .as_ref()
-                        .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
-                )
                 .main_red_resume(main_red_resume)
                 .revision_parent_is_design(revision_parent_is_design)
-                .project_plan_value_review(work_db.project_plan_value_review_enabled().unwrap_or(true))
-                .project_plan_scope_review(work_db.project_plan_scope_review_enabled().unwrap_or(true))
                 .project_plan_unrequested_scope_review(
                     work_db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
-                )
-                .project_plan_keep_approved_entries(
-                    work_db.project_plan_keep_approved_entries_enabled().unwrap_or(true),
                 )
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
@@ -2184,7 +2120,6 @@ pub async fn compose_worker_spawn(
                 .maybe_design_guidance(product_design_guidance.as_deref())
                 .pr_template_set(&pr_template_set)
                 .editorial_enabled(editorial_enabled)
-                .run_done_proposals_seam_enabled(run_done_proposals_seam_enabled)
                 .worker_terminal_protocol(worker_terminal_protocol)
                 .merge_order_preservation(&merge_order_preservation)
                 .maybe_bazel_workspace(bazel_workspace)
@@ -2385,15 +2320,6 @@ pub async fn compose_worker_spawn(
     // that framing contradicts their mandate. Effort resolution is
     // unchanged (`spawn_config.prompt_addendum` still reflects the
     // level); this is the single prepend gate.
-    // The long-command rule needs the resolved driver, so it is applied here
-    // rather than with the rest of the composed brief.
-    let prompt_text = super::prompt::with_blocking_waits_evidence(
-        prompt_text,
-        blocking_waits,
-        &spawn_config.driver,
-        &execution.kind,
-        &mut applications,
-    );
     let prompt_text = super::prompt::with_exploration_subagent_evidence(
         prompt_text,
         exploration_subagent,
@@ -2448,23 +2374,9 @@ pub async fn compose_worker_spawn(
         None => prompt_text,
     };
 
-    // Select waiting guidance after assembly, before rewriting the Boss
-    // invocation. Native wording takes precedence over both legacy policies.
-    // Explicit opts flags cover remote spawns that leave `feature_flags` unset
-    // so they do not enrol in experiments.
-    let restore_in_turn_polling = restore_in_turn_polling
-        || feature_flags
-            .as_deref()
-            .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG));
-    let waiting_options = crate::driver::LaunchOptions {
-        restore_in_turn_polling,
-        disable_native_command_waiting: disable_native_command_waiting
-            || feature_flags
-                .as_deref()
-                .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
-        ..Default::default()
-    };
-    let prompt_text = crate::turn_end_wording::apply(&prompt_text, &waiting_options);
+    // Apply native waiting guidance after assembly, before rewriting the Boss
+    // invocation. The installed runtime owns command waiting.
+    let prompt_text = crate::turn_end_wording::apply(&prompt_text);
 
     // Normalize after every fragment, including the hash-pinned review-guide template.
     let prompt_text = prompt_with_boss_invocation(prompt_text, &spawn_config.driver, &execution.kind);

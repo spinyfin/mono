@@ -290,7 +290,6 @@ impl WorkerCompletionHandler {
             | StopOutcome::SupersededInWorkspace => false,
             // Incident-001 gates (mirrors conflict finalizer).
             StopOutcome::RunningNoStagedPr => false,
-            StopOutcome::FallbackDisabledByFlag => false,
             // Breaker parked the execution for a human; don't mark the
             // attempt failed (that risks a retrigger that re-loops).
             StopOutcome::NudgeBreakerParked { .. } => false,

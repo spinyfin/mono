@@ -25,11 +25,18 @@ public struct DiffView: NSViewRepresentable {
     private let contents: (any DiffContentProvider)?
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
+    private let contextPolicy: DiffContextPolicy
     private let showsMoves: Bool
     private let wrapsLines: Bool
     private let onMovesChange: ((DiffMoves) -> Void)?
     private let annotations: [DiffAnnotation]
     private let onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+    private let pickedRange: Binding<DiffLineRange?>?
+    private let onPickedLinesChange: ((DiffPickedLines?) -> Void)?
+    private let marks: [DiffLineMark]
+    private let onMarkClick: ((DiffLineMark) -> Void)?
+    private let inlineContent: [DiffInlineContent]
+    private let onInlineContentMissing: (([String]) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again. Source text is coloured by
@@ -41,15 +48,25 @@ public struct DiffView: NSViewRepresentable {
     /// strings inside the column; code and mixed lines never wrap.
     /// `annotations` marks names, and `onAnnotationEvent` reports what the user
     /// does with them, as on `DiffNSView`, a turn of the main actor later.
+    /// `inlineContent` places host views below addressed lines;
+    /// `onInlineContentMissing` reports the identifiers whose line is gone
+    /// after a document change.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil,
                 showsMoves: Bool = true,
+                contextPolicy: DiffContextPolicy = .patch,
                 wrapsLines: Bool = true,
                 onMovesChange: ((DiffMoves) -> Void)? = nil,
                 annotations: [DiffAnnotation] = [],
-                onAnnotationEvent: ((DiffAnnotationEvent) -> Void)? = nil) {
+                onAnnotationEvent: ((DiffAnnotationEvent) -> Void)? = nil,
+                pickedRange: Binding<DiffLineRange?>? = nil,
+                onPickedLinesChange: ((DiffPickedLines?) -> Void)? = nil,
+                marks: [DiffLineMark] = [],
+                onMarkClick: ((DiffLineMark) -> Void)? = nil,
+                inlineContent: [DiffInlineContent] = [],
+                onInlineContentMissing: (([String]) -> Void)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
@@ -57,11 +74,18 @@ public struct DiffView: NSViewRepresentable {
         self.contents = contents
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
+        self.contextPolicy = contextPolicy
         self.showsMoves = showsMoves
         self.wrapsLines = wrapsLines
         self.onMovesChange = onMovesChange
         self.annotations = annotations
         self.onAnnotationEvent = onAnnotationEvent
+        self.pickedRange = pickedRange
+        self.onPickedLinesChange = onPickedLinesChange
+        self.marks = marks
+        self.onMarkClick = onMarkClick
+        self.inlineContent = inlineContent
+        self.onInlineContentMissing = onInlineContentMissing
     }
 
     @MainActor
@@ -71,6 +95,10 @@ public struct DiffView: NSViewRepresentable {
         var onVisibleFileChange: ((DiffFileID) -> Void)?
         var onMovesChange: ((DiffMoves) -> Void)?
         var onAnnotationEvent: ((DiffAnnotationEvent) -> Void)?
+        var pickedRange: Binding<DiffLineRange?>?
+        var onPickedLinesChange: ((DiffPickedLines?) -> Void)?
+        var onMarkClick: ((DiffLineMark) -> Void)?
+        var onInlineContentMissing: (([String]) -> Void)?
 
         package func reportVisibleFile(_ file: DiffFileID, in view: DiffNSView) {
             guard view.visibleFile == file else { return }
@@ -113,6 +141,18 @@ public struct DiffView: NSViewRepresentable {
             // Some events arise during a view update, when state cannot be set.
             Task { coordinator?.onAnnotationEvent?(event) }
         }
+        view.onPickedRangeChange = { [weak coordinator] range in
+            coordinator?.pickedRange?.wrappedValue = range
+        }
+        view.onPickedLinesChange = { [weak coordinator] picked in
+            coordinator?.onPickedLinesChange?(picked)
+        }
+        view.onMarkClick = { [weak coordinator] mark in
+            coordinator?.onMarkClick?(mark)
+        }
+        view.onInlineContentMissing = { [weak coordinator] ids in
+            coordinator?.onInlineContentMissing?(ids)
+        }
         return view
     }
 
@@ -121,12 +161,27 @@ public struct DiffView: NSViewRepresentable {
         coordinator.onVisibleFileChange = onVisibleFileChange
         coordinator.onMovesChange = onMovesChange
         coordinator.onAnnotationEvent = onAnnotationEvent
+        coordinator.pickedRange = pickedRange
+        coordinator.onPickedLinesChange = onPickedLinesChange
+        coordinator.onMarkClick = onMarkClick
+        coordinator.onInlineContentMissing = onInlineContentMissing
         view.theme = theme
         view.mode = mode
         view.highlighter = highlighter
         view.contents = contents
         view.showsMoves = showsMoves
         view.wrapsLines = wrapsLines
+        view.contextPolicy = contextPolicy
+        view.linePickingEnabled = pickedRange != nil
+        if let pickedRange {
+            if view.pickedRange != pickedRange.wrappedValue {
+                view.pickedRange = pickedRange.wrappedValue
+            }
+        } else if view.pickedRange != nil {
+            view.pickedRange = nil
+        }
+        if view.marks != marks { view.marks = marks }
+        view.inlineContent = inlineContent
         view.document = document
         view.annotations = annotations
         guard let target = scrollTarget else {

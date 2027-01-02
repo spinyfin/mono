@@ -9,8 +9,8 @@
 use std::io::IsTerminal as _;
 
 use anyhow::{Context, Result, bail};
-use boss_client::BossClient;
-use boss_protocol::{FrontendEvent, FrontendRequest};
+use boss_client::{BossClient, RpcCallError};
+use boss_protocol::{FrontendEvent, rpc};
 use boss_protocol_client::v1::session_service_client::SessionServiceClient;
 use boss_protocol_client::v1::{
     CreatePairingInviteRequest, ListPairedDevicesRequest, PairedDevice, RevokePairedDeviceRequest,
@@ -91,22 +91,28 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Device
 }
 
 async fn set_listener(client: &mut BossClient, json: bool, value: String) -> Result<String> {
-    let response = client
-        .send_request(&FrontendRequest::SetSetting {
+    let saved = match client
+        .call(rpc::SetSetting {
             key: LISTEN_SETTING.to_owned(),
             enabled: None,
             value: Some(value),
             int_value: None,
         })
         .await
-        .context("saving the listener setting")?;
-    let saved = match response {
-        FrontendEvent::SettingSet { value, .. } => value.unwrap_or_default(),
-        FrontendEvent::WorkerTierDenied { denial } => bail!("setting change refused: {}", denial.message),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("saving {LISTEN_SETTING} failed: {message}")
+    {
+        Ok(reply) => reply.value.unwrap_or_default(),
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("saving the listener setting");
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkerTierDenied { denial } => {
+                bail!("setting change refused: {}", denial.message)
+            }
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("saving {LISTEN_SETTING} failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
     };
     if json {
         return Ok(json!({ "key": LISTEN_SETTING, "value": saved, "restart_required": true }).to_string());

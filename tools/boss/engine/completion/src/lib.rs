@@ -166,7 +166,7 @@ mod pending_finalize;
 mod pr_metadata_followup;
 pub mod review_guide_single_call;
 mod review_guide_wait;
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use review_guide_wait::ReviewGuideWaitObservation;
 mod review_size_gate;
 mod review_skip;
@@ -300,8 +300,7 @@ crate::register_counter!(
     PR_CREATED_FALLBACK_HIT,
     "worker_proposals.fallback_hit.pr_created",
     "finalize_pr_transition finalized via the legacy staging-cache / driver-final-message / \
-     cold-reconstruction ladder instead of a pr_created worker_proposals row \
-     (pr_created_proposals_seam on).",
+     cold-reconstruction ladder instead of a pr_created worker_proposals row.",
 );
 
 // The run-done gate and its backstop. Together these are the soak
@@ -315,7 +314,7 @@ crate::register_counter!(
     RUN_DONE_GATE_HELD,
     "run_done.gate_held",
     "The satisfied-deliverable gate's health-alone arm refused to finalize a run that had not \
-     declared itself done (run_done_proposals_seam on).",
+     declared itself done.",
 );
 crate::register_counter!(
     RUN_DONE_FINALIZE_RETRY,
@@ -1787,12 +1786,7 @@ pub struct WorkerCompletionHandler {
     /// which refuses the worker's no-op claim when this is non-empty for the
     /// execution. See [`crate::codex_unobserved_command`].
     staged_unobserved_commands: Arc<crate::codex_unobserved_command::UnobservedCommandTracker>,
-    /// Toggleable feature flags (incident 001 AI #5). Consulted by
-    /// `on_stop_inner` and `recheck_for_pr` to decide whether the
-    /// cold-path PR fallback is permitted to run. Defaults to a
-    /// store whose only state is the registry defaults — tests that
-    /// don't wire one in get the historical behaviour
-    /// (`detect_pr_cold_fallback` defaults ON).
+    /// Runtime feature flags; unwired tests use registry defaults.
     feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>,
     /// Layer-2 defence-in-depth verifier. Before a staged PR URL drives
     /// the in_review transition, the verifier fetches the PR's
@@ -2232,8 +2226,8 @@ pub(crate) enum SatisfiedDeliverableOutcome {
     /// The gate finalized the run; the caller returns this outcome.
     Finalized(StopOutcome),
     /// The bound PR's health would have satisfied the gate, but the run has
-    /// not declared itself done and `run_done_proposals_seam` is on. The
-    /// caller hands this to the run-done backstop.
+    /// not declared itself done. The caller hands this to the run-done
+    /// backstop.
     AwaitingDeclaration,
     /// The bound PR is not in a satisfying state. The caller falls through
     /// to its normal nudge/park path, exactly as before.

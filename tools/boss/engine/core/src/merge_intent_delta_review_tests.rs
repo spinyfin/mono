@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use boss_engine_merge_intent_review::{Decision, OwnerJudgementEscalation, RepairReview, RepairReviewContext};
 use boss_engine_merge_poller::ConflictHandling;
 use boss_execution_contracts::NoopExecutionPublisher;
-use boss_feature_flags::{FeatureFlagsStore, MERGE_INTENT_DELTA_AI_REVIEW_FLAG};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     CreateChoreInput, CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MergeRepairReview,
@@ -63,7 +63,6 @@ fn ended_note(reason: boss_protocol::MergeRequestEndReason, count: usize) -> bos
 
 fn ending_review(note: boss_protocol::MergeRequestEnded) -> FixedDecisionReview {
     FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
-        summary: "The automatic fix needs review before merging.".into(),
         reason: note.detail.clone(),
         detail: note.detail.clone(),
         review: None,
@@ -97,27 +96,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         let f = DeltaReviewScene::new(APPROVED, FIXED);
         let note = ended_note(reason, count);
         let review = ending_review(note.clone());
-        // Rollback restores the previous owner-question behavior.
-        let before = DeltaReviewScene::new(APPROVED, FIXED);
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &before.db,
-            &before.candidate,
-            &before.github,
-            &review,
-            Some(&dispatcher),
-            SettleOptions {
-                auto_review_bounce: true,
-                repair_return_to_ready: false,
-                delta_ai_review: true,
-                keep_minor_review_fix: false,
-                review_wakeup: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(before.open_decision_chores().len(), 1);
-
         settle_with_delta_options(
             &f.db,
             &f.candidate,
@@ -126,10 +105,6 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
             Some(&dispatcher),
             SettleOptions {
                 auto_review_bounce: true,
-                repair_return_to_ready: true,
-                delta_ai_review: true,
-                keep_minor_review_fix: false,
-                review_wakeup: false,
             },
         )
         .await
@@ -164,7 +139,6 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
         "Automatic fix changed an out-of-scope file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     let child = f.open_decision_chores().pop().unwrap();
@@ -243,8 +217,26 @@ fn repair_return_to_ready_migrates_questions_and_clears_note_on_head_change() {
     );
 }
 
+#[test]
+fn repair_return_to_ready_poller_audit_migrates_legacy_questions() {
+    use boss_engine_merge_poller::SweepHost;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    f.db.hold_merge_intent_for_owner_judgement(
+        &f.standing().unwrap().id,
+        FIXED,
+        "Automatic fix changed another file",
+        "Review the unrelated change",
+        "Out-of-scope files: `src/extra.rs`",
+    )
+    .unwrap();
+    assert_eq!(f.open_decision_chores().len(), 1);
+    crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).emit_merge_intent_audit(&f.db);
+    assert!(f.standing().is_none());
+    assert!(f.open_decision_chores().is_empty());
+}
+
 #[tokio::test]
-async fn repair_return_to_ready_does_not_require_delta_ai_review() {
+async fn repair_return_to_ready_ends_without_a_delta_review_dispatcher() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let note = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1);
     settle_with_delta_options(
@@ -255,10 +247,6 @@ async fn repair_return_to_ready_does_not_require_delta_ai_review() {
         None,
         SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: true,
-            delta_ai_review: false,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
         },
     )
     .await
@@ -308,7 +296,6 @@ fn repair_return_to_ready_migration_rolls_back_and_leaves_unrelated_questions_al
         "Automatic fix changed another file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     f.db.connect()
@@ -400,41 +387,6 @@ fn repair_ending_disarms_submissions_and_rejects_stale_assessments() {
             .unwrap();
     assert!(!f.db.end_merge_request_after_repair(&intent.id, &note).unwrap());
     assert_eq!(f.standing().unwrap().id, renewed.id);
-}
-
-#[test]
-fn repair_return_to_ready_live_switch_stops_legacy_question_migration() {
-    use boss_engine_merge_poller::SweepHost;
-    let dir = tempfile::tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    f.db.hold_merge_intent_for_owner_judgement(
-        &f.standing().unwrap().id,
-        FIXED,
-        "Automatic fix changed another file",
-        "Review the unrelated change",
-        "Out-of-scope files: `src/extra.rs`",
-        None,
-    )
-    .unwrap();
-    let host = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
-    flags
-        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, false)
-        .unwrap();
-    host.emit_merge_intent_audit(&f.db);
-    assert!(f.standing().is_some());
-    assert_eq!(f.open_decision_chores().len(), 1);
-    flags
-        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, true)
-        .unwrap();
-    host.emit_merge_intent_audit(&f.db);
-    assert!(f.standing().is_none());
-    assert!(f.open_decision_chores().is_empty());
-    flags
-        .set(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG, false)
-        .unwrap();
-    host.emit_merge_intent_audit(&f.db);
-    assert!(f.standing().is_none());
 }
 
 struct FailingMainFetcher {
@@ -574,69 +526,42 @@ impl RepairReview for FetcherBackedRepairReview {
             .assess_for_ready_with(&self.fetcher, pr_url, approved, repaired, context)
             .await
     }
-
-    async fn assess(
-        &self,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
-        self.inner.assess_with(&self.fetcher, pr_url, approved, repaired).await
-    }
-
-    async fn assess_for_merge_intent(
-        &self,
-        pr_url: &str,
-        approved: &str,
-        repaired: &str,
-        context: &RepairReviewContext,
-    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
-        self.inner
-            .assess_for_merge_intent_with(&self.fetcher, pr_url, approved, repaired, context)
-            .await
-    }
 }
 
 #[tokio::test]
 async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_question() {
-    for delta_ai_review in [true, false] {
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        let review = FetcherBackedRepairReview {
-            inner: boss_engine_merge_intent_review::LiveRepairReview::new()
-                .with_workspace_snapshots_enabled(|| false)
-                .with_main_snapshot_recovery_enabled(|| false)
-                .with_lockfile_verification_enabled(|| false),
-            fetcher: FailingMainFetcher {
-                repaired_head: FIXED.into(),
-                recovered: std::sync::atomic::AtomicBool::new(false),
-                calls: AtomicUsize::new(0),
-                prerequisite_failure: Default::default(),
-            },
-        };
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            SettleOptions {
-                auto_review_bounce: true,
-                repair_return_to_ready: true,
-                delta_ai_review,
-                keep_minor_review_fix: false,
-                review_wakeup: false,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(f.standing().is_none(), "request must end when main fetch fails");
-        assert!(f.github.merges().is_empty(), "must never auto-merge");
-        assert!(dispatcher.dispatched().is_empty(), "must not dispatch delta AI review");
-        assert!(f.open_decision_chores().is_empty(), "must not raise an owner question");
-        let ended = ending_card(&f).merge_popover_status.unwrap().ended_request.unwrap();
-        assert_eq!(ended.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
-    }
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let review = FetcherBackedRepairReview {
+        inner: boss_engine_merge_intent_review::LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
+            .with_main_snapshot_recovery_enabled(|| false)
+            .with_lockfile_verification_enabled(|| false),
+        fetcher: FailingMainFetcher {
+            repaired_head: FIXED.into(),
+            recovered: std::sync::atomic::AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            prerequisite_failure: Default::default(),
+        },
+    };
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &review,
+        Some(&dispatcher),
+        SettleOptions {
+            auto_review_bounce: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(f.standing().is_none(), "request must end when main fetch fails");
+    assert!(f.github.merges().is_empty(), "must never auto-merge");
+    assert!(dispatcher.dispatched().is_empty(), "must not dispatch delta AI review");
+    assert!(f.open_decision_chores().is_empty(), "must not raise an owner question");
+    let ended = ending_card(&f).merge_popover_status.unwrap().ended_request.unwrap();
+    assert_eq!(ended.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
 }
 
 #[test]
@@ -704,7 +629,6 @@ fn repair_return_to_ready_migrates_stale_head_question_off_card() {
         "Automatic fix changed an out-of-scope file",
         "Changed `src/extra.rs` outside the PR scope",
         "Out-of-scope files: `src/extra.rs`",
-        None,
     )
     .unwrap();
     // Advance pr_head_sha directly so the legacy question is still active when
@@ -789,17 +713,7 @@ impl FixedDecisionReview {
 
 #[async_trait::async_trait]
 impl RepairReview for FixedDecisionReview {
-    async fn assess(
-        &self,
-        _pr_url: &str,
-        _approved: &str,
-        _repaired: &str,
-    ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.decision.clone())
-    }
-
-    async fn assess_for_merge_intent(
+    async fn assess_for_ready(
         &self,
         _pr_url: &str,
         _approved: &str,
@@ -1000,6 +914,21 @@ impl DeltaReviewScene {
             })
             .collect()
     }
+
+    /// Seed the legacy diff-check owner hold that items parked before delta AI
+    /// review rolled out carry. Production still recovers this stored state and
+    /// no current code path creates it, so tests seed it directly.
+    fn seed_legacy_diff_check_hold(&self) {
+        self.db
+            .hold_merge_intent_for_owner_decision(
+                &self.standing().unwrap().id,
+                Some(FIXED),
+                crate::work::merge_intent_decision::MergeDecisionCause::ApprovedHeadUnrecorded,
+                "The original approval is unavailable.",
+                false,
+            )
+            .unwrap();
+    }
 }
 
 fn flagged_structured_review() -> MergeRepairReview {
@@ -1186,7 +1115,6 @@ fn apply_batch_verdict(
                 severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
                 post_merge_pr_metadata_followup_completion: true,
             },
-            false,
         )
         .unwrap();
     let stored_proposal = db.worker_proposal(&proposal.id).unwrap().unwrap();
@@ -1207,10 +1135,6 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
 
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1291,10 +1215,6 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
 
     // 1. Flagged diff -> dispatches delta AI review.
@@ -1304,7 +1224,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     assert!(f.open_decision_chores().is_empty());
 
     // 2. Delta review finds blocking issues -> creates normal findings revision
-    //    AND keeps the merge request standing (even though keep_minor_review_fix is false).
+    //    AND keeps the merge request standing while that revision runs.
     let revision_id =
         apply_batch_verdict(&f.db, id, PR, FIXED, true).expect("blocking findings must create a findings revision");
     let standing = f
@@ -1370,113 +1290,12 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
 }
 
 #[tokio::test]
-async fn flag_off_restores_todays_owner_confirmation_question() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: false,
-        review_wakeup: false,
-    };
-
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-        .await
-        .unwrap();
-
-    assert!(
-        dispatcher.dispatched().is_empty(),
-        "flag off must not dispatch delta review"
-    );
-    let standing = f.standing().expect("intent held awaiting owner decision");
-    assert_eq!(
-        standing.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
-    assert_eq!(f.open_decision_chores().len(), 1);
-    assert!(f.github.merges().is_empty());
-}
-
-#[tokio::test]
-async fn owner_judgement_escalation_asks_concrete_question_and_is_not_recovered() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let escalation = OwnerJudgementEscalation {
-        ending: None,
-        summary: "Automatic fix touched out-of-scope file `src/unrelated.rs` outside the approved PR.".into(),
-        reason: "An automatic fix modified files outside the pull request's original scope beyond what conflict resolution requires: `src/unrelated.rs`. Confirm whether these out-of-scope edits belong in this pull request.".into(),
-        detail: "Out-of-scope files: `src/unrelated.rs`".into(),
-        review: None,
-    };
-    let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(escalation));
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
-    };
-
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-        .await
-        .unwrap();
-
-    assert!(
-        dispatcher.dispatched().is_empty(),
-        "owner judgement escalation must not dispatch delta review"
-    );
-    let standing = f.standing().expect("intent stays held for owner");
-    assert_eq!(
-        standing.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
-    let open = f.open_decision_chores();
-    assert_eq!(open.len(), 1);
-    assert!(
-        open[0].description.contains("src/unrelated.rs"),
-        "question must state concretely what changed and why it needs the owner: {}",
-        open[0].description
-    );
-    assert!(
-        !open[0]
-            .description
-            .contains("the diff check flagged changes to confirm before merging"),
-        "must not fall back to generic diff-check boilerplate"
-    );
-
-    // Subsequent probes with flag ON must keep waiting for the owner (never recover away).
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-        .await
-        .unwrap();
-    assert!(dispatcher.dispatched().is_empty());
-    assert_eq!(f.open_decision_chores().len(), 1);
-}
-
-#[tokio::test]
 async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
 
-    // 1. Simulate PR #4652: parked under the legacy behavior (flag OFF).
-    settle_after_clean_probe_with_options(
-        &f.db,
-        &NoopExecutionPublisher,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
-    )
-    .await;
+    f.seed_legacy_diff_check_hold();
     assert_eq!(f.open_decision_chores().len(), 1);
     let stale_chore_id = f.open_decision_chores()[0].id.clone();
     assert_eq!(
@@ -1484,7 +1303,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
     );
 
-    // 2. Next evaluation with flag ON retires the stale question and dispatches delta review!
+    // 2. The next evaluation retires the stale question and dispatches delta review.
     settle_after_clean_probe_with_options(
         &f.db,
         &NoopExecutionPublisher,
@@ -1494,10 +1313,6 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            delta_ai_review: true,
-            review_wakeup: false,
         },
     )
     .await;
@@ -1518,37 +1333,20 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
     assert_eq!(dispatcher.dispatched(), vec![FIXED.to_owned()]);
     assert_eq!(
         review.calls.load(Ordering::SeqCst),
-        2,
+        1,
         "recovery must re-run the repair assessment rather than dispatching blindly"
     );
 }
 
 #[tokio::test]
-async fn recovered_parked_item_still_runs_owner_judgement_checks() {
+async fn recovered_parked_item_still_ends_on_owner_judgement() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let parked_review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_after_clean_probe_with_options(
-        &f.db,
-        &NoopExecutionPublisher,
-        &f.candidate,
-        &f.github,
-        &parked_review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
-    )
-    .await;
+    f.seed_legacy_diff_check_hold();
     assert_eq!(f.open_decision_chores().len(), 1);
 
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
         ending: None,
-        summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,
@@ -1562,68 +1360,38 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            delta_ai_review: true,
-            review_wakeup: false,
         },
     )
     .await;
     assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
     assert!(dispatcher.dispatched().is_empty());
-    assert_eq!(f.open_decision_chores().len(), 1);
-    assert_eq!(
-        f.standing().unwrap().reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
+    assert!(f.standing().is_none(), "the merge request ends");
+    assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]
-async fn core_sweep_host_honors_live_merge_intent_delta_ai_review_flag() {
+async fn core_sweep_host_dispatches_delta_ai_review_instead_of_asking_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    assert!(
-        flags.is_enabled(MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
-        "merge_intent_delta_ai_review must default ON"
-    );
     assert!(
         flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG),
         "merge_bounce_auto_review must default ON"
     );
 
-    // Default ON: CoreSweepHost dispatches delta AI review instead of asking owner.
-    let f_on = DeltaReviewScene::new(APPROVED, FIXED);
-    let dispatcher_on = Arc::new(StubDeltaReviewDispatcher::new("base111"));
-    let host_on = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let dispatcher = Arc::new(StubDeltaReviewDispatcher::new("base111"));
+    let host = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)
         .with_merge_executor(Arc::new(RecordingMergeExecutor::new()))
         .with_merge_review(Arc::new(FixedDecisionReview::new(Decision::StructuredNeedsReview(
             flagged_structured_review(),
         ))))
-        .with_delta_review_dispatcher(dispatcher_on.clone())
-        .with_feature_flags(flags.clone());
-    host_on
-        .resume_merge_after_conflict(&f_on.db, &NoopExecutionPublisher, &f_on.candidate)
-        .await;
-    assert_eq!(dispatcher_on.dispatched(), vec![FIXED.to_owned()]);
-    assert!(f_on.open_decision_chores().is_empty());
-
-    // Toggled OFF live: CoreSweepHost restores today's owner confirmation question.
-    flags.set(MERGE_INTENT_DELTA_AI_REVIEW_FLAG, false).unwrap();
-    let f_off = DeltaReviewScene::new(APPROVED, FIXED);
-    let dispatcher_off = Arc::new(StubDeltaReviewDispatcher::new("base111"));
-    let host_off = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)
-        .with_merge_executor(Arc::new(RecordingMergeExecutor::new()))
-        .with_merge_review(Arc::new(FixedDecisionReview::new(Decision::StructuredNeedsReview(
-            flagged_structured_review(),
-        ))))
-        .with_delta_review_dispatcher(dispatcher_off.clone())
+        .with_delta_review_dispatcher(dispatcher.clone())
         .with_feature_flags(flags);
-    host_off
-        .resume_merge_after_conflict(&f_off.db, &NoopExecutionPublisher, &f_off.candidate)
+    host.resume_merge_after_conflict(&f.db, &NoopExecutionPublisher, &f.candidate)
         .await;
-    assert!(dispatcher_off.dispatched().is_empty());
-    assert_eq!(f_off.open_decision_chores().len(), 1);
+    assert_eq!(dispatcher.dispatched(), vec![FIXED.to_owned()]);
+    assert!(f.open_decision_chores().is_empty());
 }
 
 #[tokio::test]
@@ -1633,10 +1401,6 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1672,10 +1436,6 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1691,7 +1451,6 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
         ending: None,
-        summary: "Repair changed src/unrelated.rs".into(),
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,
@@ -1700,7 +1459,8 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
         .await
         .unwrap();
     assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.open_decision_chores().len(), 1);
+    assert!(f.standing().is_none(), "the merge request ends");
+    assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
 }
 
@@ -1737,10 +1497,6 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
     };
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     for attempt in 1..=3 {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1786,7 +1542,7 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
         defer: true,
     };
     assert_eq!(
-        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher, true)
+        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher)
             .await
             .unwrap(),
         continuation::Assessment::Unchanged
@@ -1805,47 +1561,43 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
 }
 
 #[tokio::test]
-async fn failed_batch_pacing_obeys_review_wakeup_switch() {
-    for review_wakeup in [true, false] {
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
-        let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        let options = SettleOptions {
-            delta_ai_review: true,
-            review_wakeup,
-            ..SettleOptions::default()
-        };
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-            .await
-            .unwrap();
-        let conn = f.db.connect().unwrap();
-        conn.execute(
-            "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
+async fn failed_batch_pacing_uses_attempt_scaled_retry_delay() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    let options = SettleOptions::default();
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
+        .unwrap();
+    drop(conn);
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatcher.dispatched().len(),
+        1,
+        "failed batch must not be replaced before the backoff elapses"
+    );
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
             [],
         )
         .unwrap();
-        conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
-            .unwrap();
-        drop(conn);
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-            .await
-            .unwrap();
-        assert_eq!(dispatcher.dispatched().len(), if review_wakeup { 1 } else { 2 });
-        if review_wakeup {
-            f.db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
-                    [],
-                )
-                .unwrap();
-            settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-                .await
-                .unwrap();
-            assert_eq!(dispatcher.dispatched().len(), 2);
-        }
-        assert!(f.github.merges().is_empty());
-    }
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
+    assert_eq!(dispatcher.dispatched().len(), 2);
+    assert!(f.github.merges().is_empty());
 }
 
 #[tokio::test]
@@ -1855,10 +1607,6 @@ async fn failed_batches_exhaust_as_operational_failure() {
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     for _ in 0..3 {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1895,10 +1643,6 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1946,10 +1690,6 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1994,10 +1734,6 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
         auto_review_bounce: true,
-        repair_return_to_ready: false,
-        keep_minor_review_fix: false,
-        delta_ai_review: true,
-        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -2028,49 +1764,10 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     assert_eq!(standing.approved_head_sha.as_deref(), Some(FIXED));
     assert_eq!(standing.reason, None);
     f.observe(FIXED, "success");
-    crate::merge_when_ready::with_merge_transient_retry_enabled(false, async {
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
-            .await
-            .unwrap();
-    })
-    .await;
+    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        .await
+        .unwrap();
     assert_eq!(f.github.merges(), vec![FIXED.to_owned()]);
-}
-
-#[tokio::test]
-async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
-        ending: None,
-        summary: "Repair changed an unrelated file".into(),
-        reason: "The unrelated file needs an owner decision.".into(),
-        detail: "Changed src/unrelated.rs".into(),
-        review: None,
-    }));
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-            repair_return_to_ready: false,
-            keep_minor_review_fix: false,
-            delta_ai_review: false,
-            review_wakeup: false,
-        },
-    )
-    .await
-    .unwrap();
-    let held = f.standing().unwrap();
-    assert!(
-        f.db.is_merge_intent_recoverable_diff_check_hold(&held, Some(FIXED))
-            .unwrap()
-    );
-    assert_eq!(f.open_decision_chores().len(), 1);
-    assert!(dispatcher.dispatched().is_empty());
 }
 
 #[tokio::test]

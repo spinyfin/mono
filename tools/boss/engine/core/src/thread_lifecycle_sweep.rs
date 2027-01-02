@@ -59,7 +59,7 @@ where
         let sweep = Arc::clone(&sweep);
         let publish = Arc::clone(&publish);
         async move {
-            let pass = match tokio::task::spawn_blocking(move || sweep.run_one_pass()).await {
+            let pass = match crate::work::db_diagnostics::spawn_blocking(move || sweep.run_one_pass()).await {
                 Ok(pass) => pass,
                 Err(err) => {
                     tracing::warn!(?err, "thread-lifecycle sweep: blocking pass failed to join");
@@ -99,5 +99,37 @@ impl ThreadLifecycleSweep {
                 Pass::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+    #[tokio::test]
+    async fn fixture_driver_attributes_blocking_sql_to_the_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let sweep = ThreadLifecycleSweep {
+            work_db: Arc::new(WorkDb::open_in_memory().unwrap()),
+            settings: Arc::new(SettingsStore::new(temp.path().join("settings.toml"))),
+            feature_flags: Arc::new(FeatureFlagsStore::new(temp.path().join("flags.toml"))),
+            media_root: None,
+        };
+        let registry = CallbackRegistry::for_fixtures();
+        let handle = registry.sync_scope(|| spawn_loop(sweep, Duration::from_secs(60), |_| async {}));
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage);
+        let registration = registry
+            .registrations()
+            .into_iter()
+            .next()
+            .expect("thread-lifecycle sweep registered");
+        let completion = driver.invoke(registration.id()).await.unwrap();
+        assert!(
+            completion.statement_count > 0,
+            "awaited blocking work must attribute SQL to the sweep registration"
+        );
+        handle.abort();
     }
 }

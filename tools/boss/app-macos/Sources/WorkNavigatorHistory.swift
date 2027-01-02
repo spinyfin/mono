@@ -28,7 +28,7 @@ struct WorkNavigatorHistory: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
+                    Button("Refresh", systemImage: "arrow.clockwise") { userRefresh() }
                         .buttonStyle(.borderless)
                         .disabled(!value.connected || value.state.loading)
                 }
@@ -43,6 +43,7 @@ struct WorkNavigatorHistory: View {
                         .foregroundStyle(.orange)
                         .help(FriendlyDateProse.engine(error).text)
                 }
+                WorkItemRouteSection(model: model, workItemId: context.root.id)
                 if let history = value.state.report {
                     WorkHistoryTimeline(history: history, initiallyExpandedEventID: initiallyExpandedEventID,
                         creationOrigin: { event in
@@ -73,6 +74,12 @@ struct WorkNavigatorHistory: View {
     }
 
     func refresh() { model.requestWorkItemHistory(context.root.id) }
+
+    /// The Refresh button also re-reads the route section.
+    func userRefresh() {
+        refresh()
+        model.refreshWorkItemRoutes(workItemId: context.root.id)
+    }
 
     private func open(_ link: WorkItemHistoryLink, event: WorkItemHistoryEvent) {
         switch link.kind {

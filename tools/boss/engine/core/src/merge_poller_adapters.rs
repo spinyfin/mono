@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_engine_merge_intent_review_runner::{BackgroundRepairReview, BackgroundReviewRuntimeHandle, ReviewFinished};
@@ -21,7 +21,7 @@ use boss_engine_merge_poller::{
 };
 use boss_engine_pr_publication::DraftPrPublisher;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::{ConflictDeferralArm, FeatureFlagsStore};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_github::gh_runner::{CommandGhRunner, GhRunner};
 use boss_observation_contracts::{DesignDetection, PrLifecycleProbe};
 
@@ -30,10 +30,7 @@ use crate::conflict_deferral;
 use crate::conflict_remediation::{ConflictRemediationQueue, LadderRemediationJob};
 use crate::conflict_watch::{self, ConflictRemediationMode, ConflictSignal};
 use crate::merge_conflict_handoff::ConflictSource;
-use crate::metrics::Registry;
 use crate::populator;
-use crate::speculative_conflict::{self, SpeculativeCheckSchedule};
-use crate::stacked_pr_structuring::{self, GhPrChangedFiles, StackingSchedule};
 use crate::work::{DraftWatch, PendingMergeCheck, PrStateChecker, WorkDb};
 
 /// The sweep host a production merge-poller loop runs against.
@@ -556,7 +553,7 @@ impl CoreSweepHost {
         self
     }
 
-    /// Read the conflict-deferral and merge-intent lockfile-verification flags
+    /// Read the merge-intent lockfile-verification flag
     /// from `feature_flags`, so runtime flag changes take effect on the next
     /// probe or assessment without restarting the engine.
     pub fn with_feature_flags(mut self, feature_flags: Arc<FeatureFlagsStore>) -> Self {
@@ -592,14 +589,8 @@ impl ConflictHandling for CoreSweepHost {
             (true, None, Some(cube)) => ConflictRemediationMode::Inline { cube, carry_policy },
             (true, None, None) => ConflictRemediationMode::Disabled,
         };
-        let deferral = self
-            .feature_flags
-            .as_deref()
-            .map_or(ConflictDeferralArm::Off, |flags| flags.conflict_deferral_arm());
-        let signal = ConflictSignal::Mergeability {
-            remediation: mode,
-            deferral,
-        };
+
+        let signal = ConflictSignal::Mergeability { remediation: mode };
         conflict_watch::resolve_conflict(work_db, publisher, pr_checker, candidate, probe, signal)
             .await
             .changed()
@@ -670,31 +661,25 @@ impl ConflictHandling for CoreSweepHost {
         publisher: &dyn ExecutionPublisher,
         candidate: &PendingMergeCheck,
     ) {
-        if self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
-        {
-            match work_db.claim_merge_ending_comparison(&candidate.work_item_id) {
-                Ok(Some((id, pr, note))) if !note.approved_head.is_empty() => {
-                    match self
-                        .merge
-                        .review
-                        .ending_comparison(&pr, &note.approved_head, &note.repaired_head)
-                        .await
-                    {
-                        Ok(Some(comparison)) => {
-                            if let Err(err) = work_db.record_merge_ending_comparison(&id, &comparison) {
-                                tracing::warn!(?err, "could not store automatic-fix comparison");
-                            }
+        match work_db.claim_merge_ending_comparison(&candidate.work_item_id) {
+            Ok(Some((id, pr, note))) if !note.approved_head.is_empty() => {
+                match self
+                    .merge
+                    .review
+                    .ending_comparison(&pr, &note.approved_head, &note.repaired_head)
+                    .await
+                {
+                    Ok(Some(comparison)) => {
+                        if let Err(err) = work_db.record_merge_ending_comparison(&id, &comparison) {
+                            tracing::warn!(?err, "could not store automatic-fix comparison");
                         }
-                        Err(err) => tracing::warn!(?err, "could not recover automatic-fix comparison"),
-                        _ => {}
                     }
+                    Err(err) => tracing::warn!(?err, "could not recover automatic-fix comparison"),
+                    _ => {}
                 }
-                Err(err) => tracing::warn!(?err, "could not read automatic-fix comparison"),
-                _ => {}
             }
+            Err(err) => tracing::warn!(?err, "could not read automatic-fix comparison"),
+            _ => {}
         }
         crate::merge_when_ready::resume_after_conflict(work_db, publisher, candidate, self.merge.executor.as_ref())
             .await;
@@ -702,14 +687,6 @@ impl ConflictHandling for CoreSweepHost {
         // attempt can be settled: requested again if it still stands, ended
         // with its reason if not. It runs second so a merge the line above
         // just re-requested is seen as the live submission it is.
-        let keep_minor_review_fix = self
-            .feature_flags
-            .as_deref()
-            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG));
-        let delta_ai_review = self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG));
         if let Some(flags) = self.feature_flags.as_deref() {
             let _ = work_db.set_merge_intent_review_fix_settlement(
                 flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG),
@@ -732,16 +709,6 @@ impl ConflictHandling for CoreSweepHost {
                         .feature_flags
                         .as_deref()
                         .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG)),
-                    repair_return_to_ready: self
-                        .feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
-                    keep_minor_review_fix,
-                    delta_ai_review,
-                    review_wakeup: self
-                        .feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
                 },
                 remediation_diff_review,
             },
@@ -837,6 +804,19 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 #[async_trait]
+impl boss_engine_merge_poller::queue_ci_contract::QueueRequeuer for CoreSweepHost {
+    async fn requeue_same_head(
+        &self,
+        work_db: &WorkDb,
+        candidate: &PendingMergeCheck,
+        pr_head_sha: &str,
+    ) -> anyhow::Result<boss_engine_merge_poller::queue_ci_contract::QueueRequeueSubmission> {
+        crate::merge_intent::requeue_after_queue_failure(work_db, candidate, self.merge.executor.as_ref(), pr_head_sha)
+            .await
+    }
+}
+
+#[async_trait]
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     async fn reconcile_ci_continuations(
         &self,
@@ -866,10 +846,10 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     ) {
         // Without declared outcomes nothing records delivery, so the pass
         // infers it from a run that stopped successfully.
-        let declarations_required = self.feature_flags.as_deref().is_none_or(|flags| {
-            let policy = flags.worker_terminal_policy();
-            policy.run_done && policy.inference_recovery_only
-        });
+        let declarations_required = self
+            .feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.worker_terminal_policy().inference_recovery_only);
         let adopt_branch_gate = self
             .feature_flags
             .as_deref()
@@ -897,69 +877,30 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
     }
 
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
-        if self
-            .feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG))
-            && let Err(err) = work_db.migrate_merge_repair_questions()
-        {
+        if let Err(err) = work_db.migrate_merge_repair_questions() {
             tracing::warn!(?err, "could not return merge repair questions to Ready");
         }
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
             tracing::warn!(?err, "could not emit merge intent audit");
         }
     }
+
+    fn queue_requeuer(&self) -> Option<&dyn boss_engine_merge_poller::queue_ci_contract::QueueRequeuer> {
+        Some(self)
+    }
 }
 
 impl LoopPasses for CoreSweepHost {
     fn start_passes(&self) -> Box<dyn SweepPasses> {
-        Box::new(CorePasses::default())
+        Box::new(CorePasses)
     }
 }
 
-/// The speculative conflict-prediction and stacked-PR structuring passes, each with
-/// the throttle schedule it keeps across the loop's ticks.
-#[derive(Default)]
-struct CorePasses {
-    speculative: SpeculativeCheckSchedule,
-    stacking: StackingSchedule,
-}
+/// The engine's full-sweep pass runner. No optional passes are currently wired.
+struct CorePasses;
 
 #[async_trait]
-impl SweepPasses for CorePasses {
-    async fn run_speculative_pass(
-        &mut self,
-        work_db: &WorkDb,
-        cube_client: &dyn CubeClient,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    ) {
-        speculative_conflict::run_speculative_pass(work_db, cube_client, metrics, &mut self.speculative, candidates)
-            .await;
-    }
-
-    fn stacking_pass_due(&self, now: Instant) -> bool {
-        self.stacking.pass_due(now)
-    }
-
-    async fn run_stacking_pass(
-        &mut self,
-        work_db: &WorkDb,
-        publisher: &dyn ExecutionPublisher,
-        metrics: &Registry,
-        candidates: &[PendingMergeCheck],
-    ) {
-        stacked_pr_structuring::run_stacking_pass(
-            work_db,
-            publisher,
-            &GhPrChangedFiles,
-            metrics,
-            &mut self.stacking,
-            candidates,
-        )
-        .await;
-    }
-}
+impl SweepPasses for CorePasses {}
 
 #[cfg(test)]
 mod tests {
@@ -1339,11 +1280,12 @@ mod tests {
             after: patchless,
         };
         let decision = live
-            .assess_with(
+            .assess_for_ready_with(
                 &fetcher,
                 "https://github.com/spinyfin/mono/pull/3839",
                 "approved",
                 "repaired",
+                &boss_engine_merge_intent_review::RepairReviewContext::default(),
             )
             .await
             .unwrap();
@@ -1355,11 +1297,12 @@ mod tests {
             .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
             .unwrap();
         let decision = live
-            .assess_with(
+            .assess_for_ready_with(
                 &fetcher,
                 "https://github.com/spinyfin/mono/pull/3839",
                 "approved",
                 "repaired",
+                &boss_engine_merge_intent_review::RepairReviewContext::default(),
             )
             .await
             .unwrap();
@@ -1393,11 +1336,12 @@ mod tests {
 
     #[async_trait]
     impl boss_engine_merge_intent_review::RepairReview for HangsThenAnswers {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             _: &str,
             _: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
         {
             if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1430,8 +1374,9 @@ mod tests {
             .with_feature_flags(flags.clone())
             .with_background_merge_review(Arc::new(HangsThenAnswers(Default::default())));
         let review = &host.merge.review;
-        let state = || review.review_state("pr", "approved", "repaired", AssessmentKind::Repair);
-        let assess = || review.assess("pr", "approved", "repaired");
+        let state = || review.review_state("pr", "approved", "repaired", AssessmentKind::Ready);
+        let context = boss_engine_merge_intent_review::RepairReviewContext::default();
+        let assess = || review.assess_for_ready("pr", "approved", "repaired", &context);
 
         assert_eq!(assess().await.unwrap(), Decision::ReviewPending);
         // Let the background execution reach the reviewer and hang there.

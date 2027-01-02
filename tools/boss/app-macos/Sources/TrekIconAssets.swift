@@ -218,13 +218,21 @@ enum TrekIconAssets {
             return url
         }
         #endif
+        // Neither a test run nor the command-line capture harness is an app
+        // bundle, so read the sheet from runfiles (`bazel test`) or from the
+        // source tree (`bazel run`).
         let env = ProcessInfo.processInfo.environment
+        var roots: [URL] = []
         if let srcdir = env["TEST_SRCDIR"], let workspace = env["TEST_WORKSPACE"] {
-            let runfilesURL = URL(fileURLWithPath: srcdir)
-                .appendingPathComponent(workspace)
-                .appendingPathComponent("tools/boss/app-macos/Sources/Resources/TrekIcons/trek-crew-grid.png")
-            if FileManager.default.fileExists(atPath: runfilesURL.path) {
-                return runfilesURL
+            roots.append(URL(fileURLWithPath: srcdir).appendingPathComponent(workspace))
+        }
+        if let workspaceDirectory = env["BUILD_WORKSPACE_DIRECTORY"] {
+            roots.append(URL(fileURLWithPath: workspaceDirectory))
+        }
+        for root in roots {
+            let url = root.appendingPathComponent("tools/boss/app-macos/Sources/Resources/TrekIcons/trek-crew-grid.png")
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
             }
         }
         return nil

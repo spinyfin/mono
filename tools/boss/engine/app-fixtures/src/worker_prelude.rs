@@ -14,8 +14,8 @@ pub use boss_engine_app::app::test_api::worker_routes::{
 };
 pub use boss_engine_app::app::test_api::{
     AppChannelHealth, AppChannelHealthSnapshot, Credentials, Dispatch, SendToAppError, ServeDependencies,
-    ServeOverrides, ServerStateOverrides, SessionEndReason, frontend_metrics, ideas, products, projects,
-    read_error_is_peer_disconnect, send_response, serve_with_overrides, session_end,
+    ServeOverrides, ServerStateOverrides, SessionEndReason, ideas, products, projects, read_error_is_peer_disconnect,
+    send_response, serve_with_overrides, session_end,
 };
 pub use boss_engine_app_test_support::prelude::*;
 pub use boss_engine_app_test_support::session_fixtures::{engine_request_envelope, response_envelope, topic_envelope};
@@ -79,3 +79,9 @@ pub use crate::proposal_fakes::FixedPrDetector;
 pub use crate::session_adapter::make_session_sink;
 pub use boss_execution_contracts::ExecutionPublisher;
 pub use boss_rpc_session_queue::session_queue::*;
+
+pub use boss_engine_completion::{CompletionFixtureExt, SourcePacketCollectorFixtureExt};
+pub use boss_engine_runtime::{
+    CoordinatorFixtureExt, LiveWorkerFixtureExt, RunCostFixtureExt, SessionQueueFixtureExt, SessionSinkFixtureExt,
+    WorkerPoolFixtureExt, frontend_metrics,
+};

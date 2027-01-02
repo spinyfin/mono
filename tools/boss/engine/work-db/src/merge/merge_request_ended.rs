@@ -205,7 +205,7 @@ impl WorkDb {
     }
 
     /// Idempotent upgrade of old, explicitly classified repair questions.
-    /// The poller's live flag gates this on every pass, independent of CI.
+    /// The poller runs this on every pass, independent of CI.
     pub fn migrate_merge_repair_questions(&self) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

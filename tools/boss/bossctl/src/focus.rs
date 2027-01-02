@@ -6,10 +6,10 @@
 //! rewritten, so clearing focus leaves every row exactly as it was. The
 //! engine owns the semantics; this file is the command surface.
 
-use anyhow::{Context, Result, bail};
-use boss_protocol::{DispatchFocusAction, DispatchFocusState, FrontendEvent, FrontendRequest};
+use anyhow::Result;
+use boss_protocol::{DispatchFocusAction, DispatchFocusState, rpc};
 
-use super::connect;
+use super::{connect, typed_rpc_reply};
 
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum FocusAction {
@@ -40,36 +40,26 @@ pub(crate) enum FocusAction {
 }
 
 impl FocusAction {
-    fn request(self) -> FrontendRequest {
-        let (action, targets) = match self {
-            FocusAction::Set { targets } => (DispatchFocusAction::Set, targets),
-            FocusAction::Add { targets } => (DispatchFocusAction::Add, targets),
-            FocusAction::Remove { targets } => (DispatchFocusAction::Remove, targets),
-            FocusAction::Clear => (DispatchFocusAction::Clear, Vec::new()),
-            FocusAction::Show => return FrontendRequest::GetDispatchFocus,
-        };
-        FrontendRequest::UpdateDispatchFocus { action, targets }
-    }
-}
-
-fn state_from_event(event: FrontendEvent, what: &str) -> Result<DispatchFocusState> {
-    match event {
-        FrontendEvent::DispatchFocusResult { focus } => Ok(focus),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected {what}: {message}")
+    fn mutation(self) -> Option<(DispatchFocusAction, Vec<String>)> {
+        match self {
+            FocusAction::Set { targets } => Some((DispatchFocusAction::Set, targets)),
+            FocusAction::Add { targets } => Some((DispatchFocusAction::Add, targets)),
+            FocusAction::Remove { targets } => Some((DispatchFocusAction::Remove, targets)),
+            FocusAction::Clear => Some((DispatchFocusAction::Clear, Vec::new())),
+            FocusAction::Show => None,
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
 }
 
 /// The focus state as the engine reports it.
 pub(crate) async fn get_focus(socket_path: &Option<String>) -> Result<DispatchFocusState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetDispatchFocus)
-        .await
-        .context("sending GetDispatchFocus")?;
-    state_from_event(response, "GetDispatchFocus")
+    Ok(typed_rpc_reply(
+        client.call(rpc::GetDispatchFocus).await,
+        "sending GetDispatchFocus",
+        "GetDispatchFocus",
+    )?
+    .focus)
 }
 
 pub(crate) use bossctl_render::focus_lines;
@@ -79,20 +69,25 @@ pub(crate) fn focus_json(focus: &DispatchFocusState) -> serde_json::Value {
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FocusAction) -> Result<()> {
-    let shows = matches!(action, FocusAction::Show);
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&action.request())
-        .await
-        .context("sending dispatch focus request")?;
-    let focus = state_from_event(
-        response,
-        if shows {
-            "GetDispatchFocus"
-        } else {
-            "UpdateDispatchFocus"
-        },
-    )?;
+    let focus = match action.mutation() {
+        Some((action, targets)) => {
+            typed_rpc_reply(
+                client.call(rpc::UpdateDispatchFocus { action, targets }).await,
+                "sending dispatch focus request",
+                "UpdateDispatchFocus",
+            )?
+            .focus
+        }
+        None => {
+            typed_rpc_reply(
+                client.call(rpc::GetDispatchFocus).await,
+                "sending dispatch focus request",
+                "GetDispatchFocus",
+            )?
+            .focus
+        }
+    };
     if json {
         println!("{}", focus_json(&focus));
     } else {
@@ -124,35 +119,29 @@ mod tests {
 
     #[test]
     fn set_add_and_remove_take_one_or_more_targets_and_clear_and_show_take_none() {
-        match parse(&["set", "P12", "boss"]).request() {
-            FrontendRequest::UpdateDispatchFocus { action, targets } => {
+        match parse(&["set", "P12", "boss"]).mutation() {
+            Some((action, targets)) => {
                 assert_eq!(action, DispatchFocusAction::Set);
                 assert_eq!(targets, vec!["P12", "boss"]);
             }
-            other => panic!("unexpected request {other:?}"),
+            None => panic!("unexpected read request"),
         }
         assert!(matches!(
-            parse(&["add", "proj_1"]).request(),
-            FrontendRequest::UpdateDispatchFocus {
-                action: DispatchFocusAction::Add,
-                ..
-            }
+            parse(&["add", "proj_1"]).mutation(),
+            Some((DispatchFocusAction::Add, _))
         ));
         assert!(matches!(
-            parse(&["remove", "proj_1"]).request(),
-            FrontendRequest::UpdateDispatchFocus {
-                action: DispatchFocusAction::Remove,
-                ..
-            }
+            parse(&["remove", "proj_1"]).mutation(),
+            Some((DispatchFocusAction::Remove, _))
         ));
-        match parse(&["clear"]).request() {
-            FrontendRequest::UpdateDispatchFocus { action, targets } => {
+        match parse(&["clear"]).mutation() {
+            Some((action, targets)) => {
                 assert_eq!(action, DispatchFocusAction::Clear);
                 assert!(targets.is_empty());
             }
-            other => panic!("unexpected request {other:?}"),
+            None => panic!("unexpected read request"),
         }
-        assert!(matches!(parse(&["show"]).request(), FrontendRequest::GetDispatchFocus));
+        assert!(parse(&["show"]).mutation().is_none());
         for verb in ["set", "add", "remove"] {
             assert!(
                 Cli::try_parse_from(["bossctl", "dispatch", "focus", verb]).is_err(),

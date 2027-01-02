@@ -1183,18 +1183,6 @@ fn tag_cases_4() -> Vec<TagCase> {
             },
             expected_tag: "conflict_resolution_abandoned",
         },
-        TagCase {
-            label: "StackProposalOffered",
-            event: FrontendEvent::StackProposalOffered {
-                product_id: "prod_1".into(),
-                base_pr_url: "https://example.test/pr/1".into(),
-                base_pr_number: 1,
-                dependent_pr_url: "https://example.test/pr/2".into(),
-                dependent_pr_number: 2,
-                overlapping_files: vec![],
-            },
-            expected_tag: "stack_proposal_offered",
-        },
         // --- Activity-feed pushes: CI remediation ---
         TagCase {
             label: "CiRemediationStarted",
@@ -2080,7 +2068,6 @@ fn tag_cases_7() -> Vec<TagCase> {
                     in_revision_count: 0,
                     doc_kind: None,
                     pr_closed: false,
-                    auto_revise_enabled: true,
                 },
             },
             expected_tag: "comments_banner_state",
@@ -2689,7 +2676,6 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::ConflictResolutionSucceeded { .. }
         | FrontendEvent::ConflictResolutionFailed { .. }
         | FrontendEvent::ConflictResolutionAbandoned { .. }
-        | FrontendEvent::StackProposalOffered { .. }
         | FrontendEvent::CiRemediationStarted { .. }
         | FrontendEvent::CiRemediationSucceeded { .. }
         | FrontendEvent::CiFailureCleared { .. }

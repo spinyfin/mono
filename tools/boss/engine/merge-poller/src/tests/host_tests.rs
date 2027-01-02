@@ -150,22 +150,7 @@ impl PopulationRequests for RecordingHost {
 struct NoPasses;
 
 #[async_trait]
-impl SweepPasses for NoPasses {
-    async fn run_speculative_pass(&mut self, _: &WorkDb, _: &dyn CubeClient, _: &Registry, _: &[PendingMergeCheck]) {}
-
-    fn stacking_pass_due(&self, _: Instant) -> bool {
-        false
-    }
-
-    async fn run_stacking_pass(
-        &mut self,
-        _: &WorkDb,
-        _: &dyn ExecutionPublisher,
-        _: &Registry,
-        _: &[PendingMergeCheck],
-    ) {
-    }
-}
+impl SweepPasses for NoPasses {}
 
 impl crate::host::SweepHost for RecordingHost {}
 
@@ -311,16 +296,16 @@ async fn a_conflicting_pr_is_handed_to_the_host_and_its_answer_is_counted() {
         assert_eq!(
             host.calls(),
             vec![HostCall::ConflictDetected {
-                ladder_enabled: false,
+                ladder_enabled: true,
                 has_cube_client: false,
             }],
-            "no completion handler means the ladder is not enabled; the host decides the rest",
+            "a fresh conflict always offers the ladder; the host still needs a cube client to run it",
         );
     }
 }
 
 #[tokio::test]
-async fn the_ladder_flag_and_cube_client_reach_the_host_with_the_conflict() {
+async fn the_cube_client_reaches_the_host_with_the_conflict() {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/7005";
@@ -349,7 +334,7 @@ async fn the_ladder_flag_and_cube_client_reach_the_host_with_the_conflict() {
     assert_eq!(
         host.calls(),
         vec![HostCall::ConflictDetected {
-            ladder_enabled: false,
+            ladder_enabled: true,
             has_cube_client: true,
         }],
     );
@@ -498,7 +483,7 @@ async fn a_parked_row_with_a_conflicting_pr_is_not_handed_to_the_host_until_unpa
     assert_eq!(
         host.calls(),
         vec![HostCall::ConflictDetected {
-            ladder_enabled: false,
+            ladder_enabled: true,
             has_cube_client: false,
         }],
         "the same PR is handed to the host once the row is un-parked",

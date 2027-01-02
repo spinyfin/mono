@@ -2,7 +2,7 @@
 //! concurrent Bedrock workers, beside the live limit the engine enforces.
 
 use anyhow::{Context, Result};
-use boss_protocol::{BedrockConcurrencyLimit, BedrockMaxWorkersSetting, FrontendRequest};
+use boss_protocol::{BedrockConcurrencyLimit, BedrockMaxWorkersSetting, rpc};
 
 use super::traffic_split;
 
@@ -90,11 +90,10 @@ fn render(setting: &BedrockMaxWorkersSetting, live: Option<&BedrockConcurrencyLi
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     // The engine owns the bounds, so an out-of-range value is sent and refused there.
-    let request = match set {
-        Some(max_workers) => FrontendRequest::SetBedrockMaxWorkers { max_workers },
-        None => FrontendRequest::GetDriverTrafficSplit,
+    let view = match set {
+        Some(max_workers) => traffic_split::request(socket_path, rpc::SetBedrockMaxWorkers { max_workers }).await?,
+        None => traffic_split::request(socket_path, rpc::GetDriverTrafficSplit).await?,
     };
-    let view = traffic_split::request(socket_path, request).await?;
     let setting = view
         .routing
         .bedrock_max_workers

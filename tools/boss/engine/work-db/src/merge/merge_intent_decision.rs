@@ -839,11 +839,9 @@ impl WorkDb {
         hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, cause, raw_detail, attempt_update)
     }
 
-    /// Hold `intent_id` awaiting owner judgement with a concrete explanation of
-    /// what changed and why it needs the owner's call (e.g. out-of-scope files
-    /// beyond conflict resolution, or reversing a recorded owner decision).
-    /// Marked `owner_judgement_required` so delta-review recovery leaves it for
-    /// the owner.
+    /// Hold `intent_id` awaiting owner judgement after a rebase whose
+    /// equivalence to the approved change cannot be verified. Marked
+    /// `owner_judgement_required` so delta-review recovery does not pick it up.
     pub fn hold_merge_intent_for_owner_judgement(
         &self,
         intent_id: &str,
@@ -851,15 +849,7 @@ impl WorkDb {
         summary: &str,
         concrete_context: &str,
         detail: &str,
-        structured_review: Option<&boss_protocol::MergeRepairReview>,
     ) -> Result<bool> {
-        let attempt_detail = match structured_review {
-            Some(review) => {
-                anyhow::ensure!(review.is_valid(), "invalid compact repair review");
-                serde_json::to_string(review)?
-            }
-            None => detail.to_owned(),
-        };
         hold_merge_intent_for_owner_decision_inner(
             self,
             intent_id,
@@ -867,9 +857,7 @@ impl WorkDb {
             concrete_context,
             summary,
             detail,
-            ReviewAttemptUpdate::OwnerJudgement {
-                detail: &attempt_detail,
-            },
+            ReviewAttemptUpdate::OwnerJudgement { detail },
         )
     }
 

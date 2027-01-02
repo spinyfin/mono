@@ -210,6 +210,7 @@ impl WorkDb {
             // guard count by it. Overwrite only unattributed or reconcile rows.
             // Record the board start so supersede can see it on that stamp.
             stamp_owner_or_board_start(tx, &execution.id)?;
+            crate::explicit_start_requester::record(tx, &execution, &actor)?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {
                 match crate::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {
@@ -305,6 +306,7 @@ impl WorkDb {
             return Ok(false);
         }
         let mut pending = PendingEvents::new();
+        crate::explicit_start_requester::clear(&tx, execution_id)?;
         match rollback {
             BoardExecutionRollback::CancelNew | BoardExecutionRollback::CancelUnclaimedNew => {
                 executions_runs::cancel_execution_in_tx(
@@ -1589,12 +1591,13 @@ impl WorkDb {
         let conn = self.connect()?;
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("");
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM work_executions
               WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
-                AND terminal_cause IS NULL
+                AND {unclassified}
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3 {exclude_splits}"
             ),
@@ -1612,6 +1615,7 @@ impl WorkDb {
     pub fn count_recent_review_dispatch_failures(&self, work_item_id: &str, since_epoch_secs: i64) -> Result<i64> {
         let conn = self.connect()?;
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("");
         conn.query_row(
             &format!(
                 "SELECT
@@ -1622,7 +1626,7 @@ impl WorkDb {
                  WHERE id IN ({ids})
                    AND kind <> 'progression'
                    AND id NOT IN (SELECT execution_id FROM pr_review_batch_members WHERE execution_id IS NOT NULL)
-                   AND terminal_cause IS NULL
+                   AND {unclassified}
                    AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                    AND CAST(created_at AS INTEGER) >= ?2)"
             ),
@@ -1646,11 +1650,12 @@ impl WorkDb {
         let conn = self.connect()?;
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("");
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM work_executions
               WHERE id IN ({ids})
                 AND (kind = ?2 OR (?2 IS NULL AND kind <> 'progression'))
-                AND terminal_cause IS NULL
+                AND {unclassified}
                 AND status IN ('orphaned', 'abandoned', 'failed', 'cancelled')
                 AND CAST(created_at AS INTEGER) >= ?3 {exclude_splits}
               ORDER BY created_at DESC, id DESC",
@@ -1714,9 +1719,10 @@ impl WorkDb {
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
         let exclude_splits = crate::churn_split_exemption::exclusion_clause(&conn)?;
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("");
         let mut stmt = conn.prepare(&format!(
             "SELECT id, status, CAST(created_at AS INTEGER) FROM work_executions
-              WHERE work_item_id = ?1 AND kind <> 'progression' AND terminal_cause IS NULL {exclude_splits}
+              WHERE work_item_id = ?1 AND kind <> 'progression' AND {unclassified} {exclude_splits}
               ORDER BY created_at DESC, id DESC",
         ))?;
         let rows = stmt.query_map(params![work_item_id], |row| {
@@ -1756,11 +1762,12 @@ impl WorkDb {
     ) -> Result<i64> {
         let conn = self.connect()?;
         let dead = crate::review_verdicts::dead_pr_review_attempt_sql("we");
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("we.");
         let sql = format!(
             "SELECT COUNT(*) FROM work_executions we
              WHERE we.work_item_id = ?1
                AND we.kind = 'pr_review'
-               AND we.terminal_cause IS NULL
+               AND {unclassified}
                AND CAST(we.created_at AS INTEGER) >= ?2
                AND {dead}"
         );
@@ -1777,11 +1784,12 @@ impl WorkDb {
         since_epoch_secs: i64,
     ) -> Result<Vec<String>> {
         let dead = crate::review_verdicts::dead_pr_review_attempt_sql("we");
+        let unclassified = crate::post_start_streak::unclassified_terminal_cause_sql("we.");
         let sql = format!(
             "SELECT we.id FROM work_executions we
              WHERE we.work_item_id = ?1
                AND we.kind = 'pr_review'
-               AND we.terminal_cause IS NULL
+               AND {unclassified}
                AND CAST(we.created_at AS INTEGER) >= ?2
                AND {dead}
              ORDER BY we.created_at DESC, we.id DESC"
@@ -2259,8 +2267,8 @@ impl WorkDb {
     /// right now: status `claimed`, `running` or `waiting_human`, and not
     /// a kind whose `never_writes_pr_branch()` contract forbids branch writes.
     ///
-    /// The engine's own rebases (the conflict ladder's rung 1 and rung 0 push
-    /// and the speculative no-push rebase) rewrite the PR branch's commits in
+    /// The engine's own rebases (the conflict ladder's rung 1 and rung 0 push)
+    /// rewrite the PR branch's commits in
     /// the shared jj store. A live writer's workspace shares that store and
     /// follows rewrites concurrently, so the two sides race. Callers defer
     /// the engine rebase while this returns anything; the live writer owns

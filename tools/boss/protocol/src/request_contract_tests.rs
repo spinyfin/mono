@@ -787,29 +787,12 @@ fn per_variant_contract_matches_snapshot() {
             .filter(|c| !c.is_whitespace() && *c != ',')
             .collect()
     }
-    let source = include_str!("request_contract.rs");
-    let table = source.split("    crate::rpc::rpc_contract! { request;").nth(1).unwrap();
-    let table = table.split("\n    }\n}").next().unwrap();
-    let rows: Vec<_> = table.split("\n        R::").skip(1).collect();
-    let names: Vec<_> = rows
-        .iter()
-        .map(|row| row.split([' ', '{', '(']).next().unwrap())
-        .collect();
-    assert!(!names.is_empty());
-    for pair in names.windows(2) {
-        assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
-    }
-    let mut actual: Vec<_> = rows
-        .iter()
-        .map(|row| compact(row.trim().trim_end_matches(',')))
-        .collect();
     // The generated arms come from the declarations rather than a second
     // hand-maintained request inventory. Keep the original contract snapshot.
-    actual.extend(
-        crate::rpc::CONTRACT_ROWS
-            .iter()
-            .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned()),
-    );
+    let mut actual: Vec<_> = crate::rpc::CONTRACT_ROWS
+        .iter()
+        .map(|row| compact(row).strip_prefix("R::").unwrap().to_owned())
+        .collect();
     let mut expected = CONTRACT_SNAPSHOT
         .split("\nR::")
         .skip(1)
@@ -1145,7 +1128,10 @@ R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Den
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
+R::RecheckPrChecks { .. } => {
+    ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+}
+R::RecheckWorkerLiveness { .. } => {
     ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
 R::RecordEffortEscalation { .. } => ordered_unreplayable(
@@ -1200,6 +1186,7 @@ R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, Progressi
 R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetDescriptionChecklistItem { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::SetDriverPacingOverride { .. } => {
@@ -1329,12 +1316,12 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
 
     for request in [
         FrontendRequest::SetFeatureFlag {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             enabled: true,
             source: None,
         },
         FrontendRequest::UnsetFeatureFlag {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             source: None,
         },
         FrontendRequest::SetDriverTrafficSplit {
@@ -1360,7 +1347,7 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
     );
     assert_eq!(
         request_contract(&FrontendRequest::SetExperimentState {
-            name: "blocking_waits".into(),
+            name: "ci_as_checkleft".into(),
             state: "off".into(),
         })
         .coordinator,

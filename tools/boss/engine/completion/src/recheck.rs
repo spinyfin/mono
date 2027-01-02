@@ -63,9 +63,7 @@ impl WorkerCompletionHandler {
         }
         // PR publication is progress, not completion: an accepted wait must
         // hold before proposal, staged-URL, or SHA-delta inference can close us.
-        if self.feature_flags.is_enabled("completion_respects_declared_wait")
-            && let Some(outcome) =
-                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        if let Some(outcome) = self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
         {
             return outcome;
         }
@@ -76,12 +74,7 @@ impl WorkerCompletionHandler {
         // own Stop loses a hook-captured URL entirely, while the
         // `pr_created` proposal row is durable and still readable on the
         // next sweep.
-        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
-        let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
-            self.pr_created_from_proposal(&execution).await
-        } else {
-            (None, false)
-        };
+        let (proposed_pr_url, pr_created_proposal_row_existed) = self.pr_created_from_proposal(&execution).await;
         // A stamped delivery must use the same verified report requirement
         // at submission, Stop, and poller recovery, including revisions.
         // Recheck holds no lock of its own: go through the locked declaration
@@ -446,17 +439,6 @@ impl WorkerCompletionHandler {
                 // No bound PR or snapshot unavailable — fall through to the
                 // cold-path branch-keyed detector.
             }
-        }
-
-        // Feature-flag gate mirror (AI #5): the merge-poller's sweep
-        // runs on the same cold-path fallback `on_stop_inner` does,
-        // so the human's debug-pane toggle must take effect here too.
-        if !self.feature_flags.is_enabled("detect_pr_cold_fallback") {
-            tracing::debug!(
-                execution_id,
-                "pr-recheck: detect_pr_cold_fallback flag is OFF — skipping fallback",
-            );
-            return StopOutcome::FallbackDisabledByFlag;
         }
 
         // A `revision_implementation` execution pushes to the CHAIN ROOT's

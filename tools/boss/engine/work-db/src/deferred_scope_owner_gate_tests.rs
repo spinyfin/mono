@@ -1488,24 +1488,6 @@ fn major_later_proposals_preserve_drop_and_split_and_release_after_merge() {
             .unwrap();
         let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
         assert_eq!(submitted.proposal.applied_ref.as_deref(), Some(question.id.as_str()));
-        let before = build_owner_question(
-            &payload.summary,
-            &payload.reason,
-            &detect_major_deferral(&payload.summary, &payload.reason).unwrap(),
-        );
-        let mut before_wire = serde_json::to_value(&question).unwrap();
-        before_wire["explanation"] = before.explanation.into();
-        before_wire["answer_type"] = serde_json::to_value(before.answer_type).unwrap();
-        println!(
-            "CAPTURE major-{}-before {}",
-            if drop_work { "drop" } else { "file" },
-            before_wire
-        );
-        println!(
-            "CAPTURE major-{}-after {}",
-            if drop_work { "drop" } else { "file" },
-            serde_json::to_string(&question).unwrap()
-        );
         let id = crate::left_out_proposals::candidate_for_proposal(&db.connect().unwrap(), &submitted.proposal.id)
             .unwrap()
             .unwrap();
@@ -1698,4 +1680,189 @@ fn major_later_matching_rejected_suggestion_reopens_and_files_with_project_and_s
         )
         .unwrap();
     assert_eq!(held_chores, 0);
+}
+
+#[test]
+fn merging_unanswered_major_later_work_saves_it_without_reviving_a_drop() {
+    for (previously_dropped, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+        let db = WorkDb::open_in_memory().unwrap();
+        let (product, origin, execution) = setup_chore_with_execution(&db, "Publish comparisons");
+        let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("97 of 102 comparisons remain")
+            .reason("Keep the first five changes independently reviewable")
+            .build();
+        let submitted = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution,
+                    work_item_id: &origin,
+                    kind: ProposalKind::DeferredScope,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "unanswered-major",
+                },
+                ProposalApplyFlags::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let id = crate::left_out_proposals::candidate_for_proposal(&conn, &submitted.proposal.id)
+            .unwrap()
+            .unwrap();
+        if previously_dropped {
+            crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &conn, &id, "human").unwrap();
+        }
+        if queued {
+            conn.execute("UPDATE products SET status = 'paused' WHERE id = ?1", [&product])
+                .unwrap();
+            conn.execute(
+                "UPDATE worker_proposals SET applied_ref = ?2 WHERE id = ?1",
+                params![submitted.proposal.id, pending_major_deferral_ref(&origin)],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        bind_pr_keep_blocked(&db, &origin, MERGE_PR);
+        assert!(
+            db.observe_chore_pr_merged(&origin, MERGE_PR)
+                .unwrap()
+                .completed_task
+                .is_some()
+        );
+        assert!(deferred_scope_followups(&db, &product).is_empty());
+        let conn = db.connect().unwrap();
+        let candidate = crate::candidate_tasks::get_candidate_in_tx(&conn, &id)
+            .unwrap()
+            .unwrap();
+        assert!(candidate.accepted_task_id.is_none());
+        let created: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM tasks WHERE created_via = ?1",
+                [format!("candidate:{id}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 0);
+        drop(conn);
+        let open = db
+            .list_operator_questions(&origin)
+            .unwrap()
+            .into_iter()
+            .filter(|q| q.status == OperatorQuestionStatus::Open)
+            .collect::<Vec<_>>();
+        if previously_dropped {
+            assert_eq!(candidate.state, "rejected");
+            assert!(open.is_empty());
+        } else {
+            assert_eq!(open.len(), 1);
+            assert!(serde_json::to_string(&open[0].question).unwrap().contains(&id));
+        }
+    }
+}
+
+#[test]
+fn unavailable_major_origin_keeps_work_held_and_respects_prior_drop() {
+    for (deleted, dropped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let db = WorkDb::open_in_memory().unwrap();
+        let (product, origin, execution) = setup_chore_with_execution(&db, "Publish comparisons");
+        let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary("97 of 102 comparisons remain")
+            .reason("Keep the first five changes independently reviewable")
+            .build();
+        let submitted = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution,
+                    work_item_id: &origin,
+                    kind: ProposalKind::DeferredScope,
+                    payload_json: &serde_json::to_string(&payload).unwrap(),
+                    idempotency_key: "unavailable-major",
+                },
+                ProposalApplyFlags::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let id = crate::left_out_proposals::candidate_for_proposal(&conn, &submitted.proposal.id)
+            .unwrap()
+            .unwrap();
+        if dropped {
+            crate::left_out_work::drop_candidate_in_tx(&mut PendingEvents::new(), &conn, &id, "human").unwrap();
+        }
+        conn.execute(
+            "UPDATE tasks SET status = 'archived', deleted_at = ?2 WHERE id = ?1",
+            params![origin, deleted.then(now_string)],
+        )
+        .unwrap();
+        let result = crate::left_out_proposals::preserve_major(
+            &conn,
+            &mut PendingEvents::new(),
+            &execution,
+            &submitted.proposal.id,
+            &payload.marker_line(),
+        )
+        .unwrap();
+        drop(conn);
+        let followups = deferred_scope_followups(&db, &product);
+        if dropped {
+            assert!(result.is_none());
+            assert!(followups.is_empty());
+        } else {
+            assert_eq!(followups.len(), 1);
+            assert_eq!(result.as_deref(), Some(followups[0].id.as_str()));
+            assert!(!followups[0].autostart);
+        }
+    }
+}
+
+#[test]
+fn merging_major_deferral_reuses_existing_covering_work() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let (product, origin, execution) = setup_chore_with_execution(&db, "Publish comparisons");
+    let covering = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(&product)
+                .name("Deferred: 97 of 102 comparisons remain")
+                .description("Finish the remaining comparisons")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+        .category(boss_protocol::DeferredScopeCategory::Later)
+        .summary("97 of 102 comparisons remain")
+        .reason("Keep the first five changes independently reviewable")
+        .build();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &origin,
+            kind: ProposalKind::DeferredScope,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: "covered-major",
+        },
+        ProposalApplyFlags::default(),
+    )
+    .unwrap()
+    .unwrap();
+    bind_pr_keep_blocked(&db, &origin, MERGE_PR);
+    assert!(
+        db.observe_chore_pr_merged(&origin, MERGE_PR)
+            .unwrap()
+            .completed_task
+            .is_some()
+    );
+    assert!(deferred_scope_followups(&db, &product).is_empty());
+    assert!(!get_chore(&db, &covering.id).autostart);
+    let conn = db.connect().unwrap();
+    let preserved: String = conn
+        .query_row(
+            "SELECT followup_task_id FROM deferred_scope_owner_decisions WHERE origin_task_id = ?1",
+            [&origin],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved, covering.id);
 }

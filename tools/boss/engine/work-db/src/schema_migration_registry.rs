@@ -383,6 +383,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: churn_split_exemption::migrate,
         },
         Migration {
+            id: explicit_start_requester::MIGRATION_ID.into(),
+            apply: explicit_start_requester::migrate,
+        },
+        Migration {
             id: host_timing::BRACKET_END_INDEX_MIGRATION_ID.into(),
             apply: host_timing::migrate_bracket_end_idx,
         },
@@ -397,6 +401,10 @@ pub(super) fn all() -> Vec<Migration> {
         Migration {
             id: "20261229_0000_merge_intent_review_runs".into(),
             apply: crate::merge::merge_intent_review_runs::migrate,
+        },
+        Migration {
+            id: crate::ci::ci_queue_requeues::MIGRATION_ID.into(),
+            apply: crate::ci::ci_queue_requeues::migrate,
         },
         Migration {
             id: crate::merge_end_withdrawal::MIGRATION_ID.into(),
@@ -487,8 +495,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: run_report_limit::migrate,
         },
         Migration {
+            id: crate::runbook_schema::MIGRATION_ID.into(),
+            apply: crate::runbook_schema::migrate,
+        },
+        Migration {
             id: "20261223_1700_scope_decision_board_invalidation".into(),
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
+        },
+        Migration {
+            id: "20261229_0635_sol_triggers_ignore_owner_question".into(),
+            apply: driver_allocation::sol_selection::refresh_triggers,
         },
         Migration {
             id: recurring_read_indexes::PRODUCT_STATUS_INDEX_MIGRATION_ID.into(),

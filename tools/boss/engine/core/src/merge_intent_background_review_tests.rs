@@ -37,10 +37,6 @@ impl RepairReview for ScriptedReview {
         true
     }
 
-    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
-        panic!("expected assess_for_ready")
-    }
-
     async fn assess_for_ready(
         &self,
         _: &str,
@@ -66,10 +62,6 @@ async fn pass(f: &DeltaReviewScene, review: &BackgroundRepairReview) {
         Some(&dispatcher),
         SettleOptions {
             auto_review_bounce: true,
-            repair_return_to_ready: true,
-            delta_ai_review: true,
-            keep_minor_review_fix: false,
-            review_wakeup: false,
         },
     )
     .await

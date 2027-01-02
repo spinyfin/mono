@@ -1,8 +1,7 @@
 //! `bossctl metrics host` — the current host-load sample and the retained
 //! series over a time window.
 //!
-//! Queries the running engine's client API (falling back to `state.db` only
-//! when its `client_operator_api` switch is off). Storage is UTC epoch
+//! Queries the running engine's client API. Storage is UTC epoch
 //! milliseconds; text output shows local time, and `--json` keeps the epoch
 //! milliseconds so it is unambiguous to a consumer in any timezone.
 
@@ -78,17 +77,8 @@ pub(crate) async fn host_load(
     let until_ms = crate::now_epoch_ms() as i64;
     let since_ms = until_ms - window_ms;
 
-    if let Some(reply) = crate::metrics_api::host_load(socket_path, state_root.as_deref(), since_ms, until_ms).await? {
-        render_host_load(json, window, since_ms, until_ms, reply.current, reply.samples);
-        return Ok(());
-    }
-
-    let db = crate::open_state_db_read_only(state_root)?;
-    let current = db.host_load_latest().context("reading host_load_samples")?;
-    let samples = db
-        .host_load_samples_since(since_ms)
-        .context("reading host_load_samples")?;
-    render_host_load(json, window, since_ms, until_ms, current, samples);
+    let reply = crate::metrics_api::host_load(socket_path, state_root.as_deref(), since_ms, until_ms).await?;
+    render_host_load(json, window, since_ms, until_ms, reply.current, reply.samples);
     Ok(())
 }
 

@@ -21,8 +21,7 @@
 //!   (appended to the postmortem task's own description, the same
 //!   mechanism `design_detector` uses for its own detector-miss notes) —
 //!   never a silently dropped result.
-//! - with `candidate_tasks` enabled, entries go through candidate intake and
-//!   optionally background review; otherwise a hit creates real `project_task`
+//! - a hit creates real `project_task`
 //!   rows directly in the same project,
 //!   with normal (non-design-family) effort classification, rather than
 //!   proposing them for a human to promote.
@@ -36,8 +35,6 @@
 use std::path::Path;
 
 use serde::Deserialize;
-
-use boss_work_db::candidate_tasks::{CandidateIntake, CandidateIntakeOutcome};
 
 use crate::work::{CREATED_VIA_ENGINE_AUTO, CreateTaskInput, WorkDb, WorkItem};
 
@@ -62,9 +59,7 @@ struct PostmortemFollowupEntry {
 pub struct PostmortemFollowupsOutcome {
     /// Number of follow-up tasks created this call.
     pub tasks_created: usize,
-    /// Number of entries stored as new or merged candidates.
-    pub candidates_stored: usize,
-    /// Artifact or candidate-intake failure, also recorded on the postmortem.
+    /// Artifact failure, also recorded on the postmortem.
     pub error: Option<String>,
     /// `true` when a prior call already processed this postmortem and this
     /// call was skipped entirely (the idempotency guard fired).
@@ -81,7 +76,6 @@ pub async fn reconcile_postmortem_followups(
     project_id: &str,
     execution_id: &str,
     structured_output_dir: Option<&Path>,
-    flags: &crate::feature_flags::FeatureFlagsStore,
 ) -> PostmortemFollowupsOutcome {
     let mut outcome = PostmortemFollowupsOutcome::default();
 
@@ -136,51 +130,13 @@ pub async fn reconcile_postmortem_followups(
     };
 
     let mut created_labels = Vec::new();
-    let candidate_tasks = flags.is_enabled("candidate_tasks");
-    for (index, entry) in entries.iter().enumerate() {
+    for entry in &entries {
         let name = entry.name.trim();
         if name.is_empty() {
             tracing::warn!(
                 postmortem_task_id,
                 "postmortem-followups: skipping entry with empty name"
             );
-            continue;
-        }
-        if candidate_tasks {
-            let input = CandidateIntake::builder()
-                .source_key(format!("postmortem:{postmortem_task_id}:{index}"))
-                .work_item_id(postmortem_task_id)
-                .name(name)
-                .description(entry.description.trim())
-                .rationale(entry.evidence.trim())
-                .build();
-            match work_db.intake_candidate_with_review(
-                &input,
-                flags.is_enabled("background_coordinator"),
-                (!execution_id.is_empty()).then_some(execution_id),
-            ) {
-                Ok(CandidateIntakeOutcome::Created(id) | CandidateIntakeOutcome::Merged(id)) => {
-                    outcome.candidates_stored += 1;
-                    created_labels.push(id);
-                }
-                Ok(CandidateIntakeOutcome::DuplicateTask(id) | CandidateIntakeOutcome::PreviouslyRejected(id)) => {
-                    tracing::info!(
-                        postmortem_task_id,
-                        name,
-                        matched_id = id,
-                        "postmortem-followups: duplicate skipped"
-                    );
-                }
-                Err(err) => {
-                    outcome.error = Some(format!("candidate intake failed: {err}"));
-                    tracing::warn!(
-                        postmortem_task_id,
-                        name,
-                        ?err,
-                        "postmortem-followups: candidate intake failed"
-                    );
-                }
-            }
             continue;
         }
         let description = format!(
@@ -219,17 +175,6 @@ pub async fn reconcile_postmortem_followups(
 
     let summary = if entries.is_empty() {
         format!("\n{PROCESSED_MARKER} review surfaced no uncompleted work.")
-    } else if candidate_tasks {
-        format!(
-            "\n{PROCESSED_MARKER} stored {} follow-up candidate(s): {}{}",
-            outcome.candidates_stored,
-            created_labels.join(", "),
-            outcome
-                .error
-                .as_ref()
-                .map(|error| format!("; ERROR: {error}"))
-                .unwrap_or_default(),
-        )
     } else {
         format!(
             "\n{PROCESSED_MARKER} created {} follow-up task(s): {}",

@@ -68,7 +68,6 @@ impl SpawnComposer for Composer {
                         } else {
                             boss_execution_runner::worker_setup::WorkerTerminalProtocol::Legacy
                         })
-                        .run_done_proposals_seam_enabled(terminal_policy.run_done)
                         .review_signal_checks(boss_engine_runtime::merge_poller::review_signal_checks_for_owner)
                         .bazel_workspace(paths.bazel_workspace)
                         .build(),
@@ -256,6 +255,10 @@ mod tests {
         let prompt = std::str::from_utf8(&spawn.prompt_utf8).unwrap();
         for text in [prompt, spawn.agent_rules.as_deref().expect("written agent rules")] {
             assert_eq!(text.contains("## Worker completion protocol"), normal);
+            assert!(
+                text.contains("propose done --outcome"),
+                "protocol rollback must keep the mandatory done declaration"
+            );
             if normal {
                 assert!(text.contains("propose pr-created --url <PR URL>"));
                 assert!(text.contains("propose done --outcome delivered"));
@@ -263,7 +266,8 @@ mod tests {
                 assert!(!text.contains("PR creation is your terminal act"));
             }
         }
-        assert_eq!(prompt.contains("PR creation is your terminal act"), !normal);
+        assert!(prompt.contains("propose done --outcome delivered"));
+        assert!(!prompt.contains("PR creation is your terminal act"));
         assert_eq!(prompt.contains("$BOSS_PR_URL_OUTPUT"), !normal);
     }
 
@@ -552,13 +556,6 @@ mod tests {
                 bazel_workspace: true,
             },
         );
-        for flag in [
-            "worker_proposals",
-            "pr_created_proposals_seam",
-            "run_done_proposals_seam",
-        ] {
-            feature_flags.set(flag, false).unwrap();
-        }
         for setting in [None, Some(false), Some(true)] {
             // Leave the protocol switch unset initially to exercise its default.
             if let Some(enabled) = setting {

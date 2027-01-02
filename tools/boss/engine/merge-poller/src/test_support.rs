@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use crate::work::WorkDb;
 
-pub use boss_execution_contracts::test_doubles::{NoopCube, RecordingPublisher};
+pub use boss_execution_contracts::test_doubles::{NoopCube, RecordingPublisher, RecordingPublisherWithFlag};
 pub use boss_work_db::test_support::{
     TEST_REPO_REMOTE_URL, create_active_chore, create_execution_started_now, create_execution_started_secs_ago,
     create_old_execution, create_product, create_ready_chore_execution, create_spawned_execution, create_test_chore,

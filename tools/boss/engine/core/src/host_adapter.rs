@@ -536,12 +536,9 @@ impl SshHostAdapter {
         self
     }
 
-    /// Prepare a launch under this adapter's live kill switches.
+    /// Prepare a launch on this adapter.
     fn prepare_launch(&self, input: crate::hub_spawn::RemoteLaunchInput<'_>) -> Result<crate::hub_spawn::RemoteLaunch> {
-        crate::hub_spawn::prepare_remote_launch(crate::hub_spawn::RemoteLaunchInput {
-            kill_switches: Some(&self.feature_flags),
-            ..input
-        })
+        crate::hub_spawn::prepare_remote_launch(input)
     }
 
     /// Supply the `BOSS.md` source used when composing remote worker prompts.
@@ -732,9 +729,9 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 }
 
 /// Options for composing a worker prompt on the remote spawn path. Kept as one
-/// function so the merge-review policy wiring is covered by a test.
-/// Waiting kill switches ride explicit opts fields: remote spawns leave
-/// [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol in experiments.
+/// function so the merge-review policy wiring is covered by a test. Remote
+/// spawns leave [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol
+/// in experiments.
 fn remote_spawn_opts(
     flags: &boss_feature_flags::FeatureFlagsStore,
     max_embed_diff_lines: u64,
@@ -748,14 +745,11 @@ fn remote_spawn_opts(
         } else {
             crate::worker_setup::WorkerTerminalProtocol::Legacy
         })
-        .run_done_proposals_seam_enabled(terminal_policy.run_done)
         .remote_workspace(true)
         .review_signal_checks(crate::merge_poller::review_signal_checks_for_owner)
         .max_embed_diff_lines(max_embed_diff_lines)
         .maybe_bazel_workspace(bazel_workspace)
         .maybe_repo_guidance(repo_guidance)
-        .restore_in_turn_polling(!flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG))
-        .disable_native_command_waiting(!flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG))
         .build()
 }
 
@@ -1255,18 +1249,7 @@ impl HostAdapter for SshHostAdapter {
                 .build(),
         )?;
         let stage = async {
-            stage_remote_agent_rules(
-                &self.transport,
-                &settings_input,
-                driver.as_ref(),
-                !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG),
-                !self
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG),
-            )
-            .await?;
+            stage_remote_agent_rules(&self.transport, &settings_input, driver.as_ref()).await?;
             let command = stage_remote_initial_input(
                 &self.transport,
                 &run_id,
@@ -1311,7 +1294,7 @@ impl HostAdapter for SshHostAdapter {
         // wrapper still re-checks PATH so a race between probe and
         // launch surfaces as `host_missing_driver` rather than a silent
         // substitute.
-        let driver_env = render_remote_driver_env(&driver_spawn_plan.env, &self.feature_flags);
+        let driver_env = render_remote_driver_env(&driver_spawn_plan.env);
         let remote_events_socket = remote_socket.clone();
         never_reached.disarm();
         let launch = |command: String| {
@@ -1942,8 +1925,6 @@ pub(crate) async fn stage_remote_agent_rules(
     transport: &dyn crate::ssh_spawn::SshExec,
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
-    restore_in_turn_polling: bool,
-    disable_native_command_waiting: bool,
 ) -> Result<()> {
     let path = driver.agent_rules_destination(&input.workspace_path, &input.run_id);
     let parent = path.parent().context("remote agent rules have no parent directory")?;
@@ -1951,21 +1932,16 @@ pub(crate) async fn stage_remote_agent_rules(
     // no CHECKLEFT_BIN there, so a remote worker keeps the repo-neutral
     // checkleft instruction.
     let descriptor = driver.descriptor();
-    let launch_options = crate::driver::LaunchOptions {
-        restore_in_turn_polling,
-        disable_native_command_waiting,
-        ..crate::driver::LaunchOptions::default()
-    };
     let rules = crate::worker_setup::with_compact_instructions_for_driver(
         crate::worker_setup::render_claude_md_with_invocation(
             input,
-            &driver.agent_rules_preamble_with_options(false, &launch_options),
+            &driver.agent_rules_preamble_with_options(false, &crate::driver::LaunchOptions::default()),
             descriptor.config_dir,
             crate::worker_setup::worker_boss_invocation(descriptor.name, &input.worker_kind),
         ),
         descriptor.name,
     );
-    let rules = boss_execution_runner::turn_end_wording::apply(&rules, &launch_options);
+    let rules = boss_execution_runner::turn_end_wording::apply(&rules);
     ship_file(
         transport,
         &input.run_id,
@@ -2013,17 +1989,14 @@ pub(crate) async fn stage_remote_initial_input(
     Ok(command)
 }
 
-fn render_remote_driver_env(
-    plan_env: &[crate::driver::EnvDirective],
-    feature_flags: &boss_feature_flags::FeatureFlagsStore,
-) -> String {
+fn render_remote_driver_env(plan_env: &[crate::driver::EnvDirective]) -> String {
     plan_env
         .iter()
         .cloned()
-        .chain(
-            boss_feature_flags::flags::checkleft_no_progress_ui::worker_env(feature_flags)
-                .map(|(name, value)| crate::driver::EnvDirective::Set(name, value)),
-        )
+        .chain(std::iter::once(crate::driver::EnvDirective::Set(
+            crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
+            crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
+        )))
         .map(|directive| crate::runner::pane_spawn::render_env_directive(&directive))
         .collect()
 }
@@ -2031,7 +2004,6 @@ fn render_remote_driver_env(
 #[cfg(test)]
 mod tests {
     mod pause;
-    mod waiting_spawn_opts;
     use super::*;
     use crate::driver::AgentDriver;
     use crate::ssh_spawn::SshExec;
@@ -2043,12 +2015,9 @@ mod tests {
         use crate::worker_setup::WorkerTerminalProtocol;
         let dir = tempfile::tempdir().unwrap();
         let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
-        flags.set("worker_proposals", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
         for normal in [true, false, true] {
             flags.set("worker_terminal_protocol", normal).unwrap();
             let opts = remote_spawn_opts(&flags, 0, None, None);
-            assert_eq!(opts.run_done_proposals_seam_enabled, normal);
             assert_eq!(
                 opts.worker_terminal_protocol,
                 if normal {
@@ -2056,6 +2025,20 @@ mod tests {
                 } else {
                     WorkerTerminalProtocol::Legacy
                 }
+            );
+            let setup = crate::worker_setup::WorkerSetupInput::builder()
+                .run_id("run-terminal-policy")
+                .lease_id("lease-terminal-policy")
+                .workspace_path(PathBuf::from("/tmp/workspace"))
+                .events_socket_path(PathBuf::from("/tmp/events.sock"))
+                .boss_event_path(PathBuf::from("/tmp/boss-event"))
+                .execution_kind("chore_implementation")
+                .worker_terminal_protocol(opts.worker_terminal_protocol)
+                .build();
+            let rules = crate::worker_setup::render_claude_md(&setup, "", ".claude");
+            assert!(
+                rules.contains("propose done --outcome blocked"),
+                "worker rules must keep the mandatory done declaration when worker_terminal_protocol is {normal}: {rules}"
             );
         }
     }
@@ -2679,7 +2662,6 @@ mod tests {
             )
             .unwrap();
 
-        assert!(!launch.launch_options.disable_native_command_waiting);
         let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
         assert_eq!(
             settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
@@ -2871,29 +2853,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_driver_env_sets_checkleft_show_progress_when_flag_enabled_and_omits_when_disabled() {
-        use boss_feature_flags::flags::checkleft_no_progress_ui::{
-            CHECKLEFT_NO_PROGRESS_UI_FLAG, CHECKLEFT_SHOW_PROGRESS_ENV,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let flags = boss_feature_flags::FeatureFlagsStore::new(dir.path().join("flags.toml"));
+    fn remote_driver_env_keeps_plan_env_and_hides_checkleft_progress() {
         let plan_env = vec![crate::driver::EnvDirective::Set("FOO".into(), "bar".into())];
 
-        let rendered_on = render_remote_driver_env(&plan_env, &flags);
-        assert!(rendered_on.contains("export FOO='bar'; "), "got: {rendered_on}");
-        assert!(
-            rendered_on.contains(&format!("export {CHECKLEFT_SHOW_PROGRESS_ENV}='false'; ")),
-            "expected CHECKLEFT_SHOW_PROGRESS=false when flag is on, got: {rendered_on}",
-        );
-
-        flags.set(CHECKLEFT_NO_PROGRESS_UI_FLAG, false).unwrap();
-        let rendered_off = render_remote_driver_env(&plan_env, &flags);
-        assert!(rendered_off.contains("export FOO='bar'; "), "got: {rendered_off}");
-        assert!(
-            !rendered_off.contains(CHECKLEFT_SHOW_PROGRESS_ENV),
-            "expected CHECKLEFT_SHOW_PROGRESS to be absent when flag is off, got: {rendered_off}",
-        );
+        let rendered = render_remote_driver_env(&plan_env);
+        assert_eq!(rendered, "export FOO='bar'; export CHECKLEFT_SHOW_PROGRESS='false'; ");
     }
 }
 

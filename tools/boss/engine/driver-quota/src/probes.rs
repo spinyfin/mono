@@ -40,10 +40,6 @@ pub mod claude {
     pub struct ClaudeProbePolicy {
         /// Read usage-credit state alongside the plan windows.
         pub credits: ClaudeProbeSwitch,
-        /// Run `/usage` phase-aware and without the user's hooks and MCP
-        /// servers. Off restores the plain run that waits for the CLI to exit
-        /// and close its output.
-        pub phased: ClaudeProbeSwitch,
     }
 
     /// Source of the credit observation; tests substitute a fixture so no
@@ -77,7 +73,6 @@ pub mod claude {
                 program: PathBuf::from("claude"),
                 policy: ClaudeProbePolicy {
                     credits: Arc::new(|| false),
-                    phased: Arc::new(|| true),
                 },
                 cwd: PathBuf::from("/"),
                 limits: usage_run::Limits::default(),
@@ -166,19 +161,13 @@ pub mod claude {
 
         /// A phased run enforces the answer deadline itself, so that a timeout
         /// can say which phase stalled; the cache's timer then only backstops
-        /// its cleanup. The time allowed for an answer is the same either way.
+        /// its cleanup.
         fn timeout(&self) -> Option<Duration> {
-            (self.policy.phased)().then(|| self.limits.answer_deadline + CLEANUP_BACKSTOP)
+            Some(self.limits.answer_deadline + CLEANUP_BACKSTOP)
         }
 
         async fn probe(&self) -> DriverQuotaOutcome {
-            let plan = async {
-                if (self.policy.phased)() {
-                    self.probe_plan_phased().await
-                } else {
-                    self.probe_plan().await
-                }
-            };
+            let plan = self.probe_plan();
             credits::with_plan(
                 plan,
                 (self.credit_reader)(),
@@ -190,20 +179,8 @@ pub mod claude {
     }
 
     impl ClaudeQuotaProbe {
-        /// The plain run: wait for the CLI to exit and close its output.
-        async fn probe_plan(&self) -> DriverQuotaOutcome {
-            // Remaining environment is inherited so the CLI can resolve
-            // OAuth credentials from the macOS keychain / `~/.claude`.
-            // `ANTHROPIC_API_KEY` is the exception — see
-            // [`CLAUDE_UNSET_ENV_VARS`].
-            match self.usage_command().output().await {
-                Ok(output) => classify_exit(output.status, &output.stdout, &output.stderr),
-                Err(err) => self.could_not_run(&err),
-            }
-        }
-
         /// The phased run: see [`usage_run`].
-        async fn probe_plan_phased(&self) -> DriverQuotaOutcome {
+        async fn probe_plan(&self) -> DriverQuotaOutcome {
             let mut command = self.usage_command();
             command.args(CLAUDE_USAGE_ISOLATION_ARGS);
             match usage_run::run(command, self.limits).await {

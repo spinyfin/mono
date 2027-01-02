@@ -13,6 +13,8 @@ _PROD_DEPS = [
     "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/merge-poller-fixture-recipes",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/execution-fixture-recipes",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/work-db-test-support",
@@ -85,7 +87,7 @@ py_test(
     name = "fixture_control_boundary_test",
     size = "small",
     srcs = ["tests/fixture_control_boundary_test.py"],
-    args = FIXTURE_BOUNDARY_PACKAGES,
-    data = FIXTURE_BOUNDARY_DATA,
+    args = ["$(location //tools/boss/engine/core:fixture_production_sources)"] + FIXTURE_BOUNDARY_PACKAGES,
+    data = ["//tools/boss/engine/core:fixture_production_sources"] + FIXTURE_BOUNDARY_DATA,
     main = "tests/fixture_control_boundary_test.py",
 )

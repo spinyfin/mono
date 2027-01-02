@@ -49,11 +49,12 @@ struct RepairReview {
 }
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for RepairReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         approved: &str,
         repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.heads.lock().unwrap().push((approved.into(), repaired.into()));
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
@@ -924,21 +925,4 @@ async fn a_conflict_the_engine_may_not_resolve_comes_back_with_the_reason() {
             assert!(blocking.status_line.contains(said), "{case}: {blocking:?}");
         }
     }
-}
-
-/// With `merge_conflict_engine_owned` off a rejection records no owed fix, and
-/// the card goes back to naming the rejection.
-#[tokio::test]
-async fn the_kill_switch_restores_the_old_rejection() {
-    let f = RequestedMerge::new();
-    f.db.set_merge_conflict_engine_owned(false).unwrap();
-    f.queue_removes("merge_conflict").await;
-    assert!(f.db.owed_merge_conflict_fix(f.id()).unwrap().is_none());
-    assert_eq!(
-        f.blocking().expect("rejected").kind,
-        boss_protocol::MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
-    );
-    f.let_pass(900);
-    f.pass(MERGEABLE, REJECTED).await;
-    assert_eq!(f.resolving_revision(), None);
 }

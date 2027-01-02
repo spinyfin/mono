@@ -43,10 +43,6 @@ enum BossPRDiffCapture {
             let object = try JSONSerialization.jsonObject(with: data)
             let diff = try PRDiffSnapshot.decode(object)
             let model = ChatViewModel(paths: BossEnginePaths.production())
-            model.featureFlags = [FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
-                                              defaultEnabled: true,
-                                              enabled: !CommandLine.arguments.contains("--capture-diff-legacy"),
-                                              capabilityPresent: nil)]
             BossDefaults.store.set(CommandLine.arguments.contains("--capture-diff-side-by-side") ? "sideBySide" : "unified",
                                    forKey: PRDiffLayout.preferenceKey)
             model.engine.onEvent = nil

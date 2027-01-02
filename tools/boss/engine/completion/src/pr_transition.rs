@@ -828,7 +828,6 @@ impl WorkerCompletionHandler {
             && execution.kind == ExecutionKind::RevisionImplementation
             && !super::run_done_declaration::review_skipped_before_hold(
                 &self.work_db,
-                &self.feature_flags,
                 &execution.work_item_id,
                 self.max_review_cycles,
             )
@@ -929,7 +928,6 @@ impl WorkerCompletionHandler {
                     let post_head_hint = pure_rebase_gate.post_head.as_deref().or(pr_head_after.as_deref());
                     let skip_baseline = if super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
-                        &self.feature_flags,
                         &cycle_root_id,
                         post_head_hint,
                     ) {
@@ -976,26 +974,20 @@ impl WorkerCompletionHandler {
                     let skip_head_sha = noop_skip.head_sha.as_deref().or(pr_head_after.as_deref());
                     let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
-                        &self.feature_flags,
                         &cycle_root_id,
                         skip_head_sha,
                     );
 
                     if let Some(skip_reason) = noop_skip.reason {
-                        let settle = self.feature_flags.is_enabled("review_skip_settlement");
-                        let baseline = if settle {
-                            super::review_skip::clean_skip_baseline(
-                                self.branch_verifier.as_ref(),
-                                &producing.repo_remote_url,
-                                &pr_url,
-                                skip_reason,
-                                skip_baseline.as_deref(),
-                                skip_head_sha,
-                            )
-                            .await
-                        } else {
-                            None
-                        };
+                        let baseline = super::review_skip::clean_skip_baseline(
+                            self.branch_verifier.as_ref(),
+                            &producing.repo_remote_url,
+                            &pr_url,
+                            skip_reason,
+                            skip_baseline.as_deref(),
+                            skip_head_sha,
+                        )
+                        .await;
                         if let Err(outcome) = on_heap(|| {
                             self.enforce_completion_authority(
                                 &execution,
@@ -1019,7 +1011,6 @@ impl WorkerCompletionHandler {
                         );
                         if let Err(err) = super::review_skip::record_skip(
                             &self.work_db,
-                            settle,
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
@@ -1055,7 +1046,6 @@ impl WorkerCompletionHandler {
                         );
                         if let Err(err) = super::review_skip::record_skip(
                             &self.work_db,
-                            self.feature_flags.is_enabled("review_skip_settlement"),
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
@@ -1085,7 +1075,6 @@ impl WorkerCompletionHandler {
                             );
                             if let Err(err) = super::review_skip::record_skip(
                                 &self.work_db,
-                                self.feature_flags.is_enabled("review_skip_settlement"),
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
@@ -1584,10 +1573,6 @@ impl WorkerCompletionHandler {
                     &pr_url,
                     skip_head,
                     Some(*skip_reason),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
-                    self.feature_flags
-                        .is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
                 )
             {
                 tracing::warn!(
@@ -1735,7 +1720,6 @@ impl WorkerCompletionHandler {
                         project_id,
                         execution_id,
                         Some(&self.structured_output_dir),
-                        &self.feature_flags,
                     )
                     .await;
                 }
@@ -1765,18 +1749,6 @@ impl WorkerCompletionHandler {
                     .await;
                 if let Some((ref group, ref created)) = questions_result {
                     self.publish_attentions_created(group, created).await;
-                } else if self.feature_flags.is_enabled("attentions_questions_backstop") {
-                    // Primary found no manifest; fall back to the extraction
-                    // backstop which reads the doc's "Risks / open questions"
-                    // section (flagged `confidence_source = extracted`).
-                    if let Some((group, created)) = self
-                        .collaborators
-                        .attentions_detection
-                        .extract_doc_questions_backstop(&self.work_db, &task.id, project_id, &pr_url, merged)
-                        .await
-                    {
-                        self.publish_attentions_created(&group, &created).await;
-                    }
                 }
             }
         }
@@ -1807,8 +1779,7 @@ impl WorkerCompletionHandler {
         // find nothing (or, if reusing the same artifact path, fail to
         // parse it as `FollowupEntry` and log spurious noise).
         if !is_design_postmortem {
-            let followup_proposals_first = self.feature_flags.is_enabled("worker_proposals")
-                && self.feature_flags.is_enabled("followup_proposals_seam");
+            let followup_proposals_first = self.feature_flags.is_enabled("followup_proposals_seam");
             // Same generalisation as the postmortem branch above: collect a
             // remote worker's Followups artifact before reading it. Best
             // effort — followups are optional by design (module doc on
@@ -2226,16 +2197,16 @@ impl WorkerCompletionHandler {
                         proposal_id = %latest.id,
                         state = %latest.state,
                         reason = latest.decision_reason.as_deref().unwrap_or("no reason recorded"),
-                        "pr_created_proposals_seam: newest pr_created proposal was rejected at submission \
-                         and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest was rejected at submission and no Applied \
+                         row remains; no usable PR report",
                     );
                 } else {
                     tracing::warn!(
                         execution_id,
                         proposal_id = %latest.id,
                         state = %latest.state,
-                        "pr_created_proposals_seam: newest pr_created proposal is unexpectedly not \
-                         Applied/Rejected and no Applied row remains; no usable PR report",
+                        "pr_created proposal: newest is unexpectedly not Applied/Rejected and \
+                         no Applied row remains; no usable PR report",
                     );
                 }
             }
@@ -2249,8 +2220,8 @@ impl WorkerCompletionHandler {
                     execution_id,
                     proposal_id = %applied.id,
                     ?err,
-                    "pr_created_proposals_seam: Applied pr_created proposal payload_json did not \
-                     deserialize; no usable PR report",
+                    "pr_created proposal: Applied payload_json did not deserialize; no usable \
+                     PR report",
                 );
                 Ok((None, true))
             }
@@ -2740,7 +2711,6 @@ mod observation_seam_tests {
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         flags.set("worker_terminal_protocol", false).unwrap();
-        flags.set("run_done_proposals_seam", false).unwrap();
 
         let handler = super::super::tests::integration_handler(db.clone(), PR).with_feature_flags(flags);
 

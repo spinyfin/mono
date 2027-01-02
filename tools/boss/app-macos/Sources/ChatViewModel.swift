@@ -699,7 +699,6 @@ final class ChatViewModel: ObservableObject {
 
     /// Active operational conditions aggregated by the engine (`bossctl conditions`).
     @Published var engineConditions: [EngineCondition] = []
-    @Published var engineConditionsEnabled = false
 
     /// Top-level mirror of the same `get_engine_health` reply. Surfaced
     /// in the Settings pane next to the (future) API-key field so
@@ -750,6 +749,15 @@ final class ChatViewModel: ObservableObject {
     var confirmedReviewDrivers: ReviewDrivers = .engineDefault
     /// Envelope id of an in-flight `set_review_drivers`. `nil` when idle.
     var pendingReviewDriversRequestId: String?
+
+    /// Why the engine refused the last checklist tick on a task, shown beside
+    /// that task's checklist.
+    @Published var checklistNoticeByTaskID: [String: String] = [:]
+    /// Checklist ticks sent, by envelope id, so a refusal finds its task.
+    var checklistRequestTaskIDs: [String: String] = [:]
+    /// Open description viewer consumers, by view instance token, so a task
+    /// from another product stays subscribed and refreshes on invalidation.
+    var openDescriptionConsumersByToken: [UUID: (taskID: String, productID: String)] = [:]
 
     /// Per-driver provider quota usage, sourced from
     /// `driver_quota_usage_result`. Starts empty (`neverChecked`), which the
@@ -803,6 +811,17 @@ final class ChatViewModel: ObservableObject {
     /// Per-work-item lifetime cost, keyed by work item id, for the cost section
     /// of the work-item detail views.
     @Published var workItemCosts: [String: WorkItemCostSessionState] = [:]
+    /// Token Usage Routing tab: latest `list_route_decisions` reply.
+    @Published var routeDecisions = RouteDecisionSessionState()
+    /// Per-execution routing decisions, keyed by execution id, for the work
+    /// item route section.
+    @Published var executionRoutes: [String: RouteDecisionSessionState] = [:]
+    /// Filters and range of the last Routing tab request.
+    var routeDecisionsSelection: String?
+    /// Route sections on screen, by work item.
+    var routeConsumerTokensByTaskID: [String: Set<UUID>] = [:]
+    /// Executions updated while their decision request was in flight.
+    var executionRoutesStale: Set<String> = []
     @Published var workItemHistories: [String: WorkItemHistoryState] = [:]
     var workItemHistoryRefreshTask: Task<Void, Never>?
     var workItemHistoryRefreshTaskID: String?
@@ -842,16 +861,12 @@ final class ChatViewModel: ObservableObject {
                 coordinatorChat.reconcilesBottomVisibility = enabled
             }
             // Read on every board lookup and every card refresh; scan the
-            // array once per change, not once per read. Both default on until
+            // array once per change, not once per read. Defaults on until
             // the engine's snapshot arrives.
-            let paged = featureFlags.first { $0.name == "paged_done_history" }?.enabled ?? true
-            if pagedDoneHistoryEnabled != paged { pagedDoneHistoryEnabled = paged }
             let keyed = featureFlags.first { $0.name == "keyed_card_refresh" }?.enabled ?? true
             if keyedCardRefreshEnabled != keyed { keyedCardRefreshEnabled = keyed }
         }
     }
-    /// `paged_done_history`, as of the last `featureFlags` change.
-    private(set) var pagedDoneHistoryEnabled = true
     /// `keyed_card_refresh`, as of the last `featureFlags` change. Off makes
     /// every engine update refresh every mounted card.
     private(set) var keyedCardRefreshEnabled = true

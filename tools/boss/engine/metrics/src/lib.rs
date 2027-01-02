@@ -50,7 +50,7 @@ pub mod population_timing;
 /// metric name or let two distinct products collide on one counter.
 ///
 /// Shared by every per-product dynamic-counter call site (the merge poller,
-/// speculative conflict prediction, stacked-PR structuring, answer-agent
+/// stacked-PR structuring, answer-agent
 /// observability) so they sanitize identically.
 pub fn sanitize_metric_name_component(raw: &str) -> String {
     let sanitized: String = raw

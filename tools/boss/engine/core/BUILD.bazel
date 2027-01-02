@@ -2,6 +2,7 @@ load("@mono_crates_rs//boss-engine:data.bzl", "all_crate_deps")
 load("@mono_crates_rs//boss-engine-runtime:data.bzl", runtime_crate_deps = "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/boss/engine/service-fixture-adapters:production_sources.bzl", "production_sources")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(
     ":bundled_binaries.bzl",
@@ -1877,5 +1878,22 @@ filegroup(
         "BUILD.bazel",
         "bootstrap.rs",
     ],
+    visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
+)
+
+# Reuse the source graph collector without widening shipped-library visibility.
+attention_sources(
+    name = "fixture_source_bundle",
+    testonly = True,
+    deps = [
+        ":engine_lib",
+        "//tools/boss/bossctl-offline",
+    ],
+)
+
+production_sources(
+    name = "fixture_production_sources",
+    testonly = True,
+    srcs = [":fixture_source_bundle"],
     visibility = ["//tools/boss/engine/service-fixture-adapters:__pkg__"],
 )

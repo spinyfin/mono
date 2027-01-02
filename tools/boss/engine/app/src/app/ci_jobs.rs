@@ -13,7 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::classifier_window::classifier_log;
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
-use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
+use boss_ci_log_reader::transient::{
+    ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
+    is_ci_env_remote_executor_connect_failure_evidence,
+};
 use boss_ci_log_reader::{
     BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
 };
@@ -134,18 +137,6 @@ struct DiscoveredPrCi {
 }
 
 async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_url: &str) -> Result<DiscoveredPrCi> {
-    let include_in_flight_failures = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
-    discover_pr_failures_with_options(server_state, work_db, pr_url, include_in_flight_failures).await
-}
-
-async fn discover_pr_failures_with_options(
-    server_state: &ServerState,
-    work_db: &WorkDb,
-    pr_url: &str,
-    include_in_flight_failures: bool,
-) -> Result<DiscoveredPrCi> {
     let probe = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, server_state.merge_probe.probe(pr_url))
         .await
         .map_err(|_| anyhow!("timed out probing PR `{pr_url}`"))?
@@ -158,8 +149,7 @@ async fn discover_pr_failures_with_options(
     let mut failures = match &probe.state {
         boss_engine_merge_poller::PrLifecycleState::Open(open) => match &open.ci {
             boss_engine_merge_poller::OpenPrCiStatus::Failing { failures } => failures.clone(),
-            _ if include_in_flight_failures => live_failed_required_checks_from_probe(&probe),
-            _ => Vec::new(),
+            _ => live_failed_required_checks_from_probe(&probe),
         },
         _ => Vec::new(),
     };
@@ -167,7 +157,7 @@ async fn discover_pr_failures_with_options(
         currently_failing = true;
     }
     if failures.is_empty() {
-        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref(), include_in_flight_failures);
+        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref());
     }
     Ok(DiscoveredPrCi::builder()
         .pr_url(pr_url)
@@ -207,12 +197,7 @@ fn live_failed_required_checks_from_probe(
     out
 }
 
-fn fallback_stored_failures(
-    work_db: &WorkDb,
-    pr_url: &str,
-    head_sha: Option<&str>,
-    include_classifications: bool,
-) -> Vec<RequiredCheckFailure> {
+fn fallback_stored_failures(work_db: &WorkDb, pr_url: &str, head_sha: Option<&str>) -> Vec<RequiredCheckFailure> {
     let Some(pr_number) = pr_url::pr_number_from_url(pr_url) else {
         return Vec::new();
     };
@@ -265,9 +250,7 @@ fn fallback_stored_failures(
                 }
             }
         }
-        if include_classifications
-            && let Ok(stored) = work_db.stored_classification_failures_for_head(&item.owner.id, head_sha)
-        {
+        if let Ok(stored) = work_db.stored_classification_failures_for_head(&item.owner.id, head_sha) {
             for (check_name, job_id, url) in stored {
                 if out.iter().any(|existing| existing.name == check_name) {
                     continue;
@@ -719,15 +702,14 @@ fn classifier_input(server_state: &ServerState, raw_log: &str) -> String {
 }
 
 fn classify_resolved_job(
+    server_state: &ServerState,
     work_db: &WorkDb,
     pr_url: &str,
     head_sha: Option<&str>,
-    job_id: &str,
-    job_record: Option<&BuildkiteJob>,
+    resolved: &ResolvedCiJob,
     cleaned_tail: Option<&str>,
-    build: Option<&BuildkiteBuild>,
 ) -> CiJobFailureClassification {
-    if let Some(evidence) = build.and_then(incomplete_build::evidence) {
+    if let Some(evidence) = resolved.incomplete_build.as_ref().and_then(incomplete_build::evidence) {
         return CiJobFailureClassification::builder()
             .verdict("infra")
             .source("live")
@@ -736,8 +718,19 @@ fn classify_resolved_job(
             .evidence(evidence)
             .build();
     }
-    if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, job_id)
+    let options = ClassifyOptions {
+        ci_env_remote_executor_connect_failure: server_state
+            .feature_flags
+            .is_enabled(&boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE),
+    };
+    if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, &resolved.job_id)
         && stored.verdict == "infra"
+        && (options.ci_env_remote_executor_connect_failure
+            || !(stored.matched_signature.as_deref() == Some("remote_execution_unavailable")
+                && stored
+                    .log_excerpt
+                    .as_deref()
+                    .is_some_and(is_ci_env_remote_executor_connect_failure_evidence)))
     {
         return CiJobFailureClassification::builder()
             .verdict("infra")
@@ -748,6 +741,7 @@ fn classify_resolved_job(
             .build();
     }
 
+    let job_record = resolved.job_record.as_ref();
     let evidence = JobEvidence {
         state: job_record
             .map(|j| j.outcome.state.clone())
@@ -756,7 +750,7 @@ fn classify_resolved_job(
         signal_reason: job_record.and_then(|j| j.outcome.signal_reason.clone()),
         log_tail: cleaned_tail.map(str::to_owned),
     };
-    match classify_job(&evidence) {
+    match classify_job_with_options(&evidence, options) {
         Verdict::Transient {
             signal,
             summary,
@@ -887,13 +881,12 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: rpc::ReadCiJobLog
 
     let cleaned_tail = classifier_input(&server_state, &raw_log);
     let classification = classify_resolved_job(
+        &server_state,
         &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         (!cleaned_tail.is_empty()).then_some(cleaned_tail.as_str()),
-        resolved.incomplete_build.as_ref(),
     );
 
     let classification =
@@ -989,13 +982,12 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
     let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&server_state, raw));
     let classification = classify_resolved_job(
+        &server_state,
         &work_db,
         &pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-        resolved.incomplete_build.as_ref(),
     );
 
     let provider_output = match resolved.retry().await {
@@ -1260,13 +1252,8 @@ async fn collect_still_failed_bg_targets(
 /// Resolve every currently failing CI check target on the current PR head when
 /// the background coordinator omits `--job`, skipping sibling checks whose
 /// Buildkite retry tip is already in-flight or passed.
-async fn resolve_bg_retry_targets(
-    server: &ServerState,
-    ci: &DiscoveredPrCi,
-    job: &str,
-    rerun_flag: bool,
-) -> Result<Vec<ResolvedCiJob>> {
-    if !rerun_flag || !job.trim().is_empty() {
+async fn resolve_bg_retry_targets(server: &ServerState, ci: &DiscoveredPrCi, job: &str) -> Result<Vec<ResolvedCiJob>> {
+    if !job.trim().is_empty() {
         return Ok(vec![resolve_retry_target(server, ci, job).await?]);
     }
     if !ci.currently_failing {
@@ -1600,7 +1587,7 @@ pub(super) async fn execute_owner_approved_ci_rerun(
         None => {}
     }
 
-    let ci = discover_pr_failures_with_options(server_state, work_db, &spec.pr_url, true)
+    let ci = discover_pr_failures(server_state, work_db, &spec.pr_url)
         .await
         .map_err(OwnerCiRerunError::Provider)?;
     let expected_head = spec.head_sha.trim();
@@ -1703,13 +1690,12 @@ pub(super) async fn execute_owner_approved_ci_rerun(
     let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(server_state, raw));
     let classification = classify_resolved_job(
+        server_state,
         work_db,
         &spec.pr_url,
         ci.head_sha.as_deref(),
-        &resolved.job_id,
-        resolved.job_record.as_ref(),
+        &resolved,
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-        resolved.incomplete_build.as_ref(),
     );
     let evidence = classification
         .evidence
@@ -1847,10 +1833,10 @@ struct VerifiedCiRetryTarget {
 /// `gatekeeper::handle` during an active evaluating gatekeeper event).
 ///
 /// Enforces:
-/// 1. Kill-switch feature flags (`bg_coordinator_ci_verbs`, `bg_coordinator_infra_ci_rerun`).
+/// 1. Kill-switch feature flag `bg_coordinator_ci_verbs`.
 /// 2. Active event PR scope (the PR must belong to the active event's work item or revision chain).
 /// 3. Per-head-SHA retry limit (at most 1 automatic background retry per check per head commit,
-///    falling back to 1 per hour when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun` is off).
+///    falling back to 1 per hour when `head_sha` is unknown).
 /// 4. Infrastructure-only gate (reuses stored `ci_failure_classifications` and live `classify_job`;
 ///    refuses deterministic or indeterminate failures with `GatekeeperRefusal::NonInfraFailure`).
 /// 5. Durable audit entry in `gatekeeper_actions` (`action_kind = 'retry_ci_job'`) plus card-visible
@@ -1890,11 +1876,6 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
 
-    let rerun_flag = ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
-
     let pr_url = match resolve_pr_url(&ctx.work_db, &pr) {
         Ok(url) => url,
         Err(err) => {
@@ -1909,7 +1890,7 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
     };
-    let targets = match resolve_bg_retry_targets(&ctx.server_state, &ci, &job, rerun_flag).await {
+    let targets = match resolve_bg_retry_targets(&ctx.server_state, &ci, &job).await {
         Ok(list) => list,
         Err(err) => {
             reject(GatekeeperRefusal::InvalidResolution, format!("{err:#}"));
@@ -1952,17 +1933,11 @@ pub(super) async fn handle_bg_retry_ci_job(
     // Pre-flight EVERY target (scope, per-head bound, in-flight check, and
     // infrastructure classification or explicit structured owner approval)
     // BEFORE mutating Buildkite on any target.
-    let owner_approval_enabled = ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG);
-    let effective_head_for_limit = rerun_flag.then_some(ci.head_sha.as_deref()).flatten();
+    let effective_head_for_limit = ci.head_sha.as_deref();
     let mut verified: Vec<VerifiedCiRetryTarget> = Vec::with_capacity(targets.len());
     for resolved in targets {
         let build_scope = resolved.build_scope();
-        let owner_approval = if owner_approval_enabled
-            && let Some(head) = ci.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
+        let owner_approval = if let Some(head) = ci.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match ctx.work_db.find_unused_owner_ci_rerun_approval(
                 &binding,
                 &pr_url,
@@ -2009,13 +1984,12 @@ pub(super) async fn handle_bg_retry_ci_job(
         let raw_log = resolved.read_log().await.ok();
         let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
         let classification = classify_resolved_job(
+            &ctx.server_state,
             &ctx.work_db,
             &pr_url,
             ci.head_sha.as_deref(),
-            &resolved.job_id,
-            resolved.job_record.as_ref(),
+            &resolved,
             cleaned_tail.as_deref().filter(|s| !s.is_empty()),
-            resolved.incomplete_build.as_ref(),
         );
         if classification.verdict != "infra" && owner_approval.is_none() {
             let label = classification
@@ -2244,7 +2218,7 @@ pub(super) async fn handle_bg_retry_ci_job(
                     &classification,
                     retry_job_id.as_deref(),
                 ));
-            } else if rerun_flag {
+            } else {
                 touched_owners.extend(record_bg_retry_classification(
                     &ctx.work_db,
                     &binding,
@@ -2363,13 +2337,6 @@ pub(super) async fn verify_all_failed_checks_retried_if_applicable(
     binding: &GatekeeperBinding,
     resolution: &GatekeeperResolution,
 ) -> Result<()> {
-    if !ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG)
-    {
-        return Ok(());
-    }
     if !ctx.work_db.is_ci_retry_withdrawal_candidate(binding, resolution)? {
         return Ok(());
     }

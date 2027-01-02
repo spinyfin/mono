@@ -3,15 +3,18 @@ use boss_work_db::WorkDbTestCreators;
 mod append_fixes;
 #[path = "merge_intent_tests/base_freshness.rs"]
 mod base_freshness;
+#[path = "merge_intent_tests/queue_requeue.rs"]
+mod queue_requeue;
 
 struct EquivalentReview;
 #[async_trait::async_trait]
 impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
             "Same behavior".into(),
@@ -48,6 +51,14 @@ const APPROVED: &str = "aaaaaaa1111111111111111111111111111111aa";
 const FIXED: &str = "bbbbbbb2222222222222222222222222222222bb";
 const RESOLVED: &str = "ccccccc3333333333333333333333333333333cc";
 
+#[derive(Default)]
+struct FakeGitHubDuring {
+    /// Runs while GitHub is being called, before it answers.
+    callback: Option<Box<dyn FnOnce() + Send>>,
+    /// Report that the PR's base is being updated before any submit.
+    hold_before_submit: bool,
+}
+
 /// Stands in for GitHub: accepts or refuses a merge request and records
 /// what it was asked, so a test can say exactly which merges were made.
 #[derive(Default)]
@@ -58,8 +69,7 @@ struct FakeGitHub {
     refuse_with: Mutex<Option<String>>,
     /// How many requests fail to get an answer before GitHub answers.
     unanswered: Mutex<u32>,
-    /// Runs while GitHub is being called, before it answers.
-    during_merge: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    during: Mutex<FakeGitHubDuring>,
 }
 
 impl FakeGitHub {
@@ -79,7 +89,7 @@ impl DirectMergeExecutor for FakeGitHub {
             .expect("a re-request must be pinned to the head that was checked")
             .to_owned();
         self.merges.lock().unwrap().push(head.clone());
-        if let Some(during) = self.during_merge.lock().unwrap().take() {
+        if let Some(during) = self.during.lock().unwrap().callback.take() {
             during();
         }
         {
@@ -100,6 +110,10 @@ impl DirectMergeExecutor for FakeGitHub {
     async fn disarm(&self, _: &str) -> anyhow::Result<()> {
         *self.disarms.lock().unwrap() += 1;
         Ok(())
+    }
+
+    async fn hold_before_submit(&self, _: &crate::work::PendingMergeCheck, _: &str) -> bool {
+        self.during.lock().unwrap().hold_before_submit
     }
 }
 
@@ -133,7 +147,6 @@ fn direct(remediation: MergeIntentRemediation) -> Facts {
         head_reapproved: false,
         can_remerge: true,
         held_submission: false,
-        keep_minor_review_fix: false,
     }
 }
 
@@ -145,7 +158,6 @@ fn trunk(remediation: MergeIntentRemediation) -> Facts {
         head_reapproved: false,
         can_remerge: false,
         held_submission: false,
-        keep_minor_review_fix: false,
     }
 }
 
@@ -233,7 +245,6 @@ fn awaiting_delta_review_uses_repair_basis_for_a_later_accounted_head() {
         head_reapproved: false,
         can_remerge: true,
         held_submission: false,
-        keep_minor_review_fix: false,
     };
     assert_eq!(
         remerged(decide(&standing, Some(RESOLVED), facts)),
@@ -582,7 +593,14 @@ impl Fixture {
             )
             .unwrap();
         self.db
-            .record_skip_review_verdict(&producer.id, &self.candidate.work_item_id, Some(head), gate_outcome)
+            .record_settled_review_skip(
+                &producer.id,
+                &self.candidate.work_item_id,
+                Some(head),
+                gate_outcome,
+                None,
+                None,
+            )
             .unwrap();
     }
 
@@ -794,15 +812,9 @@ fn park_trunk_intent_for_conflict(f: &Fixture) {
 /// rejected head the engine owes a fix; a moved head ends the request.
 #[tokio::test]
 async fn a_queue_parked_request_with_nothing_resolving_it_is_owed_a_fix() {
-    for (engine_owned, head, ended) in [
-        (true, APPROVED, None),
-        (true, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
-        (false, APPROVED, Some(MERGE_INTENT_LAPSED)),
-        (false, FIXED, Some(MERGE_INTENT_NEEDS_REVIEW)),
-    ] {
+    for (head, ended) in [(APPROVED, None), (FIXED, Some(MERGE_INTENT_NEEDS_REVIEW))] {
         let f = fixture(APPROVED);
         let id = &f.candidate.work_item_id;
-        f.db.set_merge_conflict_engine_owned(engine_owned).unwrap();
         f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
         park_trunk_intent_for_conflict(&f);
         f.probe(head, "success");
@@ -1940,7 +1952,7 @@ async fn review_findings_on_a_fix_end_the_request_and_the_card_keeps_saying_why(
 async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     let f = fixture(APPROVED);
     let id = &f.candidate.work_item_id;
-    let requested = f.request_accepted(APPROVED);
+    f.request_accepted(APPROVED);
     f.attempt_ended();
     let attempt =
         f.db.insert_conflict_resolution(
@@ -1969,9 +1981,9 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
         verdict: boss_engine_merge_intent_review::Decision::NeedsReview("src/feature.rs: changes enrollment".into()),
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    // Default ON (`merge_request_current_head_review`): an active merge request
-    // authorises a current-head AI review despite `skipped_cycle_cap`, so
-    // settlement waits for that review instead of proceeding unreviewed.
+    // An active merge request authorises a current-head AI review despite
+    // `skipped_cycle_cap`, so settlement waits for that review instead of
+    // proceeding unreviewed.
     assert!(
         f.db.list_tasks_awaiting_pre_merge_review_admission()
             .unwrap()
@@ -1989,39 +2001,6 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(f.github.merges().is_empty());
-
-    // Kill switch OFF restores the previous semantic-review fallback when the
-    // review-cycle cap skipped the head.
-    f.db.set_merge_request_current_head_review(false).unwrap();
-    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
-    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(f.github.merges().is_empty());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.id, requested.id);
-    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
-    );
-    assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
-    assert_eq!(
-        shown.detail.as_deref(),
-        Some("Review before merging: src/feature.rs: changes enrollment")
-    );
-    assert_eq!(f.open_decision_chores().len(), 1);
-    let (class, detail): (Option<String>, String) =
-        f.db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT error_class, detail FROM merge_intent_review_attempts WHERE intent_id = ?1",
-                [&requested.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-    assert_eq!(class.as_deref(), Some("awaiting_decision"));
-    assert_eq!(detail, "src/feature.rs: changes enrollment");
-    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
-    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -2281,7 +2260,7 @@ async fn a_request_that_ends_while_github_is_called_has_its_merge_turned_off() {
         .unwrap();
     let db = f.db.clone();
     let parked = id.clone();
-    *f.github.during_merge.lock().unwrap() = Some(Box::new(move || {
+    f.github.during.lock().unwrap().callback = Some(Box::new(move || {
         db.park_work_item_as_actor(&parked, true, Some("not now"), "human")
             .unwrap();
     }));
@@ -2317,11 +2296,12 @@ async fn an_unchanged_head_without_submission_or_repair_ends_visibly() {
 struct FailingReview(std::sync::atomic::AtomicUsize);
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for FailingReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(boss_engine_merge_intent_review::TransientFailure(
@@ -2502,11 +2482,12 @@ struct VerdictReview {
 }
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for VerdictReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         approved: &str,
         repaired: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         assert_eq!((approved, repaired), (APPROVED, self.repaired));
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2556,11 +2537,12 @@ async fn repair_review_hold_raises_owner_decision_and_clears_or_continues_across
     }
     #[async_trait]
     impl boss_engine_merge_intent_review::RepairReview for PerHeadReview {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             approved: &str,
             repaired: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
             assert_eq!(approved, APPROVED);
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -178,16 +178,6 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
         db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
         Some("review_batch")
     );
-    db.set_review_skip_settlement(false).unwrap();
-    assert_eq!(
-        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
-        Some("human_review")
-    );
-    db.set_review_skip_settlement(true).unwrap();
-    assert_eq!(
-        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
-        Some("review_batch")
-    );
 }
 
 fn skip_batch_input(root_id: &str, target_sha: &str) -> crate::ReviewBatchCreateInput {
@@ -367,12 +357,6 @@ fn stale_capacity_marker_without_admission_is_not_a_reservation() {
     // Admission consumes the old marker; model a stale marker filed afterward.
     db.file_admission_deferred_attention(&id, "https://github.com/test/repo/pull/7")
         .unwrap();
-    db.set_review_skip_settlement(false).unwrap();
-    assert_eq!(
-        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
-        Some("review_reservation")
-    );
-    db.set_review_skip_settlement(true).unwrap();
     let runtime = db.get_task_runtime(&id).unwrap();
     assert_ne!(runtime.dispatch_wait_reason.as_deref(), Some("review_reservation"));
     assert!(
@@ -483,29 +467,23 @@ fn approved_owner_with_a_skipped_head_awaits_merge() {
 }
 
 #[test]
-fn disabling_settlement_restores_admission_for_skipped_heads() {
-    for enabled in [true, false] {
-        let (db, _, id, execution) = fixture();
-        fail_newest_batch(&db, &id, "new");
-        db.record_settled_review_skip(
-            &execution,
-            &id,
-            Some("new"),
-            REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
-            None,
-            None,
-        )
+fn settled_skip_is_already_reviewed() {
+    let (db, _, id, execution) = fixture();
+    fail_newest_batch(&db, &id, "new");
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+    let dispatch = db
+        .create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
         .unwrap();
-        db.set_review_skip_settlement(enabled).unwrap();
-        assert_eq!(
-            db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(),
-            usize::from(!enabled)
-        );
-        let dispatch = db
-            .create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
-            .unwrap();
-        assert_eq!(matches!(dispatch, crate::ReviewBatchDispatch::AlreadyReviewed), enabled);
-    }
+    assert!(matches!(dispatch, crate::ReviewBatchDispatch::AlreadyReviewed));
 }
 
 #[test]
@@ -567,22 +545,8 @@ fn active_merge_request_authorizes_review_across_cycle_cap_and_stale_head() {
         assert_eq!(popover.next_actor.as_deref(), Some("boss"), "{popover:?}");
         assert_ne!(popover.action.as_deref(), Some("start_review"), "{popover:?}");
 
-        // Disabling `merge_request_current_head_review` restores the cycle-cap suppression.
-        db.set_merge_request_current_head_review(false).unwrap();
-        assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
-        assert_eq!(
-            db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
-            Some("human_review")
-        );
-        assert!(matches!(
-            db.create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
-                .unwrap(),
-            crate::ReviewBatchDispatch::AlreadyReviewed
-        ));
-
-        // Re-enabling admits the pre-merge batch, surfaces `review_reservation` while deferred,
-        // and resolves the open cycle-bound attention item on batch creation.
-        db.set_merge_request_current_head_review(true).unwrap();
+        // Filing a deferred-admission marker surfaces `review_reservation` while deferred,
+        // and creating the pre-merge batch resolves the open cycle-bound attention item.
         db.file_admission_deferred_attention(&id, pr_url).unwrap();
         assert_eq!(
             db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
@@ -678,7 +642,7 @@ fn standing_request_readmission_still_admits_waiting_for_checks_head_without_bat
     verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
     // A merge-flow rebase accepted with `waiting_for_checks` pins `approved_head_sha = 'new'`
     // with no batch or verdict on `'new'`. Standing-request readmission must still cover it
-    // even when `merge_request_current_head_review` is enabled.
+    // even when current-head authorization is in effect.
     db.record_waiting_merge_intent(&id, pr_url, "new").unwrap();
     assert_eq!(
         db.list_tasks_awaiting_pre_merge_review_admission()
@@ -694,7 +658,7 @@ fn standing_request_readmission_still_admits_waiting_for_checks_head_without_bat
 }
 
 #[test]
-fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
+fn skip_evidence_is_recorded_without_a_merge_request() {
     let (db, _, id, execution) = fixture();
     db.set_merge_intent_review_fix_settlement(false).unwrap();
     db.record_settled_review_skip(
@@ -716,16 +680,17 @@ fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
         Some("trivial_diff")
     );
     assert_eq!(db.review_skip_reason(&id, "other").unwrap(), None);
-    db.record_skip_review_verdict_with_reason(
+    db.record_settled_review_skip(
         &execution,
         &id,
-        Some("legacy"),
+        Some("other"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
-        "pure_rebase",
+        None,
+        Some("pure_rebase"),
     )
     .unwrap();
     assert_eq!(
-        db.review_skip_reason(&id, "legacy").unwrap().as_deref(),
+        db.review_skip_reason(&id, "other").unwrap().as_deref(),
         Some("pure_rebase")
     );
 }
@@ -765,8 +730,15 @@ fn skip_evidence_lives_and_expires_with_its_verdict() {
 #[test]
 fn legacy_skip_metadata_migrates_without_losing_head_evidence() {
     let (db, _, id, execution) = fixture();
-    db.record_skip_review_verdict(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP)
-        .unwrap();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        None,
+    )
+    .unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch("ALTER TABLE pr_review_verdicts DROP COLUMN skip_reason")
         .unwrap();

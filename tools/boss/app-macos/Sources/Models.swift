@@ -573,6 +573,17 @@ enum WorkPriority: String, CaseIterable, Identifiable {
         return value
     }
 
+    /// Larger is more urgent. Matches the engine's
+    /// `navigator_projection::priority_rank`.
+    var rank: Int {
+        switch self {
+        case .low: return 0
+        case .medium: return 1
+        case .high: return 2
+        case .critical: return 3
+        }
+    }
+
     var label: String {
         switch self {
         case .low: return "Low"
@@ -884,6 +895,18 @@ struct ExternalDependencyPeer: Hashable, Decodable {
 /// One execution of a task, mirroring `boss_protocol::WorkExecution`.
 /// Used by the transcript viewer's execution list.
 struct ExecutionVM: Identifiable, Hashable, RevisionChainItem {
+    var kindLabel: String {
+        switch kind {
+        case "project_design": "Project Design"
+        case "revision_implementation": "Revision"
+        case "ci_remediation": "CI Remediation"
+        case "investigation_implementation": "Investigation"
+        case "pr_review": "PR Review"
+        case "pr_review_guide": "Review Guide"
+        default: kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
     let id: String
     /// The task id that owns this execution. When a transcript viewer
     /// loads the full revision chain, executions from revision tasks

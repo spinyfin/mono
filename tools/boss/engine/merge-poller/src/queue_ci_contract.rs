@@ -225,6 +225,50 @@ pub struct DetectionContext<'a> {
     pub fetcher: &'a dyn ContractFetcher,
 }
 
+/// What became of an attempt to put a failed queue construction's unchanged
+/// head back into GitHub's merge queue under its standing merge request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueRequeueSubmission {
+    /// GitHub accepted the submission and the merge-intent bookkeeping now
+    /// tracks it.
+    Submitted,
+    /// No active request asked by a person stands for this head.
+    NoActiveRequest,
+    /// GitHub accepted the submission, but the request ended while the call
+    /// was in flight. The merge was disarmed and must not be recorded as a
+    /// live queue entry.
+    RequestEnded,
+}
+
+/// The engine's existing standing-merge-request submission path, used to put
+/// the same PR head back into GitHub's queue after a first failed queue
+/// construction. Implementations must reuse the merge-intent resubmit path
+/// rather than inventing a second enqueue mechanism.
+#[async_trait::async_trait]
+pub trait QueueRequeuer: Send + Sync {
+    /// Submit `pr_head_sha` for `candidate` under its active merge request.
+    /// An error means GitHub was called and did not accept (or the accepted
+    /// merge could not be recorded), so the caller must fall back to the
+    /// ordinary repair path.
+    async fn requeue_same_head(
+        &self,
+        work_db: &boss_work_db::WorkDb,
+        candidate: &boss_work_db::PendingMergeCheck,
+        pr_head_sha: &str,
+    ) -> Result<QueueRequeueSubmission>;
+}
+
+/// Per-observation inputs that can enable a single requeue. Absent inputs
+/// mean the legacy repair path is the only safe choice.
+#[derive(Clone, Copy, Default)]
+pub struct QueueRequeueContext<'a> {
+    pub requeuer: Option<&'a dyn QueueRequeuer>,
+    pub current_probe: Option<&'a boss_observation_contracts::PrLifecycleProbe>,
+    /// GitHub's timeline-event timestamp. Distinct dequeue observations of
+    /// the same queue commit remain distinct failures.
+    pub event_created_at: Option<&'a str>,
+}
+
 /// Fetcher for a product that declares no queue CI contract, so detection
 /// proceeds with the checks as the provider reported them.
 #[cfg(any(test, feature = "test-support"))]

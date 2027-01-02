@@ -106,6 +106,12 @@ extension DiffLayout {
 
     /// The nearest row with source text in a column after `row`, or before it.
     func lineRow(from row: DiffRowPosition, forward: Bool, side: DiffSide?) -> DiffRowPosition? {
+        self.row(from: row, forward: forward) { line(at: $0, side: side) != nil }
+    }
+
+    /// Walks displayed rows across file boundaries until one matches.
+    func row(from row: DiffRowPosition, forward: Bool,
+             matching predicate: (DiffRowPosition) -> Bool) -> DiffRowPosition? {
         var file = row.file
         var index = row.row
         while file >= 0, file < fileCount {
@@ -117,7 +123,7 @@ extension DiffLayout {
             }
             index = min(index, rowCount(inFile: file) - 1)
             let candidate = DiffRowPosition(file: file, row: index)
-            if line(at: candidate, side: side) != nil { return candidate }
+            if predicate(candidate) { return candidate }
         }
         return nil
     }

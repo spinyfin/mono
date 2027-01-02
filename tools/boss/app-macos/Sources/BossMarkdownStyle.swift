@@ -452,6 +452,7 @@ struct BossParagraphStyle: StructuredText.ParagraphStyle {
                 // paragraph inside a list row gets the same points as prose,
                 // whatever font the surrounding row sets.
                 .textual.lineSpacing(.fontScaled(MarkdownEditorialMetrics.bodyLeading(editorial: true)))
+                .modifier(MarkdownTaskDoneStyle())
                 // Keep fontScale next (applied first) so it reads the
                 // sans font set by the `.font` call below it in the chain
                 // and scales *that*, mirroring BossHeadingStyle.headingLabel.
@@ -465,6 +466,7 @@ struct BossParagraphStyle: StructuredText.ParagraphStyle {
         } else {
             configuration.label
                 .textual.lineSpacing(.fontScaled(MarkdownEditorialMetrics.bodyLeading(editorial: false)))
+                .modifier(MarkdownTaskDoneStyle())
                 .textual.blockSpacing(.init(top: 0, bottom: 16))
                 .proseMeasureClamped()
         }
@@ -528,13 +530,28 @@ struct BossListItemStyle: StructuredText.ListItemStyle {
 
     @MainActor
     private func listRow(configuration: Configuration) -> some View {
-        HStack(alignment: .bossFirstTextCenter, spacing: 0) {
-            configuration.marker
-                .frame(height: 0)
-                // Matches Textual's default `markerSpacing: .fontScaled(0.5)`
-                // without depending on its internal `WithFontScaledValue`.
-                .textual.padding(.trailing, .fontScaled(0.5))
-            configuration.block
+        let task = MarkdownTaskItems.task(
+            in: configuration.content, itemIdentity: configuration.intent?.identity)
+        return HStack(alignment: .bossFirstTextCenter, spacing: 0) {
+            // A checklist item's box replaces its bullet. A number carries
+            // order, so it stays in front of the box.
+            if task == nil || configuration.isOrdered {
+                configuration.marker
+                    .frame(height: 0)
+                    // Matches Textual's default `markerSpacing: .fontScaled(0.5)`
+                    // without depending on its internal `WithFontScaledValue`.
+                    .textual.padding(.trailing, .fontScaled(0.5))
+            }
+            if let task {
+                MarkdownTaskCheckbox(task: task)
+                    .textual.selectionExcluded()
+                    .frame(height: 0)
+                    .textual.padding(.trailing, .fontScaled(0.5))
+                configuration.block(droppingFirst: task.dropCount)
+                    .environment(\.markdownTaskDone, task.checked)
+            } else {
+                configuration.block
+            }
         }
     }
 }

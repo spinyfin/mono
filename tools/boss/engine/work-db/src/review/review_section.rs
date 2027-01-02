@@ -72,7 +72,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         true,
         ReviewNextActor::Unspecified,
         true,
-        task.human_driven && !task.status.is_terminal() && !task.is_parked() && task.kind != TaskKind::Revision,
+        false,
     )
 }
 
@@ -364,9 +364,7 @@ fn revision_implementation_writers(conn: &Connection, tasks: &[Task]) -> Result<
 }
 
 #[cfg(test)]
-fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
-    let human_task =
-        task.human_driven && !task.status.is_terminal() && !task.is_parked() && task.kind != TaskKind::Revision;
+fn attach_review_card(task: &mut Task, ci_budget: Option<i64>, actionable_human_task: bool) {
     attach_review_card_for_family(
         task,
         ci_budget,
@@ -374,7 +372,7 @@ fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
         true,
         ReviewNextActor::Unspecified,
         true,
-        human_task,
+        actionable_human_task,
     );
 }
 
@@ -1193,7 +1191,7 @@ mod tests {
             let mut task = with_operator_question(ready_card());
             task.ci_required_state = Some(ci.to_owned());
             task.ready_for_review = false;
-            attach_review_card(&mut task, None);
+            attach_review_card(&mut task, None, false);
             assert_eq!(task.review_section, Some(ReviewSection::NeedsAttention), "{ci}");
             assert!(
                 task.review_blocked_reason
@@ -1250,7 +1248,7 @@ mod tests {
                 let previous = classify_review_section(&task);
                 task = with_operator_question(task);
                 task.board_folded_revision = kind == TaskKind::Revision;
-                attach_review_card(&mut task, None);
+                attach_review_card(&mut task, None, false);
                 assert_eq!(task.review_section, Some(ReviewSection::NeedsAttention));
                 assert!(!task.board_folded_revision);
                 task.operator_question = None;
@@ -1511,7 +1509,7 @@ mod tests {
         blocked.ci_required_state = Some("fail".to_owned());
         let mut chores = [blocked];
         for task in tasks.iter_mut().chain(chores.iter_mut()) {
-            attach_review_card(task, task.ci_attempt_budget);
+            attach_review_card(task, task.ci_attempt_budget, false);
         }
         assert_eq!(tasks[0].review_section, Some(ReviewSection::Ready));
         assert_eq!(chores[0].review_section, Some(ReviewSection::Blocked));
@@ -1543,7 +1541,7 @@ mod tests {
             task.ci_attempt_budget = Some(3);
             task.ci_attempts_used = 3;
             let budget = task.ci_attempt_budget;
-            attach_review_card(&mut task, budget);
+            attach_review_card(&mut task, budget, false);
             assert_eq!(task.review_section, Some(ReviewSection::Ready));
             let reason = task.review_blocked_reason.as_deref().unwrap();
             assert!(reason.starts_with("Review the conflict fix before merging"));
@@ -1554,11 +1552,11 @@ mod tests {
             assert!(!reason.contains("lint"));
             let reason = task.review_blocked_reason.clone();
             task.has_in_progress_revision = true;
-            attach_review_card(&mut task, budget);
+            attach_review_card(&mut task, budget, false);
             assert_eq!(task.review_section, Some(ReviewSection::InRevision));
             assert_eq!(task.review_blocked_reason, reason);
             task.has_in_progress_revision = false;
-            attach_review_card(&mut task, budget);
+            attach_review_card(&mut task, budget, false);
             assert_eq!(task.review_section, Some(ReviewSection::Ready));
         }
     }
@@ -1581,7 +1579,7 @@ mod tests {
                 .build(),
         );
         task.ci_required_state = Some("fail".into());
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(task.review_section, Some(ReviewSection::Ready));
         let summary = task.review_card_summary.as_deref().unwrap();
         assert!(summary.starts_with("Review before merging:"));
@@ -1591,7 +1589,7 @@ mod tests {
         assert!(full.contains("Required CI failing"));
         task.merge_intent = None;
         task.ci_required_state = Some("success".into());
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(task.review_card_summary, None);
     }
 
@@ -1628,7 +1626,7 @@ mod tests {
                 })
                 .build(),
         );
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(
             task.review_card_summary.as_deref(),
             Some("Review before merging: check changes in 2 files")
@@ -1657,7 +1655,7 @@ mod tests {
             let mut task = ready_card();
             task.blocked_reason = Some(cause.into());
             let budget = task.ci_attempt_budget;
-            attach_review_card(&mut task, budget);
+            attach_review_card(&mut task, budget, false);
             assert_eq!(task.review_section, Some(ReviewSection::Blocked));
             assert!(task.review_blocked_reason.as_deref().unwrap().contains(action));
         }
@@ -1672,13 +1670,13 @@ mod tests {
         ));
         task.ready_for_review = false;
         let budget = task.ci_attempt_budget;
-        attach_review_card(&mut task, budget);
+        attach_review_card(&mut task, budget, false);
         assert_eq!(task.review_section, Some(ReviewSection::Pending));
         assert_eq!(task.review_blocked_reason, None);
         let mut rejection = queue_rejected_conflict_state();
         rejection.status_line = "  ".into();
         task.merge_blocking_state = Some(rejection);
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(task.review_section, Some(ReviewSection::Pending));
         assert_eq!(task.review_blocked_reason, None);
     }
@@ -1689,7 +1687,7 @@ mod tests {
         task.in_revision_blocked_only = true;
         task.merge_blocking_state = Some(queue_rejected_conflict_state());
         let budget = task.ci_attempt_budget;
-        attach_review_card(&mut task, budget);
+        attach_review_card(&mut task, budget, false);
         let reason = task.review_blocked_reason.as_deref().unwrap();
         assert_eq!(task.review_section, Some(ReviewSection::Blocked));
         assert!(reason.contains("Merge queue rejected due to a merge conflict"));
@@ -1698,7 +1696,7 @@ mod tests {
         task.has_in_progress_revision = false;
         task.merge_blocking_state = None;
         let budget = task.ci_attempt_budget;
-        attach_review_card(&mut task, budget);
+        attach_review_card(&mut task, budget, false);
         assert_eq!(
             task.review_blocked_reason, None,
             "clearing blockers clears their visible reason"
@@ -1723,7 +1721,7 @@ mod tests {
                     .summary(summary)
                     .build(),
             ));
-            attach_review_card(&mut task, None);
+            attach_review_card(&mut task, None, false);
             assert_eq!(task.review_card_summary.as_deref(), Some(expected));
             assert!(task.blocked_status_summary.as_ref().unwrap().blockers.is_empty());
         }
@@ -1742,7 +1740,7 @@ mod tests {
                 .detail("Full context")
                 .build(),
         ));
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         let line = task.review_card_summary.unwrap();
         assert!(!line.contains('\n'));
         assert!(line.chars().count() <= 101);
@@ -1757,7 +1755,7 @@ mod tests {
             task.blocked_reason = Some(reason.into());
             task.ci_required_state = Some("pending".into());
             task.has_in_progress_revision = true;
-            attach_review_card(&mut task, None);
+            attach_review_card(&mut task, None, false);
             assert_eq!(
                 task.review_card_summary.as_deref(),
                 Some(if reason == "merge_conflict" {
@@ -1768,7 +1766,7 @@ mod tests {
             );
             task.has_in_progress_revision = false;
             task.has_in_progress_ci_fix_revision = true;
-            attach_review_card(&mut task, None);
+            attach_review_card(&mut task, None, false);
             assert!(task.review_card_summary.unwrap().ends_with("repair running"));
         }
     }
@@ -1787,7 +1785,7 @@ mod tests {
                 .requested_at("1")
                 .build(),
         );
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(
             task.review_card_summary.as_deref(),
             Some("CI failing: repair budget exhausted")
@@ -1815,7 +1813,7 @@ mod tests {
                 .tone("pending")
                 .build(),
         );
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(
             task.review_card_summary.as_deref(),
             Some("Review before merging: check changes in 2 files")
@@ -1845,7 +1843,7 @@ mod tests {
             conflict_fix_failed: false,
             active_revision_id: None,
         }));
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         assert_eq!(
             task.review_blocked_reason.as_deref(),
             Some("Boss is resolving a merge conflict")
@@ -1868,7 +1866,7 @@ mod tests {
                 .summary("Blocked: conflict fix failed")
                 .build(),
         ));
-        attach_review_card(&mut task, None);
+        attach_review_card(&mut task, None, false);
         let reason = task.review_blocked_reason.as_deref().unwrap();
         assert!(reason.contains("conflict fix failed"), "{reason}");
         assert!(reason.contains("request merge to retry the conflict fix"), "{reason}");

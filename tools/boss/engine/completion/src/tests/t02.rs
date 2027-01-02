@@ -30,102 +30,8 @@ fn parse_repo_slug_handles_ssh_https_and_trailing_dotgit() {
     assert!(parse_repo_slug("https://github.com/spinyfin").is_err());
 }
 
-/// AI #5 (incident 001): when the `detect_pr_cold_fallback` feature
-/// flag is OFF the cold-path fallback must not call the detector
-/// even for a `waiting_human` execution with an empty staged-URL
-/// cache. The outcome is the new quiet `FallbackDisabledByFlag`,
-/// no probe gets queued, the work item stays at its pre-Stop
-/// state, and the lease/pane are NOT torn down — the human is
-/// the next actor.
 #[tokio::test]
-async fn on_stop_skips_detector_when_feature_flag_is_off() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
-    // Detector wired with a deliberately-wrong URL so any
-    // accidental fall-through would surface as a wrong pr_url on
-    // the chore.
-    let detector = StubPrDetector::ok(Some("https://github.com/should/not/pull/999"));
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("detect_pr_cold_fallback", false).unwrap();
-
-    let TestHarness {
-        handler, pane, probes, ..
-    } = TestHarness::new(db.clone(), detector.clone());
-    let handler = handler.with_feature_flags(flags.clone());
-
-    let outcome = handler.on_stop(&execution_id).await;
-    assert_eq!(outcome, StopOutcome::FallbackDisabledByFlag);
-    assert_eq!(
-        detector.call_count(),
-        0,
-        "feature-flag gate must short-circuit before the detector is consulted",
-    );
-    let item = db.get_work_item(&chore_id).unwrap();
-    match item {
-        WorkItem::Chore(t) => {
-            // Chore stays put — no transition to `in_review` or anything else.
-            assert_eq!(t.status, TaskStatus::Active);
-            assert!(t.pr_url.is_none());
-        }
-        other => panic!("expected chore, got {other:?}"),
-    }
-    let execution = db.get_execution(&execution_id).unwrap();
-    assert_eq!(
-        execution.status,
-        ExecutionStatus::Running,
-        "execution must remain live for the human to resolve",
-    );
-    assert!(
-        execution.cube_lease_id.is_some(),
-        "cube lease must be retained — the human may want to re-enter the workspace",
-    );
-    assert!(
-        pane.calls.lock().await.is_empty(),
-        "pane teardown must NOT fire when the fallback is suppressed by flag",
-    );
-    assert!(
-        probes.snapshot().is_empty(),
-        "no probe must be queued — the human is the next actor",
-    );
-}
-
-/// AI #5 mirror: the merge-poller's `recheck_for_pr` sweep must
-/// honour the same flag. The poller fires every ~60s, so a stuck
-/// `detect_pr_cold_fallback=false` setting must keep the
-/// fallback off on every sweep, not just the on-Stop path.
-#[tokio::test]
-async fn recheck_for_pr_skips_detector_when_feature_flag_is_off() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
-    let detector = StubPrDetector::ok(Some("https://github.com/should/not/pull/999"));
-
-    let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.load().unwrap();
-    flags.set("detect_pr_cold_fallback", false).unwrap();
-
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
-    let handler = handler.with_feature_flags(flags.clone());
-
-    let outcome = handler.recheck_for_pr(&execution_id).await;
-    assert_eq!(outcome, StopOutcome::FallbackDisabledByFlag);
-    assert_eq!(detector.call_count(), 0);
-}
-
-/// Default-ON safety contract: with NO override file and no
-/// explicit wiring (the typical test path), `detect_pr` MUST still
-/// fire. This guards against a future regression where the flag's
-/// default flips off by accident — the change would show up here
-/// as the test going green on the wrong branch.
-#[tokio::test]
-async fn on_stop_calls_detector_when_feature_flag_defaults_on() {
+async fn on_stop_calls_cold_path_detector() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     let detector = StubPrDetector::ok(Some("https://github.com/foo/bar/pull/42"));
@@ -135,8 +41,7 @@ async fn on_stop_calls_detector_when_feature_flag_defaults_on() {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap(); // missing file → registry default (true)
-    // This case is about the detect_pr_cold_fallback default; keep the
-    // recovery-authority default out of its assertions.
+    // Exercise detection independently of recovery-authority restrictions.
     flags.set("pr_inference_recovery_only", false).unwrap();
 
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
@@ -146,7 +51,7 @@ async fn on_stop_calls_detector_when_feature_flag_defaults_on() {
     // chore_implementation holds task and enqueues reviewer.
     assert!(
         matches!(outcome, StopOutcome::ReviewerEnqueued { .. }),
-        "default-ON must still let `detect_pr` fire; got {outcome:?}",
+        "the cold path must let `detect_pr` fire; got {outcome:?}",
     );
     assert_eq!(detector.call_count(), 1);
     let item = db.get_work_item(&chore_id).unwrap();
@@ -774,6 +679,7 @@ async fn no_op_without_declaration_still_nudges_to_produce_pr() {
 async fn effort_escalation_proposal_files_attention_and_suppresses_nudge() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1198,6 +1104,7 @@ async fn blocked_proposal_on_first_stop_clears_any_stale_queued_probe() {
 async fn leftover_transcript_marker_does_not_duplicate_a_proposal_attention() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1425,6 +1332,7 @@ async fn repeated_stops_do_not_duplicate_the_deferred_scope_record() {
 async fn escalated_worker_is_held_across_repeated_stops() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1487,6 +1395,7 @@ async fn escalated_worker_is_held_across_repeated_stops() {
 async fn coordinator_resolution_resumes_normal_nudging() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    as_ci_remediation_run(&db, &execution_id, "https://github.com/spinyfin/mono/pull/88");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -1517,15 +1426,14 @@ async fn coordinator_resolution_resumes_normal_nudging() {
     let outcome2 = handler.on_stop(&execution_id).await;
     assert!(
         matches!(outcome2, StopOutcome::AwaitingInput),
-        "resolution must resume the normal produce-a-PR nudge; got {outcome2:?}",
+        "resolution must resume the normal nudge; got {outcome2:?}",
     );
     let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "the nudge must fire exactly once after resolution");
     assert_eq!(
-        queued.len(),
-        1,
-        "the produce-a-PR nudge must fire exactly once after resolution"
+        queued[0].1,
+        probe_push_to_existing_pr("https://github.com/spinyfin/mono/pull/88")
     );
-    assert_eq!(queued[0].1, PROBE_NO_PR);
 
     let items = db.list_attention_items(&execution_id).unwrap();
     assert_eq!(

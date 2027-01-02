@@ -4,7 +4,7 @@
 
 use super::*;
 
-use boss_protocol::ExecutionStatus;
+use boss_protocol::{ExecutionStatus, rpc};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -217,40 +217,30 @@ async fn fetch_by_ref(
     work_item_id: &Option<String>,
 ) -> Result<WorkExecution> {
     if let Some(work_item_id) = work_item_id {
-        let response = client
-            .send_request(&FrontendRequest::ListExecutions {
-                work_item_id: Some(work_item_id.clone()),
-                include_revision_chain: false,
+        let reply = typed_rpc_reply(
+            client
+                .call(rpc::ListExecutions {
+                    work_item_id: Some(work_item_id.clone()),
+                    include_revision_chain: false,
+                })
+                .await,
+            "sending ListExecutions",
+            "list executions",
+        )?;
+        let resolved = reply.work_item_id.as_deref().unwrap_or(work_item_id);
+        return latest_execution(reply.executions, resolved)
+            .ok_or_else(|| anyhow::anyhow!("no executions for {reference}"));
+    }
+    let reply = typed_rpc_reply(
+        client
+            .call(rpc::GetExecution {
+                id: reference.to_owned(),
             })
-            .await
-            .context("sending ListExecutions")?;
-        return match response {
-            FrontendEvent::ExecutionsList {
-                work_item_id: resolved,
-                executions,
-            } => {
-                let resolved = resolved.as_deref().unwrap_or(work_item_id);
-                latest_execution(executions, resolved).ok_or_else(|| anyhow::anyhow!("no executions for {reference}"))
-            }
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected list executions: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
-        };
-    }
-    let response = client
-        .send_request(&FrontendRequest::GetExecution {
-            id: reference.to_owned(),
-        })
-        .await
-        .context("sending GetExecution")?;
-    match response {
-        FrontendEvent::ExecutionResult { execution } => Ok(execution),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected execution lookup for {reference}: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+            .await,
+        "sending GetExecution",
+        &format!("execution lookup for {reference}"),
+    )?;
+    Ok(reply.execution)
 }
 
 /// `bossctl work wait <execution|work item>`. Exits the process with a

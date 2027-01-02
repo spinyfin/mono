@@ -11,7 +11,7 @@
 //! - [`Event::MergeIntentWaitSatisfied`] (a review verdict was applied, a
 //!   review was skipped, a review run or batch ended without a verdict, a
 //!   review hold or scope decision cleared, or CI remediation settled while a
-//!   merge intent is active; gated by `merge_flow_review_wakeup`, default ON).
+//!   merge intent is active).
 //!
 //! When an event arrives, this subscriber acquires the same per-PR apply lock
 //! (`with_pr_apply_locks`) as the merge-poller sweep, re-reads authoritative DB
@@ -23,16 +23,12 @@
 //!
 //! The periodic merge-poller sweep remains untouched as the correctness
 //! backstop for dropped events and external GitHub state transitions.
-//!
-//! Runtime kill switch: `merge_flow_event_bus` (default ON). When turned off,
-//! this subscriber becomes a no-op and the sweep-only path runs unchanged.
 
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
 use std::sync::Arc;
 
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, spawn_supervised};
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG, MERGE_FLOW_REVIEW_WAKEUP_FLAG};
 use boss_observation_contracts::CompletionRequests;
 use boss_work_db::{PendingMergeCheck, TaskStatus, WorkDb, WorkItem};
 
@@ -50,29 +46,12 @@ pub struct MergeFlowSubscriberServices {
     pub completion_handler: Option<Arc<dyn CompletionRequests>>,
     pub host: Arc<dyn SweepHost>,
     pub event_bus: Arc<EventBus>,
-    /// Live runtime kill switch store (`merge_flow_event_bus`). When `None`,
-    /// the subscriber uses the flag's default-enabled behaviour.
-    pub feature_flags: Option<Arc<FeatureFlagsStore>>,
     /// Signals subscription and completion of the initial recovery scan.
     pub ready: Option<Arc<tokio::sync::Notify>>,
     pub ci_log_reader_factory: Option<crate::ci_watch::SharedCiLogReaderFactory>,
     pub pr_diff_fetcher: Option<crate::ci_watch::PrDiffSummaryFetcher>,
     #[builder(default)]
     pass_state: crate::PassState,
-}
-
-impl MergeFlowSubscriberServices {
-    fn enabled(&self) -> bool {
-        self.feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(MERGE_FLOW_EVENT_BUS_FLAG))
-    }
-
-    fn review_wakeup_enabled(&self) -> bool {
-        self.feature_flags
-            .as_deref()
-            .is_none_or(|flags| flags.is_enabled(MERGE_FLOW_REVIEW_WAKEUP_FLAG))
-    }
 }
 
 /// Topic filter covering every merge-flow event this subscriber reacts to.
@@ -100,16 +79,11 @@ pub fn spawn_merge_flow_subscriber(services: MergeFlowSubscriberServices) -> tok
             services.pr_diff_fetcher.clone(),
             async move {
                 let mut subscription = services.event_bus.subscribe(merge_flow_topic_filter());
-                if services.enabled() {
-                    reconcile_active_merge_intents(&services).await;
-                }
+                reconcile_active_merge_intents(&services).await;
                 if let Some(ready) = &services.ready {
                     ready.notify_one();
                 }
                 while let Some(event) = subscription.recv().await {
-                    if !services.enabled() {
-                        continue;
-                    }
                     handle_merge_flow_event(&services, event).await;
                 }
             },
@@ -138,9 +112,6 @@ async fn reconcile_active_merge_intents(services: &MergeFlowSubscriberServices) 
         }
     };
     for candidate in candidates {
-        if !services.enabled() {
-            return;
-        }
         reconcile_item_for_trigger(
             services,
             &candidate.work_item_id,
@@ -153,9 +124,6 @@ async fn reconcile_active_merge_intents(services: &MergeFlowSubscriberServices) 
 
 /// Process a single event received from [`merge_flow_topic_filter`].
 pub async fn handle_merge_flow_event(services: &MergeFlowSubscriberServices, event: Event) {
-    if !services.enabled() {
-        return;
-    }
     match &event {
         Event::MergeIntentLeftQueue {
             work_item_id,
@@ -211,9 +179,6 @@ pub async fn handle_merge_flow_event(services: &MergeFlowSubscriberServices, eve
             reason,
             ..
         } => {
-            if !services.review_wakeup_enabled() {
-                return;
-            }
             tracing::debug!(
                 work_item_id,
                 pr_url,

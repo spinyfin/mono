@@ -116,6 +116,7 @@ final class ProjectionTests: XCTestCase {
                 case let .hunkHeader(hunk): return "hunk \(hunk)"
                 case let .contextGap(gap): return "gap \(gap)"
                 case let .expandedContext(gap, offset): return "ctx \(gap):\(offset)"
+                case let .inlineContent(row): return "inline \(row.items.map(\.id).joined(separator: ","))"
                 case let .lines(hunk, old, new):
                     func text(_ index: Int?) -> String {
                         index.flatMap { document.text(in: file.hunks[hunk].lines[$0].byteRange) } ?? ""

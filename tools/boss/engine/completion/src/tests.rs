@@ -62,6 +62,23 @@ pub fn finish_run_worker_pane_alive(db: &WorkDb, execution_id: &str, run_id: &st
 
 pub use boss_work_db::report_pr_created;
 
+/// Turn the run into a CI remediation one on `pr_url`. Such a run cannot take a
+/// new effort level, so its effort escalation files an attention item instead of
+/// applying.
+pub fn as_ci_remediation_run(db: &WorkDb, execution_id: &str, pr_url: &str) {
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET kind = 'ci_remediation' WHERE id = ?1",
+        [execution_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET pr_url = ?2 WHERE id = (SELECT work_item_id FROM work_executions WHERE id = ?1)",
+        [execution_id, pr_url],
+    )
+    .unwrap();
+}
+
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
@@ -1669,7 +1686,6 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
 
     struct CountingAttentionsDetection {
         reconcile: AtomicUsize,
-        backstop: AtomicUsize,
     }
 
     #[async_trait]
@@ -1683,18 +1699,6 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
             _: bool,
         ) -> boss_observation_contracts::AttentionsCreated {
             self.reconcile.fetch_add(1, Ordering::SeqCst);
-            None
-        }
-
-        async fn extract_doc_questions_backstop(
-            &self,
-            _: &WorkDb,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: bool,
-        ) -> boss_observation_contracts::AttentionsCreated {
-            self.backstop.fetch_add(1, Ordering::SeqCst);
             None
         }
 
@@ -1754,7 +1758,6 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
 
     let detection = Arc::new(CountingAttentionsDetection {
         reconcile: AtomicUsize::new(0),
-        backstop: AtomicUsize::new(0),
     });
     let mut collaborators = CompletionCollaborators::noop();
     collaborators.attentions_detection = detection.clone();
@@ -1774,7 +1777,6 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
         0,
         "merged design PRs must not open new design-doc question groups"
     );
-    assert_eq!(detection.backstop.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(test)]

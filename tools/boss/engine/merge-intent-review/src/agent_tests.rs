@@ -159,19 +159,19 @@ impl RepairReviewAgent for ScriptedAgent {
     }
 }
 
-async fn assess_with(fetcher: &dyn SourceFetcher, agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
+async fn assess_using(fetcher: &dyn SourceFetcher, agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
     LiveRepairReview::new()
         .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .with_main_snapshot_recovery_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_repair_review_agent(agent.clone())
-        .assess_for_merge_intent_with(fetcher, PR_URL, "approved", "repaired", &RepairReviewContext::default())
+        .assess_for_ready_with(fetcher, PR_URL, "approved", "repaired", &RepairReviewContext::default())
         .await
 }
 
 async fn assess(agent: &Arc<ScriptedAgent>) -> Result<Decision, TransientFailure> {
-    assess_with(&Fetcher, agent).await
+    assess_using(&Fetcher, agent).await
 }
 
 #[tokio::test]
@@ -190,7 +190,7 @@ async fn the_files_example_is_in_the_instructions_and_passes_real_validation() {
     let example = crate::agent::FILES_EXAMPLE;
     let files: Value = serde_json::from_str(example).expect("the example is a JSON array");
     let agent = ScriptedAgent::new(vec![json!({"files": files})]);
-    let decision = assess_with(&ExampleFetcher, &agent).await.unwrap();
+    let decision = assess_using(&ExampleFetcher, &agent).await.unwrap();
     assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
     assert!(agent.refusals.lock().unwrap().is_empty());
     assert!(agent.prompts.lock().unwrap()[0].contains(example));

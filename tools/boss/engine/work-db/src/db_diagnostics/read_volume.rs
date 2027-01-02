@@ -246,6 +246,18 @@ unsafe extern "C" fn on_trace(event: c_uint, _: *mut c_void, subject: *mut c_voi
 ///
 /// `stmt` must be a live statement on a connection owned by this thread.
 pub(super) unsafe fn statement_finished(stmt: *mut ffi::sqlite3_stmt, nanos: i64) {
+    // Test observers capture the statement text here. The ordinary read
+    // accounting below intentionally tracks only heavier statements; query
+    // coverage needs every statement, including cheap indexed reads.
+    if boss_engine_callback_registry::statement_observer_active() {
+        // SAFETY: guaranteed by the caller; the text belongs to `stmt`.
+        let text = unsafe { ffi::sqlite3_sql(stmt) };
+        if !text.is_null() {
+            // SAFETY: SQLite returns a NUL-terminated UTF-8 statement string.
+            let sql = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+            boss_engine_callback_registry::observe_statement(&sql);
+        }
+    }
     // SAFETY: guaranteed by the caller.
     let db = unsafe { ffi::sqlite3_db_handle(stmt) };
     super::ACTIVE.with_borrow(|active| {

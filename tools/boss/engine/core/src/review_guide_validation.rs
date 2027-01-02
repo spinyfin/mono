@@ -20,7 +20,7 @@
 use anyhow::{Context, Result, anyhow};
 use boss_pr_review_sources::SourcePacket;
 use boss_protocol::{ProposalKind, ProposalSubmissionError};
-use boss_review_guide::ConciseCheckPolicy;
+use boss_review_guide::ValidatedGuide;
 
 use crate::work::{
     OrphanedGuideSubmission, ProposalApplyFlags, SubmitWorkerProposalInput, SubmitWorkerProposalOutcome, WorkDb,
@@ -36,8 +36,7 @@ pub(crate) fn validate_at_workspace(
     execution_id: &str,
     raw: &str,
     packet: &SourcePacket,
-    check_policy: ConciseCheckPolicy,
-) -> Result<boss_review_guide::ValidatedGuide> {
+) -> Result<ValidatedGuide> {
     if db.review_guide_update_context(execution_id)?.is_some() {
         boss_review_guide::validate_update_section(raw).map_err(anyhow::Error::msg)?;
     }
@@ -47,7 +46,7 @@ pub(crate) fn validate_at_workspace(
         .context("review-guide execution has no pinned workspace")?;
     // Every linked range spawns `git`; do not pin a runtime worker for it.
     crate::review_guide_workspace::off_runtime_worker(|| {
-        crate::review_guide_workspace::validate(std::path::Path::new(&path), packet, raw, check_policy)
+        crate::review_guide_workspace::validate(std::path::Path::new(&path), packet, raw)
     })
 }
 
@@ -60,23 +59,11 @@ pub(crate) fn validate_at_workspace(
 /// the submission, storing nothing, if the attempt is not running or the
 /// comparison changed while validation ran.
 ///
-/// `pr_created_proposals_seam_enabled` is the caller's composed
-/// `worker_proposals && pr_created_proposals_seam` value; only
-/// `apply_pr_created` reads it. Production callers pass the live composed
-/// flag; tests that want the pre-migration apply behaviour pass `false`.
 pub fn submit_worker_proposal_with_flags(
     db: &WorkDb,
     input: SubmitWorkerProposalInput<'_>,
-    pr_created_proposals_seam_enabled: bool,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-    submit_worker_proposal_with_apply_flags(
-        db,
-        input,
-        ProposalApplyFlags {
-            pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-            ..ProposalApplyFlags::default()
-        },
-    )
+    submit_worker_proposal_with_apply_flags(db, input, ProposalApplyFlags::default())
 }
 
 /// Submit a worker proposal with full [`ProposalApplyFlags`] (including
@@ -86,16 +73,14 @@ pub fn submit_worker_proposal_with_apply_flags(
     input: SubmitWorkerProposalInput<'_>,
     flags: ProposalApplyFlags,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-    submit_worker_proposal_with_verified_ci(db, input, flags, ConciseCheckPolicy::Required, None, None)
+    submit_worker_proposal_with_verified_ci(db, input, flags, None, None)
 }
 
 /// Carry engine-verified queue CI through the same proposal transaction.
-/// `check_policy` is the review-guide verdict check's runtime state.
 pub fn submit_worker_proposal_with_verified_ci(
     db: &WorkDb,
     input: SubmitWorkerProposalInput<'_>,
     flags: ProposalApplyFlags,
-    check_policy: ConciseCheckPolicy,
     verified_ci: Option<&boss_work_db::queue_ci_success::VerifiedQueueCi>,
     ci_probe_error: Option<&str>,
 ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
@@ -111,15 +96,9 @@ pub fn submit_worker_proposal_with_verified_ci(
     let guide = (input.kind == ProposalKind::ReviewGuide).then(|| {
         db.load_review_guide_for_validation(input.execution_id, input.payload_json)
             .map(|guide| {
-                let validation = validate_at_workspace(
-                    db,
-                    input.execution_id,
-                    &guide.body_markdown,
-                    &guide.packet,
-                    check_policy,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string());
+                let validation = validate_at_workspace(db, input.execution_id, &guide.body_markdown, &guide.packet)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
                 guide.validated(validation)
             })
     });
@@ -158,14 +137,11 @@ impl ReviewGuideSubmissionRecoveryReport {
 /// same fences a live submission would face. A body that no longer validates
 /// is reported as skipped and nothing is written. Validation shells out to
 /// `git`, so call this off the async runtime.
-pub fn recover_orphaned_submissions(
-    db: &WorkDb,
-    check_policy: ConciseCheckPolicy,
-) -> Result<ReviewGuideSubmissionRecoveryReport> {
+pub fn recover_orphaned_submissions(db: &WorkDb) -> Result<ReviewGuideSubmissionRecoveryReport> {
     let mut report = ReviewGuideSubmissionRecoveryReport::default();
     for submission in db.list_orphaned_review_guide_submissions()? {
         let proposal_id = submission.proposal_id.clone();
-        match recover_one(db, &submission, check_policy) {
+        match recover_one(db, &submission) {
             Ok(Some(version_id)) => {
                 tracing::warn!(
                     proposal_id = %submission.proposal_id,
@@ -204,24 +180,14 @@ pub fn recover_orphaned_submissions(
 /// Validate, adopt and publish one stored submission. `Ok(None)` means a fence
 /// refused it and nothing was written; `Err` means it could not be validated
 /// (body, comparison or workspace), and nothing was written.
-fn recover_one(
-    db: &WorkDb,
-    submission: &OrphanedGuideSubmission,
-    check_policy: ConciseCheckPolicy,
-) -> Result<Option<String>> {
+fn recover_one(db: &WorkDb, submission: &OrphanedGuideSubmission) -> Result<Option<String>> {
     let payload: boss_protocol::ReviewGuideProposalPayload = serde_json::from_str(&submission.payload_json)
         .context("stored review-guide proposal payload does not parse")?;
     let capture = db
         .get_pr_review_guide_comparison_by_id(&submission.comparison_id)?
         .context("the comparison this attempt was generated from is gone")?;
-    let validated = validate_at_workspace(
-        db,
-        &submission.execution_id,
-        &payload.body_markdown,
-        &capture.packet,
-        check_policy,
-    )
-    .map_err(|err| anyhow!("stored guide body failed validation: {err:#}"))?;
+    let validated = validate_at_workspace(db, &submission.execution_id, &payload.body_markdown, &capture.packet)
+        .map_err(|err| anyhow!("stored guide body failed validation: {err:#}"))?;
     db.adopt_and_publish_orphaned_review_guide_submission(submission, &validated.markdown, &payload.body_markdown)
 }
 
@@ -316,7 +282,6 @@ mod tests {
                 payload_json: &serde_json::json!({ "body_markdown": body }).to_string(),
                 idempotency_key: "guide",
             },
-            false,
         )
     }
 
@@ -378,7 +343,6 @@ mod tests {
                 payload_json: r#"{"reason":"waiting on CI","duration_secs":60}"#,
                 idempotency_key: "wait",
             },
-            false,
         )
         .unwrap();
 
@@ -394,7 +358,7 @@ mod tests {
         let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
         let packet = crate::test_support::review_guide_source_packet("base", "head");
 
-        let error = validate_at_workspace(&db, &execution.id, VALID_GUIDE, &packet, ConciseCheckPolicy::Required)
+        let error = validate_at_workspace(&db, &execution.id, VALID_GUIDE, &packet)
             .expect_err("an execution that was never started has no workspace");
 
         assert!(format!("{error:#}").contains("no pinned workspace"), "{error:#}");
@@ -425,7 +389,7 @@ mod tests {
             )
             .unwrap();
 
-        let report = recover_orphaned_submissions(&db, ConciseCheckPolicy::Required).unwrap();
+        let report = recover_orphaned_submissions(&db).unwrap();
 
         assert!(report.published.is_empty(), "{report:?}");
         assert_eq!(report.skipped.len(), 1);

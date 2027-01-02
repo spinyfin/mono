@@ -45,6 +45,10 @@ def parse_auto_rollout(value):
     return value == "1"
 
 
+def is_config_deploy(command):
+    return command[-2:] == ["deploy-inner", "config"]
+
+
 def run(state_dir, automatic, command, runner=subprocess.run):
     state_dir.mkdir(exist_ok=True)
     path = state_dir / "automatic-workers.json"
@@ -65,7 +69,7 @@ def run(state_dir, automatic, command, runner=subprocess.run):
                 f"Automatic worker rollouts stopped after {failures} failed/interrupted attempts. "
                 "Repair the failure and recover any pending.json host first. Set "
                 "NATIVELINK_WORKER_AUTO_ROLLOUT=0 and approve a fresh release; a successful "
-                "manual rollout clears the stop. Then restore the setting to 1. Alternatively, "
+                "manual binary rollout clears the stop. Then restore the setting to 1. Alternatively, "
                 "after repair run python3 worker_policy.py clear-failures as "
                 "nativelink-publisher on headcrash.")
         # Wait for any active hub rollout to release fleet.lock before counting
@@ -82,7 +86,9 @@ def run(state_dir, automatic, command, runner=subprocess.run):
                 save(path, previous)
                 return 0 if automatic else result
         if result == 0:
-            save(path, {"failures": 0})
+            # A config rollout never exercises a new binary (and may touch no
+            # host), so it is no evidence that a failing one has been repaired.
+            save(path, previous if is_config_deploy(command) else {"failures": 0})
         return result
 
 

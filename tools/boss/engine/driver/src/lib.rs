@@ -172,8 +172,8 @@ pub struct PermissionInput {
     /// (see [`git_store_guard`]), when the shared-source-store write gate
     /// applies. `None` for remote workers: the script is never shipped.
     pub git_store_guard_script: Option<PathBuf>,
-    /// Codex-only: mirrors the `codex_sandbox_enforced` feature flag. When
-    /// `false` (the flag's default), Codex's Standard/Triage/AnswerAgent
+    /// Codex-only: whether the `codex_sandbox_enforced` experiment is running.
+    /// When `false` (off by default, or stopped by `token_experiments`), Codex's Standard/Triage/AnswerAgent
     /// workers get `--sandbox danger-full-access` instead of the OS-enforced
     /// `workspace-write` seatbelt, matching the Claude driver's no-OS-sandbox
     /// posture (see `codex::codex_sandbox_for_worker_kind`). Codex reviewers
@@ -281,7 +281,7 @@ pub fn prompt_cache_ci_wait_secs(requested: u64, retention: Option<Duration>) ->
 /// a driver whose base spawn command bakes in a default flag never ends up
 /// with that default duplicated alongside the worker policy's own value.
 /// Codex's spawn command emits no baked-in `--sandbox` (see
-/// `codex::build_codex_command_with_options`), so today this strip-and-reinsert only
+/// `codex::build_codex_command`), so today this strip-and-reinsert only
 /// matters for a future driver or flag that does bake one in; it is a no-op
 /// otherwise.
 ///
@@ -1823,9 +1823,7 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
 }
 
 mod launch_options;
-pub use launch_options::{
-    CLAUDE_WORKER_AUTO_COMPACT_WINDOW, CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS, LaunchOptions,
-};
+pub use launch_options::{CLAUDE_WORKER_AUTO_COMPACT_WINDOW, LaunchOptions};
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
 /// field is a concept that holds across backends: the resolved model/effort,
@@ -2422,7 +2420,6 @@ pub trait AgentDriver: Send + Sync {
     /// [`Self::agent_rules_preamble`] with the launch knobs the runner
     /// resolved from the arm set. The default ignores `options`, so a driver
     /// whose rules do not depend on a launch knob stays on today's text.
-    /// Codex applies [`LaunchOptions::codex_background_terminal_timeout_ms`].
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
         let _ = options;
         self.agent_rules_preamble(checkleft_pinned)
@@ -2827,6 +2824,19 @@ pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV: &str = "CUBE_SKIP_PREPUSH_CHECKL
 /// `SKIP_CHECKLEFT_GATE_VALUE` in `tools/cube/src/app/checkleft_gate.rs`.
 pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
 
+/// Environment variable checkleft reads as the counterpart of `--show-progress`.
+/// Worker spawns set it to [`CHECKLEFT_SHOW_PROGRESS_VALUE`] so checkleft does
+/// not draw its progress spinner into agent transcripts.
+pub const CHECKLEFT_SHOW_PROGRESS_ENV: &str = "CHECKLEFT_SHOW_PROGRESS";
+
+/// The value worker spawns set under [`CHECKLEFT_SHOW_PROGRESS_ENV`].
+pub const CHECKLEFT_SHOW_PROGRESS_VALUE: &str = "false";
+
+/// Cube's fetch-coalescing override. The engine sets `1` for local cube
+/// commands and unsets it for local worker spawns. SSH and spoke paths do
+/// neither, so an ambient value there can still turn coalescing off.
+pub const CUBE_FETCH_COALESCING_ENV: &str = "CUBE_FETCH_COALESCING";
+
 /// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
 pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
 
@@ -2864,10 +2874,7 @@ pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
 };
-pub use registry::{
-    DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, live_agy_review_member_model,
-    set_agy_helium_default_enabled,
-};
+pub use registry::{DriverRegistry, UnknownDriverSlug, live_agy_review_member_model};
 pub use worker_posture::{
     restricted_posture_gate_enabled, set_restricted_posture_gate_enabled, worker_kind_for_execution,
 };

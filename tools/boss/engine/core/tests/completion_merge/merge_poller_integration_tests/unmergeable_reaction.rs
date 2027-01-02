@@ -10,6 +10,7 @@ async fn blocked_dependency_parent_with_conflicting_pr_still_mints() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1862";
     let (_product, chore) = make_chore_in_review(&db, "C-dep-conflict", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     db.update_work_item(
         &chore,
         boss_engine_runtime::work::WorkItemPatch {
@@ -49,6 +50,7 @@ async fn conflicting_pr_mints_conflict_revision_not_queue_rejection() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1510";
     let (_product, chore) = make_chore_in_review(&db, "C-conflict-preempts", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
 
     let probe = StubProbe::new();
     probe.states.lock().unwrap().insert(
@@ -95,6 +97,7 @@ async fn conflicting_pr_with_open_in_review_revisions_mints_a_runnable_fix() {
     )
     .unwrap();
 
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     probe.set_with_base_head(
         pr,

@@ -1,12 +1,7 @@
 import SwiftUI
 
 /// Debug pane that lists every engine feature flag and lets the human
-/// flip its value without rebuilding the engine. Backs incident 001
-/// action item #5: the `detect_pr` cold-path fallback (the path that
-/// mis-bound sibling PRs in the incident) is gated on
-/// `detect_pr_cold_fallback`, so toggling that flag OFF here is the
-/// kill-switch for the misbehaving path until the structural fix
-/// (AI #6) lands.
+/// flip its value without rebuilding the engine.
 ///
 /// The pane is read/write — the toggle sends a `set_feature_flag` RPC
 /// and renders an in-flight indicator until the engine's

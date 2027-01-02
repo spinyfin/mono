@@ -33,9 +33,7 @@ pub mod human_setup;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-pub use boss_engine_planner_validation::{
-    DEFAULT_MAX_TASKS, ProjectPlanValidationOptions, validate_project_plan, validate_project_plan_with_options,
-};
+pub use boss_engine_planner_validation::validate_project_plan;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
@@ -682,18 +680,9 @@ pub fn validate_project_plan_payload(
     payload: &Value,
     context: &ProjectPlanValidationContext,
     execution_id: &str,
-    allow_mechanical_refactor_file_count_bypass: bool,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     let plan = decode_project_plan(payload)?;
-    let errors = validate_project_plan_with_options(
-        &plan,
-        context,
-        DEFAULT_MAX_TASKS,
-        ProjectPlanValidationOptions {
-            allow_mechanical_refactor_file_count_bypass,
-            ..Default::default()
-        },
-    );
+    let errors = validate_project_plan(&plan, context);
     if !errors.is_empty() {
         return Err(errors);
     }

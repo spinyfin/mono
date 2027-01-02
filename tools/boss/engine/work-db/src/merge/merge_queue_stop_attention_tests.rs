@@ -28,7 +28,6 @@ fn raise_at(db: &WorkDb, id: &str, kind: &str, at: i64) {
 /// A review chore with failing checks, engine-owned conflicts and `kind`'s name.
 fn seed_failing(kind: &str) -> (WorkDb, String, String) {
     let db = test_db();
-    db.set_merge_conflict_engine_owned(true).unwrap();
     let (product_id, id) = seed_review_chore(&db, kind);
     set_pr_fields(&db, &id, "fail", "mergeable");
     execute(

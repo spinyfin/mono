@@ -810,7 +810,6 @@ impl WorkerCompletionHandler {
         // gate, so a declaration can never launder a conflict GitHub still reports.
         if !defer_finalization
             && execution.kind != ExecutionKind::RevisionImplementation
-            && self.feature_flags.worker_terminal_policy().run_done
             && self.worker_signalled_no_op(execution_id)
         {
             on_heap(|| self.detect_and_file_unobserved_command_signal(&execution)).await;
@@ -1002,9 +1001,7 @@ impl WorkerCompletionHandler {
         }
         // PR publication is progress, not completion: an accepted wait must
         // hold before proposal, staged-URL, or SHA-delta inference can close us.
-        if self.feature_flags.is_enabled("completion_respects_declared_wait")
-            && let Some(outcome) =
-                self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
+        if let Some(outcome) = self.hold_for_declared_wait(&execution, self.resolve_bound_pr_url(&execution).as_deref())
         {
             // Preserve operator/escalation precedence and publish the wait through
             // the ordinary nudge hold path, retaining the expiry intent above.
@@ -1024,12 +1021,8 @@ impl WorkerCompletionHandler {
             .await;
         }
 
-        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
-        let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
-            on_heap(|| self.pr_created_from_proposal(&execution)).await
-        } else {
-            (None, false)
-        };
+        let (proposed_pr_url, pr_created_proposal_row_existed) =
+            on_heap(|| self.pr_created_from_proposal(&execution)).await;
         // A stamped delivery must use the same verified report requirement
         // at submission, Stop, and poller recovery, including revisions.
         if proposed_pr_url.is_none()
@@ -1796,21 +1789,6 @@ impl WorkerCompletionHandler {
                 // No bound `chore.pr_url` resolvable. Fall through to the
                 // existing branch-keyed cold-path detector (new-PR flow).
             }
-        }
-
-        // AI #5 feature-flag gate (incident 001 §5): the cold-path
-        // fallback is the path that produced the mis-binds in the
-        // incident. The human can flip this off in the macOS app
-        // debug pane to immediately suppress the path without a
-        // rebuild. When OFF, empty staging falls through to "no PR
-        // pushed" — the chore stays in `waiting_human` until the
-        // human resolves it by hand.
-        if !self.feature_flags.is_enabled("detect_pr_cold_fallback") {
-            tracing::info!(
-                execution_id,
-                "stop event: detect_pr_cold_fallback flag is OFF — skipping fallback",
-            );
-            return StopOutcome::FallbackDisabledByFlag;
         }
 
         let expected_branch = expected_branch_name(

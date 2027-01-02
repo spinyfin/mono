@@ -17,10 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boss_engine::work::WorkDb;
-
 use anyhow::{Context, Result, bail};
-use boss_client::{BossClient, Discovery};
+use boss_client::{BossClient, Discovery, RpcCallError};
 
 mod agents;
 mod api_client;
@@ -54,10 +52,11 @@ mod update;
 mod work_executions;
 mod work_wait;
 mod workspace;
+#[cfg(test)]
+use boss_protocol::FrontendRequest;
 use boss_protocol::{
-    DispatchAdmissionEntryPoint, FrontendEvent, FrontendRequest, HostedPaneState, HostedPaneStatus, LiveWorkerState,
-    MetricLiveEntry, ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem,
-    WorkRun,
+    DispatchAdmissionEntryPoint, FrontendEvent, HostedPaneState, HostedPaneStatus, LiveWorkerState, MetricLiveEntry,
+    ROSTER, RequestExecutionInput, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem, WorkRun, rpc,
 };
 use bossctl_offline_args::{
     DiagnoseArgs, DoctorAction, EnrollmentAction, GhostActiveArgs, GlobalArgs, LogsArgs, StateArgs, StatsArgs, TailArgs,
@@ -245,9 +244,8 @@ enum Command {
     },
     /// Query and manage engine counter / gauge metrics.
     ///
-    /// Every subcommand goes through the running engine's client API
-    /// (falling back to `state.db` only when the engine reports that
-    /// its `client_operator_api` switch is off). `list`, `show`,
+    /// Every subcommand goes through the running engine's client API and
+    /// needs a responding engine. `list`, `show`,
     /// `github`, and `host` return stored data (counter/gauge values
     /// may be up to 30s stale due to the flush window); `show --live`
     /// reads in-memory atomics directly, and `reset` clears both the
@@ -271,11 +269,12 @@ enum Command {
     },
     /// Register and manage remote SSH hosts in the Boss host registry.
     ///
-    /// All subcommands read or write `state.db` directly — they work
-    /// even when the engine is not running. The `local` host is
+    /// Every subcommand goes through the running engine's client API and
+    /// needs a responding engine. The `local` host is
     /// auto-registered at engine first start with capabilities
     /// discovered from the local machine; a remote host discovers its
-    /// capabilities over SSH when `hosts add` provisions it.
+    /// capabilities over SSH when the engine provisions it during
+    /// `hosts add`.
     Hosts {
         #[command(subcommand)]
         action: hosts::HostsAction,
@@ -295,9 +294,7 @@ enum Command {
     /// `ready` / `waiting_dependency` rows `cancelled` so dispatch will
     /// not spawn workers for moot work. `prune` runs retention cleanup
     /// of already-terminal rows through the running engine's client API
-    /// (falling back to `state.db` only when the engine reports that
-    /// its `client_operator_api` or `operator_retention_pass` switch is
-    /// off).
+    /// and needs a responding engine.
     Executions {
         #[command(subcommand)]
         action: ExecutionsAction,
@@ -349,8 +346,7 @@ enum Command {
     },
     /// Inspect and reclaim stored screenshot evidence (`boss attach`).
     ///
-    /// `list` reads stored evidence through the engine's client API (falling
-    /// back to `state.db` only when `client_operator_api` is disabled). `sweep`
+    /// `list` reads stored evidence through the engine's client API. `sweep`
     /// is on-demand retention: age window plus a total-bytes backstop,
     /// mirroring `codex-homes`/`grok-homes`. A running engine already sweeps on
     /// its own schedule; this verb runs it on demand through the running
@@ -367,9 +363,8 @@ enum Command {
     },
     /// Read-only inspection of `work_comments` and `answer_agent_runs` rows.
     ///
-    /// Asks the engine over its API, so it needs an engine that answers.
-    /// While the `client_operator_api` flag is off it reads `state.db`
-    /// directly. Exists so diagnosing a stuck comment thread or a missing
+    /// Asks the engine over its API, so it needs a responding engine.
+    /// Exists so diagnosing a stuck comment thread or a missing
     /// answer-agent reply doesn't require raw `sqlite3` against `state.db`.
     Comments {
         #[command(subcommand)]
@@ -1031,8 +1026,8 @@ enum WorkAction {
     Cancel { execution_id: String },
     /// Full execution history for a work item — every `work_executions`
     /// row regardless of status, oldest first, with the host each one
-    /// ran on. Reads through the engine's client API (falling back to
-    /// `state.db` only when `client_operator_api` is disabled).
+    /// ran on. Reads through the engine's client API, so it needs a
+    /// responding engine.
     /// Exec ids are ready to paste into `bossctl dispatch diagnose`.
     /// Includes the item's durable reconciliation history, even for attempts
     /// whose execution rows have been removed by retention.
@@ -1065,8 +1060,7 @@ enum ProposalsAction {
     /// Shows the full ledger — including `rejected`/`expired` history —
     /// per the design's §"UI visibility and provenance": the ledger is
     /// CLI-inspectable even though it gets no app-side UI surface. Reads
-    /// through the engine's client API (falling back to `state.db` only when
-    /// `client_operator_api` is disabled).
+    /// through the engine's client API, so it needs a responding engine.
     List {
         /// Restrict to proposals filed against this execution.
         #[arg(long)]
@@ -1106,8 +1100,7 @@ enum ProposalsAction {
 enum MetricsAction {
     /// List all registered counters and gauges with current value and
     /// last-update time. Queries stored rows through the running
-    /// engine's client API (falling back to `state.db` only when its
-    /// `client_operator_api` switch is off). Values may be up to 30s
+    /// engine's client API. Values may be up to 30s
     /// stale due to the flush interval.
     List {
         /// Filter to metrics whose name starts with this prefix
@@ -1121,8 +1114,7 @@ enum MetricsAction {
     },
     /// Show one metric with its description, current value, and
     /// metadata. Queries stored rows through the running engine's
-    /// client API by default (falling back to `state.db` only when its
-    /// `client_operator_api` switch is off); pass `--live` to read the
+    /// client API by default; pass `--live` to read the
     /// in-memory atomic directly (bypasses the 30s flush-staleness
     /// window).
     Show {
@@ -1142,8 +1134,7 @@ enum MetricsAction {
     /// spent, and the implied hourly rate against the 5000/hour budget.
     ///
     /// Queries the per-call `github_api_calls` rows through the running
-    /// engine's client API (falling back to `state.db` only when its
-    /// `client_operator_api` switch is off), which is what the
+    /// engine's client API, which is what the
     /// `github_api.*` counters cannot answer on their own: a counter is
     /// a monotonic total, and the GitHub budget is a rate over a
     /// rolling hour.
@@ -1157,8 +1148,7 @@ enum MetricsAction {
     },
     /// Current host-load sample (load average, CPU, memory, swap) and the
     /// retained series over a time window. Queries the running engine's
-    /// client API (falling back to `state.db` only when its
-    /// `client_operator_api` switch is off). Text output is in local
+    /// client API. Text output is in local
     /// time; `--json` carries UTC epoch milliseconds.
     Host {
         /// Look back this far: a number plus s/m/h/d (e.g. `30m`, `6h`,
@@ -1880,6 +1870,21 @@ pub(crate) fn retry_overrides() -> (bool, Option<u64>) {
     RETRY_OVERRIDES.get().copied().unwrap_or_default()
 }
 
+/// Adapt a typed RPC result to the CLI's existing error text while preserving
+/// the transport context, engine rejection message, and unexpected payload.
+fn typed_rpc_reply<T>(result: Result<T, RpcCallError>, sending: &str, rejected: &str) -> Result<T> {
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(RpcCallError::Transport(error)) => Err(error).context(sending.to_owned()),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected {rejected}: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    }
+}
+
 pub(crate) async fn connect(socket_path: &Option<String>) -> Result<BossClient> {
     let (no_retry, max_wait) = retry_overrides();
     let discovery = Discovery::from_env(socket_path.as_deref())
@@ -1903,37 +1908,6 @@ fn print_execution(json: bool, execution: &WorkExecution) {
             println!("  workspace: {p}");
         }
     }
-}
-
-/// Resolve the path to `state.db`. Checks `BOSS_DB_PATH` env var
-/// first (the same override the engine uses), then falls back to the
-/// default under `state_root` (which itself defaults to
-/// `$HOME/Library/Application Support/Boss`). The explicit
-/// `state_root` arg takes priority over `BOSS_DB_PATH`.
-pub(crate) fn resolve_db_path(state_root: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(root) = state_root {
-        return Ok(root.join("state.db"));
-    }
-    if let Some(path) = std::env::var_os("BOSS_DB_PATH") {
-        return Ok(PathBuf::from(path));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve Boss state.db: HOME is unset; pass --state-root"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Boss/state.db"))
-}
-
-/// Open an existing database for inspection without running migrations.
-pub(crate) fn open_state_db_read_only(state_root: Option<PathBuf>) -> Result<WorkDb> {
-    WorkDb::open_read_only(resolve_db_path(state_root)?).context("opening state.db for inspection")
-}
-
-/// Resolve `state.db`'s path via [`resolve_db_path`] and open it. This bundles
-/// the `resolve_db_path` + [`WorkDb::open_existing`] pair that every direct-DB command
-/// (`comments`, `work executions`, `executions prune`, `hosts`, …) repeats,
-/// attaching the standard `"opening state.db"` context on failure.
-pub(crate) fn open_state_db(state_root: Option<PathBuf>) -> Result<WorkDb> {
-    let db_path = resolve_db_path(state_root)?;
-    WorkDb::open_existing(db_path).context("opening state.db")
 }
 
 fn print_executions_prune(
@@ -1968,37 +1942,9 @@ fn print_executions_prune(
     }
 }
 
-fn executions_prune_from_db(
-    json: bool,
-    state_root: Option<PathBuf>,
-    older_than_days: i64,
-    keep_per_work_item: u32,
-    dry_run: bool,
-) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let policy = boss_engine::work::ExecutionRetentionPolicy {
-        max_age_secs: older_than_days.saturating_mul(24 * 60 * 60),
-        keep_per_work_item,
-    };
-    let now_epoch = now_epoch_ms() as i64 / 1000;
-    let outcome = db
-        .prune_terminal_executions(policy, now_epoch, dry_run)
-        .context("pruning terminal executions")?;
-    print_executions_prune(
-        json,
-        dry_run,
-        older_than_days,
-        keep_per_work_item,
-        outcome.deleted,
-        outcome.driver_homes_reclaimed,
-    );
-    Ok(())
-}
-
 /// `bossctl executions prune` — on-demand retention cleanup of terminal
 /// `work_executions` rows. Runs the pass through the running engine's client
-/// API; `state.db` is used only when the engine reports that
-/// `client_operator_api` or `operator_retention_pass` is off.
+/// API and needs a responding engine.
 async fn executions_prune(
     socket_path: &Option<String>,
     json: bool,
@@ -2012,34 +1958,29 @@ async fn executions_prune(
         max_total_bytes: 0,
         keep_per_work_item,
     };
-    if let Some(report) = retention_api::run_retention_pass(
+    let report = retention_api::run_retention_pass(
         socket_path,
         state_root.as_deref(),
         retention_api::RetentionTarget::Executions,
         policy,
         dry_run,
     )
-    .await?
-    {
-        print_executions_prune(
-            json,
-            dry_run,
-            older_than_days,
-            keep_per_work_item,
-            report.deleted,
-            report.driver_homes_reclaimed,
-        );
-        return Ok(());
-    }
-    executions_prune_from_db(json, state_root, older_than_days, keep_per_work_item, dry_run)
+    .await?;
+    print_executions_prune(
+        json,
+        dry_run,
+        older_than_days,
+        keep_per_work_item,
+        report.deleted,
+        report.driver_homes_reclaimed,
+    );
+    Ok(())
 }
 
 const LIST_ATTACHMENTS_PATH: &str = "/boss.client.v1.BoardService/ListAttachments";
 /// `bossctl attachments list` — stored screenshot evidence, newest first.
 ///
-/// Uses `BoardService.ListAttachments` over the engine's client API; falls back
-/// to the previous direct `state.db` read **only** when the engine reports
-/// `client_operator_api` disabled.
+/// Uses `BoardService.ListAttachments` over the engine's client API.
 async fn attachments_list(
     socket_path: &Option<String>,
     json: bool,
@@ -2054,11 +1995,10 @@ async fn attachments_list(
     .await?;
     let client = api.board_client();
     let mut offset = 0u64;
-    let mut fetched_any = false;
     let mut attachments: Vec<boss_protocol::WorkAttachment> = Vec::new();
     loop {
-        let outcome = api
-            .call_domain_outcome(LIST_ATTACHMENTS_PATH, || {
+        let response = api
+            .call_domain(LIST_ATTACHMENTS_PATH, || {
                 let mut client = client.clone();
                 let body = boss_protocol_client::v1::ListAttachmentsRequest {
                     work_item_id: work_item.clone(),
@@ -2066,53 +2006,23 @@ async fn attachments_list(
                 };
                 async move { client.list_attachments(api_client::request(body)).await }
             })
-            .await?;
-        match outcome {
-            api_client::ApiCallOutcome::Ok(response) => {
-                fetched_any = true;
-                let response = response.into_inner();
-                let next_offset = response.next_offset;
-                let page: Vec<boss_protocol::WorkAttachment> = response
-                    .attachments
-                    .into_iter()
-                    .map(boss_protocol_client_convert::attachment_from_proto)
-                    .collect::<Result<_, _>>()?;
-                attachments.extend(page);
-                match next_offset {
-                    Some(next) if next > offset => offset = next,
-                    Some(_) => {
-                        bail!("server returned non-advancing pagination offset for ListAttachments")
-                    }
-                    None => return render_attachments_list(json, &attachments),
-                }
+            .await?
+            .into_inner();
+        let next_offset = response.next_offset;
+        let page: Vec<boss_protocol::WorkAttachment> = response
+            .attachments
+            .into_iter()
+            .map(boss_protocol_client_convert::attachment_from_proto)
+            .collect::<Result<_, _>>()?;
+        attachments.extend(page);
+        match next_offset {
+            Some(next) if next > offset => offset = next,
+            Some(_) => {
+                bail!("server returned non-advancing pagination offset for ListAttachments")
             }
-            api_client::ApiCallOutcome::DisabledByFlag { flag, message } => {
-                if fetched_any {
-                    bail!(
-                        "engine disabled `{LIST_ATTACHMENTS_PATH}` mid-read: {message}; run `bossctl flags set {flag} on`"
-                    );
-                }
-                return attachments_list_from_db(json, state_root, work_item);
-            }
+            None => return render_attachments_list(json, &attachments),
         }
     }
-}
-
-/// Direct `state.db` read for `attachments list`, kept only while the
-/// `client_operator_api` kill switch is off.
-fn attachments_list_from_db(json: bool, state_root: Option<PathBuf>, work_item: Option<String>) -> Result<()> {
-    let db = open_state_db(state_root)?;
-    let attachments = match work_item {
-        Some(id) => {
-            let id = db
-                .resolve_work_item_ref_strict(&id)
-                .map_err(|err| anyhow::anyhow!("{err}"))?;
-            db.list_work_attachments_for_work_item(&id)
-                .context("listing attachments for work item")?
-        }
-        None => db.list_all_work_attachments().context("listing attachments")?,
-    };
-    render_attachments_list(json, &attachments)
 }
 
 fn render_attachments_list(json: bool, attachments: &[boss_protocol::WorkAttachment]) -> Result<()> {
@@ -2198,45 +2108,9 @@ fn print_attachments_sweep(
     }
 }
 
-async fn attachments_sweep_from_db(
-    json: bool,
-    state_root: Option<PathBuf>,
-    older_than_days: u64,
-    max_total_bytes: u64,
-    dry_run: bool,
-) -> Result<()> {
-    let store_root = resolve_db_path(state_root.clone())?
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve the Boss state root from the state.db path"))?;
-    let db = open_state_db(state_root)?;
-    let store = boss_engine::attachments::AttachmentStore::under_state_root(&store_root);
-    let policy = boss_engine::attachments::AttachmentRetentionPolicy::new(
-        std::time::Duration::from_secs(older_than_days.saturating_mul(24 * 60 * 60)),
-        max_total_bytes,
-    );
-    let outcome =
-        boss_engine::attachment_retention_sweep::run_one_pass_with_policy(&db, &store, &policy, dry_run).await;
-    let report = boss_protocol_client_operator::v1::RetentionReport {
-        scanned: outcome.scanned,
-        reclaimed_rows: outcome.reclaimed_rows,
-        deleted_blobs: outcome.deleted_blobs,
-        reclaimed_bytes: outcome.reclaimed_bytes,
-        skipped_live: outcome.skipped_live,
-        kept_in_policy: outcome.kept_in_policy,
-        orphans_deleted: outcome.orphans_deleted,
-        errors: outcome.errors,
-        ..Default::default()
-    };
-    print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
-    Ok(())
-}
-
 /// `bossctl attachments sweep` — on-demand evidence retention. Mirrors
 /// [`homes::homes_sweep`]: same age + total-bytes policy shape, same
-/// `--dry-run`. Runs the pass through the running engine's client API;
-/// `state.db` is used only when the engine reports that
-/// `client_operator_api` or `operator_retention_pass` is off.
+/// `--dry-run`. Runs the pass through the running engine's client API.
 async fn attachments_sweep(
     socket_path: &Option<String>,
     json: bool,
@@ -2250,19 +2124,16 @@ async fn attachments_sweep(
         max_total_bytes,
         keep_per_work_item: 0,
     };
-    if let Some(report) = retention_api::run_retention_pass(
+    let report = retention_api::run_retention_pass(
         socket_path,
         state_root.as_deref(),
         retention_api::RetentionTarget::Attachments,
         policy,
         dry_run,
     )
-    .await?
-    {
-        print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
-        return Ok(());
-    }
-    attachments_sweep_from_db(json, state_root, older_than_days, max_total_bytes, dry_run).await
+    .await?;
+    print_attachments_sweep(json, dry_run, older_than_days, max_total_bytes, &report);
+    Ok(())
 }
 
 /// Format a millisecond timestamp as a human-friendly relative age
@@ -2304,41 +2175,6 @@ struct MetricRow {
     value: i64,
     timestamp_ms: i64,
     stale: bool,
-}
-
-fn load_metric_rows(db_path: PathBuf, prefix: Option<&str>) -> Result<Vec<MetricRow>> {
-    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
-    let (counters, gauges) = db.metrics_load_all().context("reading metrics from state.db")?;
-
-    let mut rows: Vec<MetricRow> = counters
-        .into_iter()
-        .map(|c| {
-            MetricRow::builder()
-                .name(c.name)
-                .description(c.description)
-                .kind("counter")
-                .value(c.value as i64)
-                .timestamp_ms(c.updated_at_ms)
-                .stale(false)
-                .build()
-        })
-        .chain(gauges.into_iter().map(|g| {
-            MetricRow::builder()
-                .name(g.name)
-                .description(g.description)
-                .kind("gauge")
-                .value(g.value)
-                .timestamp_ms(g.observed_at_ms)
-                .stale(false)
-                .build()
-        }))
-        .collect();
-
-    if let Some(p) = prefix {
-        rows.retain(|r| r.name.starts_with(p));
-    }
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(rows)
 }
 
 fn print_metric_row_short(row: &MetricRow, now_ms: u128, name_width: usize) {
@@ -2397,27 +2233,17 @@ fn print_metric_rows(json: bool, rows: Vec<MetricRow>) {
     }
 }
 
-fn metrics_list_from_db(json: bool, state_root: Option<PathBuf>, prefix: Option<&str>) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, prefix)?;
-    print_metric_rows(json, rows);
-    Ok(())
-}
-
 async fn metrics_list(
     socket_path: &Option<String>,
     json: bool,
     state_root: Option<PathBuf>,
     prefix: Option<&str>,
 ) -> Result<()> {
-    if let Some(entries) =
-        metrics_api::list_metrics(socket_path, state_root.as_deref(), prefix.map(str::to_owned), false).await?
-    {
-        let rows = entries.into_iter().map(metric_row_from_live).collect();
-        print_metric_rows(json, rows);
-        return Ok(());
-    }
-    metrics_list_from_db(json, state_root, prefix)
+    let entries =
+        metrics_api::list_metrics(socket_path, state_root.as_deref(), prefix.map(str::to_owned), false).await?;
+    let rows = entries.into_iter().map(metric_row_from_live).collect();
+    print_metric_rows(json, rows);
+    Ok(())
 }
 
 fn print_stored_metric_show(json: bool, name: &str, row: Option<&MetricRow>) {
@@ -2463,14 +2289,6 @@ fn print_stored_metric_show(json: bool, name: &str, row: Option<&MetricRow>) {
     }
 }
 
-fn metrics_show_from_db(json: bool, state_root: Option<PathBuf>, name: &str) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let rows = load_metric_rows(db_path, None)?;
-    let row = rows.iter().find(|r| r.name == name);
-    print_stored_metric_show(json, name, row);
-    Ok(())
-}
-
 async fn metrics_show(
     socket_path: &Option<String>,
     json: bool,
@@ -2480,41 +2298,18 @@ async fn metrics_show(
 ) -> Result<()> {
     // `--live` has always ignored `--state-root`; keep that contract.
     let api_state_root = if live { None } else { state_root.as_deref() };
-    if let Some(entries) = metrics_api::list_metrics(socket_path, api_state_root, Some(name.to_owned()), live).await? {
-        if live {
-            let entry = entries.into_iter().find(|entry| entry.name == name);
-            print_metric_live_entry(json, name, entry.as_ref());
-        } else {
-            let row = entries
-                .into_iter()
-                .find(|entry| entry.name == name)
-                .map(metric_row_from_live);
-            print_stored_metric_show(json, name, row.as_ref());
-        }
-        return Ok(());
-    }
+    let entries = metrics_api::list_metrics(socket_path, api_state_root, Some(name.to_owned()), live).await?;
     if live {
-        return metrics_show_live(socket_path, json, name.to_owned()).await;
+        let entry = entries.into_iter().find(|entry| entry.name == name);
+        print_metric_live_entry(json, name, entry.as_ref());
+    } else {
+        let row = entries
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .map(metric_row_from_live);
+        print_stored_metric_show(json, name, row.as_ref());
     }
-    metrics_show_from_db(json, state_root, name)
-}
-
-async fn metrics_show_live(socket_path: &Option<String>, json: bool, name: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::MetricsShowLive { name: name.clone() })
-        .await
-        .context("sending MetricsShowLive")?;
-    match response {
-        FrontendEvent::MetricsShowLiveResult { entry } => {
-            print_metric_live_entry(json, &name, entry.as_ref());
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected metrics show --live: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    Ok(())
 }
 
 fn print_metric_live_entry(json: bool, name: &str, entry: Option<&MetricLiveEntry>) {
@@ -2689,38 +2484,8 @@ fn render_github_usage(
     }
 }
 
-fn metrics_github_from_db(json: bool, state_root: Option<PathBuf>, hours: u32) -> Result<()> {
-    let db_path = resolve_db_path(state_root)?;
-    let db = WorkDb::open_existing(db_path).context("opening state.db")?;
-    let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
-
-    let buckets = db
-        .github_api_usage_by_caller(since_ms)
-        .context("reading github_api_calls from state.db")?
-        .into_iter()
-        .map(|bucket| metrics_api::GithubUsageBucket {
-            caller: bucket.caller,
-            api: bucket.api,
-            calls: bucket.calls,
-            points: bucket.points,
-            calls_without_reading: bucket.calls_without_reading,
-            errors: bucket.errors,
-            rate_limited: bucket.rate_limited,
-        })
-        .collect();
-    let window = db
-        .github_api_usage_window(since_ms)
-        .context("reading github_api_calls window from state.db")?;
-    // A single sample spans zero time; treat the observed span as at
-    // least the gap between first and last row.
-    let span_ms = window.map(|(min, max)| max - min).unwrap_or(0);
-    render_github_usage(json, hours, since_ms, span_ms, buckets);
-    Ok(())
-}
-
 /// Per-subsystem GitHub API attribution over a time window. Queries the
-/// running engine's client API; `state.db` is used only when the engine
-/// reports that `client_operator_api` is off.
+/// running engine's client API.
 async fn metrics_github(
     socket_path: &Option<String>,
     json: bool,
@@ -2728,11 +2493,9 @@ async fn metrics_github(
     hours: u32,
 ) -> Result<()> {
     let since_ms = now_epoch_ms() as i64 - (hours as i64) * 3_600_000;
-    if let Some(reply) = metrics_api::github_usage(socket_path, state_root.as_deref(), since_ms).await? {
-        render_github_usage(json, hours, reply.since_epoch_ms, reply.observed_span_ms, reply.buckets);
-        return Ok(());
-    }
-    metrics_github_from_db(json, state_root, hours)
+    let reply = metrics_api::github_usage(socket_path, state_root.as_deref(), since_ms).await?;
+    render_github_usage(json, hours, reply.since_epoch_ms, reply.observed_span_ms, reply.buckets);
+    Ok(())
 }
 
 fn print_metrics_reset(json: bool, name: &Option<String>, counters_reset: u64, gauges_reset: u64) {
@@ -2765,36 +2528,10 @@ fn print_metrics_reset(json: bool, name: &Option<String>, counters_reset: u64, g
     }
 }
 
-async fn metrics_reset_legacy(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::MetricsReset { name: name.clone() })
-        .await
-        .context("sending MetricsReset")?;
-    match response {
-        FrontendEvent::MetricsResetDone {
-            name: returned_name,
-            counters_reset,
-            gauges_reset,
-        } => {
-            print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected metrics reset: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
-}
-
 async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<String>) -> Result<()> {
-    if let Some((returned_name, counters_reset, gauges_reset)) =
-        metrics_api::reset_metrics(socket_path, name.clone()).await?
-    {
-        print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
-        return Ok(());
-    }
-    metrics_reset_legacy(socket_path, json, name).await
+    let (returned_name, counters_reset, gauges_reset) = metrics_api::reset_metrics(socket_path, name).await?;
+    print_metrics_reset(json, &returned_name, counters_reset, gauges_reset);
+    Ok(())
 }
 
 /// One-shot diagnostic snapshot of the live-status pipeline. Mirrors
@@ -2804,17 +2541,12 @@ async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<St
 /// SHA + ANTHROPIC_API_KEY presence.
 async fn live_status_debug(socket_path: &Option<String>, json: bool) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::DebugLiveStatusPipeline)
-        .await
-        .context("sending DebugLiveStatusPipeline")?;
-    let report = match response {
-        FrontendEvent::LiveStatusDebugReportEvent { report } => report,
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected live-status debug: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    };
+    let report = typed_rpc_reply(
+        client.call(rpc::DebugLiveStatusPipeline).await,
+        "sending DebugLiveStatusPipeline",
+        "live-status debug",
+    )?
+    .report;
 
     if json {
         println!(

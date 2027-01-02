@@ -2,7 +2,7 @@
 //! infrastructure-classified job retry.
 
 use anyhow::{Context, Result, bail};
-use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, FrontendEvent, FrontendRequest};
+use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, FrontendEvent, rpc};
 use clap::Subcommand;
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -22,8 +22,8 @@ pub(crate) enum CiAction {
     /// For the unattended background coordinator, retries are permitted only
     /// when the failure is infrastructure-classified, bounded to at most one
     /// automatic retry per check per head commit (falling back to once per
-    /// PR/job per hour when `head_sha` is unknown or `bg_coordinator_infra_ci_rerun`
-    /// is off), and audited on the card and in the gatekeeper digest.
+    /// PR/job per hour when `head_sha` is unknown), and audited on the card
+    /// and in the gatekeeper digest.
     Retry {
         /// Pull request reference: `<repo#n>`, `<owner/repo#n>`, or full GitHub PR URL.
         #[arg(long)]
@@ -31,9 +31,7 @@ pub(crate) enum CiAction {
         /// Job/check name, step key, or provider job id. Omit to re-run all
         /// still-failed infrastructure-classified checks on the current PR head
         /// (skipping sibling checks that are already running or passed) or to
-        /// recover a failed build with no failed command. When
-        /// `bg_coordinator_infra_ci_rerun` is off, omit only for a failed build
-        /// with no failed command.
+        /// recover a failed build with no failed command.
         #[arg(long)]
         job: Option<String>,
         /// Short explanation of why the job is being retried (recorded in audit).
@@ -45,34 +43,29 @@ pub(crate) enum CiAction {
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiAction) -> Result<()> {
     let mut client = super::connect(socket_path).await?;
     match action {
-        CiAction::Log { pr, job } => {
-            let reply = client
-                .send_request(&FrontendRequest::ReadCiJobLog { run_id: None, pr, job })
-                .await
-                .context("reading CI job log")?;
-            match reply {
-                FrontendEvent::CiJobLog { log } => {
-                    println!("{}", render_log(&log, json)?);
-                    Ok(())
-                }
-                other => fail_reply("reading CI job log", other),
+        CiAction::Log { pr, job } => match client.call(rpc::ReadCiJobLog { run_id: None, pr, job }).await {
+            Ok(reply) => {
+                println!("{}", render_log(&reply.log, json)?);
+                Ok(())
             }
-        }
+            Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("reading CI job log"),
+            Err(boss_client::RpcCallError::Reply(event)) => fail_reply("reading CI job log", *event),
+        },
         CiAction::Retry { pr, job, reason } => {
-            let reply = client
-                .send_request(&FrontendRequest::RetryCiJob {
+            match client
+                .call(rpc::RetryCiJob {
                     pr,
                     job: job.unwrap_or_default(),
                     reason,
                 })
                 .await
-                .context("retrying CI job")?;
-            match reply {
-                FrontendEvent::CiJobRetried { receipt } => {
-                    println!("{}", render_retry(&receipt, json)?);
+            {
+                Ok(reply) => {
+                    println!("{}", render_retry(&reply.receipt, json)?);
                     Ok(())
                 }
-                other => fail_reply("retrying CI job", other),
+                Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("retrying CI job"),
+                Err(boss_client::RpcCallError::Reply(event)) => fail_reply("retrying CI job", *event),
             }
         }
     }

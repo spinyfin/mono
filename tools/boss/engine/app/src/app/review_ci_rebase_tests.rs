@@ -12,7 +12,6 @@ use boss_engine_merge_poller::{
 use boss_engine_runtime::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_execution_contracts::{CubeClient, CubeRepoHandle, CubeWorkspaceLease, RebaseOutcome};
-use boss_feature_flags::ConflictDeferralArm;
 use boss_trunk_client::{CallConfig, StaticTokenProvider, TrunkClient};
 use boss_work_db::WorkItemPatch;
 use tokio::sync::oneshot;
@@ -429,10 +428,6 @@ fn test_server(
     (state, temp)
 }
 
-fn enable_conflict_deferral(state: &ServerState) {
-    state.feature_flags.set("conflict_resolution_deferral", true).unwrap();
-}
-
 fn dispatch_ctx(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     Dispatch::builder()
         .server_state(server_state.clone())
@@ -453,8 +448,8 @@ fn make_session_sink() -> Arc<SessionSink> {
     ))
 }
 
-fn merge_when_ready_request(work_item_id: impl Into<String>) -> FrontendRequest {
-    FrontendRequest::MergeWhenReady {
+fn merge_when_ready_request(work_item_id: impl Into<String>) -> boss_protocol::rpc::MergeWhenReady {
+    boss_protocol::rpc::MergeWhenReady {
         work_item_id: work_item_id.into(),
         confirmed_revisions: vec![],
         design_plan_consent: None,
@@ -548,11 +543,6 @@ async fn ci_failure_behind_base_rebases_and_merges_when_green_for_odd_and_even_p
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral(&state);
-        assert_eq!(
-            state.feature_flags.conflict_deferral_arm(),
-            ConflictDeferralArm::Deferred
-        );
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-fail-behind", &pr_url, false, false);
         let sink = make_session_sink();
@@ -634,7 +624,6 @@ async fn ci_failure_exhausted_behind_base_rebases_and_merges_when_green() {
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral(&state);
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exh-behind", pr_url, true, trunk);
         let sink = make_session_sink();
@@ -859,11 +848,6 @@ async fn rebase_conflict_hands_off_to_existing_conflict_ladder_for_odd_and_even_
             direct_executor.clone(),
             cube.clone(),
             probe.clone(),
-        );
-        enable_conflict_deferral(&state);
-        assert_eq!(
-            state.feature_flags.conflict_deferral_arm(),
-            ConflictDeferralArm::Deferred
         );
 
         let (_product_id, chore_id) =
@@ -1259,44 +1243,6 @@ async fn rebase_conflict_on_trunk_records_superseded_intent_for_resubmit() {
         Some(boss_engine_merge_poller::trunk_merge::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
     );
     server.verify().await;
-}
-
-/// Merge on a behind CI-failed card refuses when mechanical rebase is off.
-#[tokio::test]
-async fn mechanical_rebase_flag_off_refuses_behind_ci_failed_merge() {
-    let server = MockServer::start().await;
-    let pr_url = "https://github.com/spinyfin/mono/pull/411";
-    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
-    let cube = RebaseCube::clean_pushed();
-    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BEHIND"), true);
-    let (state, _temp) = test_server(
-        trunk_client_for(server.uri()),
-        direct_executor.clone(),
-        cube.clone(),
-        probe.clone(),
-    );
-    state
-        .feature_flags
-        .set("conflict_ladder_mechanical_rebase", false)
-        .unwrap();
-    let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-flag-off", pr_url, false, false);
-    let sink = make_session_sink();
-
-    handle_merge_when_ready(dispatch_ctx(&state, &sink), merge_when_ready_request(chore_id.clone())).await;
-
-    let envelope = next_reply(&sink, "expected refusal").await;
-    match envelope.payload {
-        FrontendEvent::WorkError { message } => {
-            assert!(
-                message.contains("automatic rebasing is disabled"),
-                "unexpected refusal message: {message}"
-            );
-            assert_plain_merge_message(&message);
-        }
-        other => panic!("expected WorkError refusal, got {other:?}"),
-    }
-    assert_eq!(cube.rebase_calls(), 0);
-    assert!(direct_executor.calls().is_empty());
 }
 
 /// GitHub still reporting the pre-rebase head after a successful rebase is
@@ -2039,9 +1985,8 @@ async fn merge_click_replies_rebasing_onto_base_before_slow_rebase_completes() {
 
 /// A CI-blocked card whose PR already has a conflict resolution running, with
 /// one Merge click on it. Returns the reply and the state after the click.
-async fn click_merge_during_conflict_resolution(
-    engine_owns_conflicts: bool,
-) -> (FrontendEvent, Arc<ServerState>, String, &'static str, tempfile::TempDir) {
+async fn click_merge_during_conflict_resolution()
+-> (FrontendEvent, Arc<ServerState>, String, &'static str, tempfile::TempDir) {
     let server = MockServer::start().await;
     let pr_url = "https://github.com/spinyfin/mono/pull/429";
     let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
@@ -2054,10 +1999,6 @@ async fn click_merge_during_conflict_resolution(
         cube.clone(),
         probe.clone(),
     );
-    state
-        .work_db
-        .set_merge_conflict_engine_owned(engine_owns_conflicts)
-        .unwrap();
     let (product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-unrelated-conflict", pr_url, false, false);
     state
         .work_db
@@ -2097,7 +2038,7 @@ async fn click_merge_during_conflict_resolution(
 /// click is enough.
 #[tokio::test]
 async fn merge_click_during_a_conflict_resolution_keeps_the_request() {
-    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(true).await;
+    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution().await;
     match reply {
         FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
             assert_eq!(action, merge_when_ready::MergeAction::ResolvingConflicts.as_str());
@@ -2115,24 +2056,6 @@ async fn merge_click_during_a_conflict_resolution_keeps_the_request() {
             .unwrap(),
         "the card must show that the conflict is being resolved"
     );
-}
-
-/// Kill switch off: the click is refused with a retry instruction and records
-/// nothing.
-#[tokio::test]
-async fn merge_click_during_a_conflict_resolution_is_refused_with_the_switch_off() {
-    let (reply, state, chore_id, pr_url, _temp) = click_merge_during_conflict_resolution(false).await;
-    match reply {
-        FrontendEvent::WorkError { message } => {
-            assert_eq!(
-                message,
-                "Boss is resolving conflicts on this PR; click Merge again once it finishes."
-            );
-            assert_plain_merge_message(&message);
-        }
-        other => panic!("expected WorkError for unrelated conflict, got {other:?}"),
-    }
-    assert!(state.work_db.active_merge_intent(&chore_id, pr_url).unwrap().is_none());
 }
 
 /// With CI-fix budget remaining, a red rebased head spawns a CI-fix revision

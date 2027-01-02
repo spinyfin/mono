@@ -504,7 +504,7 @@ const PRODUCERS: &[Producer] = &[
     },
     // The merge poller's passes that only ever act on an open PR.
     Producer {
-        name: "speculative conflict prediction and stacked-PR offers (list_chores_pending_upkeep_check)",
+        name: "stacked-PR offers (list_chores_pending_upkeep_check)",
         stance: Stance::Excludes,
         seed: seed_in_review,
         nominated: |db| {
@@ -813,7 +813,7 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
     ),
     (
         "promote_active_candidate_review_events_unavailable",
-        "fail-open kill-switch drain when candidate_tasks is disabled at runtime; leaves stored candidates unreviewed and mints no execution or upkeep",
+        "fail-open kill-switch drain when candidate review is unavailable; leaves stored candidates unreviewed and mints no execution or upkeep",
     ),
     (
         "promote_active_gatekeeper_events_unavailable_matching",

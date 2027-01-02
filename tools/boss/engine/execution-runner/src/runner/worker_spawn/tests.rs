@@ -49,10 +49,7 @@ async fn first_prompt_sizes_by_driver_and_kind() {
                 &WorkItem::Chore(task),
                 workspace.path(),
                 None,
-                WorkerSpawnOpts::builder()
-                    .review_signal_checks(|_| &[])
-                    .run_done_proposals_seam_enabled(true)
-                    .build(),
+                WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
             )
             .await
             .unwrap();
@@ -67,7 +64,6 @@ async fn first_prompt_sizes_by_driver_and_kind() {
                 .boss_event_path(std::path::PathBuf::from("/tmp/boss-event"))
                 .execution_kind(kind.as_str())
                 .worker_kind(worker_kind_for_execution(&kind))
-                .run_done_proposals_seam_enabled(true)
                 .build();
             let preamble = driver.agent_rules_preamble(true);
             let rules = render_claude_md(&input, &preamble, driver.descriptor().config_dir);
@@ -95,13 +91,13 @@ async fn first_prompt_sizes_by_driver_and_kind() {
 }
 
 #[tokio::test]
-async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_flags() {
+async fn compose_worker_spawn_uses_native_command_waiting() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
     let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
-        .id("exec_wait_flags")
-        .work_item_id("task-wait-flags")
+        .id("exec_native_wait")
+        .work_item_id("task-native-wait")
         .kind(ExecutionKind::ChoreImplementation)
         .status(ExecutionStatus::Running)
         .repo_remote_url("git@github.com:org/repo.git")
@@ -109,8 +105,8 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
         .created_at("2026-05-15T00:00:00Z")
         .build();
     let task = Task::builder()
-        .id("task-wait-flags")
-        .product_id("prod-wait-flags")
+        .id("task-native-wait")
+        .product_id("prod-native-wait")
         .kind(TaskKind::Chore)
         .name("Widget import")
         .description("Implement widget import.")
@@ -119,27 +115,7 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
         .updated_at("2026-05-15T00:00:00Z")
         .driver("claude")
         .build();
-    let native = compose_worker_spawn(
-        &db,
-        "worker-wait",
-        &execution,
-        &WorkItem::Chore(task.clone()),
-        workspace.path(),
-        None,
-        WorkerSpawnOpts::builder()
-            .review_signal_checks(|_| &[])
-            .bazel_workspace(true)
-            .run_done_proposals_seam_enabled(true)
-            .build(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        !native.prompt_text.contains("behind `propose wait`"),
-        "{}",
-        native.prompt_text
-    );
-    let rolled = compose_worker_spawn(
+    let composed = compose_worker_spawn(
         &db,
         "worker-wait",
         &execution,
@@ -149,16 +125,19 @@ async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_fla
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
             .bazel_workspace(true)
-            .run_done_proposals_seam_enabled(true)
-            .disable_native_command_waiting(true)
             .build(),
     )
     .await
     .unwrap();
     assert!(
-        rolled.prompt_text.contains("behind `propose wait`"),
+        !composed.prompt_text.contains("behind `propose wait`"),
         "{}",
-        rolled.prompt_text
+        composed.prompt_text
+    );
+    assert!(
+        !composed.prompt_text.contains("keep polling a still-running command"),
+        "{}",
+        composed.prompt_text
     );
 }
 
@@ -292,11 +271,6 @@ mod reviewer_pool_policy_tests {
             boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id("auto-worker-1"),
             None
         );
-        let pinned =
-            boss_engine_storage_values::pool_policy::pool_dispatch_policy_for_worker_id_with("auto-worker-1", false)
-                .expect("kill switch off restores the Claude/Opus pin");
-        assert_eq!(pinned.driver, "claude");
-        assert_eq!(pinned.model_tier, crate::effort::PoolModelTier::Strong);
     }
 
     #[test]
@@ -943,7 +917,6 @@ mod compose_worker_spawn_tests {
             workspace.path(),
             None,
             WorkerSpawnOpts {
-                run_done_proposals_seam_enabled: true,
                 ..WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build()
             },
         )
@@ -982,7 +955,6 @@ mod compose_worker_spawn_tests {
             .events_socket_path(workspace.path().join("events.sock"))
             .boss_event_path(workspace.path().join("boss-event"))
             .worker_kind(crate::worker_setup::worker_kind_for_execution(&execution.kind))
-            .run_done_proposals_seam_enabled(true)
             .build();
         let rules = crate::worker_setup::render_claude_md(&input, "", ".claude");
         assert!(!rules.contains("## Write questions for someone arriving cold"));
@@ -1012,7 +984,6 @@ mod compose_worker_spawn_tests {
             workspace.path(),
             None,
             WorkerSpawnOpts {
-                run_done_proposals_seam_enabled: true,
                 ..WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build()
             },
         )
@@ -1039,7 +1010,6 @@ mod compose_worker_spawn_tests {
             .events_socket_path(workspace.path().join("events.sock"))
             .boss_event_path(workspace.path().join("boss-event"))
             .worker_kind(crate::worker_setup::worker_kind_for_execution(&execution.kind))
-            .run_done_proposals_seam_enabled(true)
             .build();
         let rules = crate::worker_setup::render_claude_md(&input, "", ".claude");
         assert!(!rules.contains("## Write questions for someone arriving cold"));
@@ -2047,32 +2017,6 @@ mod compose_worker_spawn_tests {
             .created_at("2026-05-15T00:00:00Z")
             .build();
         let work_item = task_without_pr("cmp_missing");
-        // The kill switch turned off restores the previous prompt.
-        let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-            workspace.path().join("feature-flags.toml"),
-        ));
-        flags
-            .set(crate::feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG, false)
-            .unwrap();
-        let previous = compose_worker_spawn(
-            &db,
-            "worker-1",
-            &execution,
-            &work_item,
-            workspace.path(),
-            None,
-            WorkerSpawnOpts::builder()
-                .review_signal_checks(|_| &[])
-                .feature_flags(flags)
-                .build(),
-        )
-        .await
-        .expect("previous-format spawn must compose");
-        let previous_template =
-            boss_review_guide::render_prompt_in(boss_review_guide::GuideFormat::Previous, &metadata);
-        assert!(previous.prompt_text.starts_with(&previous_template));
-        assert_bazel_caching_rule(&previous.prompt_text);
-
         let composed = compose_worker_spawn(
             &db,
             "worker-1",
@@ -2084,8 +2028,7 @@ mod compose_worker_spawn_tests {
         )
         .await
         .expect("review-guide spawn must compose");
-        // A guide run builds nothing, so the concise format drops the Bazel
-        // caching rule; only the previous format (kill switch off) keeps it.
+        // A guide run builds nothing, so it drops the Bazel caching rule.
         assert!(!composed.prompt_text.contains("Trust Bazel's caching"));
         assert!(composed.prompt_text.starts_with(&template));
         // Review guides currently resolve to Codex; exercise the same final
@@ -2655,7 +2598,7 @@ fn source_mention_does_not_replace_effort_instructions() {
     ));
     assert!(prompt.contains("Automatic application stops at `large`"));
     assert!(prompt.contains("only a human can set `max`"));
-    assert!(prompt.contains("`auto_apply_effort_escalation` enabled (the default)"));
+    assert!(prompt.contains("Effort changes up to `large` for work with an effort field apply immediately"));
     assert!(prompt.contains(
         "Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention."
     ));
@@ -2900,51 +2843,4 @@ fn automation_triage_spawn_resolves_the_cheap_tier_on_each_allocated_driver() {
         assert_eq!(cfg.effort_level, Some(EffortLevel::Small), "{slug}");
         assert_eq!(cfg.reasoning, Some(ReasoningMode::Standard), "{slug}");
     }
-}
-
-#[test]
-fn automation_triage_spawn_restores_pinned_pool_and_omits_effort_when_kill_switch_off() {
-    let registry = crate::driver::DriverRegistry::default();
-    let product = boss_protocol::Product::builder()
-        .id("prod_1")
-        .name("P")
-        .slug("p")
-        .description("")
-        .status("active")
-        .created_at("1")
-        .updated_at("1")
-        .build();
-    let work_item = WorkItem::Product(product);
-    let execution = WorkExecution::builder()
-        .id("exec_1")
-        .work_item_id("auto_1")
-        .kind(ExecutionKind::AutomationTriage)
-        .status(boss_protocol::ExecutionStatus::Ready)
-        .repo_remote_url("https://github.com/org/repo.git")
-        .created_at("1")
-        .build();
-    let pool_policy = pool_dispatch_policy_for_worker_id_with("auto-worker-1", false);
-    assert!(
-        pool_policy.is_some(),
-        "kill switch off must restore the automation pool pin"
-    );
-    let params = MainPoolSpawnParams::builder()
-        .execution(&execution)
-        .work_item(&work_item)
-        .maybe_pool_policy(pool_policy)
-        .maybe_allocated_driver(Some("codex"))
-        .unpin_automation_triage(false)
-        .build();
-    let cfg = resolve_main_pool_spawn_config(&registry, &params, false, false, &mut Default::default()).unwrap();
-    assert_eq!(cfg.driver, boss_protocol::DRIVER_SLUG_CLAUDE);
-    let claude_strong = (registry
-        .get(boss_protocol::DRIVER_SLUG_CLAUDE)
-        .unwrap()
-        .descriptor()
-        .model_menu
-        .model_for_reasoning)(ReasoningMode::Investigation);
-    assert_eq!(cfg.model, claude_strong);
-    assert_eq!(cfg.effort_level, None);
-    assert_eq!(cfg.effort_value, None);
-    assert_eq!(cfg.reasoning, None);
 }

@@ -10,7 +10,7 @@ extension DiffNSView {
             $0.canRevealHiddenContext && $0.hasCompleteContents
         }
         guard highlighter != nil || contents != nil || hasLocalContext else { return nil }
-        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents)
+        let store = SyntaxStore(document: document, highlighter: highlighter, contents: contents, contextPolicy: contextPolicy)
         store.onUpdate = { [weak self] in self?.apply($0) }
         return store
     }
@@ -32,6 +32,22 @@ extension DiffNSView {
         }
         store.need(files)
         contents?.prefer(files.map { model.document.files[$0].id })
+        awaitFirstContext(from: store, in: model, clip: clip)
+    }
+
+    /// Holds the first draw of the files about to appear, for at most
+    /// `contextWait`, so that context which needs no fetch is part of it.
+    private func awaitFirstContext(from store: SyntaxStore, in model: DiffLayout, clip: CGRect) {
+        guard !isAwaitingContext, contextPolicy != .patch,
+              let first = model.file(atOffset: clip.minY),
+              let last = model.file(atOffset: clip.maxY - 1) else { return }
+        let unseen = (first...max(first, last)).filter {
+            !model.collapsed.contains($0) && !canvas.displayedFiles.contains($0)
+        }
+        guard !unseen.isEmpty else { return }
+        isAwaitingContext = true
+        defer { isAwaitingContext = false }
+        store.waitForContext(unseen, atMost: contextWait)
     }
 
     private func apply(_ update: SyntaxStore.Update) {
@@ -59,8 +75,12 @@ extension DiffNSView {
             stickyHeader.needsDisplay = true
         case let .contextLoading(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextLoading(file: file) }
-        case let .context(file, contents):
-            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.setContextContents(contents, ofFile: file) }
+        case let .context(file, contents, windows):
+            let opening = !canvas.displayedFiles.contains(file)
+            mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+                $0.setContextContents(contents, ofFile: file, windows: windows, opening: opening)
+            }
+            stickyHeader.needsDisplay = true
         case let .contextUnavailable(file):
             mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) { $0.clearContext(ofFile: file) }
         }
@@ -68,12 +88,23 @@ extension DiffNSView {
 
     /// Applies prose wrap offsets for `file` while keeping the line under the
     /// sticky header pinned in place (and leaves off-screen files wrapped
-    /// before they are shown).
+    /// before they are shown). Only arrivals for files below the viewport
+    /// avoid dismissing annotations and resetting every accessibility element;
+    /// files in or above the visible area still affect it. Wrapping-off
+    /// storage also leaves annotations and accessibility elements untouched.
     private func applyWrapInfo(_ info: DiffLayout.FileWrapInfo?, forFile file: Int) {
+        guard let model else { return }
+        if !model.wrapsLines {
+            storeWrapInfoWithoutLayoutChange(info, ofFile: file)
+            repaint(file: file)
+            return
+        }
         var changed = false
-        mutateLayoutKeepingPlace { changed = $0.setWrapInfo(info, ofFile: file) }
-        if changed, let model {
-            measure(model, shrink: true)
+        mutateLayoutKeepingPlace(file: file, isBackgroundContextUpdate: true) {
+            changed = $0.setWrapInfo(info, ofFile: file)
+        }
+        if changed, let current = self.model {
+            measure(current, shrink: true)
         } else {
             repaint(file: file)
         }
@@ -113,5 +144,6 @@ extension DiffNSView {
             widen(to: CGFloat(columns) * model.metrics.advance)
         }
         startMoveDetection()
+        scheduleInlineMissingReport()
     }
 }

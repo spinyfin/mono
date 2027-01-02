@@ -7,7 +7,7 @@
 
 use super::*;
 
-pub(super) async fn handle_list_conflict_resolutions(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_list_conflict_resolutions(ctx: Dispatch, req: boss_protocol::rpc::ListConflictResolutions) {
     let Dispatch {
         server_state,
         work_db,
@@ -15,15 +15,12 @@ pub(super) async fn handle_list_conflict_resolutions(ctx: Dispatch, req: Fronten
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::ListConflictResolutions {
+    let boss_protocol::rpc::ListConflictResolutions {
         product_id,
         status,
         work_item_id,
         limit,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // Mirror of `ListCiRemediations`: a bare short id must resolve to a
     // canonical id before it reaches the DB filter, or it silently
     // matches nothing (or, worse, a coincidentally-numbered wrong row).
@@ -48,16 +45,14 @@ pub(super) async fn handle_list_conflict_resolutions(ctx: Dispatch, req: Fronten
     }
 }
 
-pub(super) async fn handle_get_conflict_resolution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_conflict_resolution(ctx: Dispatch, req: boss_protocol::rpc::GetConflictResolution) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetConflictResolution { attempt_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetConflictResolution { attempt_id } = req;
     {
         match work_db.get_conflict_resolution(&attempt_id) {
             Ok(Some(attempt)) => send_response(&sink, &request_id, FrontendEvent::ConflictResolution { attempt }),
@@ -73,16 +68,14 @@ pub(super) async fn handle_get_conflict_resolution(ctx: Dispatch, req: FrontendR
     }
 }
 
-pub(super) async fn handle_get_conflict_hotspots(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_conflict_hotspots(ctx: Dispatch, req: boss_protocol::rpc::GetConflictHotspots) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetConflictHotspots { product_id, top } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetConflictHotspots { product_id, top } = req;
     {
         // Read-only aggregation surface for `boss engine conflicts
         // hotspots`. No auth gate, same reasoning as
@@ -96,7 +89,7 @@ pub(super) async fn handle_get_conflict_hotspots(ctx: Dispatch, req: FrontendReq
     }
 }
 
-pub(super) async fn handle_retry_conflict_resolution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_retry_conflict_resolution(ctx: Dispatch, req: boss_protocol::rpc::RetryConflictResolution) {
     let Dispatch {
         server_state,
         work_db,
@@ -104,9 +97,7 @@ pub(super) async fn handle_retry_conflict_resolution(ctx: Dispatch, req: Fronten
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RetryConflictResolution { attempt_id } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::RetryConflictResolution { attempt_id } = req;
     {
         match work_db.retry_conflict_resolution(&attempt_id) {
             Ok(Some(attempt)) => {
@@ -181,7 +172,10 @@ pub(super) async fn handle_retry_conflict_resolution(ctx: Dispatch, req: Fronten
     }
 }
 
-pub(super) async fn handle_abandon_conflict_resolution(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_abandon_conflict_resolution(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::AbandonConflictResolution,
+) {
     let Dispatch {
         server_state,
         work_db,
@@ -189,9 +183,7 @@ pub(super) async fn handle_abandon_conflict_resolution(ctx: Dispatch, req: Front
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::AbandonConflictResolution { attempt_id, reason } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::AbandonConflictResolution { attempt_id, reason } = req;
     {
         match work_db.mark_conflict_resolution_abandoned(&attempt_id, &reason) {
             Ok(Some(attempt)) => {
@@ -238,21 +230,21 @@ pub(super) async fn handle_abandon_conflict_resolution(ctx: Dispatch, req: Front
     }
 }
 
-pub(super) async fn handle_mark_conflict_resolution_failed(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_mark_conflict_resolution_failed(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::MarkConflictResolutionFailed,
+) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::MarkConflictResolutionFailed {
+    let boss_protocol::rpc::MarkConflictResolutionFailed {
         attempt_id,
         reason,
         evidence,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match run_writes::conflict_mark_failed(&server_state, &attempt_id, &reason, evidence.as_ref(), None).await {
         Ok(run_writes::ConflictMarked::ArchitecturalMismatch(attempt)) => {
             send_response(
@@ -272,23 +264,23 @@ pub(super) async fn handle_mark_conflict_resolution_failed(ctx: Dispatch, req: F
     }
 }
 
-pub(super) async fn handle_record_producer_side_conflict(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_record_producer_side_conflict(
+    ctx: Dispatch,
+    req: boss_protocol::rpc::RecordProducerSideConflict,
+) {
     let Dispatch {
         server_state,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RecordProducerSideConflict {
+    let boss_protocol::rpc::RecordProducerSideConflict {
         execution_id,
         head_branch,
         base_branch,
         conflicted_files,
         deterministic_resolvers,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // Worker-facing telemetry surface. `User` tier, like
     // `mark_conflict_resolution_failed`: the only state change is a fresh,
     // self-contained `conflict_resolutions` row.

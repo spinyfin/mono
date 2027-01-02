@@ -145,24 +145,6 @@ pub(crate) fn openrouter_model_scoped_holds_enabled(conn: &Connection) -> Result
 /// and eligibility live on the collected [`boss_feature_flags::RouteTrialSpec`].
 pub use boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG;
 
-/// Live kill switch for unpinned automation triage. Absent or anything other
-/// than `"false"` is on (the registry default), matching Bedrock's mirror.
-pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "unpin_automation_triage")
-}
-
-/// Live kill switch for the zero-share capability fallback. Absent or
-/// anything other than `"false"` is on (the registry default).
-pub(crate) fn zero_share_capability_fallback_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "zero_share_capability_fallback")
-}
-
-/// Live kill switch for skipping traffic-split drivers that no enabled host
-/// can run. Absent or anything other than `"false"` is on.
-pub(crate) fn traffic_split_host_capability_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_enabled(conn, "traffic_split_host_capability")
-}
-
 /// Live kill switch for keeping drivers that cannot launch remotely off remote
 /// hosts. Absent or anything other than `"false"` is on.
 pub(crate) fn local_only_driver_host_placement_enabled(conn: &Connection) -> Result<bool> {
@@ -622,12 +604,6 @@ impl WorkDb {
         load_driver_traffic_split_conn(&conn)
     }
 
-    /// Live `unpin_automation_triage` kill switch. Missing metadata is on.
-    pub fn unpin_automation_triage_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        unpin_automation_triage_enabled(&conn)
-    }
-
     /// Persist `split`, or fail without writing anything when it does not
     /// sum to exactly 100. Nothing is clamped, redistributed, or normalised
     /// — an invalid split is the caller's error to surface, and
@@ -890,9 +866,7 @@ fn standard_path_independently_enabled_at_zero_share_conn(
 
 fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -> Result<Vec<&'static str>> {
     let mut dropped = Vec::new();
-    if traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-    {
+    if let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)? {
         dropped = drivers
             .iter()
             .copied()
@@ -903,18 +877,8 @@ fn filter_by_enabled_hosts(conn: &Connection, drivers: &mut Vec<&'static str>) -
     Ok(dropped)
 }
 
-fn sole_capable_driver(
-    capable: &[&'static str],
-    launchable_capable: &[&'static str],
-    eligible: &[&'static str],
-    zero_share_capability_fallback: bool,
-) -> Option<&'static str> {
-    let sole_capable = if zero_share_capability_fallback {
-        launchable_capable
-    } else {
-        capable
-    };
-    if let [driver] = sole_capable
+fn sole_capable_driver(launchable_capable: &[&'static str], eligible: &[&'static str]) -> Option<&'static str> {
+    if let [driver] = launchable_capable
         && eligible.contains(driver)
     {
         Some(*driver)
@@ -928,10 +892,8 @@ fn zero_share_fallback_driver(
     capable: &[&'static str],
     launchable_capable: &[&'static str],
     eligible: &[&'static str],
-    zero_share_capability_fallback: bool,
 ) -> Option<&'static str> {
-    if zero_share_capability_fallback
-        && !eligible.is_empty()
+    if !eligible.is_empty()
         && !launchable_capable.is_empty()
         && capable.iter().all(|driver| split.share_for(driver) == Some(0))
     {
@@ -986,17 +948,8 @@ fn capability_fallback_still_targets_driver_conn(
         launchable_capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
         capable.retain(|slug| *slug != DRIVER_SLUG_OPENROUTER);
     }
-    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
-    let target =
-        sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback).or_else(|| {
-            zero_share_fallback_driver(
-                split,
-                &capable,
-                &launchable_capable,
-                &eligible,
-                zero_share_capability_fallback,
-            )
-        });
+    let target = sole_capable_driver(&launchable_capable, &eligible)
+        .or_else(|| zero_share_fallback_driver(split, &capable, &launchable_capable, &eligible));
     Ok(target == Some(driver))
 }
 
@@ -1263,13 +1216,11 @@ pub(crate) fn decide_execution_driver_for_probe(
     // Guides have a fixed Codex profile, including when their comparison id
     // has no task row. Revalidate that driver instead of clearing its hold
     // through the missing-task default path.
-    let unpin_automation = unpin_automation_triage_enabled(conn)?;
-    if let Some(pool_driver) =
-        boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind_with(&kind, unpin_automation)
-            .or_else(|| {
-                (kind == ExecutionKind::PrReviewGuide)
-                    .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
-            })
+    if let Some(pool_driver) = boss_engine_storage_values::pool_policy::pool_driver_slug_for_execution_kind(&kind)
+        .or_else(|| {
+            (kind == ExecutionKind::PrReviewGuide)
+                .then_some(boss_engine_storage_values::pool_policy::REVIEW_GUIDE_DRIVER)
+        })
     {
         let available = if matches!(kind, ExecutionKind::PrReview | ExecutionKind::PrReviewGuide) {
             crate::driver_exhaustion::available_drivers_for_review_pool(conn, &[pool_driver], probe)?
@@ -1556,10 +1507,6 @@ fn allocate_from_task_kind(
     probe: Option<&str>,
 ) -> Result<ProbeDriverRouting> {
     let bedrock_traffic = bedrock_traffic_allocation_enabled(conn)?;
-    // Kill switch: off restores strict "zero means zero" routing, where a
-    // sole capable driver is pinned only by the capability gate alone and
-    // no zero-share fallback exists.
-    let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
     // Both arms and treatment overflow use the same host-capable pool. A
     // family cannot enter a trial whose candidate has no enabled host.
@@ -1609,8 +1556,7 @@ fn allocate_from_task_kind(
         launchable_capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
         capable.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
     }
-    if let Some(driver) = sole_capable_driver(&capable, &launchable_capable, &eligible, zero_share_capability_fallback)
-    {
+    if let Some(driver) = sole_capable_driver(&launchable_capable, &eligible) {
         let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
         return enforce_concurrency_limit(
             conn,
@@ -1642,13 +1588,7 @@ fn allocate_from_task_kind(
         // funded driver is capability-eligible but excluded by a kill
         // switch, launch restriction, model override, or tier restriction:
         // those remain real zeroes for ordinary work.
-        if let Some(driver) = zero_share_fallback_driver(
-            split,
-            &capable,
-            &launchable_capable,
-            &eligible,
-            zero_share_capability_fallback,
-        ) {
+        if let Some(driver) = zero_share_fallback_driver(split, &capable, &launchable_capable, &eligible) {
             let exhausted = crate::driver_exhaustion::available_drivers(conn, &[driver], probe)?.exhausted;
             return enforce_concurrency_limit(
                 conn,
@@ -1895,6 +1835,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     routing: &ProbeDriverRouting,
 ) -> Result<bool> {
     let decision = &routing.decision;
+    let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let split_json = {
         let mut snapshot = match decision.split_at_decision {
             Some(split) => serde_json::to_value(split)?,
@@ -1906,12 +1847,10 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
         if !snapshot.is_null() {
             if let Some(split) = decision.split_at_decision {
                 let mut exclusions = split.zero_share_exclusions();
-                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let now = now_epoch_s;
                 let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
                 let refusals = crate::driver_cli_admission::refusals(conn)?;
-                if traffic_split_host_capability_enabled(conn)?
-                    && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-                {
+                if let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)? {
                     for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
                         if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
                             exclusions.push(host_capability_exclusion(driver));
@@ -1932,10 +1871,12 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                         }
                     }
                     if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
-                        exclusions.push(format!(
-                            "{driver}: quota exhausted until {}",
+                        let until = if entries.get(driver).is_some_and(|entry| entry.is_rolling_probe_hold()) {
+                            "<probe-hold>".to_owned()
+                        } else {
                             boss_engine_utils::iso8601::format_epoch_iso8601(until)
-                        ));
+                        };
+                        exclusions.push(format!("{driver}: quota exhausted until {until}"));
                     }
                 }
                 snapshot["exclusions"] = serde_json::to_value(exclusions)?;
@@ -1978,7 +1919,13 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     let changed = match previous {
         None => true,
         Some((prev_driver, prev_reason, prev_split)) => {
-            prev_driver != decision.driver || prev_reason != decision.reason || prev_split != split_json
+            prev_driver != decision.driver
+                || prev_reason != decision.reason
+                || !crate::driver_exhaustion::split_json_equal_ignoring_rolling_probe_hold(
+                    prev_split.as_deref(),
+                    split_json.as_deref(),
+                    now_epoch_s,
+                )
         }
     };
     conn.execute(
@@ -2026,6 +1973,43 @@ pub(crate) mod sol_selection {
     /// never push work off Sol.
     const FAILURE_STATUSES: &str = "'failed','abandoned'";
 
+    /// Replace Sol escalation triggers so runs ending with an owner question
+    /// (while `owner_question_neutral_run` is enabled) do not permanently add
+    /// the work item to `sol_failed_work_items`, and `run_done_outcome='blocked'`
+    /// only fires once the execution is terminal.
+    pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
+        let awaiting = boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER;
+        let flag_key = crate::post_start_streak::OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY;
+        let not_owner_question = |prefix: &str| {
+            format!(
+                "NOT (COALESCE({prefix}terminal_cause, '') = '{awaiting}' AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')"
+            )
+        };
+        let exec_not_oq = not_owner_question("NEW.");
+        let run_not_oq = not_owner_question("");
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS sol_failure_execution;
+             DROP TRIGGER IF EXISTS sol_failure_run;
+             CREATE TRIGGER sol_failure_execution
+             AFTER UPDATE OF status, model, run_undeclared_at, run_done_outcome, terminal_cause ON work_executions
+             WHEN NEW.model='{SOL_MODEL}'
+               AND {exec_not_oq}
+               AND (NEW.status IN ({FAILURE_STATUSES})
+                    OR NEW.run_undeclared_at IS NOT NULL
+                    OR (NEW.run_done_outcome='blocked'
+                        AND NEW.status IN ('completed','failed','abandoned','cancelled','orphaned')))
+             BEGIN INSERT OR IGNORE INTO sol_failed_work_items VALUES (NEW.work_item_id); END;
+             CREATE TRIGGER sol_failure_run
+             AFTER UPDATE OF status ON work_runs
+             WHEN NEW.status IN ({FAILURE_STATUSES})
+             BEGIN INSERT OR IGNORE INTO sol_failed_work_items
+                 SELECT work_item_id FROM work_executions WHERE id=NEW.execution_id
+                 AND (model='{SOL_MODEL}' OR NEW.model='{SOL_MODEL}')
+                 AND {run_not_oq}; END;"
+        ))?;
+        Ok(())
+    }
+
     #[work_db_boundary::instrument]
     impl WorkDb {
         pub fn get_codex_sol_percentage(&self) -> Result<u8> {
@@ -2063,14 +2047,19 @@ pub(crate) mod sol_selection {
             let percentage = percentage(&tx)?;
             // A failed run also counts: some recovery paths reuse an execution row.
             // A durable prior failure never clears when a later Astra retry succeeds.
+            let awaiting = boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER;
+            let flag_key = crate::post_start_streak::OWNER_QUESTION_NEUTRAL_RUN_METADATA_KEY;
             let escalated: bool = tx.query_row(
                 &format!(
                     "SELECT EXISTS (SELECT 1 FROM sol_failed_work_items WHERE work_item_id=?1) OR EXISTS (
                 SELECT 1 FROM work_executions e
                 WHERE e.work_item_id=?1 AND e.model=?2
+                  AND NOT (COALESCE(e.terminal_cause, '') = '{awaiting}'
+                       AND COALESCE((SELECT value FROM metadata WHERE key = '{flag_key}'), 'true') <> 'false')
                   AND (e.status IN ({FAILURE_STATUSES})
                        OR e.run_undeclared_at IS NOT NULL
-                       OR e.run_done_outcome='blocked'
+                       OR (e.run_done_outcome='blocked'
+                           AND e.status IN ('completed','failed','abandoned','cancelled','orphaned'))
                        OR EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id=e.id
                            AND r.status IN ({FAILURE_STATUSES})))
             )"

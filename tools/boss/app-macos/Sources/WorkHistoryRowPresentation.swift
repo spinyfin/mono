@@ -10,6 +10,9 @@ struct WorkHistoryRowPresentation: Identifiable {
     struct Link: Identifiable {
         let link: WorkItemHistoryLink
         let event: WorkItemHistoryEvent
+        /// Set when the link's own label only repeats the item name, so its
+        /// inline chip shows the pull request number instead.
+        var shortLabel: String?
         var id: WorkItemHistoryLink { link }
     }
 
@@ -22,9 +25,38 @@ struct WorkHistoryRowPresentation: Identifiable {
         }
     }
 
-    func inlineLinks(ownPR: String?) -> [Link] {
+    /// A link whose label only repeats `itemName`, such as the task's own name
+    /// already shown under an Activity row, adds nothing as text. A pull
+    /// request link keeps its chip, labelled by number, so the collapsed row
+    /// can still open it. A link to another work item (a revision the event
+    /// happened on) still adds that provenance even when the names match.
+    func inlineLinks(ownPR: String?, itemName: String? = nil) -> [Link] {
         let named = namedPR?.link.link
-        return links.filter { $0.link != named && ($0.link.kind != "pull_request" || $0.link.target != ownPR) }
+        return links.compactMap { item in
+            let link = item.link
+            if link == named { return nil }
+            if link.kind == "pull_request" && link.target == ownPR { return nil }
+            guard let itemName, link.label == itemName else { return item }
+            switch link.kind {
+            case "pull_request":
+                if link.target == named?.target { return nil }
+                var short = item
+                short.shortLabel = Self.pullRequestLabel(link.target)
+                return short
+            case "work_item":
+                return link.target != event.workItemId ? item : nil
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// "PR #12" for a pull request URL.
+    private static func pullRequestLabel(_ target: String) -> String? {
+        let parts = target.components(separatedBy: "/pull/")
+        guard parts.count == 2 else { return nil }
+        let number = parts[1].prefix(while: \.isNumber)
+        return number.isEmpty ? nil : "PR #" + number
     }
 
     var title: String { title(calendar: .current) }
@@ -34,9 +66,7 @@ struct WorkHistoryRowPresentation: Identifiable {
     var namedPR: (prefix: String, label: String, link: Link)? {
         let sentence = title.hasSuffix(".") ? String(title.dropLast()) : title
         for item in links where item.link.kind == "pull_request" {
-            let parts = item.link.target.components(separatedBy: "/pull/")
-            guard parts.count == 2 else { continue }
-            let label = "PR #" + parts[1].prefix(while: \.isNumber)
+            guard let label = Self.pullRequestLabel(item.link.target) else { continue }
             if sentence.hasSuffix(" " + label) {
                 return (String(sentence.dropLast(label.count + 1)), label, item)
             }

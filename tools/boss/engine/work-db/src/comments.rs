@@ -323,7 +323,6 @@ impl WorkDb {
             in_revision_count,
             doc_kind,
             pr_closed,
-            auto_revise_enabled: true,
         })
     }
 

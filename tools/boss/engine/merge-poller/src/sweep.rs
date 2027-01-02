@@ -526,6 +526,7 @@ pub(crate) async fn reconcile_batch_unlocked(
             host,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer: host.and_then(|host| host.queue_requeuer()),
         },
         &mut outcome,
     )
@@ -597,6 +598,7 @@ pub async fn reconcile_pr_on_demand(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     gh_scope(callers::MERGE_POLLER_REQUESTED, async {
         match tokio::time::timeout(
@@ -604,7 +606,9 @@ pub async fn reconcile_pr_on_demand(
             with_pr_apply_locks(
                 work_db,
                 std::slice::from_ref(&candidate.pr_url),
-                Box::pin(reconcile_pr_on_demand_inner(work_db, probe, publisher, candidate)),
+                Box::pin(reconcile_pr_on_demand_inner(
+                    work_db, probe, publisher, candidate, requeuer,
+                )),
             ),
         )
         .await
@@ -621,6 +625,7 @@ async fn reconcile_pr_on_demand_inner(
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
+    requeuer: Option<&dyn crate::queue_ci_contract::QueueRequeuer>,
 ) -> std::result::Result<SweepOutcome, String> {
     let mut outcome = SweepOutcome::default();
     let urls = std::slice::from_ref(&candidate.pr_url);
@@ -774,6 +779,7 @@ async fn reconcile_pr_on_demand_inner(
             host: None,
             probe_results: Some(&probe_results),
             merge_in_flight: merge_in_flight.as_ref(),
+            requeuer,
         },
         &mut outcome,
     )
@@ -1104,19 +1110,17 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
                  the underlying detector classification)",
             );
         }
-        // These six are genuinely silent — the execution moved on
+        // These outcomes are genuinely silent — the execution moved on
         // between `list` and `recheck` (raced with on-Stop / manual
         // intervention), hit a transient DB error, the running-
         // status gate (AI #6) skipped the fallback because the worker
-        // is still alive, or the human flipped the
-        // `detect_pr_cold_fallback` feature flag OFF (AI #5). No log
+        // is still alive. No log
         // on these: they're not stuck-worker indicators.
         StopOutcome::WaitingPrerequisites | StopOutcome::AlreadyTerminal
         | StopOutcome::UnknownExecution
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace
         | StopOutcome::RunningNoStagedPr
-        | StopOutcome::FallbackDisabledByFlag
         // `recheck_for_pr` never parks via the breaker (only the on-Stop
         // path nudges); covered here for exhaustiveness. SignalAlreadyCleared
         // is also only reachable via on-Stop, not recheck_for_pr.
@@ -1252,7 +1256,6 @@ pub(crate) async fn sweep_late_pr(
         | StopOutcome::SupersededInWorkspace
         | StopOutcome::NoWorkspace
         | StopOutcome::RunningNoStagedPr
-        | StopOutcome::FallbackDisabledByFlag
         // `recheck_for_pr_late` never parks via the breaker; covered for
         // exhaustiveness. SignalAlreadyCleared is only reachable via on-Stop.
         | StopOutcome::NudgeBreakerParked { .. }
@@ -1536,28 +1539,26 @@ async fn sweep_one_inner(
                     // known-open; feed that observation to the gate via a
                     // static checker rather than a redundant `gh pr view`.
                     //
-                    // Escalation ladder: enabled while the
-                    // `conflict_ladder_mechanical_rebase` flag is on (its
-                    // default). Set to false (or no completion handler) →
-                    // `Disabled` takes the worker-only path.
+                    // Escalation ladder: always enabled for a freshly observed
+                    // conflict. The host still takes the worker-only path when
+                    // the cube client is missing, and recovery re-arm uses
+                    // `ConflictResponse::WORKER_ONLY`.
                     //
-                    // When it IS on, the ladder must never be awaited here.
-                    // This function is the detection path: `run_one_pass`
-                    // awaits it one candidate at a time on the poller's single
-                    // task, so a rung-1 rebase awaited inline (cube lease +
-                    // real rebase + push-gate, observed at 1.5–8.75 minutes
-                    // per PR) stops every other PR's merge/conflict state from
-                    // being observed for that entire window — the 32-minute
+                    // The ladder must never be awaited here. This function is
+                    // the detection path: `run_one_pass` awaits it one
+                    // candidate at a time on the poller's single task, so a
+                    // rung-1 rebase awaited inline (cube lease + real rebase +
+                    // push-gate, observed at 1.5–8.75 minutes per PR) stops
+                    // every other PR's merge/conflict state from being
+                    // observed for that entire window — the 32-minute
                     // detection blackout `e64dda13b` (#1968) introduced.
                     // `Deferred` hands the ladder to the bounded background
                     // remediator and returns immediately.
                     //
                     // Which remediator runs (the host's bounded background
                     // queue, an inline ladder, or none) is the host's call;
-                    // the sweep supplies only the flag and the cube client.
-                    let ladder_enabled = completion_handler
-                        .map(|h| h.mechanical_rebase_enabled())
-                        .unwrap_or(false);
+                    // the sweep supplies the cube client when it has one.
+                    let ladder_enabled = true;
                     if parked_for_action() {
                         tracing::debug!(
                             work_item_id = %candidate.work_item_id,
@@ -2644,6 +2645,14 @@ pub(crate) async fn update_pr_poll_state_with_generation(
         }
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
+    if !preserve_merge_queue_state && (merge_queue_state.is_some() || merge_queue_detail.is_some()) {
+        merge_queue_detail = crate::ci_watch::queue_requeue_card_detail(
+            work_db,
+            candidate,
+            probe.head_ref_oid.as_deref().unwrap_or_default(),
+            merge_queue_detail,
+        );
+    }
 
     let outcome = match work_db.update_task_pr_poll_state_with_raw_ci_and_generation(
         &candidate.work_item_id,

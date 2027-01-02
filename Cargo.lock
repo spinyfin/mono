@@ -625,6 +625,7 @@ dependencies = [
  "async-trait",
  "bon",
  "boss-engine-utils",
+ "boss-feature-flags",
  "boss-github",
  "chrono",
  "serde",
@@ -1137,6 +1138,7 @@ dependencies = [
  "boss-engine-app-test-support",
  "boss-engine-attachments",
  "boss-engine-board-gesture",
+ "boss-engine-callback-registry",
  "boss-engine-capture",
  "boss-engine-comment-classifier",
  "boss-engine-completion",
@@ -1235,22 +1237,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-completion-service-fixtures",
  "boss-engine-app",
  "boss-engine-app-test-fakes",
  "boss-engine-app-test-support",
- "boss-engine-completion",
  "boss-engine-coordinator-chat",
  "boss-engine-driver",
  "boss-engine-live-worker-state",
- "boss-engine-runtime",
  "boss-engine-test-support",
  "boss-event-bus",
  "boss-execution-contracts",
  "boss-execution-fixture-recipes",
  "boss-feature-flags",
- "boss-merge-poller-fixture-recipes",
  "boss-protocol",
  "boss-rpc-session-queue",
+ "boss-service-fixture-adapters",
  "boss-tmux",
  "boss-work-db",
  "boss-work-db-test-support",
@@ -1336,6 +1337,23 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "boss-protocol",
+]
+
+[[package]]
+name = "boss-engine-callback-loops"
+version = "0.1.0"
+dependencies = [
+ "boss-engine-callback-registry",
+ "boss-event-bus",
+ "boss-task-scope",
+ "tokio",
+]
+
+[[package]]
+name = "boss-engine-callback-registry"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -2084,6 +2102,8 @@ dependencies = [
  "boss-engine-acp-worker",
  "boss-engine-attachments",
  "boss-engine-automation-schedule",
+ "boss-engine-callback-loops",
+ "boss-engine-callback-registry",
  "boss-engine-codex-hook-trust",
  "boss-engine-codex-rollout",
  "boss-engine-comment-classifier",
@@ -3083,11 +3103,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-runbook-format"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+]
+
+[[package]]
 name = "boss-service-fixture-adapters"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "boss-completion-service-fixtures",
  "boss-engine-app-test-support",
  "boss-engine-dispatch",
  "boss-engine-driver",
@@ -3096,6 +3129,7 @@ dependencies = [
  "boss-engine-merge-poller",
  "boss-engine-recovery",
  "boss-engine-runtime",
+ "boss-engine-test-support",
  "boss-execution-contracts",
  "boss-execution-fixture-recipes",
  "boss-host-execution",
@@ -3401,9 +3435,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-task-checklist"
+version = "0.1.0"
+dependencies = [
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "boss-task-scope"
 version = "0.1.0"
 dependencies = [
+ "boss-engine-callback-registry",
  "tokio",
  "tracing",
 ]
@@ -3535,6 +3577,7 @@ dependencies = [
  "boss-engine-attachments",
  "boss-engine-automation-dedup",
  "boss-engine-board-gesture",
+ "boss-engine-callback-registry",
  "boss-engine-driver",
  "boss-engine-driver-pacing",
  "boss-engine-effort",
@@ -3559,7 +3602,9 @@ dependencies = [
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-review-guide",
+ "boss-runbook-format",
  "boss-shell-quote",
+ "boss-task-checklist",
  "boss-task-scope",
  "boss-usage-report",
  "boss-work-db-fixtures",

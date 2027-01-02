@@ -1,5 +1,4 @@
 use super::*;
-use boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG;
 use boss_protocol::WrapperPushOutcome;
 use boss_protocol_client_convert::wrapper_push_from_proto;
 use boss_protocol_client_operator::v1::*;
@@ -178,73 +177,30 @@ async fn hosts_crud_and_provisioning_preserve_registry_state() {
 }
 
 #[tokio::test]
-async fn provisioning_switch_refuses_before_mutation_and_leaves_other_host_operations_live() {
-    let (fixture, clients) = Fixture::start(LocalPeerClass::Operator, None).await;
-    let mut client = clients.hosts;
-    assert!(fixture.flags.is_enabled(OPERATOR_HOST_PROVISIONING_FLAG));
-    fixture.db.add_host("existing", "user@host", 1, &[]).unwrap();
-    fixture.flags.set(OPERATOR_HOST_PROVISIONING_FLAG, false).unwrap();
-    for skip in [true, false] {
-        let status = client.add_host(req(add("new", skip), None)).await.unwrap_err();
-        assert_eq!(status.code(), Code::FailedPrecondition);
-        assert_eq!(
-            status.metadata().get(DISABLED_FLAG_TRAILER).unwrap(),
-            OPERATOR_HOST_PROVISIONING_FLAG
-        );
-        assert!(fixture.db.get_host("new").unwrap().is_none());
-    }
-    let status = client
-        .probe_host(req(ProbeHostRequest { id: "existing".into() }, None))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        status.metadata().get(DISABLED_FLAG_TRAILER).unwrap(),
-        OPERATOR_HOST_PROVISIONING_FLAG
-    );
-    assert!(fixture.db.get_host("existing").unwrap().unwrap().last_seen_at.is_none());
-    client
-        .set_host_enabled(req(
-            SetHostEnabledRequest {
-                id: "existing".into(),
-                enabled: false,
-            },
-            None,
-        ))
-        .await
-        .unwrap();
-    assert!(!fixture.db.get_host("existing").unwrap().unwrap().enabled);
-    fixture.server.shutdown().await;
-}
-
-#[tokio::test]
-async fn workers_and_background_mutations_are_refused_even_when_switches_are_off() {
+async fn workers_and_background_mutations_are_refused() {
     for (class, bg_pid) in [
         (LocalPeerClass::Worker, None),
         (LocalPeerClass::Coordinator, Some(std::process::id() as i32)),
     ] {
         let (fixture, clients) = Fixture::start(class, bg_pid).await;
         let mut client = clients.hosts;
-        for enabled in [true, false] {
-            fixture.flags.set(CLIENT_OPERATOR_API_FLAG, enabled).unwrap();
-            fixture.flags.set(OPERATOR_HOST_PROVISIONING_FLAG, enabled).unwrap();
-            assert_eq!(
-                client
-                    .add_host(req(add("denied", false), None))
-                    .await
-                    .unwrap_err()
-                    .code(),
-                Code::PermissionDenied
-            );
-            assert_eq!(
-                client
-                    .probe_host(req(ProbeHostRequest { id: "denied".into() }, None))
-                    .await
-                    .unwrap_err()
-                    .code(),
-                Code::PermissionDenied
-            );
-            assert!(fixture.db.get_host("denied").unwrap().is_none());
-        }
+        assert_eq!(
+            client
+                .add_host(req(add("denied", false), None))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .probe_host(req(ProbeHostRequest { id: "denied".into() }, None))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert!(fixture.db.get_host("denied").unwrap().is_none());
         fixture.server.shutdown().await;
     }
 }

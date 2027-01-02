@@ -47,6 +47,44 @@
 //!     };
 //! }
 //! ```
+//!
+//! ```compile_fail
+//! use boss_feature_flags::{declare_flags, ExperimentFlag, ExperimentSpec, test_support};
+//! declare_flags! {
+//!     pub const INVALID: ExperimentFlag = ExperimentFlag {
+//!         spec: ExperimentSpec {
+//!             splits: false,
+//!             ..test_support::experiment("my-experiment", None)
+//!         },
+//!         description: "Hyphenated keys are not lowercase snake case",
+//!         split_description: None,
+//!     };
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use boss_feature_flags::{declare_flags, RouteTrialFlag, test_support};
+//! declare_flags! {
+//!     pub const INVALID: RouteTrialFlag = RouteTrialFlag {
+//!         spec: test_support::trial("my-trial"),
+//!         description: "Hyphenated trial keys are not lowercase snake case",
+//!     };
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use boss_feature_flags::{declare_flags, RouteTrialFlag, TrialEligibility, test_support};
+//! declare_flags! {
+//!     pub const INVALID: RouteTrialFlag = RouteTrialFlag {
+//!         spec: {
+//!             let mut spec = test_support::trial("empty_classes");
+//!             spec.eligibility = TrialEligibility { classes: &[], ..spec.eligibility };
+//!             spec
+//!         },
+//!         description: "Trials must name at least one eligibility class",
+//!     };
+//! }
+//! ```
 
 use crate::{ExperimentSpec, FeatureFlagSpec, RouteTrialSpec};
 
@@ -147,17 +185,26 @@ mod sealed {
 
 pub trait TypedFlag: sealed::Typed {
     fn name(&self) -> &'static str;
+    fn default_enabled(&self) -> bool;
 }
 
 /// Typed lookups plus temporary compatibility for legacy string callers.
 pub trait FlagQuery: sealed::Query {
     fn name(&self) -> &str;
+    /// Declaration default for typed flags. `None` for string names, which stay
+    /// `false` when the store's registry does not include them.
+    fn declared_default(&self) -> Option<bool> {
+        None
+    }
 }
 
 impl<T: TypedFlag> sealed::Query for &'static T {}
 impl<T: TypedFlag> FlagQuery for &'static T {
     fn name(&self) -> &str {
         TypedFlag::name(*self)
+    }
+    fn declared_default(&self) -> Option<bool> {
+        Some(TypedFlag::default_enabled(*self))
     }
 }
 impl sealed::Query for &str {}
@@ -166,7 +213,7 @@ impl FlagQuery for &str {
         self
     }
 }
-// Preserve the coercion accepted by the former `is_enabled(&str)` signature.
+// Lets callers holding a `String` pass `&name`; `impl FlagQuery` parameters do not deref-coerce.
 impl sealed::Query for &String {}
 impl FlagQuery for &String {
     fn name(&self) -> &str {
@@ -179,14 +226,25 @@ macro_rules! typed {
         impl sealed::Typed for $ty {}
         impl TypedFlag for $ty {
             fn name(&self) -> &'static str { self.name() }
+            fn default_enabled(&self) -> bool { false }
+        }
+        impl $ty {
+            pub const fn name(&self) -> &'static str { self.$($field).+ }
+        }
+    };
+    ($ty:ty, $($field:ident).+, default $($default:ident).+) => {
+        impl sealed::Typed for $ty {}
+        impl TypedFlag for $ty {
+            fn name(&self) -> &'static str { self.name() }
+            fn default_enabled(&self) -> bool { self.$($default).+ }
         }
         impl $ty {
             pub const fn name(&self) -> &'static str { self.$($field).+ }
         }
     };
 }
-typed!(LastingOption, name);
-typed!(KillSwitch, name);
+typed!(LastingOption, name, default default_enabled);
+typed!(KillSwitch, name, default default_enabled);
 typed!(ExperimentFlag, spec.key);
 typed!(RouteTrialFlag, spec.key);
 
@@ -231,6 +289,7 @@ impl KillSwitch {
 impl ExperimentFlag {
     #[doc(hidden)]
     pub const fn entry(self, companion: &'static str) -> FlagEntry {
+        assert!(crate::is_valid_key(self.spec.key), "invalid experiment key");
         assert!(
             !self.spec.description.is_empty(),
             "experiment needs a treatment description"
@@ -252,6 +311,11 @@ impl ExperimentFlag {
 impl RouteTrialFlag {
     #[doc(hidden)]
     pub const fn entry(self, _companion: &'static str) -> FlagEntry {
+        assert!(crate::is_valid_key(self.spec.key), "invalid trial key");
+        assert!(
+            !self.spec.eligibility.classes.is_empty(),
+            "trial needs at least one eligibility class"
+        );
         assert!(
             self.spec.treatment_buckets > 0 && self.spec.treatment_buckets < 100,
             "invalid trial share"

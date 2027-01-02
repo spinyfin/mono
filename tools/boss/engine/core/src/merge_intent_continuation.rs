@@ -56,9 +56,8 @@ pub(super) async fn dispatch_delta_review_for_head(
     intent: &MergeIntent,
     head: &str,
     dispatcher: &dyn DeltaReviewDispatcher,
-    pace_batches: bool,
 ) -> anyhow::Result<Assessment> {
-    if !db.merge_intent_delta_dispatch_due(&intent.id, head, pace_batches)? {
+    if !db.merge_intent_delta_dispatch_due(&intent.id, head)? {
         return Ok(Assessment::Unchanged);
     }
     if !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -144,7 +143,6 @@ async fn approve_if_already_remediation_reviewed_or_dispatch_delta(
     head: &str,
     dispatcher: &dyn DeltaReviewDispatcher,
     remediation_diff_review: bool,
-    pace_batches: bool,
 ) -> anyhow::Result<Assessment> {
     if remediation_diff_review && db.merge_intent_has_clean_post_request_review_batch(intent, head)? {
         let recorded = db.record_merge_intent_remediation_batch_approved(&intent.id, head)?;
@@ -154,7 +152,7 @@ async fn approve_if_already_remediation_reviewed_or_dispatch_delta(
             Assessment::Unchanged
         });
     }
-    dispatch_delta_review_for_head(db, intent, head, dispatcher, pace_batches).await
+    dispatch_delta_review_for_head(db, intent, head, dispatcher).await
 }
 
 async fn assess_comparison(
@@ -186,8 +184,7 @@ async fn assess_comparison(
     };
     let compare_base = review_fix_baseline.as_deref().unwrap_or(approved);
     let assessment_kind = match kind {
-        ReviewKind::Repair if options.settle.repair_return_to_ready => AssessmentKind::Ready,
-        ReviewKind::Repair => AssessmentKind::Repair,
+        ReviewKind::Repair => AssessmentKind::Ready,
         ReviewKind::ReviewFix => AssessmentKind::ReviewFix,
     };
     let run_state = review.review_state(&intent.pr_url, compare_base, head, assessment_kind);
@@ -219,7 +216,6 @@ async fn assess_comparison(
             head,
             kind,
             delta_review,
-            options.settle,
             format!("{} did not finish after three attempts.", kind.label()),
         )
         .await;
@@ -228,15 +224,7 @@ async fn assess_comparison(
         ReviewKind::Repair => {
             let owner_decisions = db.recorded_owner_decisions_for_work_item(&intent.work_item_id)?;
             let ctx = RepairReviewContext { owner_decisions };
-            let result = if options.settle.repair_return_to_ready {
-                review.assess_for_ready(&intent.pr_url, approved, head, &ctx).await
-            } else if delta_review.is_some() {
-                review
-                    .assess_for_merge_intent(&intent.pr_url, approved, head, &ctx)
-                    .await
-            } else {
-                review.assess(&intent.pr_url, approved, head).await
-            };
+            let result = review.assess_for_ready(&intent.pr_url, approved, head, &ctx).await;
             (result, None)
         }
         ReviewKind::ReviewFix => {
@@ -304,7 +292,6 @@ async fn assess_comparison(
                 "Can't verify rebase equivalence. The merge request is held for your decision.",
                 "Boss could not verify that the rebase preserves the approved change. Inspect the approved and current PR changes, then confirm or decline the merge decision.",
                 &detail,
-                None,
             )?;
             observe_wait(db, &intent.work_item_id, "cannot_verify_rebase_equivalence");
             Ok(Assessment::Progress)
@@ -335,32 +322,15 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
-                    if options.settle.repair_return_to_ready {
-                        let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
-                            boss_work_db::merge_request_ended::legacy_explanation(
-                                approved,
-                                head,
-                                &format!("{}\n{}", escalation.reason, escalation.detail),
-                            )
-                        });
-                        db.end_merge_request_after_repair(&intent.id, &note)?;
-                        return Ok(Assessment::Progress);
-                    }
-                    if delta_review.is_none() {
-                        let fallback = escalation
-                            .review
-                            .unwrap_or_else(|| boss_protocol::MergeRepairReview::fallback(escalation.detail));
-                        db.hold_merge_intent_after_structured_review(&intent.id, head, &fallback)?;
-                        return Ok(Assessment::Progress);
-                    }
-                    let _ = db.hold_merge_intent_for_owner_judgement(
-                        &intent.id,
-                        head,
-                        &escalation.summary,
-                        &escalation.reason,
-                        &escalation.detail,
-                        escalation.review.as_ref(),
-                    )?;
+                    let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
+                        boss_work_db::merge_request_ended::legacy_explanation(
+                            approved,
+                            head,
+                            &format!("{}\n{}", escalation.reason, escalation.detail),
+                        )
+                    });
+                    db.end_merge_request_after_repair(&intent.id, &note)?;
+                    return Ok(Assessment::Progress);
                 }
                 ReviewKind::ReviewFix => {
                     let fallback = escalation
@@ -381,7 +351,6 @@ async fn assess_comparison(
                             head,
                             dispatcher,
                             options.remediation_diff_review,
-                            options.settle.review_wakeup,
                         )
                         .await;
                     }
@@ -401,7 +370,6 @@ async fn assess_comparison(
                             head,
                             dispatcher,
                             options.remediation_diff_review,
-                            options.settle.review_wakeup,
                         )
                         .await;
                     }
@@ -428,7 +396,6 @@ async fn assess_comparison(
                 head,
                 kind,
                 delta_review,
-                options.settle,
                 format!("{} failed three times: {err}", kind.label()),
             )
             .await
@@ -442,13 +409,12 @@ async fn stop_without_decision(
     head: &str,
     kind: ReviewKind,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: SettleOptions,
     detail: String,
 ) -> anyhow::Result<Assessment> {
     if kind == ReviewKind::Repair
         && let Some(dispatcher) = delta_review
     {
-        return dispatch_delta_review_for_head(db, intent, head, dispatcher, options.review_wakeup).await;
+        return dispatch_delta_review_for_head(db, intent, head, dispatcher).await;
     }
     let cause = match kind {
         ReviewKind::Repair => MergeDecisionCause::RepairReviewUnavailable,

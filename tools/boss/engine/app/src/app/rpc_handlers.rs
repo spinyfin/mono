@@ -3,6 +3,26 @@
 use super::*;
 use boss_rpc_handler_context::{RequestContext, WorkInvalidation, WorkItemResolver, WorkPublisher};
 
+/// Register an RPC handler with the engine's callback catalog.
+///
+/// This is a fixture seam: a handler registered here must be dispatched
+/// through [`boss_engine_callback_registry::RpcHandlerAdapter::dispatch`] so
+/// production and fixture invocations share one registration. No engine RPC
+/// handler is registered yet.
+pub fn register_rpc_handler_adapter<Req, F, Fut>(
+    registry: &boss_engine_callback_registry::CallbackRegistry,
+    name: impl Into<String>,
+    fixture_request: Option<Req>,
+    handler: F,
+) -> boss_engine_callback_registry::RpcHandlerAdapter<Req>
+where
+    Req: Clone + Send + Sync + 'static,
+    F: Fn(Req) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    boss_engine_callback_registry::register_rpc_handler(registry, name, fixture_request, handler)
+}
+
 impl Dispatch {
     pub(super) fn into_reporting(self) -> boss_rpc_reporting::Dispatch {
         RequestContext {

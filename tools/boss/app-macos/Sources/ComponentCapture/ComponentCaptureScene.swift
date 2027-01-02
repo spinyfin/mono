@@ -99,6 +99,7 @@ enum ComponentCaptureRegistry {
         CoordinatorDriverComponentScene.scene,
         CoordinatorStatusSummaryComponentScene.scene,
         PRDiffComponentScene.scene,
+        SyntaxContextComponentScene.scene,
         WorkNoticeComponentScene.scene,
         MergeRequestErrorComponentScene.scene,
         RevealComponentScene.scene,
@@ -109,6 +110,7 @@ enum ComponentCaptureRegistry {
         CommentPanelComponentScene.scene,
         DesignPlanReviewComponentScene.scene,
         WorkHistoryComponentScene.scene,
+        WorkItemRouteComponentScene.scene,
         ActivityFeedComponentScene.scene,
         DiagnosticsComponentScene.scene,
         WindowMenuComponentScene.scene,
@@ -121,6 +123,7 @@ enum ComponentCaptureRegistry {
         EngineHealthBannerComponentScene.scene,
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
+        TokenUsageRoutingComponentScene.scene,
         TokenUsageByStageComponentScene.scene,
         TokenUsageOverTimeComponentScene.scene,
         TokenUsageTopRunsComponentScene.scene,
@@ -166,6 +169,7 @@ enum ComponentCaptureRegistry {
         WorkerConversationComponentScene.scene,
         WorkerActivityComponentScene.scene,
         ToolRunComponentScene.scene,
+        TaskChecklistComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

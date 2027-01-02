@@ -66,7 +66,6 @@ use crate::work::{
 };
 use boss_engine_merge_poller::QueueConflictHandoff;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::ConflictDeferralArm;
 
 /// Decide whether the unified `auto_pr_maintenance_enabled` opt-out
 /// (per-product flag or per-PR label), or the row being parked, suppresses this
@@ -213,9 +212,7 @@ fn repeated_declared_blocker_holds(work_db: &WorkDb, candidate: &PendingMergeChe
 /// first attempts the engine-direct mechanical rebase (rung 1) before spawning
 /// a worker — see [`crate::conflict_ladder`]. A clean rebase resolves and
 /// pushes the PR with no agent; the harness retires the attempt and this
-/// returns early. `None` (passed whenever the
-/// `conflict_ladder_mechanical_rebase` flag, enabled by default, has been set
-/// to `false`) takes the worker-only path.
+/// returns early. `None` (missing cube client) takes the worker-only path.
 pub async fn on_conflict_detected(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -231,16 +228,7 @@ pub async fn on_conflict_detected(
         },
         None => ConflictRemediationMode::Disabled,
     };
-    on_conflict_detected_with(
-        work_db,
-        publisher,
-        mode,
-        pr_checker,
-        candidate,
-        probe,
-        ConflictDeferralArm::Off,
-    )
-    .await
+    resolve_conflict_now(work_db, publisher, mode, pr_checker, candidate, probe).await
 }
 
 /// Outcome of running the existing mechanical rebase rung for a Merge click on
@@ -565,9 +553,8 @@ pub(crate) async fn rebase_for_merge(
 /// the merge poller's detection task is what blinded merge/conflict
 /// detection for tens of minutes at a time (see [`crate::conflict_remediation`]).
 pub enum ConflictRemediationMode<'a> {
-    /// The ladder is off (no cube client / feature flag disabled): spawn the
-    /// worker revision directly, i.e. straight to rung 3. Pre-ladder
-    /// behaviour, preserved exactly.
+    /// The ladder is off (no cube client): spawn the worker revision
+    /// directly, i.e. straight to rung 3.
     Disabled,
     /// The mechanical ladder is off, but failed workspaces still recover.
     WorkerOnly(&'a ConflictRemediationQueue),
@@ -584,14 +571,7 @@ pub enum ConflictRemediationMode<'a> {
     Deferred(&'a ConflictRemediationQueue),
 }
 
-/// [`on_conflict_detected`] with explicit control over how the escalation
-/// ladder is run — see [`ConflictRemediationMode`] — and over whether this
-/// PR's conflicts are resolved on detection or just in time.
-///
-/// `deferral` is whether just-in-time resolution is on. When it is, a
-/// conflict on a PR nobody has asked to merge is recorded in the ledger and
-/// this returns without resolving anything; see [`crate::conflict_deferral`]
-/// for when it is held and when it is released.
+/// Record an unrequested conflict, or resolve it once a merge is requested.
 pub async fn on_conflict_detected_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -599,7 +579,38 @@ pub async fn on_conflict_detected_with(
     pr_checker: &dyn PrStateChecker,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
-    deferral: ConflictDeferralArm,
+) -> bool {
+    if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
+        return false;
+    }
+    if let conflict_deferral::Gate::Hold { recorded } =
+        conflict_deferral::gate(work_db, publisher, candidate, probe).await
+    {
+        return recorded;
+    }
+    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+}
+
+/// Resolve an explicitly requested conflict through the ordinary escalation ladder.
+pub async fn resolve_conflict_now(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    remediation: ConflictRemediationMode<'_>,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
+    if !prepare_conflict_resolution(work_db, publisher, candidate, probe).await {
+        return false;
+    }
+    resolve_prepared_conflict(work_db, publisher, remediation, pr_checker, candidate, probe).await
+}
+
+async fn prepare_conflict_resolution(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
 ) -> bool {
     // Phase 6 #18 / Q7: the unified opt-out gates the entire flow.
     // Check it first so opted-out products never even probe the
@@ -645,16 +656,17 @@ pub async fn on_conflict_detected_with(
             return false;
         }
     }
-    // Just-in-time resolution: with deferral on, a conflict on a PR that
-    // nobody has asked to merge is recorded and held here. `Proceed` covers
-    // everything else, including a held conflict being released on this
-    // pass, and falls through to the unchanged resolution path below — a
-    // released conflict is never resolved by a shortcut.
-    if let conflict_deferral::Gate::Hold { recorded } =
-        conflict_deferral::gate(work_db, publisher, candidate, probe, deferral).await
-    {
-        return recorded;
-    }
+    true
+}
+
+async fn resolve_prepared_conflict(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    remediation: ConflictRemediationMode<'_>,
+    pr_checker: &dyn PrStateChecker,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+) -> bool {
     if let Ok(Some(active)) = work_db.latest_actionable_conflict_resolution(&candidate.work_item_id)
         && active.pr_url == candidate.pr_url
         && !work_db
@@ -1371,7 +1383,7 @@ pub async fn on_conflict_detected_with(
                     "conflict_watch: failed to persist observed_base_sha on new conflict attempt",
                 );
             }
-            conflict_deferral::label_attempt(work_db, &a, deferral);
+            conflict_deferral::label_attempt(work_db, &a);
             Some(a)
         }
         Ok(None) => {
@@ -1489,8 +1501,7 @@ pub async fn on_conflict_detected_with(
             // the conflict is resolved and pushed with no agent; the harness
             // retires this attempt and clears the parent back to Review, so we
             // return without ever spawning a worker. `cube_client` is `Some`
-            // only when the mechanical-rebase flag is enabled (gated at the
-            // sweep call site); `None` preserves the pre-ladder worker path.
+            // when the host supplied one; `None` takes the worker-only path.
             //
             // A `FellThrough` residue that is bounded (`rung2_eligible`) means
             // the residual conflict is a small, focused fix rather than a
@@ -1632,10 +1643,9 @@ pub async fn on_conflict_detected_with(
                     conflict_ladder::LadderOutcome::WorkspacePreparationFailed => return true,
                 }
             } else {
-                // No cube client → the mechanical-rebase flag was set to false, so the
-                // escalation ladder (rungs 0/1, including the deterministic
-                // lockfile resolver) is not attempted this dispatch at all.
-                // This used to be a debug-only line, invisible in the
+                // No cube client, so the escalation ladder (rungs 0/1, including
+                // the deterministic lockfile resolver) is not attempted this
+                // dispatch. This used to be a debug-only line, invisible in the
                 // production trace and therefore unfalsifiable from the
                 // outside (spinyfin/mono#2032): promote to INFO
                 // with the canonical routing-verdict line so "why no rung
@@ -1651,14 +1661,14 @@ pub async fn on_conflict_detected_with(
                     a,
                     "engine_rebase",
                     "skipped",
-                    "conflict_ladder_mechanical_rebase feature flag is off; no cube client",
+                    "no cube client; mechanical rungs not attempted",
                 );
                 conflict_ladder::log_routing_verdict(
                     &candidate.work_item_id,
                     stored_pr_number(&candidate.pr_url).map(|n| n as u64),
                     &[],
                     "skip",
-                    "conflict_ladder_mechanical_rebase feature flag is off; ladder (rungs 0/1) never attempted",
+                    "no cube client; ladder (rungs 0/1) never attempted",
                 );
             }
             // Fresh attempt — try to spawn a revision, unless the ladder
@@ -2651,10 +2661,7 @@ const MAINTENANCE_OFF_REASON: &str = "automatic PR maintenance is turned off for
 /// What says that a PR conflicts.
 pub enum ConflictSignal<'a> {
     /// GitHub reads the PR as conflicting with its base branch.
-    Mergeability {
-        remediation: ConflictRemediationMode<'a>,
-        deferral: ConflictDeferralArm,
-    },
+    Mergeability { remediation: ConflictRemediationMode<'a> },
     /// A merge queue or a refused merge. GitHub may still read the PR as
     /// mergeable, so its reading is not consulted.
     Verdict {
@@ -2705,11 +2712,10 @@ pub async fn resolve_conflict(
     signal: ConflictSignal<'_>,
 ) -> ConflictStart {
     match signal {
-        ConflictSignal::Mergeability { remediation, deferral } => {
+        ConflictSignal::Mergeability { remediation } => {
             explain_disabled_maintenance(work_db, publisher, pr_checker, candidate, probe).await;
             let changed =
-                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe, deferral)
-                    .await;
+                on_conflict_detected_with(work_db, publisher, remediation, pr_checker, candidate, probe).await;
             ConflictStart::Ladder { changed }
         }
         ConflictSignal::Verdict { source, colliding_pr } => {

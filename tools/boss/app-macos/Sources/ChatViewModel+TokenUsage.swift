@@ -329,7 +329,8 @@ extension ChatViewModel {
         if findingRejections.receiveError(message: message, requestId: requestId) { return true }
         if solComparison.receiveError(message: message, requestId: requestId) { return true }
         if topRuns.receiveError(message: message, requestId: requestId) { return true }
-        return receiveWorkItemCostError(message: message, requestId: requestId)
+        if receiveWorkItemCostError(message: message, requestId: requestId) { return true }
+        return receiveRouteDecisionError(message: message, requestId: requestId)
     }
 
     func failTokenUsageOnDisconnect() {
@@ -347,5 +348,6 @@ extension ChatViewModel {
         for key in Array(workItemCosts.keys) {
             workItemCosts[key]?.failOnDisconnect()
         }
+        failRouteDecisionsOnDisconnect()
     }
 }

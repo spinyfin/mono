@@ -11,8 +11,8 @@ pub(in crate::app) use revision_dispatch::flag_interrupted_on_startup as flag_in
 
 use boss_protocol::{
     AnswerAgentRun, COMMENT_STATUS_ACTIVE, COMMENT_STATUS_ANSWERING, COMMENT_STATUS_DISMISSED,
-    COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry, INTENT_REVISION,
-    THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP,
+    COMMENT_STATUS_IN_REVISION, COMMENT_STATUS_ORPHANED, COMMENT_STATUS_RESOLVED, CommentThreadEntry,
+    CommentWithThread, INTENT_REVISION, THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP,
 };
 
 use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
@@ -161,25 +161,18 @@ fn spawn_comment_classifier(
         {
             Ok(result) => match work_db.set_comment_intent(&comment_id, &result.intent, result.confidence) {
                 Ok(classified) => {
-                    publish_comment_invalidation(
-                        &server_state,
-                        &session_id,
-                        &request_id,
-                        &artifact_kind,
-                        &artifact_id,
-                        "comment_intent_classified",
-                    )
-                    .await;
-
                     // Bucket 2 (P3b): a `question`-classified comment spawns the
                     // read-only answer agent. Buckets 1&3 (`revision`) on a
                     // document immediately create its revision (or record why
                     // it could not be created on the comment row).
                     match classified.intent.as_deref() {
-                        Some(INTENT_QUESTION) => {
-                            spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified).await;
-                        }
                         Some(INTENT_REVISION) => {
+                            // Publish the classification only after dispatch
+                            // settles so the card moves from "classifying…"
+                            // straight to the dispatch result instead of
+                            // inviting a click on Revise while auto-dispatch is
+                            // still running. Still publish when dispatch skips
+                            // or returns without publishing.
                             revision_dispatch::dispatch_auto_comment_revision(
                                 &server_state,
                                 &work_db,
@@ -189,8 +182,31 @@ fn spawn_comment_classifier(
                                 boss_protocol::LAST_STATUS_ACTOR_ENGINE,
                             )
                             .await;
+                            publish_comment_invalidation(
+                                &server_state,
+                                &session_id,
+                                &request_id,
+                                &artifact_kind,
+                                &artifact_id,
+                                "comment_intent_classified",
+                            )
+                            .await;
                         }
-                        _ => {}
+                        intent => {
+                            publish_comment_invalidation(
+                                &server_state,
+                                &session_id,
+                                &request_id,
+                                &artifact_kind,
+                                &artifact_id,
+                                "comment_intent_classified",
+                            )
+                            .await;
+                            if intent == Some(INTENT_QUESTION) {
+                                spawn_answer_agent(&server_state, &work_db, &session_id, &request_id, &classified)
+                                    .await;
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -950,18 +966,43 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: rpc::CommentsList) 
         artifact_id
     };
     match work_db.list_comments_with_thread(&artifact_kind, &artifact_id, include_resolved) {
-        Ok(comments) => send_response_with_revision(
-            &sink,
-            &request_id,
-            server_state.current_work_revision(),
-            FrontendEvent::CommentsList {
-                artifact_kind,
-                artifact_id,
-                comments,
-            },
-        ),
+        Ok(comments) => {
+            let comments = hide_document_proposals_if_disabled(&server_state, &artifact_kind, comments);
+            send_response_with_revision(
+                &sink,
+                &request_id,
+                server_state.current_work_revision(),
+                FrontendEvent::CommentsList {
+                    artifact_kind,
+                    artifact_id,
+                    comments,
+                },
+            )
+        }
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
+}
+
+/// When the document-proposal kill switch is off, hide stored document cards so
+/// approve actions are not offered. Guide proposals are unchanged.
+fn hide_document_proposals_if_disabled(
+    server_state: &ServerState,
+    artifact_kind: &str,
+    mut comments: Vec<CommentWithThread>,
+) -> Vec<CommentWithThread> {
+    if artifact_kind != "pr_doc"
+        || server_state
+            .feature_flags
+            .is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS)
+    {
+        return comments;
+    }
+    for row in &mut comments {
+        for entry in &mut row.thread_entries {
+            entry.proposed_edit = None;
+        }
+    }
+    comments
 }
 
 /// Read-only: one comment + thread + answer-agent-run history. Backs
@@ -969,6 +1010,7 @@ pub(super) async fn handle_comments_list(ctx: Dispatch, req: rpc::CommentsList) 
 /// RPC surface so the coordinator never needs raw sqlite3).
 pub(super) async fn handle_comments_get(ctx: Dispatch, req: rpc::CommentsGet) {
     let Dispatch {
+        server_state,
         work_db,
         sink,
         request_id,
@@ -976,7 +1018,16 @@ pub(super) async fn handle_comments_get(ctx: Dispatch, req: rpc::CommentsGet) {
     } = ctx;
     let rpc::CommentsGet { comment_id } = req;
     match load_comment_detail(&work_db, &comment_id) {
-        Ok(Some((comment, thread_entries, answer_agent_runs))) => {
+        Ok(Some((comment, mut thread_entries, answer_agent_runs))) => {
+            if comment.artifact_kind == "pr_doc"
+                && !server_state
+                    .feature_flags
+                    .is_enabled(&crate::flags::DOCUMENT_ANSWER_PROPOSALS)
+            {
+                for entry in &mut thread_entries {
+                    entry.proposed_edit = None;
+                }
+            }
             send_response(
                 &sink,
                 &request_id,
@@ -1055,21 +1106,16 @@ pub(super) async fn handle_comments_banner_state(ctx: Dispatch, req: rpc::Commen
         artifact_id,
     } = req;
     match work_db.comments_banner_state(&artifact_kind, &artifact_id) {
-        Ok(mut state) => {
-            state.auto_revise_enabled = server_state
-                .feature_flags
-                .is_enabled(&crate::flags::AUTO_COMMENT_REVISION);
-            send_response_with_revision(
-                &sink,
-                &request_id,
-                server_state.current_work_revision(),
-                FrontendEvent::CommentsBannerState {
-                    artifact_kind,
-                    artifact_id,
-                    state,
-                },
-            );
-        }
+        Ok(state) => send_response_with_revision(
+            &sink,
+            &request_id,
+            server_state.current_work_revision(),
+            FrontendEvent::CommentsBannerState {
+                artifact_kind,
+                artifact_id,
+                state,
+            },
+        ),
         Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }

@@ -21,7 +21,7 @@ pub(crate) fn refresh_triggers(conn: &Connection) -> Result<()> {
     // The original streak migration predates the structured cause column.
     // Later migrations and runtime refreshes install the full predicate.
     if !crate::schema_init::table_has_column(conn, "work_executions", "terminal_cause")? {
-        qualifying = qualifying.replace("x.terminal_cause IS NULL", "1");
+        qualifying = qualifying.replace(&unclassified_terminal_cause_sql("x."), "1");
     }
     // Keep an island position for unreachable failures too, so later error
     // corrections can change membership without inventing a new finish order.

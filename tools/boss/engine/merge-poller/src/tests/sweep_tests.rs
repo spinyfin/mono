@@ -86,15 +86,6 @@ impl CompletionRequests for RecordingCompletionHandler {
     fn review_guide_conflicting_ready_enabled(&self) -> bool {
         self.conflicting_ready_enabled
     }
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        false
-    }
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        false
-    }
-    fn mechanical_rebase_enabled(&self) -> bool {
-        false
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }
@@ -156,7 +147,7 @@ async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
 
-    // 1. Deferred conflict (`conflict_resolution_deferral`) with green CI: ready for human review.
+    // 1. Deferred conflict with green CI: ready for human review.
     let pr_deferred = "https://github.com/acme/widget/pull/4900";
     let (product_id, deferred_chore) = make_chore_in_review(&db, "Deferred conflict PR", pr_deferred);
     db.record_conflict_deferral(ConflictResolutionInsertInput {

@@ -219,6 +219,22 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(probe.followStateUpdates, 1)
     }
 
+    func testPrePhaseClipJumpWithoutUserPhaseStillCatchesUp() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        let caughtUp = expectation(description: "Catch-up after the phase commit opportunity")
+        var scrolls = 0
+        follow.scheduleCatchUpIfNeeded {
+            scrolls += 1
+            caughtUp.fulfill()
+        }
+        // A clip movement can also be a layout correction without a user phase.
+        follow.clipBoundsChanged(geometry(400))
+        wait(for: [caughtUp], timeout: 5)
+        XCTAssertEqual(scrolls, 1)
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
     func testHeightCollapseDuringUpwardGestureDoesNotRepinUnpinnedUser() {
         let follow = CoordinatorChatFollowState()
         var scrolls = 0

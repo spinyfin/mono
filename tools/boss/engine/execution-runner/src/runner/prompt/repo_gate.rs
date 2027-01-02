@@ -39,11 +39,7 @@ fn detected_manifests(workspace_path: &Path) -> Vec<&'static str> {
 /// documented compile, type-check AND test commands with exit codes
 /// reported. Bazel conflict policy (compile only, tests in CI) lives in
 /// the parent module.
-pub(super) fn non_bazel_gate_text(
-    workspace_path: Option<&Path>,
-    conflict_resolution: bool,
-    run_done_seam_enabled: bool,
-) -> String {
+pub(super) fn non_bazel_gate_text(workspace_path: Option<&Path>, conflict_resolution: bool) -> String {
     let manifests = workspace_path.map(detected_manifests).unwrap_or_default();
     let detected = if manifests.is_empty() {
         "No build-system manifest was detected at the workspace root; look for the documented commands in the repo docs instead.".to_owned()
@@ -53,7 +49,7 @@ pub(super) fn non_bazel_gate_text(
             manifests.join("; ")
         )
     };
-    let blocked_action = super::gate_blocked_action(run_done_seam_enabled, "the missing command");
+    let blocked_action = super::gate_blocked_action("the missing command");
     let (heading, scope, tests) = if conflict_resolution {
         (
             "Pre-push gate for conflict resolution (non-Bazel repository) — merge correctness first, then push",
@@ -96,8 +92,8 @@ pub(super) fn non_bazel_rebase_clause(conflict_resolution: bool) -> &'static str
 /// Pre-push gate when the build system could not be confirmed (`None`).
 /// The worker discovers markers on the execution host and then applies
 /// the matching policy; an unavailable probe is not treated as non-Bazel.
-pub(super) fn unresolved_gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) -> String {
-    let blocked_action = super::gate_blocked_action(run_done_seam_enabled, "that no build command was found");
+pub(super) fn unresolved_gate_text(conflict_resolution: bool) -> String {
+    let blocked_action = super::gate_blocked_action("that no build command was found");
     let (heading, scope) = if conflict_resolution {
         (
             "Pre-push gate for conflict resolution (build system unresolved) — discover, then merge correctness",
@@ -115,9 +111,9 @@ pub(super) fn unresolved_gate_text(conflict_resolution: bool, run_done_seam_enab
         "- If any of those Bazel markers is present, apply the conditional Bazel policy below."
     };
     let bazel_gate = if conflict_resolution {
-        super::bazel_conflict_resolution_gate_text(run_done_seam_enabled)
+        super::bazel_conflict_resolution_gate_text()
     } else {
-        super::bazel_prepush_gate_text(run_done_seam_enabled)
+        super::bazel_prepush_gate_text()
     };
     let timeout_clause = crate::prompt_fragments::long_running_commands_pointer();
     // Reuse the complete requirements without claiming discovery already succeeded.

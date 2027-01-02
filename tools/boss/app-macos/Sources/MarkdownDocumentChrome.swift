@@ -227,6 +227,10 @@ struct MarkdownDocumentChrome: View {
     /// description shown without a comment artifact; a work-item `artifact`
     /// turns this on by itself.
     var localizesDates: Bool = false
+    /// Ticks the checklist item on a line of `source`, which is passed back as
+    /// it was on screen. Without this, task-list checkboxes show their state and
+    /// do not respond.
+    var onToggleTask: MarkdownTaskToggleHandler? = nil
 
     var body: some View {
         HStack(spacing: 0) {
@@ -256,7 +260,8 @@ struct MarkdownDocumentChrome: View {
             collapsedByDefaultHeadings: collapsedByDefaultHeadings,
             compact: compact,
             preparedDocument: preparedDocument,
-            localizesDates: localizesDates || LocalizedMarkdown.applies(toArtifactKind: artifact?.kind)
+            localizesDates: localizesDates || LocalizedMarkdown.applies(toArtifactKind: artifact?.kind),
+            onToggleTask: onToggleTask
         )
     }
 
@@ -358,6 +363,7 @@ private struct MarkdownDocumentColumn: View {
     var compact: Bool = false
     var preparedDocument: PreparedMarkdownDocument? = nil
     var localizesDates = false
+    var onToggleTask: MarkdownTaskToggleHandler? = nil
 
     @Environment(\.commentedAnchors) private var commentedAnchors
     @Environment(\.commentFlashAnchor) private var commentFlashAnchor
@@ -419,6 +425,14 @@ private struct MarkdownDocumentColumn: View {
 
     private var viewerForeground: DynamicColor {
         BossMarkdownPalette.ink
+    }
+
+    /// What a checkbox in this column calls: it adds the source the item's line
+    /// number was read from.
+    private var taskToggle: MarkdownTaskToggle? {
+        guard let onToggleTask else { return nil }
+        let seen = source
+        return MarkdownTaskToggle { line, checked in onToggleTask(line, checked, seen) }
     }
 
     var body: some View {
@@ -490,6 +504,7 @@ private struct MarkdownDocumentColumn: View {
                 .background(MarkdownScrollViewCapture(controller: scrollController))
             }
             .scrollPosition(id: $headingTarget, anchor: .top)
+            .environment(\.markdownTaskToggle, taskToggle)
             .environment(\.openURL, OpenURLAction { url in
                 switch MarkdownLinkDestination.classify(url, documentURL: documentURL, baseURL: baseURL) {
                 case .fragment(let fragment):

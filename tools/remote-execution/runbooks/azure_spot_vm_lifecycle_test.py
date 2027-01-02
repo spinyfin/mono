@@ -17,8 +17,7 @@ import tempfile
 import unittest
 
 from fake_commands import write_fake_command
-from runbook_snippets import extract_python_heredocs, python_heredocs
-import serve
+from runbook_snippets import extract_python_heredocs, load_runbook, python_heredocs
 
 
 # A stateful stand-in for the Azure CLI. It keeps the fake subscription in a JSON
@@ -131,7 +130,7 @@ class AzureVmLifecycleTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.rb = serve.load_runbook(Path(serve.__file__).resolve().parent / "ci-worker-runbook.md")
+        cls.rb = load_runbook(Path(__file__).resolve().parent / "ci-worker-runbook.md")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -163,7 +162,7 @@ class AzureVmLifecycleTest(unittest.TestCase):
         return extract_python_heredocs(step)
 
     def _teardown_snippet(self) -> str:
-        codes = [b.text for b in self.rb.blocks if isinstance(b, serve.Code) and "AZURE_TEARDOWN_OK" in b.text]
+        codes = [code for code in self.rb.codes_outside_steps if "AZURE_TEARDOWN_OK" in code]
         (snippet,) = python_heredocs(codes)
         return snippet
 

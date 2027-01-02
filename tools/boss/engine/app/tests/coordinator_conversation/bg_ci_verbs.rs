@@ -522,6 +522,171 @@ async fn exit_34_targets_far_above_the_build_summary_are_retried_as_infra() {
 }
 
 #[tokio::test]
+async fn ci_env_remote_executor_connect_failure_retries_only_when_flag_is_on() {
+    let log = "\
+[ci-env] the remote executor at rbe.local port 50051 did not accept a connection within 5s; retrying in 19s (19s of the 180s retry window remaining)
+^^^ +++
+[ci-env] error: the remote executor at rbe.local port 50051 did not accept a connection within 5s after a 180s retry window
+^^^ +++
+🚨 Error: The command exited with status 1
+";
+
+    let fx_on = BgCiFixture::new(
+        log,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-rbe-on")],
+        vec![bk_job("job-rbe-on", "bazel-build-test", "empiricist-2", 1)],
+    );
+    let read_on = fx_on
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(read_on["log"]["classification"]["verdict"], "infra", "{read_on}");
+    assert_eq!(
+        read_on["log"]["classification"]["matched_signature"], "remote_execution_unavailable",
+        "{read_on}"
+    );
+    let retry_on = fx_on
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "remote executor did not accept a connection during ci-env setup"
+        }))
+        .await;
+    assert_eq!(retry_on["type"], "ci_job_retried", "{retry_on}");
+    assert_eq!(retry_on["receipt"]["matched_signature"], "remote_execution_unavailable");
+    assert_eq!(fx_on.retry_calls.load(Ordering::SeqCst), 1);
+
+    let fx_off = BgCiFixture::new(
+        log,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-rbe-off")],
+        vec![bk_job("job-rbe-off", "bazel-build-test", "empiricist-2", 1)],
+    );
+    fx_off
+        .state
+        .feature_flags
+        .set(
+            boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name(),
+            false,
+        )
+        .unwrap();
+    let read_off = fx_off
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(
+        read_off["log"]["classification"]["verdict"], "indeterminate",
+        "{read_off}"
+    );
+    let retry_off = fx_off
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "bazel-build-test",
+            "reason": "remote executor did not accept a connection during ci-env setup"
+        }))
+        .await;
+    assert_eq!(retry_off["type"], "gatekeeper_rejected", "{retry_off}");
+    assert_eq!(retry_off["reason"], "non_infra_failure", "{retry_off}");
+    assert_eq!(fx_off.retry_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stored_ci_env_connect_failure_respects_flag_changes_without_erasing_history() {
+    let connect_error = "[ci-env] error: the remote executor at rbe.local port 50051 did not accept a connection within 5s after a 180s retry window";
+    for (signature, excerpt, expected_off) in [
+        (
+            "remote_execution_unavailable",
+            format!("setup output\n{connect_error}\n^^^ +++\n🚨 Error: The command exited with status 1"),
+            "indeterminate",
+        ),
+        (
+            "remote_execution_unavailable",
+            "Failed to query remote execution capabilities: UNAVAILABLE".into(),
+            "infra",
+        ),
+        (
+            "remote_execution_unavailable",
+            format!("{connect_error}\nFailed to query remote execution capabilities: UNAVAILABLE"),
+            "infra",
+        ),
+        ("disk_full", "No space left on device".into(), "infra"),
+    ] {
+        let fx = BgCiFixture::new(
+            "build exited without specific text\n",
+            vec![bk_failure("buildkite/mono/bazel-build-test", "job-stored")],
+            vec![bk_job("job-stored", "bazel-build-test", "rascal", 1)],
+        );
+        let parent_id = fx.item.parent_task_id.clone().unwrap();
+        fx.state
+            .work_db
+            .record_ci_failure_classification(
+                boss_work_db::CiFailureClassificationInsertInput::builder()
+                    .product_id(fx.item.product_id.clone())
+                    .work_item_id(parent_id.clone())
+                    .pr_url(fx.pr_url.clone())
+                    .head_sha("sha-head-42")
+                    .check_name("buildkite/mono/bazel-build-test")
+                    .build_id("500")
+                    .job_id("job-stored")
+                    .host("rascal")
+                    .verdict("infra")
+                    .decision("fallback_retry_limit")
+                    .matched_signature(signature)
+                    .signal_label("remote execution unavailable")
+                    .log_excerpt(excerpt)
+                    .build(),
+            )
+            .unwrap();
+        let before = fx
+            .state
+            .work_db
+            .list_ci_failure_classifications_for_work_item(&parent_id, 10)
+            .unwrap();
+        let read_on = fx
+            .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+            .await;
+        assert_eq!(read_on["log"]["classification"]["source"], "stored", "{read_on}");
+        assert_eq!(read_on["log"]["classification"]["verdict"], "infra", "{read_on}");
+        fx.state
+            .feature_flags
+            .set(
+                boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name(),
+                false,
+            )
+            .unwrap();
+        let read_off = fx
+            .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+            .await;
+        assert_eq!(read_off["log"]["classification"]["verdict"], expected_off, "{read_off}");
+        let after = fx
+            .state
+            .work_db
+            .list_ci_failure_classifications_for_work_item(&parent_id, 10)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&before).unwrap(),
+            serde_json::to_value(&after).unwrap()
+        );
+        let retry_off = fx.send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "bazel-build-test", "reason": "retry stored infrastructure failure"})).await;
+        if expected_off == "indeterminate" {
+            assert_eq!(retry_off["reason"], "non_infra_failure", "{retry_off}");
+            assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+            let after_retry = fx
+                .state
+                .work_db
+                .list_ci_failure_classifications_for_work_item(&parent_id, 10)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&before).unwrap(),
+                serde_json::to_value(&after_retry).unwrap()
+            );
+        } else {
+            assert_eq!(retry_off["type"], "ci_job_retried", "{retry_off}");
+            assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn bg_retry_enforces_per_pr_job_hourly_rate_limit() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,
@@ -1392,25 +1557,17 @@ async fn infra_rerun_recommendation_question_triggers_rerun_records_on_card_and_
     }
     let parent_id = seed_progression_rerun_question(&fx, "gk_prog_1", "oq_prog_1", "spawn-prog-1");
 
-    // 1. Answering/dismissing the question WITHOUT performing the CI re-run is refused
-    //    and instructs the coordinator to run `bossctl ci log` + `bossctl ci retry` first.
+    // 1. Answering/dismissing the question WITHOUT performing the CI re-run is refused.
     let premature = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_prog_1",
             "outcome": placeholder_outcome("Try answering without retrying Buildkite"),
-            "resolution": {
-                "outcome": "answer",
-                "answer": {"kind": "multiple_choice", "value": "Start the checks again now"}
-            }
+            "resolution": {"outcome": "answer"}
         }))
         .await;
     assert_eq!(premature["type"], "gatekeeper_rejected", "{premature}");
-    assert_eq!(premature["reason"], "human_only", "{premature}");
-    assert!(
-        premature["message"].as_str().unwrap().contains("bossctl ci retry"),
-        "{premature}"
-    );
+    assert_eq!(premature["reason"], "invalid_resolution", "{premature}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 
     // 2. `read_ci_job_log` discovers the live failed check from `probe.pr_checks`
@@ -1539,7 +1696,7 @@ async fn repeat_infra_failure_after_per_head_bound_escalates_to_owner_and_new_he
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
 
     // Passing `--answer "Start the checks again now"` after an audited `retry_ci_job`
-    // also withdraws the card cleanly without `bg_coordinator_resume_answers`.
+    // also withdraws the card cleanly.
     let first_resolve = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",
@@ -1807,44 +1964,6 @@ async fn non_infra_failure_and_mixed_failures_refuse_blanket_retry_and_follow_es
         *fx_mixed.retried_job_ids.lock().unwrap(),
         vec!["job-mix-infra".to_owned()]
     );
-
-    // 3. Kill switch `bg_coordinator_infra_ci_rerun` turned off restores the
-    //    single-job selector requirement and `YesNo`-only question withdrawal.
-    let fx_off = BgCiFixture::new(
-        DISK_FULL_LOG,
-        vec![bk_failure("buildkite/mono/bazel-build-test", "job-off")],
-        vec![bk_job("job-off", "bazel-build-test", "rascal", 36)],
-    );
-    fx_off
-        .state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG, false)
-        .unwrap();
-    fx_off.state.work_db.set_bg_coordinator_infra_ci_rerun(false).unwrap();
-    seed_progression_rerun_question(&fx_off, "gk_off_1", "oq_off_1", "spawn-off-1");
-    let no_job_off = fx_off
-        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "flag off"}))
-        .await;
-    assert_eq!(no_job_off["type"], "gatekeeper_rejected", "{no_job_off}");
-    let explicit_off = fx_off
-        .send(json!({
-            "type": "retry_ci_job",
-            "pr": "mono#42",
-            "job": "bazel-build-test",
-            "reason": "explicit job with kill switch off"
-        }))
-        .await;
-    assert_eq!(explicit_off["type"], "ci_job_retried", "{explicit_off}");
-    let withdraw_off = fx_off
-        .send(json!({
-            "type": "resolve_gatekeeper_event",
-            "event_id": "gk_off_1",
-            "outcome": placeholder_outcome("Kill switch off restores human_only refusal on multiple-choice"),
-            "resolution": {"outcome": "answer"}
-        }))
-        .await;
-    assert_eq!(withdraw_off["type"], "gatekeeper_rejected", "{withdraw_off}");
-    assert_eq!(withdraw_off["reason"], "human_only", "{withdraw_off}");
 }
 
 #[tokio::test]
@@ -2114,14 +2233,15 @@ async fn non_ci_multiple_choice_resume_card_cannot_be_withdrawn_by_ci_retry() {
     assert_eq!(bare_withdraw["type"], "gatekeeper_rejected", "{bare_withdraw}");
     assert_eq!(bare_withdraw["reason"], "human_only", "{bare_withdraw}");
 
+    // Choosing the owner-only `Park it` option is still refused as `human_only`.
     let answered_withdraw = fx
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_non_ci_1",
-            "outcome": placeholder_outcome("Attempt to answer non-CI product choice via CI retry"),
+            "outcome": placeholder_outcome("Attempt to park non-CI product choice via CI retry"),
             "resolution": {
                 "outcome": "answer",
-                "answer": {"kind": "multiple_choice", "value": "Gradual"}
+                "answer": {"kind": "multiple_choice", "value": "Park it"}
             }
         }))
         .await;

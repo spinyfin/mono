@@ -3,9 +3,9 @@
 
 use super::*;
 use boss_protocol::{
-    AnswerOptionLabels, CreateExecutionInput, ExecutionKind, ExecutionStatus, FileCountBypassSpec, FrontendEvent,
-    FrontendRequest, GatekeeperDisposition, GatekeeperEventState, OperatorAnswerType, OperatorQuestion,
-    OperatorQuestionStatus, ProposalKind, RunDoneOutcome, RunDoneProposalPayload, TaskStatus, WorkItem,
+    AnswerOptionLabels, CreateExecutionInput, ExecutionKind, ExecutionStatus, FileCountBypassSpec,
+    GatekeeperDisposition, GatekeeperEventState, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
+    ProposalKind, RunDoneOutcome, RunDoneProposalPayload, TaskStatus, WorkItem,
 };
 use boss_work_db::{
     OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE, OVER_LIMIT_AUTO_SPLIT_WITHDRAWN_REASON, ProposalApplyFlags,
@@ -143,7 +143,6 @@ async fn over_limit_escalation_triage_before_auto_split_defers_and_never_raises_
                 idempotency_key: "run1-over-limit-escalation",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: true,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -311,7 +310,6 @@ async fn over_limit_auto_split_before_or_during_escalation_triage_retires_triage
                     idempotency_key: "run1-race-escalation",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -555,7 +553,7 @@ async fn pre_existing_open_and_pending_questions_are_retired_with_a_note_when_au
 }
 
 #[tokio::test]
-async fn unwired_answer_effects_fail_loudly_in_triage_and_kill_switch_toggles_live() {
+async fn unwired_answer_effects_fail_loudly_in_triage() {
     let (state, _dir, item) = fixture();
     question(&state, &item, json!({"kind": "yes_no"}));
 
@@ -631,78 +629,6 @@ async fn unwired_answer_effects_fail_loudly_in_triage_and_kill_switch_toggles_li
         );
         assert_eq!(snapshot(&state), before, "Forward rejection must be atomic ({label})");
     }
-
-    // Live runtime kill switch (`gatekeeper_over_limit_split_guard`) disables and restores enforcement.
-    let sink = make_session_sink();
-    let mk_dispatch = |req_id: &str| state.dispatch_ctx(&sink, "flag-session", req_id);
-
-    handle_request(
-        mk_dispatch("set-off"),
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG.into(),
-            enabled: false,
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    let set_off = sink.next().await.expect("flag set event");
-    sink.complete_response_delivery(set_off.request_id.as_deref(), true);
-    assert!(matches!(
-        set_off.payload,
-        FrontendEvent::FeatureFlagSet { enabled: false, .. }
-    ));
-    assert!(!state.work_db.gatekeeper_over_limit_split_guard_enabled().unwrap());
-
-    handle_request(
-        mk_dispatch("unset-default-on"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG.into(),
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    let unset_on = sink.next().await.expect("flag unset event");
-    sink.complete_response_delivery(unset_on.request_id.as_deref(), true);
-    assert!(matches!(
-        unset_on.payload,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert!(state.work_db.gatekeeper_over_limit_split_guard_enabled().unwrap());
-
-    // With the kill switch back to default ON, unwired Forward still fails loudly.
-    let after_restore = request(
-        &state,
-        resolution(json!({
-            "outcome": "forward",
-            "text": INCIDENT_QUESTION_TEXT,
-            "explanation": INCIDENT_EXPLANATION
-        })),
-    )
-    .await;
-    assert_eq!(after_restore["type"], "gatekeeper_rejected", "{after_restore}");
-
-    // And toggling OFF allows forwarding when operators explicitly disable the guard.
-    handle_request(
-        mk_dispatch("set-off-again"),
-        FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG.into(),
-            enabled: false,
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    let set_off_2 = sink.next().await.expect("flag set event 2");
-    sink.complete_response_delivery(set_off_2.request_id.as_deref(), true);
-    let legacy_forward = request(
-        &state,
-        resolution(json!({
-            "outcome": "forward",
-            "text": INCIDENT_QUESTION_TEXT,
-            "explanation": INCIDENT_EXPLANATION
-        })),
-    )
-    .await;
-    assert_eq!(legacy_forward["type"], "gatekeeper_event", "{legacy_forward}");
 }
 
 #[tokio::test]
@@ -731,7 +657,6 @@ async fn escalation_for_size_without_worker_split_enacts_two_way_and_three_way_s
                     idempotency_key: "coord-2way-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: true,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -941,7 +866,6 @@ async fn escalation_for_size_without_worker_split_enacts_two_way_and_three_way_s
                     idempotency_key: "coord-3way-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1240,7 +1164,6 @@ async fn over_limit_split_retires_only_split_question_and_leaves_unrelated_and_o
                     idempotency_key: &format!("c1-esc-{case}"),
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1459,7 +1382,6 @@ async fn enact_split_is_exempt_from_consecutive_autonomous_resolution_cap() {
                 idempotency_key: "c2-cap-esc",
             },
             ProposalApplyFlags {
-                auto_apply_effort_escalation: false,
                 background_coordinator: true,
                 ..Default::default()
             },
@@ -1592,7 +1514,6 @@ async fn enact_split_reusing_active_second_prerequisite_releases_its_reaped_exec
                     idempotency_key: "c3-superseded-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },
@@ -1663,7 +1584,6 @@ async fn enact_split_reusing_active_second_prerequisite_releases_its_reaped_exec
                     idempotency_key: "c3-reuse-esc",
                 },
                 ProposalApplyFlags {
-                    auto_apply_effort_escalation: false,
                     background_coordinator: true,
                     ..Default::default()
                 },

@@ -89,13 +89,12 @@ enum OpenRouterSettingsComponentScene {
         ]
     }
 
-    private static func model(_ variant: Variant, levels: Bool) -> ChatViewModel {
+    private static func model(_ variant: Variant) -> ChatViewModel {
         let model = ComponentCaptureContext.makeDisconnectedModel()
-        model.featureFlags = (["driver_traffic_levels"] + variant.disabledFlags).map { name in
-            let enabled = name == "driver_traffic_levels" ? levels : false
-            return FeatureFlag(
+        model.featureFlags = variant.disabledFlags.map { name in
+            FeatureFlag(
                 name: name, description: "", category: "dispatch",
-                defaultEnabled: true, enabled: enabled, capabilityPresent: true)
+                defaultEnabled: true, enabled: false, capabilityPresent: true)
         }
         let split: [String: Any] = [
             "grok": 40, "claude": 20, "codex": 20, "agy": 0, "bedrock": 5, "openrouter": 15,
@@ -145,12 +144,12 @@ enum OpenRouterSettingsComponentScene {
     /// Both Driver Traffic views with OpenRouter taking a share.
     private static func shareColumns() -> some View {
         HStack(alignment: .top, spacing: 0) {
-            column("Levels view", model: model(okay, levels: true)) {
+            column("Levels view", model: model(okay)) {
                 Section("Driver Traffic") {
                     DriverTrafficLevelsControl()
                 }
             }
-            column("Percentage view", model: model(okay, levels: false)) {
+            column("Percentage view", model: model(okay)) {
                 Section("Driver Traffic") {
                     DriverTrafficSplitRow()
                 }
@@ -172,7 +171,7 @@ enum OpenRouterSettingsComponentScene {
     }
 
     private static func controlColumn(_ variant: Variant) -> some View {
-        let variantModel = model(variant, levels: true)
+        let variantModel = model(variant)
         return column(variant.title, model: variantModel) {
             Section("Driver Traffic") {
                 if !variantModel.isOpenRouterTrafficAllocationEnabled {
@@ -191,7 +190,7 @@ enum OpenRouterSettingsComponentScene {
     }
 
     private static func quotaColumn(_ variant: Variant) -> some View {
-        let variantModel = model(variant, levels: true)
+        let variantModel = model(variant)
         return column(variant.title, model: variantModel) {
             DriverQuotaSection()
         }

@@ -2,6 +2,12 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 
+filegroup(
+    name = "format_example",
+    srcs = ["ci-worker-runbook.md"],
+    visibility = ["//tools/boss/runbook-format:__pkg__"],
+)
+
 py_binary(
     name = "serve",
     srcs = ["serve.py"],
@@ -40,8 +46,9 @@ py_library(
     name = "runbook_snippets",
     testonly = True,
     srcs = ["runbook_snippets.py"],
+    data = ["//tools/boss/runbook-format:boss-runbook-json"],
     imports = ["."],
-    deps = [":serve"],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_test(
@@ -54,7 +61,6 @@ py_test(
     deps = [
         ":fake_commands",
         ":runbook_snippets",
-        ":serve",
     ],
 )
 

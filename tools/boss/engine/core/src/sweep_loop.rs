@@ -29,6 +29,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use boss_engine_callback_loops::{Callback, FixedTimer, LoopRunner, RegisteredLoop, spawn_adaptive, spawn_fixed};
+use boss_engine_callback_registry::CallbackOutcome;
 use boss_protocol::WorkExecution;
 
 use crate::coordinator::ExecutionCoordinator;
@@ -137,63 +139,79 @@ pub(crate) trait SweepOutcome {
 /// initial sleep) so state left behind by a previous engine run is
 /// reconciled at boot without waiting for the first interval — the
 /// behaviour every sweep relies on.
+///
+/// [`spawn_fixed`] registers the pass in the engine's callback catalog, under
+/// this function's call site, before the timer starts.
 #[track_caller]
 pub(crate) fn spawn_sweep_loop<O, Fut, F>(interval: Duration, mut pass_fn: F) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
-    Fut: Future<Output = O> + Send,
+    O: SweepOutcome + Send + 'static,
+    Fut: Future<Output = O> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
 {
-    spawn_adaptive_sweep_loop(
+    spawn_fixed(
+        DbAttributed,
+        Callback::at_call_site(),
+        FixedTimer::after_pass(interval),
         move || {
             let pass = pass_fn();
-            async move { (pass.await, interval) }
+            async move { report(&pass.await, None) }
         },
-        || async { None },
     )
 }
 
 /// Same sweep contract, with the next interval supplied by each pass.
+///
+/// The registered callback returns the pass's chosen interval as
+/// [`CallbackOutcome::next_interval`], so a fixture driver can invoke one real
+/// pass while the production timer keeps its adaptive cadence.
 #[track_caller]
-pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(
-    mut pass_fn: F,
-    mut cadence: C,
-) -> tokio::task::JoinHandle<()>
+pub(crate) fn spawn_adaptive_sweep_loop<O, Fut, F, C, CFut>(mut pass_fn: F, cadence: C) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
-    Fut: Future<Output = (O, Duration)> + Send,
+    O: SweepOutcome + Send + 'static,
+    Fut: Future<Output = (O, Duration)> + Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
     C: FnMut() -> CFut + Send + 'static,
-    CFut: Future<Output = Option<Duration>> + Send,
+    CFut: Future<Output = Option<Duration>> + Send + 'static,
 {
-    crate::work::db_diagnostics::spawn(async move {
-        loop {
-            let (outcome, interval) = pass_fn().await;
-            if outcome.has_activity() {
-                outcome.log();
+    spawn_adaptive(
+        DbAttributed,
+        Callback::at_call_site(),
+        Duration::ZERO,
+        move || {
+            let pass = pass_fn();
+            async move {
+                let (outcome, interval) = pass.await;
+                report(&outcome, Some(interval))
             }
-            wait_for_cadence(interval, &mut cadence).await;
-        }
-    })
+        },
+        cadence,
+    )
 }
 
-/// Re-read cadence at most once a minute, without running a nomination pass.
-/// Deadlines remain relative to the last pass, including after a cadence change.
-async fn wait_for_cadence<C, Fut>(mut interval: Duration, cadence: &mut C)
-where
-    C: FnMut() -> Fut,
-    Fut: Future<Output = Option<Duration>>,
-{
-    let started = tokio::time::Instant::now();
-    loop {
-        let deadline = started + interval;
-        if tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(60))).await;
-        if let Some(current) = cadence().await {
-            interval = current.max(Duration::from_secs(1));
-        }
+/// Log an active pass and describe it to the callback catalog.
+fn report<O: SweepOutcome>(outcome: &O, next_interval: Option<Duration>) -> CallbackOutcome {
+    let activity = outcome.has_activity();
+    if activity {
+        outcome.log();
+    }
+    CallbackOutcome {
+        activity,
+        next_interval,
+        error: None,
+    }
+}
+
+/// Runs a sweep's loop with the database attribution every sweep carries.
+struct DbAttributed;
+
+impl LoopRunner for DbAttributed {
+    fn run<F, Fut>(self, mut registered: RegisteredLoop<F>) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        crate::work::db_diagnostics::spawn(registered.start())
     }
 }
 
@@ -231,7 +249,7 @@ pub(crate) fn spawn_work_sweep_loop<O, F>(
     pass_fn: F,
 ) -> tokio::task::JoinHandle<()>
 where
-    O: SweepOutcome + Send,
+    O: SweepOutcome + Send + 'static,
     F: for<'a> Fn(&'a WorkDb, Arc<ExecutionCoordinator>, &'a dyn DispatchEventSink) -> SweepPassFuture<'a, O>
         + Send
         + Sync
@@ -463,33 +481,164 @@ mod tests {
 
         handle.abort();
     }
-}
-
-#[cfg(test)]
-mod cadence_tests {
-    use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn shorter_published_interval_advances_deadline_without_an_early_pass() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let seconds = Arc::new(AtomicU64::new(10 * 86400));
-        let current = seconds.clone();
-        let waiter = tokio::spawn(async move {
-            wait_for_cadence(Duration::from_secs(10 * 86400), &mut || {
-                let duration = Duration::from_secs(current.load(Ordering::SeqCst));
-                async move { Some(duration) }
+    async fn sweep_loop_registration_is_enumerated_and_invokable() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+        let registry = CallbackRegistry::new();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let passes_c = Arc::clone(&passes);
+        let handle = registry.sync_scope(|| {
+            spawn_sweep_loop(Duration::from_secs(60), move || {
+                passes_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    FakeOutcome {
+                        has_activity: false,
+                        log_calls: Arc::new(AtomicUsize::new(0)),
+                    }
+                }
             })
-            .await;
         });
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(60)).await;
-        seconds.store(300, Ordering::SeqCst);
-        tokio::time::advance(Duration::from_secs(239)).await;
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "no pass before the new deadline");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(waiter.is_finished(), "pass follows the shortened deadline");
-        waiter.await.unwrap();
+        settle().await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "boot pass through the timer");
+
+        let registrations = registry.registrations();
+        assert_eq!(registrations.len(), 1, "the scaffold registered the real callback");
+        let registration = Arc::clone(&registrations[0]);
+        assert_eq!(registration.metadata().name, "sweep_loop");
+
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+        let completion = driver.invoke(registration.id()).await.unwrap();
+
+        assert_eq!(passes.load(Ordering::SeqCst), 2, "fixture invoked the same callback");
+        assert_eq!(completion.registration_id, *registration.id());
+        assert!(coverage.completion(registration.id()).is_some());
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_scheduling_runs_only_explicit_driver_invocations() {
+        use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
+
+        let registry = CallbackRegistry::for_fixtures();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let remaining_c = Arc::clone(&remaining);
+        let handle = registry.sync_scope(|| {
+            spawn_sweep_loop(Duration::from_secs(1), move || {
+                remaining_c.fetch_sub(1, Ordering::SeqCst);
+                async move {
+                    FakeOutcome {
+                        has_activity: false,
+                        log_calls: Arc::new(AtomicUsize::new(0)),
+                    }
+                }
+            })
+        });
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "boot pass must not consume fixture state"
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "timer must not consume fixture state"
+        );
+
+        let coverage = Arc::new(StatementCoverage::new());
+        let driver = FixtureDriver::new(registry.clone(), coverage);
+        let registration = Arc::clone(&registry.registrations()[0]);
+        driver.invoke(registration.id()).await.unwrap();
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            0,
+            "only an explicit driver invocation runs the callback"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixture_scheduling_suppresses_adaptive_boot_and_timer() {
+        use boss_engine_callback_registry::CallbackRegistry;
+
+        let registry = CallbackRegistry::for_fixtures();
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let remaining_c = Arc::clone(&remaining);
+        let handle = registry.sync_scope(|| {
+            spawn_adaptive_sweep_loop(
+                move || {
+                    remaining_c.fetch_sub(1, Ordering::SeqCst);
+                    async move {
+                        (
+                            FakeOutcome {
+                                has_activity: false,
+                                log_calls: Arc::new(AtomicUsize::new(0)),
+                            },
+                            Duration::from_secs(1),
+                        )
+                    }
+                },
+                || async { Some(Duration::from_secs(1)) },
+            )
+        });
+        settle().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            remaining.load(Ordering::SeqCst),
+            1,
+            "adaptive fixture mode must not run boot or timer passes"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawned_sweep_loops_are_attributed_to_the_call_site() {
+        boss_task_scope::run(async {
+            let expected_file = file!();
+            let expected_line = line!() + 1;
+            let handle = spawn_sweep_loop(Duration::from_secs(60), || async {
+                FakeOutcome {
+                    has_activity: false,
+                    log_calls: Arc::new(AtomicUsize::new(0)),
+                }
+            });
+            let locations = boss_task_scope::live_spawn_locations();
+            assert!(
+                locations
+                    .iter()
+                    .any(|loc| loc.file() == expected_file && loc.line() == expected_line),
+                "fixed loop must name the spawn_sweep_loop call site, got {locations:?}"
+            );
+            handle.abort();
+
+            let expected_line = line!() + 1;
+            let handle = spawn_adaptive_sweep_loop(
+                || async {
+                    (
+                        FakeOutcome {
+                            has_activity: false,
+                            log_calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                        Duration::from_secs(1),
+                    )
+                },
+                || async { Some(Duration::from_secs(1)) },
+            );
+            let locations = boss_task_scope::live_spawn_locations();
+            assert!(
+                locations
+                    .iter()
+                    .any(|loc| loc.file() == expected_file && loc.line() == expected_line),
+                "adaptive loop must name the spawn_adaptive_sweep_loop call site, got {locations:?}"
+            );
+            handle.abort();
+        })
+        .await;
     }
 }

@@ -14,13 +14,7 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
         flags_dir.path().join("flags.toml"),
     ));
     flags.load().unwrap();
-    for flag in [
-        "worker_proposals",
-        "run_done_proposals_seam",
-        "run_done_stuck_run_backstop",
-    ] {
-        flags.set(flag, true).unwrap();
-    }
+    flags.set("run_done_stuck_run_backstop", true).unwrap();
     let states = Arc::new(LiveWorkerStateRegistry::new());
     register_slot(&states, 1, &execution, &chore);
     drive_to_working_idle(&states, 1);

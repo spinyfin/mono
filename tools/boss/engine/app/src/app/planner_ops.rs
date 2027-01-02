@@ -70,12 +70,6 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: rpc::PlanProject) {
     let steps = LivePopulatorSteps {
         project_plan_worker_recovery_enabled: server_state.feature_flags.is_enabled("project_plan_worker_recovery"),
         background_coordinator_enabled: server_state.feature_flags.is_enabled("background_coordinator"),
-        stored_plan_merge_validation_enabled: server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
-        mechanical_refactor_file_count_bypass_enabled: server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
     };
 
     if dry_run {
@@ -457,7 +451,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome, recovery_enabled: bool) 
         ),
         PopulateOutcome::RejectedStalePlan => (
             outcome.tag().to_owned(),
-            "The stored project plan was submitted for a different design PR. No tasks were created; inspect the stored plan with `bossctl work project-plan <design-task>` and create the implementation tasks manually (or disable `stored_plan_merge_validation` and re-run `boss project plan <project>` if the stored plan is still accurate)."
+            "The stored project plan was submitted for a different design PR. No tasks were created; inspect the stored plan with `bossctl work project-plan <design-task>` and create the implementation tasks manually."
                 .to_owned(),
         ),
         PopulateOutcome::DesignRequested { task_id, hold } => {

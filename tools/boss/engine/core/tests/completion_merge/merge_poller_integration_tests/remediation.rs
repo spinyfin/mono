@@ -121,22 +121,10 @@ fn parked_remediation() -> ParkedRemediation {
     }
 }
 
-/// A completion handler with `conflict_ladder_mechanical_rebase` ON — the
-/// only configuration in which the ladder (and therefore this whole code
-/// path) is reachable at all.
-fn handler_with_ladder_enabled(
-    db: Arc<WorkDb>,
-    publisher: Arc<RecordingPublisher>,
-    flags_dir: &tempfile::TempDir,
-) -> WorkerCompletionHandler {
-    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("feature-flags.toml"),
-    ));
-    flags.set("conflict_ladder_mechanical_rebase", true).unwrap();
-    assert!(
-        flags.is_enabled("conflict_ladder_mechanical_rebase"),
-        "setup: the ladder flag must be on or the deferral path is unreachable",
-    );
+/// A completion handler for merge-poller integration tests. Mechanical
+/// conflict repair is always on when the sweep has a cube client and a
+/// remediator; this handler is only the publisher the sweep needs.
+fn completion_handler(db: Arc<WorkDb>, publisher: Arc<RecordingPublisher>) -> WorkerCompletionHandler {
     WorkerCompletionHandler::new(
         db,
         Arc::new(FixedPrDetector(None)),
@@ -146,7 +134,6 @@ fn handler_with_ladder_enabled(
         Arc::new(NoopProbeQueuer),
         boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
-    .with_feature_flags(flags)
 }
 
 async fn wait_until(mut pred: impl FnMut() -> bool) -> bool {
@@ -165,11 +152,10 @@ async fn blocked_remediation_does_not_delay_detection_of_an_unrelated_pr() {
         Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
-    let flags_dir = tempdir().unwrap();
-
     let conflicting_pr = "https://github.com/foo/bar/pull/2309";
     let merged_pr = "https://github.com/foo/bar/pull/2346";
     let (product, conflicted_chore) = make_chore_in_review(&db, "conflicted", conflicting_pr);
+    db.record_merge_intent(&conflicted_chore, conflicting_pr, None).unwrap();
     let merged_chore = chore_in_review_for_product(&db, &product, "merged-meanwhile", merged_pr);
 
     probe.set_with_base_head(
@@ -180,7 +166,7 @@ async fn blocked_remediation_does_not_delay_detection_of_an_unrelated_pr() {
     );
     probe.set(merged_pr, PrLifecycleState::Merged);
 
-    let handler = handler_with_ladder_enabled(db.clone(), publisher.clone(), &flags_dir);
+    let handler = completion_handler(db.clone(), publisher.clone());
     let remediation = parked_remediation();
 
     // The whole point: this must come back promptly even though the
@@ -252,10 +238,9 @@ async fn repeat_passes_do_not_stack_ladder_runs_on_the_same_pr() {
         Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
-    let flags_dir = tempdir().unwrap();
-
     let pr = "https://github.com/foo/bar/pull/2309";
-    make_chore_in_review(&db, "conflicted", pr);
+    let (_, chore) = make_chore_in_review(&db, "conflicted", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     probe.set_with_base_head(
         pr,
         PrLifecycleState::Open(OpenPrStatus::conflict_only()),
@@ -263,7 +248,7 @@ async fn repeat_passes_do_not_stack_ladder_runs_on_the_same_pr() {
         "head-1",
     );
 
-    let handler = handler_with_ladder_enabled(db.clone(), publisher.clone(), &flags_dir);
+    let handler = completion_handler(db.clone(), publisher.clone());
     let remediation = parked_remediation();
 
     for _ in 0..3 {
@@ -315,8 +300,6 @@ async fn a_declined_enqueue_is_retried_by_a_later_pass_rather_than_stranding_the
         Arc::new(boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap());
     let publisher = Arc::new(RecordingPublisher::default());
     let probe = StubProbe::new();
-    let flags_dir = tempdir().unwrap();
-
     let pr = "https://github.com/foo/bar/pull/2309";
     let (_product, chore) = make_chore_in_review(&db, "conflicted", pr);
     probe.set_with_base_head(
@@ -326,7 +309,18 @@ async fn a_declined_enqueue_is_retried_by_a_later_pass_rather_than_stranding_the
         "head-1",
     );
 
-    let handler = handler_with_ladder_enabled(db.clone(), publisher.clone(), &flags_dir);
+    // A GitHub merge request releases the conflict without a local merge wait.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .get_mut(pr)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .auto_merge_enabled = true;
+
+    let handler = completion_handler(db.clone(), publisher.clone());
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     // The rung-1-lease-failure outcome: the ladder ran, resolved nothing, and
     // deliberately left the attempt pending for a later tick.

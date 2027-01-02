@@ -21,9 +21,6 @@ use crate::config::RuntimeConfig;
 pub struct CommandCubeClient {
     cfg: Arc<RuntimeConfig>,
     lifecycle: Arc<dyn LifecycleServices>,
-    /// Source of the kill switches passed to cube as environment; `None`
-    /// leaves cube on its own defaults.
-    feature_flags: Option<Arc<crate::feature_flags::FeatureFlagsStore>>,
 }
 
 impl std::fmt::Debug for CommandCubeClient {
@@ -36,9 +33,7 @@ impl std::fmt::Debug for CommandCubeClient {
 
 /// Parse `cube workspace rebase --json`'s `payload` object
 /// (`{status, pushed, conflicted_files, ...}`) into a [`RebaseOutcome`].
-/// Shared by [`CommandCubeClient::rebase_workspace`] and
-/// [`CommandCubeClient::rebase_workspace_no_push`] — the two commands differ
-/// only by the `--no-push` flag, not by output shape. `conflicted_files`
+/// Used by [`CommandCubeClient::rebase_workspace`]. `conflicted_files`
 /// entries come from `jj resolve --list` and may carry a trailing
 /// conflict-type descriptor after the path (see
 /// [`git_utils::jj_compat::strip_jj_conflict_descriptor`]); that descriptor is stripped here so
@@ -89,38 +84,10 @@ fn parse_rebase_payload(payload: serde_json::Value) -> Result<RebaseOutcome> {
         .build())
 }
 
-/// Environment that carries the engine's cube kill switches: `0` turns
-/// cube's fetch coalescing off, and `1` keeps it on even if the engine's own
-/// environment says otherwise.
-pub fn cube_env(fetch_coalescing: bool) -> Vec<(String, String)> {
-    vec![(
-        crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned(),
-        if fetch_coalescing { "1" } else { "0" }.to_owned(),
-    )]
-}
-
 impl CommandCubeClient {
     /// `lifecycle` supplies the merge-parent deletion tripwire.
     pub fn new(cfg: Arc<RuntimeConfig>, lifecycle: Arc<dyn LifecycleServices>) -> Self {
-        Self {
-            cfg,
-            lifecycle,
-            feature_flags: None,
-        }
-    }
-
-    /// Pass the engine's cube kill switches to every cube command.
-    #[must_use]
-    pub fn with_feature_flags(mut self, feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>) -> Self {
-        self.feature_flags = Some(feature_flags);
-        self
-    }
-
-    fn cube_env(&self) -> Vec<(String, String)> {
-        self.feature_flags
-            .as_deref()
-            .map(|flags| cube_env(flags.is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG)))
-            .unwrap_or_default()
+        Self { cfg, lifecycle }
     }
 
     async fn run_json(&self, args: &[&str]) -> Result<serde_json::Value> {
@@ -138,7 +105,9 @@ impl CommandCubeClient {
             command: agent.cube.command.clone().into(),
             args: agent.cube.args.clone(),
             cwd: cwd.to_path_buf(),
-            env: self.cube_env(),
+            // Keeps fetch coalescing on even if the engine's own environment
+            // says otherwise.
+            env: vec![(crate::driver::CUBE_FETCH_COALESCING_ENV.to_owned(), "1".to_owned())],
         }
         .run(args)
         .await
@@ -247,23 +216,6 @@ impl CubeClient for CommandCubeClient {
         // `payload` object (`{status, pushed, conflicted_files, ...}`).
         let payload = self
             .run_json_in_dir(workspace_path, &["--json", "workspace", "rebase", "--pr", &pr_str])
-            .await?;
-        parse_rebase_payload(payload)
-    }
-
-    async fn rebase_workspace_no_push(&self, workspace_path: &Path, pr: u64) -> Result<RebaseOutcome> {
-        let pr_str = pr.to_string();
-        // Same command as `rebase_workspace` plus `--no-push`: a clean
-        // rebase never advances/pushes the boss bookmark, so the real PR
-        // branch is untouched. Used for the speculative/throwaway rebase
-        // (the conflict-against-main result-gate layer) — the caller only
-        // wants to observe whether the PR would conflict against current
-        // `main`.
-        let payload = self
-            .run_json_in_dir(
-                workspace_path,
-                &["--json", "workspace", "rebase", "--pr", &pr_str, "--no-push"],
-            )
             .await?;
         parse_rebase_payload(payload)
     }

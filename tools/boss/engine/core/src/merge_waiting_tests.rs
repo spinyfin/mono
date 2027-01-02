@@ -27,7 +27,6 @@ impl DirectMergeExecutor for Executor {
                 "policy" => super::super::MergeFailure::BranchRules.into(),
                 "failed" => MergeFailure::FailedChecks.into(),
                 "other" => super::super::MergeFailure::Other.into(),
-                "ProbeUnavailable" => MergeFailure::ProbeUnavailable.into(),
                 "ProbeAccessDenied" => MergeFailure::ProbeAccessDenied.into(),
                 "IncompletePr" => MergeFailure::IncompletePr.into(),
                 "MissingHead" => MergeFailure::MissingHead.into(),
@@ -305,7 +304,6 @@ async fn readiness_without_a_live_request_never_merges() {
 #[tokio::test]
 async fn temporary_network_failure_preserves_approval_for_next_sweep() {
     for failure in [
-        "ProbeUnavailable",
         "ProbeAccessDenied",
         "IncompletePr",
         "MissingHead",
@@ -490,7 +488,6 @@ async fn unclassified_refusals_do_not_touch_automatic_merges() {
 #[tokio::test]
 async fn repeated_temporary_failures_pause_at_refusal_limit() {
     for failure in [
-        "ProbeUnavailable",
         "ProbeAccessDenied",
         "IncompletePr",
         "MissingHead",
@@ -937,11 +934,12 @@ async fn full_sweep_preserves_resolving_state_after_waiting_typed_conflict_refus
 
     #[async_trait::async_trait]
     impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             _: &str,
             _: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure>
         {
             Ok(boss_engine_merge_intent_review::Decision::Equivalent(
@@ -1254,40 +1252,6 @@ async fn due_retry_clears_stale_retry_detail_while_ci_is_pending() {
     assert!(
         events.iter().any(|(_, _, reason)| reason == "waiting_merge_progress"),
         "clearing the stale retry sentence must refresh the card: {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
-    let (_dir, db, candidate, mut executor) = fixture();
-    let intent = db
-        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-        .unwrap()
-        .unwrap();
-    executor.failure = Some("rate_limit");
-    let observed = probe(&candidate, OpenPrStatus::clean());
-    super::super::with_merge_transient_retry_enabled(
-        false,
-        resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &observed, &executor),
-    )
-    .await;
-    assert!(
-        db.merge_retry_due(&intent.id, boss_engine_utils::epoch_time::now_epoch_secs())
-            .unwrap(),
-        "no retry row should be scheduled when kill switch is off"
-    );
-    let current = db
-        .active_merge_intent(&candidate.work_item_id, &candidate.pr_url)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !current
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Boss will retry automatically"),
-        "detail should not be rewritten with a retry schedule when kill switch is off: {:?}",
-        current.detail
     );
 }
 

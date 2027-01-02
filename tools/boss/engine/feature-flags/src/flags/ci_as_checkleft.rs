@@ -15,14 +15,13 @@ pub const AB_SPLIT_FLAG: &str = "ci_as_checkleft_ab_split";
 /// Debug-pane position after all legacy flags.
 pub const RANK: u32 = 1000;
 
-/// Lane priority in `ExperimentLane::WorkerPrompt`, after `blocking_waits`
-/// (120).
+/// Lane priority in `ExperimentLane::WorkerPrompt`.
 pub const EXPERIMENT_PRIORITY: u32 = 160;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: KEY,
-    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while `blocking_waits` is \
-        splitting). In local \
+    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while an earlier \
+        `worker_prompt` experiment is splitting). In local \
         repositories with Buildkite CI and a root `CHECKS.yaml`/`CHECKS.toml`, treated Standard \
         workers skip the pre-push `checkleft run` gate (both cube's push gate and the PreToolUse \
         push hook, plus the pre-push checkleft rules/prompt instructions), push directly, wait on \
@@ -76,15 +75,9 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn ci_as_checkleft_ships_off_and_queues_behind_every_earlier_worker_prompt_experiment() {
+    fn ci_as_checkleft_ships_off_and_holds_a_later_worker_prompt_experiment() {
         let key = crate::flags::ci_as_checkleft::KEY;
         let split_flag = crate::flags::ci_as_checkleft::AB_SPLIT_FLAG;
-        let position = |k: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == k).unwrap();
-        let earlier = BLOCKING_WAITS_EXPERIMENT;
-        assert!(
-            position(earlier) < position(key),
-            "{earlier} must precede {key} in worker_prompt lane"
-        );
         let spec = EXPERIMENT_REGISTRY
             .iter()
             .find(|spec| spec.key == key)
@@ -105,13 +98,12 @@ mod tests {
         store.set(key, true).unwrap();
         assert_eq!(store.experiment_state(key), ExperimentState::Split);
 
-        // Every earlier worker-prompt experiment holds
-        // the lane against it so they cannot run simultaneously.
-        let holder = BLOCKING_WAITS_EXPERIMENT;
-        store.set(holder, true).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::Held { holder });
-        assert_eq!(store.resolve_experiment_arms(|_| 10).get(key), None);
-        store.set(holder, false).unwrap();
+        // A later worker-prompt experiment is held while this one splits.
+        let later = CONTAINING_PROJECT_SLIM_EXPERIMENT;
+        store.set(later, true).unwrap();
+        assert_eq!(store.experiment_state(later), ExperimentState::Held { holder: key });
+        assert_eq!(store.resolve_experiment_arms(|_| 10).get(later), None);
+        store.set(later, false).unwrap();
 
         // The split flag defaults on; turning it off treats every family.
         assert_eq!(

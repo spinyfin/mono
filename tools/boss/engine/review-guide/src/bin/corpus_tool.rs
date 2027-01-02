@@ -9,9 +9,9 @@ use boss_pr_review_sources::{
     PinnedComparison, SourcePacket, SourceSide, collect_pinned_source_packet, validate_pinned_reference,
 };
 use boss_review_guide::{
-    ConciseCheckPolicy, GuideContext, GuideFormat, GuideReference, PROMPT_TEMPLATE_SHA256, PROMPT_VERSION,
-    PromptMetadata, RootTask, compose_prompt, guide_references, linked_range_ok, render_prompt_in,
-    render_single_call_prompt_in, valid_linked_path, validate_guide_output_with_resolver,
+    GuideContext, GuideReference, PROMPT_TEMPLATE_SHA256, PROMPT_VERSION, PromptMetadata, RootTask, compose_prompt,
+    guide_references, linked_range_ok, render_prompt, render_single_call_prompt, valid_linked_path,
+    validate_guide_output_with_resolver,
 };
 
 /// Historical four-section request, preserved independently of production revisions.
@@ -26,18 +26,18 @@ This is meant to function as a human guide to code review, so it should referenc
 
 Make the core fix concrete with one worked example. Give the input and relevant state, trace the decisive old and new behavior, and show the observable result. Choose an example supported by the implementation or tests; label invented inputs as illustrative. Include a contrasting boundary or failure case only when it helps explain the changed contract. For changes without a runtime behavior, use an equivalent concrete before/after scenario. Check every step against the actual code."#;
 
-/// Render the historical baseline with the current pinned-workspace access context.
+/// Render the historical baseline with the pinned-workspace access context.
 fn render_baseline_prompt(metadata: &PromptMetadata<'_>) -> Result<String> {
-    // The baseline borrows the access paragraph of the previous template.
-    let full = render_prompt_in(GuideFormat::Previous, metadata);
-    let context = full
-        .split_once("\n\nReview context:")
-        .context("production template lacks review context")?
-        .1;
-    let context = context
-        .split_once("\n\nGround the guide")
-        .context("production template lacks grounding boundary")?
-        .0;
+    let context = "\n- Repository: {{REPOSITORY}}\n\
+- PR title: {{PR_TITLE}}\n\
+- Merge-base revision: {{BASE_SHA}}\n\
+- Head revision: {{HEAD_SHA}}\n\
+- You have a read-only checkout of the repository at the head revision in your working directory, plus immutable git access to the merge-base revision. Read changed files, related callers, helpers, types, and tests directly from the checkout. Read a file's merge-base (\"before\") content with `git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>`, and its diff with `git --git-dir {{GIT_DIR}} diff --no-ext-diff --no-textconv {{BASE_SHA}} {{HEAD_SHA}} -- <path>`. Always pass `--git-dir {{GIT_DIR}}` explicitly: that is the pinned object store for this checkout, it is not exported as `GIT_DIR`, and a bare `git` has no repository to read. The engine also supplies the PR description and the changed-file manifest below. Do not invent content you have not read."
+        .replace("{{REPOSITORY}}", metadata.repository)
+        .replace("{{PR_TITLE}}", metadata.pr_title)
+        .replace("{{BASE_SHA}}", metadata.base_sha)
+        .replace("{{HEAD_SHA}}", metadata.head_sha)
+        .replace("{{GIT_DIR}}", metadata.git_dir);
     Ok(format!(
         "{}\n\nReview context:{context}",
         BASELINE_PROMPT.replace("{{PR_URL}}", metadata.pr_url)
@@ -68,10 +68,7 @@ async fn run(args: &[String]) -> Result<()> {
         "validate" => run_validate(&args[2..]),
         "refs" => run_refs(&args[2..]),
         "instructions" => {
-            print!(
-                "{}",
-                GuideFormat::from_flag(!has_flag(&args[2..], "previous")).single_call_instructions()
-            );
+            print!("{}", boss_review_guide::SINGLE_CALL_INSTRUCTIONS);
             Ok(())
         }
         "metadata" => write_json(
@@ -85,9 +82,9 @@ async fn run(args: &[String]) -> Result<()> {
 fn usage() -> String {
     "usage:\n\
      \x20 corpus-tool collect --pr-url <url> --base-sha <sha> --head-sha <sha> --out <path>\n\
-     \x20 corpus-tool prompt --packet <path> --git-dir <path> --out <path> [--baseline | --previous] [--single-call]\n\
+     \x20 corpus-tool prompt --packet <path> --git-dir <path> --out <path> [--baseline] [--single-call]\n\
      \x20 corpus-tool validate --packet <path> (--markdown <path> | --body <text>) [--workspace <path>]\n\
-     \x20 corpus-tool instructions [--previous]\n\
+     \x20 corpus-tool instructions\n\
      \x20 corpus-tool refs --markdown <path> --out <path>"
         .to_owned()
 }
@@ -147,9 +144,7 @@ fn run_prompt(args: &[String]) -> Result<()> {
     let packet_path = PathBuf::from(flag(args, "packet")?);
     let out = PathBuf::from(flag(args, "out")?);
     let baseline = has_flag(args, "baseline");
-    // `--previous` renders what the concise-format kill switch restores;
     // `--single-call` renders the single call's user message instead.
-    let format = GuideFormat::from_flag(!has_flag(args, "previous"));
     let single_call = has_flag(args, "single-call");
     let git_dir = flag(args, "git-dir")?;
 
@@ -173,14 +168,14 @@ fn run_prompt(args: &[String]) -> Result<()> {
         .build();
     let screenshots = "No screenshots are registered for this task or its revisions.\n";
     let prompt = if single_call {
-        render_single_call_prompt_in(format, &packet, &context, screenshots)
+        render_single_call_prompt(&packet, &context, screenshots)
     } else {
         let template = if baseline {
             render_baseline_prompt(&metadata)?
         } else {
-            render_prompt_in(format, &metadata)
+            render_prompt(&metadata)
         };
-        compose_prompt(format, template, &packet, &context, screenshots)
+        compose_prompt(template, &packet, &context, screenshots)
     };
 
     fs::write(&out, &prompt).with_context(|| format!("write {}", out.display()))?;
@@ -190,10 +185,10 @@ fn run_prompt(args: &[String]) -> Result<()> {
         out.display(),
         prompt.len(),
         chars,
-        match (baseline, format) {
-            (true, _) => "baseline prompt",
-            (false, GuideFormat::Concise) => "production prompt",
-            (false, GuideFormat::Previous) => "previous-format prompt",
+        if baseline {
+            "baseline prompt"
+        } else {
+            "production prompt"
         },
     );
     if chars > MAX_PROMPT_CHARS {
@@ -220,7 +215,7 @@ fn run_validate(args: &[String]) -> Result<()> {
     // The same production validator controls structure and pinned revisions.
     // A standalone jj checkout supplies unchanged context too; without one,
     // validation is deliberately limited to the captured packet.
-    match validate_guide_output_with_resolver(&raw, &packet, ConciseCheckPolicy::Required, |sha, path, start, end| {
+    match validate_guide_output_with_resolver(&raw, &packet, |sha, path, start, end| {
         if let Some(workspace) = &workspace {
             return workspace_range_exists(workspace, sha, path, start, end);
         }

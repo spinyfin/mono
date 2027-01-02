@@ -98,7 +98,7 @@ async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserve
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
             design_plan_consent: None,
@@ -495,7 +495,7 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
     let sink = make_session_sink();
     handle_merge_when_ready(
         dispatch_ctx(&state, &sink),
-        FrontendRequest::MergeWhenReady {
+        boss_protocol::rpc::MergeWhenReady {
             work_item_id: id.clone(),
             confirmed_revisions: revisions,
             design_plan_consent: None,
@@ -594,11 +594,13 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
         .unwrap();
     state
         .work_db
-        .record_skip_review_verdict(
+        .record_settled_review_skip(
             &review_exec.id,
             &id,
             Some("resolved-head"),
             boss_work_db::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            None,
+            None,
         )
         .unwrap();
     assert!(
@@ -618,11 +620,12 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
 
     #[async_trait::async_trait]
     impl boss_engine_runtime::merge_intent_review::RepairReview for EquivalentReview {
-        async fn assess(
+        async fn assess_for_ready(
             &self,
             _: &str,
             _: &str,
             _: &str,
+            _: &boss_engine_merge_intent_review::RepairReviewContext,
         ) -> Result<
             boss_engine_runtime::merge_intent_review::Decision,
             boss_engine_runtime::merge_intent_review::TransientFailure,

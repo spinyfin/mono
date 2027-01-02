@@ -64,12 +64,6 @@ impl OperatorRuntime for AppOperatorRuntime {
         self.state.work_db.as_ref().clone()
     }
 
-    fn host_provisioning_enabled(&self) -> bool {
-        self.state
-            .feature_flags
-            .is_enabled(boss_feature_flags::OPERATOR_HOST_PROVISIONING_FLAG)
-    }
-
     async fn provision_host(&self, id: &str, ssh_target: &str) -> boss_protocol::WrapperPushOutcome {
         let outcome = boss_engine_runtime::host_provisioning::provision_remote_host(id, ssh_target).await;
         super::hosts::wrapper_outcome_from_remote(outcome)
@@ -124,12 +118,6 @@ impl OperatorRuntime for AppOperatorRuntime {
 
     fn reset_live_metrics(&self, name: Option<&str>) -> (u64, u64) {
         super::metrics::reset_live_metrics(&self.state.metrics, name)
-    }
-
-    fn retention_pass_enabled(&self) -> bool {
-        self.state
-            .feature_flags
-            .is_enabled(boss_feature_flags::OPERATOR_RETENTION_PASS_FLAG)
     }
 
     async fn run_retention_pass(

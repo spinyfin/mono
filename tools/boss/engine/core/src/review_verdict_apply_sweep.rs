@@ -107,12 +107,6 @@ impl ReviewVerdictExperiments {
         })
     }
 
-    fn keep_minor_review_fix(&self) -> bool {
-        self.feature_flags
-            .as_ref()
-            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG))
-    }
-
     fn post_merge_pr_metadata_followup_completion(&self) -> bool {
         self.feature_flags
             .as_ref()
@@ -268,7 +262,6 @@ pub fn apply_review_verdict_proposal_with(
         .as_ref()
         .map(|(_, diff)| move |file: &str, location: Option<&str>| diff.contains_finding(file, location));
     let policy = crate::work::ReviewVerdictApplyPolicy {
-        hold_merge_intent_for_review_fix: experiments.keep_minor_review_fix(),
         remediation_finding_filter: remediation_diff.as_ref().zip(contains_fn.as_ref()).map(
             |((approved_head_sha, _), contains)| crate::work::ActiveRemediationFindingFilter {
                 approved_head_sha: approved_head_sha.clone(),
@@ -432,7 +425,7 @@ pub async fn run_one_pass(
     publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
 ) -> ReviewVerdictApplyStats {
     let work_db_clone = work_db.clone();
-    let stats = match tokio::task::spawn_blocking(move || {
+    let stats = match crate::work::db_diagnostics::spawn_blocking(move || {
         apply_pending_review_verdicts_with(
             &work_db_clone,
             &GhPrStateChecker,

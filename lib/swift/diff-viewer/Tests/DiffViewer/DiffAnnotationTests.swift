@@ -12,19 +12,27 @@ final class DiffAnnotationTests: XCTestCase {
     private var windows: [NSWindow] = []
     private var events: [DiffAnnotationEvent] = []
 
-    private func makeView(_ document: DiffDocument, mode: DiffMode = .unified) async throws -> DiffNSView {
+    private func makeView(_ document: DiffDocument, mode: DiffMode = .unified,
+                          wrapsLines: Bool = true,
+                          highlighter: (any SyntaxHighlighting)? = nil,
+                          contents: (any DiffContentProvider)? = nil,
+                          waitForSettled: Bool = true) async throws -> DiffNSView {
         let frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         windows.append(window)
-        let view = DiffNSView(frame: frame, theme: .light, mode: mode)
+        let view = DiffNSView(frame: frame, theme: .light, mode: mode,
+                              highlighter: highlighter, contents: contents)
+        view.wrapsLines = wrapsLines
         view.scrollView.scrollerStyle = .overlay
         view.pasteboard = NSPasteboard.withUniqueName()
         view.onAnnotationEvent = { [weak self] in self?.events.append($0) }
         window.contentView = view
         view.document = document
         view.layoutSubtreeIfNeeded()
-        repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        if waitForSettled {
+            repeat { try await Task.sleep(for: .milliseconds(5)) } while !view.isSettled
+        }
         return view
     }
 
@@ -326,6 +334,88 @@ final class DiffAnnotationTests: XCTestCase {
         view.annotations = []
 
         XCTAssertEqual(events, [])
+    }
+
+    func testWrapInfoArrivalOffScreenOrWithWrappingOffDoesNotDismissAnnotation() async throws {
+        let visibleLines = (0..<20).map { "value\($0) extra" }
+        let offscreenLines = [
+            "/// " + String(repeating: "documentation ", count: 20),
+            "let unchanged_identifier = 1",
+        ]
+        let visibleData = Data((visibleLines.joined(separator: "\n") + "\n").utf8)
+        let offscreenData = Data((offscreenLines.joined(separator: "\n") + "\n").utf8)
+        let document = diffDocument(addedFile("a.swift", lines: visibleLines),
+                                    addedFile("b.swift", lines: offscreenLines))
+        let contents = StaticContents(files: ["a.swift": visibleData, "b.swift": offscreenData])
+
+        func activateValue(on view: DiffNSView) throws {
+            view.annotations = [DiffAnnotation(id: "value", address: address("a.swift", 1), range: 0..<5)]
+            try click(view, at: point(view, row: 2, column: 1))
+            XCTAssertEqual(activated, ["value"])
+            events = []
+        }
+
+        // Off-screen wrap info for a prefetched file below the viewport.
+        let offscreenGate = AsyncGate()
+        let offscreenHighlighter = WrapHighlighter(
+            wrapOffsetsByPath: [
+                "a.swift": [Int32](repeating: -1, count: visibleLines.count),
+                "b.swift": [4, -1],
+            ],
+            gatedPath: "b.swift",
+            gate: offscreenGate)
+        let offscreenView = try await makeView(document, highlighter: offscreenHighlighter,
+                                               contents: contents, waitForSettled: false)
+        let startedDeadline = ContinuousClock.now + .seconds(2)
+        while !(await offscreenGate.hasWaiter), ContinuousClock.now < startedDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let offscreenHasWaiter = await offscreenGate.hasWaiter
+        XCTAssertTrue(offscreenHasWaiter)
+        let offscreenLayout = try XCTUnwrap(offscreenView.model)
+        XCTAssertGreaterThanOrEqual(offscreenLayout.fileTop(1),
+                                    offscreenView.scrollView.contentView.bounds.maxY,
+                                    "expected file 1 to be below the viewport")
+        try activateValue(on: offscreenView)
+        await offscreenGate.open()
+        let arrivedDeadline = ContinuousClock.now + .seconds(2)
+        while offscreenView.model?.wrapInfo(ofFile: 1) == nil, ContinuousClock.now < arrivedDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(offscreenView.model?.wrapInfo(ofFile: 1))
+        XCTAssertFalse(events.contains { if case .dismissed = $0 { return true }; return false },
+                       "wrap info for an off-screen file must not dismiss annotations")
+
+        // Wrap info with wrapping off, including for the visible file.
+        events = []
+        let wrappingOffGate = AsyncGate()
+        let wrappingOffHighlighter = WrapHighlighter(
+            wrapOffsetsByPath: ["a.swift": [4] + [Int32](repeating: -1, count: visibleLines.count - 1)],
+            gatedPath: "a.swift",
+            gate: wrappingOffGate)
+        let wrappingOffView = try await makeView(
+            diffDocument(addedFile("a.swift", lines: visibleLines)),
+            wrapsLines: false,
+            highlighter: wrappingOffHighlighter,
+            contents: StaticContents(files: ["a.swift": visibleData]),
+            waitForSettled: false)
+        let wrappingOffStarted = ContinuousClock.now + .seconds(2)
+        while !(await wrappingOffGate.hasWaiter), ContinuousClock.now < wrappingOffStarted {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let wrappingOffHasWaiter = await wrappingOffGate.hasWaiter
+        XCTAssertTrue(wrappingOffHasWaiter)
+        try activateValue(on: wrappingOffView)
+        await wrappingOffGate.open()
+        let wrappingOffArrived = ContinuousClock.now + .seconds(2)
+        while wrappingOffView.model?.wrapInfo(ofFile: 0) == nil, ContinuousClock.now < wrappingOffArrived {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(wrappingOffView.model?.wrapInfo(ofFile: 0))
+        XCTAssertFalse(events.contains { if case .dismissed = $0 { return true }; return false },
+                       "wrap info with wrapping off must not dismiss annotations")
+        XCTAssertEqual(wrappingOffView.model?.height(of: DiffRowPosition(file: 0, row: 2)),
+                       metrics.lineHeight)
     }
 
     // MARK: Keyboard and accessibility

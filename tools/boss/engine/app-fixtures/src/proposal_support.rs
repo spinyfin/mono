@@ -249,6 +249,12 @@ pub mod proposal_probes {
 }
 
 pub mod proposal_prelude {
+    pub use boss_engine_completion::{CompletionFixtureExt, SourcePacketCollectorFixtureExt};
+    pub use boss_engine_runtime::{
+        CoordinatorFixtureExt, LiveWorkerFixtureExt, RunCostFixtureExt, SessionQueueFixtureExt, SessionSinkFixtureExt,
+        WorkerPoolFixtureExt, frontend_metrics,
+    };
+
     pub use super::proposal_fixtures::*;
     pub use super::proposal_server::*;
     pub use crate::background_confinement;
@@ -257,8 +263,7 @@ pub mod proposal_prelude {
     pub use crate::tmux_stub;
     pub use anyhow::Result;
     pub use boss_engine_app::app::test_api::{
-        Dispatch, PeerClass, ServeDependencies, ServeOverrides, frontend_metrics, handle_request, serve_with_overrides,
-        worker_events,
+        Dispatch, PeerClass, ServeDependencies, ServeOverrides, handle_request, serve_with_overrides, worker_events,
     };
     pub use boss_engine_runtime::config::RuntimeConfig;
     pub use boss_engine_runtime::events_socket::peer_pid;

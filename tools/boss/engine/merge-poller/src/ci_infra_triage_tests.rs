@@ -21,6 +21,7 @@ struct FlagPublisher {
     infra_flag_enabled: bool,
     early_failure_lines_enabled: bool,
     test_history_enabled: bool,
+    remote_executor_connect_failure_enabled: bool,
 }
 
 impl FlagPublisher {
@@ -29,6 +30,7 @@ impl FlagPublisher {
             infra_flag_enabled: on,
             early_failure_lines_enabled: false,
             test_history_enabled: false,
+            remote_executor_connect_failure_enabled: true,
         }
     }
 
@@ -46,6 +48,9 @@ impl ExecutionPublisher for FlagPublisher {
     fn feature_flag_enabled(&self, flag_name: &str) -> bool {
         match flag_name {
             CI_INFRA_FAILURE_RETRY_FLAG => self.infra_flag_enabled,
+            name if name == boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name() => {
+                self.remote_executor_connect_failure_enabled
+            }
             CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG => self.early_failure_lines_enabled,
             boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG => self.test_history_enabled,
             _ => false,
@@ -2027,4 +2032,54 @@ async fn other_commit_pass_stays_deterministic_and_does_not_grant_an_infra_retry
     assert!(concrete);
     assert!(unclear.is_empty());
     assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ci_env_connect_failure_triage_retries_only_when_flag_is_on() {
+    let log = "[ci-env] the remote executor at rbe.local port 50051 did not accept a connection within 5s; retrying in 19s (19s of the 180s retry window remaining)\n^^^ +++\n[ci-env] error: the remote executor at rbe.local port 50051 did not accept a connection within 5s after a 180s retry window\n^^^ +++\n🚨 Error: The command exited with status 1\n--- Running global post-command hook\n";
+    for enabled in [true, false] {
+        let (_dir, db) = open_temp_db();
+        let candidate = setup_in_review_chore(&db, "https://github.com/spinyfin/mono/pull/4299", "connect-head");
+        let mock = install_mock(MockBuildkiteState {
+            build: Some(BuildkiteBuild {
+                number: 43590,
+                jobs: vec![failed_job("job-connect", "bazel-build-test", "rascal")],
+                ..Default::default()
+            }),
+            logs: HashMap::from([("job-connect".into(), log.into())]),
+            ..Default::default()
+        });
+        let mut publisher = FlagPublisher::infra(true);
+        publisher.remote_executor_connect_failure_enabled = enabled;
+        let outcome = triage_infra_failures_before_dispatch(
+            &db,
+            &publisher,
+            &candidate,
+            "connect-head",
+            &[bk_failure(43590, "job-connect")],
+            mock_factory,
+        )
+        .await;
+        crate::ci_watch::ci_log_reader_hooks::reset();
+        let records = db
+            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+            .unwrap();
+        let record = records.iter().find(|r| r.job_id == "job-connect").unwrap();
+        if enabled {
+            assert_eq!(outcome, InfraTriageOutcome::HandledByInfraRetry);
+            assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-connect"]);
+            assert_eq!(record.verdict, "infra");
+            assert_eq!(
+                record.matched_signature.as_deref(),
+                Some("remote_execution_unavailable")
+            );
+        } else {
+            assert!(
+                matches!(outcome, InfraTriageOutcome::FallbackToFix { .. }),
+                "{outcome:?}"
+            );
+            assert!(mock.lock().unwrap().retried_jobs.is_empty());
+            assert_eq!(record.verdict, "indeterminate");
+        }
+    }
 }

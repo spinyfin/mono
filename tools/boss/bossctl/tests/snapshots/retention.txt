@@ -1,0 +1,25 @@
+=== executions prune --keep-per-work-item 0 --dry-run
+--- text
+would delete 2 terminal execution row(s) older than 14d (keeping 0 most recent per work item)
+--- json
+{"deleted":2,"driver_homes_reclaimed":0,"dry_run":true,"older_than_days":14,"keep_per_work_item":0}
+=== attachments sweep --dry-run
+--- text
+would reclaim 1 attachment(s) (4 bytes, 1 blob(s)) and 0 orphan blob(s); scanned=1, skipped_live=0, kept_in_policy=0
+--- json
+{"scanned":1,"reclaimed_rows":1,"deleted_blobs":1,"reclaimed_bytes":4,"skipped_live":0,"kept_in_policy":0,"orphans_deleted":0,"errors":0,"dry_run":true,"older_than_days":90,"max_total_bytes":1073741824}
+=== codex-homes sweep --dry-run
+--- text
+would reclaim 1 recorded Codex home(s) (7 bytes); scanned=1, skipped_live=0, kept_in_policy=0, already_absent=0, errors=0, kept_for_transcripts=0, kept_for_transcripts_bytes=0
+--- json
+{"scanned":1,"deleted":1,"deleted_bytes":7,"skipped_live":0,"kept_in_policy":0,"errors":0,"already_absent":0,"kept_for_transcripts":0,"kept_for_transcripts_bytes":0,"dry_run":true,"older_than_days":14,"max_total_bytes":524288000}
+=== grok-homes sweep --dry-run
+--- text
+would reclaim 0 recorded Grok home(s) (0 bytes); scanned=0, skipped_live=0, kept_in_policy=0, already_absent=0, errors=0, kept_for_transcripts=0, kept_for_transcripts_bytes=0
+--- json
+{"scanned":0,"deleted":0,"deleted_bytes":0,"skipped_live":0,"kept_in_policy":0,"errors":0,"already_absent":0,"kept_for_transcripts":0,"kept_for_transcripts_bytes":0,"dry_run":true,"older_than_days":14,"max_total_bytes":524288000}
+=== agy-homes sweep --dry-run
+--- text
+would reclaim 0 recorded agy home(s) (0 bytes); scanned=0, skipped_live=0, kept_in_policy=0, already_absent=0, errors=0, kept_for_transcripts=0, kept_for_transcripts_bytes=0
+--- json
+{"scanned":0,"deleted":0,"deleted_bytes":0,"skipped_live":0,"kept_in_policy":0,"errors":0,"already_absent":0,"kept_for_transcripts":0,"kept_for_transcripts_bytes":0,"dry_run":true,"older_than_days":14,"max_total_bytes":524288000}

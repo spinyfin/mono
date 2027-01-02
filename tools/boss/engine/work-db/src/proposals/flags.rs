@@ -3,15 +3,9 @@
 #[builder(on(String, into))]
 pub struct ProposalApplyFlags {
     #[builder(default)]
-    pub candidate_tasks: bool,
-    #[builder(default)]
-    pub pr_created_proposals_seam: bool,
-    #[builder(default)]
     pub background_coordinator: bool,
     #[builder(default)]
     pub bg_coordinator_followup_triage: bool,
-    #[builder(default)]
-    pub auto_apply_effort_escalation: bool,
     /// Automatic worker effort application stops at `large`. A request for
     /// `max` is recorded and the run continues. Defaults on to match the
     /// registry; off restores honouring worker `max`.
@@ -25,11 +19,6 @@ pub struct ProposalApplyFlags {
     /// Defaults on to match the registry; off restores legacy gated follow-ups.
     #[builder(default = true)]
     pub deferred_scope_classified_routing: bool,
-    /// Accept a recorded mechanical-refactor file-count bypass on project-plan
-    /// entries. Defaults on to match the registry; off restores over-limit
-    /// rejection and ignores bypass text.
-    #[builder(default = true)]
-    pub planner_mechanical_refactor_file_count_bypass: bool,
     /// Description-only post-merge follow-ups may declare done without a
     /// remediation-commit outcome set. Off restores `require_complete`.
     #[builder(default = true)]
@@ -55,12 +44,6 @@ impl Default for ProposalApplyFlags {
 }
 
 impl ProposalApplyFlags {
-    #[must_use]
-    pub fn with_pr_created_proposals_seam(mut self, enabled: bool) -> Self {
-        self.pr_created_proposals_seam = enabled;
-        self
-    }
-
     #[must_use]
     pub fn with_background_coordinator(mut self, enabled: bool) -> Self {
         self.background_coordinator = enabled;

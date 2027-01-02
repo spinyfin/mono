@@ -28,11 +28,7 @@ pub use command_error::{
 mod retry;
 #[path = "merge_waiting.rs"]
 mod waiting;
-#[cfg(test)]
-pub(crate) use retry::with_merge_transient_retry_enabled;
-pub use retry::{
-    merge_retry_not_before, merge_transient_retry_enabled, schedule_merge_retry, set_merge_transient_retry_enabled,
-};
+pub use retry::{merge_retry_not_before, schedule_merge_retry};
 pub use waiting::resume_waiting_merge;
 
 /// Outcome of a successful merge-when-ready call, whichever mechanism
@@ -404,10 +400,7 @@ pub async fn disarm_stopped_merge(
             // engine-wide and back off this PR instead of retrying on every
             // pass. The obligation stays pending and is retried after the
             // cooldown.
-            Err(err)
-                if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled()
-                    && is_transient_gh_failure(&format!("{err:#}")) =>
-            {
+            Err(err) if is_transient_gh_failure(&format!("{err:#}")) => {
                 boss_engine_merge_poller::note_merge_disarm_unanswered(&candidate.work_item_id);
                 tracing::warn!(
                     work_item_id = %candidate.work_item_id,
@@ -449,9 +442,7 @@ pub async fn disarm_stopped_merge(
                         ?err,
                         "could not withdraw the merge after conflict resolution stopped"
                     );
-                    if boss_engine_merge_poller::merge_mutation_rate_limit_guard_enabled() {
-                        boss_engine_merge_poller::note_merge_disarm_failure(&candidate.work_item_id);
-                    }
+                    boss_engine_merge_poller::note_merge_disarm_failure(&candidate.work_item_id);
                     Ok(db
                         .record_merge_disarm_failure(&candidate.work_item_id, &format!("{err:#}"))?
                         .then_some("merge_disarm_failed"))
@@ -535,7 +526,7 @@ fn observed_head(err: &anyhow::Error) -> Option<&str> {
 }
 
 /// Record the conflict a merge was refused for as the engine's to fix. False
-/// when no request stands or the kill switch is off.
+/// when no request stands.
 fn conflict_owed(
     db: &crate::work::WorkDb,
     candidate: &crate::work::PendingMergeCheck,
@@ -726,9 +717,7 @@ pub async fn resume_after_conflict(
                 note_conflict_continuation_refusal(&candidate.work_item_id, generation.0, generation.1);
                 // Only a request older than the standing-request record gets
                 // here without one. Give it one, so the fix is owed to it.
-                if db.merge_conflict_engine_owned()?
-                    && !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)?
-                {
+                if !db.merge_intent_ended(&candidate.work_item_id, &candidate.pr_url)? {
                     let head = observed_head(&err);
                     // A request made while the merge command ran stays as it is.
                     if db
@@ -890,15 +879,11 @@ struct MergeProbe {
 }
 
 fn error_from_probe_spawn(err: impl std::fmt::Display) -> anyhow::Error {
-    if merge_transient_retry_enabled() {
-        MergeNotAnswered::new(format!("Could not read PR before merge: {err}")).into()
-    } else {
-        MergeFailure::ProbeUnavailable.into()
-    }
+    MergeNotAnswered::new(format!("Could not read PR before merge: {err}")).into()
 }
 
 async fn error_from_unsuccessful_probe(diagnostic: String) -> anyhow::Error {
-    if merge_transient_retry_enabled() && is_transient_gh_failure(&diagnostic) {
+    if is_transient_gh_failure(&diagnostic) {
         return MergeNotAnswered::new(retry::annotate_rate_limit_deadline(diagnostic).await).into();
     }
     let failure = MergeFailure::classify(&diagnostic);

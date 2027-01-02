@@ -233,7 +233,26 @@ final class CommentEngineBridge: CommentBackend {
     }
 
     func approveEdit(entryID: String, instruction: String?) {
-        engine.sendCommentsApproveEdit(entryID: entryID, instruction: instruction)
+        let comment = registrations.values.compactMap({ $0.layer }).flatMap({ $0.comments })
+            .first(where: { $0.threadEntries.contains(where: { $0.id == entryID }) })
+        guard let requestId = engine.sendCommentsApproveEdit(entryID: entryID, instruction: instruction) else {
+            if let comment {
+                forEachLayer(containing: comment.id) {
+                    $0.applyReviseDocFailure(commentIds: [comment.id], reason: "Approval was not sent. Connect to the engine or clear the Retry queue, then try again.")
+                }
+            }
+            return
+        }
+        guard let comment, let registration = registrations.values.first(where: {
+            $0.layer?.comments.contains(where: { $0.id == comment.id }) == true
+        }) else { return }
+        pendingReviseDocRequests[requestId] = PendingReviseDocRequest(
+            kind: registration.artifactKind, id: registration.artifactId, commentIds: [comment.id]
+        )
+        pendingReviseDocOrder.append(requestId)
+        if engine.isAwaitingRetry(requestId) {
+            forEachLayer(containing: comment.id) { $0.showReviseRetryNotice() }
+        }
     }
 
     func dismissEdit(entryID: String) {
@@ -303,10 +322,12 @@ final class CommentEngineBridge: CommentBackend {
     /// stay fresh after a self-initiated create/dismiss.
     func handleCommentResult(_ comment: WorkComment, requestId: String? = nil) {
         draftStore.acknowledge(comment)
+        let settledApproval = requestId.flatMap { removePendingReviseDocRequest(requestId: $0) }
         let matchesIntent = requestId.flatMap { pendingIntentRequests.removeValue(forKey: $0) } == comment.id
         let settlesSelection = matchesIntent && latestIntentRequest[comment.id] == requestId
         if settlesSelection { latestIntentRequest[comment.id] = nil }
         forEachLayer(kind: comment.artifactKind, id: comment.artifactId) {
+            if settledApproval != nil { $0.clearReviseRetryNotice() }
             $0.applyCommentResult(comment, settlesIntent: settlesSelection)
             $0.reload()
         }

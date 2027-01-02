@@ -4,15 +4,14 @@
 //!
 //! Each test verifies that merge-intent outcomes drive conflict resolution,
 //! merge retry, and merge-intent state settlement immediately on the event bus
-//! without waiting for a periodic merge-poller sweep tick — and that turning
-//! off the `merge_flow_event_bus` kill switch restores sweep-only behaviour.
+//! without waiting for a periodic merge-poller sweep tick.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use boss_event_bus::EventBus;
-use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG};
+use boss_feature_flags::FeatureFlagsStore;
 use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleState};
 use boss_work_db::{GithubMergeIntentInsertInput, PrPollStateInput, WorkerPrCompletionTarget};
 use tempfile::tempdir;
@@ -30,11 +29,12 @@ struct EquivalentRepairReview;
 
 #[async_trait]
 impl boss_engine_merge_intent_review::RepairReview for EquivalentRepairReview {
-    async fn assess(
+    async fn assess_for_ready(
         &self,
         _: &str,
         _: &str,
         _: &str,
+        _: &boss_engine_merge_intent_review::RepairReviewContext,
     ) -> Result<boss_engine_merge_intent_review::Decision, boss_engine_merge_intent_review::TransientFailure> {
         Ok(boss_engine_merge_intent_review::Decision::Equivalent(
             "rebased cleanly without behavioural change".into(),
@@ -53,7 +53,6 @@ struct EventBusMergeFixture {
     publisher: Arc<RecordingPublisher>,
     probe: Arc<StubProbe>,
     _flag_dir: tempfile::TempDir,
-    flags: Arc<FeatureFlagsStore>,
     subscriber: tokio::task::JoinHandle<()>,
 }
 
@@ -64,7 +63,7 @@ impl Drop for EventBusMergeFixture {
 }
 
 impl EventBusMergeFixture {
-    async fn new(flag_enabled: bool) -> Self {
+    async fn new() -> Self {
         static NEXT_PR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(6100);
         let number = NEXT_PR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pr = format!("https://github.com/eventbus/merge/pull/{number}");
@@ -99,9 +98,6 @@ impl EventBusMergeFixture {
 
         let flag_dir = tempdir().unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(flag_dir.path().join("feature-flags.toml")));
-        if !flag_enabled {
-            flags.set(MERGE_FLOW_EVENT_BUS_FLAG, false).unwrap();
-        }
         let queue = Arc::new(RecordingQueue::default());
         let host = Arc::new(
             core_host()
@@ -119,7 +115,6 @@ impl EventBusMergeFixture {
                 .publisher(publisher.clone())
                 .host(host.clone())
                 .event_bus(bus.clone())
-                .feature_flags(flags.clone())
                 .ready(ready.clone())
                 .build(),
         );
@@ -135,7 +130,6 @@ impl EventBusMergeFixture {
             .publisher(publisher)
             .probe(probe)
             .flag_dir(flag_dir)
-            .flags(flags)
             .subscriber(subscriber)
             .build()
     }
@@ -185,8 +179,7 @@ impl EventBusMergeFixture {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "timed out waiting for {what}: merge_flow_event_bus={}, resolving_revision={:?}, deferred_conflict_record={}",
-                self.flags.is_enabled(MERGE_FLOW_EVENT_BUS_FLAG),
+                "timed out waiting for {what}: resolving_revision={:?}, deferred_conflict_record={}",
                 self.resolving_revision(),
                 self.has_deferred_conflict_observation(),
             )
@@ -201,7 +194,7 @@ impl EventBusMergeFixture {
 /// merge-poller sweep tick.
 #[tokio::test]
 async fn dequeue_for_conflict_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true).await;
+    let f = EventBusMergeFixture::new().await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
 
@@ -218,7 +211,7 @@ async fn dequeue_for_conflict_starts_resolution_without_a_sweep_tick() {
     assert!(f.resolving_revision().is_some());
     assert!(f.has_deferred_conflict_observation());
     eprintln!(
-        "merge_flow_event_bus observe-to-act latency: after_event_bus_ms={:.2} (zero sweep ticks)",
+        "event-bus observe-to-act latency: after_event_bus_ms={:.2} (zero sweep ticks)",
         observed.elapsed().as_secs_f64() * 1000.0,
     );
 }
@@ -228,7 +221,7 @@ async fn dequeue_for_conflict_starts_resolution_without_a_sweep_tick() {
 /// resolution without any sweep tick.
 #[tokio::test]
 async fn direct_merge_conflict_failure_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true).await;
+    let f = EventBusMergeFixture::new().await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "merge_conflict").unwrap();
     report_conflict(
@@ -264,7 +257,7 @@ async fn direct_merge_conflict_failure_starts_resolution_without_a_sweep_tick() 
 /// conflict resolution without any sweep tick.
 #[tokio::test]
 async fn mergeability_conflicting_with_active_intent_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true).await;
+    let f = EventBusMergeFixture::new().await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.connect()
         .unwrap()
@@ -305,7 +298,7 @@ async fn mergeability_conflicting_with_active_intent_starts_resolution_without_a
 /// re-submits the resolved head without any sweep tick.
 #[tokio::test]
 async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true).await;
+    let f = EventBusMergeFixture::new().await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
 
@@ -421,79 +414,5 @@ async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_t
     assert!(
         f.db.active_merge_intent(&f.id, &f.pr).unwrap().is_some(),
         "the owner's standing merge request stays active across repair and retry",
-    );
-}
-
-/// With `merge_flow_event_bus` turned OFF, dequeue-for-conflict does nothing
-/// until the periodic merge-poller sweep (`run_one_pass`) runs — proving the
-/// kill switch restores the previous sweep-only behaviour unchanged.
-#[tokio::test]
-async fn flag_off_leaves_merge_flow_sweep_driven_as_before() {
-    let f = EventBusMergeFixture::new(false).await;
-    f.set_probe(OpenPrMergeability::Conflict, REJECTED);
-    f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
-
-    let observed = Instant::now();
-    let dequeue_at = boss_engine_utils::epoch_time::now_epoch_secs();
-    f.db.note_merge_intent_left_queue_at_head(&f.id, &f.pr, "merge_conflict", dequeue_at, Some(REJECTED))
-        .unwrap();
-
-    // Let the already-woken live subscriber receive and ignore the event before
-    // checking that the disabled flag leaves reconciliation to the sweep.
-    tokio::task::yield_now().await;
-
-    // Also exercise the gated handler directly with the flag disabled.
-    let services = MergeFlowSubscriberServices::builder()
-        .work_db(f.db.clone())
-        .probe(f.probe.clone())
-        .publisher(f.publisher.clone())
-        .host(f.host.clone())
-        .event_bus(Arc::new(EventBus::new()))
-        .feature_flags(f.flags.clone())
-        .build();
-    boss_engine_merge_poller::handle_merge_flow_event(
-        &services,
-        boss_event_bus::Event::MergeIntentLeftQueue {
-            work_item_id: f.id.clone(),
-            pr_url: f.pr.clone(),
-            reason: "merge_conflict".into(),
-            head_sha: Some(REJECTED.into()),
-        },
-    )
-    .await;
-    assert_eq!(
-        f.resolving_revision(),
-        None,
-        "flag OFF must not start conflict resolution before a sweep tick",
-    );
-    assert!(
-        !f.has_deferred_conflict_observation(),
-        "flag OFF must not record waiting_for_conflict_resolution before a sweep tick",
-    );
-
-    assert_eq!(
-        f.probe.call_count(&f.pr),
-        0,
-        "flag OFF must not probe before a sweep tick"
-    );
-
-    // Once a periodic sweep tick runs, it drives conflict resolution as before.
-    run_one_pass(
-        f.db.as_ref(),
-        f.probe.as_ref(),
-        f.publisher.as_ref(),
-        None,
-        None,
-        Some(f.host.as_ref()),
-    )
-    .await;
-    assert!(
-        f.resolving_revision().is_some(),
-        "periodic backstop sweep must start conflict resolution when flag is OFF",
-    );
-    assert!(f.has_deferred_conflict_observation());
-    eprintln!(
-        "merge_flow_event_bus observe-to-act latency: before_sweep_only_ms={:.2} (one explicit sweep tick)",
-        observed.elapsed().as_secs_f64() * 1000.0,
     );
 }

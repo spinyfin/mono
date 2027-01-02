@@ -63,11 +63,12 @@ pub struct EngineHealthReport {
     pub spawn_failure_streaks: Vec<SpawnFailureStreak>,
     /// Active operational conditions aggregated from live engine signals (same
     /// list returned by [`crate::FrontendRequest::GetConditions`]). Empty when
-    /// no condition is active or `current_conditions_feed` is disabled.
+    /// no condition is active.
     #[serde(default)]
     #[builder(default)]
     pub conditions: Vec<EngineCondition>,
-    /// Whether the current-conditions feed is enabled.
+    /// Whether the current-conditions feed is enabled. Always `true`; kept on
+    /// the wire for clients that treat an absent value as disabled.
     #[serde(default)]
     #[builder(default)]
     pub conditions_enabled: bool,

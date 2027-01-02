@@ -31,7 +31,7 @@ const PR_URL: &str = "https://github.com/spinyfin/mono/pull/3405";
 /// finish `force_dispatch` without a live cube.
 struct AnswerDispatchCube;
 
-boss_execution_contracts::stub_cube_client! { AnswerDispatchCube {
+boss_engine_runtime::stub_cube_client! { [boss_execution_contracts] AnswerDispatchCube {
     async fn ensure_repo(&self, _origin: &str) -> anyhow::Result<CubeRepoHandle> {
         Ok(CubeRepoHandle {
             repo_id: "test-repo".to_owned(),

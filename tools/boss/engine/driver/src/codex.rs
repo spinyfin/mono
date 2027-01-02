@@ -392,15 +392,8 @@ pub(crate) const LEGACY_BEDROCK_TOKEN_FILENAME: &str = "bedrock-token";
 /// so up front turns a wasted turn into a known constraint.
 ///
 /// The long-command rule leaves waiting to the installed runtime and only
-/// requires the real exit status; the `native_command_waiting` kill switch
-/// restores the legacy wording.
-///
-/// How a worker waits on a long command is in [`crate::codex_waiting_rules`],
-/// which fills the `{waiting_rules}` and `{slow_command_rule}` placeholders.
-/// Long `write_stdin` yield the rules ask for when the launch leaves Codex's own
-/// `background_terminal_max_timeout` default (300000 ms) in place.
-const CODEX_DEFAULT_POLL_YIELD_MS: u64 = 300_000;
-
+/// requires the real exit status. [`crate::codex_waiting_rules`] supplies the
+/// `{waiting_rules}` and `{slow_command_rule}` text.
 const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
     "via the Codex rollout JSONL file in this run's isolated CODEX_HOME.",
     "\n\
@@ -570,7 +563,7 @@ pub fn codex_homes_root_and_home_for_run(run_id: &str) -> anyhow::Result<(PathBu
 /// PreToolUse guard remain in force. This is the single source of truth for
 /// [`CodexDriver::write_permission_config`]'s `extra_args`; the spawn plan
 /// emits no `--sandbox` of its own, so these args are the only source of
-/// sandbox policy (see [`build_codex_command_with_options`]).
+/// sandbox policy (see [`build_codex_command`]).
 pub fn codex_sandbox_for_worker_kind(worker_kind: WorkerKind, sandbox_enforced: bool) -> Option<&'static str> {
     match worker_kind {
         WorkerKind::Reviewer => None,
@@ -1191,11 +1184,7 @@ pub fn toml_basic_string(s: &str) -> String {
 /// home — so the flag this contract already requires is the guarantee.
 /// `--no-daemon` would add nothing on 0.160.1 and is a hard argument error on
 /// 0.153.4, which production hosts may still be running.
-///
-/// Setting [`LaunchOptions::codex_background_terminal_timeout_ms`] appends
-/// one per-launch `-c background_terminal_max_timeout=<ms>` override,
-/// which `--strict-config` accepts on the pinned Codex.
-pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &LaunchOptions) -> String {
+pub fn build_codex_command(request: &SpawnRequest<'_>) -> String {
     let SpawnRequest {
         model,
         effort,
@@ -1230,9 +1219,6 @@ pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &La
         // Per-model effort: `-c model_reasoning_effort=<level>`.
         cmd.push_str(" -c model_reasoning_effort=");
         cmd.push_str(&shell_quote(e));
-    }
-    if let Some(timeout_ms) = options.codex_background_terminal_timeout_ms {
-        cmd.push_str(&format!(" -c background_terminal_max_timeout={timeout_ms}"));
     }
     cmd.push('\n');
     super::initial_prompt::launcher_command(CODEX_DESCRIPTOR.config_dir, &cmd)
@@ -2024,10 +2010,6 @@ impl AgentDriver for CodexDriver {
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
-        self.spawn_invocation_with_options(request, &LaunchOptions::default())
-    }
-
-    fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         // Empty/missing run_id: fall back to a non-empty leaf so CODEX_HOME
         // never resolves to the shared homes root. Production always passes
         // the execution id; fixtures may omit it.
@@ -2036,7 +2018,7 @@ impl AgentDriver for CodexDriver {
             // sanitize_run_id_for_home only fails on empty; unknown-run is safe.
             codex_homes_root().join("unknown-run")
         });
-        let command = build_codex_command_with_options(&request, options);
+        let command = build_codex_command(&request);
         SpawnPlan {
             env: Self::spawn_env(codex_home),
             command,
@@ -2399,18 +2381,16 @@ impl AgentDriver for CodexDriver {
     }
 
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
-        let (waiting_rules, slow_command_rule) = crate::codex_waiting_rules::select(options);
-        let poll_yield_ms = options
-            .codex_background_terminal_timeout_ms
-            .unwrap_or(CODEX_DEFAULT_POLL_YIELD_MS);
         CODEX_AGENT_RULES_PREAMBLE_TEMPLATE
             .replace(
                 "{checkleft}",
-                &crate::checkleft_preamble::checkleft_preamble_for_launch(checkleft_pinned, options),
+                &crate::checkleft_preamble::checkleft_preamble_for_launch(
+                    checkleft_pinned,
+                    options.skip_prepush_checkleft_gate,
+                ),
             )
-            .replace("{waiting_rules}", waiting_rules)
-            .replace("{slow_command_rule}", slow_command_rule)
-            .replace("{poll_yield_ms}", &poll_yield_ms.to_string())
+            .replace("{waiting_rules}", crate::codex_waiting_rules::WAITING_RULES)
+            .replace("{slow_command_rule}", crate::codex_waiting_rules::SLOW_COMMAND_RULE)
     }
 
     /// Codex does not read `.codex/AGENTS.md` at all (verified with `codex

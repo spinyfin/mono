@@ -185,8 +185,10 @@ package struct DiffFileExpansion: Sendable {
     package var isExpanded: Bool { revealed.contains { $0.isOpen } }
 
     package mutating func apply(_ contents: DiffContextContents) {
+        let wasLoaded = self.contents != nil
         self.contents = contents
         loading = false
+        if wasLoaded { return }
         gaps = contents.gaps
         if revealed.count != gaps.count {
             revealed = Array(repeating: .closed, count: gaps.count)
@@ -221,6 +223,7 @@ package struct DiffFileExpansion: Sendable {
     }
 
     package mutating func reset() {
+        if let contents { gaps = contents.gaps }
         revealed = Array(repeating: .closed, count: gaps.count)
     }
 
@@ -259,5 +262,15 @@ extension DiffFile {
                                                   unavailable: unavailable, hunks: hunks)
             && !PatchApplier.isCompleteDeletedPatch(status: status, isBinary: isBinary, error: error,
                                                     unavailable: unavailable, hunks: hunks)
+    }
+}
+
+extension DiffFile {
+    package func completeLineCount(for side: DiffSide, in document: DiffDocument) -> Int? {
+        guard hasFullContent(for: side), let data = document.fullContent(for: self, side: side) else {
+            return nil
+        }
+        let bytes = Array(data)
+        return splitFileLines(bytes, in: 0..<bytes.count).count
     }
 }

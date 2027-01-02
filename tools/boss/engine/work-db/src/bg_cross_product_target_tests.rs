@@ -359,87 +359,6 @@ fn archived_product_is_not_a_target() {
 }
 
 #[test]
-fn turning_the_flag_off_restores_the_refusal() {
-    let w = world();
-    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
-    let (binding, proposal) = followup_event(&w, "Flag off follow-up");
-    let err =
-        w.db.triage_followup_proposal(
-            &binding,
-            &proposal,
-            accept(FollowupMemberOverride {
-                product_id: Some(w.nativelink.id.clone()),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert_eq!(
-        error_text(err),
-        "Follow-up acceptance must stay in the event's product."
-    );
-
-    let err = apply(
-        &w,
-        &binding,
-        create_chore_request(&w.nativelink.id, None, "Flag off prerequisite"),
-    )
-    .unwrap_err();
-    assert_eq!(error_text(err), "Creation must stay in the asking product.");
-    let err = apply(
-        &w,
-        &binding,
-        create_chore_request(&w.mono.id, Some(NATIVELINK_SLUG), "Flag off repository"),
-    )
-    .unwrap_err();
-    assert_eq!(error_text(err), "Background creation cannot set repo_remote_url.");
-    assert_eq!(
-        task_count(&w.db, "Flag off prerequisite") + task_count(&w.db, "Flag off repository"),
-        0
-    );
-
-    {
-        let w = world();
-        w.db.set_bg_cross_product_creation_enabled(false).unwrap();
-        let (binding_repo, proposal_repo) = followup_event(&w, "Flag off repository-only follow-up");
-        let err =
-            w.db.triage_followup_proposal(
-                &binding_repo,
-                &proposal_repo,
-                accept(FollowupMemberOverride {
-                    target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
-                    ..Default::default()
-                }),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error_text(err),
-            "Follow-up acceptance must stay in the event's product."
-        );
-        assert_eq!(task_count(&w.db, "Flag off repository-only follow-up"), 0);
-        let proposals =
-            w.db.list_worker_proposals(None, Some(&w.origin.id), None, None, None)
-                .unwrap();
-        assert!(
-            proposals
-                .iter()
-                .find(|p| p.payload_json.contains("Flag off repository-only follow-up"))
-                .unwrap()
-                .decided_by
-                .is_none(),
-            "the repository-only proposal stays undecided"
-        );
-    }
-
-    // The same acceptance stays in the event's product while the flag is off.
-    let result =
-        w.db.triage_followup_proposal(&binding, &proposal, accept(FollowupMemberOverride::default()))
-            .unwrap();
-    assert_eq!(read(&w.db, &result.created_task_id.unwrap()).product_id, w.mono.id);
-}
-
-// --- prerequisites -----------------------------------------------------------
-
-#[test]
 fn prerequisite_for_another_products_repository_is_created_there_and_gates_the_asker() {
     let w = world();
     let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
@@ -788,28 +707,6 @@ fn repaired_item_response_converts_to_the_declared_rpc_reply() {
 }
 
 #[test]
-fn repair_that_fails_part_way_changes_nothing() {
-    let w = world();
-    let (misfiled, _blocker) = misfiled_with_edges(&w);
-    let question = open_question_on(&w, &misfiled.id);
-    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
-    // The replacement is created and its first edge is written before the
-    // cross-product edge for the asker is refused.
-    w.db.set_cross_product_dependencies_enabled(false).unwrap();
-
-    let err = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
-    assert!(format!("{err:#}").contains("single product"), "{err:#}");
-
-    assert_eq!(task_count(&w.db, &misfiled.name), 1, "no replacement was left behind");
-    assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
-    assert!(edge_exists(&w, &w.origin.id, &misfiled.id));
-    assert_eq!(edges_touching(&w, &misfiled.id), 2);
-    assert_eq!(query_status(&w, "operator_questions", &question), "open");
-    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
-    assert!(detail.actions.is_empty(), "no action was recorded");
-}
-
-#[test]
 fn repair_is_refused_for_a_live_run_or_a_pull_request() {
     let w = world();
     let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
@@ -980,7 +877,7 @@ fn routed_followup_records_who_and_why_on_the_originating_item() {
 }
 
 #[test]
-fn repair_needs_a_named_target_and_the_flag() {
+fn repair_needs_a_named_target() {
     let w = world();
     let (misfiled, _) = misfiled_with_edges(&w);
     let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
@@ -995,12 +892,6 @@ fn repair_needs_a_named_target_and_the_flag() {
     .unwrap_err();
     assert!(error_text(err).contains("has no product"));
 
-    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
-    let err = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
-    assert!(error_text(err).contains("is disabled"));
-    assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
-
-    w.db.set_bg_cross_product_creation_enabled(true).unwrap();
     let text = error_text(apply(&w, &binding, repair_request(&misfiled.id, Some(&w.mono.id), None)).unwrap_err());
     assert!(text.contains("already in the product it names"), "{text}");
     let text = error_text(
@@ -1013,30 +904,6 @@ fn repair_needs_a_named_target_and_the_flag() {
     );
     assert!(text.contains("already in the product it names"), "{text}");
     assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
-}
-
-#[test]
-fn flag_off_does_not_hold_an_item_declared_for_another_repository() {
-    let w = world();
-    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
-    let misplaced = create_test_chore(&w.db, w.mono.id.clone(), "Declared for nativelink while flag is off");
-    let execution = create_ready_chore_execution(&w.db, &misplaced.id);
-    declare_target_repo_in_tx(&w.db.connect().unwrap(), &misplaced.id, NATIVELINK_SLUG, "test", None).unwrap();
-    assert_eq!(repo_mismatch(&w.db.connect().unwrap(), &misplaced.id).unwrap(), None);
-    assert_eq!(
-        w.db.claim_execution_for_dispatch(&execution.id).unwrap(),
-        crate::DispatchClaimOutcome::Won
-    );
-
-    let other = create_test_chore(&w.db, w.mono.id.clone(), "Request while flag is off");
-    declare_target_repo_in_tx(&w.db.connect().unwrap(), &other.id, NATIVELINK_SLUG, "test", None).unwrap();
-    w.db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&other.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
 }
 
 #[test]

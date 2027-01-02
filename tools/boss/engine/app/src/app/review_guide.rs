@@ -56,15 +56,12 @@ impl ServerState {
     }
 }
 
-pub(super) async fn handle_generate_review_guide(ctx: Dispatch, req: FrontendRequest) {
-    let FrontendRequest::GenerateReviewGuide {
+pub(super) async fn handle_generate_review_guide(ctx: Dispatch, req: boss_protocol::rpc::GenerateReviewGuide) {
+    let boss_protocol::rpc::GenerateReviewGuide {
         root_task_id,
         idempotency_token,
         on_open,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     let result = generate_review_guide(&ctx, &root_task_id, idempotency_token.as_deref(), on_open).await;
     match result {
         Ok((resolved_root_id, outcome)) => {
@@ -151,17 +148,11 @@ async fn recapture_review_guide_source(
 /// How a requested attempt runs: one model call when the family is treated in
 /// `review_guide_single_call` (`model` is then the resolved model), otherwise
 /// an agent session.
-fn guide_runner<'a>(
-    model: Option<&'a str>,
-    flags: &boss_feature_flags::FeatureFlagsStore,
-) -> boss_work_db::GuideRunner<'a> {
+fn guide_runner<'a>(model: Option<&'a str>) -> boss_work_db::GuideRunner<'a> {
     match model {
         Some(model) => boss_work_db::GuideRunner::SingleCall {
             model,
-            prompt_version: boss_review_guide::GuideFormat::from_flag(
-                flags.is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-            )
-            .single_call_prompt_version(),
+            prompt_version: boss_review_guide::SINGLE_CALL_PROMPT_VERSION,
         },
         None => boss_work_db::GuideRunner::AgentSession,
     }
@@ -261,7 +252,7 @@ async fn generate_review_guide(
         &root_id,
         pr_url,
         idempotency_token,
-        guide_runner(single_call_model.as_deref(), &ctx.server_state.feature_flags),
+        guide_runner(single_call_model.as_deref()),
     )?;
     if single_call_model.is_some() {
         ctx.server_state.completion_handler.run_pending_single_call_guides();
@@ -281,20 +272,17 @@ async fn generate_review_guide(
     Ok((root_id, outcome))
 }
 
-pub(super) async fn handle_get_review_guide_summary(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_review_guide_summary(ctx: Dispatch, req: boss_protocol::rpc::GetReviewGuideSummary) {
     let Dispatch {
         work_db,
         sink,
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetReviewGuideSummary {
+    let boss_protocol::rpc::GetReviewGuideSummary {
         root_task_id,
         series_id,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     match work_db.lookup_review_guide_summary(&root_task_id, series_id.as_deref()) {
         Ok(snapshot) => {
             let summary = snapshot.summary.map(|summary| {
@@ -313,7 +301,7 @@ pub(super) async fn handle_get_review_guide_summary(ctx: Dispatch, req: Frontend
     }
 }
 
-pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: boss_protocol::rpc::GetReviewGuideContent) {
     let Dispatch {
         work_db,
         server_state,
@@ -321,9 +309,7 @@ pub(super) async fn handle_get_review_guide_content(ctx: Dispatch, req: Frontend
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::GetReviewGuideContent { version_id, on_open } = req else {
-        unreachable!()
-    };
+    let boss_protocol::rpc::GetReviewGuideContent { version_id, on_open } = req;
     match work_db.get_pr_review_guide_version(&version_id) {
         Ok(version) => {
             if on_open
@@ -446,7 +432,7 @@ fn count_review_guide_open(metrics: &boss_metrics::Registry, found_current_guide
     }
 }
 
-pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: FrontendRequest) {
+pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: boss_protocol::rpc::RetryReviewGuide) {
     let Dispatch {
         work_db,
         server_state,
@@ -454,13 +440,10 @@ pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: FrontendReques
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::RetryReviewGuide {
+    let boss_protocol::rpc::RetryReviewGuide {
         root_task_id,
         idempotency_token,
-    } = req
-    else {
-        unreachable!()
-    };
+    } = req;
     // A failed source capture left the series on the old head. Retry first runs
     // the same fresh pinned-source capture as Generate, then re-admits the
     // update from the published version (the revision head is already recorded).
@@ -482,7 +465,7 @@ pub(super) async fn handle_retry_review_guide(ctx: Dispatch, req: FrontendReques
         &root_task_id,
         idempotency_token.as_deref(),
         boss_review_guide::PROMPT_VERSION,
-        guide_runner(single_call_model.as_deref(), &server_state.feature_flags),
+        guide_runner(single_call_model.as_deref()),
     );
     if single_call_model.is_some() {
         server_state.completion_handler.run_pending_single_call_guides();

@@ -444,6 +444,29 @@ final class CommentLayerTests: XCTestCase {
         XCTAssertEqual(anchor.prefix, "")
     }
 
+    func testCaptureAnchorUnknownOccurrenceUsesUniqueMatchContext() {
+        let plain = "we ship the widget to prod every friday"
+        let anchor = CommentLayer.captureAnchor(quoted: "widget", occurrenceIndex: -1, in: plain)
+        XCTAssertEqual(anchor.exact, "widget")
+        XCTAssertTrue(anchor.prefix.hasSuffix("we ship the "))
+        XCTAssertTrue(anchor.suffix.hasPrefix(" to prod"))
+    }
+
+    func testCaptureAnchorUnknownOccurrenceStaysBareWhenAmbiguous() {
+        let plain = "alpha beta alpha gamma"
+        let anchor = CommentLayer.captureAnchor(quoted: "alpha", occurrenceIndex: -1, in: plain)
+        XCTAssertEqual(anchor.exact, "alpha")
+        XCTAssertEqual(anchor.prefix, "")
+        XCTAssertEqual(anchor.suffix, "")
+    }
+
+    func testCaptureAnchorUnknownOccurrenceStaysBareWhenAbsent() {
+        let anchor = CommentLayer.captureAnchor(quoted: "missing", occurrenceIndex: -1, in: "alpha beta")
+        XCTAssertEqual(anchor.exact, "missing")
+        XCTAssertEqual(anchor.prefix, "")
+        XCTAssertEqual(anchor.suffix, "")
+    }
+
     // MARK: - W3C anchor capture — matcher preserves number-like and bullet-like prefixes
     //
     // Selection capture reads directly from Textual's projection (`selectedProjectionText`),
@@ -771,6 +794,29 @@ final class CommentLayerTests: XCTestCase {
     }
 
     // MARK: - `[Revise]` banner + chips (artifact-less fallback, unchanged behaviour)
+
+    func testUnclaimedRevisionCaptionDoesNotInferPendingDispatch() {
+        XCTAssertEqual(CommentLayer().unclaimedRevisionWaitingCaption, "Revision pending")
+
+        let layer = CommentLayer()
+        let backend = FakeCommentBackend()
+        layer.configure(
+            source: "the widget ships friday",
+            baseURL: nil,
+            artifact: .prDoc(repoRemoteURL: "git@github.com:o/r.git", branch: "main", path: "d.md"),
+            backend: backend
+        )
+        layer.applyList([
+            Self.wireComment(id: "cmt_1", exact: "widget", body: "split this", status: "active", intent: "revision"),
+        ])
+        layer.applyBannerState(
+            CommentsBannerState(revisable: true, unresolvedCount: 1, inRevisionCount: 0)
+        )
+        XCTAssertTrue(layer.isEngineBacked)
+        XCTAssertNil(layer.pendingIntent(for: layer.comments[0]))
+        XCTAssertFalse(layer.isRetryingRevision(for: layer.comments[0]))
+        XCTAssertEqual(layer.unclaimedRevisionWaitingCaption, "Waiting for Revise")
+    }
 
     /// A `revision`-classified, unclaimed comment renders no chip at all —
     /// the intent badge and the always-visible `[Revise]` button already say
@@ -1838,7 +1884,8 @@ final class CommentLayerTests: XCTestCase {
         """
         let cases: [(selection: String, expectedPrefixSuffix: (String, String))] = [
             ("nested bullet target", ("Verify ", " before cutover.")),
-            ("unchecked task target", ("[ ] Complete ", " in staging.")),
+            // A task marker is drawn as a checkbox, so it is not selectable text.
+            ("unchecked task target", ("before cutover.Complete ", " in staging.")),
             ("bold emphasis phrase", ("Confirm ", " and inline_socket_flag")),
             ("inline_socket_flag", ("bold emphasis phrase and ", " behavior.")),
             ("item tailSecond item head", ("First ", " continues here.")),
@@ -1850,8 +1897,7 @@ final class CommentLayerTests: XCTestCase {
 
             let created = try harness.selectWithMouseAndSubmitRevisionComment(
                 selecting: testCase.selection,
-                body: "Update case \(index)",
-                revisionTaskId: "rev_\(index + 1)"
+                body: "Update case \(index)"
             )
             XCTAssertEqual(created.anchor.exact, testCase.selection)
             XCTAssertTrue(
@@ -1864,8 +1910,6 @@ final class CommentLayerTests: XCTestCase {
             )
             XCTAssertTrue(created.comment.isHighlightable)
             XCTAssertFalse(created.comment.isOrphaned)
-            XCTAssertEqual(created.comment.status, .inRevision)
-            XCTAssertEqual(created.comment.reviseTaskId, "rev_\(index + 1)")
         }
     }
 
@@ -1914,6 +1958,90 @@ final class CommentLayerTests: XCTestCase {
                 )
             }
         }
+    }
+
+    func testCaptureFindsUnfocusedHostInsideBoundScopeView() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        XCTAssertNotNil(commentLayer.scopeView, "CommentLayerWindowBinder must bind a scope view")
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(commentLayer.hasCurrentSelection())
+
+        harness.window.makeFirstResponder(nil)
+        XCTAssertFalse(
+            harness.window.firstResponder is any TextualSelectionHost,
+            "selection host must not be first responder so the descendant fallback runs"
+        )
+        XCTAssertTrue(
+            host.selectedProjectionText?.contains("unique phrase") == true,
+            "markdown selection must survive focus leaving the host"
+        )
+        XCTAssertTrue(commentLayer.hasCurrentSelection())
+        XCTAssertEqual(commentLayer.captureCurrentSelection(), "unique phrase")
+    }
+
+    func testCaptureIgnoresSelectedHostOutsideBoundScopeView() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        // Move focus to an inert view so the selection must come from the
+        // unfocused-host fallback rather than the focused responder's own copy
+        // validation.
+        let decoy = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        harness.window.contentView?.addSubview(decoy)
+        XCTAssertTrue(harness.window.makeFirstResponder(decoy))
+        XCTAssertFalse(harness.window.firstResponder is any TextualSelectionHost)
+        XCTAssertTrue(
+            commentLayer.hasCurrentSelection(),
+            "the selected host inside the bound scope must still supply the selection"
+        )
+
+        // A sibling view in the same window that does not intersect the viewer.
+        let outsideScope = NSView(frame: NSRect(x: scopeView.bounds.width + 1000, y: 1000, width: 20, height: 20))
+        scopeView.superview?.addSubview(outsideScope)
+        commentLayer.setScopeView(outsideScope)
+        XCTAssertTrue(outsideScope.window === harness.window)
+        XCTAssertTrue(commentLayer.scopeView === outsideScope)
+        let hostVisible = host.convert(host.visibleRect, to: nil)
+        let scopeRect = outsideScope.convert(outsideScope.bounds, to: nil)
+        XCTAssertFalse(hostVisible.intersects(scopeRect), "fixture must place the scope outside the host")
+
+        XCTAssertFalse(
+            commentLayer.hasCurrentSelection(),
+            "a selected host outside this layer's bound region must not supply the selection"
+        )
+    }
+
+    func testFocusedTextFieldInsideScopeIsNotOverriddenByStaleTextualSelection() throws {
+        let harness = try HostedCommentViewerHarness(markdown: "Select this unique phrase in the document.")
+        defer { harness.tearDown() }
+        let commentLayer = try harness.layer
+        let scopeView = try XCTUnwrap(commentLayer.scopeView)
+
+        let host = try harness.selectWithMouse(selecting: "unique phrase")
+        XCTAssertTrue(host.selectedProjectionText?.contains("unique phrase") == true)
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 160, height: 24))
+        field.stringValue = ""
+        scopeView.addSubview(field)
+        XCTAssertTrue(harness.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        XCTAssertTrue(harness.window.firstResponder is NSText)
+
+        XCTAssertFalse(
+            commentLayer.shouldConsumeKeyEvent(chars: "a", mods: [], window: harness.window),
+            "typing in a focused text field inside the scope must not be swallowed by a stale document selection"
+        )
+        XCTAssertFalse(commentLayer.isShowingPopover, "no comment composer may open for the focused text field")
+        XCTAssertEqual(commentLayer.pendingTypeahead, "")
     }
 
     func testCommentWhoseTextWasRemovedKeepsInRevisionWhenOrphanedResolutionArrives() {
@@ -2342,12 +2470,10 @@ private final class HostedCommentViewerHarness {
             }
     }
 
-    func selectWithMouseAndCaptureAnchor(
+    func selectWithMouse(
         selecting target: String,
-        occurrence: Int = 0,
-        body: String
-    ) throws -> CommentAnchor {
-        let commentLayer = try layer
+        occurrence: Int = 0
+    ) throws -> any TextualSelectionHost {
         var seen = 0
         var matchedHost: (any TextualSelectionHost)?
         var matchedRange: Range<String.Index>?
@@ -2413,6 +2539,16 @@ private final class HostedCommentViewerHarness {
         host.mouseDown(with: down)
         host.mouseDragged(with: drag)
         host.mouseUp(with: up)
+        return host
+    }
+
+    func selectWithMouseAndCaptureAnchor(
+        selecting target: String,
+        occurrence: Int = 0,
+        body: String
+    ) throws -> CommentAnchor {
+        let commentLayer = try layer
+        _ = try selectWithMouse(selecting: target, occurrence: occurrence)
 
         XCTAssertTrue(commentLayer.hasCurrentSelection())
         commentLayer.requestNewComment()
@@ -2432,8 +2568,7 @@ private final class HostedCommentViewerHarness {
     func selectWithMouseAndSubmitRevisionComment(
         selecting target: String,
         occurrence: Int = 0,
-        body: String,
-        revisionTaskId: String = "rev_1"
+        body: String
     ) throws -> (anchor: CommentAnchor, comment: Comment) {
         let commentLayer = try layer
         let anchor = try selectWithMouseAndCaptureAnchor(
@@ -2459,12 +2594,11 @@ private final class HostedCommentViewerHarness {
             createdAt: "1798500000",
             docVersion: CommentProjection.docVersion(forPlainText: projection),
             plainTextProjectionVersion: CommentProjection.version,
-            status: "in_revision",
+            status: "active",
             updatedAt: "1798500001",
             lastResolvedWith: "exact",
             intent: "revision",
-            intentConfidence: 0.9,
-            reviseTaskId: revisionTaskId
+            intentConfidence: 0.9
         )
         bridge.handleCommentsList(
             artifactKind: artifact.kind,

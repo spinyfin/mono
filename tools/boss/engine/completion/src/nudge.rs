@@ -620,7 +620,6 @@ impl WorkerCompletionHandler {
             | StopOutcome::NoWorkspace
             | StopOutcome::DetectorFailed
             | StopOutcome::RunningNoStagedPr
-            | StopOutcome::FallbackDisabledByFlag
             | StopOutcome::PrDetected { .. }
             | StopOutcome::PrMerged { .. }
             | StopOutcome::NudgeBreakerParked { .. }
@@ -1356,8 +1355,8 @@ impl WorkerCompletionHandler {
         {
             return StaleNoPr::Handled(Some(self.await_run_done_declaration(execution, &pr_url, false).await));
         }
-        // Declaration already present, or the proposal seam is off:
-        // finalization belongs to `recheck_for_pr`. Do not replay.
+        // Declaration already present: finalization belongs to
+        // `recheck_for_pr`. Do not replay.
         StaleNoPr::Handled(None)
     }
 

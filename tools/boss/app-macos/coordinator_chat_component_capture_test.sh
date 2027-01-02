@@ -6,7 +6,11 @@ set -euo pipefail
 
 binary="$PWD/$1"
 plan="$TEST_TMPDIR/coordinator-chat-captures.json"
-printf '{"timeoutSeconds":120,"captures":[' > "$plan"
+# Streaming drives 120 markdown rows through live deltas. On a quiet host each
+# streaming appearance is ~40s; under shared CI load it has exceeded 70s while
+# still in the fixture. 240s covers light+dark streaming plus history/failure
+# and stays inside the medium (300s) Bazel timeout.
+printf '{"timeoutSeconds":240,"captures":[' > "$plan"
 separator=""
 for state in history streaming failure; do
     settle=3

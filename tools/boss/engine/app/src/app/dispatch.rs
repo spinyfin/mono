@@ -6,7 +6,7 @@ use boss_engine_utils::heap_future::on_heap;
 // This keeps expansion depth independent of the number of typed routes.
 macro_rules! dispatch_handlers {
     ($request:expr; before { $($before:tt)* }
-        typed { $($name:ident => $handler:expr,)* } legacy { $($legacy:tt)* }) => {
+        typed { $($name:ident => $handler:expr,)* }) => {
         match $request {
             $($before)*
             $(request @ FrontendRequest::$name { .. } => boss_protocol::dispatch_rpcs! {
@@ -15,7 +15,6 @@ macro_rules! dispatch_handlers {
                 typed { $name => $handler, }
                 legacy { _ => unreachable!("outer match selected the typed request") }
             },)*
-            $($legacy)*
         }
     };
 }
@@ -90,15 +89,19 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
     }
     typed {
         AbandonCiRemediation => |r| on_heap(|| ci_remediation::handle_abandon_ci_remediation(ctx, r)),
+        AbandonConflictResolution => |r| on_heap(|| conflict_resolution::handle_abandon_conflict_resolution(ctx, r)),
         AcceptCandidate => |r| on_heap(|| candidates::handle_accept_candidate(ctx, r)),
         AcceptDeferredScopeAttention => |r| on_heap(|| attentions::handle_accept_deferred_scope_attention(ctx, r)),
         ActionAttentionGroup => |r| on_heap(|| attentions::handle_action_attention_group(ctx, r)),
         AddDependency => |r| on_heap(|| dependencies::handle_add_dependency(ctx.into_catalog(), r)),
         AddGatekeeperHumanGate => |r| on_heap(|| gatekeeper::handle_add_gatekeeper_human_gate(ctx, r)),
+        AddHost => |r| on_heap(|| hosts::handle_add_host(ctx, r)),
+        AddHostTag => |r| on_heap(|| hosts::handle_add_host_tag(ctx, r)),
         AnswerAttention => |r| on_heap(|| attentions::handle_answer_attention(ctx, r)),
         AnswerOperatorQuestion => |r| on_heap(|| work_items::handle_answer_operator_question(ctx, r)),
         AuditProductEffort => |r| on_heap(|| effort::handle_audit_product_effort(ctx, r)),
         CancelCapture => |r| on_heap(|| capture::handle_cancel_capture(ctx, r)),
+        CancelExecution => |r| on_heap(|| executions::handle_cancel_execution(ctx, r)),
         CaptureStatus => |r| on_heap(|| capture::handle_capture_status(ctx, r)),
         CaptureSubmit => |r| on_heap(|| capture::handle_capture_submit(ctx, r)),
         CaptureUploadSourceChunk => |r| on_heap(|| capture::handle_capture_upload_source_chunk(ctx, r)),
@@ -120,6 +123,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         CommentsSetIntent => |r| on_heap(|| comments::handle_comments_set_intent(ctx, r)),
         CommentsSetStatus => |r| on_heap(|| comments::handle_comments_set_status(ctx, r)),
         CommentsUpdateAnchor => |r| on_heap(|| comments::handle_comments_update_anchor(ctx, r)),
+        CoordinatorChat => |r| on_heap(|| coordinator_chat::handle_coordinator_chat(ctx, r)),
         CoordinatorThreads => |r| on_heap(|| coordinator_threads_cli::handle_coordinator_threads(ctx, r)),
         CreateAttention => |r| on_heap(|| attentions::handle_create_attention(ctx, r)),
         CreateAttentionItem => |r| on_heap(|| attentions::handle_create_attention_item(ctx, r)),
@@ -127,6 +131,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         CreateAutomationTask => |r| on_heap(|| automations::handle_create_automation_task(ctx, r)),
         CreateChore => |r| on_heap(|| work_items::handle_create_chore(ctx, r)),
         CreateDecision => |r| on_heap(|| decisions::handle_create_decision(ctx, r)),
+        CreateExecution => |r| on_heap(|| executions::handle_create_execution(ctx, r)),
         CreateIdea => |r| on_heap(|| ideas::handle_create_idea(ctx.into_catalog(), r)),
         CreateInvestigation => |r| on_heap(|| work_items::handle_create_investigation(ctx, r)),
         CreateManyChores => |r| on_heap(|| work_items::handle_create_many_chores(ctx, r)),
@@ -134,6 +139,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         CreateProduct => |r| on_heap(|| products::handle_create_product(ctx.into_catalog(), r)),
         CreateProject => |r| on_heap(|| projects::handle_create_project(ctx.into_catalog(), r)),
         CreateRevision => |r| on_heap(|| work_items::handle_create_revision(ctx, r)),
+        CreateRun => |r| on_heap(|| executions::handle_create_run(ctx, r)),
         CreateTask => |r| on_heap(|| work_items::handle_create_task(ctx, r)),
         CreateTaskFromDeferredScopeAttention => |r| on_heap(|| attentions::handle_create_task_from_deferred_scope_attention(ctx, r)),
         DebugLiveStatusPipeline => |r| on_heap(|| live_status::handle_debug_live_status_pipeline(ctx, r)),
@@ -145,12 +151,17 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         DismissOperatorQuestion => |r| on_heap(|| work_items::handle_dismiss_operator_question(ctx, r)),
         DownloadCaptureResultChunk => |r| on_heap(|| capture::handle_download_capture_result_chunk(ctx, r)),
         EnableAutomation => |r| on_heap(|| automations::handle_enable_automation(ctx, r)),
+        EngineResponse => |r| on_heap(|| sessions::handle_engine_response(ctx, r)),
+        EvaluateDispatchAdmission => |r| on_heap(|| executions::handle_evaluate_dispatch_admission(ctx, r)),
         EvaluateEditorialRules => |r| on_heap(|| products::handle_evaluate_editorial_rules(ctx.into_catalog(), r)),
+        ExecutionTranscript => |r| on_heap(|| executions::handle_execution_transcript(ctx, r)),
         FeatureFlagCleanup => |r| on_heap(|| engine_meta::flag_cleanup::handle(ctx, r)),
         FindWorkItemsByPr => |r| on_heap(|| work_items::handle_find_work_items_by_pr(ctx, r)),
         FixNonBlockingReviewFindings => |r| on_heap(|| non_blocking_review_routing::handle_fix_non_blocking_review_findings(ctx, r)),
+        FocusWorkerPane => |r| on_heap(|| panes::handle_focus_worker_pane(ctx, r)),
         FollowUpNonBlockingReviewFindings => |r| on_heap(|| non_blocking_review_routing::handle_follow_up_non_blocking_review_findings(ctx, r)),
         GatekeeperBossBug => |r| on_heap(|| gatekeeper::handle_gatekeeper_boss_bug(ctx, r)),
+        GenerateReviewGuide => |r| on_heap(|| review_guide::handle_generate_review_guide(ctx, r)),
         GetActivityFeed => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, activity::handle_get_activity_feed)),
         GetAttentionGroup => |r| on_heap(|| attentions::handle_get_attention_group(ctx, r)),
         GetAttentionItem => |r| on_heap(|| attentions::handle_get_attention_item(ctx, r)),
@@ -162,7 +173,11 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         GetCiRemediation => |r| on_heap(|| ci_remediation::handle_get_ci_remediation(ctx, r)),
         GetCodexSolPercentage => |r| on_heap(|| engine_meta::handle_get_codex_sol_percentage(ctx, r)),
         GetConditions => |r| on_heap(|| conditions::handle_get_conditions(ctx, r)),
+        GetConflictHotspots => |r| on_heap(|| conflict_resolution::handle_get_conflict_hotspots(ctx, r)),
+        GetConflictResolution => |r| on_heap(|| conflict_resolution::handle_get_conflict_resolution(ctx, r)),
         GetConflictRules => |r| on_heap(|| conflict_rules::handle_get_conflict_rules(ctx, r)),
+        GetCoordinatorConversation => |r| on_heap(|| coordinator_conversation::handle_get_coordinator_conversation(ctx, r)),
+        GetCoordinatorHandoff => |r| on_heap(|| coordinator_handoff::handle_get_coordinator_handoff(ctx, r)),
         GetCostWindowReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_cost_window_report)),
         GetDecision => |r| on_heap(|| decisions::handle_get_decision(ctx, r)),
         GetDispatchConcurrency => |r| on_heap(|| engine_meta::handle_get_dispatch_concurrency(ctx, r)),
@@ -174,28 +189,38 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         GetEngineHealth => |r| on_heap(|| engine_meta::handle_get_engine_health(ctx, r)),
         GetEnginePoolConfig => |r| on_heap(|| engine_meta::handle_get_engine_pool_config(ctx, r)),
         GetEngineVersion => |r| on_heap(|| engine_meta::handle_get_engine_version(ctx, r)),
+        GetExecution => |r| on_heap(|| executions::handle_get_execution(ctx, r)),
+        GetExecutionLaunchPrompt => |r| on_heap(|| executions::handle_get_execution_launch_prompt(ctx, r)),
         GetExecutionRouteDecisions => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, boss_rpc_reporting::route::execution_decisions)),
         GetExperimentOutcomes => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_experiment_outcomes)),
         GetFindingDispositionReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_finding_disposition_report)),
         GetGatekeeperDigest => |r| on_heap(|| gatekeeper::handle_get_gatekeeper_digest(ctx, r)),
         GetGatekeeperEvent => |r| on_heap(|| gatekeeper::handle_get_gatekeeper_event(ctx, r)),
         GetGatekeeperPrFile => |r| on_heap(|| gatekeeper::handle_get_gatekeeper_pr_file(ctx, r)),
+        GetHost => |r| on_heap(|| hosts::handle_get_host(ctx, r)),
         GetIdea => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, ideas::handle_get_idea)),
         GetMergeClickHistory => |r| on_heap(|| merge_click_history::handle_get_merge_click_history(ctx, r)),
         GetNonBlockingReviewFindings => |r| on_heap(|| non_blocking_review_routing::handle_get_non_blocking_review_findings(ctx, r)),
         GetOffsiteBackup => |r| on_heap(|| engine_meta::handle_get_offsite_backup(ctx, r)),
+        GetPrBody => |r| on_heap(|| pr_status::handle_get_pr_body(ctx, r)),
+        GetPrChecks => |r| on_heap(|| pr_status::handle_get_pr_checks(ctx, r)),
         GetPrDiff => |r| on_heap(|| pr_diff::handle_get_pr_diff(ctx, r)),
         GetPrFileContents => |r| on_heap(|| pr_file_contents::handle(ctx, r)),
+        GetPrStatus => |r| on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
         GetProductDesignDoc => |r| on_heap(|| design_docs::handle_get_product_design_doc(ctx.into_catalog(), r)),
         GetQuotaCalibration => |r| on_heap(|| quota_calibration::handle_get_quota_calibration(ctx, r)),
         GetReviewDrivers => |r| on_heap(|| engine_meta::handle_get_review_drivers(ctx, r)),
+        GetReviewGuideContent => |r| on_heap(|| review_guide::handle_get_review_guide_content(ctx, r)),
+        GetReviewGuideSummary => |r| on_heap(|| review_guide::handle_get_review_guide_summary(ctx, r)),
         GetReviewYieldReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_review_yield_report)),
         GetRouterState => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, boss_rpc_reporting::route::router_state)),
+        GetRun => |r| on_heap(|| executions::handle_get_run(ctx, r)),
         GetRunHistory => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_run_history)),
         GetSelectedProduct => |r| on_heap(|| selected_product::handle_get_selected_product(ctx, r)),
         GetSettings => |r| on_heap(|| engine_meta::handle_get_settings(ctx, r)),
         GetSolComparisonReport => |r| on_heap(|| engine_meta::handle_sol_comparison_report(ctx, r)),
         GetStuckReport => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_stuck_report)),
+        GetTaskRuntime => |r| on_heap(|| executions::handle_get_task_runtime(ctx, r)),
         GetTokenUsageRows => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_rows)),
         GetTokenUsageSeries => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_series)),
         GetTokenUsageStageBreakdown => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, cost::handle_get_token_usage_stage_breakdown)),
@@ -214,6 +239,8 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         GitHubAuthStatus => |r| on_heap(|| github_auth::handle_git_hub_auth_status(ctx, r)),
         GraduateIdea => |r| on_heap(|| ideas::handle_graduate_idea(ctx.into_catalog(), r)),
         GrantCiFixAttempt => |r| on_heap(|| ci_remediation::handle_grant_ci_fix_attempt(ctx, r)),
+        HoldRun => |r| on_heap(|| executions::handle_hold_run(ctx, r)),
+        InterruptWorkerPane => |r| on_heap(|| panes::handle_interrupt_worker_pane(ctx, r)),
         KickPrReconcilers => |r| on_heap(|| engine_meta::handle_kick_pr_reconcilers(ctx, r)),
         LinkWorkItemExternalRef => |r| on_heap(|| external_tracker::handle_link_work_item_external_ref(ctx, r)),
         ListAnswerAgentRuns => |r| on_heap(|| comments::handle_list_answer_agent_runs(ctx, r)),
@@ -230,13 +257,19 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         ListCandidates => |r| on_heap(|| candidates::handle_list_candidates(ctx, r)),
         ListChores => |r| on_heap(|| work_items::handle_list_chores(ctx, r)),
         ListCiRemediations => |r| on_heap(|| ci_remediation::handle_list_ci_remediations(ctx, r)),
+        ListConflictResolutions => |r| on_heap(|| conflict_resolution::handle_list_conflict_resolutions(ctx, r)),
+        ListCoordinatorGuidance => |r| on_heap(|| coordinator_guidance::handle_list_coordinator_guidance(ctx, r)),
         ListCriticalPriorityRequests => |r| on_heap(|| critical_requests::handle_list(ctx, r)),
         ListDecisions => |r| on_heap(|| decisions::handle_list_decisions(ctx, r)),
         ListDeferredScopeAttentions => |r| on_heap(|| attentions::handle_list_deferred_scope_attentions(ctx, r)),
         ListDependencies => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, dependencies::handle_list_dependencies)),
         ListDependenciesDetailed => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, dependencies::handle_list_dependencies_detailed)),
         ListEditorialActions => |r| on_heap(|| automations::handle_list_editorial_actions(ctx, r)),
+        ListEngineAttempts => |r| on_heap(|| executions::handle_list_engine_attempts(ctx, r)),
+        ListExecutions => |r| on_heap(|| executions::handle_list_executions(ctx, r)),
         ListFeatureFlags => |r| on_heap(|| engine_meta::handle_list_feature_flags(ctx, r)),
+        ListHostedPaneStatuses => |r| on_heap(|| panes::handle_list_hosted_pane_statuses(ctx, r)),
+        ListHosts => |r| on_heap(|| hosts::handle_list_hosts(ctx, r)),
         ListIdeas => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, ideas::handle_list_ideas)),
         ListLiveStatusDisabledSlots => |r| on_heap(|| live_status::handle_list_live_status_disabled_slots(ctx, r)),
         ListOperatorQuestions => |r| on_heap(|| work_items::handle_list_operator_questions(ctx, r)),
@@ -247,45 +280,76 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         ListProposals => |r| on_heap(|| proposals::handle_list_proposals(ctx, r)),
         ListRevisions => |r| on_heap(|| work_items::handle_list_revisions(ctx, r)),
         ListRouteDecisions => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_reporting(), r, boss_rpc_reporting::route::list_decisions)),
+        ListRuns => |r| on_heap(|| executions::handle_list_runs(ctx, r)),
         ListTaskFieldAudit => |r| on_heap(|| work_items::handle_list_task_field_audit(ctx, r)),
         ListTasks => |r| on_heap(|| work_items::handle_list_tasks(ctx, r)),
+        ListTmuxWorkerStatuses => |r| on_heap(|| panes::handle_list_tmux_worker_statuses(ctx, r)),
+        ListWorkerLiveStates => |r| on_heap(|| panes::handle_list_worker_live_states(ctx, r)),
         MarkCiRemediationFailed => |r| on_heap(|| ci_remediation::handle_mark_ci_remediation_failed(ctx, r)),
         MarkCiRemediationNoop => |r| on_heap(|| ci_remediation::handle_mark_ci_remediation_noop(ctx, r)),
         MarkCiRemediationRetriggered => |r| on_heap(|| ci_remediation::handle_mark_ci_remediation_retriggered(ctx, r)),
         MarkCiRemediationSucceededViaRebase => |r| on_heap(|| ci_remediation::handle_mark_ci_remediation_succeeded_via_rebase(ctx, r)),
+        MarkConflictResolutionFailed => |r| on_heap(|| conflict_resolution::handle_mark_conflict_resolution_failed(ctx, r)),
+        MergeWhenReady => |r| on_heap(|| review::handle_merge_when_ready(ctx, r)),
         MetricsListLive => |r| on_heap(|| metrics::handle_metrics_list_live(ctx, r)),
         MetricsReset => |r| on_heap(|| metrics::handle_metrics_reset(ctx, r)),
         MetricsShowLive => |r| on_heap(|| metrics::handle_metrics_show_live(ctx, r)),
         MoveWorkItemOnBoard => |r| on_heap(|| work_items::handle_move_work_item_on_board(ctx, r)),
+        OpenDocument => |r| on_heap(|| panes::handle_open_document(ctx, r)),
+        OpenLiveWorkspaceTerminal => |r| on_heap(|| review::handle_open_live_workspace_terminal(ctx, r)),
+        OpenReviewTerminal => |r| on_heap(|| review::handle_open_review_terminal(ctx, r)),
         ParkWorkItem => |r| on_heap(|| work_items::handle_park_work_item(ctx, r)),
         PlanProject => |r| on_heap(|| planner_ops::handle_plan_project(ctx, r)),
         PreviewDriverTrafficLevel => |r| on_heap(|| engine_meta::handle_preview_driver_traffic_level(ctx, r)),
+        ProbeRun => |r| on_heap(|| executions::handle_probe_run(ctx, r)),
+        ProbeStatus => |r| on_heap(|| executions::handle_probe_status(ctx, r)),
+        QueryExecutions => |r| on_heap(|| executions::handle_query_executions(ctx, r)),
         ReadCiJobLog => |r| on_heap(|| ci_jobs::handle_read_ci_job_log(ctx, r)),
+        ReapRun => |r| on_heap(|| executions::handle_reap_run(ctx, r)),
+        RecheckPrChecks => |r| on_heap(|| pr_status::handle_recheck_pr_checks(ctx, r)),
+        RecheckWorkerLiveness => |r| on_heap(|| panes::handle_recheck_worker_liveness(ctx, r)),
         RecordEffortEscalation => |r| on_heap(|| effort::handle_record_effort_escalation(ctx, r)),
+        RecordProducerSideConflict => |r| on_heap(|| conflict_resolution::handle_record_producer_side_conflict(ctx, r)),
+        RecreateCoordinator => |r| on_heap(|| sessions::handle_recreate_coordinator(ctx, r)),
+        RegisterAppSession => |r| on_heap(|| sessions::handle_register_app_session(ctx, r)),
         RegisterCapabilities => |r| on_heap(|| engine_meta::handle_register_capabilities(ctx, r)),
         RejectCandidate => |r| on_heap(|| candidates::handle_reject_candidate(ctx, r)),
+        ReleaseHoldRun => |r| on_heap(|| executions::handle_release_hold_run(ctx, r)),
         ReleaseProject => |r| on_heap(|| planner_ops::handle_release_project(ctx, r)),
+        ReleaseReviewTerminal => |r| on_heap(|| review::handle_release_review_terminal(ctx, r)),
         RemoveDependency => |r| on_heap(|| dependencies::handle_remove_dependency(ctx.into_catalog(), r)),
+        RemoveHost => |r| on_heap(|| hosts::handle_remove_host(ctx, r)),
+        RemoveHostTag => |r| on_heap(|| hosts::handle_remove_host_tag(ctx, r)),
         ReorderProjectTasks => |r| on_heap(|| projects::handle_reorder_project_tasks(ctx.into_catalog(), r)),
         RepairMisfiledItem => |r| on_heap(|| gatekeeper::handle_repair_misfiled_item(ctx, r)),
+        ReportCoordinatorDraftState => |r| on_heap(|| coordinator_auto_upgrade::handle_report_coordinator_draft_state(ctx, r)),
         ReportSelectedProduct => |r| on_heap(|| selected_product::handle_report_selected_product(ctx, r)),
         RequestCriticalPriority => |r| on_heap(|| critical_requests::handle_request(ctx, r)),
+        RequestExecution => |r| on_heap(|| executions::handle_request_execution(ctx, r)),
+        RequestWorkerPaneAttach => |r| on_heap(|| panes::handle_request_worker_pane_attach(ctx, r)),
         ResearchWorkspace => |r| on_heap(|| research_workspace::handle_research_workspace(ctx, r)),
         ResolveCriticalPriorityRequest => |r| on_heap(|| critical_requests::handle_resolve(ctx, r)),
+        ResolveExecutionLabels => |r| on_heap(|| executions::handle_resolve_execution_labels(ctx, r)),
         ResolveGatekeeperEvent => |r| on_heap(|| gatekeeper::handle_resolve_gatekeeper_event(ctx, r)),
         ResolveProjectDesignDoc => |r| on_heap(|| boss_rpc_handler_context::respond(ctx.into_catalog(), r, projects::handle_resolve_project_design_doc)),
         RestoreCandidate => |r| on_heap(|| candidates::handle_restore_candidate(ctx, r)),
         RestoreWorkItem => |r| on_heap(|| work_items::handle_restore_work_item(ctx, r)),
+        RetirePane => |r| on_heap(|| panes::handle_retire_pane(ctx, r)),
         RetryCiJob => |r| on_heap(|| ci_jobs::handle_retry_ci_job(ctx, r)),
         RetryCiRemediation => |r| on_heap(|| ci_remediation::handle_retry_ci_remediation(ctx, r)),
+        RetryConflictResolution => |r| on_heap(|| conflict_resolution::handle_retry_conflict_resolution(ctx, r)),
+        RetryReviewGuide => |r| on_heap(|| review_guide::handle_retry_review_guide(ctx, r)),
         RevealWorkItem => |r| on_heap(|| work_items::handle_reveal_work_item(ctx, r)),
         RevokeDecision => |r| on_heap(|| decisions::handle_revoke_decision(ctx, r)),
         RunAutomation => |r| on_heap(|| automations::handle_run_automation(ctx, r)),
+        SendInputToWorker => |r| on_heap(|| panes::handle_send_input_to_worker(ctx, r)),
         SetAutomationPaused => |r| on_heap(|| engine_meta::handle_set_automation_paused(ctx, r)),
         SetBedrockMaxWorkers => |r| on_heap(|| engine_meta::handle_set_bedrock_max_workers(ctx, r)),
         SetBedrockMonthlyBudget => |r| on_heap(|| engine_meta::handle_set_bedrock_monthly_budget(ctx, r)),
         SetCiBudget => |r| on_heap(|| ci_remediation::handle_set_ci_budget(ctx, r)),
         SetCodexSolPercentage => |r| on_heap(|| engine_meta::handle_set_codex_sol_percentage(ctx, r)),
+        SetCoordinatorHandoff => |r| on_heap(|| coordinator_handoff::handle_set_coordinator_handoff(ctx, r)),
+        SetDescriptionChecklistItem => |r| on_heap(|| description_checklist::handle(ctx, r)),
         SetDispatchConcurrency => |r| on_heap(|| engine_meta::handle_set_dispatch_concurrency(ctx, r)),
         SetDispatchPaused => |r| on_heap(|| engine_meta::handle_set_dispatch_paused(ctx, r)),
         SetDriverPacingOverride => |r| on_heap(|| engine_meta::handle_set_driver_pacing_override(ctx, r)),
@@ -293,6 +357,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         SetDriverTrafficSplit => |r| on_heap(|| engine_meta::handle_set_driver_traffic_split(ctx, r)),
         SetExperimentState => |r| on_heap(|| engine_meta::handle_set_experiment_state(ctx, r)),
         SetFeatureFlag => |r| on_heap(|| engine_meta::handle_set_feature_flag(ctx, r)),
+        SetHostEnabled => |r| on_heap(|| hosts::handle_set_host_enabled(ctx, r)),
         SetLiveStatusEnabled => |r| on_heap(|| live_status::handle_set_live_status_enabled(ctx, r)),
         SetOffsiteBackup => |r| on_heap(|| engine_meta::handle_set_offsite_backup(ctx, r)),
         SetOpenRouterMaxWorkers => |r| on_heap(|| engine_meta::handle_set_openrouter_max_workers(ctx, r)),
@@ -306,11 +371,16 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         SetReviewDrivers => |r| on_heap(|| engine_meta::handle_set_review_drivers(ctx, r)),
         SetSetting => |r| on_heap(|| engine_meta::handle_set_setting(ctx, r)),
         SetTaskDocPointer => |r| on_heap(|| work_items::handle_set_task_doc_pointer(ctx, r)),
+        Shutdown => |r| on_heap(|| sessions::handle_shutdown(ctx, r)),
+        SpawnCapabilityRestored => |r| on_heap(|| sessions::handle_spawn_capability_restored(ctx, r)),
         StartProjectPostmortem => |r| on_heap(|| project_postmortem_ops::handle_start(ctx, r)),
+        StopRun => |r| on_heap(|| executions::handle_stop_run(ctx, r)),
         SubmitAttachment => |r| on_heap(|| attachments::handle_submit_attachment(ctx, r)),
         SubmitProposal => |r| on_heap(|| proposals::handle_submit_proposal(ctx, r)),
+        Subscribe => |r| on_heap(|| subscriptions::handle_subscribe(ctx, r)),
         SupersedeDecision => |r| on_heap(|| decisions::handle_supersede_decision(ctx, r)),
         SyncProductExternalTracker => |r| on_heap(|| external_tracker::handle_sync_product_external_tracker(ctx, r)),
+        TailRunTranscript => |r| on_heap(|| executions::handle_tail_run_transcript(ctx, r)),
         TriageFollowupProposal => |r| on_heap(|| gatekeeper::handle_triage_followup_proposal(ctx, r)),
         TriggerPrReview => |r| on_heap(|| review_start::handle_trigger_pr_review(ctx, r)),
         TrunkSetToken => |r| on_heap(|| trunk_auth::handle_trunk_set_token(ctx, r)),
@@ -318,131 +388,17 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         UnlinkWorkItemExternalRef => |r| on_heap(|| external_tracker::handle_unlink_work_item_external_ref(ctx, r)),
         UnpopulateProject => |r| on_heap(|| planner_ops::handle_unpopulate_project(ctx, r)),
         UnsetFeatureFlag => |r| on_heap(|| engine_meta::handle_unset_feature_flag(ctx, r)),
+        Unsubscribe => |r| on_heap(|| subscriptions::handle_unsubscribe(ctx, r)),
         UpdateAutomation => |r| on_heap(|| automations::handle_update_automation(ctx, r)),
         UpdateDispatchFocus => |r| on_heap(|| dispatch_focus::handle_update_dispatch_focus(ctx, r)),
         UpdateIdea => |r| on_heap(|| ideas::handle_update_idea(ctx.into_catalog(), r)),
         UpdateWorkItem => |r| on_heap(|| work_items::handle_update_work_item(ctx, r)),
+        VerifyCoordinatorResetRequest => |r| on_heap(|| coordinator_handoff::handle_verify_coordinator_reset_request(ctx, r)),
         WorkerConversation => |r| on_heap(|| worker_conversation::handle_worker_conversation(ctx, r)),
         WorkerPoolSummary => |r| on_heap(|| engine_meta::handle_worker_pool_summary(ctx, r)),
         WorkspacePoolSummary => |r| on_heap(|| engine_meta::handle_workspace_pool_summary(ctx, r)),
         WriteGatekeeperNotes => |r| on_heap(|| gatekeeper::handle_write_gatekeeper_notes(ctx, r)),
     }
-    legacy {
-        r @ FrontendRequest::AbandonConflictResolution { .. } => {
-            on_heap(|| conflict_resolution::handle_abandon_conflict_resolution(ctx, r))
-        }
-        r @ FrontendRequest::AddHost { .. } => on_heap(|| hosts::handle_add_host(ctx, r)),
-        r @ FrontendRequest::AddHostTag { .. } => on_heap(|| hosts::handle_add_host_tag(ctx, r)),
-        r @ FrontendRequest::CancelExecution { .. } => on_heap(|| executions::handle_cancel_execution(ctx, r)),
-        r @ FrontendRequest::CoordinatorChat { .. } => on_heap(|| coordinator_chat::handle_coordinator_chat(ctx, r)),
-        r @ FrontendRequest::CreateExecution { .. } => on_heap(|| executions::handle_create_execution(ctx, r)),
-        r @ FrontendRequest::CreateRun { .. } => on_heap(|| executions::handle_create_run(ctx, r)),
-        r @ FrontendRequest::EngineResponse { .. } => on_heap(|| sessions::handle_engine_response(ctx, r)),
-        r @ FrontendRequest::EvaluateDispatchAdmission { .. } => {
-            on_heap(|| executions::handle_evaluate_dispatch_admission(ctx, r))
-        }
-        r @ FrontendRequest::ExecutionTranscript { .. } => on_heap(|| executions::handle_execution_transcript(ctx, r)),
-        r @ FrontendRequest::FocusWorkerPane { .. } => on_heap(|| panes::handle_focus_worker_pane(ctx, r)),
-        r @ FrontendRequest::GenerateReviewGuide { .. } => {
-            on_heap(|| review_guide::handle_generate_review_guide(ctx, r))
-        }
-        r @ FrontendRequest::GetConflictHotspots { .. } => {
-            on_heap(|| conflict_resolution::handle_get_conflict_hotspots(ctx, r))
-        }
-        r @ FrontendRequest::GetConflictResolution { .. } => {
-            on_heap(|| conflict_resolution::handle_get_conflict_resolution(ctx, r))
-        }
-        r @ FrontendRequest::GetCoordinatorConversation(_) => {
-            on_heap(|| coordinator_conversation::handle_get_coordinator_conversation(ctx, r))
-        }
-        r @ FrontendRequest::GetCoordinatorHandoff { .. } => {
-            on_heap(|| coordinator_handoff::handle_get_coordinator_handoff(ctx, r))
-        }
-        r @ FrontendRequest::GetExecution { .. } => on_heap(|| executions::handle_get_execution(ctx, r)),
-        r @ FrontendRequest::GetExecutionLaunchPrompt { .. } => {
-            on_heap(|| executions::handle_get_execution_launch_prompt(ctx, r))
-        }
-        r @ FrontendRequest::GetHost { .. } => on_heap(|| hosts::handle_get_host(ctx, r)),
-        r @ FrontendRequest::GetPrBody { .. } => on_heap(|| pr_status::handle_get_pr_body(ctx, r)),
-        r @ FrontendRequest::GetPrChecks { .. } => on_heap(|| pr_status::handle_get_pr_checks(ctx, r)),
-        r @ FrontendRequest::GetPrStatus { .. } => on_heap(|| pr_status::handle_get_pr_status(ctx, r)),
-        r @ FrontendRequest::GetReviewGuideContent { .. } => {
-            on_heap(|| review_guide::handle_get_review_guide_content(ctx, r))
-        }
-        r @ FrontendRequest::GetReviewGuideSummary { .. } => {
-            on_heap(|| review_guide::handle_get_review_guide_summary(ctx, r))
-        }
-        r @ FrontendRequest::GetRun { .. } => on_heap(|| executions::handle_get_run(ctx, r)),
-        r @ FrontendRequest::GetTaskRuntime { .. } => on_heap(|| executions::handle_get_task_runtime(ctx, r)),
-        r @ FrontendRequest::HoldRun { .. } => on_heap(|| executions::handle_hold_run(ctx, r)),
-        r @ FrontendRequest::InterruptWorkerPane { .. } => on_heap(|| panes::handle_interrupt_worker_pane(ctx, r)),
-        r @ FrontendRequest::ListConflictResolutions { .. } => {
-            on_heap(|| conflict_resolution::handle_list_conflict_resolutions(ctx, r))
-        }
-        r @ FrontendRequest::ListCoordinatorGuidance { .. } => {
-            on_heap(|| coordinator_guidance::handle_list_coordinator_guidance(ctx, r))
-        }
-        r @ FrontendRequest::ListEngineAttempts { .. } => on_heap(|| executions::handle_list_engine_attempts(ctx, r)),
-        r @ FrontendRequest::ListExecutions { .. } => on_heap(|| executions::handle_list_executions(ctx, r)),
-        r @ FrontendRequest::ListHostedPaneStatuses => on_heap(|| panes::handle_list_hosted_pane_statuses(ctx, r)),
-        r @ FrontendRequest::ListHosts => on_heap(|| hosts::handle_list_hosts(ctx, r)),
-        r @ FrontendRequest::ListRuns { .. } => on_heap(|| executions::handle_list_runs(ctx, r)),
-        r @ FrontendRequest::ListTmuxWorkerStatuses => on_heap(|| panes::handle_list_tmux_worker_statuses(ctx, r)),
-        r @ FrontendRequest::ListWorkerLiveStates => on_heap(|| panes::handle_list_worker_live_states(ctx, r)),
-        r @ FrontendRequest::MarkConflictResolutionFailed { .. } => {
-            on_heap(|| conflict_resolution::handle_mark_conflict_resolution_failed(ctx, r))
-        }
-        r @ FrontendRequest::MergeWhenReady { .. } => on_heap(|| review::handle_merge_when_ready(ctx, r)),
-        r @ FrontendRequest::OpenDocument { .. } => on_heap(|| panes::handle_open_document(ctx, r)),
-        r @ FrontendRequest::OpenLiveWorkspaceTerminal { .. } => {
-            on_heap(|| review::handle_open_live_workspace_terminal(ctx, r))
-        }
-        r @ FrontendRequest::OpenReviewTerminal { .. } => on_heap(|| review::handle_open_review_terminal(ctx, r)),
-        r @ FrontendRequest::ProbeRun { .. } => on_heap(|| executions::handle_probe_run(ctx, r)),
-        r @ FrontendRequest::ProbeStatus { .. } => on_heap(|| executions::handle_probe_status(ctx, r)),
-        r @ FrontendRequest::QueryExecutions { .. } => on_heap(|| executions::handle_query_executions(ctx, r)),
-        r @ FrontendRequest::ReapRun { .. } => on_heap(|| executions::handle_reap_run(ctx, r)),
-        r @ FrontendRequest::RecheckPrChecks { .. } => on_heap(|| pr_status::handle_recheck_pr_checks(ctx, r)),
-        r @ FrontendRequest::RecheckWorkerLiveness { .. } => on_heap(|| panes::handle_recheck_worker_liveness(ctx, r)),
-        r @ FrontendRequest::RecordProducerSideConflict { .. } => {
-            on_heap(|| conflict_resolution::handle_record_producer_side_conflict(ctx, r))
-        }
-        r @ FrontendRequest::RecreateCoordinator { .. } => on_heap(|| sessions::handle_recreate_coordinator(ctx, r)),
-        r @ FrontendRequest::RegisterAppSession => on_heap(|| sessions::handle_register_app_session(ctx, r)),
-        r @ FrontendRequest::ReleaseHoldRun { .. } => on_heap(|| executions::handle_release_hold_run(ctx, r)),
-        r @ FrontendRequest::ReleaseReviewTerminal { .. } => on_heap(|| review::handle_release_review_terminal(ctx, r)),
-        r @ FrontendRequest::RemoveHost { .. } => on_heap(|| hosts::handle_remove_host(ctx, r)),
-        r @ FrontendRequest::RemoveHostTag { .. } => on_heap(|| hosts::handle_remove_host_tag(ctx, r)),
-        r @ FrontendRequest::ReportCoordinatorDraftState { .. } => {
-            on_heap(|| coordinator_auto_upgrade::handle_report_coordinator_draft_state(ctx, r))
-        }
-        r @ FrontendRequest::RequestExecution { .. } => on_heap(|| executions::handle_request_execution(ctx, r)),
-        r @ FrontendRequest::RequestWorkerPaneAttach { .. } => {
-            on_heap(|| panes::handle_request_worker_pane_attach(ctx, r))
-        }
-        r @ FrontendRequest::ResolveExecutionLabels { .. } => {
-            on_heap(|| executions::handle_resolve_execution_labels(ctx, r))
-        }
-        r @ FrontendRequest::RetirePane { .. } => on_heap(|| panes::handle_retire_pane(ctx, r)),
-        r @ FrontendRequest::RetryConflictResolution { .. } => {
-            on_heap(|| conflict_resolution::handle_retry_conflict_resolution(ctx, r))
-        }
-        r @ FrontendRequest::RetryReviewGuide { .. } => on_heap(|| review_guide::handle_retry_review_guide(ctx, r)),
-        r @ FrontendRequest::SendInputToWorker { .. } => on_heap(|| panes::handle_send_input_to_worker(ctx, r)),
-        r @ FrontendRequest::SetCoordinatorHandoff { .. } => {
-            on_heap(|| coordinator_handoff::handle_set_coordinator_handoff(ctx, r))
-        }
-        r @ FrontendRequest::SetHostEnabled { .. } => on_heap(|| hosts::handle_set_host_enabled(ctx, r)),
-        r @ FrontendRequest::Shutdown { .. } => on_heap(|| sessions::handle_shutdown(ctx, r)),
-        r @ FrontendRequest::SpawnCapabilityRestored => on_heap(|| sessions::handle_spawn_capability_restored(ctx, r)),
-        r @ FrontendRequest::StopRun { .. } => on_heap(|| executions::handle_stop_run(ctx, r)),
-        r @ FrontendRequest::Subscribe { .. } => on_heap(|| subscriptions::handle_subscribe(ctx, r)),
-        r @ FrontendRequest::TailRunTranscript { .. } => on_heap(|| executions::handle_tail_run_transcript(ctx, r)),
-        r @ FrontendRequest::Unsubscribe { .. } => on_heap(|| subscriptions::handle_unsubscribe(ctx, r)),
-        r @ FrontendRequest::VerifyCoordinatorResetRequest { .. } => {
-            on_heap(|| coordinator_handoff::handle_verify_coordinator_reset_request(ctx, r))
-        }
-        }
     };
     dispatch_fut.await;
 }
@@ -450,32 +406,28 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
 #[cfg(test)]
 mod ordering_tests {
     #[test]
-    fn dispatch_has_sorted_typed_and_legacy_arms_after_the_gatekeeper_guard() {
+    fn dispatch_has_sorted_typed_arms_after_the_gatekeeper_guard() {
         let source = include_str!("dispatch.rs");
         let table = source.split("dispatch_handlers! { request;\n").nth(1).unwrap();
         let table = table.split("\n    };").next().unwrap();
-        let (guard, arms) = table.split_once("typed {").unwrap();
+        let (guard, typed) = table.split_once("typed {").unwrap();
         assert_eq!(guard.matches("r if ").count(), 1);
-        assert!(!arms.contains(" if "), "document any new ordering exception");
+        assert!(!typed.contains(" if "), "document any new ordering exception");
         assert!(!table.contains("| FrontendRequest::"));
         assert!(!table.contains("| r @ "));
-        let (typed, legacy) = arms.split_once("legacy {").unwrap();
         let mut seen = std::collections::BTreeSet::new();
-        for (partition, prefix) in [(typed, ""), (legacy, "r @ FrontendRequest::")] {
-            let names: Vec<_> = partition
-                .lines()
-                .filter_map(|line| {
-                    let (pattern, _) = line.split_once("=>")?;
-                    let row = pattern.trim().strip_prefix(prefix).expect("unrecognized dispatch arm");
-                    let name = row.split([' ', '{', '(']).next().unwrap();
-                    assert!(seen.insert(name), "duplicate dispatch arm: {name}");
-                    Some(name)
-                })
-                .collect();
-            assert!(!names.is_empty());
-            for pair in names.windows(2) {
-                assert!(pair[0] < pair[1], "dispatch arms must be unique and sorted: {pair:?}");
-            }
+        let names: Vec<_> = typed
+            .lines()
+            .filter_map(|line| {
+                let (pattern, _) = line.split_once("=>")?;
+                let name = pattern.trim().split([' ', '{', '(']).next().unwrap();
+                assert!(seen.insert(name), "duplicate dispatch arm: {name}");
+                Some(name)
+            })
+            .collect();
+        assert!(!names.is_empty());
+        for pair in names.windows(2) {
+            assert!(pair[0] < pair[1], "dispatch arms must be unique and sorted: {pair:?}");
         }
     }
 }

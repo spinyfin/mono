@@ -643,7 +643,7 @@ fn current_head_review_badge_findings_revision_delivered_unmoved_with_skip_is_no
         .unwrap();
 
     let execution = skip_execution(&db, &revision);
-    db.record_skip_review_verdict(&execution, &root, Some("h1"), "skipped_noop")
+    db.record_settled_review_skip(&execution, &root, Some("h1"), "skipped_noop", None, None)
         .unwrap();
     for tree in [
         db.get_work_tree(&product).unwrap(),
@@ -687,7 +687,7 @@ fn skip_verdict_does_not_defeat_the_already_reviewed_at_head_guard() {
     assert!(reviewed(&db));
 
     let execution = skip_execution(&db, &root);
-    db.record_skip_review_verdict(&execution, &root, Some("h1"), "skipped_noop")
+    db.record_settled_review_skip(&execution, &root, Some("h1"), "skipped_noop", None, None)
         .unwrap();
     assert!(reviewed(&db));
     assert_eq!(

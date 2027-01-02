@@ -213,7 +213,6 @@ fn review_fix_hold_preserves_only_human_pre_merge_requests() {
                     .created_via(source)
                     .build(),
                 &FakePrStateChecker::always(PrOpenState::Open),
-                true,
             )
             .unwrap();
             assert_eq!(
@@ -254,7 +253,6 @@ fn delta_review_holds_keep_only_human_findings_revisions() {
                         .created_via(source)
                         .build(),
                     &FakePrStateChecker::always(PrOpenState::Open),
-                    true,
                 )
                 .unwrap();
                 assert_eq!(

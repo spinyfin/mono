@@ -26,15 +26,11 @@ fn assert_sorted(variants: &[&str]) {
 
 #[test]
 fn frontend_request_variants_are_alphabetically_sorted() {
-    let mut variants = sorted_variants(include_str!("requests.rs"));
-    variants.extend(sorted_variants(include_str!("requests_tail.rs")));
     assert_sorted(crate::rpc::REQUEST_NAMES);
-    variants.extend_from_slice(crate::rpc::REQUEST_NAMES);
-    variants.sort_by_key(|name| name.to_ascii_lowercase());
-    assert_eq!(variants.first(), Some(&"AbandonCiRemediation"));
-    assert_eq!(variants.last(), Some(&"WriteGatekeeperNotes"));
-    assert!(variants.contains(&"ClearPredecessor"));
-    assert!(variants.contains(&"ReadCiJobLog"));
+    assert_eq!(crate::rpc::REQUEST_NAMES.first(), Some(&"AbandonCiRemediation"));
+    assert_eq!(crate::rpc::REQUEST_NAMES.last(), Some(&"WriteGatekeeperNotes"));
+    assert!(crate::rpc::REQUEST_NAMES.contains(&"ClearPredecessor"));
+    assert!(crate::rpc::REQUEST_NAMES.contains(&"ReadCiJobLog"));
 }
 
 #[test]

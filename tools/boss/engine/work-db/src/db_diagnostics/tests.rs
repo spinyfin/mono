@@ -220,3 +220,69 @@ async fn blocking_work_inherits_the_request_context() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn fixture_driver_attributes_work_db_statements_to_the_registration() {
+    use boss_engine_callback_registry::{
+        CallbackKind, CallbackOutcome, CallbackRegistry, FixtureDriver, RegistrationSpec, Schedule, StatementCoverage,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = crate::test_support::open_with_cached_schema(directory.path().join("callback-attribution.db")).unwrap();
+    let registry = CallbackRegistry::new();
+
+    let with_sql = {
+        let db = db.clone();
+        registry.register_fn(
+            RegistrationSpec::new("with_sql", CallbackKind::Sweep, Schedule::Manual),
+            move |_request| {
+                let db = db.clone();
+                async move {
+                    let conn = db.connect().unwrap();
+                    let one: i64 = conn.query_row("SELECT 1", [], |row| row.get(0)).unwrap();
+                    assert_eq!(one, 1);
+                    CallbackOutcome::active()
+                }
+            },
+        )
+    };
+    let without_sql = registry.register_fn(
+        RegistrationSpec::new("without_sql", CallbackKind::Sweep, Schedule::Manual),
+        |_request| async { CallbackOutcome::completed() },
+    );
+    let with_blocking_sql = {
+        let db = db.clone();
+        registry.register_fn(
+            RegistrationSpec::new("with_blocking_sql", CallbackKind::Sweep, Schedule::Manual),
+            move |_request| {
+                let db = db.clone();
+                async move {
+                    crate::db_diagnostics::spawn_blocking(move || {
+                        let conn = db.connect().unwrap();
+                        let one: i64 = conn.query_row("SELECT 2", [], |row| row.get(0)).unwrap();
+                        assert_eq!(one, 2);
+                    })
+                    .await
+                    .unwrap();
+                    CallbackOutcome::active()
+                }
+            },
+        )
+    };
+    let coverage = std::sync::Arc::new(StatementCoverage::new());
+    let driver = FixtureDriver::new(registry.clone(), coverage.clone());
+
+    driver.invoke_all().await;
+
+    assert!(
+        coverage.statement_count(with_sql.id()) > 0,
+        "the real work-db trace must attribute statements to the callback",
+    );
+    assert!(
+        coverage.statement_count(with_blocking_sql.id()) > 0,
+        "callback context must cross the work-db blocking boundary",
+    );
+    assert_eq!(coverage.statement_count(without_sql.id()), 0);
+    let error = coverage.ensure_all_contributed(&registry).unwrap_err();
+    assert_eq!(error.no_statements, vec![without_sql.id().clone()]);
+}

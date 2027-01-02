@@ -6,11 +6,11 @@
 //! to wait (declare a wait, end the turn, read the result when next prompted)
 //! is removed, or cut down to the obligation it carried (see CI through, read
 //! the real exit code). If a worker goes idle on a running job, the engine's
-//! own nudge asks it to declare a wait. Claude's `run_in_background`
-//! directive is the exception: it describes that driver's own completion
-//! callback, so it is kept as written.
+//! own nudge asks it to declare a wait.
 
 use super::*;
+use crate::prompt_fragments::background_wait_declaration;
+use boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
 
 /// Every text that asks for CI to be followed says this. A wait that returns
 /// while checks are still running loses nothing: the observations live in the
@@ -23,19 +23,14 @@ const RULES_NO_BABYSIT: &str = "`gh pr view` loops either. Finish required post-
 
 const SHARED_CI_RULE: &str = "`gh pr view` loops either. When you are told to follow your PR's CI, use `\"$BOSS_BIN\" pr checks --wait` and do not poll GitHub yourself; if the command returns while checks are still running, run it again. A single `gh pr checks` lookup is fine only where that command cannot answer. Finish required post-push artifacts";
 
-/// Kept verbatim while the generic wait sentence inside it is removed.
-const CLAUDE_BG_SENTINEL: &str = "\u{0}claude-background-wait\u{0}";
-
 pub(super) fn render(text: &str) -> String {
     let wait = background_wait_declaration(WORKER_BOSS_INVOCATION);
-    let claude_bg_wait = format!("{wait} Then end your turn. You are resumed when the background command exits");
     let bazel_gate_wait = format!("{BAZEL_GATE_FOREGROUND} {wait} ");
     // Non-standard run-done gate exception: drop the `propose wait` clause
     // and keep the surrounding "do not wrap in timeout" obligation.
     let still_running_clause = format!(" — {STILL_RUNNING_INSTEAD},");
     // Replace whole fragments before shorter phrases nested within them.
     let pairs = [
-        (claude_bg_wait.as_str(), CLAUDE_BG_SENTINEL),
         (bazel_gate_wait.as_str(), ""),
         (still_running_clause.as_str(), ","),
         (STILL_RUNNING_INSTEAD, "wait for a still-running command"),
@@ -73,7 +68,7 @@ pub(super) fn render(text: &str) -> String {
     for old in [format!("{wait} "), format!(" {wait}"), wait.clone()] {
         rendered = rendered.replace(&old, "");
     }
-    rendered.replace(CLAUDE_BG_SENTINEL, &claude_bg_wait)
+    rendered
 }
 
 /// Drop the "If you are waiting on a long-running job" section, which only

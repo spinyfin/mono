@@ -27,7 +27,7 @@ CORE_RUNTIME_CONSUMERS = [
     "spoke-adapter",
 ]
 
-LIVE_WORKER_STATE_VISIBILITY = _pkg_visibility(LIVE_WORKER_STATE_CONSUMERS)
+LIVE_WORKER_STATE_VISIBILITY = _pkg_visibility(LIVE_WORKER_STATE_CONSUMERS) + ["//tools/boss/engine/app-fixtures:__pkg__"]
 DISPATCH_VISIBILITY = _pkg_visibility(DISPATCH_CONSUMERS)
 WORKER_SETTINGS_VISIBILITY = _pkg_visibility(WORKER_SETTINGS_CONSUMERS)
 CORE_RUNTIME_VISIBILITY = _pkg_visibility(CORE_RUNTIME_CONSUMERS)
@@ -39,6 +39,8 @@ _PROVIDER_PACKAGES = [
     "dispatch",
     "worker-settings",
     "core",
+    "rpc-session-queue",
+    "execution-contracts",
 ]
 
 FIXTURE_BOUNDARY_SRC_TARGETS = {
@@ -47,9 +49,11 @@ FIXTURE_BOUNDARY_SRC_TARGETS = {
     "completion": "//tools/boss/engine/completion:fixture_boundary_srcs",
     "core": "//tools/boss/engine/core:fixture_boundary_srcs",
     "dispatch": "//tools/boss/engine/dispatch:srcs",
+    "execution-contracts": "//tools/boss/engine/execution-contracts:fixture_boundary_srcs",
     "execution-runner": "//tools/boss/engine/execution-runner:fixture_boundary_srcs",
     "live-status-runtime": "//tools/boss/engine/live-status-runtime:fixture_boundary_srcs",
     "live-worker-state": "//tools/boss/engine/live-worker-state:srcs",
+    "rpc-session-queue": "//tools/boss/engine/rpc-session-queue:fixture_boundary_srcs",
     "spoke-adapter": "//tools/boss/engine/spoke-adapter:fixture_boundary_srcs",
     "worker-settings": "//tools/boss/engine/worker-settings:srcs",
 }

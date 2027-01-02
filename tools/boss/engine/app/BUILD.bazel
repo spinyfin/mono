@@ -5,7 +5,6 @@ load(
     "//tools/boss/engine/core:runtime.bzl",
     "APP_TEST_ALIASES",
     "APP_TEST_DEPS",
-    "APP_TEST_SWAPS",
     "app_fixture_aliases",
 )
 load("//tools/boss/engine/core:tests/attention_sources.bzl", "attention_sources")
@@ -95,6 +94,7 @@ APP_DEPS = [
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
     "//tools/boss/engine/capture",
+    "//tools/boss/engine/callback-registry",
     "//tools/boss/github",
     "//tools/boss/http_retry",
     "//tools/boss/credential-store",
@@ -106,10 +106,6 @@ APP_DEPS = [
     "//tools/boss/trunk_client",
     "//tools/boss/engine/core:runtime",
 ]
-
-_APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
-
-APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS
 
 rust_library(
     name = "app",
@@ -126,44 +122,27 @@ rust_library(
     ),
 )
 
-# Retain the fixture app variant until the shared-library consolidation.
-# Fixture recipes, fake credentials, and preludes live in app-fixtures / app-test-support.
-rust_library(
+# External suites use the same app rlib and production service identities.
+# Fixture recipes and guarded control adapters remain in testonly crates.
+alias(
     name = "app_test_support",
     testonly = True,
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = [
-            "src/app/tests.rs",
-            "src/app/tests/**",
-        ],
-    ),
-    aliases = app_fixture_aliases(APP_FIXTURE_LIB_DEPS),
-    crate_features = ["test-support"],
-    crate_name = "boss_engine_app",
-    crate_root = "src/lib.rs",
-    edition = "2024",
-    rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
+    actual = ":app",
     visibility = ["//tools/boss/engine/app-fixtures:__pkg__"],
-    zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
-    deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-    ),
 )
 
 _FRONTEND_SESSION_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/engine-test-support",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
-    "//tools/boss/engine/rpc-session-queue:test_support",
-    "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/rpc-session-queue",
+    "//tools/boss/engine/rpc-work-catalog",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
 ]
@@ -174,8 +153,8 @@ _COORDINATOR_CONVERSATION_DEPS = _FRONTEND_SESSION_DEPS + [
     "//tools/boss/engine/coordinator-chat:mock_host",
     "//tools/boss/engine/design-docs",
     "//tools/boss/engine/driver",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
-    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/merge-poller",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/utils",
     "//tools/boss/github",
@@ -230,7 +209,7 @@ rust_test(
 _PROPOSAL_COMMON_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
     "//tools/boss/engine/driver",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/utils",
@@ -239,10 +218,10 @@ _PROPOSAL_COMMON_DEPS = [
 ]
 
 _PROPOSAL_LIFECYCLE_DEPS = _PROPOSAL_COMMON_DEPS + [
-    "//tools/boss/engine/completion:completion_test_support",
-    "//tools/boss/engine/execution-runner:runner_test_support",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
-    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/execution-runner",
+    "//tools/boss/engine/merge-poller",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/proposal-validation",
     "//tools/boss/engine/review-guide",
     "//tools/boss/engine/storage-values",
@@ -250,9 +229,9 @@ _PROPOSAL_LIFECYCLE_DEPS = _PROPOSAL_COMMON_DEPS + [
 ]
 
 _PROPOSAL_QUESTIONS_DEPS = _PROPOSAL_COMMON_DEPS + [
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/pr-diff",
     "//tools/boss/engine/recovery",
     "//tools/boss/github",
@@ -318,20 +297,20 @@ rust_test(
 _BOARD_DISPATCH_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
-    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/completion-service-fixtures",
     "//tools/boss/engine/dispatch-events",
     "//tools/boss/engine/dispatch-reader",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/utils",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/merge-poller",
 ]
 
 rust_test(
@@ -364,17 +343,17 @@ _REVIEW_SERVICE_RPC_DEPS = [
     "//tools/boss/credential-store",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/attachments",
-    "//tools/boss/engine/completion:completion_test_support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/driver",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-runner:runner_test_support",
+    "//tools/boss/engine/execution-runner",
     "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/live-worker-state",
+    "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/metrics",
-    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/proposal-validation",
     "//tools/boss/engine/review-guide",
     "//tools/boss/engine/storage-values",
@@ -391,12 +370,12 @@ _REVIEW_SERVICE_RPC_DEPS = [
 _POLICY_RPC_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/completion:completion_test_support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/driver",
     "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/prose-vocabulary",
     "//tools/boss/engine/recovery",
@@ -462,6 +441,7 @@ rust_test(
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
     aliases = APP_TEST_ALIASES | {
+        "//tools/boss/engine/app-test-fakes:legacy_service_fakes": "boss_engine_app_test_fakes",
         "//tools/boss/engine/capture": "boss_engine_capture_production",
         "//tools/boss/engine/capture:test_support": "boss_engine_capture",
     },
@@ -500,7 +480,7 @@ rust_test(
     visibility = ["//tools/boss/engine/core:__pkg__"],
     zself_profile_events = RUSTC_SELF_PROFILE_EVENTS,
     deps = ["//tools/boss/engine/capture:test_support"] + APP_TEST_DEPS + [
-        "//tools/boss/engine/app-test-fakes",
+        "//tools/boss/engine/app-test-fakes:legacy_service_fakes",
         "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/engine-test-support",
@@ -527,12 +507,12 @@ rust_binary(
 _WORKER_PANE_LIFECYCLE_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/completion:completion_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/dispatch-events",
     "//tools/boss/engine/driver",
-    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
+    "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/transient-error",
     "//tools/boss/engine/utils",
@@ -540,7 +520,7 @@ _WORKER_PANE_LIFECYCLE_DEPS = [
     "//tools/boss/protocol",
     "//tools/boss/tmux",
     "//tools/boss/engine/dispatch-reader",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/worker-policy",
 ]
 
@@ -583,22 +563,22 @@ rust_test(
 _PROBE_PROGRESS_DEPS = [
     "//tools/boss/engine/app-fixtures",
     "//tools/boss/engine/app-test-support",
-    "//tools/boss/engine/core:runtime_test_support",
-    "//tools/boss/engine/completion:completion_test_support",
-    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
+    "//tools/boss/engine/completion-service-fixtures",
+    "//tools/boss/engine/dispatch",
     "//tools/boss/engine/dispatch-events",
     "//tools/boss/engine/driver",
-    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
+    "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/transient-error",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
     "//tools/boss/tmux",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
-    "//tools/boss/engine/execution-runner:runner_test_support",
+    "//tools/boss/engine/execution-contracts",
+    "//tools/boss/engine/execution-runner",
     "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/prose-vocabulary",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/recovery-fixtures",
@@ -685,8 +665,10 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = [
+        ":app",
         "//tools/boss/engine/app-fixtures",
         "//tools/boss/engine/app-test-support",
+        "//tools/boss/engine/core:runtime",
         "//tools/boss/engine/metrics",
         "//tools/boss/engine/rpc-session-queue",
         "//tools/boss/protocol",
@@ -697,15 +679,15 @@ rust_test(
 
 _PHONE_MERGE_DEPS = [
     "//tools/boss/protocol-client",
-    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/app-fixtures",
-    ":app_test_support",
+    ":app",
     "//tools/boss/engine/client-auth",
     "//tools/boss/engine/client-grpc",
-    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/service-fixture-adapters",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/recovery",
-    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/protocol",
     "//tools/boss/trunk_client",
@@ -734,13 +716,16 @@ attention_sources(
 
 rust_test(
     name = "flag_wiring_test",
-    size = "small",
+    size = "medium",
     srcs = [
         "tests/flag_wiring_scan/mod.rs",
         "tests/flag_wiring_test.rs",
     ],
     crate_root = "tests/flag_wiring_test.rs",
-    data = [":flag_wiring_sources"],
+    data = [
+        ":flag_wiring_sources",
+        "//tools/boss/engine/feature-flags:declaration_srcs",
+    ],
     edition = "2024",
     deps = [
         ":app",

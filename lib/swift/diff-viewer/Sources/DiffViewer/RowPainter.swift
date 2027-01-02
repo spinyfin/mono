@@ -20,8 +20,10 @@ struct RowPainter {
     /// Returns how wide the text and its badges are, and the move-label frame.
     func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
                   selected: (range: Range<Int>, continues: Bool)?, moved: Bool, moveLabel: String?,
-                  marks: [(range: Range<Int>, focused: Bool)] = [], in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
-        let colors = colors(for: line.kind, moved: moved)
+                  marks: [(range: Range<Int>, focused: Bool)] = [],
+                  decorations: GutterDecorations = GutterDecorations(),
+                  in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?, decorations: DrawnGutterDecorations) {
+        let colors = colors(for: line.kind, moved: moved, picked: decorations.picked)
         let band = band(of: column, in: row)
         fill(band, colors.background)
 
@@ -74,8 +76,9 @@ struct RowPainter {
         context.restoreGState()
 
         let gutterBaseline = baseline(ofFragment: 0, in: row)
-        drawGutter(line, colors, moved: moved, in: column, of: row, baseline: gutterBaseline)
-        return (laidOut.wraps ? 0 : cursor, labelFrame)
+        let drawn = drawGutter(line, colors, moved: moved, decorations: decorations,
+                               in: column, of: row, baseline: gutterBaseline)
+        return (laidOut.wraps ? 0 : cursor, labelFrame, drawn)
     }
 
     /// The space beside a line that has no partner on the other side.
@@ -154,14 +157,37 @@ struct RowPainter {
         }
     }
 
-    private func drawGutter(_ line: DiffLine, _ colors: LineColors, moved: Bool, in column: DiffColumn,
-                            of row: CGRect, baseline: CGFloat) {
+    private func drawGutter(_ line: DiffLine, _ colors: LineColors, moved: Bool,
+                            decorations: GutterDecorations, in column: DiffColumn,
+                            of row: CGRect, baseline: CGFloat) -> DrawnGutterDecorations {
         let x = visible.minX + column.minX
         fill(CGRect(x: x, y: row.minY, width: column.gutterWidth, height: row.height), colors.gutter)
         if moved {
             // A shape, not a tint, so moved lines stay distinct without colour.
             fill(CGRect(x: x + column.gutterWidth - 2, y: row.minY, width: 2, height: row.height), theme.text)
         }
+        var drawn = DrawnGutterDecorations()
+        let lane = metrics.lineHeight
+        if decorations.showsAddButton, layout.addLaneWidth > 0 {
+            let side = min(lane - 2, 18)
+            let frame = CGRect(x: x + (layout.addLaneWidth - side) / 2,
+                               y: row.minY + (lane - side) / 2, width: side, height: side)
+            drawAddButton(in: frame)
+            drawn.addButton = frame
+        }
+        if !decorations.marks.isEmpty, layout.markLaneWidth > 0 {
+            var markX = x + layout.addLaneWidth
+            for mark in decorations.marks {
+                let markWidth = min(GutterMarkStyle.width(of: mark, font: metrics.font),
+                                    max(0, x + layout.addLaneWidth + layout.markLaneWidth - markX))
+                guard markWidth > 0 else { break }
+                let frame = CGRect(x: markX, y: row.minY + 1, width: markWidth, height: lane - 2)
+                drawMark(mark, in: frame, baseline: baseline)
+                drawn.marks.append(GutterHit(frame: frame, value: mark))
+                markX += markWidth
+            }
+        }
+        let numberX = x + layout.addLaneWidth + layout.markLaneWidth
         let numbers = switch column.side {
         case .old: [line.oldLineNumber]
         case .new: [line.newLineNumber]
@@ -170,13 +196,71 @@ struct RowPainter {
         for (index, number) in numbers.enumerated() {
             guard let number else { continue }
             let text = LineText.layOut(String(number), font: metrics.font)
-            let right = x + CGFloat(index + 1) * layout.numberColumn - 7
+            let right = numberX + CGFloat(index + 1) * layout.numberColumn - 7
             draw(text, theme.secondaryText, x: right - width(of: text), baseline: baseline)
+        }
+        if let side = decorations.cursorSide {
+            let index = column.side == nil && side == .new ? 1 : 0
+            let frame = CGRect(x: numberX + CGFloat(index) * layout.numberColumn + 1,
+                               y: row.minY + 1, width: layout.numberColumn - 2, height: row.height - 2)
+            context.saveGState()
+            context.setStrokeColor(theme.text.cgColor)
+            context.setLineWidth(1)
+            context.stroke(frame.insetBy(dx: 0.5, dy: 0.5))
+            context.restoreGState()
         }
         if let sign = colors.sign {
             draw(LineText.layOut(sign, font: metrics.font), theme.text,
-                 x: x + CGFloat(numbers.count) * layout.numberColumn + metrics.advance / 2, baseline: baseline)
+                 x: numberX + CGFloat(numbers.count) * layout.numberColumn + metrics.advance / 2,
+                 baseline: baseline)
         }
+        return drawn
+    }
+
+    private func drawAddButton(in frame: CGRect) {
+        let path = CGPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 4, cornerHeight: 4,
+                          transform: nil)
+        context.setFillColor(theme.background.cgColor)
+        context.addPath(path)
+        context.fillPath()
+        context.setStrokeColor(theme.border.cgColor)
+        context.addPath(path)
+        context.strokePath()
+        let mid = CGPoint(x: frame.midX, y: frame.midY)
+        let arm = max(2, frame.width / 5)
+        context.setStrokeColor(theme.text.cgColor)
+        context.setLineWidth(1.5)
+        context.move(to: CGPoint(x: mid.x - arm, y: mid.y))
+        context.addLine(to: CGPoint(x: mid.x + arm, y: mid.y))
+        context.move(to: CGPoint(x: mid.x, y: mid.y - arm))
+        context.addLine(to: CGPoint(x: mid.x, y: mid.y + arm))
+        context.strokePath()
+        context.setLineWidth(1)
+    }
+
+    /// A small speech bubble: this file has content between its lines.
+    private func drawInlineBubble(in frame: CGRect) {
+        let body = frame.insetBy(dx: 1, dy: 1)
+        let path = CGMutablePath()
+        path.addRoundedRect(in: CGRect(x: body.minX, y: body.minY,
+                                       width: body.width, height: body.height - 3),
+                            cornerWidth: 3, cornerHeight: 3)
+        path.move(to: CGPoint(x: body.minX + 3, y: body.maxY - 3))
+        path.addLine(to: CGPoint(x: body.minX + 3, y: body.maxY))
+        path.addLine(to: CGPoint(x: body.minX + 7, y: body.maxY - 3))
+        context.setStrokeColor(theme.secondaryText.cgColor)
+        context.setLineWidth(1)
+        context.addPath(path)
+        context.strokePath()
+    }
+
+    private func drawMark(_ mark: DiffLineMark, in frame: CGRect, baseline: CGFloat) {
+        let path = CGPath(roundedRect: frame, cornerWidth: 3, cornerHeight: 3, transform: nil)
+        context.setFillColor(theme.hunkBackground.cgColor)
+        context.addPath(path)
+        context.fillPath()
+        let text = LineText.layOut(GutterMarkStyle.text(for: mark), font: metrics.font)
+        draw(text, theme.text, x: frame.minX + 3, baseline: baseline)
     }
 
     private struct LineColors {
@@ -186,7 +270,16 @@ struct RowPainter {
         let sign: String?
     }
 
-    private func colors(for kind: DiffLineKind, moved: Bool = false) -> LineColors {
+    private func colors(for kind: DiffLineKind, moved: Bool = false, picked: Bool = false) -> LineColors {
+        if picked {
+            let sign: String? = switch kind {
+            case .context: nil
+            case .addition: "+"
+            case .deletion: "−"
+            }
+            return LineColors(background: theme.pickedBackground, gutter: theme.pickedGutter,
+                              word: nil, sign: sign)
+        }
         if moved {
             let sign = kind == .addition ? "+" : "−"
             return LineColors(background: theme.moveBackground, gutter: theme.moveGutter,
@@ -208,7 +301,7 @@ struct RowPainter {
 
     struct FileHeaderHits {
         var source: (source: DiffFileID, frame: CGRect)?
-        var resetContext: CGRect?
+        var contextToggle: CGRect?
     }
 
     /// `row` includes the space above the header, if the file has one.
@@ -244,6 +337,12 @@ struct RowPainter {
         let baseline = baseline(in: band)
         var right = visible.maxX - 12
         let counts = layout.counts[index]
+        if layout.hasInlineContent(file: index) {
+            let side: CGFloat = 14
+            right -= side
+            drawInlineBubble(in: CGRect(x: right, y: band.midY - side / 2, width: side, height: side))
+            right -= metrics.advance
+        }
         if counts.moved > 0 {
             let line = LineText.layOut(", \(counts.moved) moved", font: metrics.boldFont)
             right -= width(of: line)
@@ -266,12 +365,12 @@ struct RowPainter {
         }
         var notes: [String] = []
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
-        var resetContext: CGRect?
+        var contextToggle: CGRect?
         if let note = layout.headerNote(ofFile: index) {
-            if note == .hideExtraContext {
+            if note.isContextToggle {
                 let badgeWidth = width(of: LineText.layOut(note.text, font: metrics.font)) + 8
                 right -= badgeWidth
-                resetContext = drawBadge(note.text, x: right, in: band).frame
+                contextToggle = drawBadge(note.text, x: right, in: band).frame
                 right -= metrics.advance
             } else {
                 notes.append(note.text)
@@ -289,7 +388,7 @@ struct RowPainter {
                                                   LineText.layOut("…", font: metrics.boldFont)) {
             draw(fitted, theme.text, x: x, baseline: baseline)
         }
-        return FileHeaderHits(source: sourceHit, resetContext: resetContext)
+        return FileHeaderHits(source: sourceHit, contextToggle: contextToggle)
     }
 
     private static func badge(for status: DiffFileStatus) -> String {

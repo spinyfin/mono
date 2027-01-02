@@ -468,6 +468,28 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Stored routing decisions for the Token Usage Routing tab. Never queued
+    /// while disconnected; the tab re-requests on reconnect.
+    @discardableResult
+    func sendListRouteDecisions(_ filter: RouteDecisionFilter) -> String? {
+        var payload: [String: Any] = ["type": "list_route_decisions"]
+        for (key, value) in filter.wireValue {
+            payload[key] = value
+        }
+        return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Stored routing decisions for one execution. Never queued while
+    /// disconnected; the work-item section re-requests on reconnect.
+    @discardableResult
+    func sendGetExecutionRouteDecisions(executionId: String) -> String? {
+        sendLine(
+            ["type": "get_execution_route_decisions", "execution_id": executionId],
+            queueIfDisconnected: false,
+            reportIfDisconnected: false
+        )
+    }
+
     /// One work item's lifetime cost with its revisions rolled up. Never queued
     /// while disconnected; the section re-requests on reconnect.
     @discardableResult
@@ -577,20 +599,20 @@ extension EngineClient {
     /// (which surfaces duplicate fetches).
     /// Returns the envelope id of the request.
     @discardableResult
-    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true, repositoryHistory: Bool = false) -> String {
+    func sendGetWorkTree(productId: String, flow: PopulationFlow, delta: Bool = true) -> String {
         // Propagate the app-side `fetch_seq` on the wire so the engine can
         // stamp it on its `engine-population-timing-*.jsonl` segments and the
         // two sides join on `(product_id, fetch_seq)`.
         let requestId = UUID().uuidString
         let fetchSeq = populationTiming.fetchIssued(productId: productId, flow: flow, requestId: requestId)
-        if !repositoryHistory { onWorkTreeRequested?(productId, requestId) }
+        onWorkTreeRequested?(productId, requestId)
         sendLine([
             "type": "get_work_tree",
             "delta": delta,
             "product_id": productId,
             "fetch_seq": fetchSeq,
-            "done_sections": doneRequests.selection(productID: productId, requestID: requestId, repositoryHistory: repositoryHistory).wire,
-        ], queueIfDisconnected: !repositoryHistory, envelopeRequestId: requestId)
+            "done_sections": doneRequests.selection(productID: productId, requestID: requestId).wire,
+        ], queueIfDisconnected: true, envelopeRequestId: requestId)
         return requestId
     }
 
@@ -893,6 +915,24 @@ extension EngineClient {
             payload["repo_remote_url"] = repoRemoteURL
         }
         sendLine(payload)
+    }
+
+    /// Tick or untick the checklist item on `line` of `seenDescription`, the
+    /// description as it was on screen. The engine edits that one character,
+    /// or refuses if the item can no longer be told apart.
+    @discardableResult
+    func sendSetDescriptionChecklistItem(
+        id: String, line: Int, checked: Bool, seenDescription: String
+    ) -> String? {
+        sendLine(
+            [
+                "type": "set_description_checklist_item",
+                "id": id,
+                "line": line,
+                "checked": checked,
+                "seen_description": seenDescription,
+            ],
+            returnRetainedRequestId: true)
     }
 
     /// Returns the envelope request id so a caller can correlate a
@@ -1516,10 +1556,11 @@ extension EngineClient {
     }
 
     /// Approve a proposed answer-agent edit as a same-PR revision.
-    func sendCommentsApproveEdit(entryID: String, instruction: String?) {
+    @discardableResult
+    func sendCommentsApproveEdit(entryID: String, instruction: String?) -> String? {
         var request: [String: Any] = ["type": "comments_approve_edit", "entry_id": entryID]
         if let instruction { request["instruction"] = instruction }
-        sendLine(request)
+        return sendLine(request, returnRetainedRequestId: true)
     }
 
     /// Dismiss a proposed answer-agent edit without creating a revision.

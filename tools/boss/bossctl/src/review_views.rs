@@ -1,6 +1,5 @@
 //! What the `bossctl review` reads render, and how it is read from the
-//! engine's API. The `state.db` reads used while `client_operator_api` is off
-//! fill the same views, in [`super::review`].
+//! engine's API.
 
 use anyhow::{Context, Result};
 use boss_engine::pr_review::{ReviewerReport, SupervisorVerdict};
@@ -157,9 +156,8 @@ fn client(api: &ApiClient) -> MergeReviewServiceClient<Channel> {
     MergeReviewServiceClient::new(api.channel()).max_decoding_message_size(MAX_REPLY_BYTES)
 }
 
-/// `Ok(None)` when the engine has the operator API switched off; likewise for
-/// the other fetches here.
-pub(crate) async fn fetch_summary(api: &ApiClient, work_item: &str) -> Result<Option<ReviewSummary>> {
+/// Fetch a work item's review summary from the engine API.
+pub(crate) async fn fetch_summary(api: &ApiClient, work_item: &str) -> Result<ReviewSummary> {
     let client = client(api);
     let response = api
         .read(GET_REVIEW_SUMMARY_PATH, || {
@@ -170,16 +168,14 @@ pub(crate) async fn fetch_summary(api: &ApiClient, work_item: &str) -> Result<Op
             async move { client.get_review_summary(request(body)).await }
         })
         .await?;
-    response
-        .map(|response| summary_from_proto(response.into_inner()))
-        .transpose()
+    summary_from_proto(response.into_inner())
 }
 
 async fn list_batches(
     api: &ApiClient,
     selector: Selector,
     include_reports: bool,
-) -> Result<Option<proto::ListReviewBatchesResponse>> {
+) -> Result<proto::ListReviewBatchesResponse> {
     let client = client(api);
     let response = api
         .read(LIST_REVIEW_BATCHES_PATH, || {
@@ -191,40 +187,32 @@ async fn list_batches(
             async move { client.list_review_batches(request(body)).await }
         })
         .await?;
-    Ok(response.map(tonic::Response::into_inner))
+    Ok(response.into_inner())
 }
 
-pub(crate) async fn fetch_batches(
-    api: &ApiClient,
-    work_item: &str,
-    include_reports: bool,
-) -> Result<Option<BatchListing>> {
+pub(crate) async fn fetch_batches(api: &ApiClient, work_item: &str, include_reports: bool) -> Result<BatchListing> {
     let selector = Selector::WorkItem(work_item.to_owned());
-    let Some(response) = list_batches(api, selector, include_reports).await? else {
-        return Ok(None);
-    };
-    Ok(Some(BatchListing {
+    let response = list_batches(api, selector, include_reports).await?;
+    Ok(BatchListing {
         work_item_id: response.work_item_id.context("the engine did not name the work item")?,
         cycle_root_id: response
             .cycle_root_id
             .context("the engine did not name the review cycle root")?,
         batches: rendered_batches(response.batches, include_reports)?,
-    }))
+    })
 }
 
 pub(crate) async fn fetch_live_batches(
     api: &ApiClient,
     limit: u32,
     include_reports: bool,
-) -> Result<Option<Vec<RenderedBatch>>> {
+) -> Result<Vec<RenderedBatch>> {
     let selector = Selector::Live(proto::LiveReviewBatches { limit });
-    list_batches(api, selector, include_reports)
-        .await?
-        .map(|response| rendered_batches(response.batches, include_reports))
-        .transpose()
+    let response = list_batches(api, selector, include_reports).await?;
+    rendered_batches(response.batches, include_reports)
 }
 
-pub(crate) async fn fetch_report(api: &ApiClient, id: &str) -> Result<Option<ReviewerReportView>> {
+pub(crate) async fn fetch_report(api: &ApiClient, id: &str) -> Result<ReviewerReportView> {
     let client = client(api);
     let response = api
         .read(GET_REVIEWER_REPORT_PATH, || {
@@ -234,23 +222,21 @@ pub(crate) async fn fetch_report(api: &ApiClient, id: &str) -> Result<Option<Rev
             };
             async move { client.get_reviewer_report(request(body)).await }
         })
-        .await?;
-    let Some(response) = response.map(tonic::Response::into_inner) else {
-        return Ok(None);
-    };
+        .await?
+        .into_inner();
     let document = response.report.context("the engine sent no report")?;
     let proposal_id = document.proposal_id.clone();
-    Ok(Some(ReviewerReportView {
+    Ok(ReviewerReportView {
         report: report_from_document(document).map_err(|err| anyhow::anyhow!("{err}"))?,
         member: response.member.map(review_batch_member_from_proto).transpose()?,
         proposal_id,
-    }))
+    })
 }
 
 pub(crate) async fn fetch_scope_stats(
     api: &ApiClient,
     body: proto::GetReviewScopeStatsRequest,
-) -> Result<Option<ReviewScopeStatsReport>> {
+) -> Result<ReviewScopeStatsReport> {
     let client = client(api);
     let response = api
         .read(GET_REVIEW_SCOPE_STATS_PATH, || {
@@ -259,9 +245,7 @@ pub(crate) async fn fetch_scope_stats(
             async move { client.get_review_scope_stats(request(body)).await }
         })
         .await?;
-    response
-        .map(|response| review_scope_stats_from_proto(response.into_inner()).map_err(Into::into))
-        .transpose()
+    review_scope_stats_from_proto(response.into_inner()).map_err(Into::into)
 }
 
 fn summary_from_proto(response: proto::GetReviewSummaryResponse) -> Result<ReviewSummary> {

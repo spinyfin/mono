@@ -594,8 +594,6 @@ pub(super) struct ItemAnswerContext<'a> {
     #[builder(default = true)]
     pub classified_routing: bool,
     #[builder(default = true)]
-    pub owner_approved_ci_rerun: bool,
-    #[builder(default = true)]
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -1058,7 +1056,7 @@ pub(super) fn apply_item_answer_in_tx(
             cascade_dependents_after_prereq_status_change(pending, tx, &task.id, "done", ctx.now)?;
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. })
-            if ctx.owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
+            if question.ci_rerun_on_yes.is_some() && ctx.is_canonical =>
         {
             anyhow::ensure!(
                 ctx.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,

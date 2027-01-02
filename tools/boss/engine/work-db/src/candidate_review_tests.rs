@@ -13,7 +13,6 @@ const RAISE_EXPLANATION: &str = "Context:\nKeep this later work in the candidate
 
 fn flags() -> ProposalApplyFlags {
     ProposalApplyFlags {
-        candidate_tasks: true,
         background_coordinator: true,
         ..ProposalApplyFlags::default()
     }
@@ -21,9 +20,9 @@ fn flags() -> ProposalApplyFlags {
 
 fn payload(name: &str, description: &str, rationale: &str) -> String {
     serde_json::json!({
-        "proposed_name": name,
-        "proposed_description": description,
-        "rationale": rationale,
+        "category": "later",
+        "summary": format!("{name}: {description}"),
+        "reason": rationale,
     })
     .to_string()
 }
@@ -36,11 +35,21 @@ fn submit(
     body: &str,
     apply: ProposalApplyFlags,
 ) -> SubmitWorkerProposalOutcome {
+    // Generic tray decisions concern work left over after its origin finished.
+    // Unfinished-origin disposition rules have dedicated coverage below.
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "merge",
+        "engine",
+        "UPDATE tasks SET status = 'done' WHERE id = ?1",
+        [origin],
+    )
+    .unwrap();
     db.submit_worker_proposal_with_apply_flags(
         SubmitWorkerProposalInput {
             execution_id: execution,
             work_item_id: origin,
-            kind: ProposalKind::FollowupTask,
+            kind: ProposalKind::DeferredScope,
             payload_json: body,
             idempotency_key: key,
         },
@@ -81,6 +90,29 @@ fn fixture() -> (tempfile::TempDir, WorkDb, String, String, String) {
     let outcome = submit(&db, &origin, &execution, "followup-1", &parser_body(), flags());
     let candidate_id = outcome.proposal.applied_ref.clone().expect("stored candidate");
     (dir, db, origin, candidate_id, product)
+}
+
+// Existing ordinary candidates remain owner-decidable even though their intake
+// and automatic retry sweep are retired. Keep active-origin coverage for them.
+fn historical_fixture() -> (tempfile::TempDir, WorkDb, String, String, String) {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    let execution = create_execution_started_now(&db, &origin);
+    let intake = crate::CandidateIntake::builder()
+        .source_key("historical-followup")
+        .work_item_id(&origin)
+        .name("Repair widget parser")
+        .description("Widget parser drops the final record")
+        .rationale("Reproduced a dropped record")
+        .build();
+    let crate::CandidateIntakeOutcome::Created(id) = db
+        .intake_candidate_with_review(&intake, true, Some(&execution))
+        .unwrap()
+    else {
+        panic!("expected a historical candidate");
+    };
+    (dir, db, origin, id, product)
 }
 
 fn claim(db: &WorkDb, origin: &str) -> GatekeeperBinding {
@@ -155,7 +187,7 @@ fn candidate_owner_decision_withdraws_raise_and_stale_reviewer_cannot_overwrite_
             assert_eq!(restored.candidate.state, "unreviewed");
             assert!(restored.candidate.owner_final);
             db.set_bg_coordinator_available(true).unwrap();
-            db.enqueue_candidate_reviews().unwrap();
+            db.enqueue_deferral_origin_candidate_reviews().unwrap();
             assert!(
                 db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none(),
                 "owner-final restored candidate must not be re-enqueued for review"
@@ -527,7 +559,7 @@ fn unavailable_and_timeout_leave_candidate_unreviewed_with_bounded_retry() {
     assert_eq!(attempts(&db, &candidate_id), 0);
 
     db.set_bg_coordinator_available(true).unwrap();
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let first = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
@@ -535,10 +567,10 @@ fn unavailable_and_timeout_leave_candidate_unreviewed_with_bounded_retry() {
         db.get_gatekeeper_event(&first.id).unwrap().unwrap().state,
         GatekeeperEventState::Passthrough
     );
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
     age_out(&db, &origin);
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let retry = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
     assert_ne!(retry.id, first.id);
     assert_eq!(attempts(&db, &candidate_id), 2);
@@ -546,12 +578,12 @@ fn unavailable_and_timeout_leave_candidate_unreviewed_with_bounded_retry() {
     for _ in 0..6 {
         db.promote_all_active_gatekeeper_events_unavailable().unwrap();
         age_out(&db, &origin);
-        db.enqueue_candidate_reviews().unwrap();
+        db.enqueue_deferral_origin_candidate_reviews().unwrap();
     }
     assert_eq!(attempts(&db, &candidate_id), 8);
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     age_out(&db, &origin);
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
     assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
 }
@@ -572,7 +604,7 @@ fn busy_origin_slot_does_not_burn_attempts() {
 
 #[test]
 fn origin_done_does_not_supersede_candidate_review() {
-    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let (_dir, db, origin, candidate_id, _product) = historical_fixture();
     let event = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
     crate::task_status_audit::execute(
         &db.connect().unwrap(),
@@ -752,10 +784,10 @@ fn reviewer_timeout_leaves_candidate_unreviewed_with_bounded_retry() {
         Some(boss_protocol::GatekeeperDisposition::PassthroughTimeout)
     );
     assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
     age_out(&db, &origin);
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let retry = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
     assert_ne!(retry.id, first.id);
     assert_eq!(attempts(&db, &candidate_id), 2);
@@ -767,7 +799,7 @@ fn merged_intake_honors_retry_cap_and_backoff() {
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     age_out(&db, &origin);
     for _ in 0..7 {
-        db.enqueue_candidate_reviews().unwrap();
+        db.enqueue_deferral_origin_candidate_reviews().unwrap();
         db.promote_all_active_gatekeeper_events_unavailable().unwrap();
         age_out(&db, &origin);
     }
@@ -838,11 +870,11 @@ fn exhausted_attempts_file_stalled_attention() {
     for _ in 0..7 {
         db.promote_all_active_gatekeeper_events_unavailable().unwrap();
         age_out(&db, &origin);
-        db.enqueue_candidate_reviews().unwrap();
+        db.enqueue_deferral_origin_candidate_reviews().unwrap();
     }
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     age_out(&db, &origin);
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert_eq!(attempts(&db, &candidate_id), 8);
     let stalled = db
         .list_open_attention_items_of_kind(
@@ -855,19 +887,21 @@ fn exhausted_attempts_file_stalled_attention() {
 }
 
 #[test]
-fn flag_off_preserves_attention_member_intake() {
+fn ordinary_followups_use_attention_member_intake() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let origin = create_active_chore(&db, &product, "Investigate records");
     let execution = create_execution_started_now(&db, &origin);
-    let outcome = submit(
-        &db,
-        &origin,
-        &execution,
-        "followup-flag-off",
-        &parser_body(),
+    let outcome = db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: &execution,
+            work_item_id: &origin,
+            kind: ProposalKind::FollowupTask,
+            payload_json: r#"{"proposed_name":"Repair widget parser","proposed_description":"Drops final record","rationale":"Reproduced data loss"}"#,
+            idempotency_key: "ordinary-followup",
+        },
         ProposalApplyFlags::default(),
-    );
+    ).unwrap().unwrap();
     assert!(outcome.staged_followup.is_some());
     assert!(db.list_candidates(&product).unwrap().is_empty());
     assert!(
@@ -880,7 +914,7 @@ fn flag_off_preserves_attention_member_intake() {
 
 #[test]
 fn raise_survives_origin_start_and_stays_answerable() {
-    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let (_dir, db, origin, candidate_id, _product) = historical_fixture();
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();
@@ -901,7 +935,7 @@ fn raise_survives_origin_start_and_stays_answerable() {
 
 #[test]
 fn origin_with_only_a_candidate_raise_stays_eligible_for_progression() {
-    let (_dir, db, origin, _candidate_id, _product) = fixture();
+    let (_dir, db, origin, _candidate_id, _product) = historical_fixture();
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();
@@ -911,7 +945,7 @@ fn origin_with_only_a_candidate_raise_stays_eligible_for_progression() {
 
 #[test]
 fn dismissed_raise_is_not_re_reviewed() {
-    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let (_dir, db, origin, candidate_id, _product) = historical_fixture();
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();
@@ -930,7 +964,7 @@ fn dismissed_raise_is_not_re_reviewed() {
     assert_eq!(verdict.as_deref(), Some("RAISE"));
     assert_eq!(owner.as_deref(), Some("DISMISSED"));
     age_out(&db, &origin);
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
     assert!(
         db.list_operator_questions(&origin)
@@ -1036,7 +1070,7 @@ fn review_sweep_skips_originless_unreviewed_candidates_without_starving_newer_on
         .unwrap();
 
     db.set_bg_coordinator_available(true).unwrap();
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
 
     let event = db
         .get_active_gatekeeper_event_for_item(&live_origin)
@@ -1067,7 +1101,7 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
         other => panic!("expected created candidate, got {other:?}"),
     };
     db.set_bg_coordinator_available(true).unwrap();
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let binding = claim(&db, &origin);
     // The coordinator may not drop left-out work on its own judgment, so it
     // rejects this one as already done.
@@ -1087,7 +1121,7 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
     assert_eq!(restored.candidate.state, "unreviewed");
     assert!(restored.candidate.owner_final);
 
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
     db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
@@ -1124,7 +1158,7 @@ fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respe
         other => panic!("expected created candidate, got {other:?}"),
     };
     db.set_bg_coordinator_available(true).unwrap();
-    db.enqueue_candidate_reviews().unwrap();
+    db.enqueue_deferral_origin_candidate_reviews().unwrap();
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();
@@ -1228,12 +1262,13 @@ fn raise_yes_on_duplicate_closed_candidate_closes_card_and_reports_existing_task
     let question_id = db.list_operator_questions(&origin).unwrap().remove(0).question.id;
 
     // Creating a matching task closes the candidate as duplicate_task without withdrawing the Raise.
+    let saved = candidate(&db, &candidate_id);
     let existing = db
         .create_chore(
             crate::CreateChoreInput::builder()
                 .product_id(&product)
-                .name("Repair widget parser")
-                .description("Widget parser drops the final record")
+                .name(saved.name)
+                .description(saved.description)
                 .autostart(false)
                 .build(),
         )
@@ -1392,7 +1427,7 @@ fn left_out_work_on_an_open_item_is_kept_only_with_a_follow_up_that_fits() {
 }
 
 #[test]
-fn owner_approved_oversized_work_files_only_after_the_review_splits_it() {
+fn legacy_owner_approval_files_the_reviewed_split_after_commit() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let origin = create_active_chore(&db, &product, "Move the readers");
@@ -1428,9 +1463,13 @@ fn owner_approved_oversized_work_files_only_after_the_review_splits_it() {
         .unwrap();
     let binding = claim(&db, &origin);
     let conn = db.connect().unwrap();
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    crate::left_out_filing::file_candidate_in_tx(&mut PendingEvents::new(), &conn, &id, "human").unwrap();
-    conn.execute_batch("COMMIT").unwrap();
+    // Older versions saved approval without creating work. Recover that
+    // persisted decision when its pending review commits a split.
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'human')",
+        [crate::left_out_filing::approval_key(&id)],
+    )
+    .unwrap();
     drop(conn);
     assert_eq!(task_count(&db, &product), 1);
     db.resolve_gatekeeper_event(
@@ -1490,7 +1529,7 @@ fn major_deferral_card_and_filing_use_the_reviewed_split() {
         .unwrap();
     let before = db.list_operator_questions(&origin).unwrap().remove(0).question;
     assert!(
-        before.explanation.contains("pending review splits"),
+        before.explanation.contains("project design seeds") && before.explanation.contains("now"),
         "{}",
         before.explanation
     );

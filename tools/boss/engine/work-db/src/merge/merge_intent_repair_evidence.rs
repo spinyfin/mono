@@ -26,8 +26,6 @@
 use crate::*;
 use boss_protocol::MergeIntent;
 
-const KEY: &str = "merge_intent_durable_repair_evidence";
-
 const ATTEMPT_TABLES: [&str; 2] = ["conflict_resolutions", "ci_remediations"];
 
 /// Repair attempts that belong to this merge request: started for its PR
@@ -61,29 +59,16 @@ const STARTED: &str = "a.status NOT IN ('deferred', 'predicted')";
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the runtime flag at boot and whenever its override changes.
-    pub fn set_merge_intent_durable_repair_evidence(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![KEY, if enabled { "true" } else { "false" }],
-        )?;
-        Ok(())
-    }
-
     /// Which record is missing when repairs ran for this request and none of
     /// them accounts for `head`. `None` when a repair does account for it,
-    /// when no repair was started (there is no chain to have a gap in), or
-    /// when the kill switch is off.
+    /// or when no repair was started (there is no chain to have a gap in).
     pub fn merge_intent_repair_evidence_gap(
         &self,
         intent: &MergeIntent,
         head: &str,
     ) -> Result<Option<MergeIntentRepairEvidenceGap>> {
         let conn = self.connect()?;
-        if !durable_repair_evidence_enabled(&conn)?
-            || crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)?
-        {
+        if crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)? {
             return Ok(None);
         }
         gap(&conn, intent, head)
@@ -188,20 +173,9 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-pub(crate) fn durable_repair_evidence_enabled(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
-        [KEY],
-        |row| row.get(0),
-    )?)
-}
-
 /// Whether a run of a repair revision for this request shows pushing `head`
-/// itself. Always `false` with the kill switch off.
+/// itself.
 pub(crate) fn run_pushed_head(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
-    if !durable_repair_evidence_enabled(conn)? {
-        return Ok(false);
-    }
     for run in runs_naming(conn, intent, head)? {
         if run.missing().is_none()
             && connected(

@@ -10,10 +10,9 @@ pub(crate) struct TestServices {
 }
 
 pub(crate) fn test_services() -> (Arc<TestServices>, tempfile::TempDir) {
-    test_services_with_flag_registries(
-        boss_feature_flags::REGISTRY.clone(),
-        boss_feature_flags::EXPERIMENT_REGISTRY.clone(),
-    )
+    let mut flags = boss_feature_flags::REGISTRY.clone();
+    flags.extend(crate::flags::FLAGS.iter().map(|entry| entry.spec.clone()));
+    test_services_with_flag_registries(flags, boss_feature_flags::EXPERIMENT_REGISTRY.clone())
 }
 
 pub(crate) fn test_services_with_flag_registries(

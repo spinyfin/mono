@@ -4,14 +4,14 @@ use crate::*;
 /// The full-worker fallback rung (design's rung 3). Rung 1 (engine-direct
 /// mechanical rebase) and rung 0 (deterministic resolvers,
 /// `crate::conflict_ladder::attempt_rung0`, live by default as of
-/// `RUNG0_APPLY_LIVE`) are both live on the `conflict_watch` path when the
-/// `conflict_ladder_mechanical_rebase` feature flag is enabled (its default); rung 2 (the
-/// small pre-staged agent) is also live, bounded to a single residual file
-/// (the single-residual-file bound for rung 2 is specified in
+/// `RUNG0_APPLY_LIVE`) are both live on the `conflict_watch` path when a cube
+/// client is available; rung 2 (the small pre-staged agent) is also live,
+/// bounded to a single residual file (the single-residual-file bound for
+/// rung 2 is specified in
 /// `merge-conflict-reduction-and-fast-resolution-for-parallel-tasks.md`).
-/// Every conflict not resolved by a mechanical rung — or evaluated while the
-/// ladder itself is disabled — still falls through to a full worker doing
-/// the whole job by hand.
+/// Every conflict not resolved by a mechanical rung — or evaluated without a
+/// cube client — still falls through to a full worker doing the whole job
+/// by hand.
 pub(crate) const RUNG_FULL_WORKER: i64 = 3;
 /// The deterministic-resolver rung: lockfile regeneration and keep-both
 /// resolution with no agent involved.
@@ -199,7 +199,7 @@ impl WorkDb {
         let now_secs: i64 = now.parse().unwrap_or(0);
         let cutoff_secs = now_secs - CHURN_GUARD_WINDOW_SECS;
         // Excludes `event_source = 'speculative_predicted'` rows (telemetry-only
-        // observations from the Layer 4 speculative-rebase sweep) and
+        // historical observations) and
         // `event_source = 'ci_merge_rebase'` rows (behind-base rebases for
         // Merge clicks on CI-blocked cards, not merge conflicts). Neither
         // should eat into the churn budget that gates *real* conflict-resolution
@@ -1604,75 +1604,6 @@ impl WorkDb {
         if mechanical.is_some() {
             self.count_ladder_outcome("deterministic", "retired");
         }
-        Ok(inserted)
-    }
-
-    /// Record a speculative-conflict-prediction event: the merge poller's
-    /// Layer 4 sweep ran a throwaway, no-push engine-direct rebase of
-    /// an in-review PR against current `main` and it came back conflicted.
-    /// This is purely a telemetry observation — it never touches the parent
-    /// task's status, never gates the escalation ladder, and is inserted
-    /// already terminal (`status = 'predicted'`, a status value no
-    /// dispatcher or lifecycle query ever matches: `active_conflict_
-    /// resolution_for_work_item` only reads `pending`/`running`, and the
-    /// churn guard above explicitly excludes `event_source =
-    /// 'speculative_predicted'` rows). Feeds the hotspot report
-    /// (`conflict_hotspots`) with signal from a PR *before* it would
-    /// otherwise reach `conflict_watch`.
-    ///
-    /// `head_branch`/`base_branch` are stamped `"unknown"` — the speculative
-    /// sweep only has a PR number and a leased workspace, not the branch
-    /// names GitHub would return from an extra probe; they don't feed
-    /// classification or aggregation (only `conflict_diagnosis`'s file
-    /// paths do).
-    pub fn record_speculative_conflict_prediction(
-        &self,
-        input: SpeculativeConflictInsertInput,
-    ) -> Result<ConflictResolution> {
-        let diagnosis = boss_conflict_diagnosis::ConflictDiagnosis {
-            schema_version: 1,
-            base_sha: "unknown".to_owned(),
-            head_sha: "unknown".to_owned(),
-            files: input
-                .conflicted_files
-                .iter()
-                .map(|path| boss_conflict_diagnosis::ConflictedFile {
-                    path: path.clone(),
-                    marker_count: None,
-                    shape: "content".to_owned(),
-                })
-                .collect(),
-            error: None,
-        };
-        let conflict_class = boss_conflict_diagnosis::classify_conflict_class(&input.conflicted_files);
-        let diagnosis_json =
-            serde_json::to_string(&diagnosis).context("failed to serialize speculative conflict diagnosis")?;
-
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let id = next_id("crz");
-        let now = now_string();
-        tx.execute(
-            "INSERT INTO conflict_resolutions
-                (id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
-                 status, conflict_diagnosis, created_at, finished_at, event_source, conflict_class)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'unknown', 'unknown', 'predicted', ?6,
-                     ?7, ?8, 'speculative_predicted', ?9)",
-            params![
-                id,
-                input.product_id,
-                input.work_item_id,
-                input.pr_url,
-                input.pr_number,
-                diagnosis_json,
-                now,
-                now,
-                conflict_class,
-            ],
-        )?;
-        let inserted = query_conflict_resolution(&tx, &id)?
-            .with_context(|| format!("unknown conflict_resolution after speculative-prediction insert: {id}"))?;
-        tx.commit()?;
         Ok(inserted)
     }
 

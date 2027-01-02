@@ -535,6 +535,45 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(model.navigatorSection(for: waiting), .backlog)
     }
 
+    func testNeedsAttentionSortsHumanTasksByPriorityBeforeCreationDate() throws {
+        func human(id: String, priority: String, createdAt: String) -> WorkTask {
+            var task = WorkTask(
+                id: id,
+                productID: "prod_test",
+                projectID: nil,
+                kind: "chore",
+                name: id,
+                description: "",
+                status: "todo",
+                priority: priority,
+                ordinal: nil,
+                prURL: nil,
+                deletedAt: nil,
+                createdAt: createdAt,
+                updatedAt: createdAt,
+                autostart: false
+            )
+            task.humanDriven = true
+            task.reviewSection = .needsAttention
+            task.reviewSectionReported = true
+            return task
+        }
+
+        let olderLow = human(id: "low_old", priority: "low", createdAt: "2026-10-01T00:00:00Z")
+        let olderMedium = human(id: "med_old", priority: "medium", createdAt: "2026-10-02T00:00:00Z")
+        let newerMedium = human(id: "med_new", priority: "medium", createdAt: "2026-10-03T00:00:00Z")
+        let newerHigh = human(id: "high_new", priority: "high", createdAt: "2026-10-04T00:00:00Z")
+        let newestCritical = human(id: "crit_new", priority: "critical", createdAt: "2026-10-05T00:00:00Z")
+
+        let section = try XCTUnwrap(
+            ChatViewModel.needsAttentionSection(items: [olderLow, newerMedium, newerHigh, olderMedium, newestCritical])
+        )
+        XCTAssertEqual(
+            section.items.map(\.id),
+            ["crit_new", "high_new", "med_old", "med_new", "low_old"]
+        )
+    }
+
     // MARK: - workSections(in: .doing)
 
     func testDoingFlatGroupingSplitsQuestionsFromOtherCardsWithoutWorkers() {

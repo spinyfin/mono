@@ -296,8 +296,8 @@ pub enum LadderOutcome {
 ///   resolution; no worker revision was spawned.
 /// - `"generic"` — no mechanical rung applied; a full (or small-agent,
 ///   rung 2) worker revision will be spawned.
-/// - `"skip"` — the ladder was never attempted at all (e.g. the
-///   `conflict_ladder_mechanical_rebase` feature flag was set to `false`).
+/// - `"skip"` — the ladder was never attempted at all (e.g. no cube client
+///   was available).
 pub(crate) fn log_routing_verdict(
     work_item_id: &str,
     pr: Option<u64>,
@@ -409,7 +409,7 @@ impl DraftCarryForwardPolicy {
                 let terminal = flags.worker_terminal_policy();
                 Self {
                     enabled: flags.is_enabled(boss_feature_flags::DRAFT_PR_ENGINE_REBASE_CARRY_FORWARD_FLAG),
-                    declarations_required: terminal.run_done && terminal.inference_recovery_only,
+                    declarations_required: terminal.inference_recovery_only,
                 }
             }
             None => Self::default(),

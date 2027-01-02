@@ -99,16 +99,6 @@ enum BossFeatureFlagsCapture {
 
     static let fixtureFlags: [FeatureFlag] = [
         FeatureFlag(
-            name: "detect_pr_cold_fallback",
-            description: "Cold-path PR detection fallback used when the hot path cannot bind a sibling pull request.",
-            category: "completion",
-            defaultEnabled: true,
-            enabled: false,
-            capabilityPresent: nil,
-            stateSinceEpochS: fixtureReferenceEpochS - 3 * 3_600,
-            stateSinceExact: true
-        ),
-        FeatureFlag(
             name: "editorial_controls",
             description: "Operator editorial controls on the work board and review guide.",
             category: "ui",
@@ -146,16 +136,6 @@ enum BossFeatureFlagsCapture {
             enabled: true,
             capabilityPresent: nil,
             stateSinceEpochS: fixtureReferenceEpochS - 12 * 86_400,
-            stateSinceExact: true
-        ),
-        FeatureFlag(
-            name: "run_budget_alarm",
-            description: "File an attention item when a live run passes the token or round envelope.",
-            category: "cost",
-            defaultEnabled: true,
-            enabled: true,
-            capabilityPresent: nil,
-            stateSinceEpochS: fixtureReferenceEpochS - 5 * 86_400,
             stateSinceExact: true
         ),
         FeatureFlag(

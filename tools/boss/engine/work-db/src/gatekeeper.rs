@@ -1859,8 +1859,7 @@ impl WorkDb {
         }
         let now = now_string();
         let task = query_task(&tx, &event.work_item_id)?;
-        if crate::gatekeeper_resolution::over_limit_split_guard_enabled(&tx)?
-            && event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
+        if event.trigger_kind == GatekeeperTriggerKind::EffortEscalation
             && task.as_ref().is_some_and(|t| {
                 t.status == TaskStatus::Blocked
                     && t.blocked_reason.as_deref() == Some("dependency")
@@ -2337,17 +2336,17 @@ impl WorkDb {
     pub fn promote_active_candidate_review_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
         self.promote_active_gatekeeper_events_unavailable_for_trigger(
             GatekeeperTriggerKind::CandidateReview,
-            "candidate_tasks disabled",
+            "candidate review unavailable",
         )
     }
 
     /// Fail-open ordinary follow-up `candidate_review` events when
-    /// `candidate_tasks` is off, leaving `deferred-scope:` origin reviews
+    /// ordinary candidate intake is retired, leaving `deferred-scope:` origin reviews
     /// queued for `background_coordinator`.
     pub fn fail_open_ordinary_candidate_review_events(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
         self.promote_active_gatekeeper_events_unavailable(
             GatekeeperTriggerKind::CandidateReview,
-            "candidate_tasks disabled; deferral-origin reviews stay active",
+            "ordinary candidate intake retired; deferral-origin reviews stay active",
             true,
         )
     }

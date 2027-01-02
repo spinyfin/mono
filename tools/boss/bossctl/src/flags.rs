@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use boss_client::BossClient;
+use boss_client::{BossClient, RpcCallError};
 use boss_engine::cost_report::outcomes::experiment_list_entry;
 use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
-use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
+use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, rpc};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -34,13 +34,13 @@ pub(crate) enum FlagsAction {
     /// Experiments follow the `<key>_ab_split` convention. `<key>` is the
     /// experiment's own switch (off: nothing is treated). With it on,
     /// `<key>_ab_split` on is a half-and-half split and `<key>_ab_split` off
-    /// treats every family. So `bossctl flags set blocking_waits on` starts a
-    /// split, and `bossctl flags set blocking_waits_ab_split off` then moves
+    /// treats every family. So `bossctl flags set ci_as_checkleft on` starts a
+    /// split, and `bossctl flags set ci_as_checkleft_ab_split off` then moves
     /// it to every family. `bossctl flags set token_experiments off` stops
     /// every experiment at once. Flipping a running split mixes the families
     /// in flight; see tools/boss/docs/token-experiments.md.
     Set {
-        /// Flag key, e.g. `blocking_waits` or `blocking_waits_ab_split`.
+        /// Flag key, e.g. `ci_as_checkleft` or `ci_as_checkleft_ab_split`.
         key: String,
         /// New value: `on` or `off` (also `true`/`false`, `1`/`0`).
         #[arg(value_parser = parse_flag_value, value_name = "on|off", action = clap::ArgAction::Set)]
@@ -48,7 +48,7 @@ pub(crate) enum FlagsAction {
     },
     /// Clear a flag's explicit override so it reads its registry default again.
     Unset {
-        /// Flag key, e.g. `blocking_waits_ab_split`.
+        /// Flag key, e.g. `ci_as_checkleft_ab_split`.
         key: String,
     },
 }
@@ -74,7 +74,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
             let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
-                FrontendRequest::SetFeatureFlag {
+                rpc::SetFeatureFlag {
                     name: key.clone(),
                     enabled: value,
                     source: Some(FLAG_CHANGE_SOURCE.to_owned()),
@@ -87,7 +87,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
             let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
-                FrontendRequest::UnsetFeatureFlag {
+                rpc::UnsetFeatureFlag {
                     name: key.clone(),
                     source: Some(FLAG_CHANGE_SOURCE.to_owned()),
                 },
@@ -101,41 +101,46 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
 }
 
 async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
-    match client
-        .send_request(&FrontendRequest::ListFeatureFlags)
-        .await
-        .context("listing feature flags")?
-    {
-        FrontendEvent::FeatureFlagsList { flags, experiments } => {
-            let experiments = if experiments.is_empty() {
-                // Older engines predate the `experiments` field on FeatureFlagsList.
-                fallback_experiment_entries(&flags)
-            } else {
-                experiments
-            };
-            Ok(FlagsSnapshot { flags, experiments })
+    let reply = match client.call(rpc::ListFeatureFlags).await {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("listing feature flags");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("listing feature flags failed: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("listing feature flags failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    let experiments = if reply.experiments.is_empty() {
+        // Older engines predate the `experiments` field on FeatureFlagsList.
+        fallback_experiment_entries(&reply.flags)
+    } else {
+        reply.experiments
+    };
+    Ok(FlagsSnapshot {
+        flags: reply.flags,
+        experiments,
+    })
 }
 
-async fn change(client: &mut BossClient, request: FrontendRequest) -> Result<()> {
-    match client
-        .send_request(&request)
-        .await
-        .context("sending feature flag change")?
-    {
-        FrontendEvent::FeatureFlagSet { .. } => Ok(()),
-        FrontendEvent::WorkerTierDenied { denial } => {
-            bail!("feature flag change refused: {}", denial.message)
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("feature flag change failed: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+async fn change<R>(client: &mut BossClient, request: R) -> Result<()>
+where
+    R: rpc::RpcRequest<Reply = rpc::replies::FeatureFlagSet>,
+{
+    match client.call(request).await {
+        Ok(_) => Ok(()),
+        Err(RpcCallError::Transport(error)) => Err(error).context("sending feature flag change"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkerTierDenied { denial } => {
+                bail!("feature flag change refused: {}", denial.message)
+            }
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("feature flag change failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
     }
 }
 
@@ -316,7 +321,7 @@ mod tests {
 
     use boss_engine::feature_flags::FeatureFlagsStore;
     use boss_engine::feature_flags::test_support::{self, experiment};
-    use boss_protocol::{FrontendEventEnvelope, FrontendRequestEnvelope};
+    use boss_protocol::{FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -430,16 +435,16 @@ mod tests {
     #[test]
     fn parser_accepts_on_off_values_and_rejects_anything_else() {
         assert_eq!(
-            parse(&["set", "blocking_waits", "on"]),
+            parse(&["set", "ci_as_checkleft", "on"]),
             FlagsAction::Set {
-                key: "blocking_waits".into(),
+                key: "ci_as_checkleft".into(),
                 value: true
             }
         );
         assert_eq!(
-            parse(&["set", "blocking_waits_ab_split", "off"]),
+            parse(&["set", "ci_as_checkleft_ab_split", "off"]),
             FlagsAction::Set {
-                key: "blocking_waits_ab_split".into(),
+                key: "ci_as_checkleft_ab_split".into(),
                 value: false
             }
         );
@@ -482,7 +487,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "blocking_waits")
+            .find(|row| row["name"] == "ci_as_checkleft")
             .unwrap();
         assert_eq!(row["section"], "experiments");
         assert_eq!(row["enabled"], false);
@@ -492,7 +497,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["name"] == "blocking_waits_ab_split")
+            .find(|row| row["name"] == "ci_as_checkleft_ab_split")
             .unwrap();
         assert_eq!(split["default"], true);
         let experiments: Vec<ExperimentListEntry> =

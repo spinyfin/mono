@@ -87,18 +87,28 @@ impl WorkerCompletionHandler {
     /// Fixtures that exercise design-doc scanning, attention extraction or
     /// review-guide validation against the engine's real implementations use
     /// this; the crate's own fixtures start from [`CompletionCollaborators::noop`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_collaborators(mut self, collaborators: CompletionCollaborators) -> Self {
+    #[doc(hidden)]
+    pub fn __fixture_with_collaborators(mut self, collaborators: CompletionCollaborators) -> Self {
         self.collaborators = collaborators;
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_collaborators(self, collaborators: CompletionCollaborators) -> Self {
+        self.__fixture_with_collaborators(collaborators)
+    }
+
     /// Replace the publisher the handler announces transitions through.
     /// Fixtures use this to observe state at the instant of publication.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_publisher(mut self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
+    #[doc(hidden)]
+    pub fn __fixture_with_publisher(mut self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
         self.publisher = publisher;
         self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_publisher(self, publisher: Arc<dyn ExecutionPublisher>) -> Self {
+        self.__fixture_with_publisher(publisher)
     }
 
     /// Share the engine's structured dispatch-event sink with completion and
@@ -417,14 +427,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the rung-1 engine-direct mechanical rebase is enabled on the
-    /// conflict-watch path. Read by the merge poller's conflict sweep to
-    /// decide whether to hand `on_conflict_detected` a live `CubeClient` for
-    /// the escalation ladder. Enabled by default; setting the flag to false disables it.
-    pub fn mechanical_rebase_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("conflict_ladder_mechanical_rebase")
-    }
-
     /// Queue the rollout-gated immutable source capture after a lifecycle
     /// seam has already verified and bound a PR to this execution. The
     /// reconciler resolves revision executions to the owning root series.
@@ -613,22 +615,6 @@ impl WorkerCompletionHandler {
     pub fn with_review_pool_size(mut self, size: usize) -> Self {
         self.review_pool_size = size.min(boss_execution_contracts::MAX_REVIEW_POOL_SIZE);
         self
-    }
-
-    /// Whether the speculative conflict-prediction sweep is enabled (Layer 4).
-    /// Read by the merge poller's periodic loop to decide whether to
-    /// run `speculative_conflict::run_speculative_pass` alongside
-    /// the normal full sweep. Default OFF (see the flag registry).
-    pub fn speculative_conflict_prediction_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("speculative_conflict_prediction")
-    }
-
-    /// Whether the stacked-PR auto-structuring sweep is enabled (Layer 4).
-    /// Read by the merge poller's periodic loop to decide whether to
-    /// run `stacked_pr_structuring::run_stacking_pass` alongside the
-    /// normal full sweep. Default OFF (see the flag registry).
-    pub fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("stacked_pr_auto_structuring")
     }
 
     /// Wire the shared [`MergeProbe`] for the on-transition CI pre-fetch.
@@ -824,18 +810,6 @@ impl CompletionRequests for WorkerCompletionHandler {
 
     async fn release_ci_continuation(&self, row: &crate::work::CiContinuation) {
         WorkerCompletionHandler::release_ci_continuation(self, row).await;
-    }
-
-    fn speculative_conflict_prediction_enabled(&self) -> bool {
-        WorkerCompletionHandler::speculative_conflict_prediction_enabled(self)
-    }
-
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        WorkerCompletionHandler::stacked_pr_auto_structuring_enabled(self)
-    }
-
-    fn mechanical_rebase_enabled(&self) -> bool {
-        WorkerCompletionHandler::mechanical_rebase_enabled(self)
     }
 
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {

@@ -143,8 +143,8 @@ const WORKER_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     // engine rather than a build-from-source shim in the user's `~/bin`.
     // See `boss_engine_worker_bin`.
     boss_engine_worker_bin::WORKER_BIN_DIR_ENV,
-    // Set by the runner behind the `checkleft_no_progress_ui` flag.
-    boss_feature_flags::flags::checkleft_no_progress_ui::CHECKLEFT_SHOW_PROGRESS_ENV,
+    // Keeps checkleft's progress spinner out of agent transcripts.
+    crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV,
     "CUBE_LEASE_ID",
     "CUBE_REPO",
 ];
@@ -858,7 +858,6 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
         .maybe_task_kind(input.task_kind.clone())
         .worker_kind(input.worker_kind.clone())
         .automation_outcome_proposals_seam_enabled(input.automation_outcome_proposals_seam_enabled)
-        .run_done_proposals_seam_enabled(input.run_done_proposals_seam_enabled)
         .worker_terminal_protocol(input.worker_terminal_protocol)
         .is_review_supervisor(input.is_review_supervisor)
         .is_post_merge_reviewer(input.is_post_merge_reviewer)

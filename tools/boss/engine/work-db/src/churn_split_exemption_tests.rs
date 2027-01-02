@@ -202,3 +202,60 @@ fn split_stays_exempt_when_a_completed_prerequisite_is_archived() {
     assert_eq!(status, TaskStatus::Archived.as_str());
     assert!(counted(&db, &item).is_empty());
 }
+
+#[test]
+fn auto_split_terminalizes_asking_run_before_parking() {
+    for neutral_questions in [true, false] {
+        for revision in [false, true] {
+            let (_tmp, db) = open_db();
+            db.set_owner_question_neutral_run(neutral_questions).unwrap();
+            let item = chore(&db);
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'active', kind = ?2 WHERE id = ?1",
+                params![item, if revision { "revision" } else { "chore" }],
+            )
+            .unwrap();
+            drop(conn);
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&item)
+                        .kind(if revision {
+                            ExecutionKind::RevisionImplementation
+                        } else {
+                            ExecutionKind::ChoreImplementation
+                        })
+                        .status(ExecutionStatus::Running)
+                        .build(),
+                )
+                .unwrap();
+            db.record_worker_awaiting_operator_answer(&execution.id, "over the file limit", &split_question(1))
+                .unwrap();
+
+            let conn = db.connect().unwrap();
+            let (status, cancel_reason, cause, error): (String, Option<String>, Option<String>, String) = conn
+                .query_row(
+                    "SELECT status, cancel_reason, terminal_cause, last_error FROM work_executions WHERE id = ?1",
+                    [&execution.id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "failed");
+            assert_eq!(cancel_reason, None);
+            assert_eq!(cause, None);
+            assert!(error.starts_with("over the file limit"), "{error}");
+            assert!(!error.contains("Waiting for an answer"), "{error}");
+            let task = query_task(&conn, &item).unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::Blocked);
+            assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
+            drop(conn);
+            if revision {
+                let executions = db.list_executions(Some(&item)).unwrap();
+                assert_eq!(executions.len(), 1, "a revision must wait for its reconciler");
+                assert_eq!(executions[0].id, execution.id);
+            }
+            assert!(counted(&db, &item).is_empty());
+        }
+    }
+}

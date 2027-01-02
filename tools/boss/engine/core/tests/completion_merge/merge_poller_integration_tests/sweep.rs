@@ -251,6 +251,7 @@ async fn cross_flow_conflict_then_ci_fires_in_order() {
     let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/941";
     let (_product_id, chore) = make_chore_in_review(&db, "C-cross", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
 
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
@@ -426,22 +427,16 @@ async fn merge_poller_recovers_conflict_resolution_when_signal_missed() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/700";
     let (product, chore) = make_chore_in_review(&db, "C-signal-missed", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
     let cube = Arc::new(RecordingCubeClient::default());
 
     // Pass 1: flip to blocked, then install the attempt (mirroring
-    // the worker-spawn path).
+    // the worker-spawn path). No cube client: this test is the retire
+    // recovery, not an inline mechanical rebase.
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
-    run_one_pass(
-        &db,
-        probe.as_ref(),
-        publisher.as_ref(),
-        Some(cube.as_ref() as &dyn CubeClient),
-        None,
-        Some(&core_host()),
-    )
-    .await;
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     let attempt = db
         .insert_conflict_resolution(ConflictResolutionInsertInput {
             product_id: product.clone(),
@@ -502,6 +497,7 @@ async fn polymorphic_clear_routes_merge_conflict_signal() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/910";
     let (_product_id, chore) = make_chore_in_review(&db, "C-mc-only", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
 
     // Stage merge_conflict only — mark_chore_blocked_merge_conflict
     // upserts the side-table row as part of the same transaction
@@ -552,6 +548,7 @@ async fn rebounce_settles_then_conflicting_base_rebuckets_via_sweep() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1861";
     let (product_id, chore) = make_chore_in_review(&db, "C-t2381-sweep", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let publisher = Arc::new(RecordingPublisher::default());
 
     // Step 1: simulate the merge-queue rebounce detection (in production
@@ -793,6 +790,7 @@ async fn startup_sweep_picks_up_offline_conflict_transition() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/800";
     let (_product, chore) = make_chore_in_review(&db, "C-offline-conflict", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
     let publisher = Arc::new(RecordingPublisher::default());
@@ -822,6 +820,7 @@ async fn startup_sweep_resolves_offline_clean_transition() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/801";
     let (_product, chore) = make_chore_in_review(&db, "C-offline-clean", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     // Put the row into blocked: merge_conflict directly so the
     // startup sweep has to drive the retire path on its first run.
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
@@ -864,6 +863,7 @@ async fn stranded_blocked_parent_with_dirty_pr_regains_signal_and_respawns_revis
         let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/1077";
         let (_product, chore) = make_chore_in_review(&db, "Strand", pr);
+        db.record_merge_intent(&chore, pr, None).unwrap();
         let probe = StubProbe::new();
         let publisher = Arc::new(RecordingPublisher::default());
 
@@ -1043,6 +1043,7 @@ async fn stranded_recovery_skips_dependency_gated_parent() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2077";
     let (product, chore) = make_chore_in_review(&db, "Gated", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
 
@@ -1120,6 +1121,16 @@ async fn sweep_drives_full_conflict_resolve_cycle() {
 
     // Pass 1: probe reports Conflict; revision spawned, parent stays in_review.
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
+    // GitHub auto-merge supplies the request to resolve this conflict.
+    probe
+        .states
+        .lock()
+        .unwrap()
+        .get_mut(pr)
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .auto_merge_enabled = true;
     let outcome = run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     assert_eq!(outcome.conflict_flagged, 1);
     assert_eq!(outcome.conflict_cleared, 0);
@@ -1185,23 +1196,17 @@ async fn sweep_with_attempt_runs_retire_path_end_to_end() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/600";
     let (product, chore) = make_chore_in_review(&db, "C-attempt-cycle", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
     let cube = Arc::new(RecordingCubeClient::default());
 
     // Pass 1: flip to blocked. Then install the attempt (mirroring
     // the worker-spawn path) so the next pass exercises the
-    // attempt-aware retire path.
+    // attempt-aware retire path. No cube client: this pass is the
+    // worker-spawn detection, not an inline mechanical rebase.
     probe.set(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()));
-    run_one_pass(
-        &db,
-        probe.as_ref(),
-        publisher.as_ref(),
-        Some(cube.as_ref() as &dyn CubeClient),
-        None,
-        Some(&core_host()),
-    )
-    .await;
+    run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     let attempt = db
         .insert_conflict_resolution(boss_engine_runtime::work::ConflictResolutionInsertInput {
             product_id: product.clone(),
@@ -1262,6 +1267,7 @@ async fn sweep_promotes_merged_pr_even_when_row_was_in_review_with_conflict() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/501";
     let (_product, chore) = make_chore_in_review(&db, "C-force-merged", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
 
@@ -1338,6 +1344,7 @@ async fn failed_crz_is_not_rearmed_on_conflicting_pr() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/911";
     let (product, chore) = make_chore_in_review(&db, "C-failed-norearm", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
     let attempt = db
         .insert_conflict_resolution(ConflictResolutionInsertInput {
@@ -1460,6 +1467,7 @@ async fn polymorphic_clear_each_signal_independent_when_both_active() {
     let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/912";
     let (_product_id, chore) = make_chore_in_review(&db, "C-both", pr);
+    db.record_merge_intent(&chore, pr, None).unwrap();
 
     // Stage: the scalar `blocked_reason` lands on `ci_failure`
     // (its WHERE guard accepts `in_review`), and we hand-place a

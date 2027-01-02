@@ -1,5 +1,6 @@
 //! Adapters instantiated against production poller and contract types.
 use async_trait::async_trait;
+pub use boss_engine_merge_poller::*;
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::FrontendEvent;
 use std::ops::Deref;

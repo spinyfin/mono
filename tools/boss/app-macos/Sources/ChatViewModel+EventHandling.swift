@@ -246,6 +246,9 @@ extension ChatViewModel {
                 itemIDs: itemIDs,
                 invalidationClass: invalidationClass
             )
+            if !onBoard {
+                refreshOpenDescriptionIfInvalidated(productID: productId, itemIDs: itemIDs)
+            }
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
             if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID, revision: revision, isComplete: isComplete) {
                 return
@@ -292,10 +295,6 @@ extension ChatViewModel {
                 projectsByProductID[productId] = sortedProjects
             }
         case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
-            if let urls = doneMetadata.repositoryURLs {
-                repositoryHistoryByProductID[product.id] = urls
-                return
-            }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
             guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
             let rows = preservingNewerRows(
@@ -358,6 +357,12 @@ extension ChatViewModel {
         case .workItemsCreated(let items):
             handleCreatedWorkItemsBatch(items)
         case .workItemUpdated(let item, let revision):
+            switch item {
+            case .task(let task), .chore(let task):
+                clearChecklistRequests(for: task.id)
+            case .product, .project:
+                break
+            }
             noteBoardRevision(revision, item: item)
             executionLabelsInvalidatedHandler?()
             handleUpdatedWorkItem(item)
@@ -412,6 +417,7 @@ extension ChatViewModel {
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if liveWorkerStates.finishPRCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
+            if settleChecklistWorkError(message: message, requestId: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
                 appendSystemMessage("Review guide open: \(message)")
                 return
@@ -642,16 +648,8 @@ extension ChatViewModel {
                 queuedDispatchByID = queuedDispatch
             }
         case .featureFlagsList(let flags, let experiments):
-            let previousHistoryFlag = pagedDoneHistoryEnabled
             featureFlags = flags
-            MergeClickLedger.shared.setRecordingEnabled(
-                flags.first(where: { $0.name == MergeClickLedger.flagName })?.enabled ?? true
-            )
             featureFlagExperiments = experiments
-            if previousHistoryFlag != pagedDoneHistoryEnabled {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
             reconcilePendingMergeRequests()
         case .featureFlagCleanup(let preview, let requestId):
             settleFlagCleanupReply(preview, requestId: requestId)
@@ -677,13 +675,6 @@ extension ChatViewModel {
             // "held by …" badge is current after this toggle.
             refreshFeatureFlags()
             reconcilePendingMergeRequests()
-            if name == "paged_done_history" {
-                clearDoneHistoryState()
-                doneHistoryContextChanged()
-            }
-            if name == "current_conditions_feed" {
-                refreshEngineHealth()
-            }
             if name == "background_coordinator", let snapshot = coordinatorsConfig {
                 let priorBg = snapshot.background
                 let updatedBg = CoordinatorConfigStatus(
@@ -704,11 +695,10 @@ extension ChatViewModel {
                     background: updatedBg
                 )
             }
-        case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
+        case .engineHealthResult(let apiKeyPresent, let issues, let conditions):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
             engineConditions = conditions
-            engineConditionsEnabled = conditionsEnabled
         case .driverTrafficSplitResult(let split, let routing, let levels, let requestId):
             applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels, requestId: requestId)
         case .codexSolPercentage(let percentage):
@@ -796,6 +786,10 @@ extension ChatViewModel {
             receiveTopCostConsumers(report, requestId: requestId)
         case .workItemCostReport(let report, let requestId):
             receiveWorkItemCost(report, requestId: requestId)
+        case .routeDecisions(let decisions, let requestId):
+            receiveRouteDecisions(decisions, requestId: requestId)
+        case .executionRouteDecisions(let executionId, let decisions, let requestId):
+            receiveExecutionRouteDecisions(executionId: executionId, decisions: decisions, requestId: requestId)
         case .activityFeed(let page, let requestId):
             receiveActivityFeed(page, requestId: requestId)
         case .workItemHistory(let history, let requestId):
@@ -1067,6 +1061,7 @@ extension ChatViewModel {
                 executionsByTaskID[taskId] = executions
             }
             executionsLoadFailureByTaskID.removeValue(forKey: taskId)
+            refreshWatchedWorkItemRoutes(workItemId: taskId)
         case .attachmentsList(let taskId, let attachments):
             attachmentsByTaskID[taskId] = attachments
             attachmentsInFlightTaskIDs.remove(taskId)

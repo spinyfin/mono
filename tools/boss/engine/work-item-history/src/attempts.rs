@@ -164,7 +164,7 @@ fn number_attempts(
             .count();
         let show_labels = is_sequential_kind && visible_count > 1;
         let mut attempt_counter: u32 = 0;
-        let mut predecessor: Option<(u32, String, bool)> = None;
+        let mut predecessor: Option<(u32, String, bool, Option<String>)> = None;
         for exec in execs {
             let mut runs = snapshot.runs.iter().filter(|run| run.execution_id == exec.id);
             let final_run = runs.next_back();
@@ -183,17 +183,19 @@ fn number_attempts(
                         Some(prefix) => format!("{prefix} · {noun}"),
                         None => noun,
                     };
-                    let retry = predecessor.as_ref().and_then(|(prev_n, prev_outcome, prev_stale)| {
-                        retry_clause(*prev_n, prev_outcome, *prev_stale)
-                    });
+                    let retry = predecessor
+                        .as_ref()
+                        .and_then(|(prev_n, prev_outcome, prev_stale, prev_cause)| {
+                            retry_clause(*prev_n, prev_outcome, *prev_stale, prev_cause.as_deref())
+                        });
                     let label = match (show_labels || retry.is_some(), retry) {
                         (true, Some(clause)) => format!("{noun} — {clause}"),
                         (true, None) => noun,
                         (false, _) => String::new(),
                     };
-                    let prev_number = predecessor.as_ref().map(|(n, _, _)| *n);
-                    let prev_outcome = predecessor.as_ref().map(|(_, o, _)| o.clone());
-                    predecessor = Some((num, outcome.clone(), stale_reaped));
+                    let prev_number = predecessor.as_ref().map(|(n, _, _, _)| *n);
+                    let prev_outcome = predecessor.as_ref().map(|(_, o, _, _)| o.clone());
+                    predecessor = Some((num, outcome.clone(), stale_reaped, exec.terminal_cause.clone()));
                     (Some(num), label, prev_number, prev_outcome)
                 } else {
                     (None, String::new(), None, None)
@@ -399,12 +401,19 @@ fn is_unsuccessful(status: &str) -> bool {
     )
 }
 
-fn retry_clause(prev_number: u32, prev_outcome: &str, prev_stale: bool) -> Option<String> {
+fn retry_clause(
+    prev_number: u32,
+    prev_outcome: &str,
+    prev_stale: bool,
+    prev_terminal_cause: Option<&str>,
+) -> Option<String> {
     if !is_unsuccessful(prev_outcome) && !prev_stale {
         return None;
     }
     let what = if prev_stale {
         "was reaped"
+    } else if prev_terminal_cause == Some(boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER) {
+        "was waiting for an answer"
     } else {
         match prev_outcome {
             "failed" | "error" => "failed",
@@ -434,6 +443,7 @@ fn outcome_cause(exec: &HistoryExecutionRecord, final_run: Option<&HistoryRunRec
     match outcome {
         "orphaned" => orphaned_cause(exec, final_run),
         "failed" | "error" => match exec.terminal_cause.as_deref().filter(|s| !s.is_empty()) {
+            Some(boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER) => "awaiting owner answer".to_owned(),
             Some(cause) => format!("failed ({})", humanize_code(cause)),
             None => match recorded_error_reason(exec, final_run) {
                 Some(reason) => format!("failed ({reason})"),
@@ -992,6 +1002,46 @@ mod tests {
         assert_eq!(
             finish_2.metadata.get("attempt_label"),
             Some(&json!("Revision #42 · Attempt 2 — retry after attempt 1 failed"))
+        );
+    }
+
+    #[test]
+    fn owner_question_attempt_renders_waiting_without_failed_wrapper() {
+        let mut first = exec("exec_1", "failed", "1790010500", "1790010500", Some("1790014100"));
+        first.terminal_cause = Some(boss_protocol::TERMINAL_CAUSE_AWAITING_OWNER_ANSWER.into());
+        first.last_error = Some("Waiting for an answer: Merge despite the red check?".into());
+        let second = exec("exec_2", "completed", "1790015000", "1790015000", Some("1790018600"));
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![first, second])
+            .runs(vec![
+                run("run_1", "exec_1", "failed", "1790010500", Some("1790014100"), None),
+                run("run_2", "exec_2", "completed", "1790015000", Some("1790018600"), None),
+            ])
+            .build();
+
+        let history = crate::build_work_item_history(&snapshot, false, 1_790_040_000);
+        let finished_1 = history.events.iter().find(|e| e.id == "run_finished:run_1").unwrap();
+        assert_eq!(
+            finished_1.metadata.get("outcome_cause"),
+            Some(&json!("awaiting owner answer"))
+        );
+        assert!(
+            finished_1.title.contains("(awaiting owner answer"),
+            "unexpected title: {}",
+            finished_1.title
+        );
+        assert!(
+            !finished_1.title.contains("failed"),
+            "owner-question title must not say failed: {}",
+            finished_1.title
+        );
+
+        let finished_2 = history.events.iter().find(|e| e.id == "run_finished:run_2").unwrap();
+        assert_eq!(
+            finished_2.metadata.get("attempt_label"),
+            Some(&json!("Attempt 2 — retry after attempt 1 was waiting for an answer"))
         );
     }
 }

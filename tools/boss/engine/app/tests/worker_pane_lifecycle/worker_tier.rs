@@ -117,9 +117,6 @@ async fn specialized_effort_requests_stay_on_the_originating_item() {
     ] {
         let (state, _dir) = test_server_state();
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
-        // Attention-only mode: every kind below, progression included, then
-        // reports through the same open item. Auto-apply has its own tests.
-        state.feature_flags.set("auto_apply_effort_escalation", false).unwrap();
         let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
         let (item_id, execution, product_id) = match kind {
             ExecutionKind::Progression => {
@@ -549,6 +546,12 @@ fn flag_off_leaves_workers_at_the_historical_user_tier() {
         server_state.worker_tier_denial(&class, &denied_request()).is_some(),
         "flipping the flag on must start enforcing without anything else changing",
     );
+
+    server_state.feature_flags.set("token_experiments", false).unwrap();
+    assert!(
+        server_state.worker_tier_denial(&class, &denied_request()).is_none(),
+        "turning token_experiments off must stop worker_rpc_tier enforcement",
+    );
 }
 
 // ── End to end over a real connection ────────────────────────────────────────
@@ -590,7 +593,7 @@ async fn registered_worker_under_coordinator_root_keeps_human_only_refusal_with_
         "worker registration must win over coordinator ancestry"
     );
 
-    for name in ["blocking_waits", "blocking_waits_ab_split"] {
+    for name in ["ci_as_checkleft", "ci_as_checkleft_ab_split"] {
         let before = state.feature_flags.is_enabled(name);
         let set = serde_json::json!({"request_id": "worker-exp-set", "payload": {
             "type": "set_feature_flag", "name": name, "enabled": !before, "source": "bossctl"

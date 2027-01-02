@@ -390,6 +390,13 @@ pub struct ServeOverrides {
     /// tests so host CLI installations cannot race in-process `WorkDb` assertions.
     #[builder(default)]
     pub skip_cli_admission_probes: bool,
+    /// Catalog receiving the engine's production callback registrations.
+    /// `None` creates a private catalog for this engine lifetime.
+    /// Set [`boss_engine_callback_registry::CallbackRegistry::set_scheduling_mode`]
+    /// to [`boss_engine_callback_registry::SchedulingMode::Fixture`] before
+    /// serve starts to suppress boot and timer invocations while keeping the
+    /// same invokable registrations.
+    pub callback_registry: Option<boss_engine_callback_registry::CallbackRegistry>,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -468,16 +475,18 @@ pub async fn serve_with_overrides(
     watched_parent_pid: Option<libc::pid_t>,
     dependencies: ServeDependencies,
 ) -> Result<()> {
-    let result = boss_task_scope::run(Box::pin(serve_scoped(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        dependencies,
-    )))
-    .await;
+    let callback_registry = dependencies.overrides.callback_registry.clone().unwrap_or_default();
+    let result = callback_registry
+        .scope(boss_task_scope::run(Box::pin(serve_scoped(
+            cfg,
+            socket_path,
+            pid_file_path,
+            events_socket_path,
+            control_token_path,
+            watched_parent_pid,
+            dependencies,
+        ))))
+        .await;
     if result.is_ok() {
         tracing::info!("engine shutdown complete");
     }
@@ -1663,10 +1672,10 @@ async fn serve_scoped(
         server_state.metrics.clone(),
         (server_state.pr_reconciler_kick.clone(), pr_reconcile_requests),
     );
-    // Event-driven merge-flow reconciler (kill switch: `merge_flow_event_bus`,
-    // default ON). Reacts immediately to queue dequeue, direct-merge failure,
-    // PR mergeability becoming conflicting, and resolution/readiness events;
-    // the periodic merge poller above remains the backstop.
+    // Event-driven merge-flow reconciler. Reacts immediately to queue
+    // dequeue, direct-merge failure, PR mergeability becoming conflicting, and
+    // resolution/readiness events; the periodic merge poller above remains the
+    // backstop.
     let _merge_flow_subscriber_handle = boss_engine_merge_poller::spawn_merge_flow_subscriber(
         boss_engine_merge_poller::MergeFlowSubscriberServices::builder()
             .work_db(server_state.work_db.clone())
@@ -1678,7 +1687,6 @@ async fn serve_scoped(
             )
             .host(server_state.sweep_host.clone())
             .event_bus(server_state.event_bus.clone())
-            .feature_flags(server_state.feature_flags.clone())
             .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
             .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
             .build(),
@@ -2083,11 +2091,10 @@ async fn serve_scoped(
 
     // Runaway-run budget alarm: signals (never stops) once per execution when a
     // live run passes 25M tokens or 150 rounds, read from the tailed cost
-    // snapshot. Gated by `run_budget_alarm` (default on). Runs every 60s.
+    // snapshot. Runs every 60s.
     let _run_budget_watch_handle = boss_engine_runtime::run_budget_watch::spawn_loop(
         server_state.work_db.clone(),
         server_state.live_worker_states.clone(),
-        server_state.feature_flags.clone(),
         boss_engine_runtime::run_budget_watch::RunBudgetThresholds::default(),
         Duration::from_secs(60),
     );
@@ -2286,8 +2293,10 @@ async fn serve_scoped(
     // Periodic PR-recovery sweeps (abandoned pushed branches with no PR;
     // rows bound to a PR their own branch did not open). Both fire on boot;
     // see `pr_recovery_sweeps` and the two sweep modules.
+    let callback_registry = boss_engine_callback_registry::current_registry()
+        .expect("serve installs the callback registry before starting sweeps");
     let (_abandoned_branch_pr_sweep_handle, _pr_binding_repair_sweep_handle) =
-        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state);
+        pr_recovery_sweeps::spawn_pr_recovery_sweeps(&server_state, &callback_registry);
 
     // Re-arm first-CI watchers a restart interrupted, so a family's first head
     // is still resolved after the engine comes back.
@@ -2477,16 +2486,11 @@ async fn serve_scoped(
     // reviews the PRs merged since the last postmortem against the design
     // doc. Signal-driven and idempotent per completed wave — see
     // project_postmortem_sweep.rs for the full design.
-    // Gated by the `project_postmortem_sweep` flag (default ON, re-checked
-    // every pass) so the sweep — which autonomously creates dispatchable
-    // work — can be killed without a rebuild or restart; see incident
-    // postmortem-archived-fanout-2026-07-20.
     let coord_for_postmortem = server_state.execution_coordinator.clone();
     let _project_postmortem_handle = boss_engine_runtime::project_postmortem_sweep::spawn_loop(
         server_state.work_db.clone(),
         Duration::from_secs(boss_engine_runtime::project_postmortem_sweep::PROJECT_POSTMORTEM_SWEEP_INTERVAL_SECS),
         Arc::new(move || coord_for_postmortem.kick()),
-        server_state.feature_flags.clone(),
     );
 
     // Progression sweep (task-persistence-parking-and-autonomous-progression.md,

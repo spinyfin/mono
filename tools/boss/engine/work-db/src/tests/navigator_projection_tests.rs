@@ -1530,7 +1530,7 @@ fn skip_head(db: &WorkDb, root: &str, sha: &str, outcome: &'static str) {
             [&execution.id],
         )
         .unwrap();
-    db.record_skip_review_verdict(&execution.id, root, Some(sha), outcome)
+    db.record_settled_review_skip(&execution.id, root, Some(sha), outcome, None, None)
         .unwrap();
 }
 

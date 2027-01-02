@@ -42,10 +42,6 @@ pub fn init_all(registry: &Registry) {
     boss_engine_merge_poller::init(registry);
     // External tracker reconciler pass counters.
     boss_engine_runtime::external_tracker::reconcile::register_metrics(registry);
-    // Speculative conflict-prediction sweep counters.
-    boss_engine_runtime::speculative_conflict::init(registry);
-    // Stacked-PR auto-structuring offer counters.
-    boss_engine_runtime::stacked_pr_structuring::init(registry);
     // Queue-level dispatch telemetry: per-pool depth/oldest-wait gauges,
     // dispatch-completed counter, drain-pass-duration gauge.
     boss_engine_dispatch::dispatch_metrics::register_metrics(registry);

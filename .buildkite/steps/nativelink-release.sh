@@ -32,20 +32,20 @@ artifacts="${repo}/nativelink-artifacts/${version}"
 export PYTHONDONTWRITEBYTECODE=1
 case "${1:-}" in
   select)
+    mode=binary
     if [[ "${NATIVELINK_RELEASE:-}" != 1 ]]; then
-      changed=0
-      git -C "$repo" diff --quiet HEAD^ HEAD -- \
-        tools/remote-execution/nativelink tools/remote-execution/tests \
-        tools/remote-execution/grafana/alerting/nativelink-hub.yaml \
-        tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh \
-        tools/boss/installer/signing-keychain.sh \
-        .buildkite/steps/boss-signing-env.sh .buildkite/steps/nativelink-release.sh \
-        .buildkite/pipeline-nativelink-release.yml .buildkite/pipeline.yml || changed=$?
-      [[ "$changed" != 0 ]] || exit 0
-      [[ "$changed" == 1 ]] || exit "$changed"
+      changed="$(git -C "$repo" diff --name-only --no-renames HEAD^ HEAD)"
+      mode="$(printf '%s\n' "$changed" | python3 "$release/selection.py" "$repo")"
     fi
+    [[ "$mode" != none ]] || exit 0
     export NATIVELINK_RELEASE_VERSION="$version"
-    python3 "$release/worker_policy.py" pipeline "${repo}/.buildkite/pipeline-nativelink-release.yml" | buildkite-agent pipeline upload
+    if [[ "$mode" == config ]]; then
+      # Config rollouts keep their own approval gate, so worker_policy.py does
+      # not render this pipeline.
+      buildkite-agent pipeline upload "${repo}/.buildkite/pipeline-nativelink-config-release.yml"
+    else
+      python3 "$release/worker_policy.py" pipeline "${repo}/.buildkite/pipeline-nativelink-release.yml" | buildkite-agent pipeline upload
+    fi
     ;;
   build|verify)
     target="${2:?platform required}"
@@ -108,18 +108,25 @@ case "${1:-}" in
     buildkite-agent artifact upload "nativelink-artifacts/${version}/${target}.tar.gz.sha256"
     ;;
   deploy)
-    exec python3 "$release/worker_policy.py" bash "${repo}/.buildkite/steps/nativelink-release.sh" deploy-inner
+    exec python3 "$release/worker_policy.py" bash "${repo}/.buildkite/steps/nativelink-release.sh" deploy-inner "${2:-binary}"
     ;;
   deploy-inner)
     [[ "$(hostname -s)" == headcrash ]] || { echo 'Rollout controller must run on headcrash' >&2; exit 1; }
+    mode="${2:-binary}"
+    [[ "$mode" == binary || "$mode" == config ]] || { echo 'Invalid rollout mode' >&2; exit 1; }
     # A release is selected by this build's immutable artifact path and step.
     for target in darwin-arm64 linux-x86_64; do
+      if [[ "$mode" == config ]]; then
+        python3 "$release/bundle.py" pack --repo "$repo" --mode config \
+          --output "$artifacts" --version "$version" --platform "$target"
+        continue
+      fi
       step=nativelink-build-linux
       [[ "$target" != darwin-arm64 ]] || step=nativelink-build-darwin
       buildkite-agent artifact download "nativelink-artifacts/${version}/${target}.tar.gz*" "$repo" --step "$step"
     done
     source "${repo}/.buildkite/steps/boss-signing-env.sh"
-    credentials="$(mktemp -d)"
+    credentials="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-credentials.XXXXXXXX")"
     trap 'rm -rf -- "$credentials"' EXIT
     umask 077
     deploy_key="$(_read_secret NATIVELINK_DEPLOY_SSH_KEY)"
@@ -132,7 +139,7 @@ case "${1:-}" in
     printf '%s\n' "$deploy_key" >"${credentials}/identity"
     printf '%s\n' "$known_hosts" >"${credentials}/known_hosts"
     unset deploy_key known_hosts NATIVELINK_DEPLOY_SSH_KEY NATIVELINK_DEPLOY_KNOWN_HOSTS
-    python3 "$release/controller.py" deploy --ci-policy --artifacts "$artifacts" \
+    python3 "$release/controller.py" deploy --ci-policy --artifacts "$artifacts" --mode "$mode" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
     ;;
   record-release|deploy-hub)
@@ -154,5 +161,5 @@ case "${1:-}" in
     python3 "$release/controller.py" "${1}" --artifacts "$artifacts" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts"
     ;;
-  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|verify-result|deploy|deploy-hub|record-release' >&2; exit 1 ;;
+  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|verify-result|deploy [binary|config]|deploy-hub|record-release' >&2; exit 1 ;;
 esac

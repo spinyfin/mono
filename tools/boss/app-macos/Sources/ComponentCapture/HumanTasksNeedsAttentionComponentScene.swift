@@ -6,13 +6,18 @@ import SwiftUI
 /// - `mixed-header`: Review ▸ Needs Attention with both an open question and a human task
 /// - `card-popover`: `WorkCardPopoverView` showing the `Mark Done` button
 /// - `navigator-row-and-brief`: `WorkNavigatorRow` icon + `WorkNavigatorActivity` `Mark Done` button
+/// - `priority-order-board`: Review ▸ Needs Attention order for human tasks of differing priority and age
+/// - `priority-order-navigator`: the same tasks in the Navigator sidebar
 @MainActor
 enum HumanTasksNeedsAttentionComponentScene {
     static let scene = ComponentCaptureScene(
         name: "human-tasks-needs-attention",
         summary: "Mac board, mixed Needs Attention header, card popover, and navigator states for human tasks",
         defaultSize: CGSize(width: 720, height: 320),
-        states: ["ready-and-waiting", "mixed-header", "card-popover", "navigator-row-and-brief"]
+        states: [
+            "ready-and-waiting", "mixed-header", "card-popover", "navigator-row-and-brief",
+            "priority-order-board", "priority-order-navigator",
+        ]
     ) { context in
         switch context.state {
         case "mixed-header":
@@ -29,9 +34,67 @@ enum HumanTasksNeedsAttentionComponentScene {
             let fixture = makeModel(includeQuestion: false)
             let task = fixture.task(withID: "human-ready")!
             return AnyView(HumanTasksNavigatorCaptureHost(model: fixture, task: task))
+        case "priority-order-board":
+            return AnyView(HumanTasksMixedHeaderCaptureHost(model: makePriorityOrderModel()))
+        case "priority-order-navigator":
+            let fixture = makePriorityOrderModel()
+            fixture.setWorkViewMode(.navigator)
+            fixture.presentationUpdates.flush()
+            return AnyView(HumanTasksNavigatorListCaptureHost(model: fixture))
         default:
             return AnyView(HumanTasksNeedsAttentionCaptureHost(model: makeModel(includeQuestion: false)))
         }
+    }
+
+    /// Names state each task's priority and age, so a capture shows the order.
+    private static func makePriorityOrderModel() -> ChatViewModel {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let now = "2026-12-31T12:00:00Z"
+        let product = WorkProduct(
+            id: "prod-mono", name: "Mono", slug: "mono", description: "",
+            repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now
+        )
+        let specs: [(id: String, name: String, priority: String, createdAt: String)] = [
+            ("human-medium", "Medium priority, 10 days old", "medium", "2026-12-21T12:00:00Z"),
+            ("human-low", "Low priority, 7 days old", "low", "2026-12-24T12:00:00Z"),
+            ("human-high", "High priority, 3 days old", "high", "2026-12-28T12:00:00Z"),
+            ("human-critical", "Critical priority, 1 day old", "critical", "2026-12-30T12:00:00Z"),
+        ]
+        let tasks = specs.enumerated().map { index, spec -> WorkTask in
+            var task = WorkTask(
+                id: spec.id, productID: product.id, projectID: nil,
+                kind: "chore", name: spec.name, description: "A step for you to do.",
+                status: "todo", priority: spec.priority, ordinal: index, prURL: nil, deletedAt: nil,
+                createdAt: spec.createdAt, updatedAt: now, autostart: false
+            )
+            task.shortID = 4130 + index
+            task.humanDriven = true
+            task.reviewSection = .needsAttention
+            task.reviewSectionReported = true
+            task.navigator = NavigatorProjection.parse([
+                "version": 1,
+                "root_task_id": spec.id,
+                "root": [
+                    "section": "needs_attention",
+                    "sort_key": "2|00\(index)|\(spec.id)",
+                    "default_detail": "activity",
+                    "reason": ["type": "human", "action": "human_task"],
+                    "reason_label": "Your task",
+                    "revisions": ["open": 0, "total": 0],
+                    "actions": [["type": "attention", "attention_id": "human_task:\(spec.id)", "kind": "human_task", "task_id": spec.id]],
+                ] as [String: Any],
+            ])
+            return task
+        }
+        model.isConnected = true
+        model.products = [product]
+        model.selectWorkProduct(product.id)
+        model.applyEventForTest(.workTree(
+            product: product, projects: [], tasks: [], chores: tasks,
+            taskRuntimes: [], dependencies: [], ideas: []
+        ))
+        model.presentationUpdates.flush()
+        return model
     }
 
     private static func makeModel(includeQuestion: Bool) -> ChatViewModel {
@@ -290,5 +353,17 @@ private struct HumanTasksNavigatorCaptureHost: View {
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct HumanTasksNavigatorListCaptureHost: View {
+    let model: ChatViewModel
+    @FocusState private var focus: NavigatorFocus?
+
+    var body: some View {
+        WorkNavigatorSidebar(model: model, focus: $focus)
+            .equatable()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
     }
 }

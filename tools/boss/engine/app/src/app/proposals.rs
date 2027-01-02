@@ -490,30 +490,21 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: rpc::SubmitPropos
     let classified_routing = server_state
         .feature_flags
         .is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG);
-    let mechanical_bypass = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG);
-    let validated = match validate_submission_for_execution(
-        &work_db,
-        &caller.execution_id,
-        kind,
-        &payload,
-        classified_routing,
-        mechanical_bypass,
-    ) {
-        Ok(validated) => validated,
-        Err(field_errors) => {
-            let error = ProposalSubmissionError::validation(field_errors);
-            PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
-            tracing::debug!(
-                execution_id = %caller.execution_id,
-                kind = %kind,
-                fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
-                "submit_proposal rejected: payload validation failed",
-            );
-            return send_rejection(&sink, &request_id, error);
-        }
-    };
+    let validated =
+        match validate_submission_for_execution(&work_db, &caller.execution_id, kind, &payload, classified_routing) {
+            Ok(validated) => validated,
+            Err(field_errors) => {
+                let error = ProposalSubmissionError::validation(field_errors);
+                PROPOSAL_VALIDATION_FAILED.inc(&server_state.metrics);
+                tracing::debug!(
+                    execution_id = %caller.execution_id,
+                    kind = %kind,
+                    fields = ?error.field_errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
+                    "submit_proposal rejected: payload validation failed",
+                );
+                return send_rejection(&sink, &request_id, error);
+            }
+        };
 
     if let Some(short_result) = server_state
         .propose_runs
@@ -632,7 +623,6 @@ pub(super) fn validate_submission_for_execution(
     kind: ProposalKind,
     payload: &serde_json::Value,
     deferred_scope_classified_routing: bool,
-    allow_mechanical_refactor_file_count_bypass: bool,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     if kind != ProposalKind::ProjectPlan {
         return validate_payload_with_options(
@@ -646,12 +636,7 @@ pub(super) fn validate_submission_for_execution(
     let context = work_db
         .project_plan_validation_context(execution_id)
         .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
-    validate_project_plan_payload(
-        payload,
-        &context,
-        execution_id,
-        allow_mechanical_refactor_file_count_bypass,
-    )
+    validate_project_plan_payload(payload, &context, execution_id)
 }
 
 /// How a transport-independent submission ended, short of a refusal.
@@ -978,11 +963,6 @@ pub(super) async fn submit_for_caller(
         payload_json: plan_at_live_head.as_deref().unwrap_or(canonical_json),
         idempotency_key,
     };
-    let check_policy = boss_review_guide::ConciseCheckPolicy::from_concise_enabled(
-        server_state
-            .feature_flags
-            .is_enabled(boss_feature_flags::REVIEW_GUIDE_CONCISE_FORMAT_FLAG),
-    );
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -994,7 +974,6 @@ pub(super) async fn submit_for_caller(
             work_db,
             submission,
             boss_engine_completion::proposal_flags::proposal_apply_flags(&server_state.feature_flags),
-            check_policy,
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
         )
@@ -1019,9 +998,6 @@ pub(super) async fn submit_for_caller(
                 && kind == ProposalKind::ProjectPlan
                 && proposal.state == boss_protocol::ProposalState::Applied
                 && background_coordinator_enabled
-                && server_state
-                    .feature_flags
-                    .is_enabled(boss_feature_flags::PROJECT_PLAN_REVIEW_DELIVERY_FLAG)
             {
                 server_state.wake_bg_coordinator();
             }
@@ -1180,19 +1156,11 @@ pub(super) async fn submit_for_caller(
             // replay — including one landing after a crash between apply and
             // the finalize call below — must still reach it rather than
             // silently leaving the slot held.
-            // Gated on the same `worker_proposals` master flag +
-            // `run_done_proposals_seam` pair every other read site for this
-            // seam checks (`metadata_gate.rs`, `worker_signals.rs`,
-            // `pane_spawn.rs`): with the seam off, a `run_done` proposal
-            // still applies (the durable stamp `apply_run_done` writes is
-            // unconditional — see its doc comment) but must not tear the
-            // worker down or advance task state synchronously here. It
-            // falls back to the pre-existing health-alone read of the stamp
-            // inside the Stop-boundary satisfied-deliverable gate instead,
-            // exactly as it did before this seam's synchronous finalize
-            // existed.
+            // Delivered and blocked declarations finalize synchronously
+            // here. A `no-changes-needed` declaration still waits for the
+            // driver's Stop boundary (`run_done_declaration_accepted`).
             let finalize_run_done_declaration =
-                run_done_declaration_accepted(server_state, kind, proposal.state, &proposal.payload_json);
+                run_done_declaration_accepted(kind, proposal.state, &proposal.payload_json);
             // Mirror completion.rs's legacy marker-detector paths
             // (`file_worker_signal_attention` / `record_deferred_scope_item`):
             // both publish `AttentionItemCreated` on the work item's product
@@ -1357,15 +1325,11 @@ fn reporting_member_accepted(kind: ProposalKind, state: boss_protocol::ProposalS
 }
 
 fn run_done_declaration_accepted(
-    server_state: &ServerState,
     kind: ProposalKind,
     state: boss_protocol::ProposalState,
     canonical_json: &str,
 ) -> bool {
-    if kind != ProposalKind::RunDone
-        || state != boss_protocol::ProposalState::Applied
-        || !server_state.feature_flags.worker_terminal_policy().run_done
-    {
+    if kind != ProposalKind::RunDone || state != boss_protocol::ProposalState::Applied {
         return false;
     }
     // A small-overage acknowledgement is applied so the worker receives the
@@ -1386,10 +1350,8 @@ fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bo
 
 /// Whether this accepted effort escalation still owes a run release: it
 /// applied an effort change, or stored effort already covered the request.
-/// Discriminated by the durable `applied_ref` prefix, not
-/// the live `auto_apply_effort_escalation` flag: a flag-off attention-only
-/// submit stores `attn_…`, and replaying that key after the flag is turned
-/// on must not cancel the worker.
+/// Discriminated by the durable `applied_ref` prefix: an attention-only
+/// submit stores `attn_…`, and replaying that key must not cancel the worker.
 fn effort_escalation_run_release_owed(
     kind: ProposalKind,
     state: boss_protocol::ProposalState,
@@ -1422,7 +1384,7 @@ impl Accepted {
         let finalize_guide = guide_accepted(proposal.kind, proposal.state);
         let finalize_reporting_member = reporting_member_accepted(proposal.kind, proposal.state);
         let finalize_run_done_declaration =
-            run_done_declaration_accepted(server_state, proposal.kind, proposal.state, &proposal.payload_json);
+            run_done_declaration_accepted(proposal.kind, proposal.state, &proposal.payload_json);
         let finalize_effort_escalation =
             effort_escalation_run_release_owed(proposal.kind, proposal.state, proposal.applied_ref.as_deref());
         if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration || finalize_effort_escalation)

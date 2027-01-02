@@ -279,6 +279,22 @@ final class DiffMoveDisplayTests: XCTestCase {
         XCTAssertEqual(layout.position(of: DiffLineAddress(file: document.files[0].id, side: .old, lineNumber: 2))?.row, 3)
     }
 
+    func testMovedRowAccessibilityLabelRefreshesAfterPickingAndClearing() async throws {
+        let view = try await makeView(DiffDocument(patch: Data(Self.withinFile.utf8)))
+        view.linePickingEnabled = true
+        _ = view.bitmap(scale: 1)
+        let elements = view.canvas.accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        let row = try XCTUnwrap(elements.first {
+            $0.accessibilityRole() == .button && $0.accessibilityLabel()?.contains("moved to") == true
+        })
+        let original = try XCTUnwrap(row.accessibilityLabel())
+        let pick = try XCTUnwrap(row.accessibilityCustomActions()?.first { $0.name == "Pick Line" })
+        XCTAssertTrue(pick.handler?() == true)
+        XCTAssertTrue(row.accessibilityLabel()?.contains(", picked") == true)
+        view.clearPickedRange()
+        XCTAssertEqual(row.accessibilityLabel(), original)
+    }
+
     // MARK: Fixtures
 
     private static let withinFile = """

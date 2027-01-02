@@ -1,5 +1,8 @@
 //! Shared execution service contracts and worker-pool state.
 //! Concrete host operations remain in the host executor and upper adapters.
+//!
+//! [`WorkerPool::__fixture_claim_working`] is the always-compiled fixture
+//! claim used by the cfg-gated `claim_working` helper.
 
 mod worker_labels;
 pub use worker_labels::{worker_page_label, worker_pool_display_label};
@@ -535,20 +538,6 @@ pub trait CubeClient: Send + Sync {
     async fn rebase_workspace(&self, workspace_path: &Path, pr: u64) -> Result<RebaseOutcome> {
         let _ = (workspace_path, pr);
         Err(anyhow!("rebase_workspace is not supported by this CubeClient"))
-    }
-    /// Like [`Self::rebase_workspace`] but passes `--no-push`: run the
-    /// engine-direct structural rebase without advancing/pushing the boss
-    /// bookmark on a clean result, so the real PR branch is never mutated.
-    /// Used for the speculative/throwaway rebase the merge poller's
-    /// prediction sweep runs against in-review PRs to observe whether they
-    /// would conflict against current `main` (the conflict-against-main
-    /// result-gate layer of the merge-conflict-reduction design). Same
-    /// default-Err pattern as
-    /// `rebase_workspace` — only `CommandCubeClient` implements it for
-    /// real.
-    async fn rebase_workspace_no_push(&self, workspace_path: &Path, pr: u64) -> Result<RebaseOutcome> {
-        let _ = (workspace_path, pr);
-        Err(anyhow!("rebase_workspace_no_push is not supported by this CubeClient"))
     }
     /// Land whatever is now resolved in `workspace_path`'s working copy
     /// onto PR `pr`'s branch: advance the branch bookmark to `@` and push,
@@ -1185,19 +1174,38 @@ impl WorkerPool {
     /// interactive cap with live workers rather than lease-pending claims.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn claim_working(&self, execution_id: &str, preferred_workspace_id: Option<&str>) -> Option<String> {
+        self.__fixture_claim_working(execution_id, preferred_workspace_id).await
+    }
+
+    /// Fixture-only claim of a slot already marked working.
+    ///
+    /// Production callers must never call this; repository boundary checks
+    /// restrict access to `testonly` fixture adapters.
+    #[doc(hidden)]
+    #[doc(alias = "fixture_control")]
+    pub async fn __fixture_claim_working(
+        &self,
+        execution_id: &str,
+        preferred_workspace_id: Option<&str>,
+    ) -> Option<String> {
         let worker_id = self.claim_worker(execution_id, preferred_workspace_id).await?;
         self.mark_working(&worker_id).await;
         Some(worker_id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn idle_count(&self) -> usize {
+    #[doc(hidden)]
+    pub async fn __fixture_idle_count(&self) -> usize {
         let inner = self.inner.lock().await;
         inner
             .workers
             .iter()
             .filter(|worker| worker.execution_id.is_none())
             .count()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn idle_count(&self) -> usize {
+        self.__fixture_idle_count().await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1218,9 +1226,8 @@ pub fn slot_id_from_worker_id(worker_id: &str) -> Option<u8> {
 }
 
 pub use boss_engine_storage_values::pool_policy::{
-    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, kind_always_dispatches_on_pool_driver_with,
-    pool_dispatch_policy_for_worker_id, pool_dispatch_policy_for_worker_id_with, pool_driver_slug_for_execution_kind,
-    pool_driver_slug_for_execution_kind_with,
+    PoolDispatchPolicy, kind_always_dispatches_on_pool_driver, pool_dispatch_policy_for_worker_id,
+    pool_driver_slug_for_execution_kind,
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
