@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -78,6 +79,9 @@ struct MergeServices {
     /// a person's merge request is active. `None` disables GitHub label calls
     /// (unit/integration tests unless overridden).
     merge_priority_labels: Arc<std::sync::OnceLock<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>>,
+    /// Set while a background label reconciliation is running so passes skip
+    /// starting a second one instead of piling up work.
+    merge_priority_reconcile_in_progress: Arc<AtomicBool>,
 }
 
 impl MergeServices {
@@ -424,6 +428,16 @@ impl boss_engine_merge_intent_review::MainSnapshotSource for CubeLockfileVerifie
     }
 }
 
+/// Clears the in-progress marker when the background label reconcile task
+/// finishes, including on cancellation.
+struct ReconcileInProgressGuard(Arc<AtomicBool>);
+
+impl Drop for ReconcileInProgressGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl CoreSweepHost {
     /// The production host: conflict remediation is handed to a bounded
     /// background queue that drives the escalation ladder.
@@ -477,6 +491,7 @@ impl CoreSweepHost {
                 background_review: None,
                 draft_github: Arc::new(CommandGhRunner),
                 merge_priority_labels: Arc::new(std::sync::OnceLock::new()),
+                merge_priority_reconcile_in_progress: Arc::new(AtomicBool::new(false)),
             },
             feature_flags: None,
         }
@@ -485,15 +500,6 @@ impl CoreSweepHost {
     /// Publish drafts through `github` instead of the `gh` command.
     pub fn with_draft_github(mut self, github: Arc<dyn GhRunner>) -> Self {
         self.merge.draft_github = github;
-        self
-    }
-
-    /// Use `api` to manage the merge-requested PR priority label.
-    pub fn with_merge_priority_labels(
-        self,
-        api: Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>,
-    ) -> Self {
-        let _ = self.merge.merge_priority_labels.set(api);
         self
     }
 
@@ -913,7 +919,27 @@ impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
         let Some(api) = self.merge_priority_labels() else {
             return;
         };
-        let _ = boss_engine_merge_priority_label::reconcile_all_now(work_db, api.as_ref(), observed_labels).await;
+        if self
+            .merge
+            .merge_priority_reconcile_in_progress
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let guard = ReconcileInProgressGuard(self.merge.merge_priority_reconcile_in_progress.clone());
+        let work_db = work_db.clone();
+        let observed_labels = observed_labels.clone();
+        let features = self.feature_flags.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _ = boss_engine_merge_priority_label::reconcile_all_now(
+                &work_db,
+                api.as_ref(),
+                &observed_labels,
+                features.as_deref(),
+            )
+            .await;
+        });
     }
 
     fn queue_requeuer(&self) -> Option<&dyn boss_engine_merge_poller::queue_ci_contract::QueueRequeuer> {

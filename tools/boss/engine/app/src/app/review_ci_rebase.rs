@@ -966,6 +966,7 @@ async fn arm_after_ci_rebase(args: ArmAfterCiRebaseArgs, after_rebase: AfterReba
                     .event_bus(server_state.event_bus.clone())
                     .direct_merge_executor(server_state.direct_merge_executor.clone())
                     .maybe_merge_priority_labels(server_state.sweep_host.merge_priority_labels())
+                    .feature_flags(server_state.feature_flags.clone())
                     .publish_reason("ci_merge_rebase_armed")
                     .always_publish(true)
                     .release_deferred_conflict_on_refusal(false)

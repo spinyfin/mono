@@ -840,6 +840,7 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     .event_bus(server_state.event_bus.clone())
                     .direct_merge_executor(server_state.direct_merge_executor.clone())
                     .maybe_merge_priority_labels(server_state.sweep_host.merge_priority_labels())
+                    .feature_flags(server_state.feature_flags.clone())
                     .publish_reason("gh_merge_queue_submitted")
                     .always_publish(false)
                     .release_deferred_conflict_on_refusal(true)
@@ -921,6 +922,7 @@ pub(super) struct DirectMergeArmRequest {
     pub event_bus: Arc<EventBus>,
     pub direct_merge_executor: Arc<dyn merge_when_ready::DirectMergeExecutor>,
     pub merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
+    pub feature_flags: Arc<boss_feature_flags::FeatureFlagsStore>,
     pub publish_reason: &'static str,
     pub always_publish: bool,
     pub release_deferred_conflict_on_refusal: bool,
@@ -955,6 +957,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
         event_bus,
         direct_merge_executor,
         merge_priority_labels,
+        feature_flags,
         publish_reason,
         always_publish,
         release_deferred_conflict_on_refusal,
@@ -1258,6 +1261,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     work_db.clone(),
                     merge_priority_labels.clone(),
                     pr_url.clone(),
+                    Some(feature_flags.clone()),
                 );
             }
             tracing::info!(request_id = %request_id, elapsed_ms = record_started.elapsed().as_secs_f64() * 1000.0, "merge request durable write completed");
@@ -1331,6 +1335,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 work_db.clone(),
                 merge_priority_labels.clone(),
                 pr_url.clone(),
+                Some(feature_flags.clone()),
             );
             if let Some((classification, detail, head)) = failure_observation {
                 work_db.observe_direct_merge_attempt_failed(
@@ -1398,6 +1403,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 work_db.clone(),
                 merge_priority_labels.clone(),
                 pr_url.clone(),
+                Some(feature_flags.clone()),
             );
             if let Some((classification, detail, head)) = failure_observation {
                 work_db.observe_direct_merge_attempt_failed(
@@ -1468,6 +1474,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                     work_db.clone(),
                     merge_priority_labels.clone(),
                     pr_url.clone(),
+                    Some(feature_flags.clone()),
                 );
             }
             let confirmation_kept = conflict_released

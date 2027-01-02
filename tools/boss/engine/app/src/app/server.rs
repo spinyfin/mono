@@ -657,6 +657,16 @@ async fn serve_scoped(
         ServerStateOverrides {
             cube_client: overrides.cube_client,
             merge_probe: overrides.merge_probe,
+            merge_priority_labels: if overrides.merge_poll_probe.is_some() {
+                overrides.merge_priority_labels.clone()
+            } else {
+                Some(
+                    overrides
+                        .merge_priority_labels
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(boss_engine_merge_priority_label::GhMergePriorityLabelApi::new())),
+                )
+            },
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,
             capture_runtime: overrides.capture_runtime,
@@ -1636,20 +1646,6 @@ async fn serve_scoped(
     // cadence tiers — see `merge_poller::spawn_loop`. It stays idle (one
     // local-DB read, zero Trunk requests) until a `trunk_queue` product's
     // merge button records an active merge intent.
-    let merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>> =
-        if overrides.merge_poll_probe.is_some() {
-            overrides.merge_priority_labels.clone()
-        } else {
-            Some(
-                overrides
-                    .merge_priority_labels
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(boss_engine_merge_priority_label::GhMergePriorityLabelApi::new())),
-            )
-        };
-    if let Some(api) = merge_priority_labels {
-        server_state.sweep_host.set_merge_priority_labels(api);
-    }
     let merge_probe = overrides
         .merge_poll_probe
         .unwrap_or_else(|| Arc::new(CommandMergeProbe::new().with_feature_flags(server_state.feature_flags.clone())));

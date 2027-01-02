@@ -14,21 +14,32 @@
 //!   out of review), and manual label removals all self-heal.
 //! - **Crash safety:** before sending `POST .../labels`, the row is written as
 //!   `adding`. A failed call records the error and backs off without dropping
-//!   the tracked row. A 404 on `DELETE` (already absent or deleted PR) clears
-//!   tracking cleanly.
+//!   the tracked row. A tracked row is cleared only after a `DELETE` succeeds
+//!   (404 means already absent or deleted). A failed write of `adding` aborts
+//!   before the POST so a label can never exist without a tracking row.
+//! - **Kill switch:** [`MERGE_PRIORITY_LABELS`] gates adding the label at
+//!   runtime. Turning it off stops new adds but still removes labels already
+//!   tracked in `merge_priority_labels`.
+//! - **Bounded calls:** every GitHub label call runs under a short timeout so
+//!   a hung request records an error, releases the per-PR lock, and lets the
+//!   retry backoff apply.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use boss_feature_flags::FeatureFlagsStore;
 use boss_gh_telemetry::{callers, scope as gh_scope};
 use boss_github::gh_runner::{CommandGhRunner, GhRunner, gh_output, parse_http_status_from_stderr};
 use boss_github::pr_url::parse_pr_url_parts;
 use boss_work_db::{MERGE_PRIORITY_LABEL_PRESENT, MergePriorityLabelRecord, WorkDb};
 use tokio::sync::Mutex as AsyncMutex;
+
+mod flags;
+pub use flags::{FLAG_DECLARATION, MERGE_PRIORITY_LABELS};
 
 /// GitHub PR label that signals CI to run the PR's builds at merge-queue
 /// priority. Must stay in step with `CI_REMOTE_MERGE_REQUESTED_LABEL` in
@@ -42,6 +53,11 @@ pub const OBSERVED_LABELS_TRUNCATION_LIMIT: usize = 10;
 
 /// Minimum seconds between retry attempts after a failed GitHub label call.
 pub const RETRY_BACKOFF_SECS: i64 = 60;
+
+/// Upper bound on a single GitHub label add/remove call. A timeout is recorded
+/// as an error like any other failure so the retry backoff applies and the
+/// per-PR lock is released.
+pub const LABEL_API_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Abstraction over adding/removing a PR label on GitHub.
 #[async_trait]
@@ -82,10 +98,22 @@ impl MergePriorityLabelApi for GhMergePriorityLabelApi {
         };
         let path = format!("repos/{owner}/{repo}/issues/{number}/labels");
         let body = serde_json::json!({ "labels": [label] });
-        gh_scope(callers::MERGE_POLLER_SWEEP, self.runner.rest_post(&path, &body, None))
-            .await
-            .map(|_| ())
-            .map_err(|err| anyhow::anyhow!("failed to add label `{label}` to {pr_url}: {}", err.message))
+        match tokio::time::timeout(
+            LABEL_API_TIMEOUT,
+            gh_scope(callers::MERGE_POLLER_SWEEP, self.runner.rest_post(&path, &body, None)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(anyhow::anyhow!(
+                "failed to add label `{label}` to {pr_url}: {}",
+                err.message
+            )),
+            Err(_) => bail!(
+                "timed out after {}s adding label `{label}` to {pr_url}",
+                LABEL_API_TIMEOUT.as_secs()
+            ),
+        }
     }
 
     async fn remove_label(&self, pr_url: &str, label: &str) -> Result<()> {
@@ -94,7 +122,18 @@ impl MergePriorityLabelApi for GhMergePriorityLabelApi {
         };
         let path = format!("repos/{owner}/{repo}/issues/{number}/labels/{label}");
         let args = ["api", "-X", "DELETE", &path];
-        let output = gh_scope(callers::MERGE_POLLER_SWEEP, gh_output(&args)).await?;
+        let output = match tokio::time::timeout(
+            LABEL_API_TIMEOUT,
+            gh_scope(callers::MERGE_POLLER_SWEEP, gh_output(&args)),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => bail!(
+                "timed out after {}s removing label `{label}` from {pr_url}",
+                LABEL_API_TIMEOUT.as_secs()
+            ),
+        };
         if output.status.success() {
             return Ok(());
         }
@@ -169,6 +208,7 @@ pub async fn reconcile_one(
     observed_labels: Option<&[String]>,
     now_epoch_s: i64,
     bypass_backoff: bool,
+    features: Option<&FeatureFlagsStore>,
 ) -> ReconcileStats {
     let mut stats = ReconcileStats::default();
     if pr_url.trim().is_empty() || parse_pr_url_parts(pr_url).is_none() {
@@ -195,8 +235,9 @@ pub async fn reconcile_one(
         }
     };
     let observed = classify_observed(observed_labels);
+    let adding_enabled = features.is_none_or(|flags| flags.is_enabled(&MERGE_PRIORITY_LABELS));
 
-    if desired {
+    if desired && adding_enabled {
         if observed == ObservedLabel::Present {
             let needs_db_sync = record
                 .as_ref()
@@ -232,11 +273,23 @@ pub async fn reconcile_one(
             return stats;
         }
         // Record intent to add before calling GitHub so a crash mid-POST still
-        // leaves the PR tracked for cleanup after restart.
+        // leaves the PR tracked for cleanup after restart. If the intent cannot
+        // be persisted, do not send the POST: an untracked label would never be
+        // reconciled away.
         if let Err(err) = work_db.mark_merge_priority_label_adding(pr_url, now_epoch_s) {
             tracing::warn!(%pr_url, ?err, "merge priority label: failed to persist adding state");
+            stats.errors += 1;
+            return stats;
         }
-        match api.add_label(pr_url, MERGE_REQUESTED_LABEL).await {
+        let add_result =
+            match tokio::time::timeout(LABEL_API_TIMEOUT, api.add_label(pr_url, MERGE_REQUESTED_LABEL)).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "timed out after {}s adding label `{MERGE_REQUESTED_LABEL}` to {pr_url}",
+                    LABEL_API_TIMEOUT.as_secs()
+                )),
+            };
+        match add_result {
             Ok(()) => {
                 tracing::info!(%pr_url, label = MERGE_REQUESTED_LABEL, "merge priority label added");
                 if let Err(err) = work_db.mark_merge_priority_label_present(pr_url, now_epoch_s) {
@@ -256,20 +309,13 @@ pub async fn reconcile_one(
         return stats;
     }
 
-    // Not desired: clear if tracked.
+    // Not desired, or adding is switched off: remove any tracked label. The
+    // tracked row stays until DELETE succeeds; a stale probe from earlier in
+    // the pass cannot prove the label is gone because it may predate a POST.
     let Some(rec) = record else {
         stats.skipped += 1;
         return stats;
     };
-    if observed == ObservedLabel::Absent {
-        if let Err(err) = work_db.clear_merge_priority_label(pr_url) {
-            tracing::warn!(%pr_url, ?err, "merge priority label: failed to clear absent label record");
-            stats.errors += 1;
-        } else {
-            stats.synced_from_probe += 1;
-        }
-        return stats;
-    }
     if !bypass_backoff && in_retry_backoff(&rec, now_epoch_s) {
         stats.skipped += 1;
         return stats;
@@ -278,7 +324,15 @@ pub async fn reconcile_one(
         stats.skipped += 1;
         return stats;
     }
-    match api.remove_label(pr_url, MERGE_REQUESTED_LABEL).await {
+    let remove_result =
+        match tokio::time::timeout(LABEL_API_TIMEOUT, api.remove_label(pr_url, MERGE_REQUESTED_LABEL)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out after {}s removing label `{MERGE_REQUESTED_LABEL}` from {pr_url}",
+                LABEL_API_TIMEOUT.as_secs()
+            )),
+        };
+    match remove_result {
         Ok(()) => {
             tracing::info!(%pr_url, label = MERGE_REQUESTED_LABEL, "merge priority label removed");
             if let Err(err) = work_db.clear_merge_priority_label(pr_url) {
@@ -305,6 +359,7 @@ pub async fn reconcile_all(
     api: &dyn MergePriorityLabelApi,
     observed_labels: &HashMap<String, Vec<String>>,
     now_epoch_s: i64,
+    features: Option<&FeatureFlagsStore>,
 ) -> ReconcileStats {
     let mut urls = BTreeSet::new();
     match work_db.merge_priority_label_desired_prs() {
@@ -322,7 +377,7 @@ pub async fn reconcile_all(
     let mut total = ReconcileStats::default();
     for pr_url in urls {
         let observed = observed_labels.get(&pr_url).map(Vec::as_slice);
-        let one = reconcile_one(work_db, api, &pr_url, observed, now_epoch_s, false).await;
+        let one = reconcile_one(work_db, api, &pr_url, observed, now_epoch_s, false, features).await;
         total.added += one.added;
         total.removed += one.removed;
         total.synced_from_probe += one.synced_from_probe;
@@ -334,18 +389,30 @@ pub async fn reconcile_all(
 
 /// Immediately reconcile `pr_url` after Merge is pressed, bypassing backoff.
 /// Never returns an error; failures are logged and retried by reconciliation.
-pub async fn mark_pr_now(work_db: &WorkDb, api: &dyn MergePriorityLabelApi, pr_url: &str) {
-    let _ = reconcile_one(work_db, api, pr_url, None, now_epoch_secs(), true).await;
+pub async fn mark_pr_now(
+    work_db: &WorkDb,
+    api: &dyn MergePriorityLabelApi,
+    pr_url: &str,
+    features: Option<&FeatureFlagsStore>,
+) {
+    let _ = reconcile_one(work_db, api, pr_url, None, now_epoch_secs(), true, features).await;
 }
 
 /// Fire-and-forget wrapper used by the Merge press handlers so a slow or
-/// failing label call never blocks or delays the merge or repair push.
-pub fn spawn_mark_pr_now(work_db: Arc<WorkDb>, api: Option<Arc<dyn MergePriorityLabelApi>>, pr_url: String) {
+/// failing label call never blocks or delays the merge or repair push. The
+/// kill switch is read inside the spawned task so a toggle takes effect on the
+/// next press without a restart.
+pub fn spawn_mark_pr_now(
+    work_db: Arc<WorkDb>,
+    api: Option<Arc<dyn MergePriorityLabelApi>>,
+    pr_url: String,
+    features: Option<Arc<FeatureFlagsStore>>,
+) {
     let Some(api) = api else {
         return;
     };
     boss_task_scope::spawn(async move {
-        mark_pr_now(&work_db, api.as_ref(), &pr_url).await;
+        mark_pr_now(&work_db, api.as_ref(), &pr_url, features.as_deref()).await;
     });
 }
 
@@ -354,20 +421,24 @@ pub async fn reconcile_all_now(
     work_db: &WorkDb,
     api: &dyn MergePriorityLabelApi,
     observed_labels: &HashMap<String, Vec<String>>,
+    features: Option<&FeatureFlagsStore>,
 ) -> ReconcileStats {
-    reconcile_all(work_db, api, observed_labels, now_epoch_secs()).await
+    reconcile_all(work_db, api, observed_labels, now_epoch_secs(), features).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use boss_work_db::{MergePreparationFailure, WorkItemPatch};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
     struct FakeLabelApi {
         calls: Mutex<Vec<(String, String, String)>>,
         fail_next_add: Mutex<Option<String>>,
         fail_next_remove: Mutex<Option<String>>,
+        hang_next_add: AtomicBool,
+        hang_next_remove: AtomicBool,
     }
 
     impl FakeLabelApi {
@@ -387,6 +458,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(("add".into(), pr_url.into(), label.into()));
+            if self.hang_next_add.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if let Some(msg) = self.fail_next_add.lock().unwrap().take() {
                 bail!("{msg}");
             }
@@ -398,6 +472,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(("remove".into(), pr_url.into(), label.into()));
+            if self.hang_next_remove.swap(false, Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if let Some(msg) = self.fail_next_remove.lock().unwrap().take() {
                 bail!("{msg}");
             }
@@ -409,6 +486,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         (dir, db)
+    }
+
+    fn flags_store(dir: &tempfile::TempDir) -> FeatureFlagsStore {
+        let specs = crate::flags::FLAGS.iter().map(|entry| entry.spec.clone()).collect();
+        let store = FeatureFlagsStore::with_registries(dir.path().join("feature-flags.toml"), specs, Vec::new());
+        store.load().unwrap();
+        store
     }
 
     fn seed_review_chore(db: &WorkDb, title: &str, pr_url: &str) -> String {
@@ -435,7 +519,7 @@ mod tests {
         db.record_merge_intent(&task, pr, Some("sha1")).unwrap();
 
         let empty = HashMap::new();
-        let stats = reconcile_all(&db, &api, &empty, 1_000).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
         assert_eq!(stats.added, 1);
         assert_eq!(
             api.calls(),
@@ -448,13 +532,13 @@ mod tests {
 
         // Second reconcile without drift does not call GitHub again.
         api.clear_calls();
-        let stats = reconcile_all(&db, &api, &empty, 1_010).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_010, None).await;
         assert_eq!(stats.added, 0);
         assert!(api.calls().is_empty());
 
         // Ending the intent removes the label and clears the tracked row.
         db.withdraw_merge_request(&task).unwrap();
-        let stats = reconcile_all(&db, &api, &empty, 1_020).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_020, None).await;
         assert_eq!(stats.removed, 1);
         assert_eq!(
             api.calls(),
@@ -473,7 +557,7 @@ mod tests {
         let empty = HashMap::new();
 
         *api.fail_next_add.lock().unwrap() = Some("HTTP 503".into());
-        let stats = reconcile_all(&db, &api, &empty, 1_000).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
         assert_eq!(stats.errors, 1);
         let rec = db.merge_priority_label_record(pr).unwrap().unwrap();
         assert_eq!(rec.state, boss_work_db::MERGE_PRIORITY_LABEL_ADDING);
@@ -481,12 +565,12 @@ mod tests {
 
         // Inside backoff window: skipped.
         api.clear_calls();
-        let stats = reconcile_all(&db, &api, &empty, 1_030).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_030, None).await;
         assert_eq!(stats.skipped, 1);
         assert!(api.calls().is_empty());
 
         // After backoff window: retried and succeeds.
-        let stats = reconcile_all(&db, &api, &empty, 1_061).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_061, None).await;
         assert_eq!(stats.added, 1);
         assert_eq!(
             db.merge_priority_label_record(pr).unwrap().unwrap().state,
@@ -504,15 +588,15 @@ mod tests {
         .unwrap();
         api.clear_calls();
         *api.fail_next_remove.lock().unwrap() = Some("HTTP 502".into());
-        let stats = reconcile_all(&db, &api, &empty, 2_000).await;
+        let stats = reconcile_all(&db, &api, &empty, 2_000, None).await;
         assert_eq!(stats.errors, 1);
         assert!(db.merge_priority_label_record(pr).unwrap().is_some());
 
         api.clear_calls();
-        assert_eq!(reconcile_all(&db, &api, &empty, 2_020).await.skipped, 1);
+        assert_eq!(reconcile_all(&db, &api, &empty, 2_020, None).await.skipped, 1);
         assert!(api.calls().is_empty());
 
-        let stats = reconcile_all(&db, &api, &empty, 2_061).await;
+        let stats = reconcile_all(&db, &api, &empty, 2_061, None).await;
         assert_eq!(stats.removed, 1);
         assert!(db.merge_priority_label_record(pr).unwrap().is_none());
     }
@@ -527,7 +611,7 @@ mod tests {
         db.mark_merge_priority_label_adding(pr, 500).unwrap();
 
         let empty = HashMap::new();
-        let stats = reconcile_all(&db, &api, &empty, 600).await;
+        let stats = reconcile_all(&db, &api, &empty, 600, None).await;
         assert_eq!(stats.removed, 1);
         assert_eq!(
             api.calls(),
@@ -551,14 +635,14 @@ mod tests {
             pr.into(),
             (0..OBSERVED_LABELS_TRUNCATION_LIMIT).map(|i| format!("l{i}")).collect(),
         );
-        let stats = reconcile_all(&db, &api, &truncated, 1_010).await;
+        let stats = reconcile_all(&db, &api, &truncated, 1_010, None).await;
         assert_eq!(stats.added, 0);
         assert!(api.calls().is_empty());
 
         // Short list without merge-requested: definitive drift -> re-add.
         let mut missing = HashMap::new();
         missing.insert(pr.into(), vec!["bug".into()]);
-        let stats = reconcile_all(&db, &api, &missing, 1_020).await;
+        let stats = reconcile_all(&db, &api, &missing, 1_020, None).await;
         assert_eq!(stats.added, 1);
         assert_eq!(
             api.calls(),
@@ -570,7 +654,7 @@ mod tests {
         api.clear_calls();
         let mut present = HashMap::new();
         present.insert(pr.into(), vec![MERGE_REQUESTED_LABEL.into()]);
-        let stats = reconcile_all(&db, &api, &present, 1_040).await;
+        let stats = reconcile_all(&db, &api, &present, 1_040, None).await;
         assert_eq!(stats.synced_from_probe, 1);
         assert!(api.calls().is_empty());
         assert_eq!(
@@ -588,13 +672,13 @@ mod tests {
         db.begin_merge_preparation(&task, pr, "Rebasing onto main").unwrap();
 
         let empty = HashMap::new();
-        let stats = reconcile_all(&db, &api, &empty, 1_000).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
         assert_eq!(stats.added, 1);
 
         db.fail_merge_preparation(&task, pr, MergePreparationFailure::BaseUpdate, "failed")
             .unwrap();
         api.clear_calls();
-        let stats = reconcile_all(&db, &api, &empty, 1_010).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_010, None).await;
         assert_eq!(stats.removed, 1);
         assert!(db.merge_priority_label_record(pr).unwrap().is_none());
     }
@@ -615,7 +699,7 @@ mod tests {
             .unwrap();
 
         let empty = HashMap::new();
-        let stats = reconcile_all(&db, &api, &empty, 1_000).await;
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
         assert_eq!(stats.added, 0);
         assert!(api.calls().is_empty());
     }
@@ -631,29 +715,189 @@ mod tests {
         db.record_merge_intent(&second, pr, Some("sha1")).unwrap();
         let empty = HashMap::new();
 
-        assert_eq!(reconcile_all(&db, &api, &empty, 1_000).await.added, 1);
+        assert_eq!(reconcile_all(&db, &api, &empty, 1_000, None).await.added, 1);
         api.clear_calls();
 
         db.withdraw_merge_request(&first).unwrap();
-        assert_eq!(reconcile_all(&db, &api, &empty, 1_010).await.removed, 0);
+        assert_eq!(reconcile_all(&db, &api, &empty, 1_010, None).await.removed, 0);
         assert!(api.calls().is_empty());
 
         db.withdraw_merge_request(&second).unwrap();
-        assert_eq!(reconcile_all(&db, &api, &empty, 1_020).await.removed, 1);
+        assert_eq!(reconcile_all(&db, &api, &empty, 1_020, None).await.removed, 1);
     }
 
     #[tokio::test]
-    async fn clear_from_probe_avoids_delete_when_label_already_absent() {
+    async fn stale_absent_probe_still_deletes_label_added_by_immediate_press() {
         let (_dir, db) = open_db();
         let api = FakeLabelApi::default();
         let pr = "https://github.com/spinyfin/mono/pull/108";
-        db.mark_merge_priority_label_present(pr, 1_000).unwrap();
+        let task = seed_review_chore(&db, "PR 108", pr);
+        db.record_merge_intent(&task, pr, Some("sha1")).unwrap();
 
-        let mut absent = HashMap::new();
-        absent.insert(pr.into(), vec!["documentation".into()]);
-        let stats = reconcile_all(&db, &api, &absent, 1_010).await;
-        assert_eq!(stats.synced_from_probe, 1);
+        // The pass probed an unlabelled PR, then Merge was pressed and the
+        // immediate path added the label before this reconcile ran.
+        let mut stale_absent = HashMap::new();
+        stale_absent.insert(pr.to_owned(), vec!["documentation".to_owned()]);
+        mark_pr_now(&db, &api, pr, None).await;
+        assert_eq!(
+            api.calls(),
+            vec![("add".into(), pr.into(), MERGE_REQUESTED_LABEL.into())]
+        );
+        assert!(db.merge_priority_label_record(pr).unwrap().is_some());
+
+        // The request ends, and the same pass reconciles with its stale probe
+        // that says the label is absent. The row must not be dropped without a
+        // DELETE, or the label would stay on GitHub forever.
+        db.withdraw_merge_request(&task).unwrap();
+        api.clear_calls();
+        let stats = reconcile_all(&db, &api, &stale_absent, 1_010, None).await;
+        assert_eq!(stats.removed, 1);
+        assert_eq!(
+            api.calls(),
+            vec![("remove".into(), pr.into(), MERGE_REQUESTED_LABEL.into())]
+        );
+        assert!(db.merge_priority_label_record(pr).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_adding_write_does_not_send_post() {
+        let (_dir, db) = open_db();
+        let api = FakeLabelApi::default();
+        let pr = "https://github.com/spinyfin/mono/pull/109";
+        let task = seed_review_chore(&db, "PR 109", pr);
+        db.record_merge_intent(&task, pr, Some("sha1")).unwrap();
+        // Reject inserts into the tracking table while reads still work, so
+        // persisting the `adding` intent fails.
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "CREATE TRIGGER reject_adding_insert BEFORE INSERT ON merge_priority_labels BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                [],
+            )
+            .unwrap();
+        }
+
+        let empty = HashMap::new();
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
+        assert_eq!(stats.errors, 1);
+        assert!(
+            api.calls().is_empty(),
+            "a label must not be posted when its tracking row cannot be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_switch_off_stops_adds_and_removes_tracked_labels_at_runtime() {
+        let (dir, db) = open_db();
+        let store = flags_store(&dir);
+        let api = FakeLabelApi::default();
+        let pr_one = "https://github.com/spinyfin/mono/pull/110";
+        let pr_two = "https://github.com/spinyfin/mono/pull/111";
+        let task_one = seed_review_chore(&db, "PR 110", pr_one);
+        let task_two = seed_review_chore(&db, "PR 111", pr_two);
+        db.record_merge_intent(&task_one, pr_one, Some("sha1")).unwrap();
+        assert!(store.is_enabled(&MERGE_PRIORITY_LABELS));
+
+        let empty = HashMap::new();
+        let stats = reconcile_all(&db, &api, &empty, 1_000, Some(&store)).await;
+        assert_eq!(stats.added, 1);
+        assert_eq!(
+            api.calls(),
+            vec![("add".into(), pr_one.into(), MERGE_REQUESTED_LABEL.into())]
+        );
+
+        // Switch off: the already-tracked label is removed and no new label is
+        // added for another active request, so no PR remains at priority 20.
+        db.record_merge_intent(&task_two, pr_two, Some("sha1")).unwrap();
+        store.set(MERGE_PRIORITY_LABELS.name(), false).unwrap();
+        api.clear_calls();
+        let stats = reconcile_all(&db, &api, &empty, 1_010, Some(&store)).await;
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.removed, 1);
+        assert_eq!(
+            api.calls(),
+            vec![("remove".into(), pr_one.into(), MERGE_REQUESTED_LABEL.into())]
+        );
+        assert!(db.merge_priority_label_record(pr_one).unwrap().is_none());
+        assert!(db.merge_priority_label_record(pr_two).unwrap().is_none());
+
+        // Switch back on at runtime: both active requests are labelled again.
+        store.set(MERGE_PRIORITY_LABELS.name(), true).unwrap();
+        api.clear_calls();
+        let stats = reconcile_all(&db, &api, &empty, 1_020, Some(&store)).await;
+        assert_eq!(stats.added, 2);
+    }
+
+    #[tokio::test]
+    async fn merge_press_add_is_skipped_while_switch_is_off() {
+        let (dir, db) = open_db();
+        let store = flags_store(&dir);
+        let api = FakeLabelApi::default();
+        let pr = "https://github.com/spinyfin/mono/pull/112";
+        let task = seed_review_chore(&db, "PR 112", pr);
+        db.record_merge_intent(&task, pr, Some("sha1")).unwrap();
+
+        store.set(MERGE_PRIORITY_LABELS.name(), false).unwrap();
+        mark_pr_now(&db, &api, pr, Some(&store)).await;
         assert!(api.calls().is_empty());
+        assert!(db.merge_priority_label_record(pr).unwrap().is_none());
+
+        store.set(MERGE_PRIORITY_LABELS.name(), true).unwrap();
+        mark_pr_now(&db, &api, pr, Some(&store)).await;
+        assert_eq!(
+            api.calls(),
+            vec![("add".into(), pr.into(), MERGE_REQUESTED_LABEL.into())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_add_times_out_records_error_and_can_be_retried() {
+        let (_dir, db) = open_db();
+        let api = FakeLabelApi::default();
+        let pr = "https://github.com/spinyfin/mono/pull/113";
+        let task = seed_review_chore(&db, "PR 113", pr);
+        db.record_merge_intent(&task, pr, Some("sha1")).unwrap();
+        let empty = HashMap::new();
+
+        api.hang_next_add.store(true, Ordering::SeqCst);
+        let stats = reconcile_all(&db, &api, &empty, 1_000, None).await;
+        assert_eq!(stats.errors, 1);
+        let rec = db.merge_priority_label_record(pr).unwrap().unwrap();
+        assert!(
+            rec.last_error.as_deref().unwrap().contains("timed out"),
+            "timeout must be recorded as the error: {:?}",
+            rec.last_error
+        );
+
+        // Inside backoff: skipped. After backoff: retried (the per-PR lock was
+        // released when the timed-out call returned) and succeeds.
+        let stats = reconcile_all(&db, &api, &empty, 1_030, None).await;
+        assert_eq!(stats.skipped, 1);
+        let stats = reconcile_all(&db, &api, &empty, 1_061, None).await;
+        assert_eq!(stats.added, 1);
+        assert_eq!(
+            db.merge_priority_label_record(pr).unwrap().unwrap().state,
+            MERGE_PRIORITY_LABEL_PRESENT
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_remove_times_out_records_error_and_can_be_retried() {
+        let (_dir, db) = open_db();
+        let api = FakeLabelApi::default();
+        let pr = "https://github.com/spinyfin/mono/pull/114";
+        db.mark_merge_priority_label_present(pr, 1_000).unwrap();
+        let empty = HashMap::new();
+
+        api.hang_next_remove.store(true, Ordering::SeqCst);
+        let stats = reconcile_all(&db, &api, &empty, 2_000, None).await;
+        assert_eq!(stats.errors, 1);
+        let rec = db.merge_priority_label_record(pr).unwrap().unwrap();
+        assert!(rec.last_error.as_deref().unwrap().contains("timed out"));
+        assert!(db.merge_priority_label_record(pr).unwrap().is_some());
+
+        let stats = reconcile_all(&db, &api, &empty, 2_061, None).await;
+        assert_eq!(stats.removed, 1);
         assert!(db.merge_priority_label_record(pr).unwrap().is_none());
     }
 }
