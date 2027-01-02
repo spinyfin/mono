@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type StoredExecutions = HashMap<(String, String), Vec<u8>>;
 
@@ -1015,15 +1016,26 @@ async fn grok_spawn_stops_waiting_once_the_delivered_marker_appears() {
     );
 }
 
-static REPLICA_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct RestoreBatchedSwitchOn;
+
+impl Drop for RestoreBatchedSwitchOn {
+    fn drop(&mut self) {
+        // The process-wide AtomicBool is also written by spawn apply. Take the
+        // same lock so restore cannot flip the switch between another test's
+        // apply and its assertion. Re-entrant when that test already holds it.
+        let _switch_lock = super::hold_replica_switch_lock();
+        boss_engine_driver::codex::set_batched_command_results_enabled(true);
+    }
+}
 
 #[tokio::test]
 async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
-    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
+    let _restore = RestoreBatchedSwitchOn;
     let root = tempfile::tempdir().unwrap();
-    // Acquire the shared HOME lock before choosing the fixture path: the Kiro
-    // permissions fixture temporarily replaces HOME while holding this lock.
+    // Grok spawn tests take the homes lock and then apply replica switches.
+    // Take homes first so this test's replica lock cannot invert that order.
     let _env = grok_env(&root.path().join("grok-homes"), root.path());
+    let _switch_lock = super::hold_replica_switch_lock();
     let host_bk = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1075,9 +1087,17 @@ async fn replica_kill_switch_stops_the_buildkite_cli_link_on_a_remote_host() {
     assert!(links[1].as_ref().is_some_and(|source| source.ends_with("bk.yaml")));
 }
 
+fn replica_switch_diag(test: &str, before: bool, after: bool, path: &Path) -> String {
+    let contents = std::fs::read_to_string(path).unwrap_or_else(|error| format!("<read error: {error}>"));
+    format!(
+        "HOST_EXEC_FLAKE_DIAG {test} before={before} after={after} replica_path={path:?} replica_contents={contents:?}"
+    )
+}
+
 #[tokio::test]
 async fn replica_switches_apply_codex_batched_command_results_flag() {
-    let _switch_lock = REPLICA_SWITCH_LOCK.lock().await;
+    let _switch_lock = super::hold_replica_switch_lock();
+    let _restore = RestoreBatchedSwitchOn;
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("events.sock");
     let mut env = BTreeMap::from([(
@@ -1085,11 +1105,24 @@ async fn replica_switches_apply_codex_batched_command_results_flag() {
         "codex_batched_command_results = false\n".to_owned(),
     )]);
     super::materialise_feature_flags_replica(&mut env, Some(&socket), None).unwrap();
+    let before = boss_engine_driver::codex::batched_command_results_switch_enabled();
     super::apply_replica_switches(&env);
     let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket);
-    let flags = boss_feature_flags::FeatureFlagsStore::new(path);
+    let flags = boss_feature_flags::FeatureFlagsStore::new(path.clone());
+    let after = boss_engine_driver::codex::batched_command_results_switch_enabled();
+    if flags.peek_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG) || after {
+        eprintln!(
+            "{}",
+            replica_switch_diag(
+                "replica_switches_apply_codex_batched_command_results_flag",
+                before,
+                after,
+                &path
+            )
+        );
+    }
     assert!(!flags.peek_enabled(boss_feature_flags::CODEX_BATCHED_COMMAND_RESULTS_FLAG));
-    assert!(!boss_engine_driver::codex::batched_command_results_switch_enabled());
+    assert!(!after, "process switch must stay off until this test restores it");
 
     // Restore default on for the process.
     let mut env_on = BTreeMap::from([(
@@ -1099,6 +1132,73 @@ async fn replica_switches_apply_codex_batched_command_results_flag() {
     super::materialise_feature_flags_replica(&mut env_on, Some(&socket), None).unwrap();
     super::apply_replica_switches(&env_on);
     assert!(boss_engine_driver::codex::batched_command_results_switch_enabled());
+}
+
+/// Spawn's `apply_replica_switches` shares the process-wide switch. Without the
+/// lock, a concurrent apply of the default-on replica flips the switch between
+/// this test's apply and its assertion.
+#[tokio::test]
+async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
+    let _restore = RestoreBatchedSwitchOn;
+    let root = tempfile::tempdir().unwrap();
+    let socket_off = root.path().join("off.sock");
+    let socket_on = root.path().join("on.sock");
+    let mut env_off = BTreeMap::from([(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+        "codex_batched_command_results = false\n".to_owned(),
+    )]);
+    let mut env_on = BTreeMap::from([(
+        boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_TOML_ENV.to_owned(),
+        String::new(),
+    )]);
+    super::materialise_feature_flags_replica(&mut env_off, Some(&socket_off), None).unwrap();
+    super::materialise_feature_flags_replica(&mut env_on, Some(&socket_on), None).unwrap();
+
+    let hold = super::hold_replica_switch_lock();
+    super::apply_replica_switches(&env_off);
+    assert!(!boss_engine_driver::codex::batched_command_results_switch_enabled());
+
+    let (before_lock_tx, before_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (applied_tx, applied_rx) = std::sync::mpsc::sync_channel(1);
+    let env_on_thread = env_on.clone();
+    let thread = std::thread::spawn(move || {
+        super::notify_before_replica_lock(before_lock_tx);
+        super::replica_switch_lock::observe_next_apply(applied_tx);
+        super::apply_replica_switches(&env_on_thread);
+        done_tx.send(()).unwrap();
+    });
+    before_lock_rx
+        .recv()
+        .expect("apply_replica_switches must attempt to acquire the replica switch lock");
+    assert!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(),
+        "concurrent apply_replica_switches must wait for hold_replica_switch_lock"
+    );
+    assert!(
+        !boss_engine_driver::codex::batched_command_results_switch_enabled(),
+        "spawn apply must not run while the replica-switch test holds the lock"
+    );
+    drop(hold);
+    done_rx.recv().unwrap();
+    thread.join().unwrap();
+    let applied_on = applied_rx.recv().unwrap();
+    if !applied_on {
+        let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket_on);
+        eprintln!(
+            "{}",
+            replica_switch_diag(
+                "replica_switch_lock_blocks_a_concurrent_spawn_apply",
+                false,
+                applied_on,
+                &path
+            )
+        );
+    }
+    assert!(
+        applied_on,
+        "blocked spawn apply must apply the default-on replica once the lock is released"
+    );
 }
 
 #[test]
@@ -1466,6 +1566,79 @@ async fn failed_reclaim_is_recorded_and_retried() {
     assert_eq!(supervisor.sweep().await.len(), 1);
 }
 
+fn unique_execution_id() -> String {
+    format!("exec_test_{}", test_serial().replace('-', "_"))
+}
+
+fn parse_surviving_pids(reason: &str) -> Vec<u32> {
+    let Some(start) = reason.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = reason[start..].find(']') else {
+        return Vec::new();
+    };
+    reason[start + 1..start + end]
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect()
+}
+
+fn process_run_id_diag(pid: u32) -> String {
+    let snapshot = crate::process::process_snapshot(pid as i32);
+    let (ppid, command) = match snapshot {
+        Ok(info) => (
+            info.ppid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
+            info.command,
+        ),
+        Err(error) => ("?".into(), format!("<snapshot error: {error}>")),
+    };
+    let state = std::process::Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        })
+        .unwrap_or_else(|| "?".into());
+    let run_id = boss_run_id_of(pid).unwrap_or_else(|| "<none>".into());
+    format!("pid={pid} ppid={ppid} state={state} command={command:?} BOSS_RUN_ID={run_id}")
+}
+
+fn boss_run_id_of(pid: u32) -> Option<String> {
+    if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) {
+        return bytes
+            .split(|b| *b == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix("BOSS_RUN_ID=").map(str::to_owned));
+    }
+    let output = std::process::Command::new("ps")
+        .args(["eww", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("BOSS_RUN_ID=").map(str::to_owned))
+}
+
+fn stop_sleeper_diag(test: &str, sleeper_pid: u32, reason: &str) -> String {
+    let mut pids = parse_surviving_pids(reason);
+    if !pids.contains(&sleeper_pid) {
+        pids.push(sleeper_pid);
+    }
+    let processes = pids
+        .iter()
+        .map(|pid| process_run_id_diag(*pid))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("HOST_EXEC_FLAKE_DIAG {test} sleeper_pid={sleeper_pid} reason={reason:?} processes=[{processes}]")
+}
+
 /// Codex strips `*TOKEN*` from tool shells, so a reparented background
 /// shell carries only the run id. Stop must still signal it.
 #[tokio::test]
@@ -1476,16 +1649,108 @@ async fn stop_signals_a_reparented_shell_that_carries_only_the_run_id() {
     fake.manage_processes.store(true, std::sync::atomic::Ordering::Relaxed);
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Alive);
+    let execution_id = unique_execution_id();
+    update(&supervisor.store, |record| record.execution_id = execution_id.clone());
     // The shared guard kills the session on drop and waits, so an early
     // panic cannot leave the sleeper behind. It lives in `boss-engine-test-process`
     // because `boss-engine-completion`, which depends on this crate, shares it.
     let mut shell = boss_engine_test_process::spawn_setsid_sleeper(root.path().join("worker"), |command| {
+        command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+    });
+    let sleeper_pid = shell.id();
+    let result = supervisor.execute(&stop_command(), false, 1).await;
+    let exited = shell.try_wait().unwrap().is_some();
+    if result.code != ResultCode::Ok as i32 || !exited {
+        eprintln!(
+            "{}",
+            stop_sleeper_diag(
+                "stop_signals_a_reparented_shell_that_carries_only_the_run_id",
+                sleeper_pid,
+                &result.reason
+            )
+        );
+    }
+    assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
+    assert!(exited, "the run-id-only shell was signalled by stop");
+}
+
+/// Cleanup scans the whole host for `BOSS_RUN_ID`. A shared literal would
+/// collide with a concurrent `--runs_per_test` copy of this test.
+#[tokio::test]
+async fn stop_run_id_cleanup_ignores_a_foreign_exec_test_sleeper() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTmux::default());
+    live(&fake);
+    fake.manage_processes.store(true, std::sync::atomic::Ordering::Relaxed);
+    let supervisor = supervisor(root.path(), fake).await;
+    seed(&supervisor.store, Phase::Alive);
+    let execution_id = unique_execution_id();
+    update(&supervisor.store, |record| record.execution_id = execution_id.clone());
+    let mut owned = boss_engine_test_process::spawn_setsid_sleeper(root.path().join("worker"), |command| {
+        command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+    });
+    // A concurrent `--runs_per_test` copy lives in its own workspace; the
+    // collision is the host-wide `BOSS_RUN_ID` scan, not workspace occupancy.
+    let foreign_dir = tempfile::tempdir().unwrap();
+    let mut foreign = boss_engine_test_process::spawn_setsid_sleeper(foreign_dir.path(), |command| {
         command.env("BOSS_RUN_ID", "exec_test").env_remove("BOSS_SPAWN_TOKEN");
     });
     let result = supervisor.execute(&stop_command(), false, 1).await;
-    let exited = shell.try_wait().unwrap().is_some();
+    let owned_exited = owned.try_wait().unwrap().is_some();
+    let foreign_alive = foreign.try_wait().unwrap().is_none();
+    if result.code != ResultCode::Ok as i32 || !owned_exited || !foreign_alive {
+        eprintln!(
+            "{}",
+            stop_sleeper_diag(
+                "stop_run_id_cleanup_ignores_a_foreign_exec_test_sleeper",
+                owned.id(),
+                &result.reason
+            )
+        );
+        eprintln!(
+            "HOST_EXEC_FLAKE_DIAG stop_run_id_cleanup_ignores_a_foreign_exec_test_sleeper foreign={}",
+            process_run_id_diag(foreign.id())
+        );
+    }
     assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
-    assert!(exited, "the run-id-only shell was signalled by stop");
+    assert!(owned_exited, "the owned run-id shell was signalled by stop");
+    assert!(foreign_alive, "a foreign exec_test sleeper must not be signalled");
+}
+
+/// Force two host-wide id scans to overlap while both matching sessions exist.
+/// The terminated-pid assertion prevents an unreadable environment from making
+/// this experiment pass without ever exercising identity-based signalling.
+#[tokio::test]
+async fn overlapping_run_id_cleanups_signal_shared_id_sleepers() {
+    for round in 0..10 {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let execution_id = unique_execution_id();
+        let mut first = boss_engine_test_process::spawn_setsid_sleeper(first_dir.path(), |command| {
+            command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+        });
+        let mut second = boss_engine_test_process::spawn_setsid_sleeper(second_dir.path(), |command| {
+            command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+        });
+        let (first_result, second_result) = tokio::join!(
+            boss_worker_processes::cleanup("BOSS_RUN_ID", &execution_id, first_dir.path().to_str().unwrap()),
+            boss_worker_processes::cleanup("BOSS_RUN_ID", &execution_id, second_dir.path().to_str().unwrap()),
+        );
+        let first_result = first_result.expect("first overlapping cleanup");
+        let second_result = second_result.expect("second overlapping cleanup");
+        eprintln!("shared-id overlap round={round} first={first_result:?} second={second_result:?}");
+        let terminated = [first_result.terminated, second_result.terminated].concat();
+        assert!(
+            terminated.contains(&first.id()),
+            "scan must identify and signal the first sleeper"
+        );
+        assert!(
+            terminated.contains(&second.id()),
+            "scan must identify and signal the second sleeper"
+        );
+        assert!(first.try_wait().unwrap().is_some());
+        assert!(second.try_wait().unwrap().is_some());
+    }
 }
 
 #[tokio::test]
