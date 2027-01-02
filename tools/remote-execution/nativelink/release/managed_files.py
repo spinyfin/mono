@@ -23,5 +23,6 @@ def paths(host):
         }
     return {
         "worker.json5": (root / "worker.json5", 0o644),
+        "memory.conf": (home / ".config/systemd/user/nativelink-worker.service.d/memory.conf", 0o644),
         "service": (home / ".config/systemd/user/nativelink-worker.service.d/90-release.conf", 0o644),
     }

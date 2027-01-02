@@ -30,6 +30,7 @@ import controller
 import health
 import install
 import macos_metadata
+import memory_limits
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from developer_tools_test import CheckTests, DecisionTests, InstallerTests, ParsingTests, RolloutTests
@@ -396,11 +397,9 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         instance.root.mkdir(parents=True)
         for name, data in config.render(host, SOURCE).items():
             (release / "hosts" / host["name"] / name).write_bytes(data)
-            if name == "service":
-                instance.service.parent.mkdir(parents=True)
-                instance.service.write_bytes(data)
-            else:
-                (instance.root / name).write_bytes(data)
+            dest = instance.installed_path(name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
         manifest = json.loads((release / "manifest.json").read_text())
         manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
         (release / "manifest.json").write_text(json.dumps(manifest))
@@ -412,6 +411,8 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         instance.stop = Mock()
         instance.start = Mock()
         instance.active_binary = Mock(return_value=instance.root / "nativelink")
+        instance.verify_live_ram = Mock()
+        instance.verify_memory_limits = Mock()
         return instance
 
     def test_success_keeps_verified_previous_and_rollback_is_repeatable(self):
@@ -495,6 +496,8 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         nxt.stop = Mock()
         nxt.start = Mock()
         nxt.active_binary = Mock(return_value=instance.root / "nativelink")
+        nxt.verify_live_ram = Mock()
+        nxt.verify_memory_limits = Mock()
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             nxt.preflight()
@@ -502,6 +505,8 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         self.assertIn("preflight planned capacity update on headcrash", output)
         self.assertIn("max_inflight_tasks: 16", output)
         self.assertIn("max_inflight_tasks: 18", output)
+        self.assertIn("MemoryHigh=32G", output)
+        self.assertIn("MemoryHigh=36G", output)
         nxt.scheduler.worker.assert_called_with(nxt.host, expected_slots=16)
         nxt.stop.assert_not_called()
 
@@ -576,6 +581,8 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         nxt.stop = Mock()
         nxt.start = Mock()
         nxt.active_binary = Mock(return_value=installed.root / "nativelink")
+        nxt.verify_live_ram = Mock()
+        nxt.verify_memory_limits = Mock()
         return installed, nxt, host, rel
 
     def test_planned_12_to_16_deploy_with_real_scheduler(self):
@@ -583,7 +590,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         scheduler = self.live_scheduler(rows)
         installed, nxt, host, _rel = self._headcrash_16_over_12(scheduler)
 
-        def start():
+        def start(*_args, **_kwargs):
             rows[0] = self.scheduler_worker_row("headcrash", 16, "new")
 
         nxt.start.side_effect = start
@@ -600,7 +607,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         installed, nxt, _host, _rel = self._headcrash_16_over_12(scheduler)
         starts = []
 
-        def start():
+        def start(*_args, **_kwargs):
             starts.append(1)
             if len(starts) == 1:
                 rows[0] = self.scheduler_worker_row("headcrash", 16, "new")
@@ -638,7 +645,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         other["installed_slots"] = other["slots"]
         transport = Mock()
 
-        def start():
+        def start(*_args, **_kwargs):
             rows[0] = self.scheduler_worker_row("headcrash", 16, "hc-new")
 
         nxt.start.side_effect = start
@@ -681,9 +688,10 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         live_12_host = copy.deepcopy(host)
         live_12_host["slots"] = 12
         live_12_files = config.render(live_12_host, SOURCE)
-        (inst.root / "worker.json5").write_bytes(live_12_files["worker.json5"])
-        inst.service.parent.mkdir(parents=True)
-        inst.service.write_bytes(live_12_files["service"])
+        for name, data in live_12_files.items():
+            dest = inst.installed_path(name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
         (inst.root / "nativelink").write_text("previous")
         sandbox = inst.root / "action-sandbox.sh"
         sandbox.write_text("#!/bin/sh\n")
@@ -692,6 +700,8 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         inst.stop = Mock()
         inst.start = Mock()
         inst.active_binary = Mock(return_value=inst.root / "nativelink")
+        inst.verify_live_ram = Mock()
+        inst.verify_memory_limits = Mock()
 
         # A third slot count (11) is rejected as drift.
         (inst.root / "worker.json5").write_text(
@@ -717,7 +727,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         self.assertIn("preflight planned capacity update on headcrash", stdout.getvalue())
         inst.stop.assert_not_called()
 
-        def start():
+        def start(*_args, **_kwargs):
             rows[0] = self.scheduler_worker_row("headcrash", 16, "hc-new")
 
         inst.start.side_effect = start
@@ -787,7 +797,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         events = []
         rec.stop = Mock(side_effect=lambda: events.append(("stop", list(drain_calls))))
 
-        def start():
+        def start(*_args, **_kwargs):
             events.append(("start", list(drain_calls)))
             rows[0] = self.scheduler_worker_row("headcrash", 12, "hc-restored")
 
@@ -808,7 +818,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         rec2 = install.Installation(rel_12, host_12, "ABCDE12345", scheduler)
         rec2.signature = Mock()
         rec2.stop = Mock()
-        rec2.start = Mock(side_effect=lambda: rows.__setitem__(
+        rec2.start = Mock(side_effect=lambda *_args, **_kwargs: rows.__setitem__(
             0, self.scheduler_worker_row("headcrash", 12, "hc-restored-2")))
         rec2.active_binary = Mock(return_value=installed.root / "nativelink")
         with patch.object(health.subprocess, "run"):
@@ -1826,7 +1836,10 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
                                   subprocess.CompletedProcess([], 3)):
                     instance.recover_pending()
                 instance.stop.assert_not_called()
-                instance.start.assert_called_once_with(expected_binary=baseline)
+                instance.start.assert_called_once_with(
+                    expected_binary=baseline,
+                    expected_memory=None if mac else (32, 36),
+                )
                 instance.scheduler.healthy.assert_called_once()
 
     def test_linux_start_accepts_existing_baseline_path_only_during_recovery(self):
@@ -1835,11 +1848,11 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         baseline = instance.root / "baseline"
         instance.active_binary = Mock(return_value=baseline)
         with patch.object(install, "run") as runner:
-            install.Installation.start(instance, expected_binary=baseline)
+            install.Installation.start(instance, expected_binary=baseline, expected_memory=None)
             self.assertEqual(runner.call_args_list[-1].args,
                              ("systemctl", "--user", "start", "nativelink-worker.service"))
             with self.assertRaisesRegex(RuntimeError, "Service override"):
-                install.Installation.start(instance)
+                install.Installation.start(instance, expected_memory=None)
 
     def test_verify_launchdaemon_network_plan_classification_and_cleanup(self):
         script_path = SOURCE / "verify-launchdaemon-network.py"
@@ -2066,6 +2079,233 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         finally:
             self._uuid_patch.start()
         instance.stop.assert_not_called()
+
+    def test_linux_memory_limits_derivation_override_and_inventory_ram_guard(self):
+        linux_hosts = {
+            h["name"]: h for h in self.fleet["hosts"] if h["platform"].startswith("linux")
+        }
+        expected = {
+            "headcrash": (32, 36),
+            "empiricist": (40, 44),
+            "zoologist": (6, 8),
+            "diziet": (6, 8),
+            "ethicsgradient": (36, 40),
+        }
+        self.assertEqual(set(linux_hosts), set(expected))
+        for name, (high, hard) in expected.items():
+            with self.subTest(host=name):
+                host = linux_hosts[name]
+                self.assertEqual(memory_limits.compute_limits(host), (high, hard))
+                rendered = config.render(host, SOURCE)["memory.conf"].decode()
+                self.assertEqual(
+                    rendered,
+                    f"[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n",
+                )
+        # Per-slot rule boundary values.
+        for slots, pair in (
+            (1, (2, 4)),
+            (3, (6, 8)),
+            (8, (16, 18)),
+            (12, (24, 27)),
+            (16, (32, 36)),
+            (20, (40, 44)),
+            (24, (48, 52)),
+        ):
+            self.assertEqual(memory_limits.derived_limits_gib(slots), pair)
+
+        # Without its explicit override, ethicsgradient at 24 slots fails the RAM guard.
+        eg = copy.deepcopy(linux_hosts["ethicsgradient"])
+        self.assertTrue(eg.pop("memory_override_reason").strip())
+        eg.pop("memory_high_gib")
+        eg.pop("memory_max_gib")
+        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget 45G"):
+            memory_limits.compute_limits(eg)
+
+        # headcrash carries the extra +8 GiB hub reserve (60 - (3 + 2*2 + 8) = 45).
+        hc = copy.deepcopy(linux_hosts["headcrash"])
+        hc["slots"] = 21  # 42G / 46G > 45G budget
+        with self.assertRaisesRegex(ValueError, "exceeds declared RAM budget 45G"):
+            memory_limits.compute_limits(hc)
+        hc["ram_gib"] = 61  # 61 - 15 = 46G budget
+        self.assertEqual(memory_limits.compute_limits(hc), (42, 46))
+
+        # Invalid inventory fields fail closed.
+        invalid_cases = [
+            ({"ram_gib": None}, "ram_gib"),
+            ({"ram_gib": 0}, "ram_gib"),
+            ({"ram_gib": True}, "ram_gib"),
+            ({"agents": -1}, "agents"),
+            ({"agents": "2"}, "agents"),
+            ({"memory_high_gib": 36}, "both memory_high_gib and memory_max_gib"),
+            ({"memory_max_gib": 40}, "both memory_high_gib and memory_max_gib"),
+            (
+                {"memory_high_gib": 40, "memory_max_gib": 40, "memory_override_reason": "equal"},
+                "must be less than",
+            ),
+            (
+                {"memory_high_gib": 36, "memory_max_gib": 40, "memory_override_reason": "  "},
+                "memory_override_reason is required",
+            ),
+            ({"memory_override_reason": "unused reason"}, "requires memory_high_gib"),
+            (
+                {"memory_high_gib": 44, "memory_max_gib": 48, "memory_override_reason": "too big"},
+                "exceeds declared RAM budget 45G",
+            ),
+        ]
+        for updates, message in invalid_cases:
+            with self.subTest(updates=updates):
+                fleet = copy.deepcopy(self.fleet)
+                target = next(h for h in fleet["hosts"] if h["name"] == "headcrash")
+                for key, value in updates.items():
+                    if value is None:
+                        target.pop(key, None)
+                    else:
+                        target[key] = value
+                path = self.root / "bad-memory-hosts.json"
+                path.write_text(json.dumps(fleet))
+                with self.assertRaisesRegex(ValueError, message):
+                    config.inventory(path)
+
+        # Spot workers are managed outside hosts.json static fleet and omit memory.conf.
+        spot_rendered = config.render({**linux_hosts["empiricist"], "tier": "spot"}, SOURCE)
+        self.assertNotIn("memory.conf", spot_rendered)
+
+        # Bundle packs runtime/memory_limits.py and hosts/<linux>/memory.conf.
+        _, linux_release = self.package(version="77-" + "b" * 40, platform="linux-x86_64")
+        manifest = bundle.verify(linux_release)
+        self.assertIn("runtime/memory_limits.py", manifest["files"])
+        for name, (high, hard) in expected.items():
+            self.assertIn(f"hosts/{name}/memory.conf", manifest["files"])
+            self.assertEqual(
+                (linux_release / "hosts" / name / "memory.conf").read_text(),
+                memory_limits.render_dropin(high, hard),
+            )
+
+    def test_linux_preflight_checks_live_meminfo_and_start_verifies_systemctl(self):
+        instance = self.linux_transaction()
+        # Restore real methods so this test exercises the actual RAM guard and systemd check.
+        instance.verify_live_ram = install.Installation.verify_live_ram.__get__(instance)
+        instance.verify_memory_limits = install.Installation.verify_memory_limits.__get__(instance)
+        instance.start = install.Installation.start.__get__(instance)
+
+        meminfo = self.root / "meminfo"
+        instance.meminfo = meminfo
+        # Exact headcrash MemTotal (63900132 kB -> 60 GiB, budget 45 >= 36).
+        meminfo.write_text("MemTotal:       63900132 kB\n")
+        instance.preflight()
+
+        # Simulate iGPU framebuffer regression (~30 GiB usable -> budget 15 < 36).
+        meminfo.write_text(f"MemTotal:       {30 * 1024 * 1024} kB\n")
+        with self.assertRaisesRegex(RuntimeError, "RAM guard failed on headcrash.*exceeds live"):
+            instance.preflight()
+        instance.stop.assert_not_called()
+
+        # Missing MemTotal fails closed.
+        meminfo.write_text("MemFree:        1024 kB\n")
+        with self.assertRaisesRegex(RuntimeError, "RAM guard failed on headcrash"):
+            instance.preflight()
+
+        # start() runs daemon-reload, starts the unit, and checks systemctl show.
+        calls = []
+        gib = memory_limits.GIB
+
+        def fake_run(*args):
+            calls.append(args)
+            if args[:3] == ("systemctl", "--user", "show"):
+                return f"MemoryHigh={32 * gib}\nMemoryMax={36 * gib}\n"
+            return ""
+
+        with patch.object(install, "run", side_effect=fake_run):
+            instance.start(expected_memory=(32, 36))
+        self.assertEqual(
+            calls,
+            [
+                ("systemctl", "--user", "daemon-reload"),
+                ("systemctl", "--user", "start", "nativelink-worker.service"),
+                ("systemctl", "--user", "show", "nativelink-worker", "-p", "MemoryHigh", "-p", "MemoryMax"),
+            ],
+        )
+
+        # Mismatched, unset, or incomplete systemctl show output fails loudly.
+        for bad_output, pattern in (
+            (f"MemoryHigh={32 * gib}\nMemoryMax={40 * gib}\n", "mismatch"),
+            ("MemoryHigh=infinity\nMemoryMax=infinity\n", "mismatch"),
+            (f"MemoryHigh={32 * gib}\n", "missing required property: MemoryMax"),
+        ):
+            with self.subTest(bad_output=bad_output):
+                def fake_bad(*args, out=bad_output):
+                    return out if args[:3] == ("systemctl", "--user", "show") else ""
+
+                with patch.object(install, "run", side_effect=fake_bad):
+                    with self.assertRaisesRegex(RuntimeError if "mismatch" in pattern else ValueError, pattern):
+                        instance.start(expected_memory=(32, 36))
+
+    def test_linux_deploy_rolls_back_on_memory_limit_mismatch_and_handles_legacy_snapshot(self):
+        instance = self.linux_transaction(slots=12)
+        instance.verify_memory_limits = install.Installation.verify_memory_limits.__get__(instance)
+        instance.start = install.Installation.start.__get__(instance)
+        gib = memory_limits.GIB
+
+        # Initial deploy succeeds with matching live 24G/27G limits.
+        with patch.object(
+            install,
+            "run",
+            side_effect=lambda *args: (
+                f"MemoryHigh={24 * gib}\nMemoryMax={27 * gib}\n"
+                if args[:3] == ("systemctl", "--user", "show")
+                else ""
+            ),
+        ):
+            instance.deploy()
+        memory_conf = instance.installed_path("memory.conf")
+        self.assertEqual(memory_conf.read_text(), memory_limits.render_dropin(24, 27))
+
+        # A no-op redeploy fails loudly if live systemd drifted from memory.conf.
+        with patch.object(
+            install,
+            "run",
+            return_value=f"MemoryHigh={32 * gib}\nMemoryMax={36 * gib}\n",
+        ):
+            with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                instance.deploy()
+
+        # Candidate raises slots 12 -> 16 (32G/36G), but systemctl still reports 24G/27G.
+        # Deploy must fail loudly and roll back memory.conf to 24G/27G.
+        host_16 = copy.deepcopy(instance.host)
+        host_16["slots"] = 16
+        rel_16 = self.staged_release(host_16, "2-" + "e" * 40, "next-16")
+        cand = install.Installation(rel_16, host_16, "ABCDE12345", instance.scheduler)
+        cand.signature = Mock()
+        cand.stop = Mock()
+        cand.active_binary = Mock(return_value=instance.root / "nativelink")
+        cand.verify_live_ram = Mock()
+        with patch.object(
+            install,
+            "run",
+            side_effect=lambda *args: (
+                f"MemoryHigh={24 * gib}\nMemoryMax={27 * gib}\n"
+                if args[:3] == ("systemctl", "--user", "show")
+                else ""
+            ),
+        ):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "mismatch"):
+                cand.deploy()
+        self.assertEqual(memory_conf.read_text(), memory_limits.render_dropin(24, 27))
+        self.assertNotIn("pending", cand.state)
+
+        # Recovering a legacy snapshot without memory.conf unlinks it cleanly.
+        legacy = copy.deepcopy(cand.state["previous"])
+        legacy_dir = Path(legacy["directory"])
+        if (legacy_dir / "memory.conf").exists():
+            (legacy_dir / "memory.conf").unlink()
+            legacy["files"].pop("memory.conf")
+            legacy["absent_files"] = sorted({*legacy.get("absent_files", []), "memory.conf"})
+        with patch.object(install, "run", return_value="") as mocked_run:
+            cand.recover(legacy)
+        self.assertFalse(memory_conf.exists())
+        self.assertFalse(
+            any(call.args[:3] == ("systemctl", "--user", "show") for call in mocked_run.call_args_list)
+        )
 
     def test_run_verification_emits_verdict_when_cleanup_leaves_job_loaded(self):
         script_path = SOURCE / "verify-launchdaemon-network.py"

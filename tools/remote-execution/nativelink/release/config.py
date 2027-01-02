@@ -7,6 +7,7 @@ import plistlib
 import re
 
 import log_service
+import memory_limits
 
 
 _HOST_NAME = re.compile(r"[a-z][a-z0-9-]*")
@@ -84,6 +85,8 @@ def inventory(path):
                     raise ValueError(f"Invalid {key} for {name}")
         if host["slots"] <= 0 or host["store_cap"] <= 0:
             raise ValueError(f"Invalid capacity: {name}")
+        if not host["platform"].startswith("darwin"):
+            memory_limits.compute_limits(host)
         if "previous_slots" in host:
             prev = host["previous_slots"]
             if isinstance(prev, bool) or not isinstance(prev, int) or prev <= 0:
@@ -222,10 +225,16 @@ def render(host, source):
     compression = "true" if host["remote_cache_compression"] else "false"
     text = text.replace("experimental_remote_cache_compression: false",
                         f"experimental_remote_cache_compression: {compression}")
-    # A final drop-in changes only ExecStart, retaining every host's existing
-    # resource limits and service settings intact.
+    # A final drop-in changes only ExecStart; static Linux workers also render
+    # memory.conf from hosts.json (per-slot rule or explicit override).
     service = f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/worker.json5\n"
-    return {"worker.json5": text.encode(), "service": service.encode()}
+    files = {"worker.json5": text.encode(), "service": service.encode()}
+    if tier == "local":
+        high_gib, max_gib = memory_limits.compute_limits(host)
+        files[memory_limits.DROPIN_NAME] = memory_limits.render_dropin(
+            high_gib, max_gib
+        ).encode()
+    return files
 
 
 def capacity(host, config, service):

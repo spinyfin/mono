@@ -311,7 +311,7 @@ class LogReleaseMixin:
                 self.assertNotIn("StandardInPath", logger)
                 self.assertTrue(logger["KeepAlive"])
             else:
-                self.assertEqual(set(files), {"service", "worker.json5"})
+                self.assertEqual(set(files), {"service", "worker.json5", "memory.conf"})
                 self.assertEqual(files["service"].decode(), "[Service]\nExecStart=\n"
                                  f"ExecStart={host['home']}/nativelink/nativelink "
                                  f"{host['home']}/nativelink/worker.json5\n")

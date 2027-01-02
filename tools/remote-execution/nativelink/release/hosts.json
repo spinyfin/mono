@@ -109,7 +109,9 @@
       "remote_cache_compression": true,
       "slots": 20,
       "store_cap": 150000000000,
-      "data": "/home/bduff/nativelink/worker-v1.8"
+      "data": "/home/bduff/nativelink/worker-v1.8",
+      "ram_gib": 57,
+      "agents": 2
     },
     {
       "name": "zoologist",
@@ -120,7 +122,9 @@
       "remote_cache_compression": true,
       "slots": 3,
       "store_cap": 150000000000,
-      "data": "/home/bduff/nativelink/worker-v1.8"
+      "data": "/home/bduff/nativelink/worker-v1.8",
+      "ram_gib": 14,
+      "agents": 1
     },
     {
       "name": "diziet",
@@ -132,7 +136,9 @@
       "slots": 3,
       "previous_slots": 2,
       "store_cap": 150000000000,
-      "data": "/home/bduff/nativelink/worker-v1.8"
+      "data": "/home/bduff/nativelink/worker-v1.8",
+      "ram_gib": 14,
+      "agents": 1
     },
     {
       "name": "ethicsgradient",
@@ -144,7 +150,12 @@
       "slots": 24,
       "previous_slots": 20,
       "store_cap": 150000000000,
-      "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
+      "data": "/mnt/ssd/nativelink-linux-worker/v1.8",
+      "ram_gib": 60,
+      "agents": 6,
+      "memory_high_gib": 36,
+      "memory_max_gib": 40,
+      "memory_override_reason": "At 24 slots the per-slot rule (48G/52G) exceeds the 45G RAM budget on ~60 GiB with 6 agents; repo owner approved keeping the measured 20-slot limits (36G/40G) on 2026-12-09 (mono#4560). Re-measure after a full day at 24 slots and after moving to the 10G switch."
     },
     {
       "name": "headcrash",
@@ -156,7 +167,9 @@
       "slots": 16,
       "previous_slots": 12,
       "store_cap": 150000000000,
-      "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
+      "data": "/mnt/ssd/nativelink-linux-worker/v1.8",
+      "ram_gib": 60,
+      "agents": 2
     }
   ],
   "ephemeral_hosts": [
