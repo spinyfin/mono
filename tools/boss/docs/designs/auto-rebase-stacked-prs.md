@@ -1,5 +1,7 @@
 # Boss: Auto-Rebase Stacked PRs on Base Merge
 
+> **Superseded (2027-01-01).** This design was never built. It is replaced by [Stacked changes: start dependent work before its prerequisite merges](stacked-changes-start-dependent-work-before-its-prerequisite-merges.md), which covers stacks that Boss itself plans, uses GitHub's native stacked PRs, and lists what it keeps from this document and what it drops under "Reused from the superseded design". Kept for history; do not implement from it.
+
 ## Problem
 
 Stacked PRs are routine in this repo: a worker lands a chore, opens PR A on branch `feat-A` based off `main`, then while A is in review they queue chore B and base it on `feat-A` (PR B has `baseRefName = feat-A`). The moment A merges, B's situation collapses:
