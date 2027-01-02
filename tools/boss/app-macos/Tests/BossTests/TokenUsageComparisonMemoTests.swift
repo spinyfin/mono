@@ -36,6 +36,8 @@ final class TokenUsageComparisonMemoTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
+        defer { WindowVisibility.resetTestOverrides() }
         window.orderBack(nil)
         defer { window.close() }
 
