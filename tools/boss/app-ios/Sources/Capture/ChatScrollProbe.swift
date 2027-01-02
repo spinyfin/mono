@@ -195,8 +195,11 @@ enum ChatScrollProbe {
 
 /// Opens the software keyboard in the long-message scene, then waits for the
 /// host to request a send. The host captures before and after screenshots.
+/// Add --capture-composer-probe for the automated marked-text regression report.
 @MainActor
 enum ChatKeyboardSendProbe {
+    static var sendFromComposer: (@MainActor () -> Void)?
+
     static func run(chat: CoordinatorChatViewModel) async {
         try? await Task.sleep(for: .seconds(3))
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
@@ -208,6 +211,11 @@ enum ChatKeyboardSendProbe {
         let input = inputs.first
         input?.becomeFirstResponder()
         try? await Task.sleep(for: .seconds(2))
+
+        if ProcessInfo.processInfo.arguments.contains("--capture-composer-probe") {
+            await verifyComposer(chat: chat, input: input)
+            return
+        }
 
         let ready: [String: Any] = [
             "inputFound": input != nil,
@@ -259,6 +267,51 @@ enum ChatKeyboardSendProbe {
         if let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: URL.documentsDirectory.appending(path: name))
         }
+    }
+
+    /// Drives the real editor with an unfinished keyboard composition, then
+    /// invokes the Send button's action. Failures remain visible in the report.
+    private static func verifyComposer(
+        chat: CoordinatorChatViewModel, input: UIResponder?
+    ) async {
+        guard let view = input as? UITextView else {
+            write(["passed": false, "error": "editable UITextView missing"], name: "composer-probe.json")
+            return
+        }
+        view.selectedRange = NSRange(location: 0, length: view.text.utf16.count)
+        view.insertText("Use ")
+        view.setMarkedText("jj", selectedRange: NSRange(location: 2, length: 0))
+        let hadMarkedText = view.markedTextRange != nil
+        try? await Task.sleep(for: .milliseconds(100))
+        let activated = sendFromComposer != nil
+        sendFromComposer?()
+        let clearedSynchronously = view.text.isEmpty && chat.draft.isEmpty && view.markedTextRange == nil
+        // This edit arrives before SwiftUI renders the cleared draft.
+        view.insertText("Next message")
+        try? await Task.sleep(for: .milliseconds(300))
+        let keptNextEdit = chat.draft == "Next message" && view.text == chat.draft
+        chat.prefillDraft("Returned message")
+        try? await Task.sleep(for: .milliseconds(100))
+        let restored = view.text == "Next message\nReturned message"
+        chat.select(.main)
+        try? await Task.sleep(for: .milliseconds(100))
+        let mainEmpty = view.text.isEmpty
+        view.insertText("Main draft")
+        chat.select(.mobile)
+        try? await Task.sleep(for: .milliseconds(100))
+        let keptMobile = view.text == "Next message\nReturned message"
+        chat.select(.main)
+        try? await Task.sleep(for: .milliseconds(100))
+        let keptMain = view.text == "Main draft"
+        let results = [
+            "hadMarkedText": hadMarkedText, "sendActivated": activated,
+            "clearedSynchronously": clearedSynchronously, "keptNextEdit": keptNextEdit,
+            "restoredText": restored, "mainStartedEmpty": mainEmpty,
+            "keptMobileDraft": keptMobile, "keptMainDraft": keptMain,
+            "keptFocus": view.isFirstResponder,
+        ]
+        write(results.merging(["passed": results.values.allSatisfy { $0 }]) { _, new in new },
+              name: "composer-probe.json")
     }
 
     private static func descendants(_ view: UIView) -> [UIView] {
