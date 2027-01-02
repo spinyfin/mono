@@ -713,3 +713,73 @@ async fn screenshots_are_hidden_and_refused_when_the_flag_is_off() {
         tonic::Code::Unimplemented
     );
 }
+
+#[tokio::test]
+async fn paired_device_ticks_checklist_item_and_respects_kill_switch() {
+    let (state, _dir) = test_server_state();
+    let (runtime, _changes_tx, _watch_rx) = test_runtime(&state);
+    let product_id = boss_work_db::test_support::create_product(&state.work_db);
+    let initial = "- [ ] first\n- [ ] second\n";
+    let task = state
+        .work_db
+        .create_chore(
+            boss_work_db::CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name("Checklist")
+                .description(initial)
+                .human_driven(true)
+                .build(),
+        )
+        .unwrap();
+    let caller = BoardWriteCaller::PairedDevice {
+        device_id: "dev_ios_1".to_owned(),
+    };
+
+    let updated = runtime
+        .set_description_checklist_item(
+            caller.clone(),
+            ClientSetDescriptionChecklistItemRequest {
+                work_item_id: task.id.clone(),
+                line: 2,
+                checked: true,
+                seen_description: initial.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.description_markdown, "- [ ] first\n- [x] second\n");
+
+    // Repeating the same state is a harmless no-op.
+    let repeated = runtime
+        .set_description_checklist_item(
+            caller.clone(),
+            ClientSetDescriptionChecklistItemRequest {
+                work_item_id: task.id.clone(),
+                line: 2,
+                checked: true,
+                seen_description: initial.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated.description_markdown, "- [ ] first\n- [x] second\n");
+
+    // Turning the kill switch off refuses phone ticks with Unimplemented.
+    state
+        .feature_flags
+        .set(crate::flags::DESCRIPTION_CHECKLIST_TICKING.name, false)
+        .unwrap();
+    let err = runtime
+        .set_description_checklist_item(
+            caller,
+            ClientSetDescriptionChecklistItemRequest {
+                work_item_id: task.id,
+                line: 1,
+                checked: true,
+                seen_description: updated.description_markdown,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+}

@@ -50,6 +50,7 @@ struct GuideProbeState {
 struct WriteProbeState {
     merges: Vec<(BoardWriteCaller, MergeWhenReadyRequest)>,
     answers: Vec<(BoardWriteCaller, AnswerOwnerQuestionRequest)>,
+    checklist_ticks: Vec<(BoardWriteCaller, SetDescriptionChecklistItemRequest)>,
 }
 
 /// Fault injection and observation for snapshot loads, review-guide fetches, and merge requests.
@@ -189,6 +190,10 @@ impl TestBoardRuntime {
 
     fn answers(&self) -> Vec<(BoardWriteCaller, AnswerOwnerQuestionRequest)> {
         self.loading.writes.lock().unwrap().answers.clone()
+    }
+
+    fn checklist_ticks(&self) -> Vec<(BoardWriteCaller, SetDescriptionChecklistItemRequest)> {
+        self.loading.writes.lock().unwrap().checklist_ticks.clone()
     }
 
     fn watched_events(&self) -> Vec<(String, bool)> {
@@ -341,6 +346,25 @@ impl BoardRuntime for TestBoardRuntime {
             recorded_answer: request.answer,
             detail: String::new(),
         })
+    }
+
+    async fn set_description_checklist_item(
+        &self,
+        caller: BoardWriteCaller,
+        request: SetDescriptionChecklistItemRequest,
+    ) -> Result<WorkItem, Box<Status>> {
+        self.loading
+            .writes
+            .lock()
+            .unwrap()
+            .checklist_ticks
+            .push((caller, request.clone()));
+        self.items
+            .lock()
+            .unwrap()
+            .get(&request.work_item_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("unknown work item: {}", request.work_item_id)).into())
     }
 
     fn subscribe_board_changes(&self) -> broadcast::Receiver<BoardChange> {
@@ -2088,6 +2112,150 @@ async fn answer_owner_question_missing_answer_is_invalid_argument() {
         .unwrap_err();
     assert_eq!(denied.code(), Code::InvalidArgument);
     assert!(fixture.runtime.answers().is_empty());
+}
+
+#[tokio::test]
+async fn set_description_checklist_item_allows_paired_device_and_local_operator() {
+    let mut fixture = Fixture::start(None).await;
+    fixture.runtime.set_item(WorkItem {
+        work_item_id: "task-1".into(),
+        root_id: "task-1".into(),
+        product_id: "prod-1".into(),
+        title: "Checklist".into(),
+        description_markdown: "- [ ] one\n".into(),
+        status: "active".into(),
+        ..Default::default()
+    });
+    let paired = fixture.pair().await;
+    let tick = SetDescriptionChecklistItemRequest {
+        work_item_id: "task-1".into(),
+        line: 1,
+        checked: true,
+        seen_description: "- [ ] one\n".into(),
+    };
+    let phone_item = fixture
+        .remote_board
+        .set_description_checklist_item(request(tick.clone(), Some(&paired.bearer_token)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(phone_item.work_item_id, "task-1");
+
+    let local_item = fixture
+        .board
+        .set_description_checklist_item(request(tick.clone(), None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(local_item.work_item_id, "task-1");
+
+    let ticks = fixture.runtime.checklist_ticks();
+    assert_eq!(ticks.len(), 2);
+    assert_eq!(
+        ticks[0].0,
+        BoardWriteCaller::PairedDevice {
+            device_id: paired.device_id
+        }
+    );
+    assert_eq!(ticks[0].1, tick);
+    assert!(matches!(ticks[1].0, BoardWriteCaller::LocalOperator { .. }));
+    assert_eq!(ticks[1].1, tick);
+}
+
+#[tokio::test]
+async fn set_description_checklist_item_denies_worker_peer_and_revoked_device() {
+    let (directory, db) = boss_work_db::test_support::open_db();
+    let store = ClientAuthStore::open(db).unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(directory.path().join("flags.toml")));
+    let (_status, receiver) = watch::channel(EngineStatus {
+        health: EngineHealth::Healthy as i32,
+        engine_version: "test-engine".into(),
+        ..Default::default()
+    });
+    let runtime = TestBoardRuntime::new();
+    let tls = directory.path().join("tls");
+    let server = ClientServer::start_with_coordinator(
+        ClientServerStart::builder()
+            .path(directory.path().join("engine.grpc.sock"))
+            .config(
+                ClientApiConfig::builder()
+                    .listen("127.0.0.1:0")
+                    .tls_dir(tls.clone())
+                    .build(),
+            )
+            .fixture(true)
+            .auth(store.clone())
+            .flags(flags)
+            .classify(Arc::new(|_| LocalPeerClass::Worker))
+            .status(receiver)
+            .board(runtime.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+    let mut worker_board = BoardServiceClient::new(connect_unix(&server.local_path).await);
+    let tick = SetDescriptionChecklistItemRequest {
+        work_item_id: "task-1".into(),
+        line: 1,
+        checked: true,
+        seen_description: "- [ ] one\n".into(),
+    };
+    let denied = worker_board
+        .set_description_checklist_item(request(tick.clone(), None))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+    assert!(runtime.checklist_ticks().is_empty());
+
+    let ca = std::fs::read(tls.join("ca.pem")).unwrap();
+    let remote = Endpoint::from_shared(format!("https://{}", server.remote_address.unwrap()))
+        .unwrap()
+        .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut remote_session = SessionServiceClient::new(remote.clone());
+    let mut remote_board = BoardServiceClient::new(remote);
+    let invite = store.create_invite("Phone", now_epoch_s()).unwrap();
+    let paired = remote_session
+        .redeem_pairing_token(RedeemPairingTokenRequest {
+            pairing_token: invite.secret.encode(),
+            device_name: "Phone".into(),
+            client_platform: "ios".into(),
+            client_version: "1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    store.revoke_device(&paired.device_id, now_epoch_s()).unwrap();
+    let revoked = remote_board
+        .set_description_checklist_item(request(tick, Some(&paired.bearer_token)))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.code(), Code::Unauthenticated);
+    assert!(runtime.checklist_ticks().is_empty());
+}
+
+#[tokio::test]
+async fn set_description_checklist_item_rejects_zero_line() {
+    let mut fixture = Fixture::start(None).await;
+    let paired = fixture.pair().await;
+    let denied = fixture
+        .remote_board
+        .set_description_checklist_item(request(
+            SetDescriptionChecklistItemRequest {
+                work_item_id: "task-1".into(),
+                line: 0,
+                checked: true,
+                seen_description: "- [ ] one\n".into(),
+            },
+            Some(&paired.bearer_token),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::InvalidArgument);
+    assert!(fixture.runtime.checklist_ticks().is_empty());
 }
 
 #[tokio::test]

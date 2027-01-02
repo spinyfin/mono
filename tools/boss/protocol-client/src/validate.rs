@@ -103,6 +103,16 @@ impl Validate for v1::ListAttachmentsRequest {
     }
 }
 
+impl Validate for v1::SetDescriptionChecklistItemRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.work_item_id, "work_item_id")?;
+        if self.line == 0 {
+            return Err(ValidationError::Invalid("line"));
+        }
+        Ok(())
+    }
+}
+
 impl Validate for v1::HandshakeRequest {
     fn validate(&self) -> Result<(), ValidationError> {
         crate::negotiate::validate_range(self)?;
