@@ -202,6 +202,9 @@ struct FixtureBoardTransport: BoardTransport {
         var cards = Self.fixtureCards(productID: productID)
         let includeQuestions = capabilities.contains(BoardCapabilities.ownerQuestions)
         switch scene {
+        case .tabsInProgress:
+            let labelRows = ["task-ios-board", "task-nav-order", "task-ci-flake"]
+            cards = cards.filter { labelRows.contains($0.rootID) }
         case .reviewBothSections:
             cards = Array(Self.questionCards(productID: productID).prefix(2)) + cards
         case .reviewQuestionsOnly:
@@ -737,11 +740,13 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Tighten iOS work list cards so more items fit on screen",
                 section: .working,
                 sortKey: "1-0001",
-                reason: "Implementing",
+                reason: "Revising",
                 prNumber: 1471,
                 ciStatus: "running",
+                mergeReadiness: "Merge: repairing checks",
+                mergeTone: "progress",
                 activities: [
-                    makeActivity("exec-fixture-1", workItemID: "task-ios-board", label: "Implementing", minutesAgo: 12)
+                    makeActivity("exec-fixture-1", workItemID: "task-ios-board", label: "Revising", minutesAgo: 12)
                 ]
             ),
             makeCard(
@@ -750,13 +755,13 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Match Ready to Merge sort order",
                 section: .working,
                 sortKey: "1-0002",
-                reason: "Reviewing",
+                reason: "Resolving conflicts",
                 prNumber: 1469,
-                ciStatus: "passing",
-                mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good",
+                ciStatus: "failing",
+                mergeReadiness: "Merge: conflicts",
+                mergeTone: "attention",
                 activities: [
-                    makeActivity("exec-fixture-2", workItemID: "task-nav-order", label: "Reviewing", minutesAgo: 4)
+                    makeActivity("exec-fixture-2", workItemID: "task-nav-order", label: "Resolving conflicts", minutesAgo: 4)
                 ]
             ),
             makeCard(
@@ -765,14 +770,9 @@ struct FixtureBoardTransport: BoardTransport {
                 title: "Fix snapshot test timeout on CI",
                 section: .working,
                 sortKey: "1-0003",
-                reason: "Fixing CI",
+                reason: "Testing",
                 prNumber: 1464,
-                ciStatus: "failing",
-                mergeReadiness: "Merge: no conflicts",
-                mergeTone: "good",
-                activities: [
-                    makeActivity("exec-fixture-3", workItemID: "task-ci-flake", label: "Fixing CI", minutesAgo: 27)
-                ]
+                ciStatus: "passing"
             ),
             makeCard(
                 id: "task-rebase-conflicts",

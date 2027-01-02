@@ -47,7 +47,7 @@ struct WorkCardRowView: View {
                         systemImage: "person.fill",
                         tone: .info
                     ),
-                    allowsWrapping: detailsAllowWrapping
+                    allowsWrapping: questionSummaryAllowsWrapping
                 )
             }
 
@@ -76,78 +76,66 @@ struct WorkCardRowView: View {
                         systemImage: "questionmark.circle.fill",
                         tone: .warning
                     ),
-                    allowsWrapping: detailsAllowWrapping
+                    allowsWrapping: questionSummaryAllowsWrapping
                 )
                 if visibleQuestions.contains(where: { $0.preparing }) {
                     Text("Preparing explanation…")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(detailsAllowWrapping ? nil : 1)
+                        .lineLimit(questionSummaryAllowsWrapping ? nil : 1)
                 }
             }
             Text(OwnerQuestionFormatting.rowPreview(first))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .lineLimit(detailsAllowWrapping ? nil : 2)
+                .lineLimit(questionSummaryAllowsWrapping ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// Accessibility sizes wrap; default sizes stay on one line and shorten chips.
-    private var detailsAllowWrapping: Bool {
+    /// Preserve the existing question-summary limits outside accessibility sizes.
+    private var questionSummaryAllowsWrapping: Bool {
         dynamicTypeSize.isAccessibilitySize
     }
 
-    @ViewBuilder private var detailsRow: some View {
-        if detailsAllowWrapping {
-            FlowLayout(
-                horizontalSpacing: WorkCardRowMetrics.detailsItemSpacing,
-                verticalSpacing: WorkCardRowMetrics.detailsWrapSpacing,
-                rowAlignment: .center
-            ) {
-                detailsItems(wrapping: true)
-            }
-        } else {
-            HStack(spacing: WorkCardRowMetrics.detailsItemSpacing) {
-                detailsItems(wrapping: false)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+    /// Keep each detail whole, moving it to the next line when needed at any text size.
+    private var detailsRow: some View {
+        FlowLayout(
+            horizontalSpacing: WorkCardRowMetrics.detailsItemSpacing,
+            verticalSpacing: WorkCardRowMetrics.detailsWrapSpacing,
+            rowAlignment: .center
+        ) {
+            detailsItems
         }
     }
 
-    @ViewBuilder private func detailsItems(wrapping: Bool) -> some View {
+    @ViewBuilder private var detailsItems: some View {
         if let lead = idAndReasonLabel {
             Text(lead)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(wrapping ? 3 : 1)
-                .layoutPriority(1)
+                .lineLimit(nil)
         }
         if let activity = card.activities.first {
             activityChip(
                 activity,
-                extraCount: max(0, card.activities.count - 1),
-                wrapping: wrapping
+                extraCount: max(0, card.activities.count - 1)
             )
-            .layoutPriority(wrapping ? 0 : -1)
         }
         if let ciBadge = WorkPresentation.ciBadge(card.ciStatus) {
-            StatusBadgeView(badge: ciBadge, allowsWrapping: wrapping)
-                .layoutPriority(ciBadge.isIconOnly || wrapping ? 1 : -1)
+            StatusBadgeView(badge: ciBadge)
         }
         if let mergeBadge = WorkPresentation.mergeBadge(
             card.mergeReadiness,
             tone: card.mergeReadinessTone
         ) {
-            StatusBadgeView(badge: mergeBadge, allowsWrapping: wrapping)
-                .layoutPriority(mergeBadge.isIconOnly || wrapping ? 1 : -1)
+            StatusBadgeView(badge: mergeBadge)
         }
         if WorkPresentation.safeWebURL(card.prURL) != nil {
             Text(WorkPresentation.prLinkLabel(card.prURL))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .layoutPriority(1)
         }
     }
 
@@ -182,19 +170,17 @@ struct WorkCardRowView: View {
 
     private func activityChip(
         _ activity: Boss_Client_V1_NavigatorActivity,
-        extraCount: Int,
-        wrapping: Bool
+        extraCount: Int
     ) -> some View {
         ElapsedTimelineView(startedAtMs: activity.startedAtMs) { elapsed in
-            activityBadge(activity, elapsed: elapsed, extraCount: extraCount, wrapping: wrapping)
+            activityBadge(activity, elapsed: elapsed, extraCount: extraCount)
         }
     }
 
     private func activityBadge(
         _ activity: Boss_Client_V1_NavigatorActivity,
         elapsed: String?,
-        extraCount: Int,
-        wrapping: Bool
+        extraCount: Int
     ) -> some View {
         let suffix = extraCount > 0 ? " +\(extraCount)" : ""
         let label = [activity.label, elapsed].compactMap { value -> String? in
@@ -206,9 +192,9 @@ struct WorkCardRowView: View {
                 label: label.isEmpty ? "Active" : label,
                 systemImage: "bolt.fill",
                 tone: .info
-            ),
-            allowsWrapping: wrapping
+            )
         )
+        .monospacedDigit()
     }
 }
 
