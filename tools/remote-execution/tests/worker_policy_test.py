@@ -71,6 +71,19 @@ class WorkerPolicyTests(unittest.TestCase):
         self.assertEqual(self.run_job(0, automatic=False), 0)
         self.assertEqual(self.run_job(0), 0)
 
+    def test_successful_config_deploy_leaves_failure_count_unchanged(self):
+        command = ["bash", "nativelink-release.sh", "deploy-inner", "config"]
+        runner = Mock(return_value=subprocess.CompletedProcess(command, 0))
+        self.run_job(1)
+        for automatic in (False, True):
+            self.assertEqual(policy.run(self.root, automatic, command, runner), 0)
+            self.assertEqual(self.failures(), 1)
+        self.run_job(1)
+        self.assertEqual(policy.run(self.root, False, command, runner), 0)
+        self.assertEqual(self.failures(), 2)
+        with self.assertRaisesRegex(RuntimeError, "clear-failures"):
+            self.run_job(0)
+
     def test_success_breaks_failure_streak_but_skip_does_not(self):
         self.run_job(1)
         self.run_job(0)

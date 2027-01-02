@@ -45,14 +45,15 @@ class Transport:
     def address(host):
         return f"{host['user']}@{host['name']}"
 
-    def command(self, host, args, tunnel=False, tty=False):
+    def command(self, host, args, tunnel=False, tty=False, capture=False):
         options = [*self.options]
         if tty:
             options += ["-t"]
         if tunnel:
             options += ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:19781:127.0.0.1:50071",
                         "-R", "127.0.0.1:19782:127.0.0.1:50051"]
-        subprocess.run(["ssh", *options, self.address(host), shlex.join(map(str, args))], check=True)
+        return subprocess.run(["ssh", *options, self.address(host), shlex.join(map(str, args))],
+                              check=True, stdout=subprocess.PIPE if capture else None, text=capture)
 
     def copy(self, host, source, destination):
         subprocess.run(["scp", *self.options, str(source), f"{self.address(host)}:{destination}"], check=True)
@@ -226,6 +227,17 @@ class Transport:
                 raise DeveloperToolsFailed(host["name"]) from error
             raise
 
+    def config_changed(self, host, release, team):
+        result = self.command(host, ["python3", "-B", release / "runtime/install.py",
+                                    "config_status", release, host["name"], team], capture=True)
+        return json.loads(result.stdout)["changed"]
+
+    def prepare_config(self, host, release, team):
+        result = self.command(host, ["python3", "-B", release / "runtime/install.py",
+                                    "prepare_config", release, host["name"], team], capture=True)
+        prepared = json.loads(result.stdout)["release"]
+        return Path(prepared) if prepared else None
+
 
 def annotate_installed_slots(hosts, transport):
     """Record each host's live installed slot count for pre-deploy scheduler checks."""
@@ -248,14 +260,23 @@ def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None, hub=
 
 
 def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_hosts=(),
-            allow_ephemeral=None, hub=None):
+            allow_ephemeral=None, hub=None, mode="binary"):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
     fleet_ready(
         scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral, hub=hub
     )
+    targets = hosts
+    if mode == "config":
+        targets = []
+        for host in hosts:
+            if (host["name"] in releases
+                    and transport.config_changed(host, releases[host["name"]], team)):
+                targets.append(host)
+            else:
+                print(f"--- Skipping {host['name']}: rendered config unchanged", flush=True)
     failures = []
-    for host in hosts:
+    for host in targets:
         release = releases[host["name"]]
         try:
             transport.install(host, "preflight", release, team)
@@ -268,7 +289,7 @@ def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_h
     if failures:
         raise RuntimeError("Fleet preflight failed before any drain: " + ", ".join(failures))
     missing_grant = []
-    for host in hosts:
+    for host in targets:
         # Check before every drain: an unrelated host failure must not combine
         # with this rollout to remove two hosts' capacity. A host that still
         # runs the last deployed slot count is not drift; one that matches
@@ -515,6 +536,7 @@ def main(argv=None):
     )
     parser.add_argument("--ci-policy", action="store_true")
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--mode", choices=("binary", "config"), default="binary")
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
     parser.add_argument("--identity", required=True, type=Path)
@@ -643,6 +665,8 @@ def main(argv=None):
                 root = Path(temp) / platform
                 unpack(archive, checksum, root)
                 manifest = verify(root)
+                if manifest.get("mode", "binary") != args.mode:
+                    raise RuntimeError("Artifact mode differs from selected rollout mode")
                 if manifest["version"] != args.artifacts.name:
                     raise RuntimeError("Artifact version differs from selected release directory")
                 if manifest["platform"] != platform or (version and version != manifest["version"]):
@@ -661,18 +685,24 @@ def main(argv=None):
             fleet_ready(
                 scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral
             )
-            _record_latest_best_effort(
-                transport,
-                version,
-                bootstrap,
-                binary_version=hub_bin_ver,
-                binary_sha256=hub_bin_sha,
-                source="workers",
-            )
+            if args.mode == "binary":
+                _record_latest_best_effort(
+                    transport,
+                    version,
+                    bootstrap,
+                    binary_version=hub_bin_ver,
+                    binary_sha256=hub_bin_sha,
+                    source="workers",
+                )
             for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
-                releases[host["name"]] = transport.stage(
-                    host, archive, version, bootstrap)
+                staged = transport.stage(
+                    host, archive, version + ("-config-input" if args.mode == "config" else ""),
+                    bootstrap)
+                if args.mode == "config":
+                    staged = transport.prepare_config(host, staged, args.team)
+                if staged:
+                    releases[host["name"]] = staged
             rollout(
                 hosts,
                 releases,
@@ -682,6 +712,7 @@ def main(argv=None):
                 state_path,
                 ephemeral_hosts=ephemeral_hosts,
                 allow_ephemeral=allow_ephemeral,
+                mode=args.mode,
             )
 
 

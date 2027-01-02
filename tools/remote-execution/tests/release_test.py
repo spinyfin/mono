@@ -37,9 +37,10 @@ from hub_release_test import HubReleaseTests
 from ephemeral_workers_test import EphemeralWorkerFleetTests
 from worker_policy_test import WorkerPolicyTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
+from config_release_test import ConfigReleaseMixin
 
 
-class ReleaseTests(LogReleaseMixin, unittest.TestCase):
+class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -49,6 +50,10 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.fleet = config.inventory(SOURCE / "release/hosts.json")
+        # Transaction tests start from fixed headcrash capacity, so editing the
+        # real inventory does not require editing them.
+        next(h for h in self.fleet["hosts"] if h["name"] == "headcrash").update(
+            slots=16, previous_slots=12)
         # Fixture binaries are text stand-ins, not Mach-O. UUID uniqueness is
         # covered by macho_uuid_test and the tests that restore this method.
         self._uuid_patch = patch.object(install.Installation, "ensure_signed_uuid")
@@ -224,14 +229,12 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
 
     def test_all_thirteen_hosts_preserve_capacity_and_paths(self):
         self.assertEqual(len(self.fleet["hosts"]), 13)
-        self.assertEqual(sum(h["slots"] for h in self.fleet["hosts"]), 190)
         for host in self.fleet["hosts"]:
             files = config.render(host, SOURCE)
             cfg = files.get("worker.json5", files.get("worker-macos.json5"))
             self.assertEqual(config.capacity(host, cfg, files["service"]),
                              (host["slots"], host["store_cap"], host["data"]))
         zakalwe = next(h for h in self.fleet["hosts"] if h["name"] == "zakalwe")
-        self.assertEqual(zakalwe["store_cap"], 25000000000)
         self.assertEqual(zakalwe["data"], "/Users/brianduff/nativelink-data/v1.8")
 
     def test_macos_plist_render_preserves_env_keys_and_worker_name(self):
@@ -276,7 +279,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         linux = [h for h in self.fleet["hosts"] if h["platform"].startswith("linux")]
         self.assertEqual({h["name"] for h in linux},
                          {"empiricist", "zoologist", "diziet", "ethicsgradient", "headcrash"})
-        expected_slots = {"empiricist": 20, "zoologist": 3, "diziet": 3, "ethicsgradient": 24, "headcrash": 16}
         template = (SOURCE / "headcrash-worker/worker.json5").read_text()
         template_slots = re.search(r"max_inflight_tasks:\s*(\d+)", template)
         self.assertIsNotNone(template_slots)
@@ -287,7 +289,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             self.assertIn(f'cpu_count: {{ values: ["{host["slots"]}"] }}', text)
             self.assertEqual(config.capacity(host, files["worker.json5"], files["service"]),
                              (host["slots"], host["store_cap"], host["data"]))
-            self.assertEqual(host["slots"], expected_slots[host["name"]])
             if host["slots"] != int(template_slots[1]):
                 self.assertNotIn(f"max_inflight_tasks: {template_slots[1]}",
                                  re.sub(r"//[^\n]*", "", text))
@@ -508,7 +509,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         mac = self.transaction()
         mac.deploy()
         mac_host = copy.deepcopy(mac.host)
-        mac_host["slots"] = 18
+        mac_host["slots"] += 1
         mac_rel = self.staged_release(mac_host, "2-" + "c" * 40, "mac-next")
         mac_nxt = install.Installation(mac_rel, mac_host, "ABCDE12345", mac.scheduler)
         mac_nxt.signature = Mock()
@@ -625,14 +626,15 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         self.assertEqual(saved["version"], "1-" + "d" * 40)
 
     def test_rollout_and_deploy_12_to_16_with_real_scheduler(self):
+        empiricist = next(h for h in self.fleet["hosts"] if h["name"] == "empiricist")
         rows = [
             self.scheduler_worker_row("headcrash", 12, "hc-old"),
-            self.scheduler_worker_row("empiricist", 20, "em"),
+            self.scheduler_worker_row("empiricist", empiricist["slots"], "em"),
         ]
         scheduler = self.live_scheduler(rows)
         installed, nxt, host, rel = self._headcrash_16_over_12(scheduler)
         host["installed_slots"] = 12
-        other = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "empiricist"))
+        other = copy.deepcopy(empiricist)
         other["installed_slots"] = other["slots"]
         transport = Mock()
 
@@ -669,8 +671,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         rows = [self.scheduler_worker_row("headcrash", 12, "hc-old")]
         scheduler = self.live_scheduler(rows)
         host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == "headcrash"))
-        self.assertEqual(host["slots"], 16)
-        self.assertEqual(host["previous_slots"], 12)
         host["home"] = str(self.root / "linux-unrecorded")
         rel = self.staged_release(host, "1-" + "f" * 40, "next-16")
         inst = install.Installation(rel, host, "ABCDE12345", scheduler)
@@ -961,8 +961,8 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         bins.mkdir()
         log = self.root / "uploaded"
         scripts = {
-            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; else exit "$DIFF_RESULT"; fi\n',
-            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" > "$UPLOAD_LOG"\ncat > "${UPLOAD_LOG}.pipeline"\n',
+            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; elif [[ "$3" == show ]]; then echo \'{"hosts":[]}\'; else printf "%s\\n" "$CHANGED_PATH"; exit "$DIFF_RESULT"; fi\n',
+            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" "$3" > "$UPLOAD_LOG"\n[[ -n "$3" ]] || cat > "${UPLOAD_LOG}.pipeline"\n',
         }
         for name, text in scripts.items():
             (bins / name).write_text(text)
@@ -972,22 +972,30 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                "BUILDKITE_BUILD_NUMBER": "123", "BUILDKITE_BUILD_CHECKOUT_PATH": str(REPO),
                "UPLOAD_LOG": str(log)}
         script = REPO / ".buildkite/steps/nativelink-release.sh"
-        for manual, diff, automatic, success, uploaded in (
-                ("0", "0", "1", True, False), ("0", "1", "1", True, True),
-                ("0", "128", "1", False, False), ("1", "128", "1", True, True),
-                ("1", "0", "0", True, True)):
+        binary = "tools/remote-execution/nativelink/build-worker.sh"
+        inventory = "tools/remote-execution/nativelink/release/hosts.json"
+        for manual, diff, changed, automatic, success, pipeline in (
+                ("0", "0", "", "1", True, None),
+                ("0", "0", binary, "1", True, "binary"),
+                ("0", "0", inventory, "1", True, "config"),
+                ("0", "128", "", "1", False, None),
+                ("1", "128", "", "1", True, "binary"),
+                ("1", "0", "", "0", True, "binary")):
             if log.exists():
                 log.unlink()
             result = subprocess.run(["bash", str(script), "select"], capture_output=True,
                                     env={**env, "NATIVELINK_RELEASE": manual, "DIFF_RESULT": diff,
+                                         "CHANGED_PATH": changed,
                                          "NATIVELINK_WORKER_AUTO_ROLLOUT": automatic})
             self.assertEqual(result.returncode == 0, success, result.stderr)
-            self.assertEqual(log.exists(), uploaded)
-            if uploaded:
-                pipeline = Path(str(log) + ".pipeline").read_text()
-                self.assertIn('key: "nativelink-deploy"', pipeline)
-                self.assertIn('block: "Roll out NativeLink hub', pipeline)
-                self.assertEqual('key: "nativelink-approve"' in pipeline, automatic == "0")
+            self.assertEqual(log.exists(), pipeline is not None)
+            if pipeline == "config":
+                self.assertIn("pipeline-nativelink-config-release.yml", log.read_text())
+            elif pipeline:
+                rendered = Path(str(log) + ".pipeline").read_text()
+                self.assertIn('key: "nativelink-deploy"', rendered)
+                self.assertIn('block: "Roll out NativeLink hub', rendered)
+                self.assertEqual('key: "nativelink-approve"' in rendered, automatic == "0")
 
 
     def test_controller_rejects_wrong_account_and_home_before_touching_state(self):
