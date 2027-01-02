@@ -580,6 +580,71 @@ fn gate_matches_document_repository_not_design_pr_repository() {
 }
 
 #[test]
+fn gate_uses_product_design_repo_when_detector_echoed_product_repo() {
+    let product_repo = "https://github.com/o/product";
+    let design_repo = "https://github.com/o/designs";
+    let design_pr = "https://github.com/o/designs/pull/3";
+    let product_pr = "https://github.com/o/product/pull/9";
+    let (_dir, db, design, _, _) = seeded();
+    let product_id = task(&db, &design).product_id;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE products SET repo_remote_url = ?2, design_repo = ?3 WHERE id = ?1",
+            params![product_id, product_repo, design_repo],
+        )
+        .unwrap();
+    // Detector-style pointer: path is known, repo echoes the product code repo.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET repo_remote_url = NULL, doc_path = 'docs/design.md', doc_repo_remote_url = ?2 WHERE id = ?1",
+            params![design, product_repo],
+        )
+        .unwrap();
+    let proj_id = project_id(&db, &design);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_repo_remote_url = NULL WHERE id = ?1",
+            [&proj_id],
+        )
+        .unwrap();
+
+    let (_, execution) = open_followup(&db, &design, "Design-repo doc edit", design_pr);
+    assert!(db.project_plan_breakdown_gate_applies(&execution, design_pr).unwrap());
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&execution, design_pr, "corr-head", &changed_breakdown())
+            .unwrap()
+            .is_some()
+    );
+    let submitted = submit_correction(
+        &db,
+        &design,
+        &execution,
+        &corrected_plan(),
+        vec![],
+        design_pr,
+        "design-repo-echo",
+    );
+    assert_eq!(submitted.state, ProposalState::Applied);
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&execution, design_pr, "corr-head", &changed_breakdown())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db.project_plan_breakdown_gate_applies(&execution, product_pr).unwrap(),
+        "a PR in the product code repo must not match a document that lives in design_repo"
+    );
+    assert!(
+        db.refuse_project_plan_breakdown_without_plan(&execution, product_pr, "corr-head", &changed_breakdown())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn gate_uses_task_override_repo_when_detector_echoed_product_repo() {
     let (_dir, db, design, _, _) = seeded();
     let product_id = task(&db, &design).product_id;
@@ -634,6 +699,32 @@ fn gate_distinguishes_two_designs_in_one_project_by_their_own_doc_paths() {
         .expect("unknown path must be reported");
     assert!(unknown_msg.contains(&design_b), "{unknown_msg}");
     assert!(unknown_msg.contains("not recorded"), "{unknown_msg}");
+}
+
+#[test]
+fn submitted_correction_is_not_blocked_by_another_design_without_a_path() {
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    set_design_doc(&db, &design_a, None, Some("https://github.com/o/r"));
+    set_design_doc(&db, &design_b, Some("docs/b.md"), Some("https://github.com/o/r"));
+    let (_followup, execution) = open_followup(&db, &design_a, "Edit B only", CORRECTION_PR);
+    let plan_b = graph(vec![entry("ui", "Draw the panel with a path")], vec![]);
+    let changed = vec![breakdown_for("docs/b.md", &plan_b)];
+    assert!(refusal(&db, &execution, &changed).is_some());
+    let submitted = submit_correction(
+        &db,
+        &design_b,
+        &execution,
+        &plan_b,
+        vec![],
+        CORRECTION_PR,
+        "b-known-path",
+    );
+    assert_eq!(submitted.state, ProposalState::Applied);
+    assert!(
+        refusal(&db, &execution, &changed).is_none(),
+        "a submitted correction of a known document must not be refused because another design has no path"
+    );
 }
 
 #[test]

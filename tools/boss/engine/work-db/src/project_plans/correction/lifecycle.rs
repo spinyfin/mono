@@ -498,17 +498,18 @@ pub(crate) fn reject_merged_correction_in_tx(
     Ok(())
 }
 
-/// The design task whose stored plan a card carries: a correcting work item
-/// with a submitted correction stands in for its design.
-pub(crate) fn plan_identity_in_tx(conn: &Connection, work_item_id: &str) -> Result<String> {
+/// Every design whose stored plan a card carries: a correcting work item with
+/// submitted corrections stands in for each of those designs. When none exist,
+/// the chain root itself is the identity (a design's own first plan).
+pub(crate) fn plan_identities_in_tx(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
     let root = chain_root(conn, work_item_id)?;
-    let design = conn
-        .query_row(
-            "SELECT design_task_id FROM project_plan_proposals
-             WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL",
-            [&root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(design.unwrap_or(root))
+    let mut stmt = conn.prepare(
+        "SELECT design_task_id FROM project_plan_proposals
+         WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL
+         ORDER BY design_task_id",
+    )?;
+    let ids = stmt
+        .query_map([&root], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if ids.is_empty() { Ok(vec![root]) } else { Ok(ids) }
 }

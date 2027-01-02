@@ -2297,6 +2297,151 @@ fn a_revision_that_submits_the_correction_stays_on_the_root_card() {
     assert!(applied(&db, &project));
 }
 
+fn submit_reviewed_correction(
+    db: &WorkDb,
+    design: &str,
+    followup: &str,
+    execution: &str,
+    plan: &ProjectPlan,
+    key: &str,
+) -> boss_protocol::WorkerProposal {
+    let payload = ProjectPlanProposalPayload {
+        design_task_id: design.to_owned(),
+        submitted_execution_id: execution.to_owned(),
+        pr_url: Some(CORRECTION_PR.to_owned()),
+        pr_head_sha: Some("corr-head".to_owned()),
+        plan: plan.clone(),
+        continues: vec![],
+    };
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: execution,
+            work_item_id: followup,
+            kind: ProposalKind::ProjectPlan,
+            payload_json: &serde_json::to_string(&payload).unwrap(),
+            idempotency_key: key,
+        },
+        ProposalApplyFlags::default().with_background_coordinator(true),
+    )
+    .unwrap()
+    .unwrap()
+    .proposal
+}
+
+#[test]
+fn one_approved_design_does_not_clear_another_pending_correction_on_the_same_item() {
+    let (_dir, db, design_a, _, _) = seeded();
+    let design_b = second_design(&db, &design_a);
+    for (id, path) in [(&design_a, "docs/a.md"), (&design_b, "docs/b.md")] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET doc_path = ?2, doc_repo_remote_url = 'https://github.com/o/r' WHERE id = ?1",
+                params![id, path],
+            )
+            .unwrap();
+    }
+    execute(
+        &db,
+        "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+        &design_a,
+    );
+    execute(
+        &db,
+        "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+        &design_b,
+    );
+    execute(&db, "UPDATE tasks SET status = 'done' WHERE id = ?1", &design_a);
+    execute(&db, "UPDATE tasks SET status = 'done' WHERE id = ?1", &design_b);
+
+    let (followup, follow_exec) = open_followup(&db, &design_a, "Correct A and B", CORRECTION_PR);
+    let plan_b = graph(vec![entry("ui", "Draw the panel after review")], vec![]);
+    let changed = vec![
+        ChangedBreakdown {
+            path: "docs/a.md".into(),
+            base: original_plan().render_markdown(),
+            head: format!("{}\n### Extra step\n", original_plan().render_markdown()),
+        },
+        ChangedBreakdown {
+            path: "docs/b.md".into(),
+            base: plan_b.render_markdown(),
+            head: format!("{}\n### Extra step\n", plan_b.render_markdown()),
+        },
+    ];
+    assert!(refusal(&db, &follow_exec, &changed).is_some());
+    let submitted_a = submit_reviewed_correction(
+        &db,
+        &design_a,
+        &followup,
+        &follow_exec,
+        &corrected_plan(),
+        "both-a-pending",
+    );
+    assert_eq!(
+        submitted_a.state,
+        ProposalState::Applied,
+        "{:?}",
+        submitted_a.decision_reason
+    );
+    assert!(refusal(&db, &follow_exec, &changed).is_some());
+    let submitted_b = submit_reviewed_correction(&db, &design_b, &followup, &follow_exec, &plan_b, "both-b-pending");
+    assert_eq!(
+        submitted_b.state,
+        ProposalState::Applied,
+        "{:?}",
+        submitted_b.decision_reason
+    );
+
+    resolve_review(
+        &db,
+        &design_a,
+        verdict(boss_protocol::ProjectPlanReviewVerdict::Approve, vec![]),
+    );
+    assert_eq!(
+        db.project_plan_for_design_task(&design_a)
+            .unwrap()
+            .unwrap()
+            .review
+            .status,
+        boss_protocol::ProjectPlanReviewStatus::Approved
+    );
+    assert_eq!(
+        db.project_plan_for_design_task(&design_b)
+            .unwrap()
+            .unwrap()
+            .review
+            .status,
+        boss_protocol::ProjectPlanReviewStatus::Pending
+    );
+
+    let completion = db
+        .unapproved_project_plan_blocker_for_execution(&follow_exec, true)
+        .unwrap();
+    assert!(
+        completion.is_some(),
+        "completion must wait for the still-pending design, got {completion:?}"
+    );
+    match db
+        .preflight_design_plan_merge_signoff(&followup, CORRECTION_PR, true, true)
+        .unwrap()
+    {
+        crate::project_plans::DesignPlanMergePreflight::Refused(reason) => {
+            assert!(reason.contains("editorial review"), "{reason}");
+        }
+        other => panic!("expected merge refusal while one design is pending, got {other:?}"),
+    }
+    assert!(
+        !db.design_plan_merge_signoff_allows_continuation(&followup, CORRECTION_PR, Some("corr-head"), true)
+            .unwrap()
+    );
+    merge_reviewed(&db, &followup, "corr-head");
+    assert_eq!(
+        tasks_named(&db, "Draw the panel after review"),
+        0,
+        "the still-pending design must not be applied"
+    );
+}
+
 fn legacy_plan() -> ProjectPlan {
     graph(
         vec![

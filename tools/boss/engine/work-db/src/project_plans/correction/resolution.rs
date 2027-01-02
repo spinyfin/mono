@@ -86,20 +86,22 @@ fn effective_doc_repo(
         non_blank(task_doc_repo).or_else(|| single_design_in_project.then(|| non_blank(project_doc_repo)).flatten());
     let override_repo = non_blank(task_override_repo);
     let prod_repo = non_blank(product_repo);
+    let design_repo = non_blank(product_design_repo);
     let raw = match pointer_repo {
-        // The design detector fills pointer repo from the product when it runs;
-        // if a task-level override repository is set and the pointer only echoes
-        // the product repo, prefer the task override.
+        // The design detector fills pointer repo from the product code repo.
+        // When that pointer only echoes `products.repo_remote_url`, resolve
+        // the same way design tasks do: task override, then design_repo.
         Some(pointer) => {
-            if let (Some(override_url), Some(product_url)) = (override_repo.as_deref(), prod_repo.as_deref())
-                && same_repository(&pointer, product_url)
+            if prod_repo
+                .as_deref()
+                .is_some_and(|product_url| same_repository(&pointer, product_url))
             {
-                Some(override_url.to_owned())
+                Some(override_repo.or(design_repo).unwrap_or(pointer))
             } else {
                 Some(pointer)
             }
         }
-        None => override_repo.or_else(|| non_blank(product_design_repo)).or(prod_repo),
+        None => override_repo.or(design_repo).or(prod_repo),
     };
     raw.and_then(|value| canonical_repo_slug(&value))
 }

@@ -17,7 +17,7 @@ use resolution::{clear_gate_target_in_tx, populated_designs, record_gate_target_
 pub(crate) use resolution::{design_task_id_for_plan_submission, open_execution_correction_in_tx};
 
 pub(crate) use lifecycle::{
-    apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identity_in_tx,
+    apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identities_in_tx,
     plan_source_item_in_tx, reconcile_open_corrections_in_tx, refuse_second_correction_in_tx,
     reject_merged_correction_in_tx, restore_closed_correction_in_tx, restore_unsubmitted_corrections_for_in_tx,
 };
@@ -770,13 +770,16 @@ fn gate_changed_breakdowns(
         restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
         return Ok(None);
     }
+    let mut unmatched_section = false;
     for section in changed {
         let matching = designs.iter().filter(|design| {
             design.doc_path.as_deref() == Some(section.path.as_str())
                 && design.in_repository(pr_url)
                 && design.id != task.id
         });
+        let mut matched = false;
         for design in matching {
+            matched = true;
             let submitted: bool = {
                 let mut stmt = tx.prepare(
                     "SELECT pr_url, pr_head_sha, submitted_execution_id FROM project_plan_proposals
@@ -802,20 +805,27 @@ fn gate_changed_breakdowns(
                 section.path, design.id
             )));
         }
+        if !matched {
+            unmatched_section = true;
+        }
     }
-    let unknown_paths: Vec<&str> = designs
-        .iter()
-        .filter(|design| design.id != task.id && design.in_repository(pr_url) && design.doc_path.is_none())
-        .map(|design| design.id.as_str())
-        .collect();
-    if !unknown_paths.is_empty() {
-        return Ok(Some(format!(
-            "This change updates an implementation breakdown ({}) in a repository with approved \
-             design(s) whose document path is not recorded ({}). Record the design document path \
-             before completing this PR.",
-            changed.iter().map(|s| s.path.as_str()).collect::<Vec<_>>().join(", "),
-            unknown_paths.join(", "),
-        )));
+    // A missing path on an unrelated approved design must not refuse a PR
+    // whose changed sections already matched known documents.
+    if unmatched_section {
+        let unknown_paths: Vec<&str> = designs
+            .iter()
+            .filter(|design| design.id != task.id && design.in_repository(pr_url) && design.doc_path.is_none())
+            .map(|design| design.id.as_str())
+            .collect();
+        if !unknown_paths.is_empty() {
+            return Ok(Some(format!(
+                "This change updates an implementation breakdown ({}) in a repository with approved \
+                 design(s) whose document path is not recorded ({}). Record the design document path \
+                 before completing this PR.",
+                changed.iter().map(|s| s.path.as_str()).collect::<Vec<_>>().join(", "),
+                unknown_paths.join(", "),
+            )));
+        }
     }
     restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
     Ok(None)

@@ -304,6 +304,151 @@ fn current_proposal_id(conn: &Connection, design_task_id: &str) -> Result<Option
     .map_err(Into::into)
 }
 
+fn task_is_design(conn: &Connection, task_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT kind = 'design' FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn task_head_sha(conn: &Connection, task_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [task_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .and_then(non_blank))
+}
+
+fn preflight_one_design(
+    conn: &Connection,
+    work_item_id: &str,
+    plan_id: &str,
+    pr_url: &str,
+    is_deliberate_human_caller: bool,
+    background_coordinator_enabled: bool,
+) -> Result<DesignPlanMergePreflight> {
+    let source_id = super::correction::plan_source_item_in_tx(conn, plan_id)?;
+    let Some(stored) = load_project_plan_in_tx(conn, plan_id)? else {
+        return Ok(DesignPlanMergePreflight::NotRequired);
+    };
+    if !task_is_design(conn, plan_id)? {
+        return Ok(DesignPlanMergePreflight::NotRequired);
+    }
+    if !super::project_plan_requires_editorial_approval_in_tx(conn, &stored, background_coordinator_enabled)? {
+        return Ok(DesignPlanMergePreflight::NotRequired);
+    }
+    match stored.review.status {
+        ProjectPlanReviewStatus::Approved => Ok(DesignPlanMergePreflight::NotRequired),
+        ProjectPlanReviewStatus::Pending => Ok(DesignPlanMergePreflight::Refused(
+            "This design’s implementation plan is still awaiting editorial review; wait for plan review to finish before merging."
+                .to_owned(),
+        )),
+        ProjectPlanReviewStatus::ChangesRequested => Ok(DesignPlanMergePreflight::Refused(
+            "This design’s implementation plan has unresolved editorial review findings; wait for the revised plan to clear review before merging."
+                .to_owned(),
+        )),
+        ProjectPlanReviewStatus::Escalated => Ok(DesignPlanMergePreflight::Refused(
+            "Answer the open plan review decision on this design before merging.".to_owned(),
+        )),
+        ProjectPlanReviewStatus::AwaitingMergeApproval => {
+            if !is_deliberate_human_caller {
+                return Ok(DesignPlanMergePreflight::Refused(
+                    "This design plan has size or scope disclosures that require a deliberate human Merge decision in Review."
+                        .to_owned(),
+                ));
+            }
+            let Some(proposal_id) = current_proposal_id(conn, plan_id)? else {
+                return Ok(DesignPlanMergePreflight::Refused(
+                    "This design’s stored implementation plan could not be loaded; refresh and try again."
+                        .to_owned(),
+                ));
+            };
+            let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
+                return Ok(DesignPlanMergePreflight::Refused(
+                    "This design plan is missing its review disclosures; wait for plan review to refresh before merging."
+                        .to_owned(),
+                ));
+            };
+            let task_head = task_head_sha(conn, &source_id)?;
+            let url_ok = merge_evidence::same_binding(&disclosures.reviewed_pr_url, pr_url)
+                && stored
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|bound| merge_evidence::same_binding(bound, pr_url));
+            let head_ok = disclosures.proposal_id == proposal_id
+                && task_head
+                    .as_deref()
+                    .is_none_or(|h| h == disclosures.reviewed_pr_head_sha)
+                && stored.pr_head_sha.as_deref().map(str::trim) == Some(disclosures.reviewed_pr_head_sha.as_str());
+            if !url_ok || !head_ok {
+                if let Err(err) = conn.execute(
+                    "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",
+                    [plan_id],
+                ) {
+                    tracing::warn!(%work_item_id, ?err, "could not clear a stale design plan merge approval");
+                }
+                return Ok(DesignPlanMergePreflight::Refused(
+                    "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
+                        .to_owned(),
+                ));
+            }
+            Ok(DesignPlanMergePreflight::RequiresPinnedApproval {
+                proposal_id,
+                reviewed_head_sha: disclosures.reviewed_pr_head_sha.clone(),
+            })
+        }
+    }
+}
+
+fn continuation_allows_one(
+    conn: &Connection,
+    plan_id: &str,
+    pr_url: &str,
+    head_sha: Option<&str>,
+    background_coordinator_enabled: bool,
+) -> Result<bool> {
+    let source_id = super::correction::plan_source_item_in_tx(conn, plan_id)?;
+    let Some(stored) = load_project_plan_in_tx(conn, plan_id)? else {
+        return Ok(true);
+    };
+    if !task_is_design(conn, plan_id)? {
+        return Ok(true);
+    }
+    match stored.review.status {
+        ProjectPlanReviewStatus::Approved => Ok(true),
+        ProjectPlanReviewStatus::Pending => Ok(!super::project_plan_requires_editorial_approval_in_tx(
+            conn,
+            &stored,
+            background_coordinator_enabled,
+        )?),
+        ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(false),
+        ProjectPlanReviewStatus::AwaitingMergeApproval => {
+            let Some(proposal_id) = current_proposal_id(conn, plan_id)? else {
+                return Ok(false);
+            };
+            let task_head = task_head_sha(conn, &source_id)?;
+            let Some(head) = head_sha
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(task_head.as_deref())
+            else {
+                return Ok(false);
+            };
+            if let Some(th) = task_head.as_deref()
+                && th != head
+            {
+                return Ok(false);
+            }
+            Ok(approval_matches(&stored, &proposal_id, pr_url, head))
+        }
+    }
+}
+
 fn approval_matches(stored: &ProjectPlanRecord, proposal_id: &str, pr_url: &str, expected_head_sha: &str) -> bool {
     let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
         return false;
@@ -871,94 +1016,33 @@ impl WorkDb {
             return Ok(DesignPlanMergePreflight::NotRequired);
         }
         // While a correction is open the card being merged is the correcting
-        // work item; the design task id remains the plan's identity.
-        let plan_id = super::correction::plan_identity_in_tx(&conn, work_item_id)?;
-        let source_id = super::correction::plan_source_item_in_tx(&conn, &plan_id)?;
-        let Some(stored) = load_project_plan_in_tx(&conn, &plan_id)? else {
-            return Ok(DesignPlanMergePreflight::NotRequired);
-        };
-        let is_design: bool = conn
-            .query_row(
-                "SELECT kind = 'design' FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                [&plan_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !is_design {
-            return Ok(DesignPlanMergePreflight::NotRequired);
-        }
-        if !super::project_plan_requires_editorial_approval_in_tx(&conn, &stored, background_coordinator_enabled)? {
-            return Ok(DesignPlanMergePreflight::NotRequired);
-        }
-        match stored.review.status {
-            ProjectPlanReviewStatus::Approved => Ok(DesignPlanMergePreflight::NotRequired),
-            ProjectPlanReviewStatus::Pending => Ok(DesignPlanMergePreflight::Refused(
-                "This design’s implementation plan is still awaiting editorial review; wait for plan review to finish before merging."
-                    .to_owned(),
-            )),
-            ProjectPlanReviewStatus::ChangesRequested => Ok(DesignPlanMergePreflight::Refused(
-                "This design’s implementation plan has unresolved editorial review findings; wait for the revised plan to clear review before merging."
-                    .to_owned(),
-            )),
-            ProjectPlanReviewStatus::Escalated => Ok(DesignPlanMergePreflight::Refused(
-                "Answer the open plan review decision on this design before merging.".to_owned(),
-            )),
-            ProjectPlanReviewStatus::AwaitingMergeApproval => {
-                if !is_deliberate_human_caller {
-                    return Ok(DesignPlanMergePreflight::Refused(
-                        "This design plan has size or scope disclosures that require a deliberate human Merge decision in Review."
-                            .to_owned(),
-                    ));
+        // work item; every submitted design on that item must clear.
+        let mut pinned = None;
+        for plan_id in super::correction::plan_identities_in_tx(&conn, work_item_id)? {
+            match preflight_one_design(
+                &conn,
+                work_item_id,
+                &plan_id,
+                pr_url,
+                is_deliberate_human_caller,
+                background_coordinator_enabled,
+            )? {
+                DesignPlanMergePreflight::Refused(reason) => {
+                    return Ok(DesignPlanMergePreflight::Refused(reason));
                 }
-                let Some(proposal_id) = current_proposal_id(&conn, &plan_id)? else {
-                    return Ok(DesignPlanMergePreflight::Refused(
-                        "This design’s stored implementation plan could not be loaded; refresh and try again."
-                            .to_owned(),
-                    ));
-                };
-                let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
-                    return Ok(DesignPlanMergePreflight::Refused(
-                        "This design plan is missing its review disclosures; wait for plan review to refresh before merging."
-                            .to_owned(),
-                    ));
-                };
-                let task_head: Option<String> = conn
-                    .query_row(
-                        "SELECT pr_head_sha FROM tasks WHERE id = ?1",
-                        [&source_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .and_then(non_blank);
-                let url_ok = merge_evidence::same_binding(&disclosures.reviewed_pr_url, pr_url)
-                    && stored
-                        .pr_url
-                        .as_deref()
-                        .is_some_and(|bound| merge_evidence::same_binding(bound, pr_url));
-                let head_ok = disclosures.proposal_id == proposal_id
-                    && task_head
-                        .as_deref()
-                        .is_none_or(|h| h == disclosures.reviewed_pr_head_sha)
-                    && stored.pr_head_sha.as_deref().map(str::trim) == Some(disclosures.reviewed_pr_head_sha.as_str());
-                if !url_ok || !head_ok {
-                    if let Err(err) = conn.execute(
-                        "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",
-                        [&plan_id],
-                    ) {
-                        tracing::warn!(%work_item_id, ?err, "could not clear a stale design plan merge approval");
-                    }
-                    return Ok(DesignPlanMergePreflight::Refused(
-                        "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
-                            .to_owned(),
-                    ));
-                }
-                Ok(DesignPlanMergePreflight::RequiresPinnedApproval {
+                DesignPlanMergePreflight::RequiresPinnedApproval {
                     proposal_id,
-                    reviewed_head_sha: disclosures.reviewed_pr_head_sha.clone(),
-                })
+                    reviewed_head_sha,
+                } if pinned.is_none() => {
+                    pinned = Some(DesignPlanMergePreflight::RequiresPinnedApproval {
+                        proposal_id,
+                        reviewed_head_sha,
+                    });
+                }
+                DesignPlanMergePreflight::RequiresPinnedApproval { .. } | DesignPlanMergePreflight::NotRequired => {}
             }
         }
+        Ok(pinned.unwrap_or(DesignPlanMergePreflight::NotRequired))
     }
 
     /// Persist the owner's deliberate Merge authorization bound to one exact
@@ -978,64 +1062,62 @@ impl WorkDb {
             tx.commit()?;
             return Ok(false);
         }
-        let plan_id = super::correction::plan_identity_in_tx(&tx, design_task_id)?;
-        let source_id = super::correction::plan_source_item_in_tx(&tx, &plan_id)?;
-        let design_task_id = plan_id.as_str();
-        let Some(stored) = load_project_plan_in_tx(&tx, design_task_id)? else {
-            tx.commit()?;
-            return Ok(false);
-        };
-        if stored.review.status != ProjectPlanReviewStatus::AwaitingMergeApproval {
-            tx.commit()?;
-            return Ok(false);
-        }
-        let Some(current_prop) = current_proposal_id(&tx, design_task_id)? else {
-            tx.commit()?;
-            return Ok(false);
-        };
-        let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
-            tx.commit()?;
-            return Ok(false);
-        };
-        let task_head: Option<String> = tx
-            .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .and_then(non_blank);
-        if current_prop != proposal_id
-            || disclosures.proposal_id != proposal_id
-            || disclosures.reviewed_pr_head_sha != reviewed_head_sha
-            || task_head.as_deref().is_some_and(|h| h != reviewed_head_sha)
-            || stored.pr_head_sha.as_deref().map(str::trim) != Some(reviewed_head_sha)
-            || !merge_evidence::same_binding(&disclosures.reviewed_pr_url, pr_url)
-        {
-            tx.commit()?;
-            return Ok(false);
-        }
+        let identities = super::correction::plan_identities_in_tx(&tx, design_task_id)?;
         let now = now_string();
-        let approval = ProjectPlanMergeApproval {
-            approved_proposal_id: proposal_id.to_owned(),
-            approved_pr_url: pr_url.to_owned(),
-            approved_head_sha: reviewed_head_sha.to_owned(),
-            approved_at: now.clone(),
-            approved_by: LAST_STATUS_ACTOR_HUMAN.to_owned(),
-            surface: Some(surface.to_owned()),
-        };
-        let approval_json = serde_json::to_string(&approval)?;
-        tx.execute(
-            "UPDATE project_plan_proposals
-             SET merge_approval_json = ?2,
-                 updated_at = ?3
-             WHERE design_task_id = ?1
-               AND proposal_id = ?4
-               AND review_status = 'awaiting_merge_approval'",
-            params![design_task_id, approval_json, now, proposal_id],
-        )?;
         let mut pending = PendingEvents::new();
-        stage_task_board_change(&mut pending, &tx, design_task_id)?;
-        if source_id != design_task_id {
-            stage_task_board_change(&mut pending, &tx, &source_id)?;
+        let mut recorded_consent = false;
+        for plan_id in identities {
+            let source_id = super::correction::plan_source_item_in_tx(&tx, &plan_id)?;
+            let Some(stored) = load_project_plan_in_tx(&tx, &plan_id)? else {
+                continue;
+            };
+            if stored.review.status != ProjectPlanReviewStatus::AwaitingMergeApproval {
+                continue;
+            }
+            let Some(current_prop) = current_proposal_id(&tx, &plan_id)? else {
+                continue;
+            };
+            let Some(disclosures) = stored.review.merge_disclosures.as_ref() else {
+                continue;
+            };
+            let task_head = task_head_sha(&tx, &source_id)?;
+            if current_prop != disclosures.proposal_id
+                || disclosures.reviewed_pr_head_sha != reviewed_head_sha
+                || task_head.as_deref().is_some_and(|h| h != reviewed_head_sha)
+                || stored.pr_head_sha.as_deref().map(str::trim) != Some(reviewed_head_sha)
+                || !merge_evidence::same_binding(&disclosures.reviewed_pr_url, pr_url)
+            {
+                continue;
+            }
+            let approval = ProjectPlanMergeApproval {
+                approved_proposal_id: current_prop.clone(),
+                approved_pr_url: pr_url.to_owned(),
+                approved_head_sha: reviewed_head_sha.to_owned(),
+                approved_at: now.clone(),
+                approved_by: LAST_STATUS_ACTOR_HUMAN.to_owned(),
+                surface: Some(surface.to_owned()),
+            };
+            let approval_json = serde_json::to_string(&approval)?;
+            tx.execute(
+                "UPDATE project_plan_proposals
+                 SET merge_approval_json = ?2,
+                     updated_at = ?3
+                 WHERE design_task_id = ?1
+                   AND proposal_id = ?4
+                   AND review_status = 'awaiting_merge_approval'",
+                params![plan_id, approval_json, now, current_prop],
+            )?;
+            stage_task_board_change(&mut pending, &tx, &plan_id)?;
+            if source_id != plan_id {
+                stage_task_board_change(&mut pending, &tx, &source_id)?;
+            }
+            if current_prop == proposal_id {
+                recorded_consent = true;
+            }
+        }
+        if !recorded_consent {
+            tx.commit()?;
+            return Ok(false);
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(true)
@@ -1096,60 +1178,13 @@ impl WorkDb {
             return Ok(true);
         }
         // While a correction is open the card being merged is the correcting
-        // work item; the design task id remains the plan's identity.
-        let plan_id = super::correction::plan_identity_in_tx(&conn, work_item_id)?;
-        let source_id = super::correction::plan_source_item_in_tx(&conn, &plan_id)?;
-        let Some(stored) = load_project_plan_in_tx(&conn, &plan_id)? else {
-            return Ok(true);
-        };
-        let is_design: bool = conn
-            .query_row(
-                "SELECT kind = 'design' FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                [&plan_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !is_design {
-            return Ok(true);
-        }
-        match stored.review.status {
-            ProjectPlanReviewStatus::Approved => Ok(true),
-            ProjectPlanReviewStatus::Pending => {
-                // Pre-existing / flag-off designs that never entered review do
-                // not gate continuation; active or reviewed pending rows do.
-                Ok(!super::project_plan_requires_editorial_approval_in_tx(
-                    &conn,
-                    &stored,
-                    background_coordinator_enabled,
-                )?)
-            }
-            ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(false),
-            ProjectPlanReviewStatus::AwaitingMergeApproval => {
-                let Some(proposal_id) = current_proposal_id(&conn, &plan_id)? else {
-                    return Ok(false);
-                };
-                let task_head: Option<String> = conn
-                    .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
-                        row.get(0)
-                    })
-                    .optional()?
-                    .and_then(non_blank);
-                let Some(head) = head_sha
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(task_head.as_deref())
-                else {
-                    return Ok(false);
-                };
-                if let Some(th) = task_head.as_deref()
-                    && th != head
-                {
-                    return Ok(false);
-                }
-                Ok(approval_matches(&stored, &proposal_id, pr_url, head))
+        // work item; every submitted design on that item must clear.
+        for plan_id in super::correction::plan_identities_in_tx(&conn, work_item_id)? {
+            if !continuation_allows_one(&conn, &plan_id, pr_url, head_sha, background_coordinator_enabled)? {
+                return Ok(false);
             }
         }
+        Ok(true)
     }
 
     /// Reconcile a design task whose PR was already merged when worker
