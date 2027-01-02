@@ -194,11 +194,13 @@ pub struct LiveWorkerState {
     #[serde(default)]
     pub name: String,
     pub run_id: String,
-    /// Requested launch model (what the engine asked the driver to run),
-    /// e.g. `opus` or `claude-opus-4-7`. Distinct from
-    /// [`Self::observed_model`]: spawn and adoption seed this from
-    /// configuration, and a later driver report does not overwrite it.
-    /// The worker pane header must not treat this as confirmed.
+    /// Model identifier for this worker, e.g. `opus` or `claude-opus-4-7`.
+    /// Spawn and adoption seed this from launch configuration, and a
+    /// non-empty `SessionStart` report updates it for readers such as
+    /// `bossctl` and kanban card details. Distinct from
+    /// [`Self::observed_model`]: the worker pane header must read only
+    /// `observed_model` so an unconfirmed launch value is never shown as
+    /// confirmed.
     pub model: String,
     /// Model identifier actually reported by the driver or harness after
     /// launch. `None` until a `SessionStart` hook, ACP `session/new` /

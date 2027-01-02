@@ -38,10 +38,28 @@ pub fn request_ids_equal(a: &schema::RequestId, b: &schema::RequestId) -> bool {
     }
 }
 
+/// Extracts the trimmed, non-empty `currentValue` of the ACP `model`
+/// `configOptions` entry, if present.
+pub fn extract_model_from_config_options(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_array()?;
+    for option in options {
+        if option.get("id").and_then(serde_json::Value::as_str) == Some("model")
+            && let Some(value) = option.get("currentValue").and_then(serde_json::Value::as_str)
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::request_ids_equal;
     use super::schema::RequestId;
+    use super::{extract_model_from_config_options, request_ids_equal};
+    use serde_json::json;
 
     #[test]
     fn request_ids_equal_distinguishes_number_and_string() {
@@ -51,5 +69,20 @@ mod tests {
             &RequestId::Str("1".into())
         ));
         assert!(!request_ids_equal(&RequestId::Number(1), &RequestId::Str("1".into())));
+    }
+
+    #[test]
+    fn extract_model_from_config_options_trims_and_skips_empty() {
+        let options = json!([
+            {"id": "mode", "currentValue": "code"},
+            {"id": "model", "currentValue": "  amazon/ergo-1.0  "}
+        ]);
+        assert_eq!(
+            extract_model_from_config_options(Some(&options)).as_deref(),
+            Some("amazon/ergo-1.0")
+        );
+        let empty = json!([{"id": "model", "currentValue": "   "}]);
+        assert_eq!(extract_model_from_config_options(Some(&empty)), None);
+        assert_eq!(extract_model_from_config_options(None), None);
     }
 }

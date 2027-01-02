@@ -82,7 +82,13 @@ fn session_new_config_options_confirm_the_observed_model() {
 
 #[test]
 fn set_config_option_and_usage_jsonl_update_the_observed_model() {
-    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("acp-journal.jsonl");
+    let usage = dir.path().join("usage.jsonl");
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig {
+        transcript_path: Some(journal),
+        ..ProgressSessionConfig::default()
+    });
     start(&mut session);
     session
         .normalize_progress_events(&record(
@@ -107,31 +113,74 @@ fn set_config_option_and_usage_jsonl_update_the_observed_model() {
         other => panic!("expected SessionStart, got {other:?}"),
     }
 
-    let events = session
-        .normalize_progress_events(&json!({
+    let mut usage_log = format!(
+        "{}\n",
+        json!({
             "session_id": "root",
             "model": "global.amazon.ergo-1.0",
             "is_subagent": false,
             "is_compaction": false,
-        }))
+        })
+    );
+    std::fs::write(&usage, &usage_log).unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root",
+                    "update": {"sessionUpdate": "agent_message_chunk"}
+                }
+            }),
+        ))
         .unwrap();
-    match &events[0] {
-        WorkerEvent::SessionStart { model, source, .. } => {
+    match events
+        .iter()
+        .find(|event| matches!(event, WorkerEvent::SessionStart { .. }))
+    {
+        Some(WorkerEvent::SessionStart { model, source, .. }) => {
             assert_eq!(model.as_deref(), Some("global.amazon.ergo-1.0"));
             assert_eq!(*source, SessionStartSource::Resume);
         }
         other => panic!("expected SessionStart, got {other:?}"),
     }
 
-    let ignored = session
-        .normalize_progress_events(&json!({
+    usage_log.push_str(&format!(
+        "{}\n",
+        json!({
             "session_id": "root",
             "model": "compaction-model",
             "is_subagent": false,
             "is_compaction": true,
-        }))
+        })
+    ));
+    std::fs::write(&usage, &usage_log).unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root",
+                    "update": {"sessionUpdate": "agent_thought_chunk"}
+                }
+            }),
+        ))
         .unwrap();
-    assert!(ignored.is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::SessionStart { .. }))
+    );
+
+    let err = session.normalize_progress_events(&json!({
+        "session_id": "root",
+        "model": "direct-sidecar-rejected",
+        "is_subagent": false,
+        "is_compaction": false,
+    }));
+    assert!(err.is_err(), "bare usage records must not be accepted directly");
 }
 
 #[test]

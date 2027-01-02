@@ -281,61 +281,108 @@ async fn session_new_config_options_confirm_a_different_model() {
     });
     feed(&mut *session, &live_states, 2, "from_agent", created);
     let live = live_states.get(SLOT).unwrap();
-    assert_eq!(live.model, OPENROUTER_MODEL);
+    assert_eq!(live.model, "amazon/ergo-1.0");
     assert_eq!(live.observed_model.as_deref(), Some("amazon/ergo-1.0"));
 }
 
 #[tokio::test]
 async fn usage_jsonl_updates_the_observed_model_mid_run() {
+    let dir = TempDir::new().unwrap();
+    let journal = dir.path().join("acp-journal.jsonl");
+    let usage = dir.path().join("usage.jsonl");
     let live_states = LiveWorkerStateRegistry::default();
     live_states.register_spawn(SLOT, "run-usage", OPENROUTER_MODEL, 1, None);
-    let mut session = progress_session(driver("openrouter").as_ref(), "run-usage");
+    let mut session = driver("openrouter")
+        .progress_session(&ProgressSessionConfig {
+            run_id: Some("run-usage".to_owned()),
+            transcript_path: Some(journal),
+            ..ProgressSessionConfig::default()
+        })
+        .expect("ACP drivers decode their journal");
     handshake(&mut *session, &live_states);
     assert_eq!(live_states.get(SLOT).unwrap().observed_model, None);
 
-    for event in session
-        .normalize_progress_events(&json!({
-            "session_id": "root",
-            "model": "amazon/ergo-1.0",
-            "is_subagent": false,
-            "is_compaction": false,
-        }))
-        .unwrap()
-    {
-        live_states.apply_event(SLOT, &event);
-    }
+    let mut usage_log = json!({
+        "session_id": "root",
+        "model": "amazon/ergo-1.0",
+        "is_subagent": false,
+        "is_compaction": false,
+    })
+    .to_string();
+    usage_log.push('\n');
+    std::fs::write(&usage, &usage_log).unwrap();
+    feed(
+        &mut *session,
+        &live_states,
+        3,
+        "from_agent",
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "root",
+                "update": {"sessionUpdate": "agent_message_chunk"}
+            }
+        }),
+    );
     assert_eq!(
         live_states.get(SLOT).unwrap().observed_model.as_deref(),
         Some("amazon/ergo-1.0")
     );
+    assert_eq!(live_states.get(SLOT).unwrap().model, "amazon/ergo-1.0");
 
-    for event in session
-        .normalize_progress_events(&json!({
+    usage_log.push_str(
+        &json!({
             "session_id": "root",
             "model": "global.amazon.ergo-1.0",
             "is_subagent": false,
             "is_compaction": false,
-        }))
-        .unwrap()
-    {
-        live_states.apply_event(SLOT, &event);
-    }
+        })
+        .to_string(),
+    );
+    usage_log.push('\n');
+    std::fs::write(&usage, &usage_log).unwrap();
+    feed(
+        &mut *session,
+        &live_states,
+        4,
+        "from_agent",
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "root",
+                "update": {"sessionUpdate": "agent_thought_chunk"}
+            }
+        }),
+    );
     assert_eq!(
         live_states.get(SLOT).unwrap().observed_model.as_deref(),
         Some("global.amazon.ergo-1.0")
     );
 
-    for event in session
-        .normalize_progress_events(&json!({
+    usage_log.push_str(
+        &json!({
             "session_id": "child",
             "model": "ignored-subagent",
             "is_subagent": true,
             "is_compaction": false,
-        }))
-        .unwrap()
-    {
-        live_states.apply_event(SLOT, &event);
-    }
+        })
+        .to_string(),
+    );
+    usage_log.push('\n');
+    std::fs::write(&usage, &usage_log).unwrap();
+    feed(
+        &mut *session,
+        &live_states,
+        5,
+        "from_agent",
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "root",
+                "update": {"sessionUpdate": "agent_message_chunk"}
+            }
+        }),
+    );
     assert_eq!(
         live_states.get(SLOT).unwrap().observed_model.as_deref(),
         Some("global.amazon.ergo-1.0"),

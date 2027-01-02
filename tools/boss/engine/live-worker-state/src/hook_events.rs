@@ -369,14 +369,15 @@ impl LiveWorkerStateRegistry {
 
         match event {
             WorkerEvent::SessionStart { source, model, .. } => {
-                // Observed model from the hook when present. Launch
-                // [`LiveWorkerState::model`] stays the requested value;
-                // only a driver/harness report fills `observed_model`.
-                // Empty/None leaves the observed value unset rather than
-                // promoting the launch fallback.
+                // Keep `model` updated for readers such as bossctl and kanban
+                // card details, while recording `observed_model` separately so
+                // the pane header knows a driver/harness actually confirmed it.
+                // Empty/None leaves both unchanged rather than promoting the
+                // launch fallback.
                 if let Some(model) = model {
                     let trimmed = model.trim();
                     if !trimmed.is_empty() {
+                        state.model = trimmed.to_owned();
                         state.observed_model = Some(trimmed.to_owned());
                     }
                 }

@@ -1180,12 +1180,8 @@ fn session_start_model_overwrites_launch_default() {
         },
     );
     let state = reg.get(1).unwrap();
-    assert_eq!(state.model, "opus", "launch model stays the requested value");
-    assert_eq!(
-        state.observed_model.as_deref(),
-        Some("claude-opus-4-7"),
-        "SessionStart model is the observed confirmation, not a launch overwrite",
-    );
+    assert_eq!(state.model, "claude-opus-4-7");
+    assert_eq!(state.observed_model.as_deref(), Some("claude-opus-4-7"));
 }
 
 #[test]
@@ -1224,7 +1220,7 @@ fn session_start_resume_stamps_model_but_leaves_spawning() {
         },
     );
     let state = reg.get(1).unwrap();
-    assert_eq!(state.model, "opus");
+    assert_eq!(state.model, "claude-sonnet-4-6");
     assert_eq!(state.observed_model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(state.activity, WorkerActivity::Spawning);
     assert!(state.last_event_at.is_some());
@@ -1258,7 +1254,7 @@ fn session_start_mid_run_updates_observed_model() {
         },
     );
     let state = reg.get(1).unwrap();
-    assert_eq!(state.model, "opus");
+    assert_eq!(state.model, "amazon/ergo-1.0");
     assert_eq!(state.observed_model.as_deref(), Some("amazon/ergo-1.0"));
     assert_eq!(state.activity, WorkerActivity::Working);
 }

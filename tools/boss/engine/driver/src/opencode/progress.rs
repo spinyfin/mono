@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use boss_acp_client::journal::{Direction, WireRecord};
+use boss_acp_client::{
+    extract_model_from_config_options,
+    journal::{Direction, WireRecord},
+};
 use boss_protocol::{NormalizeError, SessionStartSource, StopReason, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,21 +38,6 @@ pub(super) struct JournalState {
 
 fn u64_is_zero(value: &u64) -> bool {
     *value == 0
-}
-
-fn extract_model_from_json_config_options(options: Option<&Value>) -> Option<String> {
-    let options = options?.as_array()?;
-    for option in options {
-        if option.get("id").and_then(Value::as_str) == Some(MODEL_CONFIG_ID)
-            && let Some(value) = option.get("currentValue").and_then(Value::as_str)
-        {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
 }
 
 fn extract_model_from_set_config_request(request: &Value) -> Option<String> {
@@ -168,7 +156,7 @@ impl JournalState {
                     return Err(NormalizeError::Malformed("ACP root session changed".into()));
                 }
                 self.root = Some(root.to_owned());
-                let model = extract_model_from_json_config_options(frame["result"].get("configOptions"))
+                let model = extract_model_from_config_options(frame["result"].get("configOptions"))
                     .or_else(|| self.observed_model.clone());
                 if let Some(model) = model.as_ref() {
                     self.observed_model = Some(model.clone());
@@ -180,7 +168,7 @@ impl JournalState {
                 }]);
             }
             if request["method"] == "session/set_config_option" {
-                let model = extract_model_from_json_config_options(frame["result"].get("configOptions"))
+                let model = extract_model_from_config_options(frame["result"].get("configOptions"))
                     .or_else(|| extract_model_from_set_config_request(&request));
                 if let Some(model) = model
                     && let Some(event) = confirm_observed_model(self, model)
@@ -496,9 +484,6 @@ impl OpencodeProgress {
         now: Instant,
         batching: bool,
     ) -> Result<Vec<WorkerEvent>, NormalizeError> {
-        if let Some(events) = self.decode_usage_sidecar(raw) {
-            return Ok(self.prepend_restored_model(events));
-        }
         self.subagent = frame(raw)
             .ok()
             .and_then(|f| f["params"]["sessionId"].as_str().map(str::to_owned))
