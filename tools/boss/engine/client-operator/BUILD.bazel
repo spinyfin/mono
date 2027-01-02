@@ -57,6 +57,7 @@ rust_test(
         "tests/app_update.rs",
         "tests/hosts.rs",
         "tests/metrics.rs",
+        "tests/request_admission.rs",
         "tests/retention.rs",
         "tests/work_catalog_test.rs",
     ],

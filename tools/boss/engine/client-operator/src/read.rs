@@ -55,6 +55,15 @@ pub(crate) const fn operator_write(path: &'static str) -> MethodPolicy {
     }
 }
 
+/// Request-backed operations defer coordinator admission to the legacy request rules.
+/// The outer layer still refuses workers and devices before checking the switch.
+pub(crate) const fn operator_request(path: &'static str) -> MethodPolicy {
+    MethodPolicy {
+        local_access: LocalAccess::AnyNonWorker,
+        ..operator_write(path)
+    }
+}
+
 pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
     match request.extensions().get::<CallerIdentity>() {
         Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,

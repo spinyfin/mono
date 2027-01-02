@@ -9,11 +9,11 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, operator_write};
+use crate::read::{caller_peer_pid, operator_read, operator_request};
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.MergeReviewService/ReadCiJobLog"),
-    operator_write("/boss.client.v1.MergeReviewService/RetryCiJob"),
+    operator_request("/boss.client.v1.MergeReviewService/RetryCiJob"),
 ];
 
 fn unexpected(op: &str, event: &FrontendEvent) -> Box<Status> {

@@ -39,7 +39,10 @@ pub(crate) async fn run(
             }
         })
         .await,
-        |status| anyhow!("{}", status.message()),
+        |status| match status.code() {
+            tonic::Code::FailedPrecondition | tonic::Code::PermissionDenied => anyhow!("{}", status.message()),
+            _ => api.explain_call_status(GET_STUCK_REPORT_PATH, status),
+        },
     )? {
         Some(response) => {
             let report = response

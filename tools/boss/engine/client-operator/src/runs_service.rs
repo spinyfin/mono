@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, paginate_by_bytes};
 use boss_protocol::{CoordinatorAccess, ExecutionStatus, FrontendEvent, FrontendRequest};
 use boss_protocol_client::DEFAULT_PAGE_BYTES;
@@ -20,6 +19,7 @@ use boss_work_db::RECONCILIATION_PROPERTY;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
+use crate::read::caller_peer_pid;
 use crate::transcript::build_transcript_response;
 use crate::{OperatorRuntime, resolve_work_item_strict};
 
@@ -60,13 +60,6 @@ fn validate_required_id(value: &str, field: &str) -> Result<(), Box<Status>> {
         return Err(Box::new(Status::invalid_argument(format!("invalid {field}"))));
     }
     Ok(())
-}
-
-fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
-    match request.extensions().get::<CallerIdentity>() {
-        Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
-        _ => None,
-    }
 }
 
 #[tonic::async_trait]

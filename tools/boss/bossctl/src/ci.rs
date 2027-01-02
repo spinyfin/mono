@@ -1,6 +1,8 @@
 //! `bossctl ci log|retry` — engine-mediated CI job log inspection and
 //! infrastructure-classified job retry.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow, bail};
 use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, CiRetryTarget, FrontendEvent, rpc};
 use boss_protocol_client_convert::{ci_job_log_from_proto, ci_retry_receipt_from_proto};
@@ -12,6 +14,9 @@ use crate::api_client::{ApiClient, PermissionHint, request, take_operator_outcom
 
 const READ_CI_JOB_LOG_PATH: &str = "/boss.client.v1.MergeReviewService/ReadCiJobLog";
 const RETRY_CI_JOB_PATH: &str = "/boss.client.v1.MergeReviewService/RetryCiJob";
+
+// Allow sequential provider calls, log fallback, and retry receipt lookup.
+const CI_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum CiAction {
@@ -48,14 +53,14 @@ pub(crate) enum CiAction {
     },
 }
 
-fn wrap_ci_status(op: &str, status: tonic::Status) -> anyhow::Error {
+fn wrap_ci_status(api: &ApiClient, path: &str, op: &str, status: tonic::Status) -> anyhow::Error {
     let message = status.message().to_owned();
     match status.code() {
         Code::FailedPrecondition if message.starts_with("refused") => anyhow!("{op} {message}"),
         Code::FailedPrecondition => anyhow!("{op} failed: {message}"),
         Code::PermissionDenied if message.starts_with("denied") => anyhow!("{op} {message}"),
         Code::PermissionDenied => anyhow!("{op} denied: {message}"),
-        _ => anyhow!("{op}: {message}"),
+        _ => api.explain_call_status(path, status),
     }
 }
 
@@ -71,7 +76,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiActi
             };
             match take_operator_outcome(
                 READ_CI_JOB_LOG_PATH,
-                api.call_outcome_with_status(READ_CI_JOB_LOG_PATH, || {
+                api.call_outcome_with_status_and_attempt_timeout(READ_CI_JOB_LOG_PATH, CI_ATTEMPT_TIMEOUT, || {
                     let mut client = client.clone();
                     let body = body.clone();
                     async move {
@@ -82,7 +87,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiActi
                     }
                 })
                 .await,
-                |status| wrap_ci_status("reading CI job log", status),
+                |status| wrap_ci_status(&api, READ_CI_JOB_LOG_PATH, "reading CI job log", status),
             )? {
                 Some(response) => {
                     let log = response
@@ -116,13 +121,13 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiActi
             };
             match take_operator_outcome(
                 RETRY_CI_JOB_PATH,
-                api.call_outcome_with_status(RETRY_CI_JOB_PATH, || {
+                api.call_outcome_with_status_and_attempt_timeout(RETRY_CI_JOB_PATH, CI_ATTEMPT_TIMEOUT, || {
                     let mut client = client.clone();
                     let body = body.clone();
                     async move { client.retry_ci_job(request(body)).await.map(|reply| reply.into_inner()) }
                 })
                 .await,
-                |status| wrap_ci_status("retrying CI job", status),
+                |status| wrap_ci_status(&api, RETRY_CI_JOB_PATH, "retrying CI job", status),
             )? {
                 Some(response) => {
                     let receipt = response
@@ -211,6 +216,42 @@ mod tests {
     use super::*;
     use boss_protocol::{CiJobFailureClassification, CiJobTargetDetail};
     use clap::Parser;
+
+    #[tokio::test(start_paused = true)]
+    async fn no_retry_allows_slow_ci_provider_operations() {
+        let api = ApiClient::for_grpc_socket(
+            std::path::PathBuf::from("/tmp/unused-ci-test.sock"),
+            boss_client::RetryPolicy::disabled(),
+            PermissionHint::CoordinatorAllowed,
+        );
+        for path in [READ_CI_JOB_LOG_PATH, RETRY_CI_JOB_PATH] {
+            let outcome = api
+                .call_outcome_with_status_and_attempt_timeout(path, CI_ATTEMPT_TIMEOUT, || async {
+                    tokio::time::sleep(Duration::from_secs(21)).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(matches!(outcome, crate::api_client::ApiCallOutcome::Ok(())));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_transport_errors_warn_before_resending() {
+        let api = ApiClient::for_grpc_socket(
+            std::path::PathBuf::from("/tmp/unused-ci-test.sock"),
+            boss_client::RetryPolicy::disabled(),
+            PermissionHint::CoordinatorAllowed,
+        );
+        for status in [
+            tonic::Status::unavailable("dropped"),
+            tonic::Status::deadline_exceeded("late"),
+        ] {
+            let error = wrap_ci_status(&api, RETRY_CI_JOB_PATH, "retrying CI job", status).to_string();
+            assert!(error.contains("outcome unknown"), "{error}");
+            assert!(error.contains("Check the current state before retrying"), "{error}");
+        }
+    }
 
     #[test]
     fn parses_ci_log_and_retry_subcommands() {

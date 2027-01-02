@@ -214,7 +214,8 @@ async fn set_dispatch_paused_raw(
         })
         .await,
         |status| {
-            if require_all_spawns {
+            if require_all_spawns && !matches!(status.code(), tonic::Code::Unavailable | tonic::Code::DeadlineExceeded)
+            {
                 anyhow!("{ALL_SPAWNS_UNCONFIRMED}")
             } else {
                 operator_rpc_error("SetDispatchPaused", &api, SET_DISPATCH_PAUSED_PATH, status)

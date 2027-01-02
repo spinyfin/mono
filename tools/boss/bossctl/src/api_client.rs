@@ -369,6 +369,26 @@ impl ApiClient {
         self.invoke_outcome(level, TimeoutOverride::Default, call).await
     }
 
+    /// Preserve statuses while giving long provider operations a full attempt,
+    /// including when automatic retries are disabled.
+    pub(crate) async fn call_outcome_with_status_and_attempt_timeout<T, F, Fut>(
+        &self,
+        method_path: &str,
+        attempt_timeout: Duration,
+        call: F,
+    ) -> Result<ApiCallOutcome<T>, Box<Status>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        self.invoke_outcome(
+            method_idempotency(method_path),
+            TimeoutOverride::PerAttempt(attempt_timeout),
+            call,
+        )
+        .await
+    }
+
     async fn invoke_outcome<T, F, Fut>(
         &self,
         level: IdempotencyLevel,

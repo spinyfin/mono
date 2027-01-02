@@ -17,14 +17,14 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, operator_write};
+use crate::read::{caller_peer_pid, operator_read, operator_request, operator_write};
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.SettingsService/GetDispatchState"),
     operator_write("/boss.client.v1.SettingsService/SetDispatchPaused"),
     operator_write("/boss.client.v1.SettingsService/SetAutomationPaused"),
     operator_write("/boss.client.v1.SettingsService/UpdateDispatchFocus"),
-    operator_write("/boss.client.v1.SettingsService/SetDispatchConcurrency"),
+    operator_request("/boss.client.v1.SettingsService/SetDispatchConcurrency"),
     operator_read("/boss.client.v1.SettingsService/GetConditions"),
     operator_read("/boss.client.v1.SettingsService/GetStuckReport"),
     operator_write("/boss.client.v1.SettingsService/SetSetting"),

@@ -86,11 +86,11 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Device
     Ok(())
 }
 
-fn listener_status_error(status: tonic::Status) -> anyhow::Error {
+fn listener_status_error(api: &ApiClient, status: tonic::Status) -> anyhow::Error {
     match status.code() {
         Code::PermissionDenied => anyhow::anyhow!("setting change refused: {}", status.message()),
         Code::FailedPrecondition => anyhow::anyhow!("saving {LISTEN_SETTING} failed: {}", status.message()),
-        _ => anyhow::anyhow!("saving the listener setting: {}", status.message()),
+        _ => api.explain_call_status(SET_SETTING_PATH, status),
     }
 }
 
@@ -111,7 +111,7 @@ async fn set_listener(socket_path: &Option<String>, json: bool, value: String) -
             async move { client.set_setting(request(body)).await.map(|reply| reply.into_inner()) }
         })
         .await,
-        listener_status_error,
+        |status| listener_status_error(&api, status),
     )? {
         Some(response) => setting_set_from_proto(response)
             .map_err(|error| anyhow::anyhow!("saving {LISTEN_SETTING} failed: {error}"))?
