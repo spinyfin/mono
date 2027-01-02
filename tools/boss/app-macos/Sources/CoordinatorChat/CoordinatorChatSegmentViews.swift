@@ -221,7 +221,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                     onShowInFullChat: { onShowInFullChat(timelineItem.id) }
                 ))
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
-                .modifier(CoordinatorChatRowTextTracking())
+                .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
                 .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             } else {
@@ -245,7 +245,7 @@ struct CoordinatorChatTimelineRowView: View, @MainActor Equatable {
                 )
                 .equatable()
                 .modifier(CoordinatorChatRowFrameProbe(id: row.entry.id))
-                .modifier(CoordinatorChatRowTextTracking())
+                .modifier(CoordinatorChatRowTextTracking(entryID: row.entry.id))
                 .modifier(CoordinatorChatRowVisibility(entryID: row.entry.id))
                 .id(row.entry.id)
             }

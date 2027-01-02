@@ -17,6 +17,8 @@ final class CoordinatorChatRenderProbe {
     /// Placed frame of each mounted transcript row, keyed by row id, in the
     /// transcript content's coordinate space.
     var rowFrames: [String: CGRect] = [:]
+    /// What each row's text tracking was told, oldest first, by row id.
+    var rowTextVisibility: [String: [String]] = [:]
     let nativeRows = CoordinatorChatNativeRowGeometry()
     var willDraw: (() -> Void)?
 

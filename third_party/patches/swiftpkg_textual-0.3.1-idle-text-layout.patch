@@ -238,14 +238,15 @@ diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionBackgr
 diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
 --- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
 +++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionInteraction.swift
-@@ -10,10 +10,15 @@
+@@ -10,10 +10,16 @@
  // (`PlatformTextSelectionInteraction`), which presents the appropriate selection UI for macOS
  // or iOS. This separation keeps model management in shared code while platform interactions
  // remain independent.
 +//
 +// A host that mounts many blocks can turn layout tracking off for those the user cannot reach, with
 +// `textSelectionTracksLayout`. A block with a selection keeps tracking, so its highlight and the text
-+// it copies stay correct.
++// it copies stay correct. A block that stops tracking forgets its layout, which would otherwise go
++// stale and leave text that is off screen selectable.
  
  struct TextSelectionInteraction: ViewModifier {
    #if TEXTUAL_ENABLE_TEXT_SELECTION
@@ -254,7 +255,7 @@ diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionIntera
      @Environment(TextSelectionCoordinator.self) private var coordinator: TextSelectionCoordinator?
  
      @State private var model = TextSelectionModel()
-@@ -23,7 +28,9 @@
+@@ -23,7 +29,9 @@
      #if TEXTUAL_ENABLE_TEXT_SELECTION
        if textSelection.allowsSelection {
          content
@@ -265,7 +266,7 @@ diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionIntera
              #if canImport(AppKit)
                TextSelectionLayoutUpdate(
                  model: model, selectionCoordinator: coordinator,
-@@ -53,6 +60,11 @@
+@@ -53,6 +61,11 @@
      @available(watchOS, unavailable)
      @usableFromInline
      @Entry var textSelection: any TextSelectability.Type = DisabledTextSelectability.self
@@ -277,6 +278,53 @@ diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionIntera
    }
  #endif
  
+@@ -66,7 +79,7 @@
+     let selectionCoordinator: TextSelectionCoordinator?
+     let layoutCollection: AnyTextLayoutCollection
+ 
+-    func makeCoordinator() -> Coordinator { Coordinator() }
++    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
+ 
+     func makeNSView(context: Context) -> NSView {
+       let view = NSView(frame: .zero)
+@@ -81,14 +94,22 @@
+       }
+     }
+ 
++    // Removed when the block stops tracking. This has to happen here: SwiftUI holds back change
++    // actions while a view is disappeared, as a lazy stack leaves rows that are still mounted.
+     static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+       coordinator.pending = nil
++      coordinator.model.dropLayoutCollection()
+     }
+ 
+     @MainActor
+     final class Coordinator {
++      let model: TextSelectionModel
+       var pending: (@MainActor () -> Void)?
+ 
++      init(model: TextSelectionModel) {
++        self.model = model
++      }
++
+       func enqueue(_ update: @escaping @MainActor () -> Void) {
+         let wasScheduled = pending != nil
+         pending = update
+diff --git a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
+--- a/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
++++ b/Sources/Textual/Internal/TextInteraction/Shared/TextSelectionModel.swift
+@@ -72,6 +72,11 @@
+       self.selectedRange = reconciledRange
+     }
+ 
++    /// Forgets the layout without resolving it, for a block that no longer keeps it up to date.
++    func dropLayoutCollection() {
++      layoutCollection = EmptyTextLayoutCollection()
++    }
++
+     func setCoordinator(_ coordinator: TextSelectionCoordinator?) {
+       if self.coordinator === coordinator {
+         return
 diff --git a/Sources/Textual/View+Textual.swift b/Sources/Textual/View+Textual.swift
 --- a/Sources/Textual/View+Textual.swift
 +++ b/Sources/Textual/View+Textual.swift

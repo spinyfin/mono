@@ -25,11 +25,30 @@ final class CoordinatorChatTextTrackingTests: XCTestCase {
         defer { chat.close() }
         let atTail = chat.selectableText()
         XCTAssertTrue(atTail.contains { $0.contains("Row 39 section 3") }, "\(atTail)")
+        if atTail.contains(where: { $0.contains("Row 35 section 1") }) {
+            print(chat.staleTrackingDiagnostic(row: 35))
+        }
         XCTAssertFalse(atTail.contains { $0.contains("Row 35 section 1") }, "Row 35 is off screen")
 
         try chat.scroll(until: "Row 35 section 1")
 
         XCTAssertTrue(chat.selectableText().contains { $0.contains("Row 35 section 1") })
+    }
+
+    /// The first layout can show a row and then move it off screen. This drives
+    /// that order by scrolling, so it does not depend on how the first layout went.
+    func testRowStopsBeingSelectableWhenScrolledOutOfView() throws {
+        let chat = try HostedTranscript(historyItems: 40)
+        defer { chat.close() }
+        for _ in 0..<10 where !chat.isOnScreen(row: 35) { try chat.scroll(by: 400) }
+        XCTAssertTrue(chat.selectableText().contains { $0.contains("Row 35 section 1") })
+
+        for _ in 0..<10 where chat.isOnScreen(row: 35) { try chat.scroll(by: -400) }
+        XCTAssertFalse(chat.isOnScreen(row: 35))
+
+        let stale = chat.selectableText().contains { $0.contains("Row 35 section 1") }
+        if stale { print(chat.staleTrackingDiagnostic(row: 35)) }
+        XCTAssertFalse(stale, "Row 35 is off screen")
     }
 
     func testSelectionSurvivesScrollingOffScreenAndBack() throws {
@@ -72,10 +91,12 @@ private struct HostedTranscript {
     let host: NSView
     let window: NSWindow
     let scrollView: NSScrollView
+    let probe = CoordinatorChatRenderProbe()
 
     init(historyItems: Int) throws {
         model = CoordinatorChatGrowingRowsFixture.model(historyItems: historyItems)
-        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model))
+        let host = NSHostingView(
+            rootView: CoordinatorChatPanel(model: model).environment(\.coordinatorChatRenderProbe, probe))
         host.sizingOptions = []
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 640),
                           styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -111,6 +132,32 @@ private struct HostedTranscript {
     }
 
     func settle() { Self.settle(host) }
+
+    private static func entryID(row: Int) -> String {
+        "gen:\(CoordinatorChatGrowingRowsFixture.generation):row-\(row)"
+    }
+
+    private func frame(row: Int) -> CGRect? {
+        scrollView.documentView.flatMap { probe.nativeRowFrame(Self.entryID(row: row), in: $0) }
+    }
+
+    func isOnScreen(row: Int) -> Bool {
+        frame(row: row)?.intersects(scrollView.contentView.bounds) ?? false
+    }
+
+    /// One line describing why a row that should be off screen may still be selectable.
+    func staleTrackingDiagnostic(row: Int) -> String {
+        let id = Self.entryID(row: row)
+        let document = scrollView.documentView
+        let viewport = scrollView.contentView.bounds
+        let frame = frame(row: row)
+        let atTail = viewport.maxY >= (document?.bounds.height ?? .infinity) - 1
+        let describe = { (rect: CGRect) in "y \(Int(rect.minY))-\(Int(rect.maxY))" }
+        return "CHAT_TEXT_TRACKING_STALE row=\(row) frame=\(frame.map(describe) ?? "none") "
+            + "viewport=\(describe(viewport)) atTail=\(atTail) following=\(probe.isFollowing?() ?? false) "
+            + "reports=[\(probe.rowTextVisibility[id, default: []].joined(separator: ", "))] "
+            + "mounted=\(probe.nativeRows.view(id)?.window != nil)"
+    }
 
     private static func settle(_ host: NSView) {
         for _ in 0..<10 {
