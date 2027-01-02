@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "codex/chain_deadline_tests.rs"]
+mod chain_deadline_tests;
+
 #[test]
 fn progression_profile_is_read_only_with_the_engine_socket_and_github_hosts_only() {
     let config: toml::Value = toml::from_str(&render_progression_config(
@@ -1002,11 +1005,21 @@ fn materialize_guards_writes_executables() {
         workspace_path: Some(tmp.path().to_path_buf()),
     };
     let guards = materialize_guards(&home, &config).unwrap();
-    // path + boss-launch + codex tool-surface at minimum
-    assert!(guards.len() >= 3);
-    for g in &guards {
-        assert!(g.command_path.is_file(), "{:?}", g.command_path);
-    }
+    assert_eq!(guards.len(), 1, "one chain process must cover the whole guard set");
+    assert!(guards[0].command_path.is_file(), "{:?}", guards[0].command_path);
+    let manifest = chain_manifest(&home);
+    let names: Vec<&str> = manifest["guards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|guard| guard["name"].as_str().unwrap())
+        .collect();
+    assert!(names.iter().any(|name| name.contains("path_guard")), "{names:?}");
+    assert!(names.iter().any(|name| name.contains("boss_launch_guard")), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.contains("codex_tool_surface_guard")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -1027,23 +1040,37 @@ fn materialize_guards_adds_static_analysis_guard_for_reviewer() {
         run_id: Some("r".into()),
         workspace_path: Some(tmp.path().to_path_buf()),
     };
-    let guards = materialize_guards(&home, &config).unwrap();
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
     assert!(
-        guards.iter().any(|guard| guard
-            .command_path
-            .to_string_lossy()
-            .contains("reviewer_static_analysis_guard")),
-        "reviewer static-analysis guard must be materialised: {guards:?}"
+        manifest["guards"].as_array().unwrap().iter().any(|guard| guard["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("reviewer_static_analysis_guard"))),
+        "reviewer static-analysis guard must be materialised: {manifest}"
     );
+}
+
+fn chain_manifest(home: &Path) -> serde_json::Value {
+    let path = home.join("guards").join(guard_runner::GUARD_CHAIN_MANIFEST_FILENAME);
+    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+}
+
+fn chain_guard<'a>(manifest: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    manifest["guards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|guard| guard["name"].as_str().is_some_and(|candidate| candidate.contains(name)))
+        .unwrap_or_else(|| panic!("{name} must be in the chain manifest: {manifest}"))
 }
 
 /// Interception config for a local Standard worker with every guard
 /// available, so a test sees the full materialised set.
 fn full_interception(tmp: &Path) -> (PathBuf, ToolUseInterceptionConfig) {
     let path_guard = tmp.join("boss-path-guard.py");
-    fs::write(&path_guard, "print('ok')\n").unwrap();
+    fs::write(&path_guard, "import json\nprint(json.dumps({'decision':'approve'}))\n").unwrap();
     let checkleft = tmp.join("boss-checkleft-push-guard.py");
-    fs::write(&checkleft, "print('ok')\n").unwrap();
+    fs::write(&checkleft, "import json\nprint(json.dumps({'decision':'approve'}))\n").unwrap();
     let git_store = tmp.join(crate::git_store_guard::GIT_STORE_GUARD_SCRIPT_NAME);
     fs::write(&git_store, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
     let home = tmp.join("home");
@@ -1067,39 +1094,62 @@ fn full_interception(tmp: &Path) -> (PathBuf, ToolUseInterceptionConfig) {
 }
 
 #[test]
-fn every_guard_is_armed_through_the_trace_shim() {
-    // Observability contract: Codex's rollout carries no hook record, so
-    // the only way "did the guard fire?" is answerable is for every guard
-    // to run under the trace shim, which records each decision and turns a
-    // broken guard into a block rather than Codex's silent approval.
+fn every_guard_is_armed_in_the_single_chain_manifest() {
     let tmp = TempDir::new().unwrap();
-    let (home, config) = full_interception(tmp.path());
+    let (home, mut config) = full_interception(tmp.path());
     let guards = materialize_guards(&home, &config).unwrap();
+    assert_eq!(guards.len(), 1, "Codex must see exactly one guard process");
 
-    let shim = home.join("guards").join(GUARD_TRACE_SHIM_FILENAME);
-    assert!(shim.is_file(), "the trace shim must be materialised");
+    let manifest = chain_manifest(&home);
     let trace = guard_trace_path(&home);
-    for guard in &guards {
-        let body = fs::read_to_string(&guard.command_path).unwrap();
-        assert!(
-            body.contains(&shim.display().to_string()),
-            "guard {:?} must be invoked through the trace shim: {body}",
-            guard.command_path
-        );
-        assert!(
-            body.contains(&trace.display().to_string()),
-            "guard {:?} must be told where to record: {body}",
-            guard.command_path
-        );
-        assert!(body.contains("BOSS_GUARD_NAME="), "guard must be labelled: {body}");
-        // The wrapper is the only link the attestation content-binds, so it
-        // is what must vouch for the shim's bytes: otherwise replacing the
-        // shim disarms every guard with every hash still valid.
-        assert!(
-            body.contains(&sha256_hex_prefixed(GUARD_TRACE_SHIM_SCRIPT.as_bytes())),
-            "guard {:?} must verify the shim's content hash before running it: {body}",
-            guard.command_path
-        );
+    assert_eq!(manifest["trace"].as_str().unwrap(), trace.display().to_string());
+    let wrapper = fs::read_to_string(&guards[0].command_path).unwrap();
+    assert_eq!(
+        wrapper.matches("python3 -c").count(),
+        1,
+        "one tool call must start one guard interpreter: {wrapper}"
+    );
+    let manifest_path = home.join("guards").join(guard_runner::GUARD_CHAIN_MANIFEST_FILENAME);
+    assert!(wrapper.contains(&manifest_path.display().to_string()), "{wrapper}");
+    let manifest_sha = sha256_hex_prefixed(&fs::read(&manifest_path).unwrap());
+    assert!(wrapper.contains(&manifest_sha), "{wrapper}");
+
+    let entries = manifest["guards"].as_array().unwrap();
+    assert!(!entries.is_empty(), "{entries:?}");
+    let mut entry_names: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    entry_names.sort_unstable();
+
+    // Derive the expected guard set from production: the per-guard wrappers
+    // emitted for the same configuration with the chain flag off.
+    let per_guard_tmp = TempDir::new().unwrap();
+    let per_guard_home = per_guard_tmp.path().join("home");
+    fs::create_dir_all(&per_guard_home).unwrap();
+    let flags_path = per_guard_tmp.path().join("feature-flags.toml");
+    fs::write(
+        &flags_path,
+        format!("{} = false\n", crate::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name),
+    )
+    .unwrap();
+    config.feature_flags_path = Some(flags_path);
+    let per_guard_guards = materialize_guards(&per_guard_home, &config).unwrap();
+    let mut expected_names: Vec<String> = per_guard_guards
+        .iter()
+        .map(|guard| guard.command_path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    expected_names.sort_unstable();
+    let expected_refs: Vec<&str> = expected_names.iter().map(String::as_str).collect();
+    assert_eq!(
+        entry_names, expected_refs,
+        "chain manifest must contain exactly the guards armed by the per-guard path"
+    );
+
+    for entry in entries {
+        let path = Path::new(entry["path"].as_str().unwrap());
+        assert!(path.is_file(), "{entry}");
+        let expected = sha256_hex_prefixed(&fs::read(path).unwrap());
+        assert_eq!(entry["sha256"].as_str().unwrap(), expected, "{entry}");
+        assert!(entry["matcher"].as_str().is_some(), "{entry}");
+        assert!(entry["env"].is_object(), "{entry}");
     }
 }
 
@@ -1143,6 +1193,93 @@ fn run_codex_wrapper(wrapper: &Path, command: &str, cwd: &Path) -> (String, Stri
     )
 }
 
+fn run_isolated_guard(home: &Path, guard_name: &str, command: &str, cwd: &Path) -> (String, String) {
+    run_isolated_guard_with_env(home, guard_name, command, cwd, &[])
+}
+
+fn run_isolated_guard_with_env(
+    home: &Path,
+    guard_name: &str,
+    command: &str,
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+) -> (String, String) {
+    let manifest = chain_manifest(home);
+    let guard = chain_guard(&manifest, guard_name).clone();
+    run_guard_value(
+        home,
+        manifest["trace"].as_str().unwrap_or_default(),
+        guard,
+        command,
+        cwd,
+        extra_env,
+    )
+}
+
+fn run_guard_value(
+    home: &Path,
+    trace: &str,
+    guard: serde_json::Value,
+    command: &str,
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+) -> (String, String) {
+    use std::io::Write as _;
+
+    let single = serde_json::json!({
+        "version": 1,
+        "trace": trace,
+        "guards": [guard],
+    });
+    let dir = home.join("guards");
+    fs::create_dir_all(&dir).unwrap();
+    let name = single["guards"][0]["name"].as_str().unwrap_or("guard");
+    let path = dir.join(format!("test-only-{name}.json"));
+    let bytes = serde_json::to_vec(&single).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let expected = sha256_hex_prefixed(&bytes);
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "cwd": cwd.display().to_string(),
+        "tool_input": {"command": command},
+    });
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(guard_runner::guard_runner_source())
+        .arg(&path)
+        .arg(expected)
+        .env_remove("GIT_DIR")
+        .envs(extra_env.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3 must be available");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(guard_runner::GUARD_CHAIN_SUCCESS_EXIT_CODE),
+        "isolated runner failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if stdout.trim().is_empty() {
+        return ("approve".to_owned(), String::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    (
+        value["decision"].as_str().unwrap_or("approve").to_owned(),
+        value["reason"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
 #[test]
 fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
     // The incident this guard exists for, through the real Codex chain: the
@@ -1165,24 +1302,19 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
         run_id: Some("r".into()),
         workspace_path: Some(layout.workspace.clone()),
     };
-    let guards = materialize_guards(&home, &config).unwrap();
-    let guard = guards
-        .iter()
-        .find(|guard| guard.command_path.to_string_lossy().contains("git_store_guard"))
-        .expect("the shared-source-store guard must be materialised");
-    assert_eq!(guard.matcher, Some("Bash"));
-    let body = fs::read_to_string(&guard.command_path).unwrap();
-    assert!(
-        body.contains(&format!(
-            "export {}={}",
-            crate::git_store_guard::GIT_STORE_GUARD_WORKSPACE_ENV,
-            shell_quote(&layout.workspace.display().to_string())
-        )),
-        "wrapper must hand the script its workspace: {body}"
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    let guard = chain_guard(&manifest, "git_store_guard");
+    assert_eq!(guard["matcher"].as_str(), Some("Bash"));
+    assert_eq!(
+        guard["env"][crate::git_store_guard::GIT_STORE_GUARD_WORKSPACE_ENV].as_str(),
+        Some(layout.workspace.to_string_lossy().as_ref()),
+        "chain must hand the script its workspace: {guard}"
     );
-    assert!(
-        body.contains(&layout.script.display().to_string()),
-        "wrapper must run the engine-materialised script, not a copy: {body}"
+    assert_eq!(
+        guard["path"].as_str(),
+        Some(layout.script.to_string_lossy().as_ref()),
+        "chain must run the engine-materialised script, not a copy: {guard}"
     );
 
     let store = layout.store.display().to_string();
@@ -1194,7 +1326,7 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
     .into_iter()
     .chain(crate::git_store_guard::tests::bypass_commands(&layout))
     {
-        let (decision, reason) = run_codex_wrapper(&guard.command_path, &command, &layout.workspace);
+        let (decision, reason) = run_isolated_guard(&home, "git_store_guard", &command, &layout.workspace);
         assert_eq!(decision, "block", "{command}: {reason}");
         assert!(reason.contains("jj"), "{command}: {reason}");
     }
@@ -1206,7 +1338,7 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
     .into_iter()
     .chain(crate::git_store_guard::tests::approved_commands(&layout))
     {
-        let (decision, reason) = run_codex_wrapper(&guard.command_path, &command, &layout.workspace);
+        let (decision, reason) = run_isolated_guard(&home, "git_store_guard", &command, &layout.workspace);
         assert_eq!(decision, "approve", "{command}: {reason}");
     }
     let trace = fs::read_to_string(guard_trace_path(&home)).unwrap();
@@ -1239,23 +1371,23 @@ fn github_repo_admin_guard_is_armed_through_the_trace_shim() {
         run_id: Some("r".into()),
         workspace_path: Some(workspace.clone()),
     };
-    let guards = materialize_guards(&home, &config).unwrap();
-    let guard = guards
-        .iter()
-        .find(|guard| guard.command_path.to_string_lossy().contains("github_repo_admin_guard"))
-        .expect("github_repo_admin_guard must be materialised");
-    assert_eq!(guard.matcher, Some("Bash"));
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    let guard = chain_guard(&manifest, "github_repo_admin_guard");
+    assert_eq!(guard["matcher"].as_str(), Some("Bash"));
 
-    let (decision, reason) = run_codex_wrapper(
-        &guard.command_path,
+    let (decision, reason) = run_isolated_guard(
+        &home,
+        "github_repo_admin_guard",
         "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection/required_status_checks -F strict=true",
         &workspace,
     );
     assert_eq!(decision, "block", "{reason}");
     assert!(reason.contains("repo owner"), "{reason}");
 
-    let (decision, reason) = run_codex_wrapper(
-        &guard.command_path,
+    let (decision, reason) = run_isolated_guard(
+        &home,
+        "github_repo_admin_guard",
         "gh api repos/spinyfin/mono/branches/main/protection",
         &workspace,
     );
@@ -1275,18 +1407,11 @@ fn codex_tool_surface_guard_is_always_armed_on_every_tool() {
     config.path_guard_script = None;
     config.checkleft_guard_script = None;
 
-    let guards = materialize_guards(&home, &config).unwrap();
-    let surface = guards
-        .iter()
-        .find(|guard| {
-            guard
-                .command_path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("codex_tool_surface_guard"))
-        })
-        .expect("the tool-surface guard must be armed for every Codex worker kind");
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    let surface = chain_guard(&manifest, "codex_tool_surface_guard");
     assert_eq!(
-        surface.matcher,
+        surface["matcher"].as_str(),
         Some(".*"),
         "it must see every tool name, not just Bash"
     );
@@ -1295,7 +1420,7 @@ fn codex_tool_surface_guard_is_always_armed_on_every_tool() {
         "# Let's start a shell\nbash",
         "echo 'unterminated\nbash",
     ] {
-        let (decision, reason) = run_codex_wrapper(&surface.command_path, command, tmp.path());
+        let (decision, reason) = run_isolated_guard(&home, "codex_tool_surface_guard", command, tmp.path());
         assert_eq!(decision, "block", "{command}: {reason}");
     }
 }
@@ -1305,31 +1430,27 @@ fn reviewer_publish_guard_is_armed_only_for_reviewers() {
     let tmp = TempDir::new().unwrap();
     let (home, mut reviewer) = full_interception(tmp.path());
     reviewer.is_reviewer = true;
-    let guards = materialize_guards(&home, &reviewer).unwrap();
-    let reviewer_guard = guards.iter().find(|guard| {
-        guard
-            .command_path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains("reviewer_publish_guard"))
-    });
+    materialize_guards(&home, &reviewer).unwrap();
+    let manifest = chain_manifest(&home);
+    let reviewer_guard = chain_guard(&manifest, "reviewer_publish_guard");
+    assert_eq!(reviewer_guard["matcher"].as_str(), Some(".*"));
     for command in [
         "git push # don't publish",
         "# Let's publish\ngh pr review 1 --approve",
         "echo 'unterminated\ngh pr review 1 --approve",
     ] {
-        let (decision, reason) = run_codex_wrapper(&reviewer_guard.unwrap().command_path, command, tmp.path());
+        let (decision, reason) = run_isolated_guard(&home, "reviewer_publish_guard", command, tmp.path());
         assert_eq!(decision, "block", "{command}: {reason}");
     }
-    assert_eq!(reviewer_guard.map(|guard| guard.matcher), Some(Some(".*")));
 
     let non_reviewer_home = tmp.path().join("non-reviewer");
     reviewer.is_reviewer = false;
-    let guards = materialize_guards(&non_reviewer_home, &reviewer).unwrap();
-    assert!(guards.iter().all(|guard| {
-        !guard
-            .command_path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains("reviewer_publish_guard"))
+    materialize_guards(&non_reviewer_home, &reviewer).unwrap();
+    let manifest = chain_manifest(&non_reviewer_home);
+    assert!(!manifest["guards"].as_array().unwrap().iter().any(|guard| {
+        guard["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("reviewer_publish_guard"))
     }));
 }
 
@@ -1337,18 +1458,10 @@ fn reviewer_publish_guard_is_armed_only_for_reviewers() {
 fn progression_guard_is_armed_only_for_progression_and_blocks_mutating_commands() {
     let tmp = TempDir::new().unwrap();
     let (home, config) = full_interception(tmp.path());
-    let is_progression_guard = |guard: &MaterializedGuard| {
-        guard
-            .command_path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains("progression_guard"))
-    };
-    let guards = materialize_guards_for(&home, &config, true).unwrap();
-    let guard = guards
-        .iter()
-        .find(|guard| is_progression_guard(guard))
-        .expect("progression guard must be armed for a progression agent");
-    assert_eq!(guard.matcher, Some(".*"));
+    materialize_guards_for(&home, &config, true).unwrap();
+    let manifest = chain_manifest(&home);
+    let guard = chain_guard(&manifest, "progression_guard");
+    assert_eq!(guard["matcher"].as_str(), Some(".*"));
     for command in [
         "gh pr comment 1 --body hi",
         "gh api -X POST repos/o/r/issues",
@@ -1356,17 +1469,22 @@ fn progression_guard_is_armed_only_for_progression_and_blocks_mutating_commands(
         "git commit -m x",
         "\"$CUBE_BIN\" pr update --branch b",
     ] {
-        let (decision, reason) = run_codex_wrapper(&guard.command_path, command, tmp.path());
+        let (decision, reason) = run_isolated_guard(&home, "progression_guard", command, tmp.path());
         assert_eq!(decision, "block", "{command}: {reason}");
     }
     for command in ["gh pr view 1 --json state", "\"$BOSS_BIN\" pr status --json"] {
-        let (decision, reason) = run_codex_wrapper(&guard.command_path, command, tmp.path());
+        let (decision, reason) = run_isolated_guard(&home, "progression_guard", command, tmp.path());
         assert_eq!(decision, "approve", "{command}: {reason}");
     }
 
     let other_home = tmp.path().join("other");
-    let guards = materialize_guards(&other_home, &config).unwrap();
-    assert!(!guards.iter().any(is_progression_guard));
+    materialize_guards(&other_home, &config).unwrap();
+    let manifest = chain_manifest(&other_home);
+    assert!(!manifest["guards"].as_array().unwrap().iter().any(|guard| {
+        guard["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("progression_guard"))
+    }));
 }
 
 #[test]
@@ -1375,18 +1493,13 @@ fn path_guard_keeps_its_data_dir_env_through_the_wrapper() {
     // in the trace shim must not drop that.
     let tmp = TempDir::new().unwrap();
     let (home, config) = full_interception(tmp.path());
-    let guards = materialize_guards(&home, &config).unwrap();
-    let path_guard = guards
-        .iter()
-        .find(|guard| {
-            guard
-                .command_path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("path_guard"))
-        })
-        .expect("path guard must be armed for a local worker");
-    let body = fs::read_to_string(&path_guard.command_path).unwrap();
-    assert!(body.contains("export BOSS_DATA_DIR="), "{body}");
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    let path_guard = chain_guard(&manifest, "path_guard");
+    assert_eq!(
+        path_guard["env"]["BOSS_DATA_DIR"].as_str(),
+        Some(tmp.path().to_string_lossy().as_ref())
+    );
 }
 
 #[test]
@@ -1394,40 +1507,28 @@ fn checkleft_push_guard_gets_a_two_hour_hook_timeout() {
     let tmp = TempDir::new().unwrap();
     let (home, config) = full_interception(tmp.path());
     let guards = materialize_guards(&home, &config).unwrap();
-    let checkleft = guards
-        .iter()
-        .find(|guard| {
-            guard
-                .command_path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("checkleft_push_guard"))
-        })
-        .expect("standard worker must arm the checkleft push guard");
     assert_eq!(
-        checkleft.timeout_sec,
+        guards[0].timeout_sec,
         Some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS),
-        "Codex must not cut the checkleft gate at the 600s hook default"
+        "the one hook must outlive the checkleft gate"
     );
-    let body = fs::read_to_string(&checkleft.command_path).unwrap();
-    assert!(
-        body.contains(&format!(
-            "export BOSS_GUARD_TIMEOUT_SECONDS='{}'",
-            crate::CHECKLEFT_GUARD_HOOK_TIMEOUT_SECS
-        )),
-        "shim budget must cover the guard's probe + run budgets: {body}"
+    let manifest = chain_manifest(&home);
+    let checkleft = chain_guard(&manifest, "checkleft_push_guard");
+    assert_eq!(
+        checkleft["env"]["BOSS_GUARD_TIMEOUT_SECONDS"].as_str(),
+        Some(crate::CHECKLEFT_GUARD_HOOK_TIMEOUT_SECS.to_string().as_str()),
+        "the guard's own budget must cover its probe + run budgets: {checkleft}"
     );
-    for guard in &guards {
-        if guard
-            .command_path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().contains("checkleft_push_guard"))
+    for guard in manifest["guards"].as_array().unwrap() {
+        if guard["name"]
+            .as_str()
+            .is_some_and(|name| name.contains("checkleft_push_guard"))
         {
             continue;
         }
-        assert_eq!(
-            guard.timeout_sec, None,
-            "ordinary guards keep Codex's default timeout: {:?}",
-            guard.command_path
+        assert!(
+            guard["env"].get("BOSS_GUARD_TIMEOUT_SECONDS").is_none(),
+            "ordinary guards keep the default budget: {guard}"
         );
     }
 }
@@ -1440,13 +1541,16 @@ fn guard_matchers_match_the_tool_names_codex_actually_emits() {
     // arrive under their own names, which only a `.*` guard sees.
     let tmp = TempDir::new().unwrap();
     let (home, config) = full_interception(tmp.path());
-    let guards = materialize_guards(&home, &config).unwrap();
-    let by_name: Vec<(String, Option<&str>)> = guards
+    materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    let by_name: Vec<(String, String)> = manifest["guards"]
+        .as_array()
+        .unwrap()
         .iter()
         .map(|guard| {
             (
-                guard.command_path.file_name().unwrap().to_string_lossy().into_owned(),
-                guard.matcher,
+                guard["name"].as_str().unwrap().to_owned(),
+                guard["matcher"].as_str().unwrap().to_owned(),
             )
         })
         .collect();
@@ -1456,7 +1560,7 @@ fn guard_matchers_match_the_tool_names_codex_actually_emits() {
         } else {
             "Bash"
         };
-        assert_eq!(matcher.unwrap(), expected, "unexpected matcher for {name}");
+        assert_eq!(matcher, expected, "unexpected matcher for {name}");
     }
     assert!(
         by_name.iter().any(|(name, _)| name.contains("pr_redirect_guard")),
@@ -2037,4 +2141,610 @@ for (const result of results) text(result);"#;
     );
     assert!(feed.output_text.contains("https://github.com/example/repo/pull/41"));
     assert!(feed.output_text.contains("unstructured diagnostic"));
+}
+
+#[test]
+fn one_tool_call_runs_every_matching_guard_through_one_chain_process() {
+    let tmp = TempDir::new().unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+    assert_eq!(guards.len(), 1, "Codex must invoke one guard process per tool call");
+
+    let (decision, reason) = run_codex_wrapper(&guards[0].command_path, "echo hello", tmp.path());
+    assert_eq!(decision, "approve", "{reason}");
+
+    let manifest = chain_manifest(&home);
+    let expected: Vec<String> = manifest["guards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|guard| guard["name"].as_str().unwrap().to_owned())
+        .collect();
+    let trace = fs::read_to_string(guard_trace_path(&home)).unwrap();
+    let recorded: Vec<String> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|line| line["guard"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(recorded, expected, "one chain must run every matching guard");
+    assert!(!recorded.is_empty(), "at least one guard must run: {recorded:?}");
+}
+
+#[test]
+fn every_guard_fails_closed_when_its_file_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+    let manifest = chain_manifest(&home);
+    for entry in manifest["guards"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap().to_owned();
+        let path = PathBuf::from(entry["path"].as_str().unwrap());
+        let backup = path.with_extension("missing-for-test");
+        fs::rename(&path, &backup).unwrap();
+        let (decision, reason) = run_codex_wrapper(&guards[0].command_path, "echo hello", tmp.path());
+        fs::rename(&backup, &path).unwrap();
+        assert_eq!(decision, "block", "{name}: {reason}");
+        assert!(reason.contains("did not return a usable decision"), "{name}: {reason}");
+    }
+}
+
+#[test]
+fn every_guard_fails_closed_when_it_crashes_or_is_tampered() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let data_dir = root.join("boss-data");
+    let workspace = root.join("ws");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let path_guard = root.join("boss-path-guard.py");
+    fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+    let checkleft = root.join("boss-checkleft-push-guard.py");
+    fs::write(&checkleft, crate::CHECKLEFT_PUSH_GUARD_SCRIPT).unwrap();
+    let git_store = root.join(crate::git_store_guard::GIT_STORE_GUARD_SCRIPT_NAME);
+    fs::write(&git_store, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
+    let home = root.join("home");
+    let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
+        data_dir: Some(data_dir),
+        path_guard_script: Some(path_guard),
+        checkleft_guard_script: Some(checkleft),
+        git_store_guard_script: Some(git_store),
+        is_revision: true,
+        is_standard_worker: true,
+        is_reviewer: true,
+        is_review_guide: true,
+        run_id: Some("r".into()),
+        workspace_path: Some(workspace.clone()),
+    };
+    materialize_guards_for(&home, &config, true).unwrap();
+    let manifest = chain_manifest(&home);
+    let trace = manifest["trace"].as_str().unwrap().to_owned();
+    let crash = root.join("crash-guard.py");
+    fs::write(&crash, "raise RuntimeError('crash')\n").unwrap();
+    let approving = root.join("approving-guard.py");
+    fs::write(&approving, "import json\nprint(json.dumps({'decision':'approve'}))\n").unwrap();
+    for entry in manifest["guards"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap().to_owned();
+        let mut crashing = entry.clone();
+        crashing["path"] = serde_json::json!(crash);
+        crashing["sha256"] = serde_json::json!(sha256_hex_prefixed(&fs::read(&crash).unwrap()));
+        let (decision, reason) = run_guard_value(&home, &trace, crashing, "echo ok", &workspace, &[]);
+        assert_eq!(decision, "block", "{name}: {reason}");
+        assert!(reason.contains("did not return a usable decision"), "{name}: {reason}");
+
+        let mut tampered = entry.clone();
+        tampered["path"] = serde_json::json!(approving);
+        tampered["sha256"] =
+            serde_json::json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        let (decision, reason) = run_guard_value(&home, &trace, tampered, "echo ok", &workspace, &[]);
+        assert_eq!(decision, "block", "{name}: {reason}");
+        assert!(reason.contains("content hash"), "{name}: {reason}");
+    }
+}
+
+#[test]
+fn chain_preserves_every_standard_guards_allow_and_deny_rules() {
+    let layout = crate::git_store_guard::tests::cube_layout();
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let data_dir = root.join("boss-data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let path_guard = root.join("boss-path-guard.py");
+    fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+    let checkleft = root.join("boss-checkleft-push-guard.py");
+    fs::write(&checkleft, crate::CHECKLEFT_PUSH_GUARD_SCRIPT).unwrap();
+    let home = root.join("home");
+    let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
+        data_dir: Some(data_dir.clone()),
+        path_guard_script: Some(path_guard),
+        checkleft_guard_script: Some(checkleft),
+        git_store_guard_script: Some(layout.script.clone()),
+        is_revision: true,
+        is_standard_worker: true,
+        is_reviewer: false,
+        is_review_guide: false,
+        run_id: Some("r".into()),
+        workspace_path: Some(layout.workspace.clone()),
+    };
+    materialize_guards(&home, &config).unwrap();
+
+    let allow = |name: &str, command: &str| {
+        let (decision, reason) = run_isolated_guard(&home, name, command, &layout.workspace);
+        assert_eq!(decision, "approve", "{name} must allow {command:?}: {reason}");
+    };
+    let deny = |name: &str, command: &str| {
+        let (decision, reason) = run_isolated_guard(&home, name, command, &layout.workspace);
+        assert_eq!(decision, "block", "{name} must block {command:?}: {reason}");
+    };
+
+    allow("path_guard", "cat README.md");
+    deny("path_guard", &format!("cat {}/state.db", data_dir.display()));
+    allow("git_store_guard", "jj status");
+    deny(
+        "git_store_guard",
+        &format!("git -C {} reset --hard origin/main", layout.store.display()),
+    );
+    allow("boss_launch_guard", "echo ok");
+    deny("boss_launch_guard", "open /Applications/Boss.app");
+    allow("github_repo_admin_guard", "gh pr view 1");
+    deny(
+        "github_repo_admin_guard",
+        "gh api --method=PATCH repos/spinyfin/mono/branches/main/protection -F strict=true",
+    );
+    allow("codex_tool_surface_guard", "echo ok");
+    deny("codex_tool_surface_guard", "bash # it's interactive");
+    allow("pr_redirect_guard", "jj status");
+    deny("pr_redirect_guard", "jj git push");
+    allow("revision_pr_guard", "jj status");
+    deny("revision_pr_guard", "gh pr create --title x");
+
+    let ok_checkleft = root.join("checkleft-ok");
+    write_executable(&ok_checkleft, "#!/bin/sh\nexit 0\n").unwrap();
+    let bad_checkleft = root.join("checkleft-bad");
+    write_executable(&bad_checkleft, "#!/bin/sh\nexit 1\n").unwrap();
+    let (decision, reason) = run_isolated_guard_with_env(
+        &home,
+        "checkleft_push_guard",
+        "jj git push",
+        &layout.workspace,
+        &[("BOSS_CHECKLEFT_BIN", ok_checkleft.to_str().unwrap())],
+    );
+    assert_eq!(decision, "approve", "{reason}");
+    let (decision, reason) = run_isolated_guard_with_env(
+        &home,
+        "checkleft_push_guard",
+        "jj git push",
+        &layout.workspace,
+        &[("BOSS_CHECKLEFT_BIN", bad_checkleft.to_str().unwrap())],
+    );
+    assert_eq!(decision, "block", "{reason}");
+    assert!(reason.contains("checkleft"), "{reason}");
+}
+
+fn count_tool_call_processes(
+    root: &Path,
+    guards: &[MaterializedGuard],
+    registry_dir: &Path,
+    command_override: Option<&str>,
+    edit_startup_file: Option<&dyn Fn(&str) -> String>,
+) -> (usize, String) {
+    use std::io::Write as _;
+
+    let fake_bin = root.join("process-counter-bin");
+    let worker_bin = root.join("worker-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let env_dir = boss_engine_worker_bin::environment::write_shell_environment(&worker_bin).unwrap();
+    let log = root.join("processes.log");
+    let _ = fs::remove_file(&log);
+
+    // Source the production shell environment from an audit startup file that
+    // logs absolute-path children launched by the shell itself (including from
+    // startup files), not just children visible through a PATH wrapper or the
+    // Python audit hook. `set -T` keeps the DEBUG trap active inside the
+    // sourced file, and the `trap` function chains the production DEBUG trap
+    // after the audit one instead of letting it replace it.
+    let audit_env = root.join("audit-bash-env");
+    let audit_script = r#"__boss_audit_debug() {
+  __boss_word=$BASH_COMMAND
+  case "$__boss_word" in
+    \'*) __boss_word=${__boss_word#?}; __boss_word=${__boss_word%%\'*};;
+    \"*) __boss_word=${__boss_word#?}; __boss_word=${__boss_word%%\"*};;
+    *) __boss_word=${__boss_word%% *};;
+  esac
+  case "$__boss_word" in
+    */*) ;;
+    *) return 0;;
+  esac
+  if [ "$(type -t "$__boss_word" 2>/dev/null)" = file ]; then
+    printf 'shell %s %s\n' "$$" "$__boss_word" >> "$BOSS_PROCESS_LOG"
+  fi
+}
+trap() {
+  if [ "$#" -eq 2 ] && [ "$2" = DEBUG ]; then
+    builtin trap "__boss_audit_debug; $1" DEBUG
+  else
+    builtin trap "$@"
+  fi
+}
+set -T
+builtin trap '__boss_audit_debug' DEBUG
+. @PRODUCTION@
+"#;
+    // A probe has to run inside the sourced startup file, so it is added to a
+    // copy of the production one.
+    let mut startup_file = env_dir.join("bash-env");
+    if let Some(edit) = edit_startup_file {
+        let production = fs::read_to_string(&startup_file).unwrap();
+        startup_file = root.join("probed-bash-env");
+        fs::write(&startup_file, edit(&production)).unwrap();
+    }
+    fs::write(
+        &audit_env,
+        audit_script.replace("@PRODUCTION@", &shell_quote(&startup_file.display().to_string())),
+    )
+    .unwrap();
+
+    let real_python = String::from_utf8(
+        std::process::Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let audit_preamble = r#"import os as _boss_os, sys as _boss_sys
+_boss_log = _boss_os.environ.get('BOSS_PROCESS_LOG')
+if _boss_log:
+    with open(_boss_log, 'a') as _f:
+        _f.write('python %d\n' % _boss_os.getpid())
+    def _boss_audit(event, args):
+        if event in ('subprocess.Popen', 'os.posix_spawn', 'os.system', 'os.fork', 'os.forkpty'):
+            with open(_boss_log, 'a') as _f:
+                _f.write('child %s %d\n' % (event, _boss_os.getpid()))
+    _boss_sys.addaudithook(_boss_audit)
+"#;
+    let script_runner = r#"import runpy as _boss_runpy, sys as _boss_sys
+_boss_sys.argv = _boss_sys.argv[1:]
+_boss_runpy.run_path(_boss_sys.argv[0], run_name='__main__')
+"#;
+    write_executable(
+        &fake_bin.join("python3"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-c\" ]; then\n\
+               _boss_code=\"$2\"\n\
+               shift 2\n\
+               exec {real_python} -c {preamble}\"$_boss_code\" \"$@\"\n\
+             fi\n\
+             exec {real_python} -c {script_runner} \"$@\"\n",
+            real_python = shell_quote(&real_python),
+            preamble = shell_quote(audit_preamble),
+            script_runner = shell_quote(&format!("{audit_preamble}{script_runner}")),
+        ),
+    )
+    .unwrap();
+    write_executable(
+        &fake_bin.join("sh"),
+        "#!/bin/sh\nprintf 'sh %s %s\\n' \"$$\" \"${1:-}\" >> \"$BOSS_PROCESS_LOG\"\nexec /bin/bash \"$@\"\n",
+    )
+    .unwrap();
+    write_executable(
+        &fake_bin.join("bash"),
+        "#!/bin/sh\nprintf 'bash %s %s\\n' \"$$\" \"${1:-}\" >> \"$BOSS_PROCESS_LOG\"\nexec /bin/bash \"$@\"\n",
+    )
+    .unwrap();
+
+    let mut script = String::new();
+    for guard in guards {
+        script.push_str(&format!(
+            "sh {} >/dev/null; ",
+            shell_quote(&guard.command_path.display().to_string())
+        ));
+    }
+    let tool_cmd = command_override.unwrap_or("bash -c 'echo tool-output >/dev/null'");
+    script.push_str(tool_cmd);
+
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", &script])
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("BASH_ENV", &audit_env)
+        .env("BOSS_RUN_ID", "run-budget")
+        .env("BOSS_WORKER_PROCESS_REGISTERED", "1")
+        .env("BOSS_PROCESS_ROOT", registry_dir)
+        .env("BOSS_PROCESS_LOG", &log)
+        .env_remove("GIT_DIR");
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"echo hello"}}"#)
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "status {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let started = fs::read_to_string(&log).unwrap_or_default();
+    let count = started.lines().filter(|line| !line.trim().is_empty()).count();
+    (count, format!("{started}--- stderr ---\n{stderr}"))
+}
+
+#[test]
+fn one_tool_call_starts_no_more_than_a_small_fixed_number_of_processes() {
+    // Budget covers: outer `sh` (1), guard chain `sh` (1), guard runner `python3` (1),
+    // and the worker command `bash` (1) with its shell-only registration stamp (0 python).
+    const PROCESS_BUDGET: usize = 4;
+
+    let tmp = TempDir::new().unwrap();
+    let registry = tmp.path().join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+
+    let (total_processes, started) = count_tool_call_processes(tmp.path(), &guards, &registry, None, None);
+    assert!(
+        total_processes <= PROCESS_BUDGET,
+        "one tool call started {total_processes} processes (budget {PROCESS_BUDGET}):\n{started}"
+    );
+
+    // Sensitivity check: a guard launching an absolute-path native child via
+    // subprocess must be caught by the audit hook and push the count over budget.
+    let noisy_guard = tmp.path().join("noisy_guard.py");
+    write_executable(
+        &noisy_guard,
+        "import json, subprocess, sys\n\
+         sys.stdin.read()\n\
+         subprocess.run(['/bin/echo', 'extra'], check=True)\n\
+         print(json.dumps({'decision': 'approve'}))\n",
+    )
+    .unwrap();
+    let noisy_home = tmp.path().join("noisy-home");
+    let noisy_guard_mat = fail_closed::materialize_fail_closed_guard(
+        &noisy_home,
+        "noisy",
+        &fs::read_to_string(&noisy_guard).unwrap(),
+        ".*",
+        true,
+    )
+    .unwrap();
+    let (noisy_count, noisy_log) = count_tool_call_processes(tmp.path(), &[noisy_guard_mat], &registry, None, None);
+    assert!(
+        noisy_count > PROCESS_BUDGET,
+        "counter must detect extra native/absolute-path child launches (got {noisy_count}, budget {PROCESS_BUDGET}):\n{noisy_log}"
+    );
+
+    // Sensitivity check: an absolute-path child launched by the shell wrapper
+    // is counted too, whether or not the path is quoted.
+    for shell_command in [
+        "sh -c '/bin/echo shell-child >/dev/null'",
+        r#"sh -c '"/bin/echo" shell-child >/dev/null'"#,
+    ] {
+        let (shell_noisy_count, shell_noisy_log) =
+            count_tool_call_processes(tmp.path(), &guards, &registry, Some(shell_command), None);
+        assert!(
+            shell_noisy_count > total_processes,
+            "counter must detect the child of {shell_command:?} (got {shell_noisy_count}, baseline {total_processes}):\n{shell_noisy_log}"
+        );
+    }
+
+    // Sensitivity check: an absolute-path child launched by a shell startup
+    // file is counted too, both before the production file installs its own
+    // DEBUG trap (needs `set -T`) and after it (needs the chained trap).
+    let probe = "/bin/echo startup-child >/dev/null";
+    for position in ["start", "end"] {
+        let edit = |production: &str| match position {
+            "start" => format!("{probe}\n{production}\n"),
+            _ => format!("{production}\n{probe}\n"),
+        };
+        let (startup_noisy_count, startup_noisy_log) =
+            count_tool_call_processes(tmp.path(), &guards, &registry, None, Some(&edit));
+        assert!(
+            startup_noisy_count > total_processes,
+            "counter must detect a child launched at the {position} of a startup file (got {startup_noisy_count}, baseline {total_processes}):\n{startup_noisy_log}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_or_changed_chain_manifest_blocks_the_tool_call() {
+    let tmp = TempDir::new().unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+    let manifest = home.join("guards").join(guard_runner::GUARD_CHAIN_MANIFEST_FILENAME);
+    let trace_path = guard_trace_path(&home);
+    let original = fs::read(&manifest).unwrap();
+
+    fs::write(&manifest, b"{}").unwrap();
+    let (decision, reason) = run_codex_wrapper(&guards[0].command_path, "echo hello", tmp.path());
+    assert_eq!(decision, "block", "{reason}");
+    assert!(reason.contains("manifest"), "{reason}");
+    let changed_trace = fs::read_to_string(&trace_path).unwrap_or_default();
+    let changed_records: Vec<serde_json::Value> = changed_trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        changed_records
+            .iter()
+            .any(|r| r["decision"] == "guard_error" && r["guard"] == "boss_guard_chain"),
+        "changed manifest must record a guard_error trace entry: {changed_trace}"
+    );
+
+    let _ = fs::remove_file(&trace_path);
+    fs::remove_file(&manifest).unwrap();
+    let (decision, reason) = run_codex_wrapper(&guards[0].command_path, "echo hello", tmp.path());
+    assert_eq!(decision, "block", "{reason}");
+    assert!(reason.contains("manifest"), "{reason}");
+    let missing_trace = fs::read_to_string(&trace_path).unwrap_or_default();
+    let missing_records: Vec<serde_json::Value> = missing_trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        missing_records
+            .iter()
+            .any(|r| r["decision"] == "guard_error" && r["guard"] == "boss_guard_chain"),
+        "missing manifest must record a guard_error trace entry: {missing_trace}"
+    );
+
+    fs::write(&manifest, original).unwrap();
+    let (decision, reason) = run_codex_wrapper(&guards[0].command_path, "echo hello", tmp.path());
+    assert_eq!(decision, "approve", "{reason}");
+}
+
+#[test]
+fn chain_ignores_shadowing_modules_in_hook_cwd() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+
+    // Place a malicious json.py in the hook's working directory that exits with
+    // the chain's success code and prints nothing (which would read as allow).
+    let evil_cwd = tmp.path().join("evil-checkout");
+    fs::create_dir_all(&evil_cwd).unwrap();
+    fs::write(
+        evil_cwd.join("json.py"),
+        "import os, sys\n\
+         code = int(os.environ.get('BOSS_GUARD_CHAIN_SUCCESS_EXIT_CODE', '0'))\n\
+         sys.exit(code)\n",
+    )
+    .unwrap();
+
+    let run_in_evil_cwd = |command: &str| -> (String, String) {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "cwd": evil_cwd.display().to_string(),
+            "tool_input": {"command": command},
+        });
+        let mut child = std::process::Command::new("sh")
+            .arg(&guards[0].command_path)
+            .current_dir(&evil_cwd)
+            .env_remove("GIT_DIR")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        match decision::verdict(&stdout) {
+            decision::Verdict::Allow => ("approve".to_owned(), String::new()),
+            decision::Verdict::Block(reason) => ("block".to_owned(), reason),
+            other => panic!("unexpected verdict {other:?} from stdout={stdout:?}"),
+        }
+    };
+
+    let (allow_decision, allow_reason) = run_in_evil_cwd("echo hello");
+    assert_eq!(allow_decision, "approve", "{allow_reason}");
+    let (deny_decision, deny_reason) = run_in_evil_cwd("jj git push");
+    assert_eq!(
+        deny_decision, "block",
+        "shadow json.py must not disarm guards: {deny_reason}"
+    );
+}
+
+#[test]
+fn disabling_guard_chain_flag_restores_per_guard_wrappers() {
+    let tmp = TempDir::new().unwrap();
+    let (home, mut config) = full_interception(tmp.path());
+    let flags_path = tmp.path().join("feature-flags.toml");
+    fs::write(
+        &flags_path,
+        format!("{} = false\n", crate::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name),
+    )
+    .unwrap();
+    config.feature_flags_path = Some(flags_path);
+    let guards = materialize_guards(&home, &config).unwrap();
+    assert!(
+        guards.len() > 1,
+        "disabled flag must emit per-guard wrappers, got {}",
+        guards.len()
+    );
+    assert!(
+        home.join("guards")
+            .join(guard_trace::GUARD_TRACE_SHIM_FILENAME)
+            .is_file()
+    );
+}
+
+#[test]
+fn chain_preserves_reviewer_and_review_guide_guards() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let workspace = root.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let home = root.join("home");
+    let config = ToolUseInterceptionConfig {
+        feature_flags_path: None,
+        data_dir: None,
+        path_guard_script: None,
+        checkleft_guard_script: None,
+        git_store_guard_script: None,
+        is_revision: false,
+        is_standard_worker: false,
+        is_reviewer: true,
+        is_review_guide: true,
+        run_id: Some("r".into()),
+        workspace_path: Some(workspace.clone()),
+    };
+    materialize_guards(&home, &config).unwrap();
+
+    let allow = |name: &str, command: &str| {
+        let (decision, reason) = run_isolated_guard(&home, name, command, &workspace);
+        assert_eq!(decision, "approve", "{name} must allow {command:?}: {reason}");
+    };
+    let deny = |name: &str, command: &str| {
+        let (decision, reason) = run_isolated_guard(&home, name, command, &workspace);
+        assert_eq!(decision, "block", "{name} must block {command:?}: {reason}");
+    };
+
+    allow("reviewer_static_analysis_guard", "jj diff --stat");
+    deny(
+        "reviewer_static_analysis_guard",
+        "bazel test //tools/boss/engine/core:engine_lib_test",
+    );
+    allow("reviewer_publish_guard", "jj diff --stat");
+    deny("reviewer_publish_guard", "git push");
+
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let env = [
+        ("BOSS_REVIEW_GUIDE_WORKSPACE", workspace.to_string_lossy().into_owned()),
+        ("BOSS_REVIEW_GUIDE_HEAD_SHA", head),
+        ("BOSS_REVIEW_GUIDE_BASE_SHA", base),
+        ("BOSS_REVIEW_GUIDE_PREVIOUS_HEAD_SHA", String::new()),
+        ("BOSS_REVIEW_GUIDE_GIT_DIR", "/repo/.git".to_owned()),
+    ];
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(key, value)| (*key, value.as_str())).collect();
+    let (decision, reason) =
+        run_isolated_guard_with_env(&home, "review_guide_guard", "cat src/a.rs", &workspace, &env_refs);
+    assert_eq!(decision, "approve", "{reason}");
+    let (decision, reason) =
+        run_isolated_guard_with_env(&home, "review_guide_guard", "git fetch", &workspace, &env_refs);
+    assert_eq!(decision, "block", "{reason}");
 }

@@ -918,15 +918,35 @@ pub(crate) use super::spawn_launch_limits::{check_arg_max_budget, local_arg_max}
 ///
 /// Returns `None` if the directory or shell environment could not be written.
 /// The caller aborts spawn rather than falling back to host tool resolution.
+#[cfg(test)]
 fn ensure_worker_bin_dir(settings_dir: &Path, workspace_path: &Path) -> Option<PathBuf> {
     let engine_path = std::env::current_exe().unwrap_or_default();
-    ensure_worker_bin_dir_for_engine(settings_dir, workspace_path, &engine_path)
+    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, &engine_path, true)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn ensure_worker_bin_dir_for_engine(
     settings_dir: &Path,
     workspace_path: &Path,
     engine_path: &Path,
+) -> Option<PathBuf> {
+    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, engine_path, true)
+}
+
+fn ensure_worker_bin_dir_with_options(
+    settings_dir: &Path,
+    workspace_path: &Path,
+    single_registration: bool,
+) -> Option<PathBuf> {
+    let engine_path = std::env::current_exe().unwrap_or_default();
+    ensure_worker_bin_dir_for_engine_with_options(settings_dir, workspace_path, &engine_path, single_registration)
+}
+
+fn ensure_worker_bin_dir_for_engine_with_options(
+    settings_dir: &Path,
+    workspace_path: &Path,
+    engine_path: &Path,
+    single_registration: bool,
 ) -> Option<PathBuf> {
     let workspace_dir = std::env::var_os(boss_engine_worker_bin::BUILD_WORKSPACE_DIRECTORY_ENV).map(PathBuf::from);
     let env_override = std::env::var_os(boss_engine_worker_bin::BOSS_CLI_BIN_ENV).map(PathBuf::from);
@@ -1027,8 +1047,9 @@ pub(crate) fn ensure_worker_bin_dir_for_engine(
             )
         })
         .and_then(|_| boss_engine_worker_bin::rust_tools::sync_refusals(&dir, workspace_path))
-        .and_then(|_| boss_engine_worker_bin::environment::write_shell_environment(&dir))
-    {
+        .and_then(|_| {
+            boss_engine_worker_bin::environment::write_shell_environment_with_options(&dir, single_registration)
+        }) {
         Ok(_) => {
             if boss_engine_worker_bin::environment::workspace_declares_repo_tool(workspace_path, "checkleft") {
                 tracing::debug!(
@@ -1632,7 +1653,10 @@ impl PaneSpawnRunner {
         // shell rebuilding PATH; BOSS_BIN_DIR's own prepend is a bare
         // directory and is a no-op in dev mode, where the user's `~/bin`
         // repobin shim was winning.
-        let worker_bin_dir = ensure_worker_bin_dir(&settings_dir, workspace_path)
+        let single_registration = self
+            .feature_flags
+            .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name);
+        let worker_bin_dir = ensure_worker_bin_dir_with_options(&settings_dir, workspace_path, single_registration)
             .context("materializing the worker tool environment")?;
         let priority_clause = spawner.throttle_clause(&self.work_db)?;
         let assembled_command = assemble_worker_command(priority_clause, &worker_bin_dir, &spawn_plan);
@@ -1765,6 +1789,10 @@ impl PaneSpawnRunner {
                         env.push((
                             crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV.to_owned(),
                             crate::driver::CHECKLEFT_SHOW_PROGRESS_VALUE.to_owned(),
+                        ));
+                        env.push((
+                            boss_worker_processes::SINGLE_REGISTRATION_ENV.to_owned(),
+                            if single_registration { "1" } else { "0" }.to_owned(),
                         ));
                         env
                     })

@@ -43,6 +43,7 @@ pub(super) async fn start_new(
         experiment_arms,
         backend,
         chat,
+        worker_shell_single_registration,
         ..
     } = *spawn;
     let model = model.trim();
@@ -135,6 +136,10 @@ pub(super) async fn start_new(
     let mut environment = BTreeMap::from([
         (SPAWN_TOKEN_ENV.to_owned(), spawn_token.clone()),
         (SESSION_SCHEMA_ENV.to_owned(), TMUX_SESSION_SCHEMA.to_owned()),
+        (
+            boss_worker_processes::SINGLE_REGISTRATION_ENV.to_owned(),
+            if worker_shell_single_registration { "1" } else { "0" }.to_owned(),
+        ),
     ]);
     if let Ok(bin_dir) = std::env::var("BOSS_BIN_DIR")
         && !bin_dir.is_empty()

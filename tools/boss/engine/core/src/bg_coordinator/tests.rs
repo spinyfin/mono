@@ -418,6 +418,8 @@ struct FakeTmux {
     fail_kill: AtomicBool,
     #[builder(default)]
     remaining_launch_failures: AtomicUsize,
+    #[builder(default)]
+    new_session_args: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -456,6 +458,7 @@ impl boss_tmux::CommandRunner for FakeTmux {
                 .into(),
             },
             Some("new-session") => {
+                *self.new_session_args.lock().unwrap() = args.clone();
                 if self.flap.load(Ordering::SeqCst) {
                     self.dead.store(false, Ordering::SeqCst);
                 }
@@ -556,9 +559,7 @@ impl Fixture {
     fn new() -> Self {
         let (dir, db) = crate::test_support::open_db_arc();
         let paths = environment::Paths::under(dir.path());
-        let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
-            dir.path().join("flags.toml"),
-        ));
+        let flags = Arc::new(boss_engine_driver::flags::store_for_path(dir.path().join("flags.toml")));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         let design_docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
@@ -588,6 +589,7 @@ impl Fixture {
             .paths(self.tmux.paths.clone())
             .engine_socket(self.directory.path().join("engine.sock"))
             .observer(self.observer.clone())
+            .feature_flags(self.flags.clone())
             .chat(
                 ChatLaunchContext::builder()
                     .preflight_override(self.preflight.clone())
@@ -2895,4 +2897,18 @@ async fn adoption_after_withdrawn_structured_delta_delivers_removals_once() {
     assert!(!prompt3.contains("FULL SNAPSHOT"), "{prompt3}");
     f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(req3);
     host.retire(Some(adopted)).await.unwrap();
+}
+
+#[tokio::test]
+async fn launch_environment_carries_the_single_registration_kill_switch() {
+    let f = Fixture::new();
+    f.flags
+        .set(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name, false)
+        .unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let expected = format!("{}=0", boss_worker_processes::SINGLE_REGISTRATION_ENV);
+    let args = f.tmux.new_session_args.lock().unwrap().clone();
+    assert!(args.contains(&expected), "{args:?}");
+    host.retire(Some(session)).await.unwrap();
 }

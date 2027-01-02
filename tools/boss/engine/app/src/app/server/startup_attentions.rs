@@ -93,6 +93,11 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                                         .feature_flags
                                         .is_enabled(boss_feature_flags::COORDINATOR_STRUCTURED_HANDOFF_FLAG),
                                 )
+                                .worker_shell_single_registration(
+                                    coordinator_supervisor_state
+                                        .feature_flags
+                                        .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
+                                )
                                 .build(),
                             restart_failures.restart_churn(),
                         )

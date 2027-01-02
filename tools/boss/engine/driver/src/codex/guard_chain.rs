@@ -35,9 +35,11 @@
 //! the reader re-checks liveness against disk at each turn boundary rather
 //! than inferring it from history.
 //!
-//! The check is orthogonal to the trace, not a replacement for it: it stops at
-//! the first bad entry, so a run that lost one wrapper of five still has four
-//! guards running and recording. The caller reports both.
+//! The check is orthogonal to the trace, not a replacement for it. By default
+//! all worker guards share one wrapper (`boss_guard_chain.sh`), so losing that
+//! wrapper loses every guard; when `codex_single_process_guard_chain` is off,
+//! verification stops at the first bad per-guard wrapper while the remaining
+//! wrappers keep running and recording. The caller reports both.
 
 use std::path::{Path, PathBuf};
 

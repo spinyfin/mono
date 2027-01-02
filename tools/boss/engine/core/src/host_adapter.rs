@@ -1312,6 +1312,10 @@ impl HostAdapter for SshHostAdapter {
                 .driver_env(driver_env)
                 .maybe_structured_output_kind(structured_output_kind)
                 .pr_url_output(pr_url_output)
+                .worker_shell_single_registration(
+                    self.feature_flags
+                        .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
+                )
                 .build();
             let engine_socket = engine_socket.clone();
             async move { perform_remote_launch(&self.transport, &plan, &engine_socket).await }
@@ -1544,7 +1548,7 @@ impl HostAdapter for SshHostAdapter {
             .run(&[
                 "python3",
                 "-c",
-                boss_worker_processes::SCRIPT,
+                boss_worker_processes::SCRIPT.as_str(),
                 "BOSS_RUN_ID",
                 execution_id,
                 workspace.to_str().context("workspace is not UTF-8")?,

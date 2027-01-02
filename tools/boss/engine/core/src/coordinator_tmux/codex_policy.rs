@@ -39,7 +39,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Guard name passed to [`materialize_fail_closed_guard`]. The wrapper
-/// Codex invokes is `$CODEX_HOME/guards/00_spawn_agent_fork_turns.sh`.
+/// Codex invokes is `$CODEX_HOME/guards/boss_guard_chain.sh`, which runs
+/// `00_spawn_agent_fork_turns.py` via the single-process chain runner.
 pub const SPAWN_AGENT_GUARD_NAME: &str = "spawn_agent_fork_turns";
 
 /// Matcher for the coordinator policy guard. `.*` so a namespaced
@@ -478,12 +479,14 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     workspace: &Path,
     observer: &O,
     policy: CodexLaunchPolicy,
+    use_chain: bool,
 ) -> Result<HookTrustAttestation> {
     let materialized = materialize_fail_closed_guard(
         codex_home,
         SPAWN_AGENT_GUARD_NAME,
         spawn_agent_guard_script(policy),
         SPAWN_AGENT_GUARD_MATCHER,
+        use_chain,
     )
     .context("materialising coordinator spawn_agent fail-closed guard")?;
     let guard_abs = resolve_absolute(&materialized.command_path);
@@ -744,6 +747,7 @@ mod tests {
             SPAWN_AGENT_GUARD_NAME,
             spawn_agent_guard_script(policy),
             SPAWN_AGENT_GUARD_MATCHER,
+            true,
         )
         .unwrap()
         .command_path
@@ -1632,7 +1636,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&workspace).unwrap();
 
-        let wrapper_path = home.join("guards").join("00_spawn_agent_fork_turns.sh");
+        let wrapper_path = home.join("guards").join("boss_guard_chain.sh");
         fs::create_dir_all(wrapper_path.parent().unwrap()).unwrap();
         fs::write(&wrapper_path, "placeholder\n").unwrap();
         let config_path = home.join("config.toml");
@@ -1643,7 +1647,8 @@ mod tests {
         observer.set(&key, "trusted", &hash);
 
         let attestation =
-            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly).unwrap();
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, true)
+                .unwrap();
         assert_eq!(attestation.hooks.len(), 1);
         assert_eq!(attestation.hooks[0].matcher.as_deref(), Some(SPAWN_AGENT_GUARD_MATCHER));
         assert_eq!(attestation.hooks[0].observed_trust_status, "trusted");
@@ -1659,7 +1664,41 @@ mod tests {
         assert_eq!(rules, render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly));
         assert!(home.join(HOOK_TRUST_ATTESTATION_FILENAME).is_file());
         assert!(wrapper_path.is_file());
-        assert!(home.join("guards").join("boss_guard_trace.py").is_file());
+        assert!(home.join("guards").join("boss_guard_chain.json").is_file());
+    }
+
+    #[test]
+    fn disabling_guard_chain_flag_gives_coordinator_per_guard_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let workspace = tmp.path().join("session");
+        let guards = home.join("guards");
+        fs::create_dir_all(&guards).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+
+        let wrapper_path = guards.join("00_spawn_agent_fork_turns.sh");
+        fs::write(&wrapper_path, "placeholder\n").unwrap();
+        let config_path = home.join("config.toml");
+        fs::write(&config_path, "placeholder\n").unwrap();
+        let wrapper_abs = fs::canonicalize(&wrapper_path).unwrap();
+        let (key, hash) = spawn_agent_trusted_hash(&config_path, &wrapper_abs);
+        let observer = FakeObserver::new();
+        observer.set(&key, "trusted", &hash);
+
+        let attestation =
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, false)
+                .unwrap();
+        assert_eq!(attestation.hooks.len(), 1);
+        assert_eq!(attestation.hooks[0].command, wrapper_abs.display().to_string());
+        assert!(wrapper_path.is_file());
+        assert!(!home.join("guards").join("boss_guard_chain.json").exists());
+        assert!(!home.join("guards").join("boss_guard_chain.sh").exists());
+        assert!(
+            home.join("guards").join("boss_guard_trace.py").is_file(),
+            "per-guard wrapper requires the trace shim"
+        );
+        let config = fs::read_to_string(&config_path).unwrap();
+        assert!(config.contains(&wrapper_abs.display().to_string()));
     }
 
     #[test]
@@ -1671,8 +1710,8 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let observer = FakeObserver::new();
         observer.fail_with("silence is not success");
-        let err =
-            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly).unwrap_err();
+        let err = materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, true)
+            .unwrap_err();
         assert!(err.to_string().contains("silence is not success"));
     }
 

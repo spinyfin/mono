@@ -145,6 +145,7 @@ const WORKER_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     boss_engine_worker_bin::WORKER_BIN_DIR_ENV,
     // Keeps checkleft's progress spinner out of agent transcripts.
     crate::driver::CHECKLEFT_SHOW_PROGRESS_ENV,
+    boss_worker_processes::SINGLE_REGISTRATION_ENV,
     "CUBE_LEASE_ID",
     "CUBE_REPO",
 ];

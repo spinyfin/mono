@@ -6,7 +6,10 @@ exports_files(["Cargo.toml"])
 rust_library(
     name = "worker-processes",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = glob(["src/*.py"]),
+    compile_data = glob([
+        "src/*.py",
+        "src/*.sh",
+    ]),
     crate_name = "boss_worker_processes",
     edition = "2024",
     visibility = [
@@ -14,6 +17,8 @@ rust_library(
         "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/core/runtime:__pkg__",
+        "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/worker-bin:__pkg__",
         "//tools/boss/tmux:__pkg__",
     ],
@@ -26,7 +31,10 @@ rust_library(
 rust_test(
     name = "worker_processes_test",
     size = "small",
-    compile_data = glob(["src/*.py"]),
+    compile_data = glob([
+        "src/*.py",
+        "src/*.sh",
+    ]),
     crate = ":worker-processes",
     data = select({
         "@platforms//os:macos": ["@worker_zsh//:zsh"],
