@@ -1,4 +1,5 @@
 import AppKit
+import DiffHighlighting
 import DiffModel
 import DiffViewer
 import XCTest
@@ -54,6 +55,41 @@ final class DiffProseWrapTests: XCTestCase {
             XCTAssertEqual(layout.height(of: proseRow), metrics.lineHeight)
             layout.setWrapsLines(true)
             XCTAssertGreaterThan(layout.height(of: proseRow), metrics.lineHeight)
+        }
+    }
+
+    func testPromptShellReferencesWrapInUnifiedAndSideBySide() async throws {
+        let proseLines = [
+            "The Boss session launches with `$BOSS_BIN_DIR` prepended to `PATH`,",
+            "command for a worker to run, or when in doubt), use `$BOSS_BIN`",
+            "(full path to `boss`) or `$BOSS_BIN_DIR/bossctl`. Never substitute",
+            "### 4. Heredoc for descriptions with backticks / `$vars`",
+            "Use `--description \"$(cat <<'EOF' … EOF)\"` when the description contains code, file paths, or shell metacharacters.",
+        ]
+        let sourceLines = ["let prompt = \"\"\""] + proseLines + ["\"\"\""]
+        let document = diffDocument(addedFile(
+            "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift", lines: sourceLines))
+        let source = sourceLines.joined(separator: "\n") + "\n"
+        let highlights = try await DiffHighlighter().highlights(
+            document: document, file: document.files[0].id,
+            oldContents: nil, newContents: Data(source.utf8), language: "swift")
+        XCTAssertEqual(highlights.newStatus, .highlighted)
+        let file = try XCTUnwrap(highlights.newFile)
+
+        for lineNumber in 2...6 {
+            XCTAssertNotNil(file.wrapOffset(at: lineNumber),
+                            "Prose line \(lineNumber) must have a wrap offset")
+        }
+        for mode in [DiffMode.unified, .sideBySide] {
+            var layout = DiffLayout(document: document, metrics: metrics,
+                                    mode: mode, viewportWidth: 360)
+            XCTAssertTrue(layout.setWrapInfo(
+                .init(old: [], new: file.wrapOffsets), ofFile: 0))
+            for lineNumber in 2...6 {
+                let row = DiffRowPosition(file: 0, row: lineNumber + 1)
+                XCTAssertGreaterThan(layout.height(of: row), metrics.lineHeight,
+                                     "\(mode) line \(lineNumber) must wrap")
+            }
         }
     }
 

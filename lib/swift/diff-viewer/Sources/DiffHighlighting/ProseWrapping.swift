@@ -642,28 +642,120 @@ public enum ProseWrapping {
         return b == UInt8(ascii: "-") || b == UInt8(ascii: "+")
     }
 
+    /// A backtick opens a Markdown inline code span only at the start of a line
+    /// or after whitespace, `(`, or `*`. This deliberately excludes shell
+    /// command substitution with a backtick immediately after `=`, where the
+    /// variable is still real shell evidence.
+    private static func isMarkdownInlineCodeOpener(_ slice: ArraySlice<UInt8>,
+                                                   at index: Int) -> Bool {
+        guard slice[index] == UInt8(ascii: "`") else { return false }
+        guard index > slice.startIndex else { return true }
+        let previous = slice[index - 1]
+        return previous == 0x20 || previous == 0x09
+            || previous == UInt8(ascii: "(") || previous == UInt8(ascii: "*")
+    }
+
+    private static func closingMarkdownInlineCode(_ slice: ArraySlice<UInt8>,
+                                                  after opener: Int) -> Int? {
+        var idx = opener + 1
+        while idx < slice.endIndex {
+            if slice[idx] == UInt8(ascii: "`") { return idx }
+            idx += 1
+        }
+        return nil
+    }
+
+    /// Inline code normally quotes text rather than executing it. Keep shell
+    /// detection for spans that themselves start like shell, assign a
+    /// variable, or pass an expansion to a command. A span naming a variable or
+    /// expansion on its own (`$?`, `$(…)`, `$TOOL run`) reads as prose.
+    private static func markdownCodeSpanRequiresShellScan(_ span: ArraySlice<UInt8>) -> Bool {
+        if startsWithASCII(span, "#!") { return true }
+        if isShellSetOption(span) { return true }
+        if startsWithASCII(span, "if [") || startsWithASCII(span, "if [[") { return true }
+        if startsWithShellCommand(span) { return true }
+        return isShellAssignment(span) || passesExpansionToCommand(span)
+    }
+
+    /// `name=…` or `name+=…`, with no space before the operator.
+    private static func isShellAssignment(_ span: ArraySlice<UInt8>) -> Bool {
+        guard let first = span.first, isASCIILetter(first) || first == UInt8(ascii: "_") else {
+            return false
+        }
+        var idx = span.startIndex + 1
+        while idx < span.endIndex, isASCIILetter(span[idx]) || isASCIIDigit(span[idx])
+            || span[idx] == UInt8(ascii: "_") {
+            idx += 1
+        }
+        if idx < span.endIndex, span[idx] == UInt8(ascii: "+") { idx += 1 }
+        return idx < span.endIndex && span[idx] == UInt8(ascii: "=")
+    }
+
+    /// A lowercase word or path followed by arguments that expand something,
+    /// such as `ls $DIR`. This catches commands absent from the lists below.
+    private static func passesExpansionToCommand(_ span: ArraySlice<UInt8>) -> Bool {
+        guard let first = span.first,
+              (first >= 0x61 && first <= 0x7A) || first == UInt8(ascii: ".")
+                || first == UInt8(ascii: "/"),
+              let space = span.firstIndex(where: { $0 == 0x20 || $0 == 0x09 }) else {
+            return false
+        }
+        return containsShellExpansion(span[space...], ignoresTemplateSubstitution: false)
+    }
+
+    private static func isASCIILetter(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    private static func isASCIIDigit(_ byte: UInt8) -> Bool {
+        byte >= 0x30 && byte <= 0x39
+    }
+
+    /// Looks for shell expansions in a line, treating each paired Markdown
+    /// inline code span as a unit so its closing backtick never opens another.
     private static func hasShellExpansion(_ slice: ArraySlice<UInt8>,
                                            ignoresTemplateSubstitution: Bool) -> Bool {
         var idx = slice.startIndex
         while idx < slice.endIndex {
-            if slice[idx] == UInt8(ascii: "$"), idx + 1 < slice.endIndex {
-                let next = slice[idx + 1]
-                if next == UInt8(ascii: "{") {
-                    // A native template substitution is not shell evidence.
-                    if !ignoresTemplateSubstitution { return true }
-                } else if next == UInt8(ascii: "(")
-                    || next == UInt8(ascii: "@") || next == UInt8(ascii: "*")
-                    || next == UInt8(ascii: "#") || next == UInt8(ascii: "?")
-                    || next == UInt8(ascii: "$") || next == UInt8(ascii: "!")
-                    || (next >= 0x41 && next <= 0x5A) || (next >= 0x61 && next <= 0x7A)
-                    || next == UInt8(ascii: "_") {
+            if isMarkdownInlineCodeOpener(slice, at: idx),
+               let close = closingMarkdownInlineCode(slice, after: idx) {
+                let span = slice[(idx + 1)..<close]
+                if markdownCodeSpanRequiresShellScan(span),
+                   containsShellExpansion(span, ignoresTemplateSubstitution: ignoresTemplateSubstitution) {
                     return true
                 }
-                // A bare digit after `$` (such as `$5`) is a prose amount.
+                idx = close + 1
+                continue
+            }
+            if startsShellExpansion(slice, at: idx,
+                                    ignoresTemplateSubstitution: ignoresTemplateSubstitution) {
+                return true
             }
             idx += 1
         }
         return false
+    }
+
+    private static func containsShellExpansion(_ slice: ArraySlice<UInt8>,
+                                                ignoresTemplateSubstitution: Bool) -> Bool {
+        slice.indices.contains {
+            startsShellExpansion(slice, at: $0,
+                                 ignoresTemplateSubstitution: ignoresTemplateSubstitution)
+        }
+    }
+
+    private static func startsShellExpansion(_ slice: ArraySlice<UInt8>, at idx: Int,
+                                             ignoresTemplateSubstitution: Bool) -> Bool {
+        guard slice[idx] == UInt8(ascii: "$"), idx + 1 < slice.endIndex else { return false }
+        let next = slice[idx + 1]
+        // A native template substitution is not shell evidence.
+        if next == UInt8(ascii: "{") { return !ignoresTemplateSubstitution }
+        // A bare digit after `$` (such as `$5`) is a prose amount.
+        return next == UInt8(ascii: "(")
+            || next == UInt8(ascii: "@") || next == UInt8(ascii: "*")
+            || next == UInt8(ascii: "#") || next == UInt8(ascii: "?")
+            || next == UInt8(ascii: "$") || next == UInt8(ascii: "!")
+            || isASCIILetter(next) || next == UInt8(ascii: "_")
     }
 
     private static let shellCommands: [StaticString] = [
