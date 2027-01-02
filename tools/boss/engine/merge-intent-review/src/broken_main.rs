@@ -265,6 +265,10 @@ impl MainTestEvidenceProbe for LiveMainTestEvidenceProbe {
     }
 }
 
+/// GitHub caps compare inventories at this many files; reaching the cap means
+/// the inventory is truncated, so independence is unknown.
+const COMPARE_INVENTORY_CAP: usize = 300;
+
 /// Require a default-branch PR at the exact failed head and disjoint authored
 /// file sets from the same immutable default-branch snapshot. GitHub caps compare
 /// inventories at 300 files; reaching the cap is unknown, never independence.
@@ -277,15 +281,16 @@ async fn independent_patch_files(pr: &str, other: &CandidateRemediation, heads: 
     )
     .await
     .ok()?;
-    let default_branch = default_branch.trim();
-    if default_branch.is_empty() || default_branch == "null" {
-        return None;
-    }
+    let default_branch = default_branch.trim().to_owned();
     let metadata = boss_github::pr_files::fetch_pr_view_json(&other.pr_url, "baseRefName,headRefOid")
         .await
         .ok()?;
-    if metadata.get("baseRefName")?.as_str()? != default_branch
-        || metadata.get("headRefOid")?.as_str()? != normalize_trigger_sha(&other.head_sha_at_trigger)
+    let other_head = normalize_trigger_sha(&other.head_sha_at_trigger);
+    if default_branch.is_empty() || default_branch == "null" {
+        return None;
+    }
+    if metadata.get("baseRefName").and_then(serde_json::Value::as_str) != Some(default_branch.as_str())
+        || metadata.get("headRefOid").and_then(serde_json::Value::as_str) != Some(other_head)
     {
         return Some(false);
     }
@@ -300,25 +305,63 @@ async fn independent_patch_files(pr: &str, other: &CandidateRemediation, heads: 
     if main_sha.is_empty() || main_sha == "null" {
         return None;
     }
-    let other_files = contribution_files(&repo, main_sha, normalize_trigger_sha(&other.head_sha_at_trigger)).await?;
-    if heads.is_empty() {
+    let other_files = contribution_files(&repo, main_sha, other_head).await;
+    let mut self_file_sets = Vec::with_capacity(heads.len());
+    for head in heads {
+        self_file_sets.push(contribution_files(&repo, main_sha, head).await);
+    }
+    decide_patch_independence(
+        &default_branch,
+        &metadata,
+        other_head,
+        other_files.as_ref(),
+        &self_file_sets,
+    )
+}
+
+/// Pure patch-independence decision from the default branch name, the other
+/// PR's metadata (`baseRefName`, `headRefOid`), the other PR's authored file
+/// set, and the authored file sets of this PR's approved and repaired heads.
+///
+/// `None` for any file-set entry means the compare inventory was unknown or
+/// truncated; the decision then fails closed. `Some(false)` when the other PR
+/// is not based on the default branch, is no longer at the failed head, or
+/// overlaps any of this PR's file sets (including renamed paths).
+fn decide_patch_independence(
+    default_branch: &str,
+    metadata: &serde_json::Value,
+    other_head: &str,
+    other_files: Option<&BTreeSet<String>>,
+    self_file_sets: &[Option<BTreeSet<String>>],
+) -> Option<bool> {
+    let default_branch = default_branch.trim();
+    if default_branch.is_empty() || default_branch == "null" {
         return None;
     }
-    for head in heads {
-        let files = contribution_files(&repo, main_sha, head).await?;
-        if !files.is_disjoint(&other_files) {
+    if metadata.get("baseRefName").and_then(serde_json::Value::as_str) != Some(default_branch)
+        || metadata.get("headRefOid").and_then(serde_json::Value::as_str) != Some(other_head)
+    {
+        return Some(false);
+    }
+    let other_files = other_files?;
+    if self_file_sets.is_empty() {
+        return None;
+    }
+    for files in self_file_sets {
+        let files = files.as_ref()?;
+        if !files.is_disjoint(other_files) {
             return Some(false);
         }
     }
     Some(true)
 }
 
-async fn contribution_files(repo: &str, main: &str, head: &str) -> Option<BTreeSet<String>> {
-    let raw = boss_github::compare::gh_compare_jq(repo, main, head, ".files")
-        .await
-        .ok()?;
-    let files: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-    if files.len() >= 300 {
+/// Parse the GitHub compare `files` JSON into the set of authored paths,
+/// including each file's `previous_filename` for renames. An inventory at or
+/// above [`COMPARE_INVENTORY_CAP`], or malformed JSON, is unknown (`None`).
+fn parse_compare_file_paths(raw: &str) -> Option<BTreeSet<String>> {
+    let files: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+    if files.len() >= COMPARE_INVENTORY_CAP {
         return None;
     }
     let mut paths = BTreeSet::new();
@@ -329,6 +372,13 @@ async fn contribution_files(repo: &str, main: &str, head: &str) -> Option<BTreeS
         }
     }
     Some(paths)
+}
+
+async fn contribution_files(repo: &str, main: &str, head: &str) -> Option<BTreeSet<String>> {
+    let raw = boss_github::compare::gh_compare_jq(repo, main, head, ".files")
+        .await
+        .ok()?;
+    parse_compare_file_paths(&raw)
 }
 
 /// Strip merge-queue / trunk trigger prefixes from a remediation trigger head.
@@ -752,6 +802,160 @@ mod tests {
             evaluate_broken_main_evidence(&input, &probe).await,
             BrokenMainEligibility::Qualified { .. }
         ));
+    }
+
+    fn path_set(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    fn metadata(base: &str, head: &str) -> serde_json::Value {
+        serde_json::json!({ "baseRefName": base, "headRefOid": head })
+    }
+
+    #[test]
+    fn independent_patch_decision_requires_default_branch_and_failed_head() {
+        let other_files = path_set(&["crates/a/src/lib.rs"]);
+        let self_files = vec![Some(path_set(&["crates/b/src/lib.rs"]))];
+
+        let main_meta = metadata("main", OTHER_SHA);
+        assert_eq!(
+            decide_patch_independence("main", &main_meta, OTHER_SHA, Some(&other_files), &self_files),
+            Some(true)
+        );
+        // A non-default base branch is never independent evidence.
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &metadata("feature/stacked-child", OTHER_SHA),
+                OTHER_SHA,
+                Some(&other_files),
+                &self_files,
+            ),
+            Some(false)
+        );
+        // The other PR must still be at the exact failed head.
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &metadata("main", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+                OTHER_SHA,
+                Some(&other_files),
+                &self_files,
+            ),
+            Some(false)
+        );
+        // Unknown default-branch name fails closed.
+        assert_eq!(
+            decide_patch_independence("", &main_meta, OTHER_SHA, Some(&other_files), &self_files),
+            None
+        );
+        assert_eq!(
+            decide_patch_independence("null", &main_meta, OTHER_SHA, Some(&other_files), &self_files),
+            None
+        );
+    }
+
+    #[test]
+    fn independent_patch_decision_checks_both_heads_and_renames() {
+        let other_files = path_set(&["tools/boss/engine/core/src/target_test.rs"]);
+        let approved_files = path_set(&["tools/boss/engine/core/src/other_test.rs"]);
+        let repaired_files = path_set(&["tools/boss/engine/core/src/repair_test.rs"]);
+        let main_meta = metadata("main", OTHER_SHA);
+
+        // Disjoint from both approved and repaired heads qualifies.
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &main_meta,
+                OTHER_SHA,
+                Some(&other_files),
+                &[Some(approved_files.clone()), Some(repaired_files.clone())],
+            ),
+            Some(true)
+        );
+        // Overlap with either head disqualifies, including a child carrying an
+        // earlier rewritten version of this PR's file.
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &main_meta,
+                OTHER_SHA,
+                Some(&other_files),
+                &[
+                    Some(path_set(&["tools/boss/engine/core/src/target_test.rs"])),
+                    Some(repaired_files.clone()),
+                ],
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &main_meta,
+                OTHER_SHA,
+                Some(&other_files),
+                &[
+                    Some(approved_files.clone()),
+                    Some(path_set(&["tools/boss/engine/core/src/target_test.rs"])),
+                ],
+            ),
+            Some(false)
+        );
+
+        // A rename overlap is detected through the old path carried in
+        // `previous_filename`.
+        let renamed_other = parse_compare_file_paths(
+            r#"[{"filename":"tools/boss/engine/core/src/new_test.rs","previous_filename":"tools/boss/engine/core/src/target_test.rs"}]"#,
+        )
+        .expect("rename inventory parses");
+        assert!(renamed_other.contains("tools/boss/engine/core/src/new_test.rs"));
+        assert!(renamed_other.contains("tools/boss/engine/core/src/target_test.rs"));
+        assert_eq!(
+            decide_patch_independence(
+                "main",
+                &main_meta,
+                OTHER_SHA,
+                Some(&renamed_other),
+                &[Some(other_files)]
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn truncated_or_unknown_compare_inventory_fails_closed() {
+        let at_cap: Vec<serde_json::Value> = (0..COMPARE_INVENTORY_CAP)
+            .map(|i| serde_json::json!({ "filename": format!("src/file_{i}.rs") }))
+            .collect();
+        let at_cap_json = serde_json::to_string(&at_cap).unwrap();
+        assert_eq!(parse_compare_file_paths(&at_cap_json), None);
+        assert_eq!(parse_compare_file_paths("not json"), None);
+
+        let below_cap: Vec<serde_json::Value> = (0..COMPARE_INVENTORY_CAP - 1)
+            .map(|i| serde_json::json!({ "filename": format!("src/file_{i}.rs") }))
+            .collect();
+        let below_cap_json = serde_json::to_string(&below_cap).unwrap();
+        assert_eq!(
+            parse_compare_file_paths(&below_cap_json).unwrap().len(),
+            COMPARE_INVENTORY_CAP - 1
+        );
+
+        let other_files = path_set(&["crates/a/src/lib.rs"]);
+        let self_files = vec![Some(path_set(&["crates/b/src/lib.rs"]))];
+        let main_meta = metadata("main", OTHER_SHA);
+        // Unknown other inventory, unknown self inventory, and no heads all fail closed.
+        assert_eq!(
+            decide_patch_independence("main", &main_meta, OTHER_SHA, None, &self_files),
+            None
+        );
+        assert_eq!(
+            decide_patch_independence("main", &main_meta, OTHER_SHA, Some(&other_files), &[None]),
+            None
+        );
+        assert_eq!(
+            decide_patch_independence("main", &main_meta, OTHER_SHA, Some(&other_files), &[]),
+            None
+        );
     }
 
     #[tokio::test]

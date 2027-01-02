@@ -940,6 +940,29 @@ async fn merge_intent_scope_hold_veto_is_mirrored_at_startup_set_and_unset() {
 }
 
 #[tokio::test]
+async fn merge_intent_broken_main_test_exception_is_mirrored_at_startup_set_and_unset() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let name = boss_protocol::MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG;
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("false"));
+    engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(name).unwrap().as_deref(), Some("true"));
+}
+
+#[tokio::test]
 async fn list_surfaces_lower_bound_then_exact_state_since_across_rpc_and_engine_mutations() {
     let (state, _dir) = local_plain_state();
     let sink = make_session_sink();
