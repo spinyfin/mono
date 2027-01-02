@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use boss_client::{BossClient, RpcCallError};
-use boss_engine::cost_report::outcomes::experiment_list_entry;
-use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
+use boss_feature_flags::{
+    EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, experiment_list_entry, list_experiments,
+};
 use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, rpc};
 use clap::Subcommand;
 use serde_json::json;
@@ -319,8 +320,8 @@ fn render_change(before: &FeatureFlagSnapshot, after: &FlagsSnapshot, json: bool
 mod tests {
     use std::sync::Arc;
 
-    use boss_engine::feature_flags::FeatureFlagsStore;
-    use boss_engine::feature_flags::test_support::{self, experiment};
+    use boss_feature_flags::FeatureFlagsStore;
+    use boss_feature_flags::test_support::{self, experiment};
     use boss_protocol::{FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -469,15 +470,15 @@ mod tests {
         let (socket, _store) = spawn_engine(&dir);
         let mut client = super::super::connect(&socket).await.unwrap();
         let snapshot = fetch(&mut client).await.unwrap();
-        assert_eq!(snapshot.flags.len(), boss_engine::feature_flags::REGISTRY.len());
+        assert_eq!(snapshot.flags.len(), boss_feature_flags::REGISTRY.len());
         assert_eq!(
             snapshot.experiments.len(),
-            boss_engine::feature_flags::EXPERIMENT_REGISTRY.len()
+            boss_feature_flags::EXPERIMENT_REGISTRY.len()
         );
 
         let text = render_list(&snapshot, false).unwrap();
         assert!(text.contains("experiments:"), "{text}");
-        for spec in boss_engine::feature_flags::REGISTRY.iter() {
+        for spec in boss_feature_flags::REGISTRY.iter() {
             assert!(text.contains(spec.name), "{} missing from:\n{text}", spec.name);
         }
         assert!(text.contains("experiments now"), "{text}");
@@ -502,7 +503,7 @@ mod tests {
         assert_eq!(split["default"], true);
         let experiments: Vec<ExperimentListEntry> =
             serde_json::from_value(value["experiments"].clone()).expect("experiments serialize as ExperimentListEntry");
-        assert_eq!(experiments.len(), boss_engine::feature_flags::EXPERIMENT_REGISTRY.len());
+        assert_eq!(experiments.len(), boss_feature_flags::EXPERIMENT_REGISTRY.len());
     }
 
     #[tokio::test]
@@ -524,7 +525,7 @@ mod tests {
         assert!(store.is_enabled(LOCAL_EXPERIMENT));
         assert_eq!(
             store.experiment_state(LOCAL_EXPERIMENT),
-            boss_engine::feature_flags::ExperimentState::Split
+            boss_feature_flags::ExperimentState::Split
         );
 
         run(
@@ -539,7 +540,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             store.experiment_state(LOCAL_EXPERIMENT),
-            boss_engine::feature_flags::ExperimentState::All
+            boss_feature_flags::ExperimentState::All
         );
 
         // A fresh store on the same file (the engine after a restart) agrees.
@@ -563,7 +564,7 @@ mod tests {
         assert_eq!(store.is_overridden(LOCAL_EXPERIMENT_SPLIT), Some(false));
         assert_eq!(
             store.experiment_state(LOCAL_EXPERIMENT),
-            boss_engine::feature_flags::ExperimentState::Split
+            boss_feature_flags::ExperimentState::Split
         );
     }
 

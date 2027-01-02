@@ -521,6 +521,41 @@ checks:
             - "//tools/boss/cli:src/main.rs"
             - "//tools/boss/client"
 
+        - name: bossctl-lib-no-engine
+          reason: "bossctl_lib talks to the engine over its socket via boss-client and boss-protocol; linking the engine core, runtime, app, or work-db forces engine changes to rebuild bossctl and lets commands bypass the client API."
+          from:
+            - "//tools/boss/bossctl:bossctl_lib"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/engine/work-db:work-db"
+            - "//tools/boss/engine/work-db:work_db_test_support"
+          require:
+            - "//tools/boss/bossctl:src/lib.rs"
+            - "//tools/boss/client"
+
+        - name: bossctl-bin-no-engine
+          reason: "The bossctl binary talks to the engine over its socket via boss-client and boss-protocol; linking the engine core, runtime, app, or work-db forces engine changes to rebuild bossctl and lets commands bypass the client API. Test targets such as bossctl_test may still depend on engine test fixtures and work-db."
+          from:
+            - "//tools/boss/bossctl:bossctl"
+          forbid:
+            - "//tools/boss/engine/core:engine_lib"
+            - "//tools/boss/engine/core:engine_lib_test"
+            - "//tools/boss/engine/core:runtime"
+            - "//tools/boss/engine/core:runtime_test_support"
+            - "//tools/boss/engine/app:app"
+            - "//tools/boss/engine/app:app_test_support"
+            - "//tools/boss/engine/work-db:work-db"
+            - "//tools/boss/engine/work-db:work_db_test_support"
+          require:
+            - "//tools/boss/bossctl:src/main.rs"
+            - "//tools/boss/bossctl:bossctl_lib"
+            - "//tools/boss/client"
+
         - name: credential-compile-boundary
           reason: "Runtime, app, GitHub tracker, and Trunk auth compile against the credential-store contract only, never the native keychain package, bootstrap.rs, or keyring registry crates. Runfiles data dependencies remain allowed."
           from:

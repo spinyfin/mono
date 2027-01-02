@@ -1275,8 +1275,8 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
             println!("Archived reason: {reason}");
         }
     }
-    if let Some(reason) = task.dispatch_failed_reason.as_deref() {
-        println!("{}", boss_protocol::dispatch_halt_headline(reason));
+    if let Some(headline) = task.dispatch_halt_headline() {
+        println!("{headline}");
         if let Some(error) = task.dispatch_failed_error.as_deref() {
             println!("  {error}");
         }

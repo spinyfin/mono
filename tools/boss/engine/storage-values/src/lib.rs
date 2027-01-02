@@ -26,7 +26,7 @@ pub mod postmortem_brief;
 pub mod progression;
 pub mod provider_credits;
 pub mod provider_requests;
-pub mod retention_defaults;
+pub use boss_protocol::retention_defaults;
 pub mod retention_pass;
 pub mod runbook;
 pub mod turn_timing;

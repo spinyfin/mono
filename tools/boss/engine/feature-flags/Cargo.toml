@@ -8,9 +8,9 @@ workspace = "../../../.."
 tokio = { workspace = true, features = ["sync"] }
 anyhow = { workspace = true }
 bon = { workspace = true }
+boss-protocol = { path = "../../protocol" }
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
 
 [dev-dependencies]
-boss-protocol = { path = "../../protocol" }
 tempfile = { workspace = true }

@@ -1,7 +1,7 @@
 //! Assert review-start output and exit status against a private RPC fixture.
 
-use boss_engine::work::PRE_MERGE_BATCH_RESERVATION_UNITS;
 use boss_protocol::{FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
+use boss_work_db::{PRE_MERGE_BATCH_RESERVATION_UNITS, WorkDb};
 use bossctl_test_support::engine::{Engine, bossctl};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -169,7 +169,7 @@ async fn review_stats_reports_seeded_scope_decisions_with_filters_and_median_tta
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let db_path = dir.join("state.db");
-    let db = boss_engine::work::WorkDb::open(db_path).unwrap();
+    let db = WorkDb::open(db_path).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "INSERT INTO products (id, name, slug, status, created_at, updated_at)

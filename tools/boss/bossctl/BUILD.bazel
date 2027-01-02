@@ -49,18 +49,20 @@ rust_library(
     crate_name = "bossctl",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    # Production bossctl code reaches the engine only through its socket.
+    # The bazel-forbidden-deps checkleft rules `bossctl-lib-no-engine` and
+    # `bossctl-bin-no-engine` keep the engine core, runtime, app, and work
+    # database out of bossctl's production compile-input closure.
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/execution-contracts",
-        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/pr-review",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
-        "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -97,18 +99,17 @@ rust_test(
     compile_data = ["tests/snapshots/work_executions.txt"],
     crate = ":bossctl_lib",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/backoff",
         "//tools/boss/bossctl-offline-args",
         "//tools/boss/bossctl-render",
         "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/execution-contracts",
-        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/pr-review",
         "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db",
         "//tools/boss/github",
-        "//tools/boss/log-files",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -132,9 +133,8 @@ rust_library(
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
         "//tools/boss/engine/client-operator:test_support",
-        "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/feature-flags",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
     ] + all_crate_deps(
@@ -161,9 +161,9 @@ rust_test(
         "//tools/boss/engine/client-auth",
         "//tools/boss/engine/client-grpc",
         "//tools/boss/engine/client-operator",
-        "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/feature-flags",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/host-load",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
@@ -184,7 +184,7 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
-        "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -202,8 +202,7 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         ":test_support",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/work-db-fixtures",
+        "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -226,36 +225,12 @@ rust_test(
     ),
 )
 
-rust_test(
-    name = "dispatch_stuck_test",
-    size = "small",
-    timeout = "moderate",
-    srcs = ["tests/dispatch_stuck.rs"],
-    data = [":bossctl"],
-    edition = "2024",
-    env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
-    deps = [
-        "//tools/boss/client",
-        "//tools/boss/engine/core:engine_lib",
-        "//tools/boss/engine/core:test_cube_isolation",
-        "//tools/boss/engine/utils",
-        "//tools/boss/engine/work-db-fixtures",
-        "//tools/boss/protocol",
-    ] + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
-)
-
-# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`
-# and `//tools/boss/engine/service-fixture-adapters:fixture_control_boundary_test`.
+# Production sources scanned by `//tools/boss/engine/core:tmux_only_surface_test`.
 filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
     visibility = [
         "//tools/boss/engine/core:__pkg__",
-        "//tools/boss/engine/service-fixture-adapters:__pkg__",
     ],
 )
 

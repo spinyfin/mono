@@ -6,12 +6,11 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use boss_engine::host_registry::{Host, HostCapability};
+use boss_protocol::{HostCapabilitySnapshot, HostSnapshot, WrapperPushOutcome as EagerPushOutcome};
+use boss_protocol_client_operator::v1::AddHostRequest;
 use clap::Subcommand;
 
 use crate::hosts_api::{self, HostCommand};
-use boss_protocol::WrapperPushOutcome as EagerPushOutcome;
-use boss_protocol_client_operator::v1::AddHostRequest;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum HostsAction {
@@ -356,32 +355,12 @@ pub(crate) async fn hosts_remove(
     Ok(())
 }
 
-fn snapshot_parts(host: boss_protocol::HostSnapshot) -> (Host, Vec<HostCapability>) {
-    let caps = host
-        .capabilities
-        .into_iter()
-        .map(|cap| HostCapability {
-            host_id: host.id.clone(),
-            capability: cap.capability,
-            source: cap.source,
-        })
-        .collect();
-    (
-        Host {
-            id: host.id,
-            ssh_target: host.ssh_target,
-            pool_size: host.pool_size,
-            enabled: host.enabled,
-            last_seen_at: host.last_seen_at,
-            last_error_text: host.last_error_text,
-            consecutive_failures: host.consecutive_failures,
-            created_at: host.created_at,
-        },
-        caps,
-    )
+fn snapshot_parts(mut host: HostSnapshot) -> (HostSnapshot, Vec<HostCapabilitySnapshot>) {
+    let caps = std::mem::take(&mut host.capabilities);
+    (host, caps)
 }
 
-fn host_to_json(host: &Host, caps: &[HostCapability]) -> serde_json::Value {
+fn host_to_json(host: &HostSnapshot, caps: &[HostCapabilitySnapshot]) -> serde_json::Value {
     serde_json::json!({
         "id": host.id,
         "ssh_target": host.ssh_target,
@@ -398,14 +377,14 @@ fn host_to_json(host: &Host, caps: &[HostCapability]) -> serde_json::Value {
     })
 }
 
-fn print_host_short(host: &Host, caps: &[HostCapability]) {
+fn print_host_short(host: &HostSnapshot, caps: &[HostCapabilitySnapshot]) {
     println!("{}", format_host_short(host, caps));
 }
 
 /// Render the single-line `hosts list` summary for a host. Pure so it can
 /// be unit-tested without capturing stdout; `print_host_short` is the
 /// stdout-writing wrapper.
-fn format_host_short(host: &Host, caps: &[HostCapability]) -> String {
+fn format_host_short(host: &HostSnapshot, caps: &[HostCapabilitySnapshot]) -> String {
     let enabled = if host.enabled { "enabled" } else { "disabled" };
     let target = host.ssh_target.as_deref().unwrap_or("(local)");
     format!(
@@ -418,7 +397,7 @@ fn format_host_short(host: &Host, caps: &[HostCapability]) -> String {
     )
 }
 
-fn print_host_detail(host: &Host, caps: &[HostCapability]) {
+fn print_host_detail(host: &HostSnapshot, caps: &[HostCapabilitySnapshot]) {
     print!("{}", format_host_detail(host, caps));
 }
 
@@ -426,7 +405,7 @@ fn print_host_detail(host: &Host, caps: &[HostCapability]) {
 /// can be unit-tested without capturing stdout; `print_host_detail` is the
 /// stdout-writing wrapper. The returned string ends with a trailing
 /// newline so it renders identically to the original per-line prints.
-fn format_host_detail(host: &Host, caps: &[HostCapability]) -> String {
+fn format_host_detail(host: &HostSnapshot, caps: &[HostCapabilitySnapshot]) -> String {
     use std::fmt::Write as _;
 
     let enabled = if host.enabled { "enabled" } else { "disabled" };
@@ -467,8 +446,8 @@ mod tests {
     /// each test (ssh_target, last_seen_at, last_error_text,
     /// consecutive_failures, enabled) so the formatting/serialization
     /// branches can be exercised independently of a live database.
-    fn host() -> Host {
-        Host {
+    fn host() -> HostSnapshot {
+        HostSnapshot {
             id: "h1".to_owned(),
             ssh_target: Some("user@example.com".to_owned()),
             pool_size: 4,
@@ -477,12 +456,12 @@ mod tests {
             last_error_text: None,
             consecutive_failures: 0,
             created_at: "2026-01-01T00:00:00Z".to_owned(),
+            capabilities: Vec::new(),
         }
     }
 
-    fn cap(host_id: &str, capability: &str, source: &str) -> HostCapability {
-        HostCapability {
-            host_id: host_id.to_owned(),
+    fn cap(capability: &str, source: &str) -> HostCapabilitySnapshot {
+        HostCapabilitySnapshot {
             capability: capability.to_owned(),
             source: source.to_owned(),
         }
@@ -496,7 +475,7 @@ mod tests {
         h.last_seen_at = Some("2026-02-02T00:00:00Z".to_owned());
         h.last_error_text = Some("boom".to_owned());
         h.consecutive_failures = 2;
-        let caps = [cap("h1", "gpu", "user"), cap("h1", "linux", "probe")];
+        let caps = [cap("gpu", "user"), cap("linux", "probe")];
 
         let v = host_to_json(&h, &caps);
 
@@ -543,11 +522,7 @@ mod tests {
 
     #[test]
     fn json_capabilities_preserve_capability_and_source_per_entry() {
-        let caps = [
-            cap("h1", "gpu", "user"),
-            cap("h1", "cuda", "probe"),
-            cap("h1", "linux", "probe"),
-        ];
+        let caps = [cap("gpu", "user"), cap("cuda", "probe"), cap("linux", "probe")];
 
         let v = host_to_json(&host(), &caps);
 
@@ -570,7 +545,7 @@ mod tests {
 
     #[test]
     fn short_line_enabled_with_target() {
-        let caps = [cap("h1", "gpu", "user")];
+        let caps = [cap("gpu", "user")];
         let line = format_host_short(&host(), &caps);
         assert_eq!(line, "h1  enabled  pool=4  caps=1  target=user@example.com");
     }
@@ -598,7 +573,7 @@ mod tests {
     fn detail_enabled_with_target_and_caps() {
         let mut h = host();
         h.last_seen_at = Some("seen-ts".to_owned());
-        let caps = [cap("h1", "gpu", "user"), cap("h1", "linux", "probe")];
+        let caps = [cap("gpu", "user"), cap("linux", "probe")];
 
         let out = format_host_detail(&h, &caps);
 
@@ -671,7 +646,7 @@ mod tests {
 
     #[test]
     fn detail_lists_each_capability_with_source() {
-        let caps = [cap("h1", "gpu", "user"), cap("h1", "linux", "probe")];
+        let caps = [cap("gpu", "user"), cap("linux", "probe")];
         let out = format_host_detail(&host(), &caps);
         assert!(out.contains("  capabilities:\n"), "out was:\n{out}");
         assert!(out.contains("    gpu [user]\n"), "out was:\n{out}");

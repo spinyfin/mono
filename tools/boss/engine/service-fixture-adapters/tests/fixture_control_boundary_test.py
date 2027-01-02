@@ -32,7 +32,6 @@ APP_TEST_API_IMPL_PREFIX = "app/src/app/test_api/"
 # engine_lib visibility packages. A new visibility entry must be added here
 # and wired into the py_test `data` attribute, or the graph check fails.
 ENGINE_LIB_CONSUMER_ROOTS = {
-    "//tools/boss/bossctl:__pkg__": "tools/boss/bossctl",
     "//tools/boss/cli:__pkg__": "tools/boss/cli",
     "//tools/boss/client:__pkg__": "tools/boss/client",
     "//tools/boss/engine/spawn-setup-probe:__pkg__": "tools/boss/engine/spawn-setup-probe",

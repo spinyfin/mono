@@ -153,7 +153,9 @@ rust_library(
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/worker-settings:__pkg__",
     ],
-    deps = all_crate_deps(
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
@@ -164,13 +166,13 @@ rust_test(
     size = "small",
     crate = ":feature-flags",
     edition = "2024",
-    deps = all_crate_deps(
+    deps = [
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,
-    ) + [
-        "//tools/boss/protocol",
-    ],
+    ),
 )
 
 # Doc examples include compile_fail checks that a retired experiment has no

@@ -1,5 +1,6 @@
-//! Reason codes carried in `Task::dispatch_failed_reason` and the one-line
-//! headline clients print for them.
+//! Reason codes carried in `Task::dispatch_failed_reason`. The one-line CLI
+//! headline for these codes lives on [`crate::Task`] beside the
+//! `dispatch_failed_reason` field it renders.
 
 /// `tasks.dispatch_failed_reason` value stamped when the orphan sweep trips
 /// the churn guard on an `active` work item and bounces it to Backlog.
@@ -33,39 +34,3 @@ pub const CHURN_GUARD_DISPATCH_FAILED_REASON: &str = "churn_guard";
 /// the park is the stronger, human-only-clearable condition; the churn detail
 /// is folded into the body text instead so the card names both.
 pub const DELIBERATE_PARK_DISPATCH_FAILED_REASON: &str = "deliberate_park";
-
-/// One-line CLI headline for a `tasks.dispatch_failed_reason` value.
-/// A deliberate park is a wait, not a failure, so it must not share the
-/// "Dispatch failed" prefix every other reason uses. `boss task show`
-/// and `bossctl agents status` both print this, so a third reason added later
-/// cannot regress the same "failed" mislabel. Mirrors
-/// `WorkDispatchFailureBanner.headline` on the kanban card (colon here, em
-/// dash there).
-pub fn dispatch_halt_headline(reason: &str) -> String {
-    if reason == DELIBERATE_PARK_DISPATCH_FAILED_REASON {
-        "Waiting on you: deliberate park".to_owned()
-    } else {
-        format!("Dispatch failed: {reason}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn does_not_label_a_park_as_failed() {
-        assert_eq!(
-            dispatch_halt_headline(DELIBERATE_PARK_DISPATCH_FAILED_REASON),
-            "Waiting on you: deliberate park",
-        );
-        assert_eq!(
-            dispatch_halt_headline(CHURN_GUARD_DISPATCH_FAILED_REASON),
-            "Dispatch failed: churn_guard",
-        );
-        assert_eq!(
-            dispatch_halt_headline("spawn_timeout"),
-            "Dispatch failed: spawn_timeout"
-        );
-    }
-}

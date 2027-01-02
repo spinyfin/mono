@@ -17,7 +17,7 @@
 
 4. **Not delivered** — This run delivers this document and its task breakdown, with no code changes. Out of scope, by request: moving the `boss` CLI or the Mac app to the new API, using `bossctl` from another machine, and renaming commands. The engine's handlers for the older socket stay; the Mac app and `boss` still use them.
 
-Success is measured by four things that are all false today: (a) a Bazel dependency test proves `//tools/boss/bossctl:bossctl` cannot reach `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`; (b) `bossctl`'s first-party dependency closure is at most 30 packages (159 today); (c) the build that follows a one-line edit in `engine/app` does not recompile `bossctl` (today it recompiles `bossctl_lib` and the `bossctl` binary, last); (d) `bossctl` sources contain no database open and no older-socket request.
+Success is measured by four things that are all false today: (a) the `bazel-forbidden-deps` checkleft rules prove `//tools/boss/bossctl:bossctl` cannot reach `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`; (b) `bossctl`'s first-party dependency closure is at most 30 packages (159 today); (c) the build that follows a one-line edit in `engine/app` does not recompile `bossctl` (today it recompiles `bossctl_lib` and the `bossctl` binary, last); (d) `bossctl` sources contain no database open and no older-socket request.
 
 ## Design context
 
@@ -178,7 +178,7 @@ flowchart LR
 
 These are the properties the rest of the design depends on. Each has a check.
 
-1. **`bossctl` never touches the state root; `bossctl-offline` never talks to the engine.** Checked by the dependency test in [The guard](#the-guard) and by the helper having no client dependency.
+1. **`bossctl` never touches the state root; `bossctl-offline` never talks to the engine.** Checked by the `bazel-forbidden-deps` rules in [The guard](#the-guard) and by the helper having no client dependency.
 2. **One implementation per command at the end; until then the previous code is reachable only through its kill switch.** A PR that moves a command leaves its previous code in place and makes one thing select it: the engine reporting that the switch is off. PR 7 and PR 13 delete it. Nothing else selects it: not an unknown operation, not a missing socket, not an engine that fails to answer.
 3. **The engine has one owner for each behaviour.** A new operation calls the same engine code the older request calls. No handler is written twice.
 4. **Remote callers are denied unless an operation is marked for devices.** A new operation is local-only until someone marks it otherwise.
@@ -328,11 +328,11 @@ What happens to each old path:
 
 ### The guard
 
-Added in PR 8 for `bossctl` and in PR 2 for the helper, modelled on `//tools/boss/engine/live-status-runtime:dependency_boundary_test` and `stamped_provenance_isolation_test` (`tools/boss/engine/core/BUILD.bazel:1580-1658`):
+Added in PR 8 for `bossctl` and in PR 2 for the helper as `bazel-forbidden-deps` rules in the root `CHECKS.yaml`, alongside the `boss` and offline-helper rules:
 
-- A `genquery` over the dependencies of `//tools/boss/bossctl:bossctl` and `:bossctl_lib`, and a test that fails if the result contains `engine/core:engine_lib`, `engine/core:runtime`, `engine/app:app` or `engine/work-db`. Forbidding only `engine_lib` would not be enough: the database crate can be linked directly.
-- A positive control: the same query over a target that does depend on `engine_lib` must be non-empty, so the test cannot pass because the query is broken.
-- A second query for `bossctl-offline` forbidding `engine_lib`, the runtime and `engine/app` (it may link the database crate). The helper is created without those links, so this half lands with it in PR 2.
+- `bossctl-lib-no-engine` starts at `//tools/boss/bossctl:bossctl_lib`; `bossctl-bin-no-engine` starts at `//tools/boss/bossctl:bossctl`. Both forbid `engine/core:engine_lib`, `engine/core:engine_lib_test`, `engine/core:runtime`, `engine/core:runtime_test_support`, `engine/app:app`, `engine/app:app_test_support`, `engine/work-db:work-db` and `engine/work-db:work_db_test_support`. Forbidding only `engine_lib` would not be enough: the database crate can be linked directly.
+- Each bossctl rule requires real compile inputs: its own source file plus `boss-client` for the library, and `bossctl_lib` plus `boss-client` for the binary. The check also rejects configured targets that its query does not find, replacing the old positive control. It follows only compile-input edges, so the binary's intentional `data` edge to `bossctl-offline` stays out.
+- The helper's `bossctl-offline-lib-no-engine` and `bossctl-offline-bin-no-engine` rules forbid the engine core, runtime, app and `boss-client`, and require their own source plus the database crate. The helper may link the database crate but may not talk to the engine. The helper is created without those links, so this half lands with it in PR 2.
 - `//tools/boss/bossctl:__pkg__` is removed from the visibility of `engine_lib` (`engine/core/BUILD.bazel:60-65`) and of the database fixtures.
 
 PR 13 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core/BUILD.bazel:1561-1578`), that fails if `bossctl` sources mention the older request type.
@@ -383,7 +383,7 @@ PR 13 adds a source scan, in the style of `tmux_only_surface_test` (`engine/core
 - The build profiled on each side is the case this project is about: the build that follows a one-line comment edit in an `engine/app` source file. The edit is made locally and never committed. No cache is disabled or bypassed; the edit is an ordinary source change.
 - The PR body records, for both sides, whether `bossctl_lib` and the `bossctl` binary were rebuilt, the wall-clock time of the build, and the time from `engine/app` metadata to the end of the build. It states the result plainly, including "no gain" if that is what the numbers show, or `unproven` with the reason if comparable conditions could not be had.
 
-The dependency test is the pass-or-fail half and lands in the same PR. A profile of a later release build is a follow-up check, not part of that PR.
+The `bazel-forbidden-deps` rules are the pass-or-fail half and land in the same PR. A profile of a later release build is a follow-up check, not part of that PR.
 
 ## Departures from the baseline design
 
@@ -473,12 +473,13 @@ Task kind: project_task
 
 Major deliverables:
 
-1. New tools/boss/bossctl-offline executable holding the offline commands and their tests, built without engine_lib, the engine runtime or engine/app, with a Bazel dependency test (and positive control) that keeps those out; new tools/boss/bossctl-offline-args crate holding the argument definitions both programs use
+1. New tools/boss/bossctl-offline executable holding the offline commands and their tests, built without engine_lib, the engine runtime or engine/app, with `bazel-forbidden-deps` checkleft rules and required compile inputs that keep those out; new tools/boss/bossctl-offline-args crate holding the argument definitions both programs use
 2. bossctl replaces itself with the helper for those subcommands (found beside its own executable or at BOSSCTL_OFFLINE_BIN; a missing helper is an exit-1 error naming where it looked), with tests that output, --help and exit codes are unchanged
 3. The tmux preflight moved out of engine/core into its own small crate and the credentials-directory constant moved to host-enrollment; the helper added to the app bundle, installer and bundled-binaries list
 
 Likely changed files:
 
+- `CHECKS.yaml`
 - `tools/boss/bossctl-offline/BUILD.bazel`
 - `tools/boss/bossctl-offline/Cargo.toml`
 - `tools/boss/bossctl-offline/src/main.rs`
@@ -495,7 +496,6 @@ Likely changed files:
 - `tools/boss/bossctl-offline/src/focus_diagnosis.rs`
 - `tools/boss/bossctl-offline/src/pause_history.rs`
 - `tools/boss/bossctl-offline/tests/dispatch_stuck.rs`
-- `tools/boss/bossctl-offline/tests/dependency_boundary_test.py`
 - `tools/boss/bossctl-offline-args/BUILD.bazel`
 - `tools/boss/bossctl-offline-args/Cargo.toml`
 - `tools/boss/bossctl-offline-args/src/lib.rs`
@@ -771,11 +771,12 @@ Task kind: project_task
 Major deliverables:
 
 1. Remaining engine-code uses removed from bossctl: flag definitions, the CI signature compare (typed result on the CI reply path), the dispatch-failure headline moved beside its type, and bossctl tests moved off engine fixtures
-2. engine_lib removed from bossctl deps; Bazel dependency test with positive control forbidding engine_lib, the engine runtime, engine/app and the database crate for bossctl; bossctl removed from engine_lib and database-fixture visibility; the stamped-provenance query updated
+2. engine_lib removed from bossctl deps; `bazel-forbidden-deps` checkleft rules for `bossctl_lib` and the `bossctl` binary, with required compile inputs, forbidding engine_lib, the engine runtime, engine/app and the database crate; bossctl removed from engine_lib and database-fixture visibility; the stamped-provenance query updated
 3. Before and after Bazel profiles taken before merge, one at the PR's base commit and one at the PR's branch, under comparable conditions (same machine class, same commands, same cache state: each taken straight after a complete build of that commit, profiling the build that follows the same one-line uncommitted comment edit in an engine/app source file) and without disabling or bypassing any cache, recorded in the PR body with a plain statement if there is no gain, or `unproven` with the reason if comparable conditions could not be had
 
 Likely changed files:
 
+- `CHECKS.yaml`
 - `tools/boss/protocol/src/types.rs`
 - `tools/boss/engine/work-db/src/guard_reasons.rs`
 - `tools/boss/cli/src/output.rs`
@@ -784,7 +785,6 @@ Likely changed files:
 - `tools/boss/bossctl/src/ci.rs`
 - `tools/boss/bossctl/src/lib.rs`
 - `tools/boss/bossctl/tests/review_start.rs`
-- `tools/boss/bossctl/tests/dependency_boundary_test.py`
 - `tools/boss/bossctl/BUILD.bazel`
 - `tools/boss/bossctl/Cargo.toml`
 - `tools/boss/bossctl/README.md`

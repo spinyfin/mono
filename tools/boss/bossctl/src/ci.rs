@@ -2,7 +2,7 @@
 //! infrastructure-classified job retry.
 
 use anyhow::{Context, Result, bail};
-use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, FrontendEvent, rpc};
+use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, CiRetryTarget, FrontendEvent, rpc};
 use clap::Subcommand;
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -100,12 +100,10 @@ pub(crate) fn render_retry(receipt: &CiJobRetryReceipt, json: bool) -> Result<St
     if json {
         return serde_json::to_string_pretty(receipt).context("serializing CI job retry receipt");
     }
-    let target =
-        if receipt.matched_signature.as_deref() == Some(boss_engine::ci_log_reader::incomplete_build::SIGNATURE) {
-            "build"
-        } else {
-            "job"
-        };
+    let target = match receipt.retry_target {
+        CiRetryTarget::Build => "build",
+        CiRetryTarget::Job => "job",
+    };
     let mut out = format!(
         "Retried CI {target} `{}` (`{}`) on {}\n",
         receipt.job_name, receipt.job_id, receipt.pr_url
@@ -273,5 +271,22 @@ mod tests {
         let retry_text = render_retry(&receipt, false).unwrap();
         assert!(retry_text.contains("Gatekeeper audit action: gka_1"));
         assert!(retry_text.contains("Reason: disk full on host rascal"));
+
+        let build_receipt = CiJobRetryReceipt::builder()
+            .pr_url("https://github.com/spinyfin/mono/pull/4336")
+            .job_name("buildkite/mono/bazel-build-test")
+            .job_id("job-1")
+            .retry_job_id("job-2")
+            .provider_output("https://buildkite.com/spinyfin/mono/builds/500#job-2")
+            .classification_verdict("infra")
+            .matched_signature("disk_full")
+            .evidence("build failed without a failed command")
+            .reason("infrastructure failure")
+            .retry_target(CiRetryTarget::Build)
+            .build();
+        let build_text = render_retry(&build_receipt, false).unwrap();
+        assert!(build_text.starts_with("Retried CI build `"), "{build_text}");
+        let build_json: serde_json::Value = serde_json::from_str(&render_retry(&build_receipt, true).unwrap()).unwrap();
+        assert_eq!(build_json["retry_target"], "build");
     }
 }

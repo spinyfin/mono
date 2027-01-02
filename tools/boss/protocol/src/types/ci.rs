@@ -1066,6 +1066,16 @@ impl CiJobLogExcerpt {
     }
 }
 
+/// What a `RetryCiJob` receipt re-ran: one failing job, or a whole build
+/// whose jobs produced no failing command (infrastructure recovery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiRetryTarget {
+    #[default]
+    Job,
+    Build,
+}
+
 /// Receipt returned by `RetryCiJob` (`bossctl ci retry`) after triggering a
 /// provider job retry. Background coordinator calls are confined to
 /// infrastructure-classified failures, rate-limited per PR/job, and audited
@@ -1092,6 +1102,12 @@ pub struct CiJobRetryReceipt {
     pub retry_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_label: Option<String>,
+    /// Whether the receipt describes a whole-build retry rather than a
+    /// single job retry. The engine decides from the resolved CI target, so
+    /// clients do not compare signature strings.
+    #[serde(default)]
+    #[builder(default)]
+    pub retry_target: CiRetryTarget,
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 # Build-info source embeds the tag-derived version, so it changes on every
 # boss-v* tag. If `engine_lib` linked either, every commit or every release
 # tag would recompile `engine_lib`, every `rust_test(crate = ":engine_lib")`
-# binary, `boss` and `bossctl`, and re-execute their tests (see
+# binary, `boss` and `app_test`, and re-execute their tests (see
 # docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md).
 # The stamps are linked only by the `engine` rust_binary targets (and, for
 # the version leaf, by `boss` / `bossctl`), which hand provenance to
@@ -22,8 +22,7 @@
 # Inputs are two `genquery` outputs evaluated against the real dependency
 # graph at build time (see BUILD.bazel):
 #   $1 — stamped targets found in deps(engine_lib_test / engine_lib /
-#        boss_lib / boss_test / bossctl_lib / bossctl_test / app_test);
-#        must be empty.
+#        boss_lib / boss_test / app_test); must be empty.
 #   $2 — stamped targets found in deps(engine);          must be non-empty
 #        (positive control, so an empty $1 cannot be a rotted filter).
 #   $3 — bundled production binaries with stamp = -1;    must be empty.

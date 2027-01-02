@@ -2,7 +2,7 @@
 //! engine's API.
 
 use anyhow::{Context, Result};
-use boss_engine::pr_review::{ReviewerReport, SupervisorVerdict};
+use boss_pr_review::{ReviewerReport, SupervisorVerdict};
 use boss_protocol::{ProposalState, ReviewBatch, ReviewBatchMember, ReviewScopeStatsReport};
 use boss_protocol_client_convert::review::{
     proposal_state_from_proto, review_batch_from_proto, review_batch_member_from_proto, review_scope_stats_from_proto,

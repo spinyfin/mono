@@ -13,10 +13,10 @@ use boss_client_grpc::{
 };
 use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
-use boss_engine::work::WorkDb;
 use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{CoordinatorAccess, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry};
 use boss_protocol_client::v1::ListAttachmentsResponse;
+use boss_work_db::WorkDb;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, watch};
 use tonic::Status;
@@ -69,12 +69,11 @@ pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
     }
 }
 
-/// The metrics, retention, and local-request operations, backed by the real engine code.
+/// The metrics, retention, and local-request operations behind the fixture's
+/// typed API surface.
 #[derive(bon::Builder)]
 struct EngineOperations {
-    db: WorkDb,
     reads: Arc<AtomicUsize>,
-    state_root: PathBuf,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     retention_calls: RetentionCalls,
 }
@@ -112,10 +111,30 @@ impl RuntimeExtension for EngineOperations {
         dry_run: bool,
     ) -> Result<RetentionPassReport, Box<Status>> {
         self.retention_calls.lock().unwrap().push((target, policy, dry_run));
-        let store = boss_engine::attachments::AttachmentStore::under_state_root(&self.state_root);
-        boss_engine::retention_pass::dispatch(&self.db, &store, target, policy, dry_run)
-            .await
-            .map_err(|error| Box::new(Status::internal(format!("{error:#}"))))
+        // The engine's retention passes are covered in their own crates. This
+        // fixture returns fixed counts so the bossctl test exercises the typed
+        // API path and rendering without linking the engine runtime.
+        let report = match target {
+            RetentionPassTarget::Executions => RetentionPassReport {
+                deleted: 2,
+                ..RetentionPassReport::default()
+            },
+            RetentionPassTarget::Attachments => RetentionPassReport {
+                scanned: 1,
+                reclaimed_rows: 1,
+                deleted_blobs: 1,
+                reclaimed_bytes: 4,
+                ..RetentionPassReport::default()
+            },
+            RetentionPassTarget::CodexHomes => RetentionPassReport {
+                scanned: 1,
+                deleted: 1,
+                deleted_bytes: 7,
+                ..RetentionPassReport::default()
+            },
+            RetentionPassTarget::GrokHomes | RetentionPassTarget::AgyHomes => RetentionPassReport::default(),
+        };
+        Ok(report)
     }
 
     async fn dispatch_local_request(
@@ -234,9 +253,7 @@ impl Engine {
         });
         let (changes_tx, _) = broadcast::channel(16);
         let operations = EngineOperations::builder()
-            .db(db.clone())
             .reads(reads.clone())
-            .state_root(dir.to_path_buf())
             .live_metrics(live_metrics.clone())
             .retention_calls(retention_calls.clone())
             .build();

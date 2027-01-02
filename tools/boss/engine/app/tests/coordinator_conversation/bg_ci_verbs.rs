@@ -391,6 +391,7 @@ async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_res
     assert_eq!(retry_reply["receipt"]["retry_job_id"], "job-disk-retry");
     assert_eq!(retry_reply["receipt"]["classification_verdict"], "infra");
     assert_eq!(retry_reply["receipt"]["matched_signature"], "disk_full");
+    assert_eq!(retry_reply["receipt"]["retry_target"], "job");
     assert!(retry_reply["receipt"]["gatekeeper_action_id"].as_str().is_some());
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-disk".to_owned()]);
@@ -1062,6 +1063,7 @@ async fn no_failed_job_build_returns_metadata_rebuilds_and_limits_aliases() {
         .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "No failed command"}))
         .await;
     assert_eq!(retry["type"], "ci_job_retried", "{retry}");
+    assert_eq!(retry["receipt"]["retry_target"], "build");
     assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["rebuild"]);
     let duplicate = fx
         .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "job-passed", "reason": "alias"}))
