@@ -57,7 +57,7 @@ struct IOSCoordinatorChatView: View {
             ChatComposerView(chat: chat)
         }
         .environment(\.openURL, OpenURLAction { url in
-            guard let id = CoordinatorChatLinks.workItemID(from: url), id.contains("/T") else {
+            guard let id = ChatTaskDestination.taskReference(from: url) else {
                 return .systemAction
             }
             taskReference = id
@@ -69,6 +69,12 @@ struct IOSCoordinatorChatView: View {
                     linkedCard = nil
                     onAskCoordinator(prompt)
                 })
+                #if targetEnvironment(simulator)
+                .onAppear {
+                    let slug = products.first(where: { $0.productID == card.productID })?.slug ?? ""
+                    ChatTaskLinkProbe.presentedTask = "\(slug)/T\(card.shortID)"
+                }
+                #endif
             }
         }
         .alert("Can't open item", isPresented: Binding(
@@ -100,9 +106,8 @@ struct IOSCoordinatorChatView: View {
     }
 
     private func openTask(_ id: String) async {
-        guard let slug = id.split(separator: "/").first,
-              let product = products.first(where: { !$0.slug.isEmpty && $0.slug == slug }) else {
-            linkMessage = "Unknown product."
+        guard let product = ChatTaskDestination.product(for: id, in: products) else {
+            linkMessage = ChatTaskDestination.missingProductMessage(in: products)
             return
         }
         do {
@@ -111,7 +116,7 @@ struct IOSCoordinatorChatView: View {
             switch ChatTaskDestination.resolve(id, products: products, cards: cards) {
             case .card(let card): linkedCard = card
             case .unavailable: linkMessage = "This item isn't available on the phone yet."
-            case .unknownProduct: linkMessage = "Unknown product."
+            case .unknownProduct: linkMessage = ChatTaskDestination.missingProductMessage(in: products)
             }
         } catch {
             if !Task.isCancelled { linkMessage = "Couldn't load this item. Please try again." }
@@ -210,6 +215,9 @@ private struct ChatTimelineView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             metrics.update(height: height)
         }
+        #if targetEnvironment(simulator)
+        .modifier(ChatTaskLinkProbeModifier())
+        #endif
     }
 
     @ViewBuilder private var historyHeader: some View {
