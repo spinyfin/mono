@@ -343,7 +343,7 @@ fn included_budget_tracks_cost_window_and_kiro_amounts_separately_from_dispatch_
             vec![percent_window("cost", 100.0, Some(now + 3600), false)],
         ),
     );
-    insert(&db, kiro_plan(now, 100.0, 100.0, 100.0, "2027-01-01"));
+    insert(&db, kiro_plan(now, 100.0, 100.0, 100.0, "2099-01-01"));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
     assert_eq!(
         fleet.drivers["claude"].windows[0].included_budget,

@@ -195,7 +195,7 @@ fn empty_store_lists_every_fleet_driver_without_windows_or_holds() {
 fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
     let db = open_db();
     let now = now();
-    let entry = kiro_plan(now - 30, 20.07, 9326.0, 100.0, "2027-01-01");
+    let entry = kiro_plan(now - 30, 20.07, 9326.0, 100.0, "2099-01-01");
     insert(&db, entry.clone());
     snapshot_now(&db, now, vec![entry]);
 
@@ -212,7 +212,7 @@ fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
     assert_eq!(window.credits_total_milli, Some(9_326_000));
     assert_eq!(window.extra_credits_milli, 0);
     assert!(!window.extra_credits_measured);
-    assert_eq!(window.resets_at_date.as_deref(), Some("2027-01-01"));
+    assert_eq!(window.resets_at_date.as_deref(), Some("2099-01-01"));
     assert!(window.reset_is_bound);
     assert_eq!(window.resets_at_epoch_s, None);
     assert_eq!(window.status, SampleStatus::Fresh);
@@ -222,7 +222,7 @@ fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
 fn kiro_keeps_the_last_usable_plan_reading_after_a_later_failure() {
     let db = open_db();
     let now = now();
-    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
+    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2099-01-01"));
     insert(&db, unavailable(DRIVER_SLUG_KIRO, now - 10));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
     let window = &fleet.drivers[DRIVER_SLUG_KIRO].windows[0];
@@ -493,7 +493,7 @@ fn shared_gemini_worker_hours_count_agy_3p_as_auxiliary() {
 fn kiro_billing_period_change_marks_the_burn_interval() {
     let db = open_db();
     let now = now();
-    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
+    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2099-01-01"));
     insert(&db, kiro_plan(now - 30, 2597.52, 9326.0, 27.9, "2027-02-01"));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
     let interval = fleet
