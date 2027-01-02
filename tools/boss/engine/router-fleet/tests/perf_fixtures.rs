@@ -42,7 +42,7 @@ pub fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample
                                 .applies_to_dispatch(false)
                                 .used_percent(used)
                                 .window(DriverQuotaWindow::Other { minutes: 0 })
-                                .resets_at_text("2026-01-01")
+                                .resets_at_text("2099-01-01")
                                 .used_amount(used * 5.0)
                                 .limit_amount(500.0)
                                 .source("bench")

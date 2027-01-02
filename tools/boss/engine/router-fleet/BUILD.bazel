@@ -107,8 +107,10 @@ rust_library(
 )
 
 # Clock-independent work-count and equivalence test run in CI. Compares small
-# vs 3x histories to verify prepared decisions and unchanged claim/refresh/
-# release retries do not do work proportional to retained history.
+# vs 3x histories to verify prepared decisions do not rebuild history-derived
+# state and unchanged claim/refresh/release retries do not trigger shadow
+# routing or read stored history from the database. Burn estimation still
+# reads the prepared burn intervals linearly per decision.
 rust_test(
     name = "perf_test",
     size = "small",
@@ -127,7 +129,8 @@ rust_test(
 
 # Full 30-day history timing test with strict 20 ms budgets. Excluded from PR,
 # main, and merge-queue builds (tags = ["manual"]). Run explicitly in an
-# optimized build:
+# optimized build; the scheduled mono-integrity macOS Bazel step also invokes
+# it this way:
 #
 #   bazel test --compilation_mode=opt //tools/boss/engine/router-fleet:perf_opt_test
 rust_test(

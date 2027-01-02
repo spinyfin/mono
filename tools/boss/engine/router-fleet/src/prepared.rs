@@ -16,14 +16,23 @@ use crate::snapshot::{
     populate_driver_windows,
 };
 
+/// Finished-run index work recorded during a shadow routing call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FinishedIndexWorkCounts {
+    /// Finished-run index lookups performed (`DriverFinishedIndex::overlap`).
+    pub lookups: usize,
+    /// Finished-run index entries probed while binary-searching (`DriverFinishedIndex::prefix_sum`).
+    pub entries_examined: usize,
+}
+
 /// Work counters recorded during a shadow routing call for verifying that
 /// decision work does not scale with retained history.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DecisionWorkCounts {
     /// Quota samples inspected while finding the latest usable sample per driver.
     pub quota_samples_visited: usize,
-    /// Finished-run index lookups performed (`DriverFinishedIndex::overlap`).
-    pub finished_index_lookups: usize,
+    /// Finished-run index lookups and entries examined.
+    pub finished_index: FinishedIndexWorkCounts,
     /// Live runs inspected across all drivers.
     pub live_runs_visited: usize,
     /// Burn intervals built from scratch (`build_burn_intervals`).
@@ -50,7 +59,11 @@ pub(crate) fn record_quota_sample_visited() {
 }
 
 pub(crate) fn record_finished_index_lookup() {
-    bump_work_count(|c| c.finished_index_lookups += 1);
+    bump_work_count(|c| c.finished_index.lookups += 1);
+}
+
+pub(crate) fn record_finished_index_entry_examined() {
+    bump_work_count(|c| c.finished_index.entries_examined += 1);
 }
 
 pub(crate) fn record_live_run_visited() {
@@ -156,11 +169,21 @@ impl DriverFinishedIndex {
 
     /// Cumulative worker-seconds on `(-inf, t]`.
     fn prefix_sum(&self, t: i64) -> u128 {
-        let pos = self.times.partition_point(|&et| et <= t);
-        if pos == 0 {
+        let mut lo = 0;
+        let mut hi = self.times.len();
+        while lo < hi {
+            record_finished_index_entry_examined();
+            let mid = lo + (hi - lo) / 2;
+            if self.times[mid] <= t {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
             return 0;
         }
-        let i = pos - 1;
+        let i = lo - 1;
         let dt = (t as i128 - self.times[i] as i128) as u128;
         self.cumulative[i].saturating_add(dt.saturating_mul(u128::from(self.active[i])))
     }

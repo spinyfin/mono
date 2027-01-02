@@ -23,26 +23,40 @@ mod opt_only {
 
     #[test]
     fn realistic_30_day_history_meets_20ms_budgets() {
+        let test_start = Instant::now();
         let now = 1_767_139_200; // 2025-12-31T00:00:00Z
         // 30 days of 15-minute quota samples across all 8 drivers (~23k entries, ~46k windows)
         // and 30,000 finished runs + 16 live runs, with realistic weekly and 5-hour reset cycles.
+        let t = Instant::now();
         let inputs = realistic_inputs(now, 30_000, 30, 900);
+        let fixture_generation_ms = t.elapsed().as_secs_f64() * 1_000.0;
         eprintln!(
             "bench inputs: {} quota_samples, {} finished runs, {} live runs",
             inputs.quota_samples.len(),
             inputs.finished.len(),
             inputs.live.len(),
         );
+        eprintln!("timing: fixture_generation={fixture_generation_ms:.1} ms");
 
+        let t = Instant::now();
         let db = WorkDb::open_in_memory().unwrap();
+        let db_open_ms = t.elapsed().as_secs_f64() * 1_000.0;
+        let t = Instant::now();
         populate_db(&db, &inputs);
+        let populate_db_ms = t.elapsed().as_secs_f64() * 1_000.0;
+        let t = Instant::now();
         let snapshot = boss_engine_router_fleet::load_fleet_snapshot(&db, now).unwrap();
+        let load_fleet_snapshot_ms = t.elapsed().as_secs_f64() * 1_000.0;
         let valid_burn_intervals = snapshot
             .burn_intervals
             .iter()
             .filter(|i| !i.crossed_reset && !i.crossed_billing_period && i.end_used_bps >= i.start_used_bps)
             .count();
         let total_burn_intervals = snapshot.burn_intervals.len();
+        eprintln!(
+            "timing: db_open={db_open_ms:.1} ms populate_db={populate_db_ms:.1} ms \
+             load_fleet_snapshot={load_fleet_snapshot_ms:.1} ms"
+        );
         eprintln!("burn intervals: {valid_burn_intervals} valid / {total_burn_intervals} total");
         assert!(
             valid_burn_intervals > 1_000,
@@ -88,12 +102,17 @@ mod opt_only {
         let cold_route_ms = t_cold_route.elapsed().as_secs_f64() * 1_000.0;
         let cold_total_ms = cold_load_ms + cold_prepare_ms + cold_route_ms;
         let cold_compute_ms = cold_prepare_ms + cold_route_ms;
+        let t_cold_clone = Instant::now();
         let mut cold_excluding = cold_inputs.clone();
         cold_excluding.live.retain(|row| row.execution_id != req.execution_id);
+        let cold_clone_ms = t_cold_clone.elapsed().as_secs_f64() * 1_000.0;
+        let t_cold_direct = Instant::now();
         let cold_direct_route = router.route(&cold_excluding, &req, now).unwrap();
+        let cold_direct_ms = t_cold_direct.elapsed().as_secs_f64() * 1_000.0;
         eprintln!(
             "indexed single route(): {single_ms:.2} ms | prepare_fleet(): {prepare_ms:.2} ms | avg prepared.route() ({iterations} calls): {avg_decision_ms:.2} ms"
         );
+        eprintln!("cold comparison: clone={cold_clone_ms:.2} ms direct route={cold_direct_ms:.2} ms");
         eprintln!(
             "cold DB decision: load={cold_load_ms:.2} ms + prepare={cold_prepare_ms:.2} ms + route={cold_route_ms:.2} ms = total {cold_total_ms:.2} ms (compute={cold_compute_ms:.2} ms; loaded {} quota_samples, {} finished runs, {} live runs)",
             cold_inputs.quota_samples.len(),
@@ -141,5 +160,17 @@ mod opt_only {
             avg_retry_ms < 20.0,
             "unchanged claim/refresh/release took {avg_retry_ms:.2} ms per retry, exceeding 20 ms signature budget"
         );
+
+        let t_teardown = Instant::now();
+        drop(db);
+        drop(snapshot);
+        drop(inputs);
+        drop(prepared);
+        drop(cold_prepared);
+        drop(cold_excluding);
+        let teardown_ms = t_teardown.elapsed().as_secs_f64() * 1_000.0;
+        let total_ms = test_start.elapsed().as_secs_f64() * 1_000.0;
+        let setup_ms = fixture_generation_ms + db_open_ms + populate_db_ms + load_fleet_snapshot_ms;
+        eprintln!("timing: setup_total={setup_ms:.1} ms teardown={teardown_ms:.1} ms total={total_ms:.1} ms");
     }
 }

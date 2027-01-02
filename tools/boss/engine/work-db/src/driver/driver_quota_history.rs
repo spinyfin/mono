@@ -153,6 +153,7 @@ pub(crate) fn load_quota_samples(
         stmt.query_map(params![since_epoch_s, until_epoch_s], map_sample_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    crate::history_load_counts::record_quota_samples_read(rows.len());
     if rows.is_empty() {
         return Ok(rows);
     }
