@@ -173,6 +173,24 @@ private struct RemovableEditor: View {
     }
 }
 
+private struct RemovableLeadingEditor: View {
+    @ObservedObject var model: RemovableEditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if model.showsEditor {
+                TextEditor(text: .constant("draft text"))
+                    .frame(height: 60)
+            }
+            TextField("Second", text: .constant("second"))
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+}
+
+@MainActor
+private final class FrameSizedView: NSView {}
+
 private struct OldContents: DiffContentProvider {
     let old: Data
 
@@ -553,6 +571,76 @@ final class DiffInlineContentTests: XCTestCase {
         // Focus falls back to the window rather than jumping to a control
         // that did not have it before the update.
         XCTAssertFalse(view.window?.firstResponder is NSView)
+    }
+
+    func testContentUpdateLeavesTheFollowingControlUnfocusedWhenAFocusedControlIsRemoved() async throws {
+        let model = RemovableEditorModel()
+        let content = [DiffInlineContent(id: "editor", address: address(2)) {
+            RemovableLeadingEditor(model: model)
+        }]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("editor"))
+        let editor = try XCTUnwrap(findTextViews(host).first { $0.isEditable })
+        let field = try XCTUnwrap(findField(host))
+        XCTAssertTrue(view.window?.makeFirstResponder(editor) == true)
+
+        model.showsEditor = false
+        view.inlineContent = [DiffInlineContent(id: "editor", address: address(2)) {
+            RemovableLeadingEditor(model: model)
+        }]
+        try await settle(view)
+        pump()
+
+        XCTAssertTrue(findTextViews(host).isEmpty)
+        XCTAssertFalse(view.window?.firstResponder === field)
+        XCTAssertFalse(view.window?.firstResponder === field.currentEditor())
+        XCTAssertFalse(view.window?.firstResponder is NSView)
+    }
+
+    func testIntrinsicAppKitContentShrinksBackAfterInvalidation() async throws {
+        let growing = IntrinsicGrowingView(height: 20)
+        let content = [DiffInlineContent(id: "grow", address: address(2), appKitView: growing)]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("grow"))
+        let row = try contentRow(view, "grow")
+        XCTAssertEqual(host.frame.height, 20)
+
+        growing.contentHeight = 55
+        growing.invalidateIntrinsicContentSize()
+        view.invalidateInlineContent("grow")
+        try await settle(view)
+        XCTAssertEqual(view.model?.height(of: row), 55)
+        XCTAssertEqual(host.frame.height, 55)
+        XCTAssertEqual(growing.frame.height, 55)
+
+        growing.contentHeight = 20
+        growing.invalidateIntrinsicContentSize()
+        view.invalidateInlineContent("grow")
+        try await settle(view)
+        XCTAssertEqual(view.model?.height(of: row), 20)
+        XCTAssertEqual(host.frame.height, 20)
+        XCTAssertEqual(growing.frame.height, 20)
+    }
+
+    func testFrameSizedAppKitContentFollowsHostFrameHeightUpAndDown() async throws {
+        let sized = FrameSizedView(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
+        let content = [DiffInlineContent(id: "frame", address: address(2), appKitView: sized)]
+        let view = try await makeView(document, content: content)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost("frame"))
+        let row = try contentRow(view, "frame")
+        XCTAssertEqual(host.frame.height, 20)
+
+        sized.frame.size.height = 55
+        try await settle(view)
+        XCTAssertEqual(view.model?.height(of: row), 55)
+        XCTAssertEqual(host.frame.height, 55)
+        XCTAssertEqual(sized.frame.height, 55)
+
+        sized.frame.size.height = 20
+        try await settle(view)
+        XCTAssertEqual(view.model?.height(of: row), 20)
+        XCTAssertEqual(host.frame.height, 20)
+        XCTAssertEqual(sized.frame.height, 20)
     }
 
     func testDocumentNilHidesHostedContentAndRestoresItsMeasuredHeight() async throws {

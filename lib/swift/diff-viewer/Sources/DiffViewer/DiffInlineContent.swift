@@ -113,6 +113,8 @@ final class DiffInlineHostingView: NSHostingView<DiffInlineRoot> {
 private struct FocusSnapshot {
     let focusedView: NSView
     let controlIndex: Int?
+    let controlCount: Int
+    let controlClass: AnyClass?
     let prefersControlIndex: Bool
     let selectedRange: NSRange?
 }
@@ -328,20 +330,18 @@ package final class DiffInlineContentHostView: NSView {
             return height.isFinite ? height : 0
         }
         contentView.layoutSubtreeIfNeeded()
-        let fitting = contentView.fittingSize.height
         let intrinsic = contentView.intrinsicContentSize.height
-        let validFitting = fitting.isFinite && fitting > 0 ? fitting : 0
         let validIntrinsic = intrinsic.isFinite && intrinsic > 0 ? intrinsic : 0
         // A vertical constraint explicitly chooses the height, so a view that
         // is deliberately pinned below (or above) its intrinsic height keeps
-        // that size. Otherwise use the larger of the two: a wrapping view can
-        // have a stale frame-derived fitting height while its intrinsic height
-        // grows, and a constraint-driven container can be taller than its
-        // intrinsic size. Both have to be shown in full.
-        if hasConstraintDerivedHeight, validFitting > 0 { return validFitting }
-        if validFitting > 0 || validIntrinsic > 0 {
-            return max(validFitting, validIntrinsic)
+        // that size. `fittingSize` is only trustworthy when Auto Layout
+        // computes it; otherwise it is derived from the frame this viewer
+        // writes, which would make an earlier measurement sticky.
+        if hasConstraintDerivedHeight {
+            let fitting = contentView.fittingSize.height
+            if fitting.isFinite, fitting > 0 { return fitting }
         }
+        if validIntrinsic > 0 { return validIntrinsic }
         // No Auto Layout or intrinsic sizing: the view's own frame is the
         // size the host follows.
         return max(0, contentView.frame.height)
@@ -356,8 +356,12 @@ package final class DiffInlineContentHostView: NSView {
     private func focusableControls() -> [NSView] {
         var controls: [NSView] = []
         func visit(_ view: NSView) {
+            // A text field's field editor is an implementation detail of that
+            // field, not a separate control. Excluding it keeps the control
+            // list stable when focus is lost and the field editor is torn down.
+            let isFieldEditor = (view as? NSTextView)?.delegate is NSTextField
             if view !== self, !view.isHiddenOrHasHiddenAncestor,
-               view.acceptsFirstResponder, view.canBecomeKeyView {
+               view.acceptsFirstResponder, view.canBecomeKeyView, !isFieldEditor {
                 controls.append(view)
             }
             for subview in view.subviews { visit(subview) }
@@ -391,6 +395,7 @@ package final class DiffInlineContentHostView: NSView {
         let range = (responder as? NSTextView)?.selectedRange
             ?? (control as? NSTextField)?.currentEditor()?.selectedRange
         return FocusSnapshot(focusedView: responder, controlIndex: index,
+                             controlCount: controls.count, controlClass: type(of: control),
                              prefersControlIndex: prefersControlIndex, selectedRange: range)
     }
 
@@ -410,7 +415,19 @@ package final class DiffInlineContentHostView: NSView {
                 return
             }
             let controls = self.focusableControls()
-            let indexed = snapshot.controlIndex.flatMap { controls.indices.contains($0) ? controls[$0] : nil }
+            // An index only identifies a replacement of the same control when
+            // the control set's shape at that position is unchanged. Otherwise
+            // the view now at that index is a neighbour or an unrelated control
+            // and must not receive the old control's focus or selection.
+            let indexed: NSView?
+            if let index = snapshot.controlIndex, controls.indices.contains(index),
+               controls.count == snapshot.controlCount,
+               let controlClass = snapshot.controlClass,
+               type(of: controls[index]) == controlClass {
+                indexed = controls[index]
+            } else {
+                indexed = nil
+            }
             let direct = snapshot.focusedView
             let directIsAvailable = direct.window === window
                 && (direct === self || direct.isDescendant(of: self))
