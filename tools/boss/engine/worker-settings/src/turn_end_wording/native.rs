@@ -51,7 +51,10 @@ pub(super) fn render(text: &str) -> String {
             LONG_COMMANDS_POINTER,
             "Follow the \"Long-running build and test commands\" section in the worker rules (no shell `timeout`; inspect only this invocation's logs).",
         ),
-        (QUEUE_MAIN_ADVANCES, "If main advances, rebase and push again."),
+        (
+            QUEUE_MAIN_ADVANCES,
+            "`main` advancing afterwards does not invalidate this, so do not rebase or start CI again because it moved. Rebase again only if GitHub reports a conflict: then push and follow CI again the same way.",
+        ),
         (CI_RECHECK, "and check CI again the same way."),
         (
             CHECKLEFT_PREAMBLE_CI,

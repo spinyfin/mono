@@ -925,6 +925,9 @@ pub(super) async fn submit_for_caller(
                 canonical_json,
                 &boss_github::gh_runner::CommandGhRunner,
                 &boss_engine_merge_poller::queue_ci_contract::ProviderFetcher,
+                server_state
+                    .feature_flags
+                    .is_enabled(&boss_work_db::flags::QUEUE_REPAIR_ACCEPTS_ADVANCED_MAIN),
             )
             .await
     } else {

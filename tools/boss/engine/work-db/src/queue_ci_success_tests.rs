@@ -3,13 +3,35 @@ use crate::{CiRemediationInsertInput, ProposalApplyFlags, SubmitWorkerProposalIn
 use boss_github::gh_runner::{GhResponse, GhRunnerError};
 use boss_protocol::{ProposalKind, ProposalState, QueueCiRun};
 use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+/// The `queue_repair_accepts_advanced_main` switch, on and off.
+const ADVANCED_MAIN_OK: bool = true;
+const CURRENT_MAIN_ONLY: bool = false;
+
+/// A full commit SHA, recognisable by its one repeated character.
+fn sha(digit: &str) -> String {
+    digit.repeat(40)
+}
+
+/// `commit` and its ancestors, nearest first.
+fn history<'a>(parents: &'a HashMap<String, String>, commit: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(commit), |child| parents.get(*child).map(String::as_str))
+}
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Github {
     main: String,
     head: String,
-    ancestry: &'static str,
+    /// Child commit to parent. `main` is d→a, the head `b` sits on `a`, and
+    /// the failed queue commit `c` sits on the queue base `d`.
+    parents: HashMap<String, String>,
+    /// `mergeable` on successive PR reads; the last one repeats.
+    mergeable: Mutex<VecDeque<Option<bool>>>,
+    /// Commit the failed queue build tested.
+    failed_build_commit: String,
     statuses: Vec<Value>,
     checks: Vec<Value>,
     unavailable: bool,
@@ -25,7 +47,11 @@ impl Default for Github {
         Self {
             main: "a".repeat(40),
             head: "b".repeat(40),
-            ancestry: "ahead",
+            parents: [("a", "d"), ("b", "a"), ("c", "d")]
+                .map(|(child, parent)| (sha(child), sha(parent)))
+                .into(),
+            mergeable: Mutex::new([Some(true)].into()),
+            failed_build_commit: "c".repeat(40),
             statuses: vec![json!({"context": "buildkite/mono/bazel-build-test", "state": "success",
                 "target_url": "https://buildkite.com/acme/mono/builds/2"})],
             checks: vec![],
@@ -56,6 +82,38 @@ impl QueueCiJobVerifier for Github {
         let step = self.step_lookup.clone().context("Buildkite unavailable")?;
         Ok(Some(step))
     }
+
+    async fn build_commit(&self, build_url: &str) -> Result<String> {
+        assert_eq!(build_url, "https://buildkite.com/acme/mono/builds/1");
+        Ok(self.failed_build_commit.clone())
+    }
+}
+
+impl Github {
+    /// `main` moved on by one commit after the head was built.
+    fn with_advanced_main() -> Self {
+        let mut github = Self::default();
+        github.parents.insert(sha("9"), sha("a"));
+        github.main = sha("9");
+        github
+    }
+
+    fn compare(&self, path: &str) -> Value {
+        let (base, head) = path
+            .split_once("/compare/")
+            .and_then(|(_, range)| range.split_once("..."))
+            .expect("compare path");
+        let head = head.split('?').next().unwrap();
+        let merge_base =
+            history(&self.parents, base).find(|commit| history(&self.parents, head).any(|other| other == *commit));
+        let status = match merge_base {
+            _ if base == head => "identical",
+            Some(found) if found == base => "ahead",
+            Some(found) if found == head => "behind",
+            _ => "diverged",
+        };
+        json!({"status": status, "merge_base_commit": {"sha": merge_base}})
+    }
 }
 
 #[async_trait::async_trait]
@@ -65,11 +123,16 @@ impl GhRunner for Github {
             return Err(GhRunnerError::transient("provider unavailable"));
         }
         let body = if path.contains("/pulls/") {
-            json!({"state":"open", "base":{"ref":"main"}, "head":{"sha":self.head}})
+            let mut mergeable = self.mergeable.lock().unwrap();
+            let next = match mergeable.len() {
+                1 => mergeable[0],
+                _ => mergeable.pop_front().unwrap(),
+            };
+            json!({"state":"open", "mergeable":next, "base":{"ref":"main"}, "head":{"sha":self.head}})
         } else if path.contains("/git/ref/") {
             json!({"object":{"sha":self.main}})
         } else if path.contains("/compare/") {
-            json!({"status":self.ancestry})
+            self.compare(path)
         } else if path.contains("/check-runs?") {
             json!({"check_runs": self.checks})
         } else {
@@ -196,7 +259,13 @@ async fn rebased_head_job_success_satisfies_sweep_contract_with_targeted_or_no_l
         }
         let json = serde_json::to_string(&payload).unwrap();
         let proof = db
-            .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
+            .prepare_queue_ci_success(
+                &execution,
+                &json,
+                &Github::default(),
+                &Github::default(),
+                ADVANCED_MAIN_OK,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -213,30 +282,39 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
     let (_dir, db) = crate::test_support::open_db();
     let (execution, revision, payload) = fixture(&db);
     let encoded = serde_json::to_string(&payload).unwrap();
-    for scenario in [
+    for (scenario, accept_advanced_main) in [
         "missing",
         "pending",
         "failure",
         "wrong-job",
         "wrong-org",
-        "old-main",
+        "rewritten-main",
         "old-head",
         "old-build",
         "diverged",
         "unavailable",
         "provider-job-failed",
         "skipped",
-    ] {
-        let mut github = Github::default();
+    ]
+    .into_iter()
+    .flat_map(|scenario| [(scenario, true), (scenario, false)])
+    {
+        let mut github = if accept_advanced_main {
+            Github::with_advanced_main()
+        } else {
+            Github::default()
+        };
         match scenario {
             "missing" => github.statuses.clear(),
             "pending" | "failure" => github.statuses[0]["state"] = scenario.into(),
             "wrong-job" => github.statuses[0]["context"] = "buildkite/mono/checks".into(),
             "wrong-org" => github.statuses[0]["target_url"] = "https://buildkite.com/other/mono/builds/2".into(),
-            "old-main" => github.main = "f".repeat(40),
+            "rewritten-main" => github.main = sha("f"),
             "old-build" => github.build_commit = "e".repeat(40),
             "old-head" => github.head = "f".repeat(40),
-            "diverged" => github.ancestry = "diverged",
+            "diverged" => {
+                github.parents.insert(sha("b"), sha("d"));
+            }
             "unavailable" => github.unavailable = true,
             "provider-job-failed" => github.job_passed = false,
             "skipped" => {
@@ -248,10 +326,10 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
             _ => unreachable!(),
         }
         assert!(
-            db.prepare_queue_ci_success(&execution, &encoded, &github, &github)
+            db.prepare_queue_ci_success(&execution, &encoded, &github, &github, accept_advanced_main)
                 .await
                 .is_err(),
-            "{scenario}"
+            "{scenario} accept_advanced_main={accept_advanced_main}"
         );
     }
     for key in ["first", "second", "third"] {
@@ -278,6 +356,7 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
             &serde_json::to_string(&payload).unwrap(),
             &Github::default(),
             &Github::default(),
+            ADVANCED_MAIN_OK,
         )
         .await
         .unwrap()
@@ -298,7 +377,13 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
     payload.queue_ci_evidence.as_mut().unwrap().runs[0].exit_code = 1;
     let json = serde_json::to_string(&payload).unwrap();
     let proof = db
-        .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
+        .prepare_queue_ci_success(
+            &execution,
+            &json,
+            &Github::default(),
+            &Github::default(),
+            ADVANCED_MAIN_OK,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -319,14 +404,14 @@ async fn check_runs_require_success_from_buildkite_and_every_captured_job() {
     let (execution, _, payload) = fixture(&db);
     let json = serde_json::to_string(&payload).unwrap();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
             .await
             .unwrap()
             .is_some()
     );
     github.checks[0]["app"]["slug"] = "another-app".into();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
             .await
             .is_err()
     );
@@ -371,7 +456,7 @@ async fn capture_without_job_key_resolves_identity_for_head_ci_proof() {
             ..Default::default()
         };
         let proof = db
-            .prepare_queue_ci_success(&execution, &json, &github, &github)
+            .prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
             .await
             .unwrap()
             .unwrap();
@@ -389,7 +474,10 @@ async fn capture_without_job_key_resolves_identity_for_head_ci_proof() {
         let (execution, _, payload) = fixture_with(&db, unkeyed(name));
         let json = serde_json::to_string(&payload).unwrap();
         let github = Github::default();
-        let error = match db.prepare_queue_ci_success(&execution, &json, &github, &github).await {
+        let error = match db
+            .prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
+            .await
+        {
             Err(error) => format!("{error:#}"),
             Ok(_) => panic!("{name} must not mint proof"),
         };
@@ -407,7 +495,7 @@ async fn failed_ci_probe_preserves_local_diagnostic_and_records_rejection() {
         ..Default::default()
     };
     let error = match db
-        .prepare_queue_ci_success(&execution, &encoded, &github, &github)
+        .prepare_queue_ci_success(&execution, &encoded, &github, &github, ADVANCED_MAIN_OK)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -460,7 +548,7 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     let mut pending = Github::default();
     pending.statuses[0]["state"] = "pending".into();
     let probe_err = match db
-        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending)
+        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending, ADVANCED_MAIN_OK)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -491,7 +579,13 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     );
 
     let proof = db
-        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default())
+        .prepare_queue_ci_success(
+            &execution,
+            &encoded,
+            &Github::default(),
+            &Github::default(),
+            ADVANCED_MAIN_OK,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -540,4 +634,121 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
         .list_worker_proposals_for_work_item(&revision, Some(ProposalKind::RunDone), None)
         .unwrap();
     assert_eq!(audit.len(), 2);
+}
+
+/// Run verification for the fixture with its head built on `main_sha`.
+async fn verify_head(github: &Github, accept_advanced_main: bool, main_sha: &str) -> Result<(), String> {
+    let (_dir, db) = crate::test_support::open_db();
+    let (execution, _, mut payload) = fixture(&db);
+    payload.queue_ci_evidence.as_mut().unwrap().main_sha = main_sha.to_owned();
+    let json = serde_json::to_string(&payload).unwrap();
+    match db
+        .prepare_queue_ci_success(&execution, &json, github, github, accept_advanced_main)
+        .await
+    {
+        Ok(proof) => {
+            assert!(proof.is_some(), "the local runs alone do not cover the sweep");
+            Ok(())
+        }
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+#[tokio::test]
+async fn passed_head_is_accepted_and_requeued_after_main_advances() {
+    let (_dir, db) = crate::test_support::open_db();
+    let (execution, revision, payload) = fixture(&db);
+    let pr_url = "https://github.com/acme/mono/pull/1";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = ?3 WHERE id = ?1",
+            [revision.as_str(), pr_url, &sha("e")],
+        )
+        .unwrap();
+    db.record_waiting_merge_intent(&revision, pr_url, &sha("e")).unwrap();
+    let json = serde_json::to_string(&payload).unwrap();
+    let github = Github::with_advanced_main();
+
+    let proof = db
+        .prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        submit(&db, &execution, &revision, &json, Some(&proof), "verified"),
+        ProposalState::Applied
+    );
+    assert!(db.has_verified_queue_delivery(&execution, &sha("b")).unwrap());
+    assert!(db.is_accepted_queue_repair_head(&revision, pr_url, &sha("b")).unwrap());
+
+    let error = verify_head(&github, CURRENT_MAIN_ONLY, &sha("a")).await.unwrap_err();
+    assert!(error.contains("not current origin/main"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_advanced_main_still_requires_a_mergeable_pr() {
+    let with_mergeable = |reads: &[Option<bool>]| Github {
+        mergeable: Mutex::new(reads.iter().copied().collect()),
+        ..Github::with_advanced_main()
+    };
+
+    for reads in [&[Some(false)][..], &[Some(true), Some(false)]] {
+        let error = verify_head(&with_mergeable(reads), ADVANCED_MAIN_OK, &sha("a"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("conflicting"), "{error}");
+    }
+    let error = verify_head(&with_mergeable(&[None]), ADVANCED_MAIN_OK, &sha("a"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("not finished computing"), "{error}");
+    verify_head(&with_mergeable(&[None, None, Some(true)]), ADVANCED_MAIN_OK, &sha("a"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_head_without_the_failed_builds_base_is_refused() {
+    // `main` is 7 → d → a, and the head was built on 7, before the queue base.
+    let mut github = Github::default();
+    github.parents.insert(sha("d"), sha("7"));
+    github.parents.insert(sha("b"), sha("7"));
+
+    let error = verify_head(&github, ADVANCED_MAIN_OK, &sha("7")).await.unwrap_err();
+    assert!(
+        error.contains("does not include the failed queue build's base"),
+        "{error}"
+    );
+    let error = verify_head(&github, ADVANCED_MAIN_OK, &sha("b")).await.unwrap_err();
+    assert!(error.contains("not a commit on origin/main"), "{error}");
+}
+
+/// A queue build stacked on an unlanded entry starts from a commit `main` never
+/// gets, and a Trunk eviction records no base at all. Both are resolved to the
+/// part of the build's history that is on `main`.
+#[tokio::test]
+async fn unlanded_or_unrecorded_queue_bases_resolve_to_main_history() {
+    for sql in [
+        "UPDATE ci_remediations SET queue_base_sha = ?1",
+        "UPDATE ci_remediations SET queue_base_sha = NULL, before_commit_sha = NULL WHERE ?1 IS NOT NULL",
+    ] {
+        let mut missing_base = Github::with_advanced_main();
+        missing_base.parents.insert(sha("d"), sha("7"));
+        missing_base.parents.insert(sha("b"), sha("7"));
+        for (github, main_sha, accepted) in [
+            (Github::with_advanced_main(), sha("a"), true),
+            (missing_base, sha("7"), false),
+        ] {
+            let (_dir, db) = crate::test_support::open_db();
+            let (execution, _, mut payload) = fixture(&db);
+            db.connect().unwrap().execute(sql, [sha("c")]).unwrap();
+            payload.queue_ci_evidence.as_mut().unwrap().main_sha = main_sha;
+            let json = serde_json::to_string(&payload).unwrap();
+            let result = db
+                .prepare_queue_ci_success(&execution, &json, &github, &github, ADVANCED_MAIN_OK)
+                .await;
+            assert_eq!(result.is_ok(), accepted, "{sql}");
+        }
+    }
 }

@@ -116,6 +116,10 @@ impl FreshnessPolicy for SixHours {
     fn max_base_age_secs(&self) -> i64 {
         6 * 3600
     }
+
+    fn keeps_accepted_repair_heads(&self) -> bool {
+        true
+    }
 }
 
 /// A clicked, waiting request whose old base has just been rebased from

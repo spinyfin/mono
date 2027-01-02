@@ -110,6 +110,11 @@ impl FreshnessPolicy for LivePolicy {
             .unwrap_or(DEFAULT_MAX_BASE_AGE_HOURS)
             * 3600
     }
+
+    fn keeps_accepted_repair_heads(&self) -> bool {
+        self.feature_flags
+            .is_enabled(&boss_work_db::flags::QUEUE_REPAIR_ACCEPTS_ADVANCED_MAIN)
+    }
 }
 
 pub(crate) struct EngineHost {

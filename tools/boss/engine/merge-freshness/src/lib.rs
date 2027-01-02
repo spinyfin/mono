@@ -92,6 +92,9 @@ pub trait QueueHost: Send + Sync {
 pub trait FreshnessPolicy: Send + Sync {
     fn enabled(&self) -> bool;
     fn max_base_age_secs(&self) -> i64;
+    /// Whether an accepted merge-queue repair is queued as it is, however old
+    /// its base.
+    fn keeps_accepted_repair_heads(&self) -> bool;
 }
 
 /// A head whose base is old enough to update.
@@ -256,10 +259,30 @@ impl FreshnessGate {
         if age.behind_by == 0 || age_secs <= self.policy.max_base_age_secs() {
             return None;
         }
+        if self.is_kept_repair_head(candidate, &head.head_sha) {
+            return None;
+        }
         self.host
             .is_queueable(candidate, &head)
             .await
             .then_some(StaleBase { head, age })
+    }
+
+    fn is_kept_repair_head(&self, candidate: &PendingMergeCheck, head_sha: &str) -> bool {
+        let (work_item_id, pr_url) = (candidate.work_item_id.as_str(), candidate.pr_url.as_str());
+        self.policy.keeps_accepted_repair_heads()
+            && self
+                .work_db
+                .is_accepted_queue_repair_head(work_item_id, pr_url, head_sha)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        work_item_id,
+                        pr_url,
+                        ?err,
+                        "merge freshness: could not read repair records"
+                    );
+                    false
+                })
     }
 
     async fn date_base(&self, pr_url: &str) -> Result<(PrHead, BaseAge)> {

@@ -49,6 +49,10 @@ impl boss_work_db::queue_ci_success::QueueCiJobVerifier for ProviderFetcher {
             .context("Buildkite step lookup timed out")??;
         Ok(keys.get(job_id).cloned())
     }
+
+    async fn build_commit(&self, build_url: &str) -> Result<String> {
+        Ok(boss_ci_log_reader::fetch_buildkite_build("bk", build_url).await?.commit)
+    }
 }
 
 fn verify_passed_step(

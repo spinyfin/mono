@@ -208,6 +208,18 @@ impl WorkDb {
         )
     }
 
+    /// Whether `head_sha` is a merge-queue repair the engine accepted and sent
+    /// back to the queue. Updating its base would cost the PR another CI round.
+    pub fn is_accepted_queue_repair_head(&self, work_item_id: &str, pr_url: &str, head_sha: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ci_remediations
+                  WHERE work_item_id = ?1 AND pr_url = ?2 AND head_sha_after = ?3
+                    AND failure_reason = 'verified_requeue')",
+            params![work_item_id, pr_url, head_sha],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Whether the active request on this PR was made by a person, not by an
     /// engine automation. `None` when there is no active request.
     pub fn active_merge_intent_is_requested_by_person(&self, work_item_id: &str, pr_url: &str) -> Result<Option<bool>> {
