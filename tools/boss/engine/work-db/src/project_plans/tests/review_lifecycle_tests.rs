@@ -2275,6 +2275,7 @@ fn approval_cards_and_merge_signoff_surface_human_steps() {
     let mut plan = large_plan_with_entries(1, 2, 0);
     plan.entries.push(ProjectPlanEntry {
         target_repo_remote_url: None,
+        id: None,
         handle: Some("testflight-setup".to_owned()),
         title: "Set up TestFlight".to_owned(),
         kind: TaskKind::ProjectTask,
@@ -2353,6 +2354,7 @@ fn human_only_small_plan_requires_merge_signoff_without_size_or_scope() {
     plan.notes = "One code task plus the required manual setup.".to_owned();
     plan.entries.push(ProjectPlanEntry {
         target_repo_remote_url: None,
+        id: None,
         handle: Some("apple-setup".to_owned()),
         title: "Create the App Store Connect app record".to_owned(),
         kind: TaskKind::ProjectTask,
@@ -2446,6 +2448,7 @@ fn plain_approve_is_refused_for_plan_with_in_scope_human_step() {
     let mut plan = large_plan_with_entries(1, 2, 0);
     plan.entries.push(ProjectPlanEntry {
         target_repo_remote_url: None,
+        id: None,
         handle: Some("apple-setup".to_owned()),
         title: "Create the App Store Connect app record".to_owned(),
         kind: TaskKind::ProjectTask,
@@ -2489,6 +2492,7 @@ fn human_steps_flag_off_refuses_new_plan_submissions() {
     let mut plan = large_plan_with_entries(1, 2, 0);
     plan.entries.push(ProjectPlanEntry {
         target_repo_remote_url: None,
+        id: None,
         handle: Some("apple-setup".to_owned()),
         title: "Create the App Store Connect app record".to_owned(),
         kind: TaskKind::ProjectTask,

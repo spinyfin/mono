@@ -26,6 +26,7 @@ fn entry(id: &str, title: &str) -> ProjectPlanEntry {
         description: format!("Implement {title}."),
         ordinal: None,
         deferred: false,
+        human_step: None,
     }
 }
 

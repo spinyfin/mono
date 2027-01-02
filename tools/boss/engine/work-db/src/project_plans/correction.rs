@@ -1434,6 +1434,7 @@ mod match_tests {
             description: format!("Implement {title}."),
             ordinal: None,
             deferred: false,
+            human_step: None,
         }
     }
 

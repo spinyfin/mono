@@ -869,6 +869,7 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
 
     let mut early_setup = ProjectPlanEntry {
         target_repo_remote_url: None,
+        id: None,
         handle: Some("apple-setup".to_owned()),
         title: "Create Apple app record and profile".to_owned(),
         kind: TaskKind::ProjectTask,

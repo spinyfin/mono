@@ -989,6 +989,7 @@ mod tests {
             entries: vec![
                 ProjectPlanEntry {
                     target_repo_remote_url: None,
+                    id: None,
                     handle: Some("setup".into()),
                     title: "Set up TestFlight app record".into(),
                     kind: TaskKind::ProjectTask,
@@ -1011,6 +1012,7 @@ mod tests {
                 },
                 ProjectPlanEntry {
                     target_repo_remote_url: None,
+                    id: None,
                     handle: Some("wire".into()),
                     title: "Wire release step".into(),
                     kind: TaskKind::ProjectTask,

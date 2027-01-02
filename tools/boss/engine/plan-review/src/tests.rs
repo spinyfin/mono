@@ -225,6 +225,7 @@ fn plan_size_excludes_human_steps_and_guidance_checks_both_mistakes() {
         entries: vec![
             boss_protocol::ProjectPlanEntry {
                 target_repo_remote_url: None,
+                id: None,
                 handle: None,
                 title: "Add pipeline config".into(),
                 kind: boss_protocol::TaskKind::ProjectTask,
@@ -242,6 +243,7 @@ fn plan_size_excludes_human_steps_and_guidance_checks_both_mistakes() {
             },
             boss_protocol::ProjectPlanEntry {
                 target_repo_remote_url: None,
+                id: None,
                 handle: None,
                 title: "Set up TestFlight".into(),
                 kind: boss_protocol::TaskKind::ProjectTask,

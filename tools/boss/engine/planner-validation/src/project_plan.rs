@@ -900,6 +900,7 @@ mod tests {
     fn human_entry(title: &str, step: boss_protocol::ProjectPlanHumanStep) -> ProjectPlanEntry {
         ProjectPlanEntry {
             target_repo_remote_url: None,
+            id: None,
             handle: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,
