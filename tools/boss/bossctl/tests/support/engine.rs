@@ -885,13 +885,15 @@ impl Engine {
         };
         let frontend_task = bind_fixture_frontend(
             &frontend,
-            db.clone(),
-            live_metrics.clone(),
-            legacy_transcripts.clone(),
-            legacy_inspection.clone(),
-            legacy_inspection_log.clone(),
-            legacy_operator.clone(),
-            operator.clone(),
+            FrontendFixture::builder()
+                .db(db.clone())
+                .live_metrics(live_metrics.clone())
+                .legacy_transcripts(legacy_transcripts.clone())
+                .legacy_inspection(legacy_inspection.clone())
+                .legacy_inspection_log(legacy_inspection_log.clone())
+                .legacy_operator(legacy_operator.clone())
+                .operator(operator.clone())
+                .build(),
         )
         .await;
         let reads = Arc::new(AtomicUsize::new(0));
@@ -988,8 +990,8 @@ impl Engine {
     }
 }
 
-async fn bind_fixture_frontend(
-    path: &Path,
+#[derive(Clone, bon::Builder)]
+struct FrontendFixture {
     db: WorkDb,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     legacy_transcripts: Arc<AtomicUsize>,
@@ -997,17 +999,21 @@ async fn bind_fixture_frontend(
     legacy_inspection_log: RequestLog,
     legacy_operator: Arc<AtomicUsize>,
     operator: OperatorFixture,
-) -> tokio::task::JoinHandle<()> {
+}
+
+async fn bind_fixture_frontend(path: &Path, fixture: FrontendFixture) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let db = db.clone();
-            let live_metrics = live_metrics.clone();
-            let legacy_transcripts = legacy_transcripts.clone();
-            let legacy_inspection = legacy_inspection.clone();
-            let legacy_inspection_log = legacy_inspection_log.clone();
-            let legacy_operator = legacy_operator.clone();
-            let operator = operator.clone();
+            let FrontendFixture {
+                db,
+                live_metrics,
+                legacy_transcripts,
+                legacy_inspection,
+                legacy_inspection_log,
+                legacy_operator,
+                operator,
+            } = fixture.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
