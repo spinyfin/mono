@@ -92,7 +92,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         SecondaryWindowConfiguration.apply(to: window)
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate(ignoringOtherApps: true)
+        if !BossEnginePaths.isIsolatedInstance && !BossEnginePaths.isRunningInTestContext {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         window.makeKeyAndOrderFront(sender)
     }
 

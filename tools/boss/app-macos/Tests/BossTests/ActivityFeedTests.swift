@@ -1655,6 +1655,8 @@ final class ActivityFeedTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
+        defer { WindowVisibility.resetTestOverrides() }
         defer { window.close() }
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
@@ -1691,6 +1693,8 @@ final class ActivityFeedTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
+        defer { WindowVisibility.resetTestOverrides() }
         defer { window.close() }
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))

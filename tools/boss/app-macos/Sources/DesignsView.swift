@@ -753,6 +753,8 @@ final class AsyncMarkdownViewerViewModel: ObservableObject {
 /// shows an error affordance when `.failed` — matching the browser-tab
 /// model of open-immediately, then fill.
 struct AsyncMarkdownViewerView: View {
+    var onDismiss: (() -> Void)?
+
     // Observe the viewer view-model *directly* rather than reaching it through
     // `chatModel`. The window previously declared only `@EnvironmentObject
     // chatModel` and read `chatModel.asyncMarkdownViewerVM.state`; because
@@ -770,7 +772,7 @@ struct AsyncMarkdownViewerView: View {
 
     var body: some View {
         WindowScopedContent(model: chatModel, extra: vm) {
-            AsyncMarkdownViewerScoped(vm: vm)
+            AsyncMarkdownViewerScoped(vm: vm, onDismiss: onDismiss)
         }
         .equatable()
     }
@@ -778,6 +780,7 @@ struct AsyncMarkdownViewerView: View {
 
 private struct AsyncMarkdownViewerScoped: View {
     let vm: AsyncMarkdownViewerViewModel
+    let onDismiss: (() -> Void)?
     @EnvironmentObject private var windowModel: WindowScopedModel
     private var chatModel: ChatViewModel { windowModel.model }
     @Environment(\.dismiss) private var dismiss
@@ -900,7 +903,9 @@ private struct AsyncMarkdownViewerScoped: View {
         .onChange(of: activeDescriptionConsumer) { _, target in
             syncDescriptionConsumer(target)
         }
-        .onChange(of: chatModel.reviewGuideViewerCloseRequest) { dismiss() }
+        .onReceive(chatModel.$reviewGuideViewerCloseRequest.dropFirst()) { _ in
+            if let onDismiss { onDismiss() } else { dismiss() }
+        }
         .mergeRevisionConfirmationAlert(model: chatModel, surface: .reviewGuideViewer)
     }
 

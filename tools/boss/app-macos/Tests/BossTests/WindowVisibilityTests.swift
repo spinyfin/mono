@@ -30,6 +30,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump()
         XCTAssertGreaterThan(HiddenWindowTimelineDiagnostics.windowScopedModelEvaluations, 0)
@@ -37,6 +38,7 @@ final class WindowVisibilityTests: XCTestCase {
         func assertDelivered(_ message: String) {
             WindowVisibility.resetTestOverrides()
             window.alphaValue = 0
+            WindowVisibility.testOcclusionVisible = true
             _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
             WindowVisibility.ping(window)
             pump()
@@ -97,6 +99,7 @@ final class WindowVisibilityTests: XCTestCase {
                        "a closed window must not re-evaluate scoped content")
         WindowVisibility.resetTestOverrides()
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         WindowVisibility.ping(window)
         pump()
@@ -125,6 +128,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump(0.2)
         XCTAssertTrue(vm.windowIsOpen)
@@ -179,6 +183,7 @@ final class WindowVisibilityTests: XCTestCase {
         let window = makeOffscreenWindow(hosting: host)
         defer { window.close() }
         window.alphaValue = 0
+        WindowVisibility.testOcclusionVisible = true
         _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
         pump(0.35)
 
@@ -202,6 +207,81 @@ final class WindowVisibilityTests: XCTestCase {
         let pillAfter = try XCTUnwrap(freshnessPill(in: host), "freshness pill must remain")
         XCTAssertEqual(AccessibilityTestHelpers.label(of: pillAfter), "stale",
                        "returning must render the pill from the receivedAt set while hidden")
+    }
+
+    func testHiddenMarkdownViewerConsumesCloseBeforeAnotherDocumentOpens() {
+        _ = NSApplication.shared
+        WindowVisibility.testOcclusionVisible = true
+        let model = ChatViewModel(socketPath: "/tmp/boss-hidden-markdown-\(UUID().uuidString).sock")
+        model.openLoadedMarkdown(title: "First", markdown: "First document")
+        var window: NSWindow!
+        var closes = 0
+        let host = NSHostingView(rootView: AsyncMarkdownViewerView(onDismiss: {
+            closes += 1
+            window.close()
+        }).environmentObject(model).environmentObject(model.asyncMarkdownViewerVM))
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+        window = makeOffscreenWindow(hosting: host)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        window.alphaValue = 0
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        pump()
+        XCTAssertEqual(closes, 0, "mounting must not replay the current close counter")
+        WindowVisibility.testOcclusionVisible = false
+        WindowVisibility.ping(window)
+        pump()
+
+        model.reviewGuideViewerCloseRequest += 1
+        pump()
+        XCTAssertEqual(closes, 1, "a covered viewer must consume a close request immediately")
+        XCTAssertFalse(window.isVisible)
+
+        model.openLoadedMarkdown(title: "Second", markdown: "Second document")
+        WindowVisibility.testOcclusionVisible = true
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        WindowVisibility.ping(window)
+        pump()
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(closes, 1, "reopening must not replay a consumed close request")
+    }
+
+    func testLiveTranscriptStopsPollingWhenCompletedWhileHidden() {
+        _ = NSApplication.shared
+        WindowVisibility.testOcclusionVisible = true
+        let model = ChatViewModel(socketPath: "/tmp/boss-hidden-transcript-\(UUID().uuidString).sock")
+        let executionID = "execution-hidden"
+        let runID = "run-hidden"
+        let key = ChatViewModel.transcriptCacheKey(executionId: executionID, runId: runID)
+        model.transcriptsByExecutionID[key] = .loaded(
+            TranscriptDoc(executionId: executionID, segments: [], isLive: true, complete: false))
+        var requests = 0
+        model.outboundRecorder = { payload in
+            if payload["type"] as? String == "execution_transcript" { requests += 1 }
+        }
+        let host = NSHostingView(rootView: TranscriptViewerView(ref: TranscriptViewerRef(
+            taskId: "task-hidden", preselectExecutionId: executionID, preselectRunId: runID))
+            .environmentObject(model))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 480)
+        let window = makeOffscreenWindow(hosting: host)
+        defer { window.close() }
+        window.alphaValue = 0
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        pump(0.2)
+        let initialRequests = requests
+        pump(5.3)
+        XCTAssertGreaterThan(requests, initialRequests, "the live transcript must poll before it completes")
+
+        window.orderOut(nil)
+        WindowVisibility.ping(window)
+        pump()
+        let requestsAtHide = requests
+        model.transcriptsByExecutionID[key] = .loaded(
+            TranscriptDoc(executionId: executionID, segments: [], isLive: false, complete: true))
+        pump(5.3)
+        XCTAssertEqual(requests, requestsAtHide, "completion while hidden must stop refresh requests")
     }
 
     private func freshnessPill(in host: NSView) -> NSObject? {

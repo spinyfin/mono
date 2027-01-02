@@ -313,7 +313,10 @@ private struct TranscriptViewerWindowContent: View {
                     guard doc.isLive else { return }
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(5))
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled,
+                              case .loaded(let current) = chatModel.transcriptState(
+                                executionId: execId, runId: selectedRunId),
+                              current.isLive else { return }
                         chatModel.refreshTranscript(executionId: execId, runId: selectedRunId)
                     }
                 }
