@@ -548,7 +548,7 @@ fn review_and_pr_dimensions_filter_group_and_serialize_run_provenance() {
 }
 
 #[test]
-fn harness_groups_slugs_that_share_a_cli_and_labels_them() {
+fn harness_groups_slugs_that_share_a_cli() {
     let runs = vec![
         with_driver(
             tokens(run("claude", "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
@@ -746,4 +746,30 @@ fn series_groups_by_harness_and_model_vendor_with_a_recording_boundary() {
         }
         assert!(report.coverage.dimension_from_epoch_s.is_some());
     }
+}
+
+#[test]
+fn model_vendor_distinguishes_mixed_and_synthetic_runs() {
+    let runs = [boss_protocol::MIXED_MODEL_SENTINEL, "<synthetic>"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, model)| {
+            with_model(
+                tokens(run(&format!("r{index}"), "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                model,
+            )
+        })
+        .collect();
+    let mut q = window();
+    q.group_by = vec![UsageDimension::ModelVendor];
+    let records = records(runs, vec![task("t1", "t1", 2)]);
+    let report = build_usage_rows_report(&q, &records, None);
+    let groups: std::collections::BTreeSet<&str> =
+        report.groups.iter().map(|group| group.key[0].value.as_str()).collect();
+    assert_eq!(groups, ["mixed", "(none)"].into());
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::ModelVendor,
+        values: vec!["mixed".into()],
+    }];
+    assert_eq!(build_usage_rows_report(&q, &records, None).overall.runs_total, 1);
 }

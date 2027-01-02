@@ -295,6 +295,7 @@ struct TokenUsageWindow: View {
     init(
         chatModel: ChatViewModel,
         captureScene: TokenUsageCaptureScene? = nil,
+        captureGroupBy: UsageDimension? = nil,
         comparisonMemo: ExperimentComparisonMemo = ExperimentComparisonMemo()
     ) {
         _store = StateObject(wrappedValue: TokenUsageWindowStore(model: chatModel))
@@ -390,6 +391,9 @@ struct TokenUsageWindow: View {
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
             _selectedComparisonTarget = State(initialValue: nil)
+        }
+        if let captureGroupBy {
+            _groupPrimary = State(initialValue: captureGroupBy)
         }
         _rollUpRevisions = State(initialValue: true)
         _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns || captureScene == .creditRow || captureScene?.isByStage == true || captureScene?.isWaste == true)

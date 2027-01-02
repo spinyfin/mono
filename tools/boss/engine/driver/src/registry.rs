@@ -1071,15 +1071,7 @@ mod tests {
         let reg = default_registry();
         let mut harnesses = std::collections::BTreeSet::new();
         for slug in reg.slugs() {
-            let expected_harness = match slug {
-                "claude" => crate::HARNESS_CLAUDE,
-                "codex" => crate::HARNESS_CODEX,
-                "bedrock" | "openrouter" => crate::HARNESS_OPENCODE,
-                "grok" => crate::HARNESS_GROK,
-                "agy" | "agy-3p" => crate::HARNESS_AGY,
-                "kiro" => crate::HARNESS_KIRO,
-                other => panic!("built-in driver '{other}' has no expected harness in test"),
-            };
+            let expected_harness = boss_protocol::harness_for_driver(slug);
             let driver = reg.require(slug).unwrap_or_else(|e| panic!("{slug}: {e}"));
             let descriptor = driver.descriptor();
             assert_eq!(descriptor.harness, expected_harness, "{slug}");

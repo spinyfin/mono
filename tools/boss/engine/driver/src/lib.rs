@@ -587,18 +587,7 @@ impl ModelMenu {
     }
 }
 
-/// Underlying CLI harness identifiers for [`DriverDescriptor::harness`].
-///
-/// A harness names the CLI binary, hook/transcript dialect, and isolated home
-/// layout. Multiple routable driver slugs may share one harness (for instance
-/// separate quota groups exposed by the same CLI), so harness-keyed behaviour
-/// keys on [`DriverDescriptor::harness`] rather than on [`DriverDescriptor::name`].
-pub const HARNESS_CLAUDE: &str = "claude";
-pub const HARNESS_CODEX: &str = "codex";
-pub const HARNESS_GROK: &str = "grok";
-pub const HARNESS_AGY: &str = "agy";
-pub const HARNESS_KIRO: &str = "kiro";
-pub const HARNESS_OPENCODE: &str = "opencode";
+pub use boss_protocol::{HARNESS_AGY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_GROK, HARNESS_KIRO, HARNESS_OPENCODE};
 
 /// Static data-half of a driver: binary, file layout, display labels, and model/effort menu.
 /// The behavioural half is the `AgentDriver` trait methods.

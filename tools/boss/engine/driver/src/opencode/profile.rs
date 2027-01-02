@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::{DriverDescriptor, HARNESS_OPENCODE, ModelMenu, ProviderLimitSignal, WorkerErrorClass};
+use crate::{DriverDescriptor, ModelMenu, ProviderLimitSignal, WorkerErrorClass};
 
 use super::config;
 
@@ -79,7 +79,7 @@ impl OpencodeProviderProfile {
 
 static BEDROCK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_BEDROCK,
-    harness: HARNESS_OPENCODE,
+    harness: boss_protocol::harness_for_driver("bedrock"),
     label: boss_protocol::DRIVER_LABEL_BEDROCK,
     binary: "opencode",
     config_dir: ".opencode",
@@ -147,7 +147,7 @@ pub static BEDROCK_PROFILE: OpencodeProviderProfile = OpencodeProviderProfile {
 
 static OPENROUTER_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_OPENROUTER,
-    harness: HARNESS_OPENCODE,
+    harness: boss_protocol::harness_for_driver("openrouter"),
     label: boss_protocol::DRIVER_LABEL_OPENROUTER,
     binary: "opencode",
     config_dir: ".opencode",

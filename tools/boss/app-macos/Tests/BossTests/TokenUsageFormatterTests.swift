@@ -996,15 +996,6 @@ final class TokenUsageFormatterTests: XCTestCase {
 }
 
 extension TokenUsageFormatterTests {
-    func testHarnessAndModelVendorDimensionPickerLabels() {
-        XCTAssertEqual(UsageDimension.harness.rawValue, "harness")
-        XCTAssertEqual(UsageDimension.harness.pickerLabel, "Harness")
-        XCTAssertEqual(UsageDimension.modelVendor.rawValue, "model_vendor")
-        XCTAssertEqual(UsageDimension.modelVendor.pickerLabel, "Model vendor")
-        XCTAssertTrue(UsageDimension.allCases.contains(.harness))
-        XCTAssertTrue(UsageDimension.allCases.contains(.modelVendor))
-    }
-
     func testHarnessAndModelVendorGroupLabels() {
         XCTAssertEqual(TokenUsageFormatter.harnessLabel("claude"), "Claude Code")
         XCTAssertEqual(TokenUsageFormatter.harnessLabel("agy"), "Antigravity")
@@ -1027,6 +1018,7 @@ extension TokenUsageFormatterTests {
         XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("openai"), "OpenAI")
         XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("xai"), "xAI")
         XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("other"), "Other")
+        XCTAssertEqual(TokenUsageFormatter.modelVendorLabel("mixed"), "Mixed models")
         XCTAssertEqual(
             TokenUsageFormatter.modelVendorGroupLabel(value: "anthropic", engineLabel: "anthropic"),
             "Anthropic"

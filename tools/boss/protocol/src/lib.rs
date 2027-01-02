@@ -7,6 +7,8 @@
 mod board_population;
 mod capture;
 mod dispatch_focus;
+mod driver_harness;
+pub use driver_harness::*;
 mod dispatch_halt;
 mod doing_section;
 mod done_history;

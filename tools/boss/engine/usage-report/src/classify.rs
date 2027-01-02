@@ -132,41 +132,7 @@ pub const NONE_VALUE: &str = "(none)";
 
 pub(crate) const SYNTHETIC_MODEL: &str = "<synthetic>";
 
-/// CLI harness identifiers, matching `DriverDescriptor::harness` in the
-/// driver registry. Multiple routable slugs can share one harness.
-pub const HARNESS_CLAUDE: &str = "claude";
-pub const HARNESS_CODEX: &str = "codex";
-pub const HARNESS_GROK: &str = "grok";
-pub const HARNESS_AGY: &str = "agy";
-pub const HARNESS_KIRO: &str = "kiro";
-pub const HARNESS_OPENCODE: &str = "opencode";
-
-/// The CLI harness a driver slug runs on. Unknown slugs are their own
-/// harness, which is the registry's default for a new driver.
-pub fn harness_for_driver(driver: &str) -> &str {
-    match driver {
-        DRIVER_SLUG_CLAUDE => HARNESS_CLAUDE,
-        DRIVER_SLUG_CODEX => HARNESS_CODEX,
-        DRIVER_SLUG_GROK => HARNESS_GROK,
-        DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P => HARNESS_AGY,
-        DRIVER_SLUG_KIRO => HARNESS_KIRO,
-        DRIVER_SLUG_BEDROCK | DRIVER_SLUG_OPENROUTER => HARNESS_OPENCODE,
-        other => other,
-    }
-}
-
-/// Human-readable label for a [`harness_for_driver`] value.
-pub fn harness_label(harness: &str) -> &str {
-    match harness {
-        HARNESS_CLAUDE => "Claude Code",
-        HARNESS_CODEX => "Codex",
-        HARNESS_GROK => "Grok",
-        HARNESS_AGY => "Antigravity",
-        HARNESS_KIRO => "Kiro",
-        HARNESS_OPENCODE => "OpenCode",
-        other => other,
-    }
-}
+pub use boss_protocol::harness_for_driver;
 
 /// Model-vendor identifiers for the `model_vendor` usage dimension.
 pub const MODEL_VENDOR_ANTHROPIC: &str = "anthropic";
@@ -180,6 +146,7 @@ pub const MODEL_VENDOR_ZHIPU: &str = "zhipu";
 pub const MODEL_VENDOR_ALIBABA: &str = "alibaba";
 pub const MODEL_VENDOR_META: &str = "meta";
 pub const MODEL_VENDOR_MISTRAL: &str = "mistral";
+pub const MODEL_VENDOR_MIXED: &str = "mixed";
 pub const MODEL_VENDOR_OTHER: &str = "other";
 
 fn has_family(lower: &str, family: &str) -> bool {
@@ -190,6 +157,11 @@ fn has_family(lower: &str, family: &str) -> bool {
 /// are classified too, because a launch record can carry the alias instead
 /// of a versioned id. Unknown models are `other`, never guessed.
 pub fn model_vendor(model: &str) -> &'static str {
+    match model {
+        MIXED_MODEL_SENTINEL => return MODEL_VENDOR_MIXED,
+        SYNTHETIC_MODEL => return NONE_VALUE,
+        _ => {}
+    }
     let lower = model.to_ascii_lowercase();
     let claude_alias = ["opus", "sonnet", "haiku", "fable"]
         .into_iter()
@@ -231,24 +203,6 @@ pub fn model_vendor(model: &str) -> &'static str {
         return MODEL_VENDOR_MISTRAL;
     }
     MODEL_VENDOR_OTHER
-}
-
-/// Human-readable label for a [`model_vendor`] value.
-pub fn model_vendor_label(vendor: &str) -> &'static str {
-    match vendor {
-        MODEL_VENDOR_ANTHROPIC => "Anthropic",
-        MODEL_VENDOR_OPENAI => "OpenAI",
-        MODEL_VENDOR_GOOGLE => "Google",
-        MODEL_VENDOR_XAI => "xAI",
-        MODEL_VENDOR_DEEPSEEK => "DeepSeek",
-        MODEL_VENDOR_AMAZON => "Amazon",
-        MODEL_VENDOR_MOONSHOT => "Moonshot AI",
-        MODEL_VENDOR_ZHIPU => "Zhipu AI",
-        MODEL_VENDOR_ALIBABA => "Alibaba",
-        MODEL_VENDOR_META => "Meta",
-        MODEL_VENDOR_MISTRAL => "Mistral AI",
-        _ => "Other",
-    }
 }
 
 /// The token classes a USD estimate is made from.

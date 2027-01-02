@@ -763,6 +763,7 @@ enum TokenUsageFormatter {
         case "alibaba": return "Alibaba"
         case "meta": return "Meta"
         case "mistral": return "Mistral AI"
+        case "mixed": return "Mixed models"
         case "other": return "Other"
         case "(none)": return "no model recorded"
         case let value?: return value.isEmpty ? "not recorded" : value

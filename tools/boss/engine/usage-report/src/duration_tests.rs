@@ -563,6 +563,22 @@ fn model_and_coverage_filters_make_duration_unavailable() {
         .contains("coverage filter")
     );
 
+    assert!(
+        duration_unavailable_reason(&[UsageFilter {
+            dimension: UsageDimension::ModelVendor,
+            values: vec!["anthropic".into()],
+        }])
+        .unwrap()
+        .contains("model-vendor filter")
+    );
+    assert!(
+        duration_unavailable_reason(&[UsageFilter {
+            dimension: UsageDimension::ModelVendor,
+            values: vec![],
+        }])
+        .is_none()
+    );
+
     let mut q = query();
     q.filters = vec![UsageFilter {
         dimension: UsageDimension::Model,
@@ -627,6 +643,52 @@ fn driver_filter_uses_the_launch_tuple_not_resolved_routing() {
             .notes
             .iter()
             .any(|n| n.code == note::DRIVER_FILTER_EXCLUDED_INFERRED && n.detail.contains("1 execution(s)"))
+    );
+}
+
+#[test]
+fn harness_filter_uses_the_launch_tuple_not_resolved_routing() {
+    let mut q = query();
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::Harness,
+        values: vec!["agy".into()],
+    }];
+    let report = build_execution_duration_report(
+        &q,
+        &records(
+            vec![
+                exec(
+                    "launch",
+                    "task_implementation",
+                    "completed",
+                    Some(1_100),
+                    Some(1_200),
+                    launch("agy-3p"),
+                ),
+                exec(
+                    "inferred",
+                    "task_implementation",
+                    "completed",
+                    Some(1_100),
+                    Some(1_200),
+                    RecordedDriver::Resolved("agy-3p".into()),
+                ),
+            ],
+            vec![run("launch", "r1", Some(1)), run("inferred", "r2", Some(1))],
+        ),
+    );
+    assert_eq!(report.wall.coverage.measured, 1);
+    assert_eq!(report.groups[0].driver, "agy-3p");
+    assert_eq!(report.caveats.len(), 1);
+    assert_eq!(report.caveats[0].code, CAVEAT_DRIVER_INFERRED_EXCLUDED);
+    assert_eq!(report.caveats[0].executions, 1);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.code == note::DRIVER_FILTER_EXCLUDED_INFERRED
+                && n.detail.contains("1 execution(s)")
+                && n.detail.contains("harness filter"))
     );
 }
 

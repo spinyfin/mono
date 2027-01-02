@@ -35,8 +35,8 @@ mod waste;
 
 pub use classify::{
     CaveatInput, PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator, cause, caveat, effective_run_model,
-    harness_for_driver, harness_label, input_convention, model_vendor, model_vendor_label, normalise_run_tokens,
-    price_run_tokens, priceable_run_model, run_caveats, run_coverage, spend_class,
+    harness_for_driver, input_convention, model_vendor, normalise_run_tokens, price_run_tokens, priceable_run_model,
+    run_caveats, run_coverage, spend_class,
 };
 pub use dimensions::{
     PIPELINE_STAGES, UTILITY_CALL_ID_PREFIX, UTILITY_CALL_KIND_PREFIX, is_utility_call_kind, pipeline_stage_of,

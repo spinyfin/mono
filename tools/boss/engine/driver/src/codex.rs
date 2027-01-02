@@ -350,7 +350,7 @@ pub const CODEX_TMUX_SESSION_CONFIG: &str = include_str!("codex-tmux.conf");
 
 static CODEX_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "codex",
-    harness: crate::HARNESS_CODEX,
+    harness: boss_protocol::harness_for_driver("codex"),
     label: "OpenAI Codex",
     binary: "codex",
     config_dir: ".codex",

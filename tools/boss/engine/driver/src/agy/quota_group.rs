@@ -24,6 +24,7 @@ impl AgyQuotaGroup {
 // Registered in `DriverRegistry::default` as the `agy-3p` traffic share.
 static AGY_3P_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_AGY_3P,
+    harness: boss_protocol::harness_for_driver(boss_protocol::DRIVER_SLUG_AGY_3P),
     label: boss_protocol::DRIVER_LABEL_AGY_3P,
     model_menu: ModelMenu {
         resolve_model_effort: Some(model_menu_3p::resolve_model_effort),
