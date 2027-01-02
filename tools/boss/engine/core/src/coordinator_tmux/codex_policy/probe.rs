@@ -307,9 +307,33 @@ pub fn adversarial_handoff(min_bytes: usize) -> String {
     body
 }
 
+/// Test-only override of a generated coordinator config: drop the permission
+/// profile's filesystem deny rules, keeping the profile. Codex enforces those
+/// rules with a nested Seatbelt sandbox, which cannot start under the macOS
+/// `bazel test` sandbox.
+pub fn without_filesystem_deny_rules(config: &str) -> String {
+    const HEADER: &str = "[permissions.boss-coordinator.filesystem]";
+    assert!(
+        config.lines().any(|line| line == HEADER),
+        "generated profile has filesystem deny rules"
+    );
+    let mut in_rules = false;
+    let mut kept = String::new();
+    for line in config.lines() {
+        in_rules = line == HEADER || (in_rules && !line.starts_with('['));
+        if !in_rules {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
 /// Execute `command_text` as the coordinator's first shell call under the real
 /// coordinator config, execpolicy, and fail-closed PreToolUse guard, with
-/// Codex's read-only sandbox and approval policy in force (no bypass flag).
+/// Codex's `boss-coordinator` permission profile (less its filesystem deny
+/// rules, see [`without_filesystem_deny_rules`]) and approval policy in force
+/// (no bypass flag).
 /// `codex exec` has no interactive approval responder, so commands run outside
 /// the sandbox only when matched by the execpolicy.
 ///
@@ -334,24 +358,24 @@ pub fn drive_coordinator_exec_command(
     let guard = materialize_fail_closed_guard(
         &home,
         SPAWN_AGENT_GUARD_NAME,
-        spawn_agent_guard_script(super::CodexLaunchPolicy::ReadOnly),
+        spawn_agent_guard_script(super::CodexLaunchPolicy::RoutineAccess),
         SPAWN_AGENT_GUARD_MATCHER,
         true,
     )
     .unwrap();
     fs::write(
         home.join("rules").join(EXECPOLICY_RULES_NAME),
-        render_coordinator_codex_execpolicy(super::CodexLaunchPolicy::ReadOnly),
+        render_coordinator_codex_execpolicy(super::CodexLaunchPolicy::RoutineAccess),
     )
     .unwrap();
     fs::write(
         home.join("config.toml"),
-        render_coordinator_codex_config(
+        without_filesystem_deny_rules(&render_coordinator_codex_config(
             &workspace,
             &home,
             &guard.command_path,
-            super::CodexLaunchPolicy::ReadOnly,
-        ),
+            super::CodexLaunchPolicy::RoutineAccess,
+        )),
     )
     .unwrap();
     setup_bin(&bin);

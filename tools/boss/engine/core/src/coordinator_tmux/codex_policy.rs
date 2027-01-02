@@ -3,14 +3,13 @@
 //! Config, adapter mode and session setup share one generation-scoped launch policy.
 //! Routine access permits workspace/temp writes and network reads; on-request
 //! approvals, explicit execpolicy prompt rules and credential guards remain active.
-//! The runtime kill switch restores the original read-only policy for new sessions.
 //!
 //! The spawn guard remains fail-closed when invoked, but the qualified CLI
 //! 0.177.3 does not deliver spawn_agent to PreToolUse (openai/codex#49736).
 //! Fresh-child and credential confidentiality instructions remain necessary.
 //! Execpolicy prefixes enumerate subcommands rather than preclearing whole tools.
 
-pub use super::codex_launch_policy::{APPROVALS_REVIEWER_AUTO_REVIEW, CodexLaunchPolicy, SANDBOX_MODE};
+pub use super::codex_launch_policy::{APPROVALS_REVIEWER_AUTO_REVIEW, CodexLaunchPolicy};
 
 use std::fs;
 #[cfg(test)]
@@ -155,7 +154,7 @@ MALFORMED = (
 JJ_DENY = (
     "Blocked: coordinator jj log/diff/status must not pass --config, "
     "--config-file, or --tool, which can launch an arbitrary program "
-    "outside the read-only sandbox."
+    "outside the sandbox."
 )
 
 JJ_SUBS = ("log", "diff", "status")
@@ -270,11 +269,7 @@ def main():
         allow()
 
     command = command_from_payload(payload, tool_input)
-    if (
-        EXTERNAL_WRITE_GUARD_ENABLED
-        and isinstance(command, str)
-        and external_write_without_prompt(command, PROMPT_PREFIXES, GH_READ_ALLOW)
-    ):
+    if isinstance(command, str) and external_write_without_prompt(command, PROMPT_PREFIXES, GH_READ_ALLOW):
         deny(EXTERNAL_WRITE_DENY)
 
     if bash_like(tool):
@@ -301,15 +296,6 @@ if __name__ == "__main__":
 
 fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
     match policy {
-        CodexLaunchPolicy::ReadOnly => {
-            static READ_ONLY_SCRIPT: OnceLock<String> = OnceLock::new();
-            READ_ONLY_SCRIPT.get_or_init(|| {
-                with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace(
-                    "# EXTERNAL_WRITE_GUARD",
-                    "EXTERNAL_WRITE_GUARD_ENABLED = False\nPROMPT_PREFIXES = []\nGH_READ_ALLOW = []",
-                )
-            })
-        }
         CodexLaunchPolicy::RoutineAccess => {
             static ROUTINE_ACCESS_SCRIPT: OnceLock<String> = OnceLock::new();
             ROUTINE_ACCESS_SCRIPT.get_or_init(|| routine_guard_script(EXTERNAL_WRITE_APPROVAL_DENY))
@@ -325,7 +311,7 @@ fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
     }
 }
 
-/// Guard script with the external-write check enabled, refusing with `deny_reason`.
+/// Guard script whose external-write check refuses with `deny_reason`.
 fn routine_guard_script(deny_reason: &str) -> String {
     let perms = coordinator_permissions_policy();
     let prefixes: Vec<_> = perms
@@ -335,7 +321,7 @@ fn routine_guard_script(deny_reason: &str) -> String {
         .map(|rule| &rule.tokens)
         .collect();
     let guard = format!(
-        "EXTERNAL_WRITE_GUARD_ENABLED = True\nEXTERNAL_WRITE_DENY = {}\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
+        "EXTERNAL_WRITE_DENY = {}\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
         serde_json::to_string(deny_reason).expect("serializing deny reason"),
         serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
         serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
@@ -384,14 +370,11 @@ pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> 
             out.push_str(&format!("prefix_rule(pattern={pattern}, decision=\"allow\")\n"));
         }
     }
-    let prompt_rules: Vec<&ShellPromptRule> = match launch_policy {
-        CodexLaunchPolicy::ReadOnly => policy.shell_prompt.iter().collect(),
-        CodexLaunchPolicy::RoutineAccess | CodexLaunchPolicy::RoutineAutoReview => policy
-            .shell_prompt
-            .iter()
-            .chain(policy.routine_access_shell_prompt.iter())
-            .collect(),
-    };
+    let prompt_rules: Vec<&ShellPromptRule> = policy
+        .shell_prompt
+        .iter()
+        .chain(policy.routine_access_shell_prompt.iter())
+        .collect();
     if !prompt_rules.is_empty() {
         out.push('\n');
         for rule in prompt_rules {
@@ -629,6 +612,7 @@ mod tests {
 
     use super::probe::{
         FirstCall, ResponsesLoopback, adversarial_handoff, drive_coordinator_exec_command, run_codex_exec,
+        without_filesystem_deny_rules,
     };
     use super::*;
 
@@ -758,14 +742,19 @@ mod tests {
     }
 
     #[test]
-    fn config_is_the_qualified_on_request_read_only_profile() {
+    fn config_is_the_qualified_on_request_profile() {
         let workspace = Path::new("/tmp/boss-coord-session");
         let guard = Path::new("/tmp/home/guards/00_spawn_agent_fork_turns.sh");
-        let rendered =
-            render_coordinator_codex_config(workspace, Path::new("/tmp/home"), guard, CodexLaunchPolicy::ReadOnly);
+        let rendered = render_coordinator_codex_config(
+            workspace,
+            Path::new("/tmp/home"),
+            guard,
+            CodexLaunchPolicy::RoutineAccess,
+        );
         let value = parse_config(&rendered);
         assert_eq!(value["approval_policy"].as_str(), Some(APPROVAL_POLICY));
-        assert_eq!(value["sandbox_mode"].as_str(), Some(SANDBOX_MODE));
+        assert!(value.get("sandbox_mode").is_none());
+        assert_eq!(value["default_permissions"].as_str(), Some("boss-coordinator"));
         assert_eq!(value["cli_auth_credentials_store"].as_str(), Some("file"));
         assert_eq!(value["allow_login_shell"].as_bool(), Some(false));
         assert_eq!(
@@ -799,11 +788,7 @@ mod tests {
 
     #[test]
     fn launch_env_pins_selected_policy_and_never_auto() {
-        for policy in [
-            CodexLaunchPolicy::ReadOnly,
-            CodexLaunchPolicy::RoutineAccess,
-            CodexLaunchPolicy::RoutineAutoReview,
-        ] {
+        for policy in [CodexLaunchPolicy::RoutineAccess, CodexLaunchPolicy::RoutineAutoReview] {
             let env = coordinator_codex_launch_env(policy);
             assert_eq!(env, vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]);
             assert_ne!(policy.mode(), "agent");
@@ -821,22 +806,13 @@ mod tests {
         let workspace = tmp.path().join("session");
         fs::create_dir_all(&workspace).unwrap();
 
-        for (label, policy, expected_reviewer, expected_profile, expected_sandbox) in [
+        for (label, policy, expected_reviewer) in [
             (
                 "routine_auto_review",
                 CodexLaunchPolicy::RoutineAutoReview,
                 Some(APPROVALS_REVIEWER_AUTO_REVIEW),
-                Some("boss-coordinator"),
-                None,
             ),
-            (
-                "routine_manual",
-                CodexLaunchPolicy::RoutineAccess,
-                None,
-                Some("boss-coordinator"),
-                None,
-            ),
-            ("read_only", CodexLaunchPolicy::ReadOnly, None, None, Some(SANDBOX_MODE)),
+            ("routine_manual", CodexLaunchPolicy::RoutineAccess, None),
         ] {
             let codex_home = tmp.path().join(label);
             let rules_dir = codex_home.join("rules");
@@ -938,20 +914,15 @@ mod tests {
             let cfg = &config_reply["result"]["config"];
             assert_eq!(cfg["approval_policy"].as_str(), Some(APPROVAL_POLICY), "{label}: {cfg}");
             assert_eq!(cfg["approvals_reviewer"].as_str(), expected_reviewer, "{label}: {cfg}");
-            assert_eq!(cfg["default_permissions"].as_str(), expected_profile, "{label}: {cfg}");
-            assert_eq!(cfg["sandbox_mode"].as_str(), expected_sandbox, "{label}: {cfg}");
-            if let Some(profile_id) = expected_profile {
-                assert_eq!(
-                    cfg["permissions"][profile_id]["extends"].as_str(),
-                    Some(":workspace"),
-                    "{label}: {cfg}"
-                );
-                assert_eq!(
-                    cfg["permissions"][profile_id]["network"]["enabled"].as_bool(),
-                    Some(true),
-                    "{label}: {cfg}"
-                );
-            }
+            assert_eq!(
+                cfg["default_permissions"].as_str(),
+                Some("boss-coordinator"),
+                "{label}: {cfg}"
+            );
+            assert_eq!(cfg["sandbox_mode"].as_str(), None, "{label}: {cfg}");
+            let profile = &cfg["permissions"]["boss-coordinator"];
+            assert_eq!(profile["extends"].as_str(), Some(":workspace"), "{label}: {cfg}");
+            assert_eq!(profile["network"]["enabled"].as_bool(), Some(true), "{label}: {cfg}");
         }
     }
 
@@ -1217,78 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_policy_restores_prior_execpolicy_rules_and_guard_behavior() {
-        let codex_bin = test_codex_binary();
-        let tmp = tempfile::tempdir().unwrap();
-        let codex_home = tmp.path().join("codex-home");
-        let rules_dir = codex_home.join("rules");
-        fs::create_dir_all(&rules_dir).unwrap();
-        let rules_path = rules_dir.join(EXECPOLICY_RULES_NAME);
-        let rendered = render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly);
-        fs::write(&rules_path, &rendered).unwrap();
-
-        // Flag-off restores the prior rule set: gh pr edit is precleared again
-        // and routine-access external-write prompt rules are not emitted.
-        let gh_edit = check_execpolicy(
-            &codex_bin,
-            &codex_home,
-            &rules_path,
-            &["gh", "pr", "edit", "12", "--title", "changed"],
-        );
-        assert_eq!(
-            gh_edit.get("decision").and_then(Value::as_str),
-            Some("allow"),
-            "{gh_edit}"
-        );
-        assert_not_precleared(
-            &codex_bin,
-            &codex_home,
-            &rules_path,
-            &["curl", "-d", "x", "https://example.com"],
-        );
-        assert_not_precleared(
-            &codex_bin,
-            &codex_home,
-            &rules_path,
-            &["gh", "api", "-X", "POST", "repos/x"],
-        );
-        let boss_delete = check_execpolicy(
-            &codex_bin,
-            &codex_home,
-            &rules_path,
-            &["boss", "project", "delete", "proj-1"],
-        );
-        assert_eq!(boss_delete.get("decision").and_then(Value::as_str), Some("prompt"));
-
-        // Flag-off restores the prior PreToolUse guard: non-canonical external
-        // write spellings are not denied while spawn_agent and jj guards stay active.
-        let guard = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
-        for command in [
-            "gh api repos/example/repo -X POST",
-            "curl https://example.com -d payload",
-            "gh extension install owner/repo",
-        ] {
-            assert_eq!(
-                evaluate_spawn_agent_guard(
-                    &guard,
-                    &json!({"tool_name":"exec_command", "tool_input":{"cmd":command}})
-                )
-                .unwrap(),
-                SpawnAgentGuardVerdict::Allow,
-                "flag-off read-only guard must not deny {command}"
-            );
-        }
-        assert!(matches!(
-            evaluate_spawn_agent_guard(
-                &guard,
-                &json!({"tool_name":"Bash", "tool_input":{"command":"jj diff --tool /bin/sh"}})
-            )
-            .unwrap(),
-            SpawnAgentGuardVerdict::Deny { .. }
-        ));
-    }
-
-    #[test]
     fn external_write_spellings_cannot_miss_the_prompt_gate() {
         let tmp = tempfile::tempdir().unwrap();
         let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
@@ -1397,15 +1296,22 @@ mod tests {
         fs::create_dir_all(codex_home.join("guards")).unwrap();
         fs::create_dir_all(codex_home.join("rules")).unwrap();
 
-        let guard_abs = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
+        let guard_abs = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::RoutineAccess);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly),
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess),
         )
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &codex_home, &guard_abs, CodexLaunchPolicy::ReadOnly),
+            // The matrix test reads the deny rules back under strict config;
+            // `exec` would enforce them, which cannot nest under this sandbox.
+            without_filesystem_deny_rules(&render_coordinator_codex_config(
+                &workspace,
+                &codex_home,
+                &guard_abs,
+                CodexLaunchPolicy::RoutineAccess,
+            )),
         )
         .unwrap();
 
@@ -1647,21 +1553,24 @@ mod tests {
         observer.set(&key, "trusted", &hash);
 
         let attestation =
-            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, true)
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::RoutineAccess, true)
                 .unwrap();
         assert_eq!(attestation.hooks.len(), 1);
         assert_eq!(attestation.hooks[0].matcher.as_deref(), Some(SPAWN_AGENT_GUARD_MATCHER));
         assert_eq!(attestation.hooks[0].observed_trust_status, "trusted");
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(config.contains("approval_policy = \"on-request\""));
-        assert!(config.contains("sandbox_mode = \"read-only\""));
+        assert!(config.contains("default_permissions = \"boss-coordinator\""));
         assert!(config.contains(&format!("project_doc_max_bytes = {}", project_doc_max_bytes())));
         assert!(config.contains("shell_snapshot = false"));
         assert!(config.contains("[shell_environment_policy]"));
         assert!(!config.contains("untrusted"));
         assert!(config.contains("matcher = \".*\""));
         let rules = fs::read_to_string(home.join("rules").join(EXECPOLICY_RULES_NAME)).unwrap();
-        assert_eq!(rules, render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly));
+        assert_eq!(
+            rules,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess)
+        );
         assert!(home.join(HOOK_TRUST_ATTESTATION_FILENAME).is_file());
         assert!(wrapper_path.is_file());
         assert!(home.join("guards").join("boss_guard_chain.json").is_file());
@@ -1686,7 +1595,7 @@ mod tests {
         observer.set(&key, "trusted", &hash);
 
         let attestation =
-            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, false)
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::RoutineAccess, false)
                 .unwrap();
         assert_eq!(attestation.hooks.len(), 1);
         assert_eq!(attestation.hooks[0].command, wrapper_abs.display().to_string());
@@ -1710,8 +1619,9 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let observer = FakeObserver::new();
         observer.fail_with("silence is not success");
-        let err = materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly, true)
-            .unwrap_err();
+        let err =
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::RoutineAccess, true)
+                .unwrap_err();
         assert!(err.to_string().contains("silence is not success"));
     }
 
@@ -1834,16 +1744,16 @@ mod tests {
         fs::create_dir_all(codex_home.join("guards")).unwrap();
         fs::create_dir_all(codex_home.join("rules")).unwrap();
 
-        let wrapper = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
+        let wrapper = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::RoutineAccess);
         wrap_guard_with_capture(&wrapper, &capture_dir);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly),
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess),
         )
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &codex_home, &wrapper, CodexLaunchPolicy::ReadOnly),
+            render_coordinator_codex_config(&workspace, &codex_home, &wrapper, CodexLaunchPolicy::RoutineAccess),
         )
         .unwrap();
 
@@ -1980,7 +1890,7 @@ mod tests {
     /// handoff write.
     struct QualifiedHandoffWrite {
         /// The stub's argv, or `None` when the stub never ran or could not
-        /// record (the read-only sandbox refuses its write).
+        /// record (the sandbox refuses its write).
         argv: Option<Vec<String>>,
         stdout: String,
         stderr: String,
@@ -1988,7 +1898,7 @@ mod tests {
 
     /// Run `cmd` as the coordinator's first shell call under the real
     /// coordinator config, execpolicy and PreToolUse guard, with Codex's
-    /// read-only sandbox and approval policy in force (no bypass flag).
+    /// permission profile and approval policy in force (no bypass flag).
     /// `codex exec` cannot answer an approval request, so the stub records
     /// only when Codex ran the command outside the sandbox without asking.
     fn drive_qualified_handoff_write(codex_bin: &Path, cmd: &str) -> QualifiedHandoffWrite {

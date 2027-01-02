@@ -828,7 +828,7 @@ async fn require_fresh_waits_for_handoff_turn_end_and_reports_turn_still_active_
 }
 
 /// A reset request names the write form for the live session's driver: the
-/// inline form for Codex unless its kill switch is off, stdin for Claude.
+/// inline form for Codex, stdin for Claude.
 #[tokio::test]
 async fn reset_request_names_the_write_form_for_the_session_driver() {
     use crate::coordinator_tmux::handoff_write_recipe::HandoffWriteForm;

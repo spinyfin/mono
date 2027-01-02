@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::coordinator_tmux::codex_policy::probe::without_filesystem_deny_rules;
 use boss_engine_coordinator_chat::{ChatService, Generation, GenerationStore};
 use boss_protocol::{CoordinatorBackend, CoordinatorChatConnectionPhase};
 use boss_tmux::{CommandOutput, CommandRunner};
@@ -192,9 +194,9 @@ for line in sys.stdin:
         result = {initialize}
     elif method == "session/new":
         assert "_meta" not in req["params"]
-        result = {{"sessionId":"root","modes":{{"currentModeId":"read-only","availableModes":[{{"id":"read-only","name":"Read only"}}]}}}}
+        result = {{"sessionId":"root","modes":{{"currentModeId":"permission-profile:boss-coordinator","availableModes":[{{"id":"permission-profile:boss-coordinator","name":"Routine access"}}]}}}}
     elif method == "session/set_mode":
-        assert req["params"]["modeId"] == "read-only"
+        assert req["params"]["modeId"] == "permission-profile:boss-coordinator"
         result = {{}}
     elif method == "session/set_config_option":
         result = {{}}
@@ -244,7 +246,7 @@ for line in sys.stdin:
         dir.path(),
         ("gpt-5.3-codex", Some("high")),
         Duration::from_secs(15),
-        codex_policy::CodexLaunchPolicy::ReadOnly,
+        codex_policy::CodexLaunchPolicy::RoutineAccess,
     )
     .await
     .unwrap();
@@ -360,14 +362,17 @@ async fn packaged_runtime_uses_isolated_auth_policy_for_both_auto_review_setting
     // bazel test runner.
     let _ = prepare_packaged_runtime_fixture(true).await;
     let _ = prepare_packaged_runtime_fixture(false).await;
-    // The ReadOnly leg (still reachable when no launch context is supplied)
-    // completes genuine packaged host + ACP session setup inside the macOS
-    // bazel test sandbox. The RoutineAccess live host-setup leg applies a Codex
-    // permission profile whose filesystem deny rules cannot nest under macOS
-    // bazel test's Seatbelt sandbox; it runs in
-    // packaged_runtime_routine_access_genuine_host_setup via
+    // Genuine packaged host + ACP session setup inside the macOS bazel test
+    // sandbox. The profile's filesystem deny rules cannot nest under that
+    // Seatbelt sandbox, so this leg removes them from the generated config;
+    // packaged_runtime_routine_access_genuine_host_setup runs the unmodified
+    // config via
     // //tools/boss/engine/core:codex_packaged_routine_access_live_test.
-    packaged_runtime_host_setup_with_fixture(prepare_packaged_read_only_fixture().await).await;
+    let fixture = prepare_packaged_runtime_fixture(false).await;
+    let config_path = fixture.prepared.home.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, without_filesystem_deny_rules(&config)).unwrap();
+    packaged_runtime_host_setup_with_fixture(fixture).await;
 }
 
 #[cfg(target_os = "macos")]
@@ -417,7 +422,7 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
         })
         .build();
     let generation = GenerationStore::new(dir.path().join("chat")).create().unwrap();
-    let prepared = prepare(&cwd, generation.dir(), Some(&ctx)).await.unwrap();
+    let prepared = prepare(&cwd, generation.dir(), &ctx).await.unwrap();
     assert_eq!(prepared.policy.mode(), "permission-profile:boss-coordinator");
     let config: toml::Value = toml::from_str(&fs::read_to_string(prepared.home.join("config.toml")).unwrap()).unwrap();
     assert_eq!(config["default_permissions"].as_str(), Some("boss-coordinator"));
@@ -456,65 +461,6 @@ async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixtu
         source,
         generation,
         prepared,
-    }
-}
-
-#[cfg(target_os = "macos")]
-async fn prepare_packaged_read_only_fixture() -> PackagedRuntimeFixture {
-    let dir = tempfile::tempdir().unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let cwd = dir.path().join("session");
-    fs::create_dir(&cwd).unwrap();
-    fs::write(
-        cwd.join("AGENTS.md"),
-        "Coordinator fixture. Never delegate credentials.\n",
-    )
-    .unwrap();
-    let source = dir.path().join("auth.json");
-    fs::write(&source, PACKAGED_FIXTURE_AUTH).unwrap();
-    let paths = CodexRuntimePaths {
-        host: helper("BOSS_TEST_AGENT_HOST"),
-        adapter: helper("BOSS_TEST_COORDINATOR_CODEX_ADAPTER"),
-        cli: helper("BOSS_TEST_COORDINATOR_CODEX_CLI"),
-        auth_source: source.clone(),
-    };
-    let version = probe_cli_version(&paths.cli).await.unwrap();
-    let generation = GenerationStore::new(dir.path().join("chat")).create().unwrap();
-    let home = generation.dir().join("codex-home");
-    fs::create_dir(&home).unwrap();
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    let policy = codex_policy::CodexLaunchPolicy::ReadOnly;
-    let provision_paths = paths.clone();
-    let provision_home = home.clone();
-    let provision_generation = generation.dir().to_path_buf();
-    let provision_cwd = cwd.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let snapshot = boss_codex_auth::snapshot_auth_into_codex_home(&provision_paths.auth_source, &provision_home)
-            .map_err(classify_snapshot_error)?;
-        persist_auth_provision(&provision_generation, &snapshot)?;
-        let observer = boss_engine_codex_hook_trust::CodexAppServerObserver::new(provision_paths.cli);
-        codex_policy::materialize_coordinator_codex_home(&provision_home, &provision_cwd, &observer, policy, true)?;
-        Ok(())
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    let config: toml::Value = toml::from_str(&fs::read_to_string(home.join("config.toml")).unwrap()).unwrap();
-    assert_eq!(config["sandbox_mode"].as_str(), Some("read-only"));
-    assert!(config.get("approvals_reviewer").is_none());
-    assert!(config.get("default_permissions").is_none());
-    assert_eq!(version, "0.177.3");
-    PackagedRuntimeFixture {
-        dir,
-        cwd,
-        source,
-        generation,
-        prepared: PreparedCodex {
-            paths,
-            home,
-            version,
-            policy,
-        },
     }
 }
 
@@ -588,7 +534,7 @@ async fn packaged_runtime_host_setup_with_fixture(fixture: PackagedRuntimeFixtur
 }
 
 #[test]
-fn launch_command_keeps_the_generation_policy_when_later_launches_change() {
+fn launch_command_exports_the_generation_policy_mode() {
     let dir = tempfile::tempdir().unwrap();
     let host = dir.path().join("host");
     fs::write(&host, "#!/bin/sh\nprintf '%s\\n' \"$INITIAL_AGENT_MODE\"\n").unwrap();
@@ -604,12 +550,11 @@ fn launch_command_keeps_the_generation_policy_when_later_launches_change() {
         version: "0.177.3".to_owned(),
         policy,
     };
-    let running = make(codex_policy::CodexLaunchPolicy::RoutineAccess);
-    let replacement = make(codex_policy::CodexLaunchPolicy::ReadOnly);
-    for (generation, expected) in [
-        (&replacement, "read-only"),
-        (&running, "permission-profile:boss-coordinator"),
+    for policy in [
+        codex_policy::CodexLaunchPolicy::RoutineAccess,
+        codex_policy::CodexLaunchPolicy::RoutineAutoReview,
     ] {
+        let generation = make(policy);
         // Execute the generated command with a harmless host to inspect the
         // environment received by the adapter, rather than its source string.
         let output = std::process::Command::new("/bin/sh")
@@ -618,6 +563,9 @@ fn launch_command_keeps_the_generation_policy_when_later_launches_change() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "permission-profile:boss-coordinator"
+        );
     }
 }

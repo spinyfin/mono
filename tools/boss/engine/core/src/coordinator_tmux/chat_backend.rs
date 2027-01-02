@@ -1666,12 +1666,14 @@ pub(super) async fn prepare_chat_launch(
     working_directory: &Path,
     chat_ctx: Option<&ChatLaunchContext>,
 ) -> Result<PreparedChatLaunch> {
-    let driver = chat_ctx.map(|ctx| ctx.driver).unwrap_or_default();
-    let claude_preflight = if driver == CoordinatorDriver::Claude {
-        reject_claude_temp_session_dir(working_directory)?;
-        Some(run_preflight(chat_ctx).await?)
-    } else {
-        None
+    // A launch without a context is a Claude launch, so only a context can
+    // select Codex. `Err` carries that context; `Ok` the Claude preflight.
+    let target = match chat_ctx.filter(|ctx| ctx.driver == CoordinatorDriver::Codex) {
+        Some(ctx) => Err(ctx),
+        None => {
+            reject_claude_temp_session_dir(working_directory)?;
+            Ok(run_preflight(chat_ctx).await?)
+        }
     };
     let host_socket = resolve_host_socket_path(tmux, chat_ctx)?;
     ensure_private_socket_dir(&host_socket)?;
@@ -1682,9 +1684,9 @@ pub(super) async fn prepare_chat_launch(
         chat_ctx.is_some_and(|ctx| ctx.launch_ahead_of_history_import),
     )
     .await?;
-    let runtime = match claude_preflight {
-        Some(preflight) => PreparedRuntime::Claude(preflight),
-        None => PreparedRuntime::Codex(codex_backend::prepare(working_directory, generation.dir(), chat_ctx).await?),
+    let runtime = match target {
+        Ok(preflight) => PreparedRuntime::Claude(preflight),
+        Err(ctx) => PreparedRuntime::Codex(codex_backend::prepare(working_directory, generation.dir(), ctx).await?),
     };
     Ok(PreparedChatLaunch {
         runtime,

@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Product-scoped Threads pane at the top of `CoordinatorChatPanel`.
 ///
-/// Collapses to nothing when the selected product has no threads (or the
-/// engine's `coordinator_threads` kill switch is off). Open threads list
+/// Collapses to nothing when the selected product has no threads. Open
+/// threads list
 /// those waiting for a chat reply first, then running threads, then finished
 /// threads with an unread result, newest-activity first within each group;
 /// the list shows at most three whole rows and scrolls to the rest.

@@ -107,12 +107,8 @@ pub(super) async fn preflight_target(cwd: &Path, ctx: Option<&chat::ChatLaunchCo
     Ok(())
 }
 
-pub(super) async fn prepare(
-    cwd: &Path,
-    generation: &Path,
-    ctx: Option<&chat::ChatLaunchContext>,
-) -> Result<PreparedCodex> {
-    let paths = resolve_runtime_paths(ctx)?;
+pub(super) async fn prepare(cwd: &Path, generation: &Path, ctx: &chat::ChatLaunchContext) -> Result<PreparedCodex> {
+    let paths = resolve_runtime_paths(Some(ctx))?;
     for (path, label) in [
         (&paths.host, "boss-agent-host"),
         (&paths.adapter, "codex-acp"),
@@ -128,10 +124,8 @@ pub(super) async fn prepare(
     let home = generation.join("codex-home");
     fs::create_dir(&home).context("creating isolated coordinator CODEX_HOME")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-    let policy = ctx.map_or(codex_policy::CodexLaunchPolicy::ReadOnly, |ctx| {
-        codex_policy::CodexLaunchPolicy::from_auto_review(ctx.codex_auto_review)
-    });
-    let use_chain = ctx.is_none_or(|ctx| ctx.codex_single_process_guard_chain);
+    let policy = codex_policy::CodexLaunchPolicy::from_auto_review(ctx.codex_auto_review);
+    let use_chain = ctx.codex_single_process_guard_chain;
     let provision_paths = paths.clone();
     let provision_home = home.clone();
     let provision_generation = generation.to_path_buf();

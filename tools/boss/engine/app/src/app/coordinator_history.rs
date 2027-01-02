@@ -954,8 +954,8 @@ fn capture_history_inventory(sources: &HistoryImportSources<'_>) -> HistoryInven
         sources.generation_store_root,
         sources.claude_dir,
         sources.codex_homes,
-        // Constant context preserves the fingerprints written while the
-        // coordinator threads kill switch was on.
+        // This context string is part of every persisted inventory
+        // fingerprint; changing it invalidates them and forces a re-import.
         "threads=true",
     )
 }
@@ -1443,7 +1443,7 @@ fn build_turn_inputs(
                 && let CoordinatorChatItemKind::Message(ref mut msg) = imported_item.item.kind
             {
                 for image in &mut msg.images {
-                    *images_pending |= !archive_image_to_durable_media_if(gen_dir, media_dir, image);
+                    *images_pending |= !archive_image_to_durable_media(gen_dir, media_dir, image);
                 }
             }
             let item_json = serde_json::to_string(&imported_item.item)
@@ -1507,7 +1507,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// path so images outlive `GenerationStore` pruning.
 ///
 /// `false` when the image could still be archived by trying again.
-fn archive_image_to_durable_media_if(
+fn archive_image_to_durable_media(
     generation_dir: &Path,
     media_root: &Path,
     image: &mut CoordinatorChatMessageImage,
