@@ -371,6 +371,96 @@ final class OffscreenTerminalReleaseTests: XCTestCase {
         XCTAssertEqual(recorder.dismantled, 1)
     }
 
+    func testReplacementHostIsCreatedWhenShownAgainBeforeLayout() async {
+        let session = makeSession(id: "run-same-turn-return")
+        let host = NSHostingView(rootView: hostedSlot(session: session, cellVisible: true))
+        host.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        host.layoutSubtreeIfNeeded()
+        let first = session.hostView
+        XCTAssertNotNil(first)
+        XCTAssertFalse(first!.isTornDown)
+
+        session.setSurfaceVisibilityState(isDrawn: false, releaseOffscreenEnabled: true)
+        XCTAssertTrue(session.releaseOffscreenSurface())
+        XCTAssertTrue(first!.isTornDown)
+        XCTAssertNil(session.hostView)
+
+        // Return before SwiftUI lays out the released state. Recreation must
+        // not depend on observing `surfaceRequested` go false then true.
+        session.setSurfaceVisibilityState(isDrawn: true, releaseOffscreenEnabled: true)
+        XCTAssertTrue(session.surfaceRequested)
+
+        await settleMainQueue()
+        let replacement = session.hostView
+        XCTAssertNotNil(replacement, "replacement host must be created without a layout pass")
+        XCTAssertFalse(replacement === first)
+        XCTAssertFalse(replacement!.isTornDown)
+        replacement?.tearDown()
+    }
+
+    func testReplacementSurfaceWaitsForPreviousTeardownToFinish() async {
+        let session = makeSession(id: "run-teardown-hold")
+        let hold = TeardownCompletionHold()
+        session.deliverSurfaceTeardownCompletion = { hold.park($0) }
+
+        let view = NSHostingView(rootView: hostedSlot(session: session, cellVisible: true))
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        view.layoutSubtreeIfNeeded()
+        let first = session.hostView
+        XCTAssertNotNil(first)
+
+        session.setSurfaceVisibilityState(isDrawn: false, releaseOffscreenEnabled: true)
+        XCTAssertTrue(session.releaseOffscreenSurface())
+        await settleMainQueue()
+        XCTAssertTrue(session.isSurfaceTeardownPending)
+        XCTAssertNotNil(hold.pending)
+
+        // Re-show, including the isDrawn branch that mounts content even
+        // when surfaceRequested is still catching up. Layout so SwiftUI
+        // would otherwise start a second surface immediately.
+        view.rootView = hostedSlot(session: session, cellVisible: true)
+        view.layoutSubtreeIfNeeded()
+        session.setSurfaceVisibilityState(isDrawn: true, releaseOffscreenEnabled: true)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(session.surfaceRequested)
+        XCTAssertTrue(session.isSurfaceDrawn)
+        XCTAssertTrue(session.isSurfaceTeardownPending)
+        XCTAssertNil(session.hostView, "replacement must not start while teardown is in flight")
+
+        hold.release()
+        XCTAssertFalse(session.isSurfaceTeardownPending)
+        let replacement = session.hostView
+        XCTAssertNotNil(replacement)
+        XCTAssertFalse(replacement === first)
+        XCTAssertFalse(replacement!.isTornDown)
+        replacement?.tearDown()
+    }
+
+    private func hostedSlot(session: TerminalPaneSession, cellVisible: Bool) -> some View {
+        WorkerSlotView(
+            runtime: GhosttyRuntime.shared,
+            snapshot: WorkerSlotSnapshot(
+                slotId: 1,
+                runId: session.id,
+                summary: nil,
+                taskTitle: nil,
+                session: session,
+                live: nil,
+                isPlaceholder: false,
+                cachedPersona: nil,
+                viewerAttachFailure: nil
+            ),
+            isCellVisible: cellVisible,
+            terminalContent: { runtime, session, _, surfaceVisible in
+                AnyView(HostedGhosttyTerminal(
+                    runtime: runtime,
+                    session: session,
+                    isSurfaceVisible: surfaceVisible
+                ))
+            }
+        )
+    }
+
     private func makeState(runId: String, slotId: Int) -> WorkerLiveState {
         WorkerLiveState(
             name: nil, slotId: slotId, runId: runId, model: "opus", shellPid: 1,
@@ -440,5 +530,37 @@ private struct CountingProbe: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) {}
     static func dismantleNSView(_ view: NSView, coordinator: ProbeRecorder) {
         coordinator.dismantled += 1
+    }
+}
+
+private struct HostedGhosttyTerminal: View {
+    let runtime: GhosttyRuntime
+    @ObservedObject var session: TerminalPaneSession
+    var isSurfaceVisible: Bool
+
+    var body: some View {
+        GhosttyTerminalView(
+            runtime: runtime,
+            session: session,
+            launchSpec: session.launchSpec,
+            paneMonitorEnabled: false,
+            isSurfaceVisible: isSurfaceVisible,
+            surfaceCreationEnabled: false
+        )
+    }
+}
+
+@MainActor
+private final class TeardownCompletionHold {
+    private(set) var pending: (@MainActor () -> Void)?
+
+    func park(_ completion: @escaping @MainActor () -> Void) {
+        pending = completion
+    }
+
+    func release() {
+        let completion = pending
+        pending = nil
+        completion?()
     }
 }

@@ -219,9 +219,20 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     var offscreenReleaseSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Whether this pane's cell is currently drawn on screen.
     private(set) var isSurfaceDrawn = false
+    /// True while an off-screen release has queued the previous surface's
+    /// teardown and that teardown has not yet completed on the main actor.
+    /// A replacement host must not start until this is false.
+    private(set) var isSurfaceTeardownPending = false
     /// Current value of `release_offscreen_terminal_surfaces` for this pane.
     private var offscreenReleaseEnabled = true
     private var offscreenReleaseTask: Task<Void, Never>?
+    /// Bound by `GhosttyTerminalView` so a released pane can recreate its
+    /// host without waiting for SwiftUI to observe `surfaceRequested` go
+    /// false and then true.
+    var installReplacementHost: (@MainActor () -> Void)?
+    /// Tests replace this to hold the main-actor completion of an off-screen
+    /// surface teardown. The default delivers the completion immediately.
+    var deliverSurfaceTeardownCompletion: (@MainActor @escaping () -> Void) -> Void = { $0() }
 
     weak var hostView: GhosttyTerminalHostView?
     /// Agents-owned container the host view returns to when Navigator
@@ -278,12 +289,15 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     }
 
     /// Ask for this pane's terminal surface to be created (or kept) and cancel
-    /// any pending off-screen release.
+    /// any pending off-screen release. Recreates a missing host even when
+    /// SwiftUI never observed `surfaceRequested` flip false then true.
     func requestSurface() {
         guard !isReleased else { return }
         cancelOffscreenRelease()
-        guard !surfaceRequested else { return }
-        surfaceRequested = true
+        if !surfaceRequested {
+            surfaceRequested = true
+        }
+        recreateHostIfNeeded()
     }
 
     /// Update whether this pane is currently drawn on screen and whether
@@ -330,8 +344,38 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
               !isSurfaceDrawn, surfaceRequested, !isSurfaceInUse else { return false }
         surfaceRequested = false
         terminalReady = false
-        hostView?.tearDown()
+        isSurfaceTeardownPending = true
+        if let host = hostView {
+            host.tearDown()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.deliverPendingSurfaceTeardownCompletion()
+            }
+        }
         return true
+    }
+
+    /// Recreate a replacement host when the previous surface is gone and
+    /// this pane still wants one. No-op while teardown is in flight.
+    func recreateHostIfNeeded() {
+        guard !isReleased, !isSurfaceTeardownPending else { return }
+        guard surfaceRequested || isSurfaceDrawn else { return }
+        guard hostView == nil || hostView?.isTornDown == true else { return }
+        installReplacementHost?()
+    }
+
+    /// Main-actor delivery of a queued off-screen teardown. Tests park this
+    /// through `deliverSurfaceTeardownCompletion`.
+    func deliverPendingSurfaceTeardownCompletion() {
+        deliverSurfaceTeardownCompletion { [weak self] in
+            self?.finishSurfaceTeardownIfPending()
+        }
+    }
+
+    func finishSurfaceTeardownIfPending() {
+        guard isSurfaceTeardownPending else { return }
+        isSurfaceTeardownPending = false
+        recreateHostIfNeeded()
     }
 
     private func cancelOffscreenRelease() {

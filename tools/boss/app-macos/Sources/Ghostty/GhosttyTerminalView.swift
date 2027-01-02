@@ -80,39 +80,109 @@ struct GhosttyTerminalView: NSViewRepresentable {
     /// host view combines it with the window and app state; a surface that
     /// cannot be seen stops drawing while its PTY keeps being read.
     var isSurfaceVisible: Bool = true
+    /// Tests disable libghostty surface creation while still exercising host
+    /// install, teardown, and replacement.
+    var surfaceCreationEnabled: Bool = true
 
     func makeNSView(context: Context) -> GhosttyTerminalAnchorView {
         let anchor = GhosttyTerminalAnchorView()
         session.homeAnchor = anchor
-        if !anchor.reuseHost(of: session) {
-            let host = GhosttyTerminalHostView(
-                runtime: runtime,
-                session: session,
-                launchSpec: launchSpec,
-                paneMonitorEnabled: paneMonitorEnabled,
-                isSurfaceVisible: isSurfaceVisible,
-                isHostedByRepresentable: true
-            )
-            host.isInsideViewUpdate = true
-            anchor.install(host)
-            host.isInsideViewUpdate = false
-        } else if let host = anchor.host ?? session.hostView {
-            host.isInsideViewUpdate = true
-            host.setSurfaceVisible(isSurfaceVisible)
-            host.isInsideViewUpdate = false
-        }
+        bindReplacementInstaller()
+        installHostIfAllowed(into: anchor)
         return anchor
     }
 
     func updateNSView(_ view: GhosttyTerminalAnchorView, context: Context) {
         session.homeAnchor = view
-        if let host = view.host ?? session.hostView {
+        bindReplacementInstaller()
+        if let host = liveHost(in: view) {
             host.isInsideViewUpdate = true
             defer { host.isInsideViewUpdate = false }
             host.setSurfaceVisible(isSurfaceVisible)
             host.syncGeometry()
             host.reconcilePaneMonitor(enabled: paneMonitorEnabled)
+        } else {
+            // Recreate even when SwiftUI never observed `surfaceRequested`
+            // go false (a same-turn return after off-screen release).
+            installHostIfAllowed(into: view)
         }
+    }
+
+    private func liveHost(in view: GhosttyTerminalAnchorView) -> GhosttyTerminalHostView? {
+        let host = view.host ?? session.hostView
+        guard let host, !host.isTornDown else { return nil }
+        return host
+    }
+
+    private func bindReplacementInstaller() {
+        let runtime = runtime
+        let launchSpec = launchSpec
+        let paneMonitorEnabled = paneMonitorEnabled
+        let isSurfaceVisible = isSurfaceVisible
+        let surfaceCreationEnabled = surfaceCreationEnabled
+        session.installReplacementHost = { [weak session] in
+            guard let session else { return }
+            guard let anchor = session.homeAnchor as? GhosttyTerminalAnchorView else { return }
+            GhosttyTerminalView.installHostIfAllowed(
+                session: session,
+                runtime: runtime,
+                launchSpec: launchSpec,
+                paneMonitorEnabled: paneMonitorEnabled,
+                isSurfaceVisible: session.isSurfaceDrawn || isSurfaceVisible,
+                surfaceCreationEnabled: surfaceCreationEnabled,
+                into: anchor
+            )
+        }
+    }
+
+    private func installHostIfAllowed(into anchor: GhosttyTerminalAnchorView) {
+        Self.installHostIfAllowed(
+            session: session,
+            runtime: runtime,
+            launchSpec: launchSpec,
+            paneMonitorEnabled: paneMonitorEnabled,
+            isSurfaceVisible: isSurfaceVisible,
+            surfaceCreationEnabled: surfaceCreationEnabled,
+            into: anchor
+        )
+    }
+
+    fileprivate static func installHostIfAllowed(
+        session: TerminalPaneSession,
+        runtime: GhosttyRuntime,
+        launchSpec: TerminalLaunchSpec,
+        paneMonitorEnabled: Bool,
+        isSurfaceVisible: Bool,
+        surfaceCreationEnabled: Bool,
+        into anchor: GhosttyTerminalAnchorView
+    ) {
+        guard !session.isReleased, !session.isSurfaceTeardownPending else { return }
+        if anchor.reuseHost(of: session) {
+            if let host = anchor.host ?? session.hostView {
+                host.isInsideViewUpdate = true
+                host.setSurfaceVisible(isSurfaceVisible)
+                host.isInsideViewUpdate = false
+            }
+            return
+        }
+        let host = GhosttyTerminalHostView(
+            runtime: runtime,
+            session: session,
+            launchSpec: launchSpec,
+            paneMonitorEnabled: paneMonitorEnabled,
+            isSurfaceVisible: isSurfaceVisible,
+            surfaceCreationEnabled: surfaceCreationEnabled,
+            isHostedByRepresentable: true
+        )
+        host.isInsideViewUpdate = true
+        anchor.install(host)
+        if !surfaceCreationEnabled {
+            // Production attach happens when the libghostty surface is
+            // created. Tests that skip creation still need the session to
+            // know its host so off-screen release can tear it down.
+            session.attach(hostView: host, deferPublish: true)
+        }
+        host.isInsideViewUpdate = false
     }
 
     /// SwiftUI removes the representable here — while it still holds a
@@ -352,7 +422,7 @@ final class GhosttyTerminalHostView: NSView {
         // display-change retry was still armed. Creating a surface now
         // would start a tmux client for a released viewer —
         // bail and drop the observer instead.
-        guard !session.isReleased else {
+        guard !session.isReleased, !session.isSurfaceTeardownPending else {
             removeScreenObserver()
             return
         }
@@ -710,7 +780,20 @@ final class GhosttyTerminalHostView: NSView {
         removeScreenObserver()
         removeAllVisibilityObservers()
         effectiveIsVisible = false
-        guard let surface else { return }
+
+        let shouldNotify = session.isSurfaceTeardownPending
+        guard let surface else {
+            // No libghostty surface (tests, or a failed create). Still hop to
+            // the main actor so a same-turn re-show cannot start a replacement
+            // before teardown completion is delivered.
+            if shouldNotify {
+                DispatchQueue.main.async { [self] in
+                    self.session.deliverPendingSurfaceTeardownCompletion()
+                    withExtendedLifetime(self) {}
+                }
+            }
+            return
+        }
         self.surface = nil
 
         // Record the teardown for the tab-switch relayout instrumentation
@@ -741,7 +824,14 @@ final class GhosttyTerminalHostView: NSView {
             ghostty_surface_free(box.surface)
             // Release the keep-alive reference on the main thread so this
             // NSView's deinit runs on the main thread, never on teardownQueue.
-            DispatchQueue.main.async { withExtendedLifetime(self) {} }
+            // Off-screen replacement waits for this hop so a re-shown pane
+            // cannot start a second tmux client while the free is in flight.
+            DispatchQueue.main.async { [self] in
+                if shouldNotify {
+                    self.session.deliverPendingSurfaceTeardownCompletion()
+                }
+                withExtendedLifetime(self) {}
+            }
         }
     }
 

@@ -23,6 +23,11 @@ async fn cli_coalesce_rejected_work_tree_refetch_switch_reaches_the_registered_a
     assert_cli_switch_reaches_app(boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG).await;
 }
 
+#[tokio::test]
+async fn cli_offscreen_terminal_release_switch_reaches_open_app_without_reconnect() {
+    assert_cli_switch_reaches_app(crate::flags::RELEASE_OFFSCREEN_TERMINAL_SURFACES.name).await;
+}
+
 async fn assert_cli_switch_reaches_app(name: &str) {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();
