@@ -278,6 +278,17 @@ final class NavigatorRowTests: XCTestCase {
         try capture(host, name: "navigator-row-icons-dark")
     }
 
+    func testQueueOnlyFailureDoesNotReadAsFailedPRChecks() {
+        var task = NavigatorTestFixture.task()
+        task.ciRequiredState = "fail"
+        task.ciRequiredDetail = #"[{"name":"merge-group","surface":"merge_queue","pr_head_ci_state":"success"}]"#
+        XCTAssertEqual(WorkCardStatus.prCiState(task), "success")
+        task.ciRequiredDetail = #"[{"name":"merge-group","surface":"merge_queue","pr_head_ci_state":"fail"}]"#
+        XCTAssertEqual(WorkCardStatus.prCiState(task), "fail")
+        task.ciRequiredDetail = nil
+        XCTAssertEqual(WorkCardStatus.prCiState(task), "fail")
+    }
+
     func testChoresAndTasksShareAKindSymbolAndRevisionsDoNotCollideWithConflicts() throws {
         XCTAssertEqual(try presentation(kind: "chore").symbol, "wrench.and.screwdriver")
         XCTAssertEqual(try presentation(kind: "task").symbol, "wrench.and.screwdriver")

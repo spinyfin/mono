@@ -2,6 +2,7 @@
 
 pub mod auth_interceptor;
 pub mod board_service;
+mod card_ci_status;
 mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod document;

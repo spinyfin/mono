@@ -316,10 +316,16 @@ struct WorkCardStatus: Equatable, Identifiable {
         return out
     }
 
+    /// CI state of the PR's own checks. A failed merge queue build forces
+    /// `ciRequiredState` to "fail"; the merge status reports that failure.
+    static func prCiState(_ task: WorkTask) -> String? {
+        parseCheckDetail(task.ciRequiredDetail).prHeadCiState ?? task.ciRequiredState
+    }
+
     private static func ci(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
         var result = Self(id: .ci, tone: .neutral, symbol: "checkmark.circle", summary: "CI: no run reported")
         let parsed = parseCheckDetail(task.ciRequiredDetail)
-        let effectiveState = parsed.prHeadCiState ?? task.ciRequiredState
+        let effectiveState = prCiState(task)
         if pr != nil {
             switch effectiveState {
             case "success":

@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use tonic::{Request, Response, Status};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass};
+use crate::card_ci_status::card_ci_status;
 use crate::coordinator_service::buffered_stream_with_shutdown;
 use crate::document::chunks_from_markdown;
 use crate::limits::ClientApiLimits;
@@ -1440,12 +1441,7 @@ pub fn navigator_card_from_task_with_facts(
                 .and_then(|secs| secs.checked_mul(1000)),
         })
         .collect();
-    let ci_status = task
-        .ci_state
-        .as_ref()
-        .map(|state| state.state.as_str().to_owned())
-        .or_else(|| task.ci_required_state.clone())
-        .unwrap_or_default();
+    let ci_status = card_ci_status(task);
     let merge_readiness = task
         .merge_popover_status
         .as_ref()
