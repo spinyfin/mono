@@ -1303,9 +1303,22 @@ fn gate_changed_breakdowns(
 }
 
 impl crate::WorkDb {
-    /// Mirror the `project_plan_correction` kill switch into metadata.
+    /// Mirror the `project_plan_correction` kill switch into metadata and
+    /// invalidate retained board projections in the same transaction when
+    /// the stored value changes.
     pub fn set_project_plan_correction(&self, enabled: bool) -> Result<()> {
-        self.set_metadata(PROJECT_PLAN_CORRECTION_METADATA_KEY, &enabled.to_string())
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(crate::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+            [PROJECT_PLAN_CORRECTION_METADATA_KEY, &enabled.to_string()],
+        )?;
+        if changed != 0 {
+            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Read the mirrored `project_plan_correction` kill switch (defaults to

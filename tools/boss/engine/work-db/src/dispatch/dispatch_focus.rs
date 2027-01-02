@@ -405,10 +405,24 @@ impl WorkDb {
             .unwrap_or(false))
     }
 
-    /// Persist the focus set. An inactive (empty) set is stored as such
-    /// rather than deleted, so a clear is a durable write like any other.
+    /// Persist the focus set and invalidate retained board projections in the
+    /// same transaction when the stored value changes. An inactive (empty) set
+    /// is stored as such rather than deleted, so a clear is a durable write
+    /// like any other.
     pub fn save_dispatch_focus(&self, focus: &DispatchFocus) -> Result<()> {
-        self.set_metadata(METADATA_KEY_DISPATCH_FOCUS, &serde_json::to_string(focus)?)
+        let value = serde_json::to_string(focus)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+            [METADATA_KEY_DISPATCH_FOCUS, &value],
+        )?;
+        if changed != 0 {
+            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Resolve one `bossctl dispatch focus` target: a project or product id,

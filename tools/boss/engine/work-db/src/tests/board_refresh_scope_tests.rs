@@ -583,3 +583,112 @@ fn queued_without_executions_tracks_interactive_cap_in_both_modes() {
         );
     }
 }
+
+#[test]
+fn plan_correction_and_focus_changes_refresh_wait_captions() {
+    use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_FOCUS_MODE;
+    use boss_protocol::DispatchFocus;
+
+    let (db, product) = board("scope-metadata-captions");
+    let alpha = project(&db, &product, "Alpha");
+    let beta = project(&db, &product, "Beta");
+
+    // A task held by a project plan correction row.
+    let held = project_task(&db, &product, &alpha, "held task");
+    let design = project_task(&db, &product, &alpha, "design task");
+    let correction = create_test_chore_manual(&db, &product, "correction").id;
+    let hold_reason = "plan correction hold reason";
+    write(
+        &db,
+        &format!(
+            "INSERT INTO project_plan_holds (task_id, design_task_id, correction_work_item_id, pr_url, reason)
+             VALUES ('{held}', '{design}', '{correction}', 'https://github.com/example/repo/pull/1', '{hold_reason}')"
+        ),
+    );
+
+    // An in-review item whose pending review is held by focus mode.
+    let review_root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/2");
+    run(&db, &review_root, ExecutionStatus::Completed);
+    let review_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&review_root)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    db.set_dispatch_wait_reason(&review_exec, DISPATCH_WAIT_REASON_FOCUS_MODE)
+        .unwrap();
+
+    let focus_on = |project_id: &str| DispatchFocus {
+        project_ids: [project_id.to_owned()].into_iter().collect(),
+        ..Default::default()
+    };
+    let runtime_caption = |model: &Option<CachedProjection>, id: &str| -> Option<String> {
+        model
+            .as_ref()
+            .unwrap()
+            .tree()
+            .task_runtimes
+            .iter()
+            .find(|r| r.work_item_id == id)
+            .and_then(|r| r.dispatch_wait_label.clone())
+    };
+
+    db.set_project_plan_correction(true).unwrap();
+    db.save_dispatch_focus(&focus_on(&alpha)).unwrap();
+
+    let (mut model, mut folded_model) = (None, None);
+    check(&db, &product, &mut model, NOW);
+    check_folded(&db, &product, &mut folded_model, "cold read");
+    assert_eq!(runtime_caption(&model, &held).as_deref(), Some(hold_reason));
+    assert!(
+        runtime_caption(&model, &review_root)
+            .as_deref()
+            .is_some_and(|caption| caption.contains("Alpha")),
+        "expected Alpha in focus caption: {:?}",
+        runtime_caption(&model, &review_root)
+    );
+
+    // Turning project_plan_correction off invalidates the board and drops the caption.
+    db.set_project_plan_correction(false).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Snapshot("broad_input"));
+    check_folded(&db, &product, &mut folded_model, "project_plan_correction=false");
+    assert_ne!(runtime_caption(&model, &held).as_deref(), Some(hold_reason));
+
+    // Rewriting the same value writes no journal row.
+    db.set_project_plan_correction(false).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Incremental(0));
+
+    // Turning project_plan_correction back on restores the caption.
+    db.set_project_plan_correction(true).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Snapshot("broad_input"));
+    check_folded(&db, &product, &mut folded_model, "project_plan_correction=true");
+    assert_eq!(runtime_caption(&model, &held).as_deref(), Some(hold_reason));
+
+    // Changing the focus target invalidates the board and updates the target name.
+    db.save_dispatch_focus(&focus_on(&beta)).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Snapshot("broad_input"));
+    check_folded(&db, &product, &mut folded_model, "focus=Beta");
+    let beta_caption = runtime_caption(&model, &review_root).unwrap_or_default();
+    assert!(
+        beta_caption.contains("Beta") && !beta_caption.contains("Alpha"),
+        "expected Beta and not Alpha in focus caption: {beta_caption}"
+    );
+
+    // Saving the unchanged focus writes no journal row.
+    db.save_dispatch_focus(&focus_on(&beta)).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Incremental(0));
+
+    // Clearing focus invalidates the board.
+    db.save_dispatch_focus(&DispatchFocus::default()).unwrap();
+    assert_eq!(check(&db, &product, &mut model, NOW), Refresh::Snapshot("broad_input"));
+    check_folded(&db, &product, &mut folded_model, "focus=cleared");
+    let cleared_caption = runtime_caption(&model, &review_root).unwrap_or_default();
+    assert!(
+        !cleared_caption.contains("Beta"),
+        "expected Beta to be cleared from focus caption: {cleared_caption}"
+    );
+}
