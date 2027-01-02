@@ -94,6 +94,10 @@ async fn repeated_stops_keep_one_or_two_chained_repairs_authorized_through_merge
         } else {
             RESOLVED
         };
+        assert!(
+            f.db.merge_bounce_has_automatic_chain(&f.standing().unwrap(), head)
+                .unwrap()
+        );
         f.probe(head, "success");
         settle(&f.db, &f.candidate, &f.github, &EquivalentReview).await.unwrap();
         assert_eq!(f.github.merges(), [head]);
@@ -111,6 +115,11 @@ async fn an_outside_push_during_repair_still_ends_the_request() {
     f.db.set_ci_remediation_revision_task_id(&ci, &revision.id).unwrap();
     repair_stops(&f, &revision, APPROVED, FIXED, Some(RESOLVED)).await;
     f.db.mark_ci_remediation_succeeded(&ci, Some(FIXED)).unwrap();
+    assert!(
+        !f.db
+            .merge_bounce_has_automatic_chain(&f.standing().unwrap(), RESOLVED)
+            .unwrap()
+    );
     f.probe(RESOLVED, "success");
     settle(&f.db, &f.candidate, &f.github, &EquivalentReview).await.unwrap();
     assert!(f.github.merges().is_empty());

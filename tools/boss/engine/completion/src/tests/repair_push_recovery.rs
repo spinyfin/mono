@@ -11,7 +11,7 @@ const OUTSIDE: &str = "cccccccccccccccccccccccccccccccccccccccc";
 async fn own_push_survives_repeated_stops_and_handler_restart() {
     for recovery_enabled in [true, false] {
         let workspace = tempdir().unwrap();
-        let (_dir, db, _, revision, run) = revision_fixture(workspace.path(), PR, START);
+        let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
         db.pin_execution_pr_head_before(&run).unwrap();
         db.set_execution_stop_seen(&run).unwrap();
         let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
@@ -30,7 +30,10 @@ async fn own_push_survives_repeated_stops_and_handler_restart() {
             .with_feature_flags(flags.clone());
         db.connect()
             .unwrap()
-            .execute("UPDATE tasks SET deleted_at = '1' WHERE id = ?1", [&revision])
+            .execute_batch(
+                "CREATE TRIGGER fail_repair_finalize BEFORE UPDATE OF status ON work_executions
+                WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'test finalization failure'); END;",
+            )
             .unwrap();
         assert_eq!(handler.on_stop(&run).await, StopOutcome::DbError);
         assert!(!pushes.take(&run), "the first stop consumed the event");
@@ -42,7 +45,7 @@ async fn own_push_survives_repeated_stops_and_handler_restart() {
 
         db.connect()
             .unwrap()
-            .execute("UPDATE tasks SET deleted_at = NULL WHERE id = ?1", [&revision])
+            .execute_batch("DROP TRIGGER fail_repair_finalize")
             .unwrap();
         let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
         let handler = harness

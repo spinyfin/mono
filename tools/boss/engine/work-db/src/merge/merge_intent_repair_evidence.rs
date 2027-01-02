@@ -68,7 +68,10 @@ impl WorkDb {
         head: &str,
     ) -> Result<Option<MergeIntentRepairEvidenceGap>> {
         let conn = self.connect()?;
-        if crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)? {
+        // Match automatic continuation: a receipt cannot conceal a run with
+        // a recorded but untrusted start. Only receipts without a run baseline
+        // retain the legacy accounting path.
+        if run_pushed_head(&conn, intent, head)? || legacy_receipt_without_run_baseline(&conn, intent, head)? {
             return Ok(None);
         }
         gap(&conn, intent, head)

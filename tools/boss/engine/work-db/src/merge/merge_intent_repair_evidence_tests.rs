@@ -426,6 +426,17 @@ fn a_run_whose_starting_commit_was_replaced_does_not_account_for_its_finish() {
     f.complete(&run, FIX_2);
 
     assert!(!f.accounts_for(FIX_2));
+    // The poller can also have written a receipt for this head. Automatic
+    // continuation still rejects the run's untrusted start, and diagnostics
+    // must name that run rather than hiding it behind the receipt.
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET head_sha_after = ?2 WHERE id = ?1",
+            [&fix.attempt, FIX_2],
+        )
+        .unwrap();
+    assert!(!f.db.merge_bounce_has_automatic_chain(&f.intent, FIX_2).unwrap());
     let log = crate::test_support::TraceLog::default();
     {
         let _capturing = log.install();

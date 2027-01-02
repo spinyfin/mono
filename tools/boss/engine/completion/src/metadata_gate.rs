@@ -625,7 +625,7 @@ impl WorkerCompletionHandler {
                 execution_id,
                 bound_pr_url = %bound_pr_url,
                 nudge_baseline = %nudge_baseline,
-                "sha-delta gate: bound PR head unchanged — worker did not contribute"
+                "sha-delta gate: bound PR head unchanged from nudge baseline"
             );
             ShaDeltaGateOutcome::NoContribution {
                 pr_url: bound_pr_url,
@@ -637,7 +637,7 @@ impl WorkerCompletionHandler {
                 bound_pr_url = %bound_pr_url,
                 nudge_baseline = %nudge_baseline,
                 head_now = %head_now,
-                "sha-delta gate: bound PR head moved — contribution verified"
+                "sha-delta gate: bound PR head moved — checking contribution evidence"
             );
             ShaDeltaGateOutcome::Contributed {
                 pr_url: bound_pr_url,
