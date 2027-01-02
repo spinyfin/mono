@@ -191,6 +191,7 @@ members = [
   "tools/boss/engine/work-navigator",
   "tools/boss/engine/write-batch",
   "tools/boss/engine/prose-vocabulary",
+  "tools/boss/engine/provider-stall",
   "tools/boss/engine/structured-call",
   "tools/boss/engine/structured-output",
   "tools/boss/engine/test-git",

@@ -732,6 +732,7 @@ impl WorkDb {
         let mut dispatch_not_before_epoch = dispatch_not_before_epoch;
         let mut source = "failure_backoff";
         let mut bedrock_retry_exhausted = false;
+        let mut moved = false;
         if let Some(provider) = provider.as_ref() {
             let driver = provider.driver;
             let signal = provider.signal;
@@ -748,7 +749,9 @@ impl WorkDb {
                 });
             }
             new_count = dead.transient_failure_count;
-            if crate::kiro_concurrency::signals_bedrock_concurrency_cap(driver, signal) {
+            // A move to another provider is never charged to the retry budget.
+            moved = crate::driver::provider_move::begin_move_in(&tx, &dead, driver, signal, now)?;
+            if !moved && crate::kiro_concurrency::signals_bedrock_concurrency_cap(driver, signal) {
                 bedrock_retry_exhausted = new_count >= provider_retry::MAX_BEDROCK_RETRIES;
                 new_count = new_count.saturating_add(1);
             }
@@ -924,6 +927,7 @@ impl WorkDb {
                             provider.driver,
                         )?;
                     }
+                    crate::driver::provider_move::carry_in(&tx, dead_execution_id, &id, moved)?;
                     let successor = query_execution(&tx, &id)?.context("resume successor disappeared")?;
                     tx.commit()?;
                     return Ok(ProviderLimitRequeue::Requeued(Box::new(successor)));
@@ -980,6 +984,7 @@ impl WorkDb {
             )?;
         }
 
+        crate::driver::provider_move::carry_in(&tx, dead_execution_id, &new_id, moved)?;
         let new_execution = query_execution(&tx, &new_id)?
             .with_context(|| format!("missing execution after resume insert: {new_id}"))?;
         tx.commit()?;

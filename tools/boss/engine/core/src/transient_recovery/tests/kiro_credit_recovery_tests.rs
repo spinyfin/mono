@@ -1,6 +1,9 @@
 use super::*;
 use crate::driver::kiro::credit_rate_limit::MESSAGE;
 
+#[path = "provider_stall_move_tests.rs"]
+mod provider_stall_move_tests;
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct KiroNudger {
@@ -54,6 +57,7 @@ struct Fixture {
     reaper: RecordingReaper,
     clock: i64,
     throttle: std::sync::Mutex<crate::transient_recovery::CreditRecoveryThrottle>,
+    cube: RecordingCube,
 }
 
 impl Fixture {
@@ -87,6 +91,7 @@ impl Fixture {
             reaper: RecordingReaper::new(),
             clock: now(),
             throttle: Default::default(),
+            cube: Default::default(),
         }
     }
 
@@ -100,7 +105,7 @@ impl Fixture {
             policy: &RecoveryPolicy::default(),
             nudger,
             reaper: &self.reaper,
-            cube_client: &RecordingCube::default(),
+            cube_client: &self.cube,
             host_adapters: &StubHosts(None),
             throttle: &self.throttle,
         };

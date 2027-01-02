@@ -1066,6 +1066,7 @@ dependencies = [
  "boss-keychain",
  "boss-log-files",
  "boss-protocol",
+ "boss-provider-stall",
  "boss-review-guide",
  "boss-tmux",
  "boss-trunk-auth",
@@ -1192,6 +1193,7 @@ dependencies = [
  "boss-prose-vocabulary",
  "boss-protocol",
  "boss-protocol-spoke",
+ "boss-provider-stall",
  "boss-review-guide",
  "boss-rpc-handler-context",
  "boss-rpc-read-admission",
@@ -2945,6 +2947,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-provider-stall"
+version = "0.1.0"
+dependencies = [
+ "boss-feature-flags",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "boss-review-fix-brief"
 version = "0.1.0"
 dependencies = [
@@ -3600,6 +3611,7 @@ dependencies = [
  "boss-prose-vocabulary",
  "boss-protocol",
  "boss-protocol-spoke",
+ "boss-provider-stall",
  "boss-review-guide",
  "boss-runbook-format",
  "boss-shell-quote",

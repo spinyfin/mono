@@ -1559,3 +1559,39 @@ fn each_bedrock_kill_switch_overrides_a_chosen_maximum() {
     db.set_bedrock_max_workers(3).unwrap();
     assert_eq!(setting().max_workers, 3);
 }
+
+#[test]
+fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_a_retry() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 99, 1);
+    let product = create_test_product(&db);
+    let first = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    let start = now();
+    let refuse = |execution: &str, at: i64| {
+        db.requeue_provider_limit(
+            execution,
+            DRIVER_SLUG_BEDROCK,
+            &bedrock_429_signal(at),
+            at,
+            "terminal 429",
+        )
+        .unwrap()
+        .successor()
+        .unwrap()
+    };
+
+    let second = refuse(&first, start);
+    let third = refuse(&second.id, start + 599);
+    assert_eq!(third.transient_failure_count, 2, "not yet due");
+    let moved = refuse(&third.id, start + 600);
+    assert_eq!(moved.transient_failure_count, 2, "a move is not a retry");
+
+    let routing = crate::driver_allocation::decide_execution_driver_for_probe(
+        &db.connect().unwrap(),
+        &moved.work_item_id,
+        moved.kind,
+        None,
+    )
+    .unwrap();
+    assert_eq!(routing.decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+}

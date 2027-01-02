@@ -62,6 +62,7 @@ pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
     boss_work_db::human_setup::FLAG_DECLARATION,
     boss_rpc_reporting::FLAG_DECLARATION,
     boss_ci_log_reader::flags::FLAG_DECLARATION,
+    boss_provider_stall::flags::FLAG_DECLARATION,
 ];
 
 /// Legacy ordering is preserved; new declarations follow in joined-slice order.

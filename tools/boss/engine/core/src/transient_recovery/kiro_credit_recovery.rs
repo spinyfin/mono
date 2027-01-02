@@ -335,6 +335,13 @@ pub(super) async fn recover(
             now,
             true,
         )?;
+        // Every refusal on this path is waited out in place, including the reason
+        // codes the driver otherwise classifies as quota.
+        let refused = ProviderLimitSignal {
+            kind: ProviderLimitKind::RateLimit,
+            ..signal.clone()
+        };
+        provider_stall_move::observe(cx, state, "kiro", &refused, now);
         tracing::info!(
             execution_id = execution.id,
             retry_at,
@@ -366,6 +373,7 @@ pub(super) async fn recover(
         return Ok(RecoveryResult::Unhandled);
     };
     if recovery.recovered {
+        provider_stall_move::settle(cx, state, true);
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.
         return Ok(
@@ -379,6 +387,24 @@ pub(super) async fn recover(
     let in_flight = recovery
         .resume_at
         .is_some_and(|started| now < started + RESUME_GRACE_SECS);
+    // A run stalled past the limit leaves Kiro instead of being resumed again.
+    if !in_flight {
+        let signal = ProviderLimitSignal {
+            kind: ProviderLimitKind::RateLimit,
+            provider_message: recovery.evidence.clone(),
+            reset_epoch_s: (recovery.retry_at > now).then_some(recovery.retry_at),
+            retry_after_secs: None,
+        };
+        let stall =
+            provider_stall_move::move_if_due(cx, execution, state, "kiro", &signal, true, now, outcome, occupancy)
+                .await;
+        if stall == provider_stall_move::Stall::Moved {
+            if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
+                cx.work_db.delete_metadata(&key)?;
+            }
+            return Ok(RecoveryResult::Handled);
+        }
+    }
     if !in_flight && let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await {
         tracing::warn!(
             execution_id = execution.id,

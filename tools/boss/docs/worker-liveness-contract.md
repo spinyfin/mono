@@ -526,7 +526,8 @@ attention. The diagnostic itself does not change the hook-derived activity or
 execution status, though `hung_wait_probe` retries failed wait-probe deliveries
 with backoff and escalates a still-hung worker through shared recovery after
 repeated delivery failures (gated by `hung_wait_probe_retry_escalate`, default
-on). The app shows “Hung” on the Doing card and worker pane, so an operator can
+on). No wait probe is sent to a run that is waiting on a provider rate limit; see
+[Moving a run stuck on a provider rate limit](driver-traffic-and-api-key-settings.md#moving-a-run-stuck-on-a-provider-rate-limit). The app shows “Hung” on the Doing card and worker pane, so an operator can
 inspect, interrupt, or restart the session without treating silence as a
 confirmed failure. The ten-second activity sweep reconciles the warning; resumed
 progress, a running tool, a declared wait, an operator hold, or release of the

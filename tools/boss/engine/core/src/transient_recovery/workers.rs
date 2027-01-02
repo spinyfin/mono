@@ -84,6 +84,7 @@ pub trait WorkerNudger: Send + Sync {
     fn feature_enabled(&self, flag: &str) -> bool {
         crate::feature_flags::REGISTRY
             .iter()
+            .chain(boss_provider_stall::flags::FLAGS.iter().map(|entry| &entry.spec))
             .find(|spec| spec.name == flag)
             .is_some_and(|spec| spec.default_enabled)
     }

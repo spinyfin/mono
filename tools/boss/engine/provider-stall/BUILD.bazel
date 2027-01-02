@@ -1,0 +1,37 @@
+load("@mono_crates_rs//boss-provider-stall:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "provider-stall",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_provider_stall",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/work-db:__pkg__",
+    ],
+    deps = [
+        "//tools/boss/engine/feature-flags",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "provider-stall_test",
+    size = "small",
+    crate = ":provider-stall",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/feature-flags",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

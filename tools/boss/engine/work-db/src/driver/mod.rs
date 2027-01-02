@@ -12,6 +12,7 @@ pub(crate) mod driver_quota_failures;
 pub(crate) mod driver_quota_history;
 pub(crate) mod execution_slices;
 pub(crate) mod fleet_inputs;
+pub(crate) mod provider_move;
 
 pub use agy_credits::AGY_CREDIT_FRESHNESS_SECS;
 pub use driver_allocation::*;

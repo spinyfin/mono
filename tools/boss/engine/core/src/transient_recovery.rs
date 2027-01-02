@@ -121,6 +121,7 @@
 
 mod kiro_credit_recovery;
 mod provider_requeue;
+mod provider_stall_move;
 mod sweep_deadline;
 mod workers;
 
@@ -402,6 +403,9 @@ async fn process_state(
     let grace_cutoff = now_epoch_secs - RECOVERY_GRACE_SECS;
 
     let execution_id = state.run_id.clone();
+    // A completed tool call ends a provider stall, whatever else this pass does.
+    provider_stall_move::settle(cx, &state, false);
+
     // Working workers on other drivers retain the original early-return and
     // grace accounting. Resolve only the small driver binding first.
     if !should_inspect(state.activity)
@@ -425,9 +429,9 @@ async fn process_state(
     // Terminal executions are settled (completion path / dead-PID
     // sweep / a prior recovery pass handled them).
     if execution.status.is_terminal() {
-        for prefix in ["kiro_credit_recovery", "kiro_pending_resume"] {
+        for prefix in ["kiro_credit_recovery", "kiro_pending_resume", "provider_stall"] {
             if let Err(error) = work_db.delete_metadata(&format!("{prefix}.{execution_id}")) {
-                tracing::warn!(execution_id, %error, "could not clean settled Kiro recovery");
+                tracing::warn!(execution_id, %error, "could not clean settled run recovery");
             }
         }
         return;
@@ -535,10 +539,36 @@ async fn process_state(
             // chain or the transcript shows real activity: worker
             // either finished cleanly or recovered on its own. Not
             // ours to touch.
+            provider_stall_move::settle(cx, &state, true);
             outcome.no_error_skipped += 1;
             return;
         }
     };
+
+    // A short rate limit is not requeued below, so a run that keeps being
+    // refused for one is moved here once its stall is due.
+    if !skip_provider_quota_hold
+        && let Some(driver) = inspection.driver.as_deref()
+        && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
+    {
+        let name = driver.descriptor().name;
+        provider_stall_move::observe(cx, &state, name, &signal, now_epoch_secs);
+        let stall = provider_stall_move::move_if_due(
+            cx,
+            &execution,
+            &state,
+            name,
+            &signal,
+            false,
+            now_epoch_secs,
+            outcome,
+            occupancy,
+        )
+        .await;
+        if stall != provider_stall_move::Stall::Stay {
+            return;
+        }
+    }
 
     if !skip_provider_quota_hold
         && let Some(driver) = inspection.driver.as_deref()
@@ -1329,12 +1359,13 @@ mod tests {
         }
     }
 
-    /// Cube registry double: reports no workspaces (so no run is confirmed to
-    /// own one) and records every forced lease release.
+    /// Cube registry double: reports `listed` (by default nothing, so no run is
+    /// confirmed to own a workspace) and records every forced lease release.
     #[derive(Default)]
     struct RecordingCube {
         force_released: tokio::sync::Mutex<Vec<String>>,
         observe_db: Option<Arc<WorkDb>>,
+        listed: Vec<boss_host_execution::types::CubeWorkspaceStatus>,
     }
 
     crate::stub_cube_client! { RecordingCube {
@@ -1349,7 +1380,7 @@ mod tests {
             Ok(())
         }
         async fn list_workspaces(&self) -> Result<Vec<boss_host_execution::types::CubeWorkspaceStatus>> {
-            Ok(Vec::new())
+            Ok(self.listed.clone())
         }
     } }
 
