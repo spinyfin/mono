@@ -12,6 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Runtime flag shared by broken-main exception admission and approval.
+pub const MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG: &str = "merge_intent_broken_main_test_exception";
+
 /// The request stands: a merge attempt is in flight, or the engine is
 /// fixing whatever ended the last one.
 pub const MERGE_INTENT_ACTIVE: &str = "active";
@@ -125,6 +128,14 @@ pub const MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED: &str = "Review before m
 /// Card detail prefix recorded when a held human merge request continues
 /// automatically after a minor review-finding fix.
 pub const MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX: &str = "Merge continued: the review fix was minor — ";
+
+/// Prefix of `MergeIntent::detail` while an automatic repair touching
+/// out-of-scope files for a broken-main test fix awaits delta AI review.
+pub const MERGE_INTENT_REVIEWING_BROKEN_MAIN_TEST_PREFIX: &str = "Merge requested: reviewing broken-main test fix for ";
+
+/// Prefix of `MergeIntent::detail` once a delta AI review approved continuing
+/// the merge request for a broken-main test fix.
+pub const MERGE_INTENT_CONTINUED_BROKEN_MAIN_TEST_PREFIX: &str = "Merge continued: broken-main test fix — ";
 
 /// Validated compact explanation of a repair review; full text is detail-view only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

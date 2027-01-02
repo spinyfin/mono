@@ -37,6 +37,7 @@ pub(super) fn missing_main(comparison: &RangeDiff, renames: bool, main_aware: bo
 
 fn escalation(note: MergeRequestEnded) -> crate::Decision {
     crate::Decision::NeedsOwnerJudgement(crate::OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         reason: note.detail.clone(),
         detail: note.detail.clone(),
         review: None,

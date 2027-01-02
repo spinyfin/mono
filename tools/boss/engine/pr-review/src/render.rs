@@ -687,6 +687,7 @@ pub fn render_reviewer_initial_prompt(
     // overriding diff-only scoping for whole-PR-state defects a delta view
     // would miss (the motivating incident: a crate extraction left two
     // complete copies of the same module in the PR).
+    let independent_exception_block = crate::delta_render::render_unscoped_exception_block(ctx);
     let revision_context_block = if let Some(rem) = ctx.and_then(|c| c.remediation_review.as_ref()) {
         crate::delta_render::render_batch_remediation_scope_block(
             rem,
@@ -768,7 +769,7 @@ pub fn render_reviewer_initial_prompt(
          {brief_block}\
          **PR:** {pr_url}\n\
          {pr_metadata_block}\n\
-         {revision_context_block}\
+         {revision_context_block}{independent_exception_block}\
          {merged_parent_deletion_block}\
          {supersession_flag_block}\
          {boss_construct_sweep_block}\
@@ -1612,6 +1613,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: vec!["**supersedes** — \"...supersedes t16's static badge...\"".to_owned()],
             merged_parent_deletions: vec![
                 "`components/RecommendationBadge.tsx` — added by a merged parent, removed by this resolution"
@@ -1661,6 +1663,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: vec![],
             merged_parent_deletions: vec![],
             boss_construct_refs: Vec::new(),
@@ -1713,6 +1716,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1758,6 +1762,7 @@ mod tests {
             diff_content: Some("diff --git a/src/lib.rs b/src/lib.rs\n+fn new() {}".to_owned()),
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -1799,6 +1804,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2105,6 +2111,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: vec![
@@ -2143,6 +2150,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2233,6 +2241,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: Some("sha_reviewed_at_1843".to_owned()),
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),
@@ -2281,6 +2290,7 @@ mod tests {
             diff_content: None,
             last_reviewed_sha: None,
             remediation_review: None,
+            broken_main_test_exception: None,
             supersession_flags: Vec::new(),
             merged_parent_deletions: Vec::new(),
             boss_construct_refs: Vec::new(),

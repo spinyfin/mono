@@ -290,6 +290,13 @@ pub struct SupervisorVerdict {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub rejected: Vec<RejectedFinding>,
+    /// When reviewing an out-of-scope broken-main test-fix exception, explicit
+    /// confirmation that every out-of-scope file serves only to fix the named
+    /// broken-main test(s), does not weaken/skip/delete/loosen/raise timeouts,
+    /// and does not change product behavior. Must be `true` to continue the
+    /// merge request; omitted or `false` ends the request as outside scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_main_test_fix_approved: Option<bool>,
 }
 
 /// One failed id/disposition rule: the JSON path (relative to the verdict,

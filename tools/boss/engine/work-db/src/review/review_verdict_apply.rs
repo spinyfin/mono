@@ -1269,13 +1269,63 @@ impl WorkDb {
             && input.gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
             && !has_blocking_in_pr_revision
         {
-            let _ = crate::merge_intent_continuation::approve_merge_intent_after_delta_review_in_tx(
-                &tx,
-                &mut pending,
-                &batch.cycle_root_id,
-                &batch.pr_url,
-                &batch.target_sha,
-            )?;
+            let predates_exception = tx
+                .query_row(
+                    "SELECT id FROM merge_intents
+                     WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active' AND reason = ?3",
+                    params![
+                        &batch.cycle_root_id,
+                        &batch.pr_url,
+                        boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|intent_id| {
+                    crate::broken_main_test_exception::awaiting_exception_in(&tx, &intent_id, &batch.target_sha)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|exc| {
+                    crate::broken_main_test_exception::batch_predates_exception(&batch.created_at, exc.created_at)
+                });
+            if !predates_exception {
+                let _ = crate::merge_intent_continuation::approve_merge_intent_after_delta_review_in_tx(
+                    &tx,
+                    &mut pending,
+                    &batch.cycle_root_id,
+                    &batch.pr_url,
+                    &batch.target_sha,
+                    verdict.broken_main_test_fix_approved,
+                )?;
+            }
+        }
+        if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && !stale_head
+            && input.gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS
+            && let Some(intent_id) = tx
+                .query_row(
+                    "SELECT id FROM merge_intents
+                     WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active' AND reason = ?3",
+                    params![
+                        &batch.cycle_root_id,
+                        &batch.pr_url,
+                        boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            && let Some(exc) =
+                crate::broken_main_test_exception::awaiting_exception_in(&tx, &intent_id, &batch.target_sha)?
+            && !crate::broken_main_test_exception::batch_predates_exception(&batch.created_at, exc.created_at)
+        {
+            let reason = format!(
+                "Condition 3 not met: delta review reported findings on the out-of-scope broken-main test fix for {} (files: {}): {}. Review these changes before requesting the merge again.",
+                crate::broken_main_test_exception::format_names(&exc.tests),
+                crate::broken_main_test_exception::format_names(&exc.out_of_scope_files),
+                verdict.summary.trim(),
+            );
+            let _ = crate::broken_main_test_exception::reject_and_end_in_tx(&tx, &mut pending, &exc, &reason)?;
         }
         if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && !stale_head {
             let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(

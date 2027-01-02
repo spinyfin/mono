@@ -292,6 +292,7 @@ async fn infra_match_retries_job_without_consuming_attempt_and_records_decision(
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32156".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-1".into(),
                 name: Some("bazel-build-test".into()),
@@ -366,6 +367,7 @@ async fn a_card_waiting_on_ci_gets_its_infra_rebuild_before_any_fix_run() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32157".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -405,6 +407,7 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32156".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-1".into(),
                 name: Some("bazel-build-test".into()),
@@ -438,6 +441,7 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32156".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     id: "job-1".into(),
@@ -571,6 +575,7 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32196".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-32196".into(),
                 step_key: Some("bazel-build-test".into()),
@@ -621,6 +626,7 @@ async fn infra_retry_off_dispatches_a_fix_without_retrying() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32156".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-1".into(),
                 agent_name: Some("rascal".into()),
@@ -667,6 +673,7 @@ async fn non_infra_argument_list_too_long_dispatches_fix_and_records_classificat
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/32182".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-32182".into(),
                 agent_name: Some("empiricist".into()),
@@ -715,6 +722,7 @@ async fn mixed_infra_then_real_failure_assigns_only_the_real_check() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40001".into(),
+            created_at: None,
             jobs: vec![
                 failed_job("job-infra", "bazel-build-test", "rascal"),
                 failed_job("job-real", "checks", "rascal"),
@@ -772,6 +780,7 @@ async fn sibling_jobs_under_one_check_classify_mixed_real_and_infra() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40002".into(),
+            created_at: None,
             jobs: vec![
                 failed_job("job-infra", "bazel-build-test", "rascal"),
                 failed_job("job-real", "bazel-build-test", "rascal"),
@@ -817,6 +826,7 @@ async fn two_independent_infra_jobs_each_get_a_retry() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40003".into(),
+            created_at: None,
             jobs: vec![
                 failed_job("job-a", "bazel-build-test", "rascal"),
                 failed_job("job-b", "bazel-build-test", "empiricist"),
@@ -916,6 +926,7 @@ async fn infra_retry_api_error_still_refunds_at_budget_limit() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40004".into(),
+            created_at: None,
             jobs: vec![failed_job("job-err", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-err".into(), EXIT_34_LOG.into())]),
@@ -969,6 +980,7 @@ async fn infra_retry_timeout_still_refunds_at_budget_limit() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40005".into(),
+            created_at: None,
             jobs: vec![failed_job("job-to", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-to".into(), EXIT_34_LOG.into())]),
@@ -1030,6 +1042,7 @@ async fn ledger_lookup_error_fails_closed_without_retrying() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40006".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1075,6 +1088,7 @@ async fn reserved_retry_is_not_issued_twice() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40007".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1105,6 +1119,7 @@ async fn same_host_flag_is_recorded_for_running_and_successful_retries() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40008".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1126,6 +1141,7 @@ async fn same_host_flag_is_recorded_for_running_and_successful_retries() {
             branch: "feature/test".into(),
             state: "running".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40008".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     id: "job-1".into(),
@@ -1211,6 +1227,7 @@ async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40010".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1232,6 +1249,7 @@ async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
             branch: "feature/test".into(),
             state: "running".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40010".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     retry: JobRetry {
@@ -1289,6 +1307,7 @@ async fn already_classified_job_skips_provider_calls() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40009".into(),
+            created_at: None,
             jobs: vec![failed_job("job-real", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-real".into(), ARG_TOO_LONG_LOG.into())]),
@@ -1327,6 +1346,7 @@ async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40011".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1350,6 +1370,7 @@ async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40011".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     retry: JobRetry {
@@ -1400,6 +1421,7 @@ async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40012".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1432,6 +1454,7 @@ async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40012".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     retry: JobRetry {
@@ -1492,6 +1515,7 @@ async fn reservation_insert_failure_dispatches_ci_fix_instead_of_stranding_check
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40013".into(),
+            created_at: None,
             jobs: vec![failed_job("job-ins-err", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-ins-err".into(), DISK_FULL_LOG.into())]),
@@ -1525,6 +1549,7 @@ async fn reconcile_resolves_retry_via_chain_when_retry_stdout_has_no_url() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40014".into(),
+            created_at: None,
             jobs: vec![failed_job("job-1", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
@@ -1549,6 +1574,7 @@ async fn reconcile_resolves_retry_via_chain_when_retry_stdout_has_no_url() {
             branch: "feature/test".into(),
             state: "running".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40014".into(),
+            created_at: None,
             jobs: vec![
                 BuildkiteJob {
                     retry: JobRetry {
@@ -1598,6 +1624,7 @@ async fn build_level_check_with_only_passed_steps_falls_back_to_ci_fix() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40015".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-passed".into(),
                 step_key: Some("bazel-build-test".into()),
@@ -1674,6 +1701,7 @@ async fn job_fragment_canceled_job_without_exit_classifies_incomplete_build_even
             branch: "feature/test".into(),
             state: "canceled".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40016".into(),
+            created_at: None,
             jobs: vec![BuildkiteJob {
                 id: "job-canceled".into(),
                 step_key: Some("bazel-build-test".into()),
@@ -1723,6 +1751,7 @@ async fn job_fragment_with_genuinely_failed_command_is_not_classified_as_incompl
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40017".into(),
+            created_at: None,
             jobs: vec![failed_job("job-failed", "bazel-build-test", "rascal")],
         }),
         logs: HashMap::from([("job-failed".into(), ARG_TOO_LONG_LOG.into())]),
@@ -1754,6 +1783,7 @@ async fn failed_trigger_beside_failing_script_is_not_retried() {
             branch: "feature/test".into(),
             state: "failed".into(),
             web_url: "https://buildkite.com/spinyfin/mono/builds/40018".into(),
+            created_at: None,
             jobs: vec![
                 failed_job("job-script", "bazel-build-test", "rascal"),
                 BuildkiteJob {
@@ -1834,6 +1864,7 @@ async fn early_exit_34_before_the_tail_retries_only_when_early_failure_lines_is_
                 branch: "feature/test".into(),
                 state: "failed".into(),
                 web_url: "https://buildkite.com/spinyfin/mono/builds/40034".into(),
+                created_at: None,
                 jobs: vec![failed_job("job-34", "bazel-build-test", "rascal")],
             }),
             logs: HashMap::from([("job-34".into(), log.to_owned())]),

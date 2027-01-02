@@ -63,6 +63,7 @@ fn ended_note(reason: boss_protocol::MergeRequestEndReason, count: usize) -> bos
 
 fn ending_review(note: boss_protocol::MergeRequestEnded) -> FixedDecisionReview {
     FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         reason: note.detail.clone(),
         detail: note.detail.clone(),
         review: None,
@@ -120,7 +121,18 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         assert_eq!(intent.reason.as_deref(), Some(note.reason.code()));
         let popover = card.merge_popover_status.unwrap();
         assert_eq!(popover.summary, note.summary());
-        assert_eq!(popover.ended_request, Some(note));
+        let actual = popover.ended_request.expect("ended request note");
+        assert_eq!(actual.reason, note.reason);
+        assert_eq!(actual.files, note.files);
+        assert_eq!(actual.approved_head, note.approved_head);
+        assert_eq!(actual.repaired_head, note.repaired_head);
+        assert_eq!(actual.comparison, note.comparison);
+        if note.reason == boss_protocol::MergeRequestEndReason::OutsideScope && !note.files.is_empty() {
+            assert!(actual.detail.starts_with(&note.detail), "{:?}", actual.detail);
+            assert!(actual.detail.contains("Condition 2 not met"), "{:?}", actual.detail);
+        } else {
+            assert_eq!(actual.detail, note.detail);
+        }
         let renewed =
             f.db.record_merge_intent(&f.candidate.work_item_id, PR, Some(FIXED))
                 .unwrap();
@@ -254,7 +266,18 @@ async fn repair_return_to_ready_ends_without_a_delta_review_dispatcher() {
     assert!(f.standing().is_none());
     assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
-    assert_eq!(ending_card(&f).merge_popover_status.unwrap().ended_request, Some(note));
+    let actual = ending_card(&f)
+        .merge_popover_status
+        .unwrap()
+        .ended_request
+        .expect("ended request note");
+    assert_eq!(actual.reason, note.reason);
+    assert_eq!(actual.files, note.files);
+    assert_eq!(actual.approved_head, note.approved_head);
+    assert_eq!(actual.repaired_head, note.repaired_head);
+    assert_eq!(actual.comparison, note.comparison);
+    assert!(actual.detail.starts_with(&note.detail), "{:?}", actual.detail);
+    assert!(actual.detail.contains("Condition 3 not met"), "{:?}", actual.detail);
 }
 
 #[test]
@@ -1346,6 +1369,7 @@ async fn recovered_parked_item_still_ends_on_owner_judgement() {
     assert_eq!(f.open_decision_chores().len(), 1);
 
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         ending: None,
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),
@@ -1450,6 +1474,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, REVISED, false);
     assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(APPROVED));
     let judgement = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(OwnerJudgementEscalation {
+        broken_main_exception_eligible: true,
         ending: None,
         reason: "The repair changed an unrelated file; decide whether that change belongs here.".into(),
         detail: "src/unrelated.rs is outside the approved scope.".into(),

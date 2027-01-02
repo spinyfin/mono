@@ -62,9 +62,10 @@ pub use brief::{
     render_brief_conformance_rubric, render_brief_packet_block,
 };
 pub use delta_render::{
-    DeltaRereviewContext, OutOfRemediationDisposition, PriorReviewFinding, PriorReviewRound,
-    render_batch_remediation_scope_block, render_delta_rereviewer_initial_prompt,
-    render_out_of_remediation_diff_comment, render_supervisor_remediation_scope_block,
+    BrokenMainPromptRole, DeltaRereviewContext, OutOfRemediationDisposition, PriorReviewFinding, PriorReviewRound,
+    render_batch_remediation_scope_block, render_broken_main_test_exception_block_for_role,
+    render_delta_rereviewer_initial_prompt, render_out_of_remediation_diff_comment,
+    render_supervisor_remediation_scope_block,
 };
 pub use parsing::{
     AlwaysOnCategoryBar, DEEP_CHANGED_FILES_OVER, DEEP_CHANGED_LINES_OVER, DEEP_COMPLEXITY_FLAGS_AT_LEAST,
@@ -103,7 +104,8 @@ pub use supervisor_types::{
     SupervisorVerdict, VerdictIdError, scope_reason_is_well_formed,
 };
 pub use types::{
-    PrReviewContext, RegressionCheck, RemediationReviewContext, ReviewCoverage, ReviewFinding, ReviewFindingCategory,
-    ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport,
-    ReviewerReportFinding, leaf_finding_id, leaf_finding_role, resolution_fields_error,
+    BrokenMainTestExceptionContext, PrReviewContext, RegressionCheck, RemediationReviewContext, ReviewCoverage,
+    ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity,
+    ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding, leaf_finding_id, leaf_finding_role,
+    resolution_fields_error,
 };

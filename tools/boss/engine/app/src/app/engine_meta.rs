@@ -1038,6 +1038,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::DESIGN_PLAN_ANSWER_RESTART_FLAG
         || name == boss_feature_flags::BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG
         || name == boss_feature_flags::MERGE_INTENT_SCOPE_HOLD_VETO_FLAG
+        || name == boss_protocol::MERGE_INTENT_BROKEN_MAIN_TEST_EXCEPTION_FLAG
         || name == boss_feature_flags::COORDINATOR_THREAD_PER_REQUEST_FLAG
         || name == boss_feature_flags::ACTIVITY_EVENTS_FLAG
         || name == boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG

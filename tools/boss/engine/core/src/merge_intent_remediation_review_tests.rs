@@ -1107,6 +1107,8 @@ async fn settlement_waits_on_unanswered_scope_hold_instead_of_requesting_repair_
         RemediationSettleOptions {
             settle: SettleOptions::default(),
             remediation_diff_review: true,
+            broken_main_test_exception: true,
+            broken_main_probe: None,
         },
     )
     .await;

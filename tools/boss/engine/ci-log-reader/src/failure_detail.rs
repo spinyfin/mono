@@ -125,6 +125,59 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
     }
 }
 
+/// Extract unique Bazel test target labels whose status in `log` is a test
+/// failure (`FAIL` or `TIMEOUT`), excluding `FLAKY` (passed on retry) and
+/// `BUILD_ERROR`.
+pub fn extract_failing_test_targets(log: &str) -> Vec<String> {
+    let cleaned = super::transient::clean_buildkite_log(log);
+    let flaky: std::collections::HashSet<String> = cleaned
+        .lines()
+        .filter_map(target_from_line)
+        .filter(|(status, _)| status == "FLAKY")
+        .map(|(_, label)| label)
+        .collect();
+    let mut labels = Vec::new();
+    for (status, label) in cleaned.lines().filter_map(target_from_line) {
+        if matches!(status.as_str(), "FAIL" | "TIMEOUT") && !flaky.contains(&label) && !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Extract unique failing test target labels (`FAIL` or `TIMEOUT`, excluding
+/// `FLAKY` and `BUILD_ERROR`) from a parsed [`JobDetail`].
+pub fn failing_test_targets_from_job(job: &JobDetail) -> Vec<String> {
+    let mut labels = Vec::new();
+    for target in &job.targets {
+        if matches!(target.status.as_str(), "FAIL" | "TIMEOUT") && !labels.contains(&target.label) {
+            labels.push(target.label.clone());
+        }
+    }
+    labels
+}
+
+/// Extract unique failing test target labels (`FAIL` or `TIMEOUT`, excluding
+/// `FLAKY` and `BUILD_ERROR`) from a stored [`FailureDetail`] JSON payload.
+pub fn failing_test_targets_from_detail(raw: &str) -> Vec<(String, String)> {
+    let Some(detail) = FailureDetail::from_json(raw) else {
+        return Vec::new();
+    };
+    if !detail.ok {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for job in &detail.jobs {
+        for label in failing_test_targets_from_job(job) {
+            let entry = (label, job.url.clone());
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
 /// Parse one job log into a [`JobDetail`]. Public for unit tests.
 pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let cleaned = super::transient::clean_buildkite_log(log);
@@ -581,6 +634,38 @@ ERROR: //foo:lib: building failed
     }
 
     #[test]
+    fn failing_test_targets_exclude_flaky_and_build_error() {
+        let log = "\
+FAIL: //foo:real_fail (Exit 1)
+TIMEOUT: //foo:slow_test (Timeout)
+FLAKY: //foo:flicker
+ERROR: //foo:lib: building failed
+";
+        assert_eq!(
+            extract_failing_test_targets(log),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        let job = parse_job(&check("ci"), log);
+        assert_eq!(
+            failing_test_targets_from_job(&job),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        let detail = FailureDetail::builder().ok(true).jobs(vec![job]).build();
+        let pairs = failing_test_targets_from_detail(&detail.to_json());
+        assert_eq!(
+            pairs.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["//foo:real_fail", "//foo:slow_test"]
+        );
+        // A FLAKY-only log yields no failing test targets.
+        let flaky_only = "FLAKY: //foo:flicker\n";
+        assert!(extract_failing_test_targets(flaky_only).is_empty());
+        let flaky_job = parse_job(&check("ci"), flaky_only);
+        assert!(failing_test_targets_from_job(&flaky_job).is_empty());
+        let flaky_detail = FailureDetail::builder().ok(true).jobs(vec![flaky_job]).build();
+        assert!(failing_test_targets_from_detail(&flaky_detail.to_json()).is_empty());
+    }
+
+    #[test]
     fn unicode_cuts_respect_the_error_cap() {
         let text = format!("{}✓終", "x".repeat(MAX_ERROR_CHARS - 1));
         let excerpt = excerpt_around(&[&text], 0).unwrap();
@@ -765,3 +850,18 @@ esac
 #[cfg(test)]
 #[path = "failure_detail_evidence_tests.rs"]
 mod evidence_tests;
+
+#[cfg(test)]
+mod retry_target_tests {
+    #[test]
+    fn fail_then_flaky_is_not_a_failure() {
+        assert!(
+            super::extract_failing_test_targets("FAIL: //x:test (Exit 1)\n//x:test FLAKY, failed in 1 out of 2")
+                .is_empty()
+        );
+        assert_eq!(
+            super::extract_failing_test_targets("FAIL: //x:test (Exit 1)\n//y:test TIMEOUT"),
+            vec!["//x:test", "//y:test"]
+        );
+    }
+}

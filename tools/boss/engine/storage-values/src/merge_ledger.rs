@@ -40,5 +40,6 @@ merge_ledger_events! {
     Merged => "merged",
     Cleared => "cleared",
     AttemptEnded => "attempt_ended",
+    BrokenMainTestContinued => "broken_main_test_continued",
     HistoricalState => "historical_state",
 }
