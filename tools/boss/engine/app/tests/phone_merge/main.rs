@@ -1,4 +1,5 @@
 //! Phone merge integration tests against the app test-support API.
+mod pending_work;
 use boss_client_auth::RedeemInviteInput;
 use boss_client_grpc::{BoardWriteCaller, ClientMergeWhenReadyRequest};
 use boss_client_grpc::{ClientMergeOutcome, ClientMergeRefusalReason};

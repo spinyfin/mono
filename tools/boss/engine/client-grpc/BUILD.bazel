@@ -90,7 +90,10 @@ rust_library(
 rust_test(
     name = "board_stream_test",
     size = "small",
-    srcs = ["tests/board_stream_test.rs"],
+    srcs = [
+        "tests/board_stream_test.rs",
+        "tests/pending_transport.rs",
+    ],
     aliases = TEST_ALIASES,
     edition = "2024",
     deps = [

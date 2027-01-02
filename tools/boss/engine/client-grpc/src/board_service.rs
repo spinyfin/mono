@@ -32,6 +32,8 @@ use boss_protocol_client::Validate;
 
 /// Per-operation caller policies for `BoardService`.
 pub(crate) const POLICIES: &[MethodPolicy] = &[
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/ListPendingWork"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/StartWorkItem"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/WatchNavigator"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItem"),
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetReviewGuide"),
@@ -144,6 +146,20 @@ pub enum BoardWriteCaller {
 /// in-process test doubles). `client-grpc` does not depend on `engine/app`.
 #[async_trait::async_trait]
 pub trait BoardRuntime: Send + Sync {
+    async fn list_pending_work(&self, product_id: &str) -> Result<ListPendingWorkResponse, Box<Status>> {
+        let _ = product_id;
+        Err(Status::unimplemented("pending-work/1 is not available").into())
+    }
+
+    async fn start_work_item(
+        &self,
+        caller: BoardWriteCaller,
+        work_item_id: &str,
+    ) -> Result<StartWorkItemResponse, Box<Status>> {
+        let _ = (caller, work_item_id);
+        Err(Status::unimplemented("pending-work/1 is not available").into())
+    }
+
     /// Load the authoritative v1 Navigator snapshot (`Ready` and `Working`
     /// sections only) for `product_id`.
     async fn load_navigator_snapshot(&self, product_id: &str) -> Result<NavigatorProductSnapshot, Box<Status>>;
@@ -676,6 +692,7 @@ impl NavigatorHub {
 
 #[derive(Clone)]
 pub(crate) struct Boards {
+    pub pending_clients: crate::pending_work::PendingWorkClients,
     pub auth: ClientAuthInterceptor,
     pub hub: Option<Arc<NavigatorHub>>,
     pub shutdown: watch::Receiver<bool>,
@@ -732,6 +749,49 @@ impl Boards {
 
 #[tonic::async_trait]
 impl board_service_server::BoardService for Boards {
+    async fn list_pending_work(
+        &self,
+        mut request: Request<ListPendingWorkRequest>,
+    ) -> Result<Response<ListPendingWorkResponse>, Status> {
+        self.pending_clients.authorize(&self.auth, &mut request).await?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let response = self
+            .hub()
+            .map_err(|e| *e)?
+            .runtime()
+            .list_pending_work(&request.into_inner().product_id)
+            .await
+            .map_err(|e| *e)?;
+        if prost::Message::encoded_len(&response) > 3 * 1024 * 1024 {
+            return Err(Status::resource_exhausted(
+                "Pending work exceeds the phone reply limit.",
+            ));
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn start_work_item(
+        &self,
+        mut request: Request<StartWorkItemRequest>,
+    ) -> Result<Response<StartWorkItemResponse>, Status> {
+        let caller = self.pending_clients.authorize(&self.auth, &mut request).await?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let response = self
+            .hub()
+            .map_err(|e| *e)?
+            .runtime()
+            .start_work_item(caller, &request.into_inner().work_item_id)
+            .await
+            .map_err(|e| *e)?;
+        Ok(Response::new(response))
+    }
+
     type WatchNavigatorStream = BoxStream<'static, Result<NavigatorFrame, Status>>;
 
     async fn watch_navigator(

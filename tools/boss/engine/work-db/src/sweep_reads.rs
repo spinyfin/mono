@@ -81,6 +81,21 @@ fn batched_by_id<T>(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Product-scoped history for the pending-work projection. A later failed
+    /// or abandoned attempt must not hide an earlier run that actually began.
+    pub fn started_task_ids(&self, product_id: &str) -> Result<std::collections::HashSet<String>> {
+        let conn = self.connect()?;
+        let mut statement = conn.prepare(
+            "SELECT t.id FROM tasks t WHERE t.product_id = ?1 AND EXISTS (
+                SELECT 1 FROM work_executions e WHERE e.work_item_id = t.id
+                  AND (e.started_at IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM work_runs r WHERE r.execution_id = e.id)))",
+        )?;
+        Ok(statement
+            .query_map([product_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// `effort_level` for every visible task/chore in `ids`, in one query
     /// per 500 ids. Ids with no visible row, or whose effort column is
     /// `NULL` / empty (never classified), are absent from the result. A

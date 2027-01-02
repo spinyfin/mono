@@ -6,12 +6,14 @@ mod card_ci_status;
 mod coordinator_mapping;
 pub mod coordinator_service;
 pub mod document;
+pub mod flags;
 pub mod limits;
 pub mod merge_status;
 pub mod method_policy;
 pub mod owner_questions;
 pub mod pagination;
 mod pairing_invite;
+pub mod pending_work;
 pub mod review_guide;
 pub mod session_service;
 mod stream_gate;
@@ -52,14 +54,14 @@ pub use boss_client_auth::ClientApiConfig as ApiConfig;
 pub use boss_protocol_client::v1::{
     AnswerOwnerQuestionRequest as ClientAnswerOwnerQuestionRequest,
     AnswerOwnerQuestionResponse as ClientAnswerOwnerQuestionResponse, EngineHealth, EngineStatus,
-    GetReviewGuideResponse as ClientReviewGuide, ListAttachmentsResponse as ClientAttachments,
+    GetReviewGuideResponse as ClientReviewGuide, ListAttachmentsResponse as ClientAttachments, ListPendingWorkResponse,
     MergeOutcome as ClientMergeOutcome, MergeRefusalReason as ClientMergeRefusalReason,
     MergeWhenReadyRequest as ClientMergeWhenReadyRequest, MergeWhenReadyResponse as ClientMergeWhenReadyResponse,
     OwnerQuestion as ClientOwnerQuestion, OwnerQuestionAnswer as ClientOwnerQuestionAnswer,
     OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
-    OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary,
-    SetDescriptionChecklistItemRequest as ClientSetDescriptionChecklistItemRequest, WorkItem as ClientWorkItem,
-    owner_question_answer as client_owner_question_answer,
+    OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, PendingWorkState, ProductSummary,
+    SetDescriptionChecklistItemRequest as ClientSetDescriptionChecklistItemRequest, StartWorkItemResponse,
+    StartWorkOutcome, WorkItem as ClientWorkItem, owner_question_answer as client_owner_question_answer,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};
 pub use method_policy::{
@@ -430,7 +432,9 @@ fn spawn_server_generation(
         auth: auth_interceptor.clone(),
         table: policy_table,
     };
+    let pending_clients = pending_work::PendingWorkClients::default();
     let sessions = Sessions::builder()
+        .pending_clients(pending_clients.clone())
         .auth(auth_interceptor.clone())
         .status(status)
         .status_watchers(status_watchers_tx)
@@ -444,6 +448,7 @@ fn spawn_server_generation(
         shutdown: gen_shutdown_rx.clone(),
     };
     let boards = Boards {
+        pending_clients,
         auth: auth_interceptor,
         hub: board_hub,
         shutdown: gen_shutdown_rx,

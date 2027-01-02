@@ -4,6 +4,8 @@ use crate::{Validate, ValidationError, v1};
 
 pub const WIRE_EPOCH: u32 = 1;
 pub const WIRE_EPOCH_METADATA: &str = "x-boss-wire-epoch";
+/// Listing and starting pending work, negotiated together.
+pub const PENDING_WORK_CAPABILITY: &str = "pending-work/1";
 
 /// Handshake capability for `BoardService.GetReviewGuide` /
 /// `GetReviewGuideStream` and `WorkItem.review_guide`. Older engines omit it;

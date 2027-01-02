@@ -8,6 +8,7 @@
 use super::*;
 
 use boss_execution_contracts::DispatchAdmission;
+use boss_protocol::WorkExecution;
 
 /// Byte cap for an over-SSH remote transcript tail pull. The
 /// `TailRunTranscript` RPC requests a line count, not a byte count, so
@@ -33,6 +34,16 @@ pub(super) async fn handle_create_execution(ctx: Dispatch, req: boss_protocol::r
             send_work_error(&sink, &request_id, &err);
         }
     }
+}
+
+pub(crate) fn request_owner_execution(
+    state: &Arc<ServerState>,
+    input: RequestExecutionInput,
+) -> anyhow::Result<WorkExecution> {
+    state.work_db.validate_manual_launch_target(&input.work_item_id)?;
+    state
+        .execution_coordinator
+        .request_execution_via_db(input, state.live_worker_states.clone())
 }
 
 pub(super) async fn handle_request_execution(ctx: Dispatch, req: boss_protocol::rpc::RequestExecution) {
@@ -150,9 +161,7 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: boss_protocol::
         // and drains on resume.
         let force = input.force;
         let allow_overflow = input.allow_overflow;
-        let live_states = server_state.live_worker_states.clone();
-        let coordinator = server_state.execution_coordinator.clone();
-        let result = coordinator.request_execution_via_db(input, live_states);
+        let result = request_owner_execution(&server_state, input);
         match result {
             Ok(execution) => {
                 if let Ok(item) = work_db.get_work_item(&execution.work_item_id) {

@@ -18,6 +18,7 @@ use boss_work_db::{MAIN_COORDINATOR_INSTANCE_ID, WorkItemDocumentSource};
 const BOARD_CHANGE_CHANNEL_CAPACITY: usize = 1024;
 
 mod attachments;
+mod pending;
 mod screenshots;
 
 #[derive(Clone)]
@@ -117,6 +118,20 @@ impl AppBoardRuntime {
 
 #[async_trait::async_trait]
 impl BoardRuntime for AppBoardRuntime {
+    async fn list_pending_work(
+        &self,
+        product_id: &str,
+    ) -> Result<boss_client_grpc::ListPendingWorkResponse, Box<boss_client_grpc::Status>> {
+        self.pending_work(product_id).await
+    }
+
+    async fn start_work_item(
+        &self,
+        caller: BoardWriteCaller,
+        work_item_id: &str,
+    ) -> Result<boss_client_grpc::StartWorkItemResponse, Box<boss_client_grpc::Status>> {
+        self.start_pending_work(caller, work_item_id).await
+    }
     async fn load_navigator_snapshot(
         &self,
         product_id: &str,
