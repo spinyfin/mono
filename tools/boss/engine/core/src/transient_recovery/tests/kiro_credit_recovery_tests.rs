@@ -155,8 +155,9 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
     assert!(f.reaper.reaped_ids().await.is_empty());
     assert_claim_held(&f.coordinator, &f.exec).await;
     assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
-    // Native turn_start proves the same session admitted a new turn. Stale
-    // terminal text must neither re-arm the wait nor kill the resumed worker.
+    // Native turn_start proves the same session admitted a new turn, so it
+    // does not kill the resumed worker when no other provider can take it.
+    // A bare turn_start does not clear the waiting state of the stall record.
     std::fs::write(
         &f.transcript,
         r#"{"id":"next-turn","payload":{"type":"turn_start","turnId":"next"}}"#,
@@ -166,6 +167,10 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
     assert_eq!(f.pass(&nudger, 900).await.nudged, 0);
     assert_eq!(*nudger.nudged.lock().await, vec![f.exec.clone()]);
     assert!(f.reaper.reaped_ids().await.is_empty());
+    assert!(
+        f.db.provider_stall(&f.exec).unwrap().unwrap().waiting,
+        "a bare turn_start must not clear the waiting state of a pane-only stall"
+    );
 }
 
 struct ResumeError {

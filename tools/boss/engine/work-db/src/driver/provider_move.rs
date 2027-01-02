@@ -94,6 +94,12 @@ pub(crate) fn begin_move_in(
     if signal.kind != ProviderLimitKind::RateLimit || !enabled(conn)? {
         return Ok(false);
     }
+    // Review-batch members manage their own retries and driver diversity;
+    // never move them through this path or record exclusions on the reviewed
+    // work item.
+    if crate::review_batches::member_for_execution_in(conn, &dead.id)?.is_some() {
+        return Ok(false);
+    }
     let wait = signal.wait_secs(now);
     let record = observe_in(
         conn,
@@ -125,8 +131,9 @@ pub(crate) fn carry_in(conn: &Connection, dead_execution_id: &str, successor_id:
     Ok(())
 }
 
-/// Remove the providers that are excluded for `work_item_id` from `eligible`,
-/// unless that would leave nothing able to take the work.
+/// Remove the providers that are excluded for `work_item_id` from `eligible`.
+/// If every usable funded driver is excluded, return a bounded dispatch hold
+/// until the earliest exclusion expires or an alternative returns.
 pub(crate) fn drop_excluded_drivers(
     conn: &Connection,
     work_item_id: &str,
@@ -144,11 +151,29 @@ pub(crate) fn drop_excluded_drivers(
     let usable = |driver: &str| bedrock_traffic || driver != boss_protocol::DRIVER_SLUG_BEDROCK;
     let funded = |driver: &'static str| split.driver_for_bucket_among(0, &[driver]).is_ok();
     let any_funded = eligible.iter().any(|&driver| usable(driver) && funded(driver));
+    let held: Vec<&'static str> = eligible
+        .iter()
+        .copied()
+        .filter(|&driver| usable(driver) && exclusions.excludes(driver, now) && (funded(driver) || !any_funded))
+        .collect();
+    eligible.retain(|driver| !exclusions.excludes(driver, now));
     let has_alternative = eligible
         .iter()
-        .any(|&driver| usable(driver) && !exclusions.excludes(driver, now) && (funded(driver) || !any_funded));
-    if has_alternative {
-        eligible.retain(|driver| !exclusions.excludes(driver, now));
+        .any(|&driver| usable(driver) && (funded(driver) || !any_funded));
+    if !has_alternative && !held.is_empty() {
+        let until_epoch_s = held
+            .iter()
+            .filter_map(|driver| exclusions.excluded_until(driver, now))
+            .min()
+            .unwrap_or(now);
+        return Err(anyhow::Error::new(
+            crate::driver_exhaustion::DriverAllocationWait::builder()
+                .drivers(held.into_iter().map(str::to_owned).collect())
+                .until_epoch_s(until_epoch_s)
+                .split(split)
+                .provider_rate_limit_exclusion(true)
+                .build(),
+        ));
     }
     Ok(())
 }
@@ -211,6 +236,9 @@ impl WorkDb {
         let mut conn = self.connect()?;
         // Dropped without commit: the trial exclusion is never stored.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::review_batches::member_for_execution_in(&tx, execution_id)?.is_some() {
+            return Ok(false);
+        }
         exclude_if_movable(
             &tx,
             &execution.work_item_id,

@@ -1595,3 +1595,142 @@ fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_
     .unwrap();
     assert_eq!(routing.decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
 }
+
+#[test]
+fn batch_reviewer_with_long_retry_hint_is_not_moved_or_excluded() {
+    use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 50, 50);
+    let product = create_test_product(&db);
+    let root = create_test_chore(&db, &product.id, "reviewed task");
+    let reviewer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root.id)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET driver = 'codex' WHERE id = ?1",
+        [&reviewer.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_batches(id,cycle_root_id,base_sha,classification_json,created_at,phase,pr_number,pr_url,status,target_sha,updated_at) \
+         VALUES ('stall-batch',?1,'base','{}','1','pre_merge',1,'https://github.com/org/repo/pull/1','collecting','head','1')",
+        [&root.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_batch_members(id,batch_id,attempt,created_at,provider_effort,requested_driver,resolved_model,role,status,updated_at,execution_id) \
+         VALUES ('stall-member','stall-batch',1,'1','medium','codex','synthetic','supervisor','pending','1',?1)",
+        [&reviewer.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let start = now();
+    let signal = ProviderLimitSignal {
+        kind: ProviderLimitKind::RateLimit,
+        provider_message: "rate limited".into(),
+        reset_epoch_s: None,
+        retry_after_secs: Some(12 * 60),
+    };
+    assert!(
+        !db.provider_move_available(&reviewer.id, "codex", Some(12 * 60), start)
+            .unwrap()
+    );
+    let moved = crate::driver::provider_move::begin_move_in(&db.connect().unwrap(), &reviewer, "codex", &signal, start)
+        .unwrap();
+    assert!(!moved);
+    assert!(
+        db.get_metadata(&boss_provider_stall::exclusion_key(&root.id))
+            .unwrap()
+            .is_none(),
+        "batch reviewer must not record an exclusion on the reviewed work item"
+    );
+    let member = db.review_batch_member_for_execution(&reviewer.id).unwrap().unwrap();
+    assert_eq!(member.attempt, 1);
+    assert_eq!(member.requested_driver, "codex");
+}
+
+#[test]
+fn removing_the_alternative_after_a_move_holds_dispatch_instead_of_returning() {
+    use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 99, 1);
+    let product = create_test_product(&db);
+    let first = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    let start = now();
+    let moved = db
+        .requeue_provider_limit(
+            &first,
+            DRIVER_SLUG_BEDROCK,
+            &ProviderLimitSignal {
+                kind: ProviderLimitKind::RateLimit,
+                provider_message: "rate limited".into(),
+                reset_epoch_s: None,
+                retry_after_secs: Some(15 * 60),
+            },
+            start,
+            "terminal 429",
+        )
+        .unwrap()
+        .successor()
+        .unwrap();
+
+    // Remove the alternative after the move and before dispatch.
+    fund_bedrock(&db, 100, 0);
+
+    let err = crate::driver_allocation::decide_execution_driver_for_probe(
+        &db.connect().unwrap(),
+        &moved.work_item_id,
+        moved.kind,
+        None,
+    )
+    .err()
+    .expect("must hold dispatch instead of returning to the excluded provider");
+    let wait = err
+        .downcast_ref::<crate::driver_exhaustion::DriverAllocationWait>()
+        .expect("must return DriverAllocationWait");
+    assert!(wait.provider_rate_limit_exclusion);
+    assert_eq!(wait.drivers, vec![DRIVER_SLUG_BEDROCK.to_owned()]);
+    assert!(wait.until_epoch_s > start);
+}
+
+#[test]
+fn tool_completion_before_terminal_provider_limit_restarts_the_stall_clock() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 99, 1);
+    let product = create_test_product(&db);
+    let first = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    let start = now();
+
+    db.observe_provider_refusal(
+        &first,
+        boss_provider_stall::Refusal {
+            driver: DRIVER_SLUG_BEDROCK,
+            tool_ended_at: Some("2027-01-01T00:00:00Z"),
+            retry_after_secs: None,
+            now: start,
+        },
+    )
+    .unwrap();
+    // Simulate a tool completing since the last sweep, settled immediately
+    // before the terminal provider-limit requeue.
+    db.settle_provider_stall(&first, Some("2027-01-01T00:05:00Z"), false)
+        .unwrap();
+    let exec = db.get_execution(&first).unwrap();
+    let moved = crate::driver::provider_move::begin_move_in(
+        &db.connect().unwrap(),
+        &exec,
+        DRIVER_SLUG_BEDROCK,
+        &bedrock_429_signal(start + 601),
+        start + 601,
+    )
+    .unwrap();
+    assert!(!moved, "a completed tool call restarted the stall clock");
+}

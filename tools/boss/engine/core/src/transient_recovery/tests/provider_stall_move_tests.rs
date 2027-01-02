@@ -303,6 +303,11 @@ async fn a_run_whose_work_cannot_be_saved_is_kept_and_reported() {
     s.refused_twice(&nudger).await;
     s.f.pass(&nudger, 600).await;
     s.assert_kept().await;
+    // Past the backoff and resume-grace deadlines the run is still kept.
+    s.f.pass(&nudger, 661).await;
+    s.assert_kept().await;
+    s.f.pass(&nudger, 960).await;
+    s.assert_kept().await;
     assert!(
         s.f.db
             .list_attention_items(&s.f.exec)
@@ -310,4 +315,250 @@ async fn a_run_whose_work_cannot_be_saved_is_kept_and_reported() {
             .iter()
             .any(|item| item.kind == RECOVERY_FAILED)
     );
+}
+
+#[tokio::test]
+async fn unsaveable_kiro_run_is_not_ended_by_lost_worker_resume_or_spent_throttle_resumes() {
+    // Lost-worker resume error on a non-throttle refusal.
+    let mut s = Stalled::new(Setup {
+        saveable: false,
+        ..MOVABLE
+    })
+    .await;
+    let lost = ResumeError {
+        inner: s.f.nudger(false),
+        error: ResumeTurnError::WorkerLost("pane vanished".into()),
+    };
+    s.refuse(MESSAGE);
+    s.f.pass(&lost, 0).await;
+    s.f.pass(&lost, 600).await;
+    s.assert_kept().await;
+    s.f.pass(&lost, 700).await;
+    s.assert_kept().await;
+
+    // Structured throttle with spent in-place resumes must not escalate.
+    let mut t = Stalled::new(Setup {
+        saveable: false,
+        ..MOVABLE
+    })
+    .await;
+    let nudger = t.f.nudger(false);
+    let throttle_event = |id: &str, at: &str| {
+        serde_json::json!({
+            "id": id,
+            "timestamp": at,
+            "key": "displayError",
+            "value": {
+                "errorType": "ClientThrottleError",
+                "retryErrorType": "THROTTLING",
+                "message": "rate limit exceeded"
+            }
+        })
+    };
+    t.append(throttle_event("err-1", "2027-01-01T00:00:00Z"));
+    t.append(serde_json::json!({
+        "id": "stop-1",
+        "timestamp": "2027-01-01T00:00:01Z",
+        "payload": {"type": "turn_end", "stopReason": "error"}
+    }));
+    t.f.pass(&nudger, 0).await;
+    let key = format!("kiro_credit_recovery.{}", t.f.exec);
+    let mut raw: serde_json::Value = serde_json::from_str(&t.f.db.get_metadata(&key).unwrap().unwrap()).unwrap();
+    raw["throttle_resumes"] = serde_json::json!(3);
+    t.f.db.set_metadata(&key, &raw.to_string()).unwrap();
+    t.f.pass(&nudger, 600).await;
+    t.assert_kept().await;
+    t.f.pass(&nudger, 700).await;
+    t.assert_kept().await;
+}
+
+#[tokio::test]
+async fn pane_only_refusal_suppresses_hang_prompt_and_moves_at_ten_minutes() {
+    let s = Stalled::new(MOVABLE).await;
+    let nudger = s.f.nudger(false);
+    s.f.pass(&nudger, 0).await;
+    assert_eq!(s.f.pass(&nudger, 300).await.nudged, 1);
+    // Simulate a resumed or hang-prompted turn starting without any completed
+    // tool call or assistant line.
+    std::fs::write(
+        &s.f.transcript,
+        r#"{"id":"next-turn","payload":{"type":"turn_start","turnId":"next"}}"#,
+    )
+    .unwrap();
+    s.f.pass(&nudger, 360).await;
+    assert!(
+        s.f.db.provider_stall(&s.f.exec).unwrap().unwrap().waiting,
+        "hang prompt must stay suppressed after a bare turn_start"
+    );
+    s.f.pass(&nudger, 599).await;
+    s.assert_kept().await;
+    s.f.pass(&nudger, 600).await;
+    s.assert_moved().await;
+}
+
+#[tokio::test]
+async fn kill_switch_off_resumes_in_place_and_ignores_exclusions() {
+    struct FlagOff(KiroNudger);
+    #[async_trait]
+    impl WorkerNudger for FlagOff {
+        fn feature_enabled(&self, name: &str) -> bool {
+            name != boss_provider_stall::flags::PROVIDER_STALL_MOVE.name
+        }
+        fn verified_kiro_resume_enabled(&self) -> bool {
+            self.0.verified
+        }
+        async fn capture_worker(&self, id: &str) -> Result<String, String> {
+            self.0.capture_worker(id).await
+        }
+        async fn nudge_worker(&self, id: &str, msg: String) -> Result<(), String> {
+            self.0.nudge_worker(id, msg).await
+        }
+        async fn resume_failed_turn_worker(
+            &self,
+            id: &str,
+            msg: String,
+            interrupted: bool,
+        ) -> Result<(), ResumeTurnError> {
+            self.0.resume_failed_turn_worker(id, msg, interrupted).await
+        }
+        async fn interrupt_credit_worker(&self, id: &str) -> Result<(), String> {
+            self.0.interrupt_credit_worker(id).await
+        }
+    }
+
+    let mut s = Stalled::new(MOVABLE).await;
+    s.f.db.set_provider_stall_move(false).unwrap();
+    let mut exclusions = boss_provider_stall::Exclusions::default();
+    exclusions.exclude("kiro", Some(3_600), s.f.clock);
+    s.f.db
+        .set_metadata(
+            &boss_provider_stall::exclusion_key(&s.work),
+            &serde_json::to_string(&exclusions).unwrap(),
+        )
+        .unwrap();
+    let nudger = FlagOff(s.f.nudger(false));
+    s.refuse("credit_consumption_rate_exceeded retryAfterHintMs: 900000");
+    s.f.pass(&nudger, 0).await;
+    s.assert_kept().await;
+    assert_eq!(s.f.pass(&nudger, 900).await.nudged, 1);
+    s.assert_kept().await;
+}
+
+struct ClaudeNudger {
+    nudged: tokio::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl WorkerNudger for ClaudeNudger {
+    async fn nudge_worker(&self, execution_id: &str, _msg: String) -> Result<(), String> {
+        self.nudged.lock().await.push(execution_id.to_owned());
+        Ok(())
+    }
+}
+
+async fn setup_non_kiro_claude(saveable: bool, prior_retries: i64) -> (Stalled, ClaudeNudger) {
+    let (dir, db) = open_db();
+    let product = create_product(&db);
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        claude: 99,
+        codex: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let work = create_active_chore(&db, &product, "non-kiro rate limit");
+    let transcript = write_transcript(
+        &dir,
+        "claude.jsonl",
+        &[
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: 429 rate_limit_error: Rate limit exceeded"}]}}"#,
+        ],
+    );
+    let repo = JjRepo::new(dir.path());
+    let db = Arc::new(db);
+    let exec = create_running_execution(&db, &work, &transcript, prior_retries);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = 'claude', workspace_path = ?2 WHERE id = ?1",
+            rusqlite::params![exec, repo.worker.to_str().unwrap()],
+        )
+        .unwrap();
+    if saveable {
+        let record = boss_engine_recovery_fixtures::create(&LocalJj, &repo.worker, &exec, "local")
+            .await
+            .unwrap();
+        db.record_execution_bookmark(&record).unwrap();
+    }
+    let live = LiveWorkerStateRegistry::new();
+    let coordinator = make_coordinator(db.clone(), 2);
+    let worker = coordinator.worker_pool().claim_worker(&exec, None).await.unwrap();
+    let slot = boss_execution_contracts::slot_id_from_worker_id(&worker).unwrap();
+    register_idle_slot(&live, slot, &exec, &work);
+    (
+        Stalled {
+            f: Fixture {
+                _dir: dir,
+                db,
+                live,
+                coordinator,
+                exec,
+                transcript,
+                reaper: RecordingReaper::new(),
+                clock: now(),
+                throttle: Default::default(),
+                cube: leasing(&repo.worker),
+            },
+            repo,
+            work,
+            slot,
+            rows: Vec::new(),
+        },
+        ClaudeNudger {
+            nudged: Default::default(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn non_kiro_run_whose_work_cannot_be_saved_is_nudged_without_ending() {
+    let (s, nudger) = setup_non_kiro_claude(false, 0).await;
+    s.f.pass(&nudger, 0).await;
+    s.assert_kept().await;
+    assert_eq!(s.f.pass(&nudger, 600).await.nudged, 1);
+    s.assert_kept().await;
+    // Bounded interval suppresses an immediate repeat nudge.
+    assert_eq!(s.f.pass(&nudger, 660).await.nudged, 0);
+    s.assert_kept().await;
+    // After the interval elapses, another nudge is sent without ending the run.
+    assert_eq!(s.f.pass(&nudger, 900).await.nudged, 1);
+    s.assert_kept().await;
+}
+
+#[tokio::test]
+async fn non_kiro_rate_limit_with_exhausted_retries_waits_to_move_instead_of_escalating() {
+    let (s, nudger) = setup_non_kiro_claude(true, 3).await;
+    let out = s.f.pass(&nudger, 0).await;
+    assert_eq!(out.escalated, 0);
+    s.assert_kept().await;
+    let out = s.f.pass(&nudger, 599).await;
+    assert_eq!(out.escalated, 0);
+    s.assert_kept().await;
+    s.f.pass(&nudger, 600).await;
+    assert_eq!(s.f.reaper.reaped_ids().await, vec![s.f.exec.clone()]);
+    assert_eq!(
+        s.f.db.get_execution(&s.f.exec).unwrap().status,
+        ExecutionStatus::Orphaned
+    );
+    let successor = s.successor().expect("moved to codex");
+    let driver: String =
+        s.f.db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT driver FROM work_executions WHERE id = ?1",
+                [&successor.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(driver, "codex");
 }

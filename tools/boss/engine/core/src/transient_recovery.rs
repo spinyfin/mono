@@ -429,7 +429,12 @@ async fn process_state(
     // Terminal executions are settled (completion path / dead-PID
     // sweep / a prior recovery pass handled them).
     if execution.status.is_terminal() {
-        for prefix in ["kiro_credit_recovery", "kiro_pending_resume", "provider_stall"] {
+        for prefix in [
+            "kiro_credit_recovery",
+            "kiro_pending_resume",
+            "provider_stall",
+            "provider_stall_save_failed_nudge",
+        ] {
             if let Err(error) = work_db.delete_metadata(&format!("{prefix}.{execution_id}")) {
                 tracing::warn!(execution_id, %error, "could not clean settled run recovery");
             }
@@ -547,6 +552,7 @@ async fn process_state(
 
     // A short rate limit is not requeued below, so a run that keeps being
     // refused for one is moved here once its stall is due.
+    let mut rate_limit_stall_pending = false;
     if !skip_provider_quota_hold
         && let Some(driver) = inspection.driver.as_deref()
         && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
@@ -565,8 +571,25 @@ async fn process_state(
             occupancy,
         )
         .await;
-        if stall != provider_stall_move::Stall::Stay {
-            return;
+        match stall {
+            provider_stall_move::Stall::Moved => return,
+            provider_stall_move::Stall::SaveFailed => {
+                provider_stall_move::nudge_after_save_failed(
+                    cx,
+                    &execution,
+                    &state,
+                    name,
+                    &error_text,
+                    now_epoch_secs,
+                    outcome,
+                )
+                .await;
+                return;
+            }
+            provider_stall_move::Stall::Stay => {
+                rate_limit_stall_pending =
+                    provider_stall_move::move_pending(cx, &execution.id, name, &signal, now_epoch_secs);
+            }
         }
     }
 
@@ -812,6 +835,16 @@ async fn process_state(
             outcome.resumed += 1;
         }
         RecoveryDecision::Escalate { reason } => {
+            // Do not escalate a rate-limited run on exhausted retries when a
+            // stall is recorded and another provider can take it once due.
+            if reason == EscalateReason::RetriesExhausted && rate_limit_stall_pending {
+                tracing::info!(
+                    execution_id,
+                    work_item_id = %work_item_id,
+                    "transient-recovery: holding retries-exhausted escalation until provider rate-limit stall is due",
+                );
+                return;
+            }
             let kind = match reason {
                 EscalateReason::Permanent => ATTENTION_KIND_RECOVERY_PERMANENT,
                 EscalateReason::RetriesExhausted => ATTENTION_KIND_RECOVERY_EXHAUSTED,

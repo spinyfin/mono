@@ -573,6 +573,16 @@ impl WorkerCompletionHandler {
             return self.finalize_driver_terminal_error(execution, &recovered.raw).await;
         };
         let reason = format!("{driver} provider limit: {}", recovered.detail);
+        if let Some(ended_at) = self
+            .live_worker_states
+            .as_ref()
+            .and_then(|states| states.activity_watermark_for_run(&execution.id))
+            && let Err(error) = self
+                .work_db
+                .settle_provider_stall(&execution.id, Some(&ended_at), false)
+        {
+            tracing::warn!(execution_id = %execution.id, %error, "could not settle provider stall before requeue");
+        }
         let teardown = self.begin_teardown(&execution.id);
         let requeue = if record_driver_exhaustion {
             self.work_db

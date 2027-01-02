@@ -195,7 +195,7 @@ A run that a provider keeps refusing for a rate limit does not stay on that prov
 
 Before the run ends, its committed and uncommitted work is saved to the execution's recovery bookmarks, and the next run continues from it. If the work cannot be saved the run is kept and the execution gets a recovery-failed attention. A move does not count against the work's retry budget and does not end an active merge request on the PR. The work does not go back to the refusing provider for an hour, or for as long as the provider's retry hint says if that is longer.
 
-A run keeps today's behaviour (a Kiro run backs off and resumes in place) when its work is pinned to the provider, by a task driver or a product default driver, or when no other eligible provider can take it. Quota exhaustion is handled as described above and is not affected.
+A run stays with its provider and uses the ordinary recovery (a Kiro run backs off and resumes in place) when its work is pinned to the provider, by a task driver or a product default driver, or when no other eligible provider can take it. If the alternative disappears after a move and before dispatch, the successor is held until the exclusion expires or an alternative returns rather than going back to the refusing provider. Quota exhaustion is handled as described above and is not affected.
 
 The suspected-hang prompt is not sent to a run that the engine knows is waiting on a provider rate limit.
 

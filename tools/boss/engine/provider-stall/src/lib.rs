@@ -141,6 +141,14 @@ impl Exclusions {
     pub fn excludes(&self, driver: &str, now: i64) -> bool {
         self.0.iter().any(|entry| entry.driver == driver && entry.until > now)
     }
+
+    pub fn excluded_until(&self, driver: &str, now: i64) -> Option<i64> {
+        self.0
+            .iter()
+            .filter(|entry| entry.driver == driver && entry.until > now)
+            .map(|entry| entry.until)
+            .max()
+    }
 }
 
 #[cfg(test)]

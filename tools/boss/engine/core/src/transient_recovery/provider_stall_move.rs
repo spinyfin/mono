@@ -13,10 +13,18 @@ use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
 use crate::execution_bookmark_recovery::{RECOVERY_FAILED, report_failure};
 use crate::workspace_lease_release::DbPreservation;
 
+/// How long to wait between in-place nudges when a stalled run's work cannot be saved.
+const SAVE_FAILED_NUDGE_INTERVAL_SECS: i64 = 5 * 60;
+
+/// Metadata key recording the last in-place nudge after a failed save.
+fn save_failed_nudge_key(execution_id: &str) -> String {
+    format!("provider_stall_save_failed_nudge.{execution_id}")
+}
+
 /// What [`move_if_due`] did with a refused run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stall {
-    /// No move is due or possible; today's handling applies.
+    /// No move is due or possible; the ordinary recovery handling applies.
     Stay,
     /// The run was handed to the provider-limit requeue.
     Moved,
@@ -58,6 +66,88 @@ pub(super) fn settle(cx: &RecoveryContext<'_>, state: &LiveWorkerState, answered
         .settle_provider_stall(&state.run_id, state.last_tool_ended_at.as_deref(), answered)
     {
         tracing::warn!(execution_id = state.run_id, %error, "could not settle provider stall");
+    }
+}
+
+/// Whether the run currently has a persisted stall waiting on its provider.
+pub(super) fn waiting_stall(cx: &RecoveryContext<'_>, execution_id: &str) -> bool {
+    enabled(cx)
+        && cx
+            .work_db
+            .provider_stall(execution_id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.waiting)
+}
+
+/// Whether a rate-limit stall is recorded for this run and another provider can
+/// take it once the stall comes due.
+pub(super) fn move_pending(
+    cx: &RecoveryContext<'_>,
+    execution_id: &str,
+    driver: &str,
+    signal: &ProviderLimitSignal,
+    now: i64,
+) -> bool {
+    if signal.kind != ProviderLimitKind::RateLimit || !enabled(cx) {
+        return false;
+    }
+    matches!(cx.work_db.provider_stall(execution_id), Ok(Some(_)))
+        && cx
+            .work_db
+            .provider_move_available(execution_id, driver, signal.wait_secs(now), now)
+            .unwrap_or(false)
+}
+
+/// Keep a non-Kiro run whose work could not be saved moving once the provider
+/// limit lifts, by nudging in place at a bounded interval without ending it.
+pub(super) async fn nudge_after_save_failed(
+    cx: &RecoveryContext<'_>,
+    execution: &WorkExecution,
+    state: &LiveWorkerState,
+    driver: &str,
+    error_text: &str,
+    now: i64,
+    outcome: &mut TransientRecoveryOutcome,
+) {
+    if !can_nudge(cx.live_states, state) {
+        return;
+    }
+    let key = save_failed_nudge_key(&execution.id);
+    let last_nudge = cx
+        .work_db
+        .get_metadata(&key)
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.parse::<i64>().ok());
+    if last_nudge.is_some_and(|at| now.saturating_sub(at) < SAVE_FAILED_NUDGE_INTERVAL_SECS) {
+        return;
+    }
+    let clipped = clip(error_text, ERROR_CLIP_BYTES);
+    let msg = format!(
+        "Your previous turn ended on a {driver} rate limit, and your work could not be saved to move \
+         providers. Please retry the last step.\n\nError: {clipped}\n"
+    );
+    if let Err(error) = cx.work_db.set_metadata(&key, &now.to_string()) {
+        tracing::warn!(execution_id = execution.id, %error, "could not record save-failed nudge time");
+    }
+    match cx.nudger.nudge_worker(&execution.id, msg).await {
+        Ok(()) => {
+            outcome.nudged += 1;
+            tracing::info!(
+                execution_id = execution.id,
+                driver,
+                "stalled run could not be saved; nudged in place instead of ending it"
+            );
+        }
+        Err(nudge_err) => {
+            tracing::warn!(
+                execution_id = execution.id,
+                driver,
+                nudge_err,
+                "stalled run could not be saved and in-place nudge failed; keeping the run"
+            );
+        }
     }
 }
 
