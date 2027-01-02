@@ -243,8 +243,12 @@ async fn pre_populated_attempt_log_excerpt_is_not_overwritten() {
     ci_log_reader_hooks::reset();
 }
 
-/// Hangs on the log-tail read only. The full-log and host reads belong to
-/// the triage that runs before the attempt is created, so they answer.
+thread_local! {
+    static FULL_READS: std::sync::atomic::AtomicUsize = const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// Fails the full-log read once for pre-dispatch triage, then hangs on the
+/// full-log read used for the pre-spawn excerpt.
 struct HangingLog;
 
 #[async_trait::async_trait]
@@ -258,7 +262,10 @@ impl CiLogReader for HangingLog {
         std::future::pending().await
     }
     async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
-        anyhow::bail!("no full log")
+        if FULL_READS.with(|reads| reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) == 0 {
+            anyhow::bail!("no full log")
+        }
+        std::future::pending().await
     }
     async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
         Ok((None, None))
@@ -276,6 +283,7 @@ async fn cancelled_log_read_still_leaves_a_revision_for_the_attempt() {
     fn hanging(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
         Box::new(HangingLog)
     }
+    FULL_READS.with(|reads| reads.store(0, std::sync::atomic::Ordering::SeqCst));
     ci_log_reader_hooks::set_factory(Some(hanging));
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();

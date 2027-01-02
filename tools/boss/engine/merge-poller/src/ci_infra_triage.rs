@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use boss_execution_contracts::ExecutionPublisher;
-use boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG;
 use boss_protocol::{
     BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
     CiCurrentFailureSummary, CiExhaustedBudgetRequest, CiFairTestJudgementRequest, CiJobHistorySummary,
@@ -19,8 +18,7 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    ClassifyOptions, JobEvidence, Verdict, classify_job_with_options, clean_buildkite_log,
-    is_ambiguous_for_coordinator,
+    ClassifyOptions, JobEvidence, Verdict, classify_job_with_options, clean_buildkite_log, is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -301,7 +299,6 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         }
     }
     let repair_after_retry = work_db.ci_retry_requires_repair_enabled().unwrap_or(true);
-    let coordinator_enabled = publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG);
     if failures.is_empty() {
         return InfraTriageOutcome::fallback_empty();
     }

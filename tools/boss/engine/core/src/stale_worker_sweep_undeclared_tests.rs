@@ -9,14 +9,6 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
     let workspace = tempfile::tempdir().unwrap();
     let (_db_dir, db, _, chore, execution) = fixture(workspace.path());
     boss_engine_completion::tests::report_pr_created(&db, &execution, "https://github.com/spinyfin/mono/pull/7001");
-    let flags_dir = tempfile::tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
-        flags_dir.path().join("flags.toml"),
-    ));
-    flags.load().unwrap();
-    for flag in ["worker_proposals", "run_done_proposals_seam"] {
-        flags.set(flag, true).unwrap();
-    }
     let states = Arc::new(LiveWorkerStateRegistry::new());
     register_slot(&states, 1, &execution, &chore);
     drive_to_working_idle(&states, 1);
@@ -29,7 +21,6 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
     harness.handler = harness
         .handler
         .with_live_worker_states(states.clone())
-        .with_feature_flags(flags.clone())
         .with_now_fn(now_fn)
         .with_branch_verifier(StubBranchVerifier::ok(&format!("boss/{execution}")));
     let now = boss_engine_utils::epoch_time::now_epoch_secs();

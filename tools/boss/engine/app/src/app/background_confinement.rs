@@ -37,34 +37,6 @@ impl ServerState {
         let mut background_admitted = false;
         match access {
             CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly if presence.background => {
-                if matches!(request, R::TriageFollowupProposal { .. })
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
-                {
-                    return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message:
-                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
-                            .to_owned(),
-                    use_instead: None,
-                });
-                }
-                if matches!(request, R::GetGatekeeperPrFile { .. })
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG)
-                {
-                    return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message:
-                        "Background coordinator pull request file reads are disabled (`bg_coordinator_pr_file_read` is off)."
-                            .to_owned(),
-                    use_instead: None,
-                });
-                }
                 background_admitted = background_read(request)
                     || (matches!(peer, PeerClass::BackgroundCoordinator)
                         && (matches!(request, R::ResolveGatekeeperEvent { .. })
