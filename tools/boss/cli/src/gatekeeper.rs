@@ -664,11 +664,8 @@ impl ResolveArgs {
                     if !self.size_signoff && size_note.is_some() {
                         return Err(CliError::usage("--size-reason requires --size-signoff."));
                     }
-                    if !self.size_signoff && scope_decisions.is_empty() {
-                        return Err(CliError::usage(
-                            "merge-signoff requires --size-signoff and/or at least one --scope-decision (or --scope-decisions-file).",
-                        ));
-                    }
+                    // A human-only plan can use merge-signoff with no size/scope flags;
+                    // the engine validates that case against the stored plan.
                     GatekeeperResolution::ProjectPlanMergeSignoff {
                         size_signoff: self.size_signoff,
                         size_note,
@@ -2097,6 +2094,45 @@ mod tests {
             other => panic!("expected ProjectPlanMergeSignoff, got {other:?}"),
         }
     }
+
+    #[test]
+    fn project_plan_review_human_only_merge_signoff_parses_without_size_or_scope_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = dir.path().join("outcome.json");
+        std::fs::write(&summary, OUTCOME_JSON).unwrap();
+
+        let GatekeeperCommand::Resolve(args) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_plan_human_signoff",
+            "--outcome",
+            "project-plan-review",
+            "--verdict",
+            "merge-signoff",
+            "--summary-file",
+            summary.to_str().unwrap(),
+        ]) else {
+            panic!("expected merge-signoff resolve")
+        };
+        match args.request().unwrap() {
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution:
+                    GatekeeperResolution::ProjectPlanMergeSignoff {
+                        size_signoff,
+                        size_note,
+                        scope_decisions,
+                    },
+                ..
+            } => {
+                assert!(!size_signoff);
+                assert!(size_note.is_none());
+                assert!(scope_decisions.is_empty());
+            }
+            other => panic!("expected ProjectPlanMergeSignoff, got {other:?}"),
+        }
+    }
+
     #[test]
     fn resolve_retry_workspace_parses_exclusion_and_reason() {
         let GatekeeperCommand::Resolve(args) = parse(&[

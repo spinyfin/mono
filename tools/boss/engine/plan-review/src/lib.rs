@@ -9,7 +9,8 @@ pub use summary::validate_summary;
 mod tests;
 
 use boss_protocol::{
-    OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, ProjectPlan, ProjectPlanConvergence, ProjectPlanSize,
+    DesignPlanHumanStep, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion, ProjectPlan,
+    ProjectPlanConvergence, ProjectPlanSize,
 };
 
 pub const APPROVE: &str = "Approve as-is";
@@ -62,7 +63,41 @@ pub fn owner_direction(assessment: &ProjectPlanConvergence) -> Option<String> {
     ))
 }
 
+fn human_steps_block(human_steps: &[DesignPlanHumanStep]) -> String {
+    if human_steps.is_empty() {
+        return String::new();
+    }
+    let clean = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let items = human_steps
+        .iter()
+        .map(|step| {
+            format!(
+                "- [Owner action — human task] {}: {}\n  Why required: {}\n  Why human: {}\n  Done when: {}",
+                clean(&step.title),
+                clean(&step.action),
+                clean(&step.why_required),
+                clean(&step.why_human),
+                clean(&step.done_when),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n\nOwner actions (human tasks — no worker will be started; remove any you do not want before approving):\n{items}"
+    )
+}
+
 pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String], closed: bool) -> OperatorQuestion {
+    convergence_card_with_human_steps(assessment, findings, closed, &[])
+}
+
+pub fn convergence_card_with_human_steps(
+    assessment: &ProjectPlanConvergence,
+    findings: &[String],
+    closed: bool,
+    human_steps: &[DesignPlanHumanStep],
+) -> OperatorQuestion {
+    let human_steps = human_steps_block(human_steps);
     let mut options = Vec::new();
     let alternative = if let Some(approach) = &assessment.simpler_approach {
         let mut proposal = format!(
@@ -108,7 +143,7 @@ pub fn convergence_card(assessment: &ProjectPlanConvergence, findings: &[String]
     OperatorQuestion {
         text: lead.question,
         explanation: format!(
-            "Context:\nWhy the plan is stuck: {}\nAcross reviews: {}\nIs the requirement worth its cost? {}\n{}\n\n{}Approve as-is:\nAccepts the current plan with all open findings unfixed; implementation tasks can be created once the design is merged.\nSend back:\n{}\nRecommendation:\nI recommend {}.{}\nDetails:\nOpen findings:\n{}",
+            "Context:\nWhy the plan is stuck: {}\nAcross reviews: {}\nIs the requirement worth its cost? {}\n{}\n\n{}Approve as-is:\nAccepts the current plan with all open findings unfixed; implementation tasks can be created once the design is merged.{human_steps}\nSend back:\n{}\nRecommendation:\nI recommend {}.{}\nDetails:\nOpen findings:\n{}",
             assessment.cause,
             assessment.trend,
             assessment.cost_assessment,

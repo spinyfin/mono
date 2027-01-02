@@ -104,6 +104,7 @@ pub(super) fn compose_design_directive(
     parent_project: Option<&Project>,
     design_guidance: Option<&str>,
     project_plan_unrequested_scope_review: bool,
+    project_plan_human_steps: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str(&design_guidance_block(design_guidance));
@@ -126,7 +127,7 @@ pub(super) fn compose_design_directive(
     out.push_str("  - **Chosen approach** — the design itself, with enough detail that a follow-up implementation task can be filed against it.\n");
     out.push_str("  - **Risks / open questions** — anything the author wants a human reviewer to land on before implementation starts.\n");
     out.push_str("  - **Proposed implementation task breakdown** — this section is **required** and must be the final section of the doc. It is the machine-findable handoff to scheduling (see below).\n");
-    out.push_str(&project_plan_submission_block());
+    out.push_str(&project_plan_submission_block(project_plan_human_steps));
     out.push_str(&visual_prototype_block());
     out.push_str(&design_discipline_block());
     out.push_str("- the **Proposed implementation task breakdown** section must:\n");
@@ -271,19 +272,28 @@ fn canonical_design_doc_path_line(parent_project: Option<&Project>) -> Option<St
 /// [`project_plan_revision_unchanged_entries`] are built from this constant.
 pub(super) const PROJECT_PLAN_END_TURN_INSTRUCTION: &str = "do not sleep or poll, and do not declare yourself blocked; end your turn now, and the decision will be sent to you.";
 
-/// The JSON submitted to storage is also the source of the doc's breakdown.
-pub(super) fn project_plan_submission_block() -> String {
-    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let end_turn = PROJECT_PLAN_END_TURN_INSTRUCTION;
-    format!(
-        r#"
-- **Store and render the implementation plan before completing a design.** This also applies when revising a design PR; it does not apply to design postmortems or implementation PRs. Successful design completion requires a validated plan stored for the design task.
-  1. Write a temporary JSON plan (do not commit it) with `entries`, `edges`, `merge_order_hints`, `confidence`, and `notes`. Each code entry requires `title`, `kind` (`project_task` or `investigation`), `deliverables` (strings), `likely_changed_files` (strings), `estimated_changed_files`, `estimated_changed_lines`, `effort`, `reasoning`, and `description`. Optional fields are `id` (stable identity kept across later corrections; give every entry a unique id on new plans), `target_repo_remote_url` (explicit repository slug or remote URL; omit to inherit the design repository), `handle`, `ordinal`, `deferred` (default false), `generated_deletions` (`lines` and `paths`), and `human_step`. When this submission corrects a stored plan whose entries have no `id`, include `continues` on the JSON (an array of `{{"new": "...", "previous": "..."}}`) stating which old handle or exact title each new entry continues; the engine does not guess from similar titles. Declare a different repository in `target_repo_remote_url`, never only in the title or description. It must have exactly one active product owner; cross-repository entries are held with a visible repository mismatch; the owner resolves a hold by filing the work in that product, re-creating the held task's blocking edges (both its prerequisites and its dependents) on the replacement, and only then archiving the held task (moving the board card does not change its product). Use `notes` to explain the breakdown size. Edges contain `dependent` and `prerequisite` entry titles or handles (or existing project task ids); merge-order hints contain `task_a`, `task_b`, and `reason`. Confidence is `high`, `medium`, or `low`.
-  - **Human steps (`human_step`) — required manual setup only, high bar.** When approving the plan, an entry with `human_step` becomes a `human_driven` task in the project; no worker is ever started for it. Size and file estimates (`deliverables`, `likely_changed_files`, `estimated_changed_files`, `estimated_changed_lines`) do not apply to human steps. Set `kind` to `"project_task"` and include `"human_step": {{"action": "...", "why_required": "...", "why_human": "...", "done_when": "..."}}` (all four required and non-empty).
+const HUMAN_STEPS_SUBMISSION_GUIDANCE: &str = r#"  - **Human steps (`human_step`) — required manual setup only, high bar.** When approving the plan, an entry with `human_step` becomes a `human_driven` task in the project; no worker is ever started for it. Size and file estimates (`deliverables`, `likely_changed_files`, `estimated_changed_files`, `estimated_changed_lines`) do not apply to human steps. Set `kind` to `"project_task"` and include `"human_step": {"action": "...", "why_required": "...", "why_human": "...", "done_when": "..."}` (all four required and non-empty).
     - Add one **only when all three are true**: (1) without the step, the delivered work does not function or cannot be completed — state what stays broken or switched off; (2) only a person can do it: signing in to an account, accepting terms, creating or exporting a credential, buying something, or touching a device (if an agent could do it with the access it has, an agent does it); (3) it is a specific action with a clear end.
     - **Never a human task:** verifying, testing, reviewing, trying it out, watching results, measuring, taking screenshots, deciding later, merging a PR, or optional improvements. One setup is one task with a checklist, not one task per step. A check may be the last line of a required setup, never the reason for the task.
     - **Required manual setup must have an entry.** If your design describes manual setup the work cannot function without (or says something ships inert until someone completes manual setup), include the matching `human_step` entry. Example: `https://github.com/spinyfin/mono/pull/5798` added a TestFlight release pipeline that cannot work until the owner creates an app record and provisioning profile on Apple's sites, adds four Buildkite secrets, and creates the pipeline — that whole setup belongs in one `human_step` entry with a checklist.
     - **Dependencies go in both directions:** work that needs the setup waits for it, and the setup waits only for what it really needs. Do not hold back setup steps that can be done early.
+"#;
+
+/// The JSON submitted to storage is also the source of the doc's breakdown.
+pub(super) fn project_plan_submission_block(human_steps_enabled: bool) -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let end_turn = PROJECT_PLAN_END_TURN_INSTRUCTION;
+    let human_step_optional = if human_steps_enabled { ", and `human_step`" } else { "" };
+    let human_steps_guidance = if human_steps_enabled {
+        HUMAN_STEPS_SUBMISSION_GUIDANCE
+    } else {
+        ""
+    };
+    format!(
+        r#"
+- **Store and render the implementation plan before completing a design.** This also applies when revising a design PR; it does not apply to design postmortems or implementation PRs. Successful design completion requires a validated plan stored for the design task.
+  1. Write a temporary JSON plan (do not commit it) with `entries`, `edges`, `merge_order_hints`, `confidence`, and `notes`. Each code entry requires `title`, `kind` (`project_task` or `investigation`), `deliverables` (strings), `likely_changed_files` (strings), `estimated_changed_files`, `estimated_changed_lines`, `effort`, `reasoning`, and `description`. Optional fields are `id` (stable identity kept across later corrections; give every entry a unique id on new plans), `target_repo_remote_url` (explicit repository slug or remote URL; omit to inherit the design repository), `handle`, `ordinal`, `deferred` (default false), and `generated_deletions` (`lines` and `paths`){human_step_optional}. When this submission corrects a stored plan whose entries have no `id`, include `continues` on the JSON (an array of `{{"new": "...", "previous": "..."}}`) stating which old handle or exact title each new entry continues; the engine does not guess from similar titles. Declare a different repository in `target_repo_remote_url`, never only in the title or description. It must have exactly one active product owner; cross-repository entries are held with a visible repository mismatch; the owner resolves a hold by filing the work in that product, re-creating the held task's blocking edges (both its prerequisites and its dependents) on the replacement, and only then archiving the held task (moving the board card does not change its product). Use `notes` to explain the breakdown size. Edges contain `dependent` and `prerequisite` entry titles or handles (or existing project task ids); merge-order hints contain `task_a`, `task_b`, and `reason`. Confidence is `high`, `medium`, or `low`.
+{human_steps_guidance}
   2. Render the **same JSON** with `{boss} propose project-plan --file <plan.json> --render-markdown <breakdown.md>`. Rendering alone does not submit or validate the plan. Use the generated Markdown verbatim as the document's final `## Proposed implementation task breakdown` section; do not maintain a second handwritten breakdown.
   3. Publish the complete document in its PR and report that PR with `{boss} propose pr-created` before submitting the plan. The plan review reads the whole document at the PR's current head, so a plan submitted before the design task has a readable PR is rejected, and so is one that changes neither the plan nor the document after a review returned findings. Neither rejection uses a review round.
   4. Submit with `{boss} propose project-plan --file <plan.json>`. Wait for acceptance and fix every validation error before proceeding. Submission stores a plan; it does not create implementation tasks. Re-submitting replaces the design task's previous plan, including from a revision.
@@ -356,7 +366,7 @@ mod plan_prompt_tests {
 
     #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
-        let directive = compose_design_directive(None, None, true);
+        let directive = compose_design_directive(None, None, true, true);
         let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
@@ -373,7 +383,7 @@ mod plan_prompt_tests {
         assert!(directive.contains("That later ask is not itself approval"));
         assert!(!directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
 
-        let legacy_directive = compose_design_directive(None, None, false);
+        let legacy_directive = compose_design_directive(None, None, false, true);
         assert!(legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
         assert!(!legacy_directive.contains("Do not ask the user whether to add it"));
@@ -388,5 +398,20 @@ mod plan_prompt_tests {
             !compose_design_postmortem_directive(None, "/tmp/followups.json", None)
                 .contains("Visual projects — prototype first.")
         );
+    }
+
+    #[test]
+    fn human_steps_submission_guidance_follows_the_kill_switch() {
+        let on = project_plan_submission_block(true);
+        assert!(on.contains("**Human steps (`human_step`)"));
+        assert!(on.contains("Required manual setup must have an entry"));
+        assert!(on.contains("and `human_step`"));
+        assert!(on.contains("\"human_step\": {\"action\":"));
+        assert!(!on.contains("{{\"action\""));
+
+        let off = project_plan_submission_block(false);
+        assert!(!off.contains("Human steps (`human_step`)"));
+        assert!(!off.contains("Required manual setup must have an entry"));
+        assert!(!off.contains("and `human_step`"));
     }
 }

@@ -44,6 +44,19 @@ pub struct ProjectPlanValidationOptions {
     /// duplicate-title and alias errors for that pairing. Design-task title
     /// collisions are never deduplicated.
     pub force_dedup_existing_titles: bool,
+    /// When false, reject any entry carrying `human_step`: the
+    /// `project_plan_human_steps` kill switch is off. Defaults on.
+    pub human_steps_enabled: bool,
+}
+
+impl Default for ProjectPlanValidationOptions {
+    fn default() -> Self {
+        Self {
+            force_dedup_existing_titles: false,
+            human_steps_enabled: true,
+        }
+    }
+}
 }
 
 /// Validate with explicit options for a stored-plan force re-populate.
@@ -156,6 +169,12 @@ pub fn validate_project_plan_with_options(
             }
         }
 
+        if entry.human_step.is_some() && !options.human_steps_enabled {
+            errors.push(ProposalFieldError::new(
+                format!("entries[{index}].human_step"),
+                "human steps are disabled by `project_plan_human_steps`; remove this entry from the plan",
+            ));
+        }
         if let Some(step) = &entry.human_step {
             if entry.kind != TaskKind::ProjectTask {
                 errors.push(ProposalFieldError::new(
@@ -982,6 +1001,37 @@ mod tests {
         // Footprint errors must not fire for human steps.
         assert!(!errors.iter().any(|e| e.message.contains("positive integers")));
         assert!(!errors.iter().any(|e| e.message.contains("likely changed files")));
+    }
+
+    #[test]
+    fn human_steps_kill_switch_rejects_new_human_entries() {
+        let plan = ProjectPlan {
+            entries: vec![human_entry(
+                "Create app record",
+                boss_protocol::ProjectPlanHumanStep {
+                    action: "Create app record.".into(),
+                    why_required: "Uploads need it.".into(),
+                    why_human: "Requires Apple sign-in.".into(),
+                    done_when: "The app record exists.".into(),
+                },
+            )],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One manual setup entry.".into(),
+        };
+        let errors = validate_project_plan_with_options(
+            &plan,
+            &context(&[]),
+            DEFAULT_MAX_TASKS,
+            ProjectPlanValidationOptions {
+                human_steps_enabled: false,
+                ..Default::default()
+            },
+        );
+        let msg = message(&errors, "entries[0].human_step");
+        assert!(msg.contains("project_plan_human_steps"), "{msg}");
+        assert!(msg.contains("remove this entry"), "{msg}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ enum DesignPlanReviewComponentScene {
     static let supportedStates = [
         "size-and-scope",
         "with-human-steps",
+        "human-only",
         "size-only",
         "scope-only",
         "merge-requested",
@@ -57,6 +58,30 @@ enum DesignPlanReviewComponentScene {
     private static func makeSignoff(for state: String) -> WorkDesignPlanSignoff {
         let reviewedHead = "0720827462db0bccbcd08e85eda443fce60f5921"
         switch state {
+        case "human-only":
+            return WorkDesignPlanSignoff(
+                state: .pendingMerge,
+                reviewedPrHeadSha: reviewedHead,
+                currentPrHeadSha: reviewedHead,
+                inScopeEntryCount: 1,
+                deferredEntryCount: 0,
+                estimatedChangedFiles: 2,
+                estimatedChangedLines: 40,
+                sizeSignoffRequired: false,
+                sizeNote: nil,
+                sizeSummary: "1 implementation task (~2 files, ~40 lines)",
+                scopeDecisions: [],
+                humanSteps: [
+                    WorkDesignPlanSignoff.HumanStep(
+                        title: "Create the App Store Connect app record",
+                        action: "Create the app record, accept the agreements, and add the Buildkite secrets.",
+                        whyRequired: "The TestFlight release pipeline ships inert without the app record and secrets.",
+                        whyHuman: "Requires Apple Developer and Buildkite sign-in that a worker does not have.",
+                        doneWhen: "The app record exists and all four Buildkite secrets are saved."
+                    )
+                ],
+                approvalStatement: "Choosing Merge approves this 1-task implementation plan and 1 human task assigned to you for commit 0720827, creating those tasks once the design PR merges."
+            )
         case "with-human-steps":
             return WorkDesignPlanSignoff(
                 state: .pendingMerge,

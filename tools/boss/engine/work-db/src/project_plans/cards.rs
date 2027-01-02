@@ -6,6 +6,7 @@ use boss_protocol::{
 };
 
 /// A card to raise, together with the text the card contract is checked against.
+#[derive(Clone)]
 pub(super) struct PlanOwnerCard {
     pub(super) question: OperatorQuestion,
     /// `question` without the quoted reviewer and plan text. The contract
@@ -17,6 +18,13 @@ pub(super) struct PlanOwnerCard {
 impl PlanOwnerCard {
     pub(super) fn validate(&self) -> Result<(), String> {
         boss_protocol::validate_gatekeeper_card(self.contract_frame.as_ref().unwrap_or(&self.question))
+    }
+
+    pub(super) fn with_contract_frame(question: OperatorQuestion, contract_frame: OperatorQuestion) -> Self {
+        Self {
+            question,
+            contract_frame: Some(contract_frame),
+        }
     }
 }
 
@@ -67,6 +75,7 @@ fn format_human_steps(plan: &ProjectPlan) -> String {
     let items: Vec<String> = plan
         .entries
         .iter()
+        .filter(|entry| !entry.deferred)
         .filter_map(|entry| {
             let step = entry.human_step.as_ref()?;
             Some(format!(
@@ -230,7 +239,7 @@ impl<'a> RoundLimit<'a> {
                     .plan
                     .entries
                     .iter()
-                    .filter(|entry| entry.human_step.is_some())
+                    .filter(|entry| !entry.deferred && entry.human_step.is_some())
                     .map(|entry| entry.title.as_str())
                     .collect(),
             )
@@ -328,7 +337,7 @@ impl<'a> DisclosuresCard<'a> {
                 .plan
                 .entries
                 .iter()
-                .filter(|e| e.human_step.is_some())
+                .filter(|e| !e.deferred && e.human_step.is_some())
                 .map(|e| e.title.as_str())
                 .collect(),
             design_is_closed,

@@ -682,9 +682,18 @@ pub fn validate_project_plan_payload(
     payload: &Value,
     context: &ProjectPlanValidationContext,
     execution_id: &str,
+    human_steps_enabled: bool,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     let (plan, continues) = decode_project_plan(payload)?;
-    let errors = validate_project_plan(&plan, context);
+    let errors = validate_project_plan_with_options(
+        &plan,
+        context,
+        DEFAULT_MAX_TASKS,
+        ProjectPlanValidationOptions {
+            human_steps_enabled,
+            ..Default::default()
+        },
+    );
     if !errors.is_empty() {
         return Err(errors);
     }

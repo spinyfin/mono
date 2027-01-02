@@ -6,7 +6,7 @@ use boss_protocol::{
     ListDependenciesInput, PLANNER_OUTCOME_REJECTED_CYCLE, PLANNER_OUTCOME_REJECTED_INVALID_BREAKDOWN,
     PLANNER_OUTCOME_REJECTED_STALE_PLAN, PLANNER_OUTCOME_REJECTED_TOO_MANY, PLANNER_OUTCOME_STAGED, ProjectPlan,
     ProjectPlanEntry, ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProposalKind, ProposedEdge,
-    ProposedMergeOrderHint, SetProjectDesignDocInput, TaskKind, WorkItem,
+    ProposedMergeOrderHint, SetProjectDesignDocInput, TaskKind, WorkItem, WorkItemPatch,
 };
 
 use crate::work::{CreateExecutionInput, SubmitWorkerProposalInput};
@@ -856,6 +856,16 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
 async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_deps_and_never_dispatches() {
     let db = open();
     let (product_id, project_id, design_id) = seed(&db);
+    // The design has already produced this plan; keep its own row from
+    // becoming the project's first-incomplete execution in the fixture.
+    db.update_work_item(
+        &design_id,
+        WorkItemPatch {
+            autostart: Some(false),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
 
     let mut early_setup = ProjectPlanEntry {
         target_repo_remote_url: None,
@@ -895,8 +905,11 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
     });
     early_setup.ordinal = Some(0);
 
+    let mut standalone = plan_entry("Add release notes");
+    standalone.handle = Some("release-notes".to_owned());
+
     let plan = ProjectPlan {
-        entries: vec![early_setup, code, late_setup],
+        entries: vec![early_setup, code, late_setup, standalone],
         edges: vec![
             ProposedEdge {
                 dependent: "workflow".to_owned(),
@@ -909,7 +922,8 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
         ],
         merge_order_hints: vec![],
         confidence: Confidence::High,
-        notes: "Early setup gates workflow; pipeline setup depends on workflow.".to_owned(),
+        notes: "Early setup gates workflow; pipeline setup depends on workflow; release notes can start immediately."
+            .to_owned(),
     };
     store_project_plan(&db, &design_id, plan);
 
@@ -922,7 +936,7 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
     )
     .await;
     assert!(
-        matches!(outcome, PopulateOutcome::Staged { created: 3, .. }),
+        matches!(outcome, PopulateOutcome::Staged { created: 4, .. }),
         "{outcome:?}"
     );
 
@@ -939,6 +953,7 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
     let apple = by_name("Create Apple app record and profile");
     let workflow = by_name("Add TestFlight workflow");
     let bk = by_name("Add Buildkite secrets and pipeline");
+    let standalone = by_name("Add release notes");
 
     assert!(apple.human_driven);
     assert!(!apple.autostart);
@@ -991,8 +1006,118 @@ async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_dep
         .unwrap();
     assert!(apple_deps.prerequisites.is_empty());
 
-    // Human-driven steps must never have an execution created for them.
+    // Staged tasks start with autostart off, so no execution exists yet. Apply
+    // the same release patch the owner's Release action uses, then reconcile
+    // executions. The human rows must still be skipped; only the code row
+    // without a human prerequisite gets an execution.
+    for task in [&apple, &workflow, &bk, &standalone] {
+        db.update_work_item(
+            &task.id,
+            WorkItemPatch {
+                autostart: Some(true),
+                ..WorkItemPatch::default()
+            },
+        )
+        .unwrap();
+    }
+    db.reconcile_product_executions(&product_id).unwrap();
     assert!(db.list_executions(Some(&apple.id)).unwrap().is_empty());
     assert!(db.list_executions(Some(&bk.id)).unwrap().is_empty());
+    let standalone_executions = db.list_executions(Some(&standalone.id)).unwrap();
+    assert_eq!(standalone_executions.len(), 1);
+    let workflow_before = db.list_executions(Some(&workflow.id)).unwrap();
+    assert_eq!(workflow_before.len(), 1);
+    assert_eq!(workflow_before[0].status, ExecutionStatus::WaitingDependency);
+
+    // Completing the early human step releases only the code that depends on
+    // it; the later human step still never dispatches.
+    db.update_work_item_as_actor(
+        &apple.id,
+        WorkItemPatch {
+            status: Some("active".to_owned()),
+            ..WorkItemPatch::default()
+        },
+        "human",
+    )
+    .unwrap();
+    db.update_work_item_as_actor(
+        &apple.id,
+        WorkItemPatch {
+            status: Some("done".to_owned()),
+            completion_summary: Some("Apple app record and profile are ready.".to_owned()),
+            human_driven: Some(true),
+            ..WorkItemPatch::default()
+        },
+        "human",
+    )
+    .unwrap();
+    match db.get_work_item(&apple.id).unwrap() {
+        WorkItem::Task(task) => assert_eq!(task.status, boss_protocol::TaskStatus::Done),
+        other => panic!("expected Task, got {other:?}"),
+    }
+    assert!(
+        db.gating_prereqs_for(&workflow.id).unwrap().is_empty(),
+        "done human prerequisite must not gate the workflow"
+    );
+    db.reconcile_product_executions(&product_id).unwrap();
+    let workflow_after = db.list_executions(Some(&workflow.id)).unwrap();
+    assert_eq!(workflow_after.len(), 1);
+    assert_eq!(workflow_after[0].status, ExecutionStatus::Ready);
+    assert!(db.list_executions(Some(&bk.id)).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stored_plan_human_steps_are_omitted_when_the_flag_is_off() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    let mut setup = plan_entry("Create Apple app record");
+    setup.handle = Some("apple-setup".to_owned());
+    setup.human_step = Some(boss_protocol::ProjectPlanHumanStep {
+        action: "Create app record.".to_owned(),
+        why_required: "Uploads need it.".to_owned(),
+        why_human: "Requires Apple sign-in.".to_owned(),
+        done_when: "The app record exists.".to_owned(),
+    });
+    let mut code = plan_entry("Add release workflow");
+    code.handle = Some("workflow".to_owned());
+    let plan = ProjectPlan {
+        entries: vec![setup, code],
+        edges: vec![ProposedEdge {
+            dependent: "workflow".to_owned(),
+            prerequisite: "apple-setup".to_owned(),
+        }],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "A stored human step must not become worker work after the kill switch.".to_owned(),
+    };
+    store_project_plan(&db, &design_id, plan);
+    db.set_project_plan_human_steps(false).unwrap();
+
+    let outcome = Populator::run(
+        &db,
+        &PanicSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, PopulateOutcome::Staged { created: 1, .. }),
+        "{outcome:?}"
+    );
+    let tasks = db.list_tasks(&product_id, Some(&project_id), None, false).unwrap();
+    let code_task = tasks
+        .iter()
+        .find(|task| task.name == "Add release workflow")
+        .expect("code task should still materialise");
+    assert!(tasks.iter().all(|task| task.name != "Create Apple app record"));
+    let deps = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: code_task.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert!(deps.prerequisites.is_empty());
 }
 

@@ -46,7 +46,14 @@ pub(super) fn attempt_stored_project_plan(
     } = *params;
     let project = db.get_project(project_id)?;
     let product = db.get_product(product_id)?;
-    let plan = &record.plan;
+    let human_steps_enabled = db.project_plan_human_steps_enabled().unwrap_or(true);
+    let filtered_plan;
+    let plan = if human_steps_enabled {
+        &record.plan
+    } else {
+        filtered_plan = without_human_steps(&record.plan);
+        &filtered_plan
+    };
 
     let doc_ref_summary = build_doc_ref_summary(&project, product.as_ref(), record);
     let input_summary = format!(
@@ -110,6 +117,7 @@ pub(super) fn attempt_stored_project_plan(
         max_tasks,
         ProjectPlanValidationOptions {
             force_dedup_existing_titles: force,
+            human_steps_enabled,
         },
     );
     if !violations.is_empty() {
@@ -267,6 +275,45 @@ fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAt
              and create the implementation tasks manually from the merged design (re-running \
              `boss project plan <project>` will re-read the same stored plan)."
         ),
+    }
+}
+
+/// Remove human-step entries from a plan that was stored while the feature
+/// was on and is being materialised after `project_plan_human_steps` was
+/// turned off. Edges and merge-order hints that touch an omitted entry are
+/// removed with it, so the remaining code work is never blocked by — and a
+/// manual-only entry is never rewritten as — a worker-dispatched task.
+fn without_human_steps(plan: &ProjectPlan) -> ProjectPlan {
+    let mut omitted_aliases = HashSet::new();
+    let mut entries = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        if entry.human_step.is_some() {
+            omitted_aliases.insert(entry.title.trim().to_owned());
+            if let Some(handle) = entry.handle.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                omitted_aliases.insert(handle.to_owned());
+            }
+        } else {
+            entries.push(entry.clone());
+        }
+    }
+    let touches_omitted = |endpoint: &str| omitted_aliases.contains(endpoint.trim());
+    let edges = plan
+        .edges
+        .iter()
+        .filter(|edge| !touches_omitted(&edge.dependent) && !touches_omitted(&edge.prerequisite))
+        .cloned()
+        .collect();
+    let merge_order_hints = plan
+        .merge_order_hints
+        .iter()
+        .filter(|hint| !touches_omitted(&hint.task_a) && !touches_omitted(&hint.task_b))
+        .cloned()
+        .collect();
+    ProjectPlan {
+        entries,
+        edges,
+        merge_order_hints,
+        ..plan.clone()
     }
 }
 

@@ -273,9 +273,53 @@ fn plan_size_excludes_human_steps_and_guidance_checks_both_mistakes() {
     assert_eq!(size.estimated_changed_files, 3);
     assert_eq!(size.estimated_changed_lines, 120);
 
-    let g = guidance::editorial_review_guidance_with_flags(true, true, true, true, true);
+    let g = guidance::editorial_review_guidance_with_flags(true, true, true, true);
     assert!(g.contains("Missing entry:"));
     assert!(g.contains("TestFlight release pipeline"));
     assert!(g.contains("Entry misses the bar:"));
     assert!(g.contains("verify, test, review, try it out, watch results, measure, take screenshots"));
+    assert!(g.contains("Every code row's deliverable"));
+    assert!(g.contains("human_step` entries are exempt"));
+    assert!(g.contains("must use `--verdict merge-signoff`"));
+
+    let human_steps_off = guidance::editorial_review_guidance_with_flags(true, true, true, false);
+    assert!(!human_steps_off.contains("Human steps (`human_step` entries)"));
+    assert!(!human_steps_off.contains("Missing entry:"));
+    assert!(!human_steps_off.contains("must use `--verdict merge-signoff`"));
+
+    // Human steps alone still offer the merge-signoff verdict the
+    // human-step check requires.
+    let human_steps_only = guidance::editorial_review_guidance_with_flags(true, false, false, true);
+    assert!(human_steps_only.contains(guidance::EDITORIAL_REVIEW_MERGE_SIGNOFF_VERDICT_CLAUSE));
+    assert!(human_steps_only.contains(guidance::EDITORIAL_REVIEW_HUMAN_STEP_SIGNOFF_CLAUSE));
+
+    let merge_approval_off = guidance::editorial_review_guidance_with_flags(false, true, true, true);
+    assert!(merge_approval_off.contains("must not use `--verdict approve`"));
+    assert!(merge_approval_off.contains("use `--verdict escalate`"));
+    assert!(!merge_approval_off.contains("must use `--verdict merge-signoff`"));
+}
+
+#[test]
+fn convergence_card_lists_human_steps_before_approve_as_is() {
+    let card = convergence_card_with_human_steps(
+        &assessment(),
+        &["The manual setup is required.".into()],
+        false,
+        &[boss_protocol::DesignPlanHumanStep {
+            title: "Create App Store Connect record".into(),
+            action: "Create the app record and accept the agreements.".into(),
+            why_required: "Uploads fail without it.".into(),
+            why_human: "Requires Apple sign-in.".into(),
+            done_when: "The app record exists.".into(),
+        }],
+    );
+    boss_protocol::validate_gatekeeper_card(&card).unwrap();
+    assert!(card.explanation.contains("Approve as-is:"));
+    assert!(
+        card.explanation
+            .contains("[Owner action — human task] Create App Store Connect record")
+    );
+    assert!(card.explanation.contains("Why required: Uploads fail without it."));
+    assert!(card.explanation.contains("Why human: Requires Apple sign-in."));
+    assert!(card.explanation.contains("Done when: The app record exists."));
 }

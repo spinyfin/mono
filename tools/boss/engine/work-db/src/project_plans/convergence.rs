@@ -116,5 +116,14 @@ pub(super) fn recovered_card(
         .history
         .last()
         .and_then(|round| round.convergence.as_ref())
-        .map(|assessment| boss_plan_review::convergence_card(assessment, &stored.review.findings, closed).into()))
+        .map(|assessment| {
+            let human_steps = super::merge_signoff::in_scope_human_steps(&stored.plan);
+            boss_plan_review::convergence_card_with_human_steps(
+                assessment,
+                &stored.review.findings,
+                closed,
+                &human_steps,
+            )
+            .into()
+        }))
 }

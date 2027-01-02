@@ -199,6 +199,53 @@ fn early_escalation_with_findings_delivers_owner_direction_and_resumes_live_desi
 }
 
 #[test]
+fn convergence_approval_card_lists_human_step_metadata() {
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = plan("Human step convergence");
+    let mut human = plan.entries[0].clone();
+    human.handle = Some("apple-setup".to_owned());
+    human.title = "Create App Store Connect app record".to_owned();
+    human.deliverables.clear();
+    human.likely_changed_files.clear();
+    human.estimated_changed_files = 0;
+    human.estimated_changed_lines = 0;
+    human.human_step = Some(boss_protocol::ProjectPlanHumanStep {
+        action: "Create the app record and accept the agreements.".to_owned(),
+        why_required: "Uploads fail without the app record.".to_owned(),
+        why_human: "Requires Apple Developer sign-in.".to_owned(),
+        done_when: "The app record exists.".to_owned(),
+    });
+    plan.entries.push(human);
+    submit_with_bg(&db, &design, &execution, &plan, "human-convergence");
+    resolve(
+        &db,
+        &design,
+        GatekeeperResolution::ProjectPlanConvergenceEscalation {
+            assessment: assessment(),
+            findings: vec!["The setup is required.".into()],
+        },
+    );
+
+    let question = db.list_operator_questions(&design).unwrap().pop().unwrap().question;
+    assert!(
+        question
+            .explanation
+            .contains("[Owner action — human task] Create App Store Connect app record")
+    );
+    assert!(
+        question
+            .explanation
+            .contains("Why required: Uploads fail without the app record.")
+    );
+    assert!(
+        question
+            .explanation
+            .contains("Why human: Requires Apple Developer sign-in.")
+    );
+    assert!(question.explanation.contains("Done when: The app record exists."));
+}
+
+#[test]
 fn convergence_card_recovery_retains_the_approach_and_approval_still_works() {
     let (_dir, db, design, execution) = fixture();
     submit_with_bg(&db, &design, &execution, &plan("Current"), "current");

@@ -1270,6 +1270,10 @@ struct WorkDesignPlanSignoff: Hashable {
         String(reviewedPrHeadSha.prefix(7))
     }
 
+    private var humanOnlyDisclosures: Bool {
+        !sizeSignoffRequired && scopeDecisions.isEmpty && !humanSteps.isEmpty
+    }
+
     var headline: String {
         switch state {
         case .pendingMerge:
@@ -1277,14 +1281,15 @@ struct WorkDesignPlanSignoff: Hashable {
             case (true, true): return "Plan size & scope approved via Merge"
             case (true, false): return "Plan size approved via Merge"
             case (false, true): return "Scope decisions approved via Merge"
-            case (false, false): return "Implementation plan disclosures"
+            case (false, false):
+                return humanOnlyDisclosures ? "Owner actions included in this plan" : "Implementation plan disclosures"
             }
         case .mergeRequested:
-            return "Plan size & scope approved for queued merge"
+            return humanOnlyDisclosures ? "Owner actions approved for queued merge" : "Plan size & scope approved for queued merge"
         case .staleHead:
-            return "Plan disclosures outdated on updated PR"
+            return humanOnlyDisclosures ? "Owner actions outdated on updated PR" : "Plan disclosures outdated on updated PR"
         case .approved:
-            return "Plan size & scope approved via Merge"
+            return humanOnlyDisclosures ? "Owner actions approved via Merge" : "Plan size & scope approved via Merge"
         }
     }
 

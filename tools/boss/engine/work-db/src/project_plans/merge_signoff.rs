@@ -190,6 +190,23 @@ pub(crate) fn format_size_summary(disclosures: &ProjectPlanMergeDisclosures) -> 
     base
 }
 
+pub(super) fn in_scope_human_steps(plan: &ProjectPlan) -> Vec<DesignPlanHumanStep> {
+    plan.entries
+        .iter()
+        .filter(|entry| !entry.deferred)
+        .filter_map(|entry| {
+            let step = entry.human_step.as_ref()?;
+            Some(DesignPlanHumanStep {
+                title: entry.title.clone(),
+                action: step.action.clone(),
+                why_required: step.why_required.clone(),
+                why_human: step.why_human.clone(),
+                done_when: step.done_when.clone(),
+            })
+        })
+        .collect()
+}
+
 fn format_what_merge_approves(
     disclosures: &ProjectPlanMergeDisclosures,
     human_steps: &[DesignPlanHumanStep],
@@ -207,6 +224,21 @@ fn format_what_merge_approves(
         n => format!(" and {n} human tasks assigned to you"),
     };
     let scope_count = disclosures.scope_decisions.len();
+    if !disclosures.size_signoff_required && scope_count == 0 && !human_steps.is_empty() {
+        let human_noun = if human_steps.len() == 1 { "task" } else { "tasks" };
+        return if disclosures.in_scope_entry_count == 0 {
+            format!(
+                "Choosing Merge approves {} human {human_noun} assigned to you for commit {commit}, creating them once the design PR merges.",
+                human_steps.len(),
+            )
+        } else {
+            format!(
+                "Choosing Merge approves this {}-task implementation plan and {} human {human_noun} assigned to you for commit {commit}, creating those tasks once the design PR merges.",
+                disclosures.in_scope_entry_count,
+                human_steps.len(),
+            )
+        };
+    }
     match (disclosures.size_signoff_required, scope_count) {
         (true, 0) => format!(
             "Choosing Merge approves this {}-task (~{} files) implementation plan{human_clause} for commit {commit} and creates those {task_noun} once the design PR merges.",
@@ -253,10 +285,16 @@ pub(super) fn build_validated_disclosures(
         ));
     }
     if !size_signoff && cleaned_decisions.is_empty() {
-        return Err(refuse(
-            GatekeeperRefusal::InvalidResolution,
-            "merge-signoff requires at least one structured disclosure (--size-signoff and/or --scope-decision); use --verdict approve when neither applies.",
-        ));
+        let has_in_scope_human_step = plan
+            .entries
+            .iter()
+            .any(|entry| !entry.deferred && entry.human_step.is_some());
+        if !has_in_scope_human_step {
+            return Err(refuse(
+                GatekeeperRefusal::InvalidResolution,
+                "merge-signoff requires --size-signoff, at least one --scope-decision, or a plan with an in-scope human_step; use --verdict approve when none applies.",
+            ));
+        }
     }
     let Some(pr_url) = pr_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(refuse(
@@ -674,22 +712,11 @@ fn load_signoff_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
         let Ok(disclosures) = serde_json::from_str::<ProjectPlanMergeDisclosures>(&disc_json) else {
             continue;
         };
+        // Deferred human steps are future scope, not owner work being assigned by
+        // this Merge. They remain in the stored plan and materialise as
+        // deferred tasks, but must not inflate the approval count.
         let human_steps = serde_json::from_str::<ProjectPlan>(&plan_json)
-            .map(|plan| {
-                plan.entries
-                    .into_iter()
-                    .filter_map(|entry| {
-                        let step = entry.human_step?;
-                        Some(DesignPlanHumanStep {
-                            title: entry.title,
-                            action: step.action,
-                            why_required: step.why_required,
-                            why_human: step.why_human,
-                            done_when: step.done_when,
-                        })
-                    })
-                    .collect()
-            })
+            .map(|plan| in_scope_human_steps(&plan))
             .unwrap_or_default();
         let approval = app_json
             .as_deref()
