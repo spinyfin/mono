@@ -171,12 +171,7 @@ order: sequential
   bundle_id: dev.spinyfin.bossios
   app_id: "6739000001"
   marketing_version: "1.0.0"
-  all_of:
-    - kind: buildkite_api
-      org: flunge
-      pipeline: mono-boss-ios-release
-    - kind: asc_api
-      endpoint: /v1/builds?filter[app]=6739000001&limit=1
+  enabled_env: BOSS_IOS_TESTFLIGHT_ENABLED
   ```
 
 - [ ] Install on iPhone and connect {#phone-connect who=person after=enable-and-build}

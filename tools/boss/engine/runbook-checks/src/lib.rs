@@ -119,6 +119,15 @@ pub struct CheckEvaluation {
 }
 
 impl CheckEvaluation {
+    pub fn in_progress(summary: impl Into<String>) -> Self {
+        Self {
+            outcome: CheckOutcome::InProgress,
+            summary: summary.into(),
+            detail: None,
+            poll_hints: Vec::new(),
+        }
+    }
+
     pub fn pass(summary: impl Into<String>) -> Self {
         Self {
             outcome: CheckOutcome::Pass,

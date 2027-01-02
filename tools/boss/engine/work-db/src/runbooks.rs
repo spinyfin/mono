@@ -234,8 +234,9 @@ impl WorkDb {
             "check definition changed while evaluation was running"
         );
         let in_flight = matches!(previous.state, StepState::AwaitingApproval | StepState::AgentRunning);
-        let preserve_in_flight =
-            result.outcome != CheckOutcome::Pass && result.reason != CheckReason::PostAction && in_flight;
+        let preserve_in_flight = result.outcome != CheckOutcome::Pass
+            && (result.reason != CheckReason::PostAction || result.outcome == CheckOutcome::InProgress)
+            && in_flight;
         let state = if preserve_in_flight {
             match previous.state {
                 StepState::AwaitingApproval => "AWAITING_APPROVAL",
@@ -249,6 +250,8 @@ impl WorkDb {
         } else {
             match result.outcome {
                 CheckOutcome::Pass => "CHECKED",
+                CheckOutcome::InProgress if previous.state == StepState::Checked => "CHECKED",
+                CheckOutcome::InProgress => "READY",
                 _ if previous.satisfied_at.is_some() => "REGRESSED",
                 CheckOutcome::NotYetPresent
                     if result.reason == CheckReason::Passive

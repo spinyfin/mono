@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use boss_engine_storage_values::runbook::StepClaim;
 use boss_engine_storage_values::runbook::{
     CheckOutcome, CheckReason, LocalSigningFacts, RunbookCheckResult, RunbookStepState, StepEvidenceDetail, StepState,
     VerifiedBuild,
@@ -14,6 +15,7 @@ use boss_runbook_checks::buildkite_api::{
 };
 use boss_runbook_checks::poller::ActiveBuildPoller;
 use boss_runbook_checks::{CheckRunner, CheckRunnerConfig, CheckTriggerReason, RunCheckRequest, RunCheckResponse};
+use boss_runbook_format::CheckSpec;
 use boss_runbook_format::Runbook;
 use boss_work_db::{
     CreateChoreInput, CreatePairedClientInviteInput, CreateProductInput, RedeemPairedClientInviteInput, WorkDb,
@@ -165,6 +167,282 @@ kind: runbook
   endpoint: /v1/profiles?limit=1
   ```
 "#
+}
+
+fn release_markdown() -> &'static str {
+    r#"---
+kind: runbook
+---
+- [ ] Release {#release who=agent after=none}
+
+  Verify the release.
+
+  ```runbook-check
+  kind: composite
+  mode: testflight_release
+  org: flunge
+  pipeline: release
+  branch: main
+  enabled_env: RELEASE_ENABLED
+  bundle_id: dev.spinyfin.bossios
+  app_id: "123"
+  marketing_version: "1.0.0"
+  ```
+"#
+}
+
+#[tokio::test]
+async fn claimed_release_stays_ready_while_build_or_upload_is_in_progress() {
+    for pinned in [false, true] {
+        for (build_state, asc_state) in [
+            ("scheduled", None),
+            ("running", None),
+            ("passed", Some("PROCESSING")),
+            ("passed", None),
+        ] {
+            if !pinned && build_state == "passed" && asc_state.is_none() {
+                continue; // A manual passed build may be an hourly no-op with no upload.
+            }
+            let (_dir, db) = open_db();
+            let task = create_human_task(&db, "Release progress");
+            let md = release_markdown();
+            let definition = parse_runbook(md);
+            let run = db.reconcile_runbook(&task, md, None).unwrap();
+            db.record_runbook_claim(
+                &run,
+                "release",
+                &StepClaim {
+                    actor: "agent".into(),
+                    at: "2027-01-01T00:00:00Z".into(),
+                    note: if pinned {
+                        r#"{"pinned_build_number":42}"#
+                    } else {
+                        "Release started"
+                    }
+                    .into(),
+                },
+            )
+            .unwrap();
+            let server = MockServer::start().await;
+            Mock::given(path("/v2/organizations/flunge/pipelines/release"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"env": {"RELEASE_ENABLED": "1"}})))
+                .mount(&server)
+                .await;
+            let build = json!({"number": 42, "state": build_state, "branch": "main"});
+            Mock::given(path("/v2/organizations/flunge/pipelines/release/builds/42"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(build.clone()))
+                .mount(&server)
+                .await;
+            Mock::given(path("/v2/organizations/flunge/pipelines/release/builds"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([build])))
+                .mount(&server)
+                .await;
+            let data = asc_state
+                .map(|state| {
+                    vec![json!({
+                        "id": "build", "attributes": {"version": "42", "processingState": state, "expired": false}
+                    })]
+                })
+                .unwrap_or_default();
+            Mock::given(path("/builds"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+                .mount(&server)
+                .await;
+            let poller = ActiveBuildPoller::default();
+            poller.set_subscribers(&run, 1).await;
+            let runner = CheckRunner::new(
+                db.clone(),
+                CheckRunnerConfig::default(),
+                Some(Arc::new(
+                    HttpAscClient::with_base_url(server.uri(), Arc::new(StaticJwt)).unwrap(),
+                )),
+                Some(Arc::new(
+                    HttpBuildkiteClient::with_base_url(server.uri(), "token").unwrap(),
+                )),
+                poller,
+            );
+            runner.register_run(&task, definition.clone()).await;
+            for reason in [CheckTriggerReason::PostAction, CheckTriggerReason::Explicit] {
+                let response = runner
+                    .run_step(
+                        &definition,
+                        RunCheckRequest::builder()
+                            .work_item_id(&task)
+                            .step_id("release")
+                            .reason(reason)
+                            .build(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.outcome,
+                    Some(CheckOutcome::InProgress),
+                    "{pinned} {build_state} {asc_state:?}"
+                );
+                assert_eq!(step_state(&db, &task, "release").state, StepState::Ready);
+            }
+            let responses = runner
+                .tick_poller(Instant::now() + Duration::from_secs(31))
+                .await
+                .unwrap();
+            assert!(!responses.is_empty());
+            assert_eq!(responses[0].outcome, Some(CheckOutcome::InProgress));
+            let state = step_state(&db, &task, "release");
+            assert_eq!(state.state, StepState::Ready);
+            assert!(state.satisfied_at.is_none());
+            assert!(state.failure_reason.is_none());
+            assert!(state.evidence_summary.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn buildkite_rejects_unknown_or_malformed_expectations_before_requesting() {
+    let server = MockServer::start().await;
+    let adapter = BuildkiteApiAdapter::new(Arc::new(
+        HttpBuildkiteClient::with_base_url(server.uri(), "token").unwrap(),
+    ));
+    for extra in [
+        json!({"expect_schedule_crno": "0 * * * *"}),
+        json!({"expect_en": {"ENABLED": "0"}}),
+        json!({"expect_env": "ENABLED=0"}),
+        json!({"required_secrets": []}),
+        json!({"required_secrets": ["KEY", 3]}),
+        json!({"required_secrets": "KEY"}),
+        json!({"required_secrets": [""]}),
+        json!({"required_secrets": ["KEY"], "expect_env": {"ENABLED": "0"}}),
+    ] {
+        let mut value = json!({"kind": "buildkite_api", "org": "flunge", "pipeline": "release"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let spec: CheckSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            adapter.evaluate(&spec).await.unwrap().outcome,
+            CheckOutcome::FailMalformed
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pipeline_checks_exact_repository_and_uploaded_yaml() {
+    let server = MockServer::start().await;
+    let adapter = BuildkiteApiAdapter::new(Arc::new(
+        HttpBuildkiteClient::with_base_url(server.uri(), "token").unwrap(),
+    ));
+    let spec: CheckSpec = serde_json::from_value(json!({
+        "kind": "buildkite_api", "org": "flunge", "pipeline": "release",
+        "repository": "spinyfin/mono",
+        "expect_pipeline_file": ".buildkite/pipeline-boss-ios-release.yml"
+    }))
+    .unwrap();
+    for (repository, command, expected) in [
+        (
+            "git@github.com:spinyfin/mono.git",
+            "buildkite-agent pipeline upload .buildkite/pipeline-boss-ios-release.yml",
+            CheckOutcome::Pass,
+        ),
+        (
+            "https://github.com/SPINYFIN/mono.git",
+            "buildkite-agent pipeline upload .buildkite/pipeline-boss-ios-release.yml",
+            CheckOutcome::Pass,
+        ),
+        (
+            "git@github.com:spinyfin/mono-anything.git",
+            "buildkite-agent pipeline upload .buildkite/pipeline-boss-ios-release.yml",
+            CheckOutcome::FailMalformed,
+        ),
+        (
+            "git@github.com:spinyfin/mono.git",
+            "buildkite-agent pipeline upload .buildkite/pipeline.yml",
+            CheckOutcome::FailMalformed,
+        ),
+        (
+            "git@github.com:spinyfin/mono.git",
+            "echo buildkite-agent pipeline upload .buildkite/pipeline-boss-ios-release.yml",
+            CheckOutcome::FailMalformed,
+        ),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "repository": repository, "configuration": format!("steps:\n  - command: {command}\n")
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            adapter.evaluate(&spec).await.unwrap().outcome,
+            expected,
+            "{repository} {command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn credential_errors_preserve_checked_evidence_and_active_poll() {
+    for kind in ["asc_api", "buildkite_api"] {
+        for status in [401, 403] {
+            let (_dir, db) = open_db();
+            let task = create_human_task(&db, "Credential unavailable");
+            let md = if kind == "asc_api" {
+                asc_profile_md().to_owned()
+            } else {
+                asc_profile_md().replace(
+                    "kind: asc_api\n  endpoint: /v1/profiles?limit=1",
+                    "kind: buildkite_api\n  pipeline: release",
+                )
+            };
+            let definition = parse_runbook(&md);
+            let run = db.reconcile_runbook(&task, &md, None).unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+                .mount(&server)
+                .await;
+            let poller = ActiveBuildPoller::default();
+            poller.set_subscribers(&run, 1).await;
+            let runner = CheckRunner::new(
+                db.clone(),
+                CheckRunnerConfig::default(),
+                Some(Arc::new(
+                    HttpAscClient::with_base_url(server.uri(), Arc::new(StaticJwt)).unwrap(),
+                )),
+                Some(Arc::new(
+                    HttpBuildkiteClient::with_base_url(server.uri(), "token").unwrap(),
+                )),
+                poller.clone(),
+            );
+            runner.register_run(&task, definition.clone()).await;
+            let request = || {
+                RunCheckRequest::builder()
+                    .work_item_id(&task)
+                    .step_id("agreements")
+                    .reason(CheckTriggerReason::Explicit)
+                    .build()
+            };
+            assert_eq!(
+                runner.run_step(&definition, request()).await.unwrap().outcome,
+                Some(CheckOutcome::Pass)
+            );
+            let before = step_state(&db, &task, "agreements");
+            server.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            poller.arm(&task, &run, "agreements", false, Instant::now()).await;
+            let response = runner.run_step(&definition, request()).await.unwrap();
+            assert!(response.unavailable);
+            assert!(response.summary.unwrap().contains("credential needs attention"));
+            let after = step_state(&db, &task, "agreements");
+            assert_eq!(after.state, StepState::Checked);
+            assert_eq!(after.evidence_summary, before.evidence_summary);
+            assert_eq!(after.satisfied_at, before.satisfied_at);
+            assert!(poller.get(&run, "agreements").await.is_some());
+        }
+    }
 }
 
 #[tokio::test]
@@ -693,12 +971,7 @@ kind: runbook
   bundle_id: dev.spinyfin.bossios
   app_id: "6739000001"
   marketing_version: "1.0.0"
-  all_of:
-    - kind: buildkite_api
-      org: flunge
-      pipeline: mono-boss-ios-release
-    - kind: asc_api
-      endpoint: /v1/builds?filter[app]=6739000001&limit=1
+  enabled_env: BOSS_IOS_TESTFLIGHT_ENABLED
   ```
 "#;
     let def = parse_runbook(md);
@@ -1069,7 +1342,7 @@ kind: runbook
 
 #[tokio::test]
 async fn buildkite_secret_policy_and_pagination() {
-    // C9: build_branch + list values
+    // Branch constraints also accept list values.
     assert_eq!(
         secret_policy_admits_pipeline(
             Some("- pipeline_slug: mono-boss-ios-release\n  build_branch: develop\n"),

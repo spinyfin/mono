@@ -16,6 +16,7 @@ boss-single-flight = { path = "../single-flight" }
 boss-work-db = { path = "../work-db" }
 chrono = { workspace = true }
 futures = { workspace = true }
+git-utils = { path = "../../../../lib/rust/git_utils" }
 http-retry = { package = "spinyfin-http-retry", path = "../../../../lib/rust/http_retry" }
 regex = { workspace = true }
 reqwest = { workspace = true }

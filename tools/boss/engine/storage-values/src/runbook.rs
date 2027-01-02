@@ -102,6 +102,8 @@ pub struct RunbookStepEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckOutcome {
     Pass,
+    /// Work is still running; this is evidence, not a failed check.
+    InProgress,
     NotYetPresent,
     FailMalformed,
 }

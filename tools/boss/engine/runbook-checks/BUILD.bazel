@@ -6,6 +6,7 @@ package(default_visibility = ["//visibility:private"])
 exports_files(["Cargo.toml"])
 
 DEPS = [
+    "//lib/rust/git_utils",
     "//lib/rust/http_retry",
     "//tools/boss/engine/live-status-redact",
     "//tools/boss/engine/single-flight",
@@ -65,9 +66,9 @@ rust_test(
 )
 
 rust_test(
-    name = "review_fixes_test",
+    name = "check_lifecycle_test",
     size = "small",
-    srcs = ["tests/review_fixes_test.rs"],
+    srcs = ["tests/check_lifecycle_test.rs"],
     aliases = TEST_ALIASES,
     edition = "2024",
     deps = [":runbook-checks"] + TEST_DEPS + all_crate_deps(

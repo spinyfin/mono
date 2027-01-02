@@ -566,6 +566,53 @@ fn projection(db: &WorkDb, id: &str) -> Option<boss_protocol::NavigatorRunbook> 
 }
 
 #[test]
+fn in_progress_preserves_verified_truth_and_active_action_states() {
+    for reason in [CheckReason::Passive, CheckReason::Explicit, CheckReason::PostAction] {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let source = checked_step("release") + &manual_step();
+        let run = db.reconcile_runbook(&id, &source, None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        let mut progress = result(&db, &id, "release", CheckOutcome::InProgress);
+        progress.reason = reason;
+        progress.summary = "Build is running".into();
+
+        db.record_runbook_action(
+            &run,
+            "release",
+            &digest,
+            &RunbookActionUpdate::AwaitingApproval {
+                proposal_json: r#"{"target":"release"}"#.into(),
+            },
+        )
+        .unwrap();
+        db.record_runbook_check(&run, "release", &progress).unwrap();
+        let awaiting = state(&db, &id, "release");
+        assert_eq!(awaiting.state, StepState::AwaitingApproval);
+        assert!(awaiting.pending_proposal_json.is_some());
+
+        db.record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Running)
+            .unwrap();
+        db.record_runbook_check(&run, "release", &progress).unwrap();
+        assert_eq!(state(&db, &id, "release").state, StepState::AgentRunning);
+        db.record_runbook_action(&run, "release", &digest, &RunbookActionUpdate::Finished)
+            .unwrap();
+        db.record_runbook_check(&run, "release", &progress).unwrap();
+        assert_eq!(state(&db, &id, "release").state, StepState::Ready);
+
+        db.record_runbook_check(&run, "release", &result(&db, &id, "release", CheckOutcome::Pass))
+            .unwrap();
+        let checked = state(&db, &id, "release");
+        db.record_runbook_check(&run, "release", &progress).unwrap();
+        let refreshed = state(&db, &id, "release");
+        assert_eq!(refreshed.state, StepState::Checked);
+        assert_eq!(refreshed.satisfied_at, checked.satisfied_at);
+        assert_eq!(refreshed.evidence_summary.as_deref(), Some("Build is running"));
+        assert!(refreshed.failure_reason.is_none());
+    }
+}
+
+#[test]
 fn runbooks_reconcile_preserves_truth_and_claims_are_not_truth() {
     let (_dir, db) = open_db();
     let id = task(&db);
