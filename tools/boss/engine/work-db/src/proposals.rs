@@ -430,6 +430,16 @@ impl WorkDb {
                 }));
             }
 
+            // An open question resent from an earlier run costs no allowance. That
+            // is decided once, here, and stored on the row, so a later answer
+            // cannot start charging it and no other kind's total ever includes it.
+            let exempt_design_question_resend = input.kind == ProposalKind::DesignQuestion
+                && crate::design_questions::is_open_design_question_resend(
+                    &tx,
+                    input.execution_id,
+                    input.payload_json,
+                )?;
+
             if flags.engine_report_at_limit {
                 if !crate::run_report_limit::is_pending_in_tx(&tx, input.execution_id)? {
                     return Ok(Err(ProposalSubmissionError::new(
@@ -438,24 +448,7 @@ impl WorkDb {
                     )));
                 }
             } else {
-                let mut counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
-                let exempt_design_question_resend = if input.kind == ProposalKind::DesignQuestion {
-                    if crate::design_questions::is_open_design_question_resend(
-                        &tx,
-                        input.execution_id,
-                        input.payload_json,
-                    )? {
-                        true
-                    } else {
-                        let resends =
-                            crate::design_questions::count_prior_open_design_question_resends(&tx, input.execution_id)?;
-                        counts.for_kind = counts.for_kind.saturating_sub(resends as _);
-                        counts.total = counts.total.saturating_sub(resends as _);
-                        false
-                    }
-                } else {
-                    false
-                };
+                let counts = count_proposals_in_tx(&tx, input.execution_id, input.kind)?;
                 if !exempt_design_question_resend && let Err(refusal) = check_rate_caps(input.kind, counts) {
                     if input.kind != ProposalKind::RunDone || !flags.run_report_limit_resolution {
                         return Ok(Err(refusal));
@@ -625,8 +618,9 @@ impl WorkDb {
             tx.execute(
                 "INSERT INTO worker_proposals
                      (id, execution_id, work_item_id, kind, payload_json,
-                      idempotency_key, state, applied_ref, decided_by, decision_reason, decided_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                      idempotency_key, state, applied_ref, decided_by, decision_reason, decided_at, created_at,
+                      allowance_retired)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id,
                     input.execution_id,
@@ -640,6 +634,7 @@ impl WorkDb {
                     decision_reason,
                     decided_at,
                     now,
+                    exempt_design_question_resend,
                 ],
             )?;
             if input.kind == ProposalKind::RunDone && state == ProposalState::Applied {

@@ -6,6 +6,7 @@
 //! check — see the module's call sites in `compose_execution_prompt`.
 
 use crate::work::Project;
+use boss_shell_quote::shell_quote;
 
 const VISUAL_PROTOTYPE_RULE: &str = include_str!(env!("VISUAL_PROTOTYPE_RULE"));
 
@@ -274,27 +275,38 @@ pub(super) fn design_revision_questions_block(
         "- **Open design questions — send the full open set if you send any.** If this run sends any `{boss} propose design-question`, resend every question that is still open as well as any new one (resends of already-open questions do not count against the per-execution cap). Any open proposal-backed question omitted from this run's proposals is withdrawn when the run finishes. If you have no changes to the open questions, do not send any `propose design-question`.\n"
     );
     if !open_questions.is_empty() {
-        out.push_str("  Currently open proposal-backed questions (resend verbatim to keep them open):\n");
+        out.push_str(
+            "  Currently open proposal-backed questions. To keep them open, run each command below verbatim:\n",
+        );
         for question in open_questions {
-            let cli_type = question.question_type.replace('_', "-");
-            let choices = if question.choices.is_empty() {
-                String::new()
-            } else {
-                question
-                    .choices
-                    .iter()
-                    .map(|choice| format!(" --choices {}", serde_json::to_string(choice).unwrap_or_default()))
-                    .collect::<String>()
-            };
-            out.push_str(&format!(
-                "  - `{boss} propose design-question --type {cli_type} --question {prompt}{choices} --heading {heading} --recommendation {recommendation}`\n",
-                prompt = serde_json::to_string(&question.prompt).unwrap_or_default(),
-                heading = serde_json::to_string(&question.heading).unwrap_or_default(),
-                recommendation = serde_json::to_string(&question.recommendation).unwrap_or_default(),
-            ));
+            out.push_str(&design_question_resend_block(question));
         }
     }
     out
+}
+
+/// One resend command in its own fenced block. Values are POSIX-quoted so the
+/// shell passes them through unchanged, and the content is not indented because
+/// indentation would become part of a multi-line value.
+fn design_question_resend_block(question: &boss_protocol::DesignQuestionProposalPayload) -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let mut command = format!(
+        "{boss} propose design-question --type {} --question {}",
+        question.question_type.replace('_', "-"),
+        shell_quote(&question.prompt),
+    );
+    for choice in &question.choices {
+        command.push_str(&format!(" --choices {}", shell_quote(choice)));
+    }
+    command.push_str(&format!(
+        " --heading {} --recommendation {}",
+        shell_quote(&question.heading),
+        shell_quote(&question.recommendation),
+    ));
+    // The fence must be longer than any backtick run in the question text.
+    let longest_run = command.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!("{fence}sh\n{command}\n{fence}\n")
 }
 
 /// If the parent project has an explicit `design_doc_path` pointer
@@ -433,14 +445,53 @@ mod plan_prompt_tests {
         assert!(revision_reminder.contains("propose design-question"));
         assert!(revision_reminder.contains("resend every question that is still open"));
         assert!(revision_reminder.contains("--type multiple-choice"));
-        assert!(revision_reminder.contains("--question \"One table or two?\""));
-        assert!(revision_reminder.contains("--choices \"one\" --choices \"two\""));
-        assert!(revision_reminder.contains("--heading \"data-model\""));
-        assert!(revision_reminder.contains("--recommendation \"One table.\""));
+        assert!(revision_reminder.contains("--question 'One table or two?'"));
+        assert!(revision_reminder.contains("--choices 'one' --choices 'two'"));
+        assert!(revision_reminder.contains("--heading 'data-model'"));
+        assert!(revision_reminder.contains("--recommendation 'One table.'"));
 
         let resumed = compose_design_directive(None, None, true, true, &open);
         assert!(resumed.contains("Currently open proposal-backed questions"));
         assert!(resumed.contains("One table or two?"));
+    }
+
+    #[test]
+    fn design_question_resend_command_preserves_shell_metacharacters() {
+        let question = boss_protocol::DesignQuestionProposalPayload {
+            question_type: "multiple_choice".into(),
+            prompt: "Should `design_question_cards` default on?\nCosts $HOME or $(whoami); \"yes\" or 'no'?".into(),
+            heading: "roll`out` $1".into(),
+            recommendation: "```\n'Yes' \\n \"really\"".into(),
+            choices: vec!["`on`".into(), "$(off)\n'later'".into()],
+        };
+
+        let block = design_question_resend_block(&question);
+        let (opening, rest) = block.split_once('\n').unwrap();
+        let fence = opening.strip_suffix("sh").unwrap();
+        let command = rest.strip_suffix(&format!("\n{fence}\n")).unwrap();
+        assert!(!command.contains(fence));
+
+        let words = shlex::split(command).unwrap();
+        let boss = shlex::split(boss_engine_worker_bin::WORKER_BOSS_INVOCATION).unwrap();
+        assert_eq!(
+            words[boss.len()..],
+            [
+                "propose",
+                "design-question",
+                "--type",
+                "multiple-choice",
+                "--question",
+                &question.prompt,
+                "--choices",
+                &question.choices[0],
+                "--choices",
+                &question.choices[1],
+                "--heading",
+                &question.heading,
+                "--recommendation",
+                &question.recommendation,
+            ]
+        );
     }
 
     #[test]

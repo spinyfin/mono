@@ -417,37 +417,6 @@ pub(crate) fn is_open_design_question_resend(tx: &Connection, execution_id: &str
     Ok(keys.contains(&key))
 }
 
-/// Number of `design_question` proposals recorded in `execution_id` that are
-/// idempotent resends of open proposal-backed questions from prior executions.
-pub(crate) fn count_prior_open_design_question_resends(tx: &Connection, execution_id: &str) -> Result<usize> {
-    let prior_keys = prior_open_design_question_keys_in_tx(tx, execution_id)?;
-    if prior_keys.is_empty() {
-        return Ok(0);
-    }
-    let mut stmt = tx.prepare(
-        "SELECT payload_json FROM worker_proposals
-         WHERE execution_id = ?1 AND kind = 'design_question'
-           AND state IN ('applied', 'proposed')",
-    )?;
-    let payloads = stmt.query_map([execution_id], |row| row.get::<_, String>(0))?;
-    let mut count = 0;
-    for payload in payloads {
-        if let Ok(payload) = serde_json::from_str::<DesignQuestionProposalPayload>(&payload?) {
-            let key = crate::attentions::content_key(
-                "question",
-                Some(&payload.question_type),
-                Some(&payload.prompt),
-                Some(&payload.heading),
-                None,
-            );
-            if prior_keys.contains(&key) {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
 impl WorkDb {
     /// Currently open proposal-backed design questions for the design chain
     /// containing `task_id`, ordered by ordinal. Returns an empty list when
@@ -1597,6 +1566,108 @@ mod tests {
         let all = members(&db, &design);
         assert_eq!(all.len(), count + 1);
         assert!(all.iter().all(|m| m.answer_state == "open"));
+    }
+
+    fn design_revision_execution(db: &WorkDb, design: &Task, name: &str) -> (Task, String) {
+        let revision = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&design.product_id)
+                    .project_id(design.project_id.clone().unwrap())
+                    .name(name)
+                    .description("Revise the open questions.")
+                    .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+                params![revision.id, design.id],
+            )
+            .unwrap();
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        (revision, execution.id)
+    }
+
+    #[test]
+    fn answer_during_run_does_not_start_charging_an_accepted_resend() {
+        let (_dir, db) = open_db();
+        let (design, design_exec_id) = fixture(&db);
+        let cap = boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION;
+        for i in 0..cap {
+            let question = yes_no(&format!("h-{i}"), &format!("Open question {i}?"));
+            submit(&db, &design, &design_exec_id, &format!("d-{i}"), question);
+        }
+        let (revision, rev_exec_id) = design_revision_execution(&db, &design, "Revise design");
+        for (i, payload) in db
+            .open_proposal_design_questions(&revision.id)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            submit(&db, &revision, &rev_exec_id, &format!("r-resend-{i}"), payload);
+        }
+        let answered = members(&db, &design).into_iter().next().unwrap();
+        db.answer_attention(&answered.id, Some("yes".into()), false, false)
+            .unwrap();
+
+        for i in 0..cap {
+            let question = yes_no(&format!("n-{i}"), &format!("New question {i}?"));
+            submit(&db, &revision, &rev_exec_id, &format!("r-new-{i}"), question);
+        }
+        let payload = serde_json::to_string(&yes_no("n-over", "One too many?")).unwrap();
+        let over = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &rev_exec_id,
+                work_item_id: &revision.id,
+                kind: ProposalKind::DesignQuestion,
+                payload_json: &payload,
+                idempotency_key: "r-over",
+            })
+            .unwrap();
+        assert!(over.is_err(), "genuinely new questions are still capped");
+    }
+
+    #[test]
+    fn exempt_resends_do_not_count_against_other_proposal_kinds() {
+        let (_dir, db) = open_db();
+        let (design, design_exec_id) = fixture(&db);
+        let per_kind = boss_protocol::PROPOSAL_CAP_PER_KIND_PER_EXECUTION;
+        let total = boss_protocol::PROPOSAL_CAP_TOTAL_PER_EXECUTION;
+        // Build up `total` open questions, at most `per_kind` new ones per run.
+        let mut execution = (design.clone(), design_exec_id);
+        for i in 0..total {
+            if i > 0 && i % per_kind == 0 {
+                execution = design_revision_execution(&db, &design, &format!("Revision {i}"));
+            }
+            let question = yes_no(&format!("h-{i}"), &format!("Open question {i}?"));
+            submit(&db, &execution.0, &execution.1, &format!("q-{i}"), question);
+        }
+        let (revision, rev_exec_id) = design_revision_execution(&db, &design, "Final revision");
+        let open = db.open_proposal_design_questions(&revision.id).unwrap();
+        assert_eq!(open.len(), total);
+        for (i, payload) in open.into_iter().enumerate() {
+            submit(&db, &revision, &rev_exec_id, &format!("r-resend-{i}"), payload);
+        }
+
+        db.submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &rev_exec_id,
+            work_item_id: &revision.id,
+            kind: ProposalKind::RunDone,
+            payload_json: r#"{"outcome":"blocked","summary":"Needs a decision."}"#,
+            idempotency_key: "done",
+        })
+        .unwrap()
+        .expect("resends must not use up the total allowance");
     }
 
     #[test]
