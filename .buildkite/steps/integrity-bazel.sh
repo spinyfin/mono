@@ -59,4 +59,13 @@ if ((test_status != 0 || upload_status != 0)); then
   exit 1
 fi
 
+echo "--- [integrity-bazel] optimized router-fleet perf budgets"
+# perf_opt_test is tagged manual, so //... skips it; invoke it explicitly in an
+# optimized build so its 20 ms budgets and opt_only code are exercised.
+if ! bazel_verify_only test --compilation_mode=opt --test_output=errors //tools/boss/engine/router-fleet:perf_opt_test; then
+  echo "^^^ +++"
+  echo "[integrity-bazel] optimized perf_opt_test FAILED"
+  exit 1
+fi
+
 echo "[integrity-bazel] ok"

@@ -366,11 +366,22 @@ bazel_verify_only() {
                                 self.assertIn('except //tools/boss/installer/...', query)
                                 self.assertIn('except //lib/swift/...', query)
                                 self.assertIn('except //tools/capture-service/macos/...', query)
-                            self.assertEqual(len(invocations), 3)
+                            expected_invocations = 3
+                            if name == 'integrity-bazel.sh' and test_status == 0 and upload_status == 0:
+                                expected_invocations = 4
+                            self.assertEqual(len(invocations), expected_invocations)
                             test = invocations[2]
                             self.assertEqual(test[0], 'test')
                             self.assertEqual([arg for arg in test if arg.startswith(('//', '-//'))],
                                              expected_targets)
+                            if expected_invocations == 4:
+                                perf_opt = invocations[3]
+                                self.assertEqual(perf_opt[0], 'test')
+                                self.assertIn('--compilation_mode=opt', perf_opt)
+                                self.assertIn('--test_output=errors', perf_opt)
+                                self.assertEqual(
+                                    [arg for arg in perf_opt if arg.startswith(('//', '-//'))],
+                                    ['//tools/boss/engine/router-fleet:perf_opt_test'])
                         for invocation in invocations:
                             # Diagnostic settings belong in the shared rc, not in a step override.
                             self.assertFalse(any(arg.startswith('--@rules_rust//rust/settings:')

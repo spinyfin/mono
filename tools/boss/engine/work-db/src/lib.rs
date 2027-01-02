@@ -887,6 +887,7 @@ mod guard_reasons;
 mod guide_comments;
 mod guide_feedback;
 mod held_revision_release;
+mod history_load_counts;
 mod host_load_db;
 mod host_reconcile_queries;
 mod host_storage;
@@ -1103,6 +1104,7 @@ pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_B
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use guard_reasons::*;
+pub use history_load_counts::{HistoryLoadCounts, history_load_counts, reset_history_load_counts};
 pub use host_storage::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
 pub use host_timing::{
     BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,

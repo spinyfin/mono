@@ -1390,11 +1390,14 @@ class AssemblySelectionTest(unittest.TestCase):
     def test_integrity_pipeline_dry_run_keeps_full_assembly(self):
         commands = self.commands(script_name='integrity-bazel.sh',
                                  BUILDKITE_BRANCH='feature', BUILDKITE_PULL_REQUEST='4082')
-        self.assertEqual([command[0] for command in commands], ['build', 'test'])
-        for command in commands:
+        self.assertEqual([command[0] for command in commands], ['build', 'test', 'test'])
+        for command in commands[:2]:
             self.assertIn('//...', command)
             self.assertFalse(any(word.startswith('-//') for word in command))
             self.assertNotIn('--build_tests_only', command)
+        perf_opt = commands[2]
+        self.assertIn('--compilation_mode=opt', perf_opt)
+        self.assertIn('//tools/boss/engine/router-fleet:perf_opt_test', perf_opt)
 
     def test_pr_and_queue_skip(self):
         for metadata in [

@@ -17,7 +17,10 @@ use boss_work_db::{
     CLI_ADMISSION_RETRY_SECS, CONCURRENCY_RECHECK_SECS, RouterFleetInputs, RouterFleetLive, RouterFleetQueued, WorkDb,
 };
 
-use crate::prepared::{DRIVER_COUNT, DriverFinishedIndex, build_finished_indices, driver_index};
+use crate::prepared::{
+    DRIVER_COUNT, DriverFinishedIndex, build_finished_indices, driver_index, record_burn_interval_built,
+    record_quota_sample_visited,
+};
 
 /// Cache TTL and sampler cadence: a completed sample is fresh through this age.
 const SAMPLE_FRESH_SECS: i64 = boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() as i64;
@@ -221,6 +224,7 @@ where
 {
     let readings = || {
         samples.iter().rev().filter_map(|sample| {
+            record_quota_sample_visited();
             let entry = sample.borrow();
             match &entry.outcome {
                 DriverQuotaOutcome::Reading(reading) => Some((entry, reading)),
@@ -574,6 +578,7 @@ pub(crate) fn build_burn_intervals(
                 } else {
                     0
                 };
+                record_burn_interval_built();
                 intervals.push(BurnInterval {
                     allowance,
                     window_id: window_id.to_owned(),

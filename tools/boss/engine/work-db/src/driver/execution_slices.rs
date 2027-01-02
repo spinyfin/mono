@@ -108,5 +108,6 @@ pub(crate) fn query_finished_since(
             });
         }
     }
+    crate::history_load_counts::record_finished_runs_read(out.len());
     Ok(out)
 }
