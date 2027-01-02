@@ -84,7 +84,10 @@ pub(crate) fn materialise_feature_flags_replica(
 pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> bool {
     #[cfg(test)]
     let _switch_lock = replica_switch_lock::acquire_if_needed();
-    apply_replica_switches_unlocked(environment)
+    let credit_aware = apply_replica_switches_unlocked(environment);
+    #[cfg(test)]
+    replica_switch_lock::observe_applied_switch();
+    credit_aware
 }
 
 fn apply_replica_switches_unlocked(environment: &BTreeMap<String, String>) -> bool {
@@ -123,6 +126,17 @@ mod replica_switch_lock {
     thread_local! {
         static HOLDING: Cell<bool> = const { Cell::new(false) };
         static BEFORE_LOCK: RefCell<Option<SyncSender<()>>> = const { RefCell::new(None) };
+        static AFTER_APPLY: RefCell<Option<SyncSender<bool>>> = const { RefCell::new(None) };
+    }
+
+    pub fn observe_next_apply(tx: SyncSender<bool>) {
+        AFTER_APPLY.with(|slot| *slot.borrow_mut() = Some(tx));
+    }
+
+    pub fn observe_applied_switch() {
+        if let Some(tx) = AFTER_APPLY.with(|slot| slot.borrow_mut().take()) {
+            let _ = tx.send(boss_engine_driver::codex::batched_command_results_switch_enabled());
+        }
     }
 
     pub fn set_before_lock_hook(tx: SyncSender<()>) {

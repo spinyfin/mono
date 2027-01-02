@@ -1160,9 +1160,11 @@ async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
 
     let (before_lock_tx, before_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (applied_tx, applied_rx) = std::sync::mpsc::sync_channel(1);
     let env_on_thread = env_on.clone();
     let thread = std::thread::spawn(move || {
         super::notify_before_replica_lock(before_lock_tx);
+        super::replica_switch_lock::observe_next_apply(applied_tx);
         super::apply_replica_switches(&env_on_thread);
         done_tx.send(()).unwrap();
     });
@@ -1180,7 +1182,7 @@ async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
     drop(hold);
     done_rx.recv().unwrap();
     thread.join().unwrap();
-    let applied_on = boss_engine_driver::codex::batched_command_results_switch_enabled();
+    let applied_on = applied_rx.recv().unwrap();
     if !applied_on {
         let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket_on);
         eprintln!(
@@ -1713,6 +1715,42 @@ async fn stop_run_id_cleanup_ignores_a_foreign_exec_test_sleeper() {
     assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
     assert!(owned_exited, "the owned run-id shell was signalled by stop");
     assert!(foreign_alive, "a foreign exec_test sleeper must not be signalled");
+}
+
+/// Force two host-wide id scans to overlap while both matching sessions exist.
+/// The terminated-pid assertion prevents an unreadable environment from making
+/// this experiment pass without ever exercising identity-based signalling.
+#[tokio::test]
+async fn overlapping_run_id_cleanups_signal_shared_id_sleepers() {
+    for round in 0..10 {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let execution_id = unique_execution_id();
+        let mut first = boss_engine_test_process::spawn_setsid_sleeper(first_dir.path(), |command| {
+            command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+        });
+        let mut second = boss_engine_test_process::spawn_setsid_sleeper(second_dir.path(), |command| {
+            command.env("BOSS_RUN_ID", &execution_id).env_remove("BOSS_SPAWN_TOKEN");
+        });
+        let (first_result, second_result) = tokio::join!(
+            boss_worker_processes::cleanup("BOSS_RUN_ID", &execution_id, first_dir.path().to_str().unwrap()),
+            boss_worker_processes::cleanup("BOSS_RUN_ID", &execution_id, second_dir.path().to_str().unwrap()),
+        );
+        let first_result = first_result.expect("first overlapping cleanup");
+        let second_result = second_result.expect("second overlapping cleanup");
+        eprintln!("shared-id overlap round={round} first={first_result:?} second={second_result:?}");
+        let terminated = [first_result.terminated, second_result.terminated].concat();
+        assert!(
+            terminated.contains(&first.id()),
+            "scan must identify and signal the first sleeper"
+        );
+        assert!(
+            terminated.contains(&second.id()),
+            "scan must identify and signal the second sleeper"
+        );
+        assert!(first.try_wait().unwrap().is_some());
+        assert!(second.try_wait().unwrap().is_some());
+    }
 }
 
 #[tokio::test]
