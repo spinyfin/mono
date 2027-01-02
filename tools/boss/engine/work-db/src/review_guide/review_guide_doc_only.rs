@@ -2,17 +2,17 @@
 use super::*;
 
 fn packet_is_doc_only(packet: &SourcePacket) -> bool {
-    use crate::is_doc_only_path as markdown;
-    !packet.files.is_empty()
-        && packet
-            .files
-            .iter()
-            .all(|file| markdown(&file.path) && file.previous_path.as_deref().is_none_or(markdown))
+    let paths: Vec<&str> = packet
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+        .collect();
+    crate::is_doc_only_change_set(&paths)
 }
 
 pub(super) fn record(conn: &Connection, comparison: &str, packet: &SourcePacket) -> Result<()> {
     conn.execute(
-        "UPDATE pr_review_guide_source_comparisons SET doc_only = ?2 WHERE id = ?1 AND doc_only IS NULL",
+        "UPDATE pr_review_guide_source_comparisons SET doc_only = ?2 WHERE id = ?1",
         params![comparison, packet_is_doc_only(packet)],
     )?;
     Ok(())
@@ -70,6 +70,101 @@ mod tests {
         assert!(packet_is_doc_only(&packet));
         packet.files.push(file("Cargo.toml"));
         assert!(!packet_is_doc_only(&packet));
+    }
+
+    #[test]
+    fn review_guide_doc_only_pairs_attentions_manifest_with_its_design_markdown() {
+        let mut packet = review_guide_source_packet("base", "head");
+        packet.files = vec![file("tools/boss/docs/designs/foo.md")];
+        assert!(packet_is_doc_only(&packet));
+        packet.files.push(file("tools/boss/docs/designs/foo.attentions.json"));
+        assert!(packet_is_doc_only(&packet));
+        packet.files = vec![file("tools/boss/docs/designs/foo.attentions.json")];
+        assert!(!packet_is_doc_only(&packet), "a questions file alone is not docs-only");
+        packet.files = vec![
+            file("tools/boss/docs/designs/foo.md"),
+            file("tools/boss/docs/designs/foo.questions.json"),
+        ];
+        assert!(
+            !packet_is_doc_only(&packet),
+            "another sibling JSON file still counts as code"
+        );
+    }
+
+    #[test]
+    fn review_guide_skips_design_pr_with_questions_manifest_and_records_reason() {
+        let (_dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "design with questions");
+        let mut packet = review_guide_source_packet("base", "design-head");
+        packet.files = vec![
+            file("tools/boss/docs/designs/foo.md"),
+            file("tools/boss/docs/designs/foo.attentions.json"),
+        ];
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+                params![root, packet.canonical_pr_url],
+            )
+            .unwrap();
+        let PrSourceCapturePersistOutcome::Stored(capture) = db
+            .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
+            .unwrap()
+        else {
+            panic!("capture expected")
+        };
+        let stored: bool = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT doc_only FROM pr_review_guide_source_comparisons WHERE id = ?1",
+                [&capture.comparison_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored, "comparison records doc-only");
+        assert!(db.review_guide_root_is_doc_only(&root).unwrap());
+        let WorkItem::Chore(task) = db.get_work_item(&root).unwrap() else {
+            panic!("chore expected")
+        };
+        assert_eq!(task.review_guide_eligible, Some(false));
+        assert_eq!(task.review_guide_skip_reason.as_deref(), Some("No guide: doc-only PR"));
+    }
+
+    #[test]
+    fn review_guide_reclassifies_an_old_comparison_on_the_next_check() {
+        let (_dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "old classification");
+        let mut packet = review_guide_source_packet("base", "design-head");
+        packet.files = vec![
+            file("tools/boss/docs/designs/foo.md"),
+            file("tools/boss/docs/designs/foo.attentions.json"),
+        ];
+        let PrSourceCapturePersistOutcome::Stored(capture) = db
+            .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
+            .unwrap()
+        else {
+            panic!("capture expected")
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_review_guide_source_comparisons SET doc_only = 0 WHERE id = ?1",
+                [&capture.comparison_id],
+            )
+            .unwrap();
+        db.persist_pr_review_guide_source_capture(&root, 2, PrSourceCaptureTrigger::Poller, &packet)
+            .unwrap();
+        let stored: bool = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT doc_only FROM pr_review_guide_source_comparisons WHERE id = ?1",
+                [&capture.comparison_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored, "a stale old-rule classification corrects on re-check");
     }
 
     #[test]

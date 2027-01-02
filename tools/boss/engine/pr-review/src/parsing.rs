@@ -319,11 +319,90 @@ fn complexity_flags(paths: &[String]) -> Vec<ReviewComplexityFlag> {
     flags
 }
 
+/// True for a changed path that counts as documentation when deciding
+/// whether a PR is doc-only: a Markdown (`.md`) file. A sibling
+/// `<stem>.attentions.json` questions manifest is counted separately, and
+/// only when the change set also includes the paired Markdown document; see
+/// [`is_doc_only_changed_path`].
+pub fn is_doc_only_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn split_parent_and_name(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn stem_before_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let stem_len = name.len().checked_sub(suffix.len())?;
+    if stem_len == 0 || !name[stem_len..].eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+    Some(&name[..stem_len])
+}
+
+fn attentions_manifest_stem(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = split_parent_and_name(path);
+    Some((parent, stem_before_suffix(name, ".attentions.json")?))
+}
+
+fn markdown_stem(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = split_parent_and_name(path);
+    Some((parent, stem_before_suffix(name, ".md")?))
+}
+
+/// True when `path` is a `<stem>.attentions.json` questions manifest sitting
+/// beside a changed Markdown document with the same base name in
+/// `changed_paths`.
+pub fn is_attentions_manifest_beside_markdown(path: &str, changed_paths: &[&str]) -> bool {
+    let Some((parent, stem)) = attentions_manifest_stem(path) else {
+        return false;
+    };
+    changed_paths.iter().any(|candidate| {
+        markdown_stem(candidate).is_some_and(|(candidate_parent, candidate_stem)| {
+            candidate_parent == parent && candidate_stem.eq_ignore_ascii_case(stem)
+        })
+    })
+}
+
+/// True when a changed Markdown document `path` has its sibling
+/// `<stem>.attentions.json` questions manifest in the same change set.
+pub fn has_sibling_attentions_manifest(path: &str, changed_paths: &[&str]) -> bool {
+    let Some((parent, stem)) = markdown_stem(path) else {
+        return false;
+    };
+    changed_paths.iter().any(|candidate| {
+        attentions_manifest_stem(candidate).is_some_and(|(candidate_parent, candidate_stem)| {
+            candidate_parent == parent && candidate_stem.eq_ignore_ascii_case(stem)
+        })
+    })
+}
+
+/// True when `path` counts as documentation in the context of
+/// `changed_paths`: a Markdown document, or a `<stem>.attentions.json`
+/// questions manifest paired with a changed `<stem>.md` in the same
+/// directory.
+pub fn is_doc_only_changed_path(path: &str, changed_paths: &[&str]) -> bool {
+    is_doc_only_path(path) || is_attentions_manifest_beside_markdown(path, changed_paths)
+}
+
+/// True when a non-empty change set is doc-only under
+/// [`is_doc_only_changed_path`].
+pub fn is_doc_only_change_set(changed_paths: &[&str]) -> bool {
+    !changed_paths.is_empty()
+        && changed_paths
+            .iter()
+            .all(|path| is_doc_only_changed_path(path, changed_paths))
+}
+
 /// Classify a list of changed file paths as docs-only or code.
 ///
 /// Returns [`ReviewScope::DocsOnly`] if every path in `files` is a
 /// documentation file (`.md`, `.mdx`, `.rst`, `.txt`, or any path that
-/// lives under a `docs/` directory at any depth). Returns
+/// lives under a `docs/` directory at any depth), or is a
+/// `<stem>.attentions.json` questions manifest paired with a changed
+/// Markdown document of the same base name in the same directory. Returns
 /// [`ReviewScope::Code`] if any path is a source, build, or config file,
 /// or if `files` is empty (an empty diff defaults to the code rubric).
 ///
@@ -346,11 +425,20 @@ pub fn classify_changed_files(files: &[&str]) -> ReviewScope {
     if files.is_empty() {
         return ReviewScope::Code;
     }
-    if files.iter().all(|f| is_docs_file(f)) {
+    if files
+        .iter()
+        .all(|f| is_doc_only_changed_path(f, files) || (!is_json_file(f) && is_docs_file(f)))
+    {
         ReviewScope::DocsOnly
     } else {
         ReviewScope::Code
     }
+}
+
+fn is_json_file(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 fn is_docs_file(path: &str) -> bool {
@@ -744,6 +832,46 @@ mod tests {
     fn classify_build_file_with_docs_returns_code() {
         assert_eq!(
             classify_changed_files(&["docs/guide.md", "BUILD.bazel"]),
+            ReviewScope::Code,
+        );
+    }
+
+    #[test]
+    fn classify_markdown_with_paired_attentions_manifest_counts_as_docs() {
+        assert_eq!(
+            classify_changed_files(&["notes/foo.md", "notes/foo.attentions.json"]),
+            ReviewScope::DocsOnly,
+        );
+        assert_eq!(
+            classify_changed_files(&[
+                "tools/boss/docs/designs/foo.md",
+                "tools/boss/docs/designs/foo.attentions.json",
+            ]),
+            ReviewScope::DocsOnly,
+        );
+    }
+
+    #[test]
+    fn classify_attentions_manifest_alone_or_unpaired_returns_code() {
+        assert_eq!(
+            classify_changed_files(&["notes/foo.attentions.json"]),
+            ReviewScope::Code,
+        );
+        assert_eq!(
+            classify_changed_files(&["tools/boss/docs/designs/foo.attentions.json"]),
+            ReviewScope::Code,
+            "a questions file alone is not docs-only even under docs/",
+        );
+        assert_eq!(
+            classify_changed_files(&["notes/foo.md", "notes/other.json"]),
+            ReviewScope::Code,
+        );
+        assert_eq!(
+            classify_changed_files(&["tools/boss/docs/designs/foo.md", "tools/boss/docs/designs/other.json"]),
+            ReviewScope::Code,
+        );
+        assert_eq!(
+            classify_changed_files(&["notes/foo.md", "notes/bar.attentions.json"]),
             ReviewScope::Code,
         );
     }

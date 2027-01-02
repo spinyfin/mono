@@ -39,10 +39,11 @@ pub(crate) struct PrScanResult {
     /// or multiple design docs were present.
     pub(crate) doc_path: Option<String>,
     /// The primary changed document when the PR is doc-only: every changed
-    /// file is documentation per [`boss_work_db::is_doc_only_path`], the same
-    /// classification that skips the automatic review guide. `None` for any
-    /// PR that also changes a non-document file. See [`doc_only_primary_path`]
-    /// for how one file is chosen when several changed. A per-task consumer
+    /// file is documentation per [`boss_work_db::is_doc_only_change_set`], the
+    /// same classification that skips the automatic review guide. `None` for
+    /// any PR that also changes a non-document file. See
+    /// [`doc_only_primary_path`] for how one file is chosen when several
+    /// changed. A per-task consumer
     /// uses it only when [`Self::doc_path`] found nothing and the
     /// `doc_link_doc_only_prs` flag is on; see [`Self::task_doc_path`].
     pub(crate) doc_only_path: Option<String>,
@@ -704,6 +705,15 @@ pub(crate) fn parse_pr_scan_matching(
     // `is_added` is true when the file's `changeType` field is "ADDED"; this
     // lets us disambiguate newly-created design docs from pre-existing files
     // that were only incidentally modified in the same PR.
+    let all_paths: Vec<&str> = root
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
     let matches: Vec<(String, bool)> = root
         .get("files")
         .and_then(|v| v.as_array())
@@ -732,34 +742,51 @@ pub(crate) fn parse_pr_scan_matching(
             None
         }
         n => {
-            // Multiple matches. Try to resolve the ambiguity by preferring the
-            // single file with changeType="ADDED": in a typical design PR the
-            // new design doc is the ADDED file, while any other matching .md
-            // (e.g. a main.md index updated to link to it) is MODIFIED.
-            let mut added: Vec<String> = matches
-                .into_iter()
-                .filter_map(|(p, is_added)| if is_added { Some(p) } else { None })
+            let mut paired: Vec<String> = matches
+                .iter()
+                .filter(|(p, _)| boss_work_db::has_sibling_attentions_manifest(p, &all_paths))
+                .map(|(p, _)| p.clone())
                 .collect();
-            match added.len() {
-                1 => {
-                    let path = added.remove(0);
-                    tracing::info!(
-                        doc_label,
-                        path,
-                        total_matches = n,
-                        "doc detector: multiple matching doc files in PR; \
-                         disambiguated by changeType=ADDED"
-                    );
-                    Some(path)
-                }
-                _ => {
-                    tracing::warn!(
-                        count = n,
-                        doc_label,
-                        "doc detector: multiple matching doc files in PR; \
-                         skipping auto-populate"
-                    );
-                    None
+            if paired.len() == 1 {
+                let path = paired.remove(0);
+                tracing::info!(
+                    doc_label,
+                    path,
+                    total_matches = n,
+                    "doc detector: multiple matching doc files in PR; \
+                     disambiguated by sibling questions manifest"
+                );
+                Some(path)
+            } else {
+                // Multiple matches. Try to resolve the ambiguity by preferring the
+                // single file with changeType="ADDED": in a typical design PR the
+                // new design doc is the ADDED file, while any other matching .md
+                // (e.g. a main.md index updated to link to it) is MODIFIED.
+                let mut added: Vec<String> = matches
+                    .into_iter()
+                    .filter_map(|(p, is_added)| if is_added { Some(p) } else { None })
+                    .collect();
+                match added.len() {
+                    1 => {
+                        let path = added.remove(0);
+                        tracing::info!(
+                            doc_label,
+                            path,
+                            total_matches = n,
+                            "doc detector: multiple matching doc files in PR; \
+                             disambiguated by changeType=ADDED"
+                        );
+                        Some(path)
+                    }
+                    _ => {
+                        tracing::warn!(
+                            count = n,
+                            doc_label,
+                            "doc detector: multiple matching doc files in PR; \
+                             skipping auto-populate"
+                        );
+                        None
+                    }
                 }
             }
         }
@@ -778,22 +805,28 @@ pub(crate) fn parse_pr_scan_matching(
 const GH_PR_FILES_LIMIT: usize = 100;
 
 /// The primary changed document of a doc-only PR, or `None` when the PR is
-/// not doc-only. A PR is doc-only when it changed files and every one is a
-/// document per [`boss_work_db::is_doc_only_path`] — the review guide's
-/// classification — and the file list is known to be complete. This is the
-/// only gate: the task's kind, its title, and the doc's directory are never
-/// consulted.
+/// not doc-only. A PR is doc-only when it changed files and every one is
+/// documentation per [`boss_work_db::is_doc_only_change_set`] — the review
+/// guide's classification, including a `<stem>.attentions.json` questions
+/// manifest paired with a changed Markdown document of the same base name —
+/// and the file list is known to be complete. Questions manifests are never
+/// candidates for the document link themselves. This is the only gate: the
+/// task's kind, its title, and the doc's directory are never consulted.
 ///
 /// A work item's doc link holds one document, so when several documents
 /// changed one is chosen by a fixed rule:
-/// 1. documents under a conventional location (`matcher`: designs,
+/// 1. documents accompanied by their sibling questions manifest are preferred,
+///    so the link follows the design whose open questions changed with it;
+/// 2. documents under a conventional location (`matcher`: designs,
 ///    investigations, postmortems) are preferred over other documents;
-/// 2. among the candidates, a newly added document wins over a modified one;
-/// 3. then the document with the most changed lines (additions + deletions);
-/// 4. then the lexicographically first path, so the choice is deterministic.
+/// 3. among the candidates, a newly added document wins over a modified one;
+/// 4. then the document with the most changed lines (additions + deletions);
+/// 5. then the lexicographically first path, so the choice is deterministic.
 fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> bool) -> Option<String> {
     struct Changed<'a> {
         path: &'a str,
+        paired: bool,
+        conventional: bool,
         added: bool,
         churn: u64,
     }
@@ -801,29 +834,34 @@ fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> boo
     if files.is_empty() || files.len() >= GH_PR_FILES_LIMIT {
         return None;
     }
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file.get("path").and_then(serde_json::Value::as_str))
+        .collect::<Option<Vec<_>>>()?;
+    if !boss_work_db::is_doc_only_change_set(&paths) {
+        return None;
+    }
     let mut changed = Vec::with_capacity(files.len());
-    for file in files {
-        let path = file.get("path")?.as_str()?;
+    for (file, path) in files.iter().zip(paths.iter().copied()) {
         if !boss_work_db::is_doc_only_path(path) {
-            return None;
+            continue;
         }
         let lines = |key: &str| file.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
         changed.push(Changed {
             path,
+            paired: boss_work_db::has_sibling_attentions_manifest(path, &paths),
+            conventional: matcher(path),
             added: file.get("changeType").and_then(|ct| ct.as_str()) == Some("ADDED"),
             churn: lines("additions") + lines("deletions"),
         });
     }
-    let conventional: Vec<&Changed> = changed.iter().filter(|c| matcher(c.path)).collect();
-    let pool: Vec<&Changed> = if conventional.is_empty() {
-        changed.iter().collect()
-    } else {
-        conventional
-    };
-    pool.into_iter()
+    changed
+        .into_iter()
         .min_by(|a, b| {
-            b.added
-                .cmp(&a.added)
+            b.paired
+                .cmp(&a.paired)
+                .then(b.conventional.cmp(&a.conventional))
+                .then(b.added.cmp(&a.added))
                 .then(b.churn.cmp(&a.churn))
                 .then(a.path.cmp(b.path))
         })
@@ -1362,6 +1400,41 @@ mod tests {
             scan_task_doc(&root).task_doc_path(true).as_deref(),
             Some("tools/boss/docs/designs/feature.md")
         );
+    }
+
+    #[test]
+    fn doc_only_design_pr_with_questions_manifest_links_the_paired_document() {
+        let root = changed_files_json(&[
+            ("tools/boss/docs/designs/feature.md", "MODIFIED", 5, 1),
+            ("tools/boss/docs/designs/attentions.md", "ADDED", 500, 0),
+            ("tools/boss/docs/designs/feature.attentions.json", "ADDED", 40, 0),
+        ]);
+        let scan = scan_task_doc(&root);
+        assert_eq!(
+            scan.doc_path.as_deref(),
+            Some("tools/boss/docs/designs/feature.md"),
+            "the paired design wins over the other changed Markdown file"
+        );
+        assert_eq!(
+            scan.doc_only_path.as_deref(),
+            Some("tools/boss/docs/designs/feature.md"),
+            "the paired design wins over the other changed Markdown file"
+        );
+        assert_eq!(
+            scan.task_doc_path(true).as_deref(),
+            Some("tools/boss/docs/designs/feature.md")
+        );
+    }
+
+    #[test]
+    fn questions_manifest_alone_or_paired_with_other_json_is_not_doc_only() {
+        let alone = changed_files_json(&[("tools/boss/docs/designs/feature.attentions.json", "ADDED", 40, 0)]);
+        assert_eq!(scan_task_doc(&alone).doc_only_path, None);
+        let other_json = changed_files_json(&[
+            ("tools/boss/docs/designs/feature.md", "MODIFIED", 5, 1),
+            ("tools/boss/docs/designs/feature.questions.json", "ADDED", 1, 0),
+        ]);
+        assert_eq!(scan_task_doc(&other_json).doc_only_path, None);
     }
 
     #[test]
