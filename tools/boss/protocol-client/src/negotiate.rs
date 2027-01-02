@@ -35,6 +35,15 @@ pub const ANSWER_OWNER_QUESTIONS_CAPABILITY: &str = "answer-owner-questions/1";
 /// `WorkItem.document`, `WorkItem.review_guide_absence_reason`).
 pub const WORK_ITEM_DOCUMENT_CAPABILITY: &str = "work-item-document/1";
 
+/// Handshake capability for `RunbookService` and `RunbookSummary` on
+/// `NavigatorCard` / `WorkItem`. Omitted when `RUNBOOK_SURFACE` is off.
+pub const RUNBOOKS_CAPABILITY: &str = "runbooks/1";
+
+/// Handshake capability for single-step declared action execution
+/// (`StartStepAgent`, `ApproveStepAction`, `CancelStepAction`). Omitted until
+/// a `StepActionExecutor` is configured and enabled (`RUNBOOK_STEP_AGENT`).
+pub const RUNBOOK_STEP_AGENT_CAPABILITY: &str = "runbook-step-agent/1";
+
 /// Negotiate this release's epoch. Capabilities come from the implemented server,
 /// never from a static promise that every schema RPC is already implemented.
 /// An incompatible peer gets a readable rejection before version-specific checks.

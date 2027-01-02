@@ -597,7 +597,9 @@ fn runbooks_reconcile_preserves_truth_and_claims_are_not_truth() {
     let before = state(&db, &id, "signing");
     let reordered = manual_step() + &checked_step("signing").replace("Setup", "New prose");
     assert_eq!(db.reconcile_runbook(&id, &reordered, Some("runbook.md")).unwrap(), run);
-    assert_eq!(state(&db, &id, "signing"), before);
+    let mut expected = before.clone();
+    expected.title = "New prose".into();
+    assert_eq!(state(&db, &id, "signing"), expected);
     assert_eq!(state(&db, &id, "cable").state, StepState::UnverifiableDone);
     let changed = reordered.replace("query: ready", "query: new_contract");
     db.reconcile_runbook(&id, &changed, None).unwrap();
@@ -717,8 +719,11 @@ fn runbooks_upgrade_and_restart_retain_state_and_audit() {
         conn.execute_batch("DROP TABLE runbook_step_events; DROP TABLE runbook_step_states; DROP TABLE runbook_runs;")
             .unwrap();
         conn.execute(
-            "DELETE FROM schema_migrations WHERE id = ?1",
-            [crate::runbook_schema::MIGRATION_ID],
+            "DELETE FROM schema_migrations WHERE id IN (?1, ?2)",
+            [
+                crate::runbook_schema::MIGRATION_ID,
+                crate::runbook_schema::STEP_TITLE_ACTOR_MIGRATION_ID,
+            ],
         )
         .unwrap();
     }
@@ -1231,4 +1236,58 @@ fn runbooks_action_events_record_proposal_sha_and_pending_proposal() {
         .unwrap();
     let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["pending_proposal"]["target"], "release");
+}
+
+#[test]
+fn runbooks_projection_matches_stream_owner_actionable_rules() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = r#"---
+kind: runbook
+title: Mixed
+---
+- [ ] Human step {#human who=person after=none}
+
+  ```runbook-check
+  kind: none
+  reason: Manual host verification
+  ```
+
+- [ ] Either step {#either who=either after=none}
+
+  ```runbook-check
+  kind: none
+  reason: Either a person or an agent can run this
+  ```
+
+- [ ] Failed step {#fail who=person after=none}
+
+  ```runbook-check
+  kind: engine_state
+  query: ready
+  ```
+
+- [ ] Agent step {#agent who=agent after=fail}
+
+  ```runbook-check
+  kind: engine_state
+  query: ready
+  ```
+"#;
+    db.update_work_item(
+        &id,
+        WorkItemPatch {
+            description: Some(source.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = db.reconcile_runbook(&id, source, None).unwrap();
+    db.record_runbook_check(&run, "fail", &result(&db, &id, "fail", CheckOutcome::FailMalformed))
+        .unwrap();
+    let projected = db.runbook_projection(&id).unwrap().unwrap();
+    assert_eq!(projected.owner_actionable_steps, 3);
+    assert_eq!(projected.next_step_label, "fail: Failed step");
+    assert_eq!(projected.applicable_total, 4);
+    assert_eq!(state(&db, &id, "agent").state, StepState::Blocked);
 }

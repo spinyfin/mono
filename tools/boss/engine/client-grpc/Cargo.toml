@@ -14,16 +14,19 @@ boss-board-projection = { path = "../board-projection" }
 boss-client-auth = { path = "../client-auth" }
 boss-engine-coordinator-chat = { path = "../coordinator-chat" }
 boss-engine-coordinator-instances = { path = "../coordinator-instances" }
+boss-engine-storage-values = { path = "../storage-values" }
 boss-engine-utils = { path = "../utils" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-client-convert = { path = "../../protocol-client-convert" }
 boss-protocol-client = { path = "../../protocol-client" }
+boss-runbook-format = { path = "../../runbook-format" }
 boss-work-db = { path = "../work-db" }
 futures = { workspace = true }
 libc = { workspace = true }
 prost = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "macros", "process", "time"] }
 tokio-rustls = { workspace = true }
 tonic = { workspace = true }

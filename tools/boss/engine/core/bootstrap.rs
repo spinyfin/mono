@@ -29,6 +29,16 @@ fn native_credentials() -> Credentials {
             boss_trunk_auth::KEYCHAIN_ACCOUNT,
             boss_trunk_auth::FILE_FALLBACK_NAME,
         )),
+        runbook_asc: Arc::new(boss_keychain::KeychainStore::new(
+            "boss.app-store-connect.api-key",
+            "default",
+            "app_store_connect_credentials",
+        )),
+        runbook_buildkite: Arc::new(boss_keychain::KeychainStore::new(
+            "boss.buildkite.api-token",
+            "default",
+            "buildkite_api_token",
+        )),
     }
 }
 

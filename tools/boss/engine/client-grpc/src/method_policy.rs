@@ -21,7 +21,7 @@ use tonic::{Code, Status};
 use tower::{Layer, Service};
 
 use crate::auth_interceptor::{CallerIdentity, ClientAuthInterceptor, LocalPeerClass, TransportIdentity};
-use crate::{board_service, coordinator_service, session_service};
+use crate::{board_service, coordinator_service, runbook_service, session_service};
 
 /// Response trailer attached when a covered RPC is disabled by a kill switch.
 pub use boss_protocol_client::DISABLED_FLAG_TRAILER;
@@ -98,6 +98,7 @@ pub fn core_policies() -> Vec<MethodPolicy> {
     policies.extend_from_slice(session_service::POLICIES);
     policies.extend_from_slice(coordinator_service::POLICIES);
     policies.extend_from_slice(board_service::POLICIES);
+    policies.extend_from_slice(runbook_service::POLICIES);
     policies
 }
 
@@ -193,12 +194,20 @@ pub fn enforce_policy(
     }
 
     if let Some(flag) = policy.kill_switch
-        && !auth.flags.is_enabled(flag)
+        && !kill_switch_enabled(&auth.flags, flag)
     {
         return Err(disabled_by_flag_status(flag).into());
     }
 
     Ok(caller)
+}
+
+fn kill_switch_enabled(flags: &boss_feature_flags::FeatureFlagsStore, flag: &str) -> bool {
+    if flag == boss_work_db::flags::RUNBOOK_SURFACE.name {
+        flags.is_enabled(&boss_work_db::flags::RUNBOOK_SURFACE)
+    } else {
+        flags.is_enabled(flag)
+    }
 }
 
 /// Caller check for a path the policy table does not list. It fails closed:

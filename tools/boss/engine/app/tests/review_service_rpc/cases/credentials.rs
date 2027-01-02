@@ -94,6 +94,8 @@ async fn unavailable_storage_preserves_auth_failure_behavior_at_startup() {
         Credentials {
             github: Arc::new(UnavailableStore),
             trunk: Arc::new(UnavailableStore),
+            runbook_asc: Arc::new(UnavailableStore),
+            runbook_buildkite: Arc::new(UnavailableStore),
         },
     );
     assert!(!state.github_auth.restore_from_store());

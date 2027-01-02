@@ -29,15 +29,37 @@ impl WorkDb {
             task.human_driven && task.deleted_at.is_none() && task.status != TaskStatus::Archived,
             "runbooks require a live human-driven task"
         );
-        let now = now_string();
-        let prior_digest: Option<String> = tx
+        let source_kind = if source_path.is_some() {
+            "repo_doc"
+        } else {
+            "inline_description"
+        };
+        let prior_run: Option<(String, String, Option<String>, String)> = tx
             .query_row(
-                "SELECT definition_sha256 FROM runbook_runs WHERE work_item_id = ?1",
+                "SELECT id, source_kind, source_path, definition_sha256
+                 FROM runbook_runs WHERE work_item_id = ?1 AND target_key = ''",
                 [task_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let definition_changed = prior_digest.as_deref() != Some(&digest);
+        if let Some((ref run_id, ref prior_source_kind, ref prior_source_path, ref prior_digest)) = prior_run
+            && prior_source_kind == source_kind
+            && prior_source_path.as_deref() == source_path
+            && prior_digest == &digest
+        {
+            let previous = steps(&tx, run_id)?;
+            let metadata_complete = previous
+                .iter()
+                .filter(|s| s.active)
+                .all(|s| !s.title.is_empty() && !s.actor.is_empty());
+            if metadata_complete {
+                return Ok(run_id.clone());
+            }
+        }
+        let now = now_string();
+        let definition_changed = prior_run
+            .as_ref()
+            .is_none_or(|(_, _, _, prior_digest)| prior_digest != &digest);
         let run: String = tx.query_row(
             "INSERT INTO runbook_runs
             (id, work_item_id, source_kind, source_path, definition_sha256, created_at, updated_at)
@@ -46,18 +68,7 @@ impl WorkDb {
                 source_path = excluded.source_path, definition_sha256 = excluded.definition_sha256,
                 updated_at = excluded.updated_at
             RETURNING id",
-            params![
-                next_id("rbr"),
-                task_id,
-                if source_path.is_some() {
-                    "repo_doc"
-                } else {
-                    "inline_description"
-                },
-                source_path,
-                digest,
-                now
-            ],
+            params![next_id("rbr"), task_id, source_kind, source_path, digest, now],
             |r| r.get(0),
         )?;
         let previous = steps(&tx, &run)?;
@@ -90,13 +101,19 @@ impl WorkDb {
                 .as_str()
                 .context("invalid check kind")?
                 .to_owned();
+            let actor = match step.actor {
+                boss_runbook_format::ActorKind::Person { .. } => "person",
+                boss_runbook_format::ActorKind::Agent => "agent",
+                boss_runbook_format::ActorKind::Either => "either",
+            };
             let old = previous.iter().find(|old| old.step_id == step.id);
             let changed = old.is_some_and(|old| old.check_fingerprint_sha256 != *fingerprint);
             tx.execute(
-                "INSERT INTO runbook_step_states(run_id, step_id, state, check_kind,
+                "INSERT INTO runbook_step_states(run_id, step_id, title, actor, state, check_kind,
                 check_fingerprint_sha256, ordinal, after_json, act_fingerprint_sha256, updated_at)
-                VALUES (?1, ?2, 'READY', ?3, ?4, ?5, ?6, ?7, ?8)
-                ON CONFLICT(run_id, step_id) DO UPDATE SET active = 1, ordinal = excluded.ordinal,
+                VALUES (?1, ?2, ?3, ?4, 'READY', ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(run_id, step_id) DO UPDATE SET active = 1, title = excluded.title,
+                    actor = excluded.actor, ordinal = excluded.ordinal,
                     after_json = excluded.after_json, check_kind = excluded.check_kind,
                     check_stale = CASE WHEN check_fingerprint_sha256 != excluded.check_fingerprint_sha256
                         THEN 1 ELSE check_stale END,
@@ -115,6 +132,8 @@ impl WorkDb {
                 params![
                     run,
                     step.id,
+                    step.title,
+                    actor,
                     kind,
                     fingerprint,
                     ordinal as i64,

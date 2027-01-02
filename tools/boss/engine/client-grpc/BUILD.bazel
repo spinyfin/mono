@@ -10,11 +10,13 @@ DEPS = [
     "//tools/boss/engine/coordinator-chat",
     "//tools/boss/engine/coordinator-instances",
     "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/storage-values",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
     "//tools/boss/protocol",
     "//tools/boss/protocol-client",
     "//tools/boss/protocol-client-convert",
+    "//tools/boss/runbook-format:runbook_format",
 ]
 
 # Tests call `boss_work_db::test_support`; the production library does not
@@ -145,6 +147,21 @@ rust_test(
         ":client-grpc",
         ":test_support",
         "//tools/boss/engine/coordinator-chat:mock_host",
+    ] + TEST_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "runbook_service_test",
+    size = "small",
+    srcs = ["tests/runbook_service_test.rs"],
+    aliases = TEST_ALIASES,
+    edition = "2024",
+    deps = [
+        ":client-grpc",
     ] + TEST_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,

@@ -64,6 +64,10 @@ required_fields! {
     GetWorkItemScreenshotRequest { work_item_id, screenshot_id },
     GetWorkItemDocumentRequest { work_item_id },
     MergeWhenReadyRequest { work_item_id, client_request_id, expected_head_sha },
+    MarkUnverifiableStepDoneRequest { work_item_id, step_id },
+    StartStepAgentRequest { work_item_id, step_id },
+    ApproveStepActionRequest { work_item_id, step_id, proposal_sha256 },
+    CancelStepActionRequest { work_item_id, step_id },
     Cursor { epoch_id },
     ListInstancesRequest {},
     ListPairedDevicesRequest {},
@@ -221,5 +225,57 @@ impl Validate for v1::UploadChatImageRequest {
         required(&self.instance_id, "instance_id")?;
         required(&self.client_upload_id, "client_upload_id")?;
         self.image.as_ref().ok_or(ValidationError::Missing("image"))?.validate()
+    }
+}
+
+impl Validate for v1::WatchRunbookRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.work_item_id, "work_item_id")?;
+        if let Some(cursor) = &self.resume_cursor {
+            cursor.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::RunCheckRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.work_item_id, "work_item_id")?;
+        if !self.step_id.is_empty() {
+            required(&self.step_id, "step_id")?;
+        }
+        match v1::RunbookCheckReason::try_from(self.reason) {
+            Ok(
+                v1::RunbookCheckReason::Explicit
+                | v1::RunbookCheckReason::Refocus
+                | v1::RunbookCheckReason::TerminalCommandFinished,
+            ) => Ok(()),
+            Ok(v1::RunbookCheckReason::Unspecified) => Err(ValidationError::Missing("reason")),
+            Err(_) => Err(ValidationError::Unsupported("reason")),
+        }
+    }
+}
+
+impl Validate for v1::LocalSigningFacts {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.cert_subject_cn, "facts.cert_subject_cn")?;
+        required(&self.cert_team_id, "facts.cert_team_id")?;
+        required(&self.cert_sha1_hex, "facts.cert_sha1_hex")?;
+        required(&self.profile_name, "facts.profile_name")?;
+        required(&self.profile_uuid, "facts.profile_uuid")?;
+        required(&self.profile_team_id, "facts.profile_team_id")?;
+        required(&self.profile_app_id, "facts.profile_app_id")?;
+        for sha in &self.profile_cert_sha1s {
+            required(sha, "facts.profile_cert_sha1s")?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for v1::RecordLocalSigningCheckRequest {
+    fn validate(&self) -> Result<(), ValidationError> {
+        required(&self.work_item_id, "work_item_id")?;
+        required(&self.step_id, "step_id")?;
+        self.facts.as_ref().ok_or(ValidationError::Missing("facts"))?.validate()
     }
 }

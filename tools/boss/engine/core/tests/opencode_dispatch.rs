@@ -245,6 +245,8 @@ async fn dispatch(
             credentials: Credentials {
                 github: Arc::new(NoCredentials),
                 trunk: Arc::new(NoCredentials),
+                runbook_asc: Arc::new(NoCredentials),
+                runbook_buildkite: Arc::new(NoCredentials),
             },
         },
     ));

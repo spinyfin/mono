@@ -182,6 +182,8 @@ pub fn test_credentials() -> Credentials {
     Credentials {
         github: Arc::new(MemoryCredentialStore::default()),
         trunk: Arc::new(MemoryCredentialStore::default()),
+        runbook_asc: Arc::new(MemoryCredentialStore::default()),
+        runbook_buildkite: Arc::new(MemoryCredentialStore::default()),
     }
 }
 

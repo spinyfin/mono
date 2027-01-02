@@ -9,12 +9,16 @@ use crate::Recovery;
 use std::collections::{BTreeMap, VecDeque};
 
 /// One atomic card diff transitioning a product from `base_revision` to `revision`.
+///
+/// `M` is optional per-delta metadata (board uses `()`, runbooks store the
+/// updated summary so a summary-only change can occupy a ring slot).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NavigatorDeltaEntry<C> {
+pub struct NavigatorDeltaEntry<C, M = ()> {
     pub base_revision: u64,
     pub revision: u64,
     pub upserted: Vec<C>,
     pub removed_root_ids: Vec<String>,
+    pub meta: M,
 }
 
 /// Why a catch-up plan fell back to a full snapshot instead of replaying deltas.
@@ -27,7 +31,7 @@ pub enum NavigatorResetReason {
 
 /// Result of resolving a client's optional resume cursor against the ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CatchUpPlan<C> {
+pub enum CatchUpPlan<C, M = ()> {
     Snapshot {
         epoch_id: String,
         revision: u64,
@@ -37,20 +41,20 @@ pub enum CatchUpPlan<C> {
     Deltas {
         epoch_id: String,
         revision: u64,
-        deltas: Vec<NavigatorDeltaEntry<C>>,
+        deltas: Vec<NavigatorDeltaEntry<C, M>>,
     },
 }
 
 /// Per-product bounded delta history keyed by `(epoch_id, revision)`.
-pub struct NavigatorDeltaRing<C> {
+pub struct NavigatorDeltaRing<C, M = ()> {
     epoch_id: String,
     capacity: usize,
     latest_revision: u64,
     cards: BTreeMap<String, C>,
-    deltas: VecDeque<NavigatorDeltaEntry<C>>,
+    deltas: VecDeque<NavigatorDeltaEntry<C, M>>,
 }
 
-impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
+impl<C, M> NavigatorDeltaRing<C, M> {
     pub fn new(epoch_id: String, capacity: usize, revision: u64, cards: BTreeMap<String, C>) -> Self {
         Self {
             epoch_id,
@@ -85,10 +89,6 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
         &self.cards
     }
 
-    pub fn cards_vec(&self) -> Vec<C> {
-        self.cards.values().cloned().collect()
-    }
-
     /// Replace the authoritative state and start a new epoch, clearing prior deltas.
     pub fn reset(&mut self, epoch_id: String, revision: u64, cards: BTreeMap<String, C>) {
         self.epoch_id = epoch_id;
@@ -96,18 +96,29 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
         self.cards = cards;
         self.deltas.clear();
     }
+}
 
+impl<C: Clone, M> NavigatorDeltaRing<C, M> {
+    pub fn cards_vec(&self) -> Vec<C> {
+        self.cards.values().cloned().collect()
+    }
+}
+
+impl<C: Clone + PartialEq, M: Clone + PartialEq> NavigatorDeltaRing<C, M> {
     /// Compute and record a delta against the current card map.
     ///
     /// Rejects non-monotonic revisions before mutating state so callers can
     /// recover with a fresh epoch snapshot via [`Self::reset`]. Unchanged card
     /// sets at `revision >= latest_revision` return `Ok(None)` without advancing
-    /// `latest_revision` or consuming a ring slot.
-    pub fn apply_revision(
+    /// `latest_revision` or consuming a ring slot unless
+    /// `record_if_unchanged` is set (used for summary-only runbook updates).
+    pub fn apply_revision_with_meta(
         &mut self,
         revision: u64,
         next_cards: BTreeMap<String, C>,
-    ) -> Result<Option<NavigatorDeltaEntry<C>>, Recovery> {
+        meta: M,
+        record_if_unchanged: bool,
+    ) -> Result<Option<NavigatorDeltaEntry<C, M>>, Recovery> {
         if revision < self.latest_revision {
             return Err(Recovery::RevisionGap);
         }
@@ -123,7 +134,7 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
             .filter(|root_id| !next_cards.contains_key(*root_id))
             .cloned()
             .collect();
-        if upserted.is_empty() && removed_root_ids.is_empty() {
+        if upserted.is_empty() && removed_root_ids.is_empty() && !record_if_unchanged {
             return Ok(None);
         }
         if revision == self.latest_revision {
@@ -134,6 +145,7 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
             revision,
             upserted,
             removed_root_ids,
+            meta,
         };
         self.latest_revision = revision;
         self.cards = next_cards;
@@ -148,7 +160,7 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
 
     /// Resolve an optional `(epoch_id, revision)` resume cursor into either a
     /// contiguous delta replay or a full snapshot fallback.
-    pub fn catch_up(&self, resume: Option<(&str, u64)>) -> CatchUpPlan<C> {
+    pub fn catch_up(&self, resume: Option<(&str, u64)>) -> CatchUpPlan<C, M> {
         let Some((epoch_id, seq)) = resume else {
             return self.snapshot_plan(NavigatorResetReason::Unspecified);
         };
@@ -187,13 +199,25 @@ impl<C: Clone + PartialEq> NavigatorDeltaRing<C> {
         }
     }
 
-    fn snapshot_plan(&self, reason: NavigatorResetReason) -> CatchUpPlan<C> {
+    fn snapshot_plan(&self, reason: NavigatorResetReason) -> CatchUpPlan<C, M> {
         CatchUpPlan::Snapshot {
             epoch_id: self.epoch_id.clone(),
             revision: self.latest_revision,
             cards: self.cards_vec(),
             reason,
         }
+    }
+}
+
+impl<C: Clone + PartialEq, M: Clone + PartialEq + Default> NavigatorDeltaRing<C, M> {
+    /// Compute and record a card-only delta (`meta` is `Default`, unchanged
+    /// sets are skipped).
+    pub fn apply_revision(
+        &mut self,
+        revision: u64,
+        next_cards: BTreeMap<String, C>,
+    ) -> Result<Option<NavigatorDeltaEntry<C, M>>, Recovery> {
+        self.apply_revision_with_meta(revision, next_cards, M::default(), false)
     }
 }
 
@@ -208,9 +232,13 @@ mod tests {
             .collect()
     }
 
+    fn ring(epoch: &str, capacity: usize, revision: u64, entries: &[(&str, &str)]) -> NavigatorDeltaRing<String, ()> {
+        NavigatorDeltaRing::new(epoch.into(), capacity, revision, cards(entries))
+    }
+
     #[test]
     fn cold_start_and_epoch_mismatch_return_snapshots() {
-        let ring = NavigatorDeltaRing::new("e1".into(), 4, 10, cards(&[("a", "v1")]));
+        let ring = ring("e1", 4, 10, &[("a", "v1")]);
         assert_eq!(
             ring.catch_up(None),
             CatchUpPlan::Snapshot {
@@ -233,7 +261,7 @@ mod tests {
 
     #[test]
     fn non_contiguous_revisions_replay_cleanly_and_noop_skips_ring_slot() {
-        let mut ring = NavigatorDeltaRing::new("e1".into(), 4, 10, cards(&[("a", "v1")]));
+        let mut ring = ring("e1", 4, 10, &[("a", "v1")]);
         // Identical state at a higher revision does not advance or consume a slot.
         assert_eq!(ring.apply_revision(12, cards(&[("a", "v1")])).unwrap(), None);
         assert_eq!(ring.revision(), 10);
@@ -297,7 +325,7 @@ mod tests {
 
     #[test]
     fn evicting_past_capacity_expires_cursor_at_exact_boundary() {
-        let mut ring = NavigatorDeltaRing::new("e1".into(), 3, 1, cards(&[("a", "0")]));
+        let mut ring = ring("e1", 3, 1, &[("a", "0")]);
         ring.apply_revision(2, cards(&[("a", "1")])).unwrap();
         ring.apply_revision(3, cards(&[("a", "2")])).unwrap();
         ring.apply_revision(4, cards(&[("a", "3")])).unwrap();
@@ -333,7 +361,7 @@ mod tests {
 
     #[test]
     fn revision_regression_and_same_revision_mutation_reject_without_mutating() {
-        let mut ring = NavigatorDeltaRing::new("e1".into(), 4, 10, cards(&[("a", "v1")]));
+        let mut ring = ring("e1", 4, 10, &[("a", "v1")]);
         assert_eq!(
             ring.apply_revision(9, cards(&[("a", "v2")])),
             Err(Recovery::RevisionGap)
@@ -364,7 +392,7 @@ mod tests {
 
     #[test]
     fn zero_capacity_ring_never_retains_deltas() {
-        let mut ring = NavigatorDeltaRing::new("e1".into(), 0, 1, cards(&[("a", "0")]));
+        let mut ring = ring("e1", 0, 1, &[("a", "0")]);
         ring.apply_revision(2, cards(&[("a", "1")])).unwrap();
         assert_eq!(ring.len(), 0);
         assert_eq!(
@@ -376,5 +404,26 @@ mod tests {
                 reason: NavigatorResetReason::CursorExpired,
             }
         );
+    }
+
+    #[test]
+    fn summary_only_revision_records_when_requested() {
+        let mut ring = NavigatorDeltaRing::<String, String>::new("e1".into(), 4, 10, cards(&[("a", "v1")]));
+        assert_eq!(
+            ring.apply_revision_with_meta(11, cards(&[("a", "v1")]), "s1".into(), false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(ring.revision(), 10);
+        let entry = ring
+            .apply_revision_with_meta(11, cards(&[("a", "v1")]), "s1".into(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.base_revision, 10);
+        assert_eq!(entry.revision, 11);
+        assert!(entry.upserted.is_empty());
+        assert!(entry.removed_root_ids.is_empty());
+        assert_eq!(entry.meta, "s1");
+        assert_eq!(ring.revision(), 11);
     }
 }

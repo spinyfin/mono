@@ -1,0 +1,265 @@
+syntax = "proto3";
+package boss.client.v1;
+
+import "boss/client/v1/common.proto";
+
+// Typed runbook surface for human-driven setup and operational tasks.
+// Unary and server-streaming only (gRPC-Web compatible).
+service RunbookService {
+  // Snapshot + live deltas + cursor resume for a work item's runbook.
+  rpc WatchRunbook(WatchRunbookRequest) returns (stream RunbookFrame);
+  // Trigger an immediate read-only check on one step (or all active checkable
+  // steps when step_id is empty). `reason` says why: EXPLICIT, REFOCUS, or
+  // TERMINAL_COMMAND_FINISHED. Only EXPLICIT may turn "not set up yet" into
+  // FAILED. No terminal text or exit code is ever carried in this request.
+  rpc RunCheck(RunCheckRequest) returns (RunCheckResponse);
+  // Local operator only (engine.grpc.sock, device_allowed=false): submit
+  // non-secret X.509/CMS facts extracted in-memory by Boss.app for
+  // apple_signing_files evaluation.
+  rpc RecordLocalSigningCheck(RecordLocalSigningCheckRequest) returns (RecordLocalSigningCheckResponse);
+  // Owner confirmation for steps explicitly declared `kind: none` (refused for
+  // checkable steps). `done = true` marks UNVERIFIABLE_DONE; `done = false`
+  // undoes it back to READY. Proto3 defaults omitted bool to false, so clients
+  // always set `done` explicitly.
+  rpc MarkUnverifiableStepDone(MarkUnverifiableStepDoneRequest) returns (MarkUnverifiableStepDoneResponse);
+  // Start a single-step declared action ("Do this for me"); pauses at
+  // AWAITING_APPROVAL when the action modifies an outside service. Legal from
+  // READY, FAILED, and REGRESSED so the owner can repair a credential and retry.
+  rpc StartStepAgent(StartStepAgentRequest) returns (StartStepAgentResponse);
+  // Approve an AWAITING_APPROVAL external mutation bound to exact proposal_sha256.
+  rpc ApproveStepAction(ApproveStepActionRequest) returns (ApproveStepActionResponse);
+  // Cancel a pending proposal or stop an in-flight step action attempt.
+  rpc CancelStepAction(CancelStepActionRequest) returns (CancelStepActionResponse);
+}
+
+// Compact runbook progress carried additively on NavigatorCard and WorkItem
+// when the engine advertises "runbooks/1".
+message RunbookSummary {
+  uint32 checked_steps = 1;
+  uint32 total_steps = 2;
+  uint32 owner_actionable_steps = 3;
+  uint32 agent_running_steps = 4;
+  uint32 awaiting_approval_steps = 5;
+  string next_step_label = 6;
+  uint32 unverifiable_done_steps = 7;
+  uint32 regressed_steps = 8;
+  bool can_complete = 9;
+}
+
+enum RunbookStepState {
+  RUNBOOK_STEP_STATE_UNSPECIFIED = 0;
+  RUNBOOK_STEP_STATE_BLOCKED = 1;
+  RUNBOOK_STEP_STATE_READY = 2;
+  RUNBOOK_STEP_STATE_AWAITING_APPROVAL = 3;
+  RUNBOOK_STEP_STATE_AGENT_RUNNING = 4;
+  RUNBOOK_STEP_STATE_CHECKING = 5;
+  RUNBOOK_STEP_STATE_CHECKED = 6;
+  RUNBOOK_STEP_STATE_FAILED = 7;
+  RUNBOOK_STEP_STATE_REGRESSED = 8;
+  RUNBOOK_STEP_STATE_UNVERIFIABLE_DONE = 9;
+}
+
+enum RunbookActorKind {
+  RUNBOOK_ACTOR_KIND_UNSPECIFIED = 0;
+  RUNBOOK_ACTOR_KIND_PERSON = 1;
+  RUNBOOK_ACTOR_KIND_AGENT = 2;
+  RUNBOOK_ACTOR_KIND_EITHER = 3;
+}
+
+// Why a client requested RunCheck. Deliberately carries no terminal text,
+// command text, or exit code.
+enum RunbookCheckReason {
+  RUNBOOK_CHECK_REASON_UNSPECIFIED = 0;
+  RUNBOOK_CHECK_REASON_EXPLICIT = 1;
+  RUNBOOK_CHECK_REASON_REFOCUS = 2;
+  RUNBOOK_CHECK_REASON_TERMINAL_COMMAND_FINISHED = 3;
+}
+
+message RunbookCommandBlock {
+  string language = 1;
+  string text = 2;
+  repeated string placeholders = 3;
+}
+
+message RunbookStepClaim {
+  string actor = 1;
+  string at = 2;
+  string note = 3;
+}
+
+message RunbookVerifiedBuild {
+  string marketing_version = 1;
+  uint64 buildkite_build_number = 2;
+  repeated string testflight_build_numbers = 3;
+}
+
+// Public X.509/CMS certificate and provisioning profile metadata only.
+// Never carries file bytes, filesystem paths, private keys, or passwords.
+message LocalSigningFacts {
+  string cert_subject_cn = 1;
+  string cert_team_id = 2;
+  string cert_sha1_hex = 3;
+  int64 cert_not_after_ms = 4;
+  string profile_name = 5;
+  string profile_uuid = 6;
+  string profile_team_id = 7;
+  string profile_app_id = 8;
+  bool profile_get_task_allow = 9;
+  uint32 profile_device_count = 10;
+  repeated string profile_cert_sha1s = 11;
+  int64 profile_expires_at_ms = 12;
+}
+
+message RunbookStepEvidenceDetail {
+  optional LocalSigningFacts signing = 1;
+  optional RunbookVerifiedBuild verified_build = 2;
+}
+
+message RunbookStep {
+  string step_id = 1;
+  string title = 2;
+  uint32 ordinal = 3;
+  RunbookActorKind actor = 4;
+  // Physical location subtype when actor is PERSON (e.g. "at-mac", "browser").
+  optional string actor_location = 5;
+  bool approval_required = 6;
+  repeated string after_step_ids = 7;
+  // Applicable hosts resolved from front matter classes:/hosts: and step hosts=.
+  repeated string hosts = 8;
+  string prose_markdown = 9;
+  // Command blocks tagged sh/bash/zsh/console inside the step.
+  repeated RunbookCommandBlock commands = 10;
+  // Deduplicated fill-in value names across the step's command blocks.
+  repeated string placeholders = 11;
+  string check_kind = 12;
+  optional string check_reason = 13;
+  optional string act_kind = 14;
+  RunbookStepState state = 15;
+  bool check_stale = 16;
+  optional string last_checked_at = 17;
+  optional string satisfied_at = 18;
+  optional string regressed_at = 19;
+  optional string evidence_summary = 20;
+  optional RunbookStepEvidenceDetail evidence_detail = 21;
+  optional string failure_reason = 22;
+  optional RunbookStepClaim claim = 23;
+  optional string handback_json = 24;
+  optional string pending_proposal_json = 25;
+  optional string pending_proposal_sha256 = 26;
+}
+
+message RunbookSnapshot {
+  string run_id = 1;
+  string work_item_id = 2;
+  string title = 3;
+  string source_kind = 4;
+  optional string source_path = 5;
+  string definition_sha256 = 6;
+  repeated RunbookStep steps = 7;
+  RunbookSummary summary = 8;
+  ResetReason reset_reason = 9;
+}
+
+message RunbookDelta {
+  uint64 base_seq = 1; // Must match local revision, otherwise reopen the stream.
+  repeated RunbookStep upserted_steps = 2;
+  repeated string removed_step_ids = 3;
+  optional RunbookSummary summary = 4;
+}
+
+message WatchRunbookRequest {
+  string work_item_id = 1;
+  Cursor resume_cursor = 2;
+}
+
+message RunbookFrame {
+  Cursor cursor = 1;
+  oneof body {
+    RunbookSnapshot snapshot = 2;
+    RunbookDelta delta = 3;
+    CaughtUp caught_up = 4;
+  }
+}
+
+message RunCheckRequest {
+  string work_item_id = 1;
+  // Empty means all active checkable steps in the runbook.
+  string step_id = 2;
+  RunbookCheckReason reason = 3;
+}
+
+message RunCheckStepResult {
+  string step_id = 1;
+  bool skipped_fresh = 2;
+  bool skipped_uncheckable = 3;
+  bool unavailable = 4;
+  RunbookStepState state = 5;
+  optional string summary = 6;
+}
+
+message RunCheckResponse {
+  string run_id = 1;
+  repeated RunCheckStepResult results = 2;
+}
+
+message RecordLocalSigningCheckRequest {
+  string work_item_id = 1;
+  string step_id = 2;
+  LocalSigningFacts facts = 3;
+}
+
+message RecordLocalSigningCheckResponse {
+  string run_id = 1;
+  string step_id = 2;
+  RunbookStepState state = 3;
+  optional string summary = 4;
+}
+
+message MarkUnverifiableStepDoneRequest {
+  string work_item_id = 1;
+  string step_id = 2;
+  // True marks UNVERIFIABLE_DONE; false undoes it back to READY.
+  bool done = 3;
+}
+
+message MarkUnverifiableStepDoneResponse {
+  string run_id = 1;
+  string step_id = 2;
+  RunbookStepState state = 3;
+}
+
+message StartStepAgentRequest {
+  string work_item_id = 1;
+  string step_id = 2;
+}
+
+message StartStepAgentResponse {
+  string run_id = 1;
+  string step_id = 2;
+  RunbookStepState state = 3;
+  optional string pending_proposal_json = 4;
+  optional string pending_proposal_sha256 = 5;
+}
+
+message ApproveStepActionRequest {
+  string work_item_id = 1;
+  string step_id = 2;
+  string proposal_sha256 = 3;
+}
+
+message ApproveStepActionResponse {
+  string run_id = 1;
+  string step_id = 2;
+  RunbookStepState state = 3;
+}
+
+message CancelStepActionRequest {
+  string work_item_id = 1;
+  string step_id = 2;
+}
+
+message CancelStepActionResponse {
+  string run_id = 1;
+  string step_id = 2;
+  RunbookStepState state = 3;
+}

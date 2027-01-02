@@ -27,6 +27,8 @@ boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-research-workspace = { path = "../research-workspace" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-work-db = { path = "../work-db" }
+boss-runbook-checks = { path = "../runbook-checks" }
+boss-runbook-format = { path = "../../runbook-format" }
 boss-task-scope = { path = "../task-scope" }
 boss-usage-report = { path = "../usage-report" }
 anyhow = { workspace = true }

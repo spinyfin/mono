@@ -2,6 +2,7 @@ syntax = "proto3";
 package boss.client.v1;
 
 import "boss/client/v1/common.proto";
+import "boss/client/v1/runbook.proto";
 
 // Board projections for Ready and Working, plus capability-gated review-guide
 // reads, Merge When Ready requests, and task screenshot evidence. No thread
@@ -150,6 +151,9 @@ message NavigatorCard {
   // sort_key it takes among human tasks, without regard to owner questions.
   // Such a card stays in Needs Attention when "owner-questions/1" is off.
   optional string human_task_sort_key = 16;
+  // Present when the engine advertises "runbooks/1" and this human-driven task
+  // has an active runbook run.
+  optional RunbookSummary runbook = 17;
 }
 message NavigatorActivity {
   string execution_id = 1;
@@ -183,6 +187,9 @@ message WorkItem {
   // Why there is no readable review guide, as a sentence to show. Present only
   // when the engine has recorded a reason and advertises "work-item-document/1".
   optional string review_guide_absence_reason = 13;
+  // Present when the engine advertises "runbooks/1" and this human-driven task
+  // has an active runbook run.
+  optional RunbookSummary runbook = 14;
 }
 // The document attached to a work item. `path` is for display; no request
 // accepts it.

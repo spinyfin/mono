@@ -168,3 +168,55 @@ fn pre_document_app_reads_brief_and_review_guide_from_new_work_item() {
     assert_eq!(old.description_markdown, "# Original brief");
     assert_eq!(old.review_guide, Some(guide));
 }
+
+#[test]
+fn pre_runbook_app_ignores_runbook_summary_on_card_and_work_item() {
+    #[derive(Clone, PartialEq, Message)]
+    struct OldCard {
+        #[prost(string, tag = "1")]
+        root_id: String,
+        #[prost(bool, tag = "15")]
+        human_driven: bool,
+        #[prost(string, optional, tag = "16")]
+        human_task_sort_key: Option<String>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct OldWorkItem {
+        #[prost(string, tag = "1")]
+        work_item_id: String,
+        #[prost(string, optional, tag = "13")]
+        review_guide_absence_reason: Option<String>,
+    }
+    let summary = v1::RunbookSummary {
+        checked_steps: 4,
+        total_steps: 8,
+        owner_actionable_steps: 1,
+        agent_running_steps: 1,
+        awaiting_approval_steps: 1,
+        next_step_label: "S5: Buildkite secrets".into(),
+        unverifiable_done_steps: 0,
+        regressed_steps: 0,
+        can_complete: false,
+    };
+    let card = v1::NavigatorCard {
+        root_id: "task-1".into(),
+        human_driven: true,
+        human_task_sort_key: Some("2|1".into()),
+        runbook: Some(summary.clone()),
+        ..Default::default()
+    };
+    let old_card = OldCard::decode(card.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old_card.root_id, "task-1");
+    assert!(old_card.human_driven);
+    assert_eq!(old_card.human_task_sort_key.as_deref(), Some("2|1"));
+
+    let item = v1::WorkItem {
+        work_item_id: "task-1".into(),
+        review_guide_absence_reason: Some("human task".into()),
+        runbook: Some(summary),
+        ..Default::default()
+    };
+    let old_item = OldWorkItem::decode(item.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old_item.work_item_id, "task-1");
+    assert_eq!(old_item.review_guide_absence_reason.as_deref(), Some("human task"));
+}

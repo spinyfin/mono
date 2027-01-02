@@ -28,6 +28,7 @@ use boss_feature_flags::{
 };
 use boss_protocol::CoordinatorAccess;
 use boss_protocol_client::Validate;
+use boss_work_db::flags::RUNBOOK_SURFACE;
 
 /// Per-operation caller policies for `BoardService`.
 pub(crate) const POLICIES: &[MethodPolicy] = &[
@@ -753,6 +754,9 @@ impl board_service_server::BoardService for Boards {
             if !flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                 strip_merge_from_frame(frame);
             }
+            if !flags.is_enabled(&RUNBOOK_SURFACE) {
+                strip_runbook_from_frame(frame);
+            }
             owner_questions::strip_owner_questions_from_frame(frame, filter.needs_attention, questions_enabled);
         }
         let mut cursor_state = StreamCursor::default();
@@ -796,6 +800,9 @@ impl board_service_server::BoardService for Boards {
                                 if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                     strip_merge_from_frame(&mut frame);
                                 }
+                                if !stream_flags.is_enabled(&RUNBOOK_SURFACE) {
+                                    strip_runbook_from_frame(&mut frame);
+                                }
                                 owner_questions::strip_owner_questions_from_frame(
                                     &mut frame,
                                     filter.needs_attention,
@@ -810,6 +817,9 @@ impl board_service_server::BoardService for Boards {
                         let mut frame = delta_frame(&epoch_id, &entry, filter);
                         if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                             strip_merge_from_frame(&mut frame);
+                        }
+                        if !stream_flags.is_enabled(&RUNBOOK_SURFACE) {
+                            strip_runbook_from_frame(&mut frame);
                         }
                         owner_questions::strip_owner_questions_from_frame(
                             &mut frame,
@@ -827,6 +837,9 @@ impl board_service_server::BoardService for Boards {
                         for mut frame in frames {
                             if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                 strip_merge_from_frame(&mut frame);
+                            }
+                            if !stream_flags.is_enabled(&RUNBOOK_SURFACE) {
+                                strip_runbook_from_frame(&mut frame);
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
@@ -847,6 +860,9 @@ impl board_service_server::BoardService for Boards {
                         for mut frame in frames {
                             if !stream_flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
                                 strip_merge_from_frame(&mut frame);
+                            }
+                            if !stream_flags.is_enabled(&RUNBOOK_SURFACE) {
+                                strip_runbook_from_frame(&mut frame);
                             }
                             owner_questions::strip_owner_questions_from_frame(
                                 &mut frame,
@@ -906,6 +922,12 @@ impl board_service_server::BoardService for Boards {
         }
         if !self.auth.flags.is_enabled(CLIENT_OWNER_QUESTIONS_FLAG) {
             owner_questions::strip_owner_questions_from_work_item(&mut item);
+        }
+        if !self.auth.flags.is_enabled(&RUNBOOK_SURFACE) {
+            item.runbook = None;
+            if let Some(card) = item.card.as_mut() {
+                card.runbook = None;
+            }
         }
         Ok(Response::new(item))
     }
@@ -1193,6 +1215,22 @@ fn strip_merge_from_frame(frame: &mut NavigatorFrame) {
         Some(navigator_frame::Body::Delta(delta)) => {
             for card in &mut delta.upserted_cards {
                 card.merge = None;
+            }
+        }
+        Some(navigator_frame::Body::CaughtUp(_)) | None => {}
+    }
+}
+
+fn strip_runbook_from_frame(frame: &mut NavigatorFrame) {
+    match frame.body.as_mut() {
+        Some(navigator_frame::Body::Snapshot(snapshot)) => {
+            for card in &mut snapshot.cards {
+                card.runbook = None;
+            }
+        }
+        Some(navigator_frame::Body::Delta(delta)) => {
+            for card in &mut delta.upserted_cards {
+                card.runbook = None;
             }
         }
         Some(navigator_frame::Body::CaughtUp(_)) | None => {}
@@ -1494,6 +1532,10 @@ pub fn navigator_card_from_task_with_facts(
         owner_questions: owner_questions.to_vec(),
         human_driven: task.human_driven,
         human_task_sort_key,
+        runbook: root
+            .runbook
+            .as_ref()
+            .map(crate::runbook_service::summary_from_projection),
     })
 }
 
@@ -1509,6 +1551,13 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
                 .map(|projection| projection.root_task_id.clone())
         })
         .unwrap_or_else(|| task.id.clone());
+    let runbook = root_card.as_ref().and_then(|card| card.runbook.clone()).or_else(|| {
+        task.navigator
+            .as_deref()
+            .and_then(|projection| projection.root.as_ref())
+            .and_then(|root| root.runbook.as_ref())
+            .map(crate::runbook_service::summary_from_projection)
+    });
     WorkItem {
         work_item_id: task.id.clone(),
         root_id,
@@ -1525,6 +1574,7 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         owner_questions: Vec::new(),
         document: None,
         review_guide_absence_reason: None,
+        runbook,
     }
 }
 
@@ -1573,6 +1623,7 @@ mod tests {
             owner_questions: vec![],
             human_driven: false,
             human_task_sort_key: None,
+            runbook: None,
         }
     }
 
@@ -1586,6 +1637,7 @@ mod tests {
                 card("b", NavigatorSection::Working, "1"),
             ],
             removed_root_ids: vec!["c".into()],
+            meta: (),
         };
         let working_only = delta_frame(
             "e1",

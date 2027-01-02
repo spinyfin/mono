@@ -31,6 +31,14 @@ pub struct NavigatorRunbook {
     pub awaiting_approval: u32,
     pub active_actions: u32,
     pub can_complete: bool,
+    /// READY person/either steps, FAILED, AWAITING_APPROVAL, and REGRESSED.
+    #[serde(default)]
+    #[builder(default)]
+    pub owner_actionable_steps: u32,
+    /// `{step_id}: {title}` of the next owner- or agent-facing step, same order as the stream.
+    #[serde(default)]
+    #[builder(default)]
+    pub next_step_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
