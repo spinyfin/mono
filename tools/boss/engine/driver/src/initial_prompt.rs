@@ -44,6 +44,10 @@ const SETTINGS_SETTLE: Duration = Duration::from_secs(2);
 /// neither marker after this long is not going to.
 pub const DELIVERY_BUDGET: Duration = Duration::from_secs(3 * STAGE_TIMEOUT.as_secs() + LANDING_TIMEOUT.as_secs());
 
+#[cfg(test)]
+#[path = "initial_prompt/retry_evidence_tests.rs"]
+mod retry_evidence_tests;
+
 pub fn undelivered_marker_present(home: &Path) -> bool {
     home.join(UNDELIVERED_MARKER).is_file()
 }
@@ -103,6 +107,24 @@ pub fn read_delivery_log(home: &Path) -> Vec<DeliveryStep> {
     fs::read_to_string(home.join(DELIVERY_LOG))
         .map(|text| parse_delivery_log(&text))
         .unwrap_or_default()
+}
+
+/// Positive launcher evidence that no brief bytes were even queued. The old
+/// undelivered marker alone is insufficient: a partial paste can precede it.
+pub fn brief_was_not_attempted(home: &Path) -> bool {
+    if delivered_marker_present(home) {
+        return false;
+    }
+    let steps = read_delivery_log(home);
+    !steps.iter().any(|step| {
+        matches!(
+            step.step.as_str(),
+            "ready" | "paste_sent" | "paste_landed" | "paste_unverified" | "submit_sent"
+        )
+    }) && steps.iter().any(|step| {
+        step.step == "startup_failed"
+            && step.fields.get("brief_attempted").and_then(serde_json::Value::as_bool) == Some(false)
+    })
 }
 
 fn parse_delivery_log(text: &str) -> Vec<DeliveryStep> {
@@ -254,7 +276,11 @@ pub fn credential_failure(home: &Path) -> Option<crate::DriverCredentialsUnavail
     })
 }
 
-pub const LAUNCHER: &str = include_str!("initial_prompt.py");
+pub const LAUNCHER: &str = concat!(
+    include_str!("guard_feature_flags.py"),
+    "\n",
+    include_str!("initial_prompt.py")
+);
 
 /// Shared by local provisioning and SSH staging.
 pub fn launcher_command(config_dir: &str, command: &str) -> String {
@@ -271,6 +297,8 @@ pub fn launcher_config(driver: &dyn crate::AgentDriver) -> Result<String> {
     Ok(serde_json::to_string(&serde_json::json!({
         "blocking_dialog_markers": spec.blocking_dialog_markers,
         "agent_markers": spec.agent_markers,
+        "composer_ready_marker": driver.launcher_composer_ready_marker(),
+        "composer_ready_flag": crate::flags::COMPOSER_FRAME_READINESS.name,
         "starting_markers": starting_markers,
         "paste_landed_markers": driver.paste_landed_markers(),
         "post_submit_failure_markers": driver.post_submit_failure_markers(),
@@ -469,9 +497,10 @@ for starting in ([b"Quick safety check:"], []):
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(
             fs::read_to_string(temp.path().join("errors.txt")).unwrap(),
-            "TimeoutError: driver did not become ready for initial brief within 1s; it was still showing \
-             'Quick safety check:'\n\
-             TimeoutError: driver did not become ready for initial brief within 0.1s"
+            "TimeoutError: driver did not become ready for initial brief within 1s; unmet readiness conditions: \
+             startup screens still visible: ['Quick safety check:'], readiness stability (0.2s)\n\
+             TimeoutError: driver did not become ready for initial brief within 0.1s; unmet readiness conditions: \
+             readiness stability (0.2s)"
         );
     }
 

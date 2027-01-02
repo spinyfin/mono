@@ -7,6 +7,12 @@
 
 use std::time::Duration;
 
+/// Attached only with positive launcher evidence before the first brief paste.
+/// Unknown delivery, a partial paste, and a submitted brief cannot carry this.
+#[derive(Debug, thiserror::Error)]
+#[error("launcher failed before attempting the initial brief")]
+pub struct BriefNotAttempted;
+
 /// Typed spawn-confirmation failure so the coordinator can classify the
 /// attention body without matching error-message substrings.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

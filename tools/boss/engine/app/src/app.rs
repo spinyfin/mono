@@ -2011,6 +2011,10 @@ impl ServerState {
                 lifecycle,
             );
             let run_lifetime_flags = feature_flags.clone();
+            let launch_retry_flags = feature_flags.clone();
+            execution_coordinator_inner.set_pre_brief_launch_retry(Arc::new(move || {
+                launch_retry_flags.is_enabled(&boss_engine_dispatch::flags::PRE_BRIEF_LAUNCH_RETRY)
+            }));
             execution_coordinator_inner
                 .set_worker_run_lifetime(Arc::new(move || run_lifetime_flags.is_enabled("worker_run_lifetime")));
             execution_coordinator_inner.set_dispatch_events(dispatch_events);
