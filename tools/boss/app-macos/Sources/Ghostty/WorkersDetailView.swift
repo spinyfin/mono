@@ -8,9 +8,12 @@ import SwiftUI
 /// outside `==` so a parent rebuild of the toggle handler cannot defeat
 /// `.equatable()` at the call site.
 ///
-/// Every attached run stays in the `ZStack` so pagination is a display
-/// filter — no `dismantleNSView`, no libghostty surface teardown. Off-page
-/// and unplaced attached surfaces stay mounted at zero opacity.
+/// Every attached run stays in the `ZStack` so ordinary pagination is a
+/// display filter with no immediate teardown. Off-page and unplaced attached
+/// surfaces stay mounted at zero opacity until they have been off screen past
+/// `TerminalPaneSession.defaultOffscreenReleaseDelay` (unless in use or the
+/// `release_offscreen_terminal_surfaces` kill switch is off), at which point
+/// their surface and tmux client are freed and recreated when shown again.
 ///
 /// Each run observes its own live value and derives its `WorkerSlotSnapshot`
 /// from that value and the current viewer map (`WorkerSlotSnapshot.render`). A run the engine has
@@ -27,6 +30,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
     // Read per slot, so a conversation change invalidates only its own pane.
     let conversations: WorkerConversationStore?
     let isVisible: Bool
+    let releaseOffscreenSurfacesEnabled: Bool
     let onRevealWorkItem: (String, String) -> Void
 
     // Hosted regression tests can inspect the rendered snapshot and substitute
@@ -43,6 +47,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
         liveStates: LiveWorkerStateStore,
         remotePanes: RemotePaneViewerModel,
         isVisible: Bool,
+        releaseOffscreenSurfacesEnabled: Bool = true,
         conversations: WorkerConversationStore? = nil,
         onRevealWorkItem: @escaping (String, String) -> Void = { _, _ in }
     ) {
@@ -51,6 +56,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
         self.remotePanes = remotePanes
         self.conversations = conversations
         self.isVisible = isVisible
+        self.releaseOffscreenSurfacesEnabled = releaseOffscreenSurfacesEnabled
         self.onRevealWorkItem = onRevealWorkItem
     }
 
@@ -60,6 +66,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
             && lhs.remotePanes === rhs.remotePanes
             && lhs.conversations === rhs.conversations
             && lhs.isVisible == rhs.isVisible
+            && lhs.releaseOffscreenSurfacesEnabled == rhs.releaseOffscreenSurfacesEnabled
     }
 
     var body: some View {
@@ -143,6 +150,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
                         isCellVisible: WorkerSlotView.cellVisible(
                             screenVisible: isVisible, onSelectedPage: isOnSelectedPage
                         ),
+                        releaseOffscreenSurfacesEnabled: releaseOffscreenSurfacesEnabled,
                         isHighlighted: grid.highlightedRunId == runId,
                         onRevealWorkItem: onRevealWorkItem,
                         onSlotRender: onSlotRender, terminalContent: terminalContent,
@@ -273,6 +281,7 @@ private struct AgentSurfaceSlot: View {
     let cachedPersona: String?
     let runId: String
     let isCellVisible: Bool
+    let releaseOffscreenSurfacesEnabled: Bool
     let isHighlighted: Bool
     let onRevealWorkItem: (String, String) -> Void
     let onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
@@ -283,7 +292,7 @@ private struct AgentSurfaceSlot: View {
     init(workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore,
          runId: String, viewer: WorkerSlot?, viewerAttachFailure: String?,
          finishedLabel: ExecutionWorkLabel?, cachedPersona: String?,
-         isCellVisible: Bool, isHighlighted: Bool,
+         isCellVisible: Bool, releaseOffscreenSurfacesEnabled: Bool, isHighlighted: Bool,
          onRevealWorkItem: @escaping (String, String) -> Void,
          onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?,
          terminalContent: WorkerSlotView.WorkerTerminalContent?,
@@ -296,6 +305,7 @@ private struct AgentSurfaceSlot: View {
         self.cachedPersona = cachedPersona
         self.runId = runId
         self.isCellVisible = isCellVisible
+        self.releaseOffscreenSurfacesEnabled = releaseOffscreenSurfacesEnabled
         self.isHighlighted = isHighlighted
         self.onRevealWorkItem = onRevealWorkItem
         self.onSlotRender = onSlotRender
@@ -312,6 +322,7 @@ private struct AgentSurfaceSlot: View {
             conversationRun: conversations?.conversationRuns.contains(runId) == true)
         let _ = onSlotRender?(runId, snapshot)
         WorkerSlotView(runtime: workspace.runtime, snapshot: snapshot, isCellVisible: isCellVisible,
+            releaseOffscreenSurfacesEnabled: releaseOffscreenSurfacesEnabled,
             isHighlighted: isHighlighted, focusCoordinator: workspace.agentFocus, focusRunId: runId,
             onRevealWorkItem: onRevealWorkItem, terminalContent: terminalContent,
             conversations: conversations)
@@ -327,12 +338,20 @@ private struct AgentsPaneSizeKey: PreferenceKey {
     }
 }
 
-/// Builds a pane's terminal surface the first time its cell draws it, and
-/// keeps it mounted from then on.
+/// Builds a pane's terminal surface the first time its cell draws it, keeps
+/// it mounted across quick page flips, and releases it once it has been off
+/// screen and unused past the idle delay (recreating it on the next draw).
 private struct DeferredTerminalSurface<Content: View>: View {
     @ObservedObject var session: TerminalPaneSession
     let isDrawn: Bool
+    let releaseOffscreenEnabled: Bool
     @ViewBuilder let content: () -> Content
+
+    private struct VisibilityToken: Equatable {
+        let sessionId: ObjectIdentifier
+        let isDrawn: Bool
+        let releaseOffscreenEnabled: Bool
+    }
 
     var body: some View {
         Group {
@@ -342,9 +361,20 @@ private struct DeferredTerminalSurface<Content: View>: View {
                 Color.black
             }
         }
-        // Keyed on the session too: a re-attach replaces it under the same cell.
-        .onChange(of: isDrawn ? ObjectIdentifier(session) : nil, initial: true) { _, drawn in
-            if drawn != nil { session.requestSurface() }
+        // Keyed on session, draw state, and kill switch so re-attach or a
+        // flag toggle reconciles the off-screen release timer immediately.
+        .onChange(
+            of: VisibilityToken(
+                sessionId: ObjectIdentifier(session),
+                isDrawn: isDrawn,
+                releaseOffscreenEnabled: releaseOffscreenEnabled
+            ),
+            initial: true
+        ) { _, token in
+            session.setSurfaceVisibilityState(
+                isDrawn: token.isDrawn,
+                releaseOffscreenEnabled: token.releaseOffscreenEnabled
+            )
         }
     }
 }
@@ -361,9 +391,12 @@ struct WorkerSlotView: View, @MainActor Equatable {
     let snapshot: WorkerSlotSnapshot
     @State private var showsWorkerDetails = false
     /// True only while the Agents screen is showing and this slot's cell is
-    /// on the selected page. Stops the terminal surface's renderer without
-    /// unmounting the surface, so its output keeps being read and buffered.
+    /// on the selected page. Stops the terminal surface's renderer immediately
+    /// without unmounting it; if the pane remains off screen and unused past
+    /// the idle delay (and the kill switch is on), its surface is released.
     var isCellVisible = true
+    /// Live value of `release_offscreen_terminal_surfaces`.
+    var releaseOffscreenSurfacesEnabled = true
     /// Outline shown on the cell a focus request just revealed.
     var isHighlighted = false
     var focusCoordinator: AgentFocusCoordinator?
@@ -386,6 +419,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         runtime: GhosttyRuntime,
         snapshot: WorkerSlotSnapshot,
         isCellVisible: Bool = true,
+        releaseOffscreenSurfacesEnabled: Bool = true,
         isHighlighted: Bool = false,
         focusCoordinator: AgentFocusCoordinator? = nil,
         focusRunId: String? = nil,
@@ -396,6 +430,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         self.runtime = runtime
         self.snapshot = snapshot
         self.isCellVisible = isCellVisible
+        self.releaseOffscreenSurfacesEnabled = releaseOffscreenSurfacesEnabled
         self.isHighlighted = isHighlighted
         self.focusCoordinator = focusCoordinator
         self.focusRunId = focusRunId
@@ -411,7 +446,8 @@ struct WorkerSlotView: View, @MainActor Equatable {
     }
 
     /// The surface stays mounted at opacity 0 under a placeholder or
-    /// viewer-missing card, so only a terminal body in a visible cell draws.
+    /// viewer-missing card until the off-screen release delay elapses, so
+    /// only a terminal body in a visible cell draws.
     static func surfaceVisible(isCellVisible: Bool, bodyKind: WorkerSlotSnapshot.BodyKind) -> Bool {
         isCellVisible && bodyKind == .terminal
     }
@@ -420,6 +456,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
         lhs.runtime === rhs.runtime
             && lhs.snapshot == rhs.snapshot
             && lhs.isCellVisible == rhs.isCellVisible
+            && lhs.releaseOffscreenSurfacesEnabled == rhs.releaseOffscreenSurfacesEnabled
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.focusCoordinator === rhs.focusCoordinator
             && lhs.focusRunId == rhs.focusRunId
@@ -478,9 +515,14 @@ struct WorkerSlotView: View, @MainActor Equatable {
 
     private func terminal(_ session: TerminalPaneSession) -> some View {
         // The surface stays mounted at opacity 0 under a placeholder or
-        // viewer-missing card; only its rendering stops.
+        // viewer-missing card (rendering stopped) and is released only once
+        // off screen and unused past the idle delay.
         let surfaceVisible = Self.surfaceVisible(isCellVisible: isCellVisible, bodyKind: snapshot.bodyKind)
-        return DeferredTerminalSurface(session: session, isDrawn: surfaceVisible) {
+        return DeferredTerminalSurface(
+            session: session,
+            isDrawn: surfaceVisible,
+            releaseOffscreenEnabled: releaseOffscreenSurfacesEnabled
+        ) {
             if let terminalContent {
                 terminalContent(runtime, session, snapshot.live != nil, surfaceVisible)
             } else {

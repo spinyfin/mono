@@ -52,6 +52,17 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
     };
+    /// Release terminal surfaces, tmux clients, and pseudo-terminals for
+    /// off-screen agent panes after an idle delay. Off keeps every shown pane
+    /// surface mounted until its worker detaches.
+    pub const RELEASE_OFFSCREEN_TERMINAL_SURFACES: KillSwitch = KillSwitch {
+        name: "release_offscreen_terminal_surfaces",
+        category: "app",
+        description: "Release terminal surfaces (and their tmux clients and pseudo-terminals) for agent panes that have been off screen past the idle delay, recreating them when shown again. Default on; turn off to keep every shown pane surface mounted until its worker detaches.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2027, 1, 2),
+    };
 }
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[

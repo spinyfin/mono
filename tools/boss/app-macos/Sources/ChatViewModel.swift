@@ -867,11 +867,19 @@ final class ChatViewModel: ObservableObject {
             // the engine's snapshot arrives.
             let keyed = featureFlags.first { $0.name == "keyed_card_refresh" }?.enabled ?? true
             if keyedCardRefreshEnabled != keyed { keyedCardRefreshEnabled = keyed }
+            let releaseOffscreen = featureFlags.first { $0.name == TerminalPaneSession.offscreenReleaseFlag }?.enabled ?? true
+            if releaseOffscreenSurfacesEnabled != releaseOffscreen {
+                releaseOffscreenSurfacesEnabled = releaseOffscreen
+            }
         }
     }
     /// `keyed_card_refresh`, as of the last `featureFlags` change. Off makes
     /// every engine update refresh every mounted card.
     private(set) var keyedCardRefreshEnabled = true
+    /// `release_offscreen_terminal_surfaces`, as of the last `featureFlags`
+    /// change. Off keeps every shown worker terminal surface mounted until
+    /// its worker detaches.
+    private(set) var releaseOffscreenSurfacesEnabled = true
     /// Products whose automations list was requested to name automation-created
     /// cards. Not published: tracking a refetch must not refresh any card.
     var automationsProvenanceFetchInFlight: Set<String> = []

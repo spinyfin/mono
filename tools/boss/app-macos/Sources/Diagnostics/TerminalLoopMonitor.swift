@@ -286,8 +286,9 @@ final class TerminalLoopMonitor: @unchecked Sendable {
         activeTabSwitch?.noteRelayout(paneId, atNanos: DispatchTime.now().uptimeNanoseconds)
     }
 
-    /// Record that `paneId`'s surface was torn down (expected to be 0
-    /// during a tab switch under the keep-alive ZStack design).
+    /// Record that `paneId`'s surface was torn down (expected to be 0 during
+    /// an immediate tab switch; idle off-screen worker panes may later be
+    /// released past the delay).
     @MainActor
     func recordTeardown(paneId: String) {
         activeTabSwitch?.noteTeardown(paneId)

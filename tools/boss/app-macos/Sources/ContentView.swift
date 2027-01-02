@@ -792,6 +792,7 @@ private struct WindowContentView: View, @MainActor Equatable {
             liveStates: model.liveWorkerStates,
             remotePanes: model.remotePaneViewer,
             isVisible: model.navigationMode == .agents,
+            releaseOffscreenSurfacesEnabled: model.releaseOffscreenSurfacesEnabled,
             conversations: model.workerConversations,
             onRevealWorkItem: { workItemId, productId in
                 model.revealWorkCard(workItemId, productID: productId)

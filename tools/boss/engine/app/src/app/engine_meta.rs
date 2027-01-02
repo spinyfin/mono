@@ -1135,15 +1135,17 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
 /// Client-consumed kill switches must reach the app even when changed by
 /// a CLI session. Reuse the initial capability-registration snapshot contract.
 async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
-    if matches!(
-        name,
-        boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG
-            | boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG
-            | boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG
-            | boss_feature_flags::MACOS_EXPLICIT_SHADOW_PATHS_FLAG
-            | boss_feature_flags::MACOS_STATIC_PROGRESS_FLAG
-            | boss_feature_flags::MACOS_SUSPEND_HIDDEN_ANIMATIONS_FLAG
-    ) {
+    if name == crate::flags::RELEASE_OFFSCREEN_TERMINAL_SURFACES.name
+        || matches!(
+            name,
+            boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG
+                | boss_feature_flags::COORDINATOR_CHAT_AGENT_STATUS_CLOCK_FLAG
+                | boss_feature_flags::COALESCE_REJECTED_WORK_TREE_REFETCH_FLAG
+                | boss_feature_flags::MACOS_EXPLICIT_SHADOW_PATHS_FLAG
+                | boss_feature_flags::MACOS_STATIC_PROGRESS_FLAG
+                | boss_feature_flags::MACOS_SUSPEND_HIDDEN_ANIMATIONS_FLAG
+        )
+    {
         server_state
             .push_to_app_session(FrontendEvent::FeatureFlagsList {
                 flags: feature_flags_snapshot_to_wire(server_state),
