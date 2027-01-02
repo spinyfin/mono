@@ -39,7 +39,10 @@ fn every_slot_is_rejected_or_round_trips_to_a_unique_identity() {
             block_for_slot(slot).is_some() || slot >= REMOTE_SLOT_BASE,
             "{slot}"
         );
-        assert_eq!(is_overflow_slot(slot), block_for_slot(slot).is_some_and(|block| block.overflow));
+        assert_eq!(
+            is_overflow_slot(slot),
+            block_for_slot(slot).is_some_and(|block| block.overflow)
+        );
         let Some(identity) = identity else { continue };
         assert_eq!(identity.to_legacy_slot(), Some(slot));
         let id = identity.to_legacy_worker_id().unwrap();

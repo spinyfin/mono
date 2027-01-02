@@ -72,7 +72,9 @@ const ORDINALS: [&str; 13] = [
 ];
 
 fn cardinal(n: usize) -> String {
-    CARDINALS.get(n).map_or_else(|| n.to_string(), |word| (*word).to_owned())
+    CARDINALS
+        .get(n)
+        .map_or_else(|| n.to_string(), |word| (*word).to_owned())
 }
 
 fn ordinal(n: usize) -> String {
@@ -82,7 +84,9 @@ fn ordinal(n: usize) -> String {
         (3, rest) if rest != 13 => "rd",
         _ => "th",
     };
-    ORDINALS.get(n).map_or_else(|| format!("{n}{suffix}"), |word| (*word).to_owned())
+    ORDINALS
+        .get(n)
+        .map_or_else(|| format!("{n}{suffix}"), |word| (*word).to_owned())
 }
 
 #[cfg(test)]
@@ -102,6 +106,9 @@ mod tests {
     fn counts_are_spelled_only_while_short() {
         assert_eq!((cardinal(3), ordinal(4)), ("three".into(), "fourth".into()));
         assert_eq!((cardinal(13), ordinal(13)), ("13".into(), "13th".into()));
-        assert_eq!((ordinal(21), ordinal(22), ordinal(23)), ("21st".into(), "22nd".into(), "23rd".into()));
+        assert_eq!(
+            (ordinal(21), ordinal(22), ordinal(23)),
+            ("21st".into(), "22nd".into(), "23rd".into())
+        );
     }
 }

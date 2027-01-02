@@ -10,10 +10,16 @@ fn every_slot_allocates_one_identity_and_round_trips() {
             continue;
         };
         let index = block.first_index + u32::from(slot - block.first_slot);
-        assert!(identities.insert((block.pool as u8, index)), "slot {slot} reuses an identity");
+        assert!(
+            identities.insert((block.pool as u8, index)),
+            "slot {slot} reuses an identity"
+        );
         assert_eq!(slot_for_index(block.pool, index), Some(slot));
     }
-    assert_eq!(identities.len(), BLOCKS.iter().map(|block| usize::from(block.len)).sum());
+    assert_eq!(
+        identities.len(),
+        BLOCKS.iter().map(|block| usize::from(block.len)).sum()
+    );
 }
 
 #[test]

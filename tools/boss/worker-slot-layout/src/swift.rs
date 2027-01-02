@@ -16,7 +16,11 @@ pub fn declarations() -> String {
     };
     let single = |pool, overflow| -> String {
         let found = ranges(pool, overflow);
-        assert_eq!(found.len(), 1, "the app models {pool:?} (overflow: {overflow}) as one range");
+        assert_eq!(
+            found.len(),
+            1,
+            "the app models {pool:?} (overflow: {overflow}) as one range"
+        );
         found.concat()
     };
     format!(
