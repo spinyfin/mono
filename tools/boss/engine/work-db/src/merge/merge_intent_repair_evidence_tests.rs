@@ -821,3 +821,24 @@ fn review_scope_revision_fallback_is_valid_with_push_evidence_disabled() {
             .unwrap();
     assert!(scope.is_some());
 }
+
+#[test]
+fn transport_before_is_preserved_when_the_root_observation_invalidates_the_chain() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    let run = f.start(&fix, Some(APPROVED));
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1", [&f.task, OUTSIDE])
+        .unwrap();
+    let push =
+        f.db.record_verified_execution_ref_update(&run, PR, APPROVED, FIX_1)
+            .unwrap()
+            .unwrap();
+    assert_eq!(push.head_before.as_deref(), Some(APPROVED));
+    assert_eq!(push.head_after, FIX_1);
+    assert!(push.start_replaced);
+    f.db.record_worker_failure(&run, "outside observation invalidates the chain")
+        .unwrap();
+    assert!(!f.accounts_for(FIX_1));
+}

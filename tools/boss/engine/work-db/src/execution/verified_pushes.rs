@@ -169,12 +169,10 @@ impl WorkDb {
             )
             .optional()?;
 
-        if let Some(replaced) = replaced_head {
-            if !crate::flags::merge_intent_failed_repair_push_evidence_enabled(&tx)?
-                || prior_verified_after.as_deref().or(pr_head_before.as_deref()) != Some(replaced)
-            {
-                return Ok(None);
-            }
+        if let Some(replaced) = replaced_head
+            && prior_verified_after.as_deref().or(pr_head_before.as_deref()) != Some(replaced)
+        {
+            return Ok(None);
         }
 
         let (mut head_before, mut start_replaced) = match prior_verified_after {
@@ -209,7 +207,11 @@ impl WorkDb {
                 |row| row.get(0),
             )?;
             if !known_to_execution {
-                head_before = Some(observed);
+                // A transport receipt remains the source of the actual ref
+                // transition even when the root observation invalidates its chain.
+                if replaced_head.is_none() {
+                    head_before = Some(observed);
+                }
                 start_replaced = true;
             }
         }
