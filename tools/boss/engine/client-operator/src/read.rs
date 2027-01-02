@@ -65,20 +65,6 @@ pub(crate) const fn operator_request(path: &'static str) -> MethodPolicy {
     }
 }
 
-/// Local-only operator RPC gated by `client_operator_api`.
-pub(crate) const fn gated_policy(path: &'static str, is_read: bool) -> MethodPolicy {
-    MethodPolicy {
-        path,
-        auth_mode: AuthMode::Standard,
-        device_allowed: false,
-        local_access: LocalAccess::CoordinatorPolicy {
-            access: CoordinatorAccess::Allow,
-            is_read,
-        },
-        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
-    }
-}
-
 pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
     match request.extensions().get::<CallerIdentity>() {
         Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,

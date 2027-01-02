@@ -15,21 +15,17 @@ use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
 use crate::read::{
-    caller_peer_pid, convert_failed, engine_error, gated_policy, operator_read, operator_request, unexpected_event,
+    caller_peer_pid, convert_failed, engine_error, operator_read, operator_request, operator_write, unexpected_event,
 };
 
 pub const POLICIES: &[MethodPolicy] = &[
     operator_read("/boss.client.v1.MergeReviewService/ReadCiJobLog"),
     operator_request("/boss.client.v1.MergeReviewService/RetryCiJob"),
-    gated_policy("/boss.client.v1.MergeReviewService/TriggerPrReview", false),
-    gated_policy("/boss.client.v1.MergeReviewService/GetReviewDrivers", true),
-    gated_policy("/boss.client.v1.MergeReviewService/SetReviewDrivers", false),
-    gated_policy("/boss.client.v1.MergeReviewService/ListMergeClicks", true),
+    operator_write("/boss.client.v1.MergeReviewService/TriggerPrReview"),
+    operator_read("/boss.client.v1.MergeReviewService/GetReviewDrivers"),
+    operator_write("/boss.client.v1.MergeReviewService/SetReviewDrivers"),
+    operator_read("/boss.client.v1.MergeReviewService/ListMergeClicks"),
 ];
-
-fn unexpected(op: &str, event: &FrontendEvent) -> Box<Status> {
-    Box::new(Status::internal(format!("unexpected {op} response: {event:?}")))
-}
 
 fn map_ci_event(event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
     match event {
@@ -78,7 +74,7 @@ pub(crate) async fn read_ci_job_log(
         FrontendEvent::CiJobLog { log } => Ok(Response::new(proto::ReadCiJobLogResponse {
             log: Some(ci_job_log_to_proto(&log)),
         })),
-        other => Err(unexpected("ReadCiJobLog", &other)),
+        other => Err(unexpected_event("ReadCiJobLog", &other)),
     }
 }
 
@@ -102,7 +98,7 @@ pub(crate) async fn retry_ci_job(
         FrontendEvent::CiJobRetried { receipt } => Ok(Response::new(proto::RetryCiJobResponse {
             receipt: Some(ci_retry_receipt_to_proto(&receipt)),
         })),
-        other => Err(unexpected("RetryCiJob", &other)),
+        other => Err(unexpected_event("RetryCiJob", &other)),
     }
 }
 

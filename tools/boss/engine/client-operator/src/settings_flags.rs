@@ -9,14 +9,14 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, engine_error, gated_policy, unexpected_event};
+use crate::read::{caller_peer_pid, engine_error, operator_read, operator_write, unexpected_event};
 
 const FLAG_CHANGE_SOURCE: &str = "bossctl";
 
 pub const POLICIES: &[MethodPolicy] = &[
-    gated_policy("/boss.client.v1.SettingsService/ListFeatureFlags", true),
-    gated_policy("/boss.client.v1.SettingsService/SetFeatureFlag", false),
-    gated_policy("/boss.client.v1.SettingsService/UnsetFeatureFlag", false),
+    operator_read("/boss.client.v1.SettingsService/ListFeatureFlags"),
+    operator_write("/boss.client.v1.SettingsService/SetFeatureFlag"),
+    operator_write("/boss.client.v1.SettingsService/UnsetFeatureFlag"),
 ];
 
 pub(crate) async fn list_feature_flags(

@@ -12,14 +12,14 @@ use boss_protocol_client_operator::v1 as proto;
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, convert_failed, engine_error, gated_policy, unexpected_event};
+use crate::read::{caller_peer_pid, convert_failed, engine_error, operator_read, operator_write, unexpected_event};
 
 pub const POLICIES: &[MethodPolicy] = &[
-    gated_policy("/boss.client.v1.SettingsService/GetDriverTraffic", true),
-    gated_policy("/boss.client.v1.SettingsService/SetDriverTrafficLevel", false),
-    gated_policy("/boss.client.v1.SettingsService/SetDriverTrafficSplit", false),
-    gated_policy("/boss.client.v1.SettingsService/SetDriverPacingOverride", false),
-    gated_policy("/boss.client.v1.SettingsService/SetBedrockMaxWorkers", false),
+    operator_read("/boss.client.v1.SettingsService/GetDriverTraffic"),
+    operator_write("/boss.client.v1.SettingsService/SetDriverTrafficLevel"),
+    operator_write("/boss.client.v1.SettingsService/SetDriverTrafficSplit"),
+    operator_write("/boss.client.v1.SettingsService/SetDriverPacingOverride"),
+    operator_write("/boss.client.v1.SettingsService/SetBedrockMaxWorkers"),
 ];
 
 const REFUSED: &str = "driver traffic split request refused";
