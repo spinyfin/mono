@@ -23,7 +23,9 @@ use boss_engine_driver::{HARNESS_AGY, HARNESS_CODEX, HARNESS_GROK, HARNESS_KIRO,
 use boss_engine_driver_home_retention::{
     OwnedHome, PathHook, RetentionPolicy, directory_size_bytes, execute_reclaim_with,
 };
-use boss_protocol::{DriverRuntimeState, WorkExecution};
+use boss_protocol::{DriverRuntimeState, WorkExecution, home_display_labels};
+
+pub use boss_protocol::HomeRetentionSweepOutcome;
 
 use crate::work::WorkDb;
 
@@ -112,7 +114,7 @@ fn opencode_pre_delete(state: &DriverRuntimeState) -> anyhow::Result<()> {
 pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
     HarnessRetentionSpec {
         harness: HARNESS_CODEX,
-        display_label: "Codex",
+        display_label: home_display_labels::CODEX,
         default_max_age_days: DEFAULT_MAX_AGE_DAYS,
         default_max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         age_days_env: "BOSS_CODEX_HOME_RETENTION_DAYS",
@@ -128,7 +130,7 @@ pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
     },
     HarnessRetentionSpec {
         harness: HARNESS_GROK,
-        display_label: "Grok",
+        display_label: home_display_labels::GROK,
         default_max_age_days: DEFAULT_MAX_AGE_DAYS,
         default_max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         age_days_env: "BOSS_GROK_HOME_RETENTION_DAYS",
@@ -143,7 +145,7 @@ pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
     },
     HarnessRetentionSpec {
         harness: HARNESS_AGY,
-        display_label: HARNESS_AGY,
+        display_label: home_display_labels::AGY,
         default_max_age_days: DEFAULT_MAX_AGE_DAYS,
         default_max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         age_days_env: "BOSS_AGY_HOME_RETENTION_DAYS",
@@ -158,7 +160,7 @@ pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
     },
     HarnessRetentionSpec {
         harness: HARNESS_OPENCODE,
-        display_label: "opencode",
+        display_label: home_display_labels::OPENCODE,
         default_max_age_days: DEFAULT_MAX_AGE_DAYS,
         default_max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         age_days_env: "BOSS_OPENCODE_HOME_RETENTION_DAYS",
@@ -173,7 +175,7 @@ pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
     },
     HarnessRetentionSpec {
         harness: HARNESS_KIRO,
-        display_label: "Kiro",
+        display_label: home_display_labels::KIRO,
         default_max_age_days: DEFAULT_MAX_AGE_DAYS,
         default_max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         age_days_env: "BOSS_KIRO_HOME_RETENTION_DAYS",
@@ -190,44 +192,6 @@ pub const HARNESS_RETENTION_SPECS: &[HarnessRetentionSpec] = &[
 
 pub fn spec_for_harness(harness: &str) -> Option<&'static HarnessRetentionSpec> {
     HARNESS_RETENTION_SPECS.iter().find(|spec| spec.harness == harness)
-}
-
-/// Counts from one retention pass (either a single harness or aggregated
-/// across all harnesses).
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, bon::Builder)]
-pub struct HomeRetentionSweepOutcome {
-    #[builder(default)]
-    pub scanned: u64,
-    #[builder(default)]
-    pub deleted: u64,
-    #[builder(default)]
-    pub deleted_bytes: u64,
-    #[builder(default)]
-    pub skipped_live: u64,
-    #[builder(default)]
-    pub kept_in_policy: u64,
-    #[builder(default)]
-    pub errors: u64,
-    #[builder(default)]
-    pub already_absent: u64,
-    #[builder(default)]
-    pub kept_for_transcripts: u64,
-    #[builder(default)]
-    pub kept_for_transcripts_bytes: u64,
-}
-
-impl HomeRetentionSweepOutcome {
-    fn accumulate(&mut self, other: &Self) {
-        self.scanned += other.scanned;
-        self.deleted += other.deleted;
-        self.deleted_bytes += other.deleted_bytes;
-        self.skipped_live += other.skipped_live;
-        self.kept_in_policy += other.kept_in_policy;
-        self.errors += other.errors;
-        self.already_absent += other.already_absent;
-        self.kept_for_transcripts += other.kept_for_transcripts;
-        self.kept_for_transcripts_bytes += other.kept_for_transcripts_bytes;
-    }
 }
 
 impl crate::sweep_loop::SweepOutcome for HomeRetentionSweepOutcome {

@@ -1211,13 +1211,18 @@ async fn prune_and_sweeps_go_through_the_api() {
     let normalize = |out: &str| out.replace(root, "<state-root>");
     let mut recorded = String::new();
 
-    let day = 24 * 60 * 60;
+    use boss_protocol::retention_defaults::{attachments, execution, home};
+    let home_policy = RetentionPassPolicy {
+        max_age_secs: home::DEFAULT_MAX_AGE_DAYS as i64 * 24 * 60 * 60,
+        max_total_bytes: home::DEFAULT_MAX_TOTAL_BYTES,
+        keep_per_work_item: 0,
+    };
     let cases: &[(&[&str], RetentionPassTarget, RetentionPassPolicy)] = &[
         (
             &["executions", "prune", "--keep-per-work-item", "0", "--dry-run"],
             RetentionPassTarget::Executions,
             RetentionPassPolicy {
-                max_age_secs: 14 * day,
+                max_age_secs: execution::DEFAULT_MAX_AGE_SECS,
                 max_total_bytes: 0,
                 keep_per_work_item: 0,
             },
@@ -1226,37 +1231,25 @@ async fn prune_and_sweeps_go_through_the_api() {
             &["attachments", "sweep", "--dry-run"],
             RetentionPassTarget::Attachments,
             RetentionPassPolicy {
-                max_age_secs: 90 * day,
-                max_total_bytes: 1024 * 1024 * 1024,
+                max_age_secs: attachments::DEFAULT_MAX_AGE_DAYS as i64 * 24 * 60 * 60,
+                max_total_bytes: attachments::DEFAULT_MAX_TOTAL_BYTES,
                 keep_per_work_item: 0,
             },
         ),
         (
             &["codex-homes", "sweep", "--dry-run"],
             RetentionPassTarget::CodexHomes,
-            RetentionPassPolicy {
-                max_age_secs: 14 * day,
-                max_total_bytes: 500 * 1024 * 1024,
-                keep_per_work_item: 0,
-            },
+            home_policy,
         ),
         (
             &["grok-homes", "sweep", "--dry-run"],
             RetentionPassTarget::GrokHomes,
-            RetentionPassPolicy {
-                max_age_secs: 14 * day,
-                max_total_bytes: 500 * 1024 * 1024,
-                keep_per_work_item: 0,
-            },
+            home_policy,
         ),
         (
             &["agy-homes", "sweep", "--dry-run"],
             RetentionPassTarget::AgyHomes,
-            RetentionPassPolicy {
-                max_age_secs: 14 * day,
-                max_total_bytes: 500 * 1024 * 1024,
-                keep_per_work_item: 0,
-            },
+            home_policy,
         ),
     ];
     for (command, expected_target, expected_policy) in cases {

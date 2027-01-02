@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
+use boss_protocol::{HomeRetentionSweepOutcome, home_display_labels};
 use clap::Subcommand;
-use serde::Serialize;
 
 use crate::retention_api;
 
@@ -46,40 +46,43 @@ fn api_target(harness: &str) -> Option<retention_api::RetentionTarget> {
 
 fn display_label(harness: &str) -> Option<&'static str> {
     match harness {
-        boss_protocol::DRIVER_SLUG_CODEX => Some("Codex"),
-        boss_protocol::DRIVER_SLUG_GROK => Some("Grok"),
-        boss_protocol::DRIVER_SLUG_AGY => Some(boss_protocol::DRIVER_SLUG_AGY),
+        boss_protocol::DRIVER_SLUG_CODEX => Some(home_display_labels::CODEX),
+        boss_protocol::DRIVER_SLUG_GROK => Some(home_display_labels::GROK),
+        boss_protocol::DRIVER_SLUG_AGY => Some(home_display_labels::AGY),
         _ => None,
     }
 }
 
-/// The subset of the engine's retention report printed by the home sweeps.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, bon::Builder)]
-struct HomeSweepOutcome {
-    scanned: u64,
-    deleted: u64,
-    deleted_bytes: u64,
-    skipped_live: u64,
-    kept_in_policy: u64,
-    errors: u64,
-    already_absent: u64,
-    kept_for_transcripts: u64,
-    kept_for_transcripts_bytes: u64,
-}
-
-impl From<boss_protocol_client_operator::v1::RetentionReport> for HomeSweepOutcome {
-    fn from(report: boss_protocol_client_operator::v1::RetentionReport) -> Self {
-        Self {
-            scanned: report.scanned,
-            deleted: report.deleted,
-            deleted_bytes: report.deleted_bytes,
-            skipped_live: report.skipped_live,
-            kept_in_policy: report.kept_in_policy,
-            errors: report.errors,
-            already_absent: report.already_absent,
-            kept_for_transcripts: report.kept_for_transcripts,
-            kept_for_transcripts_bytes: report.kept_for_transcripts_bytes,
-        }
+/// Map the API report onto the engine's counts. Both sides name every field, so
+/// a counter added to either one fails to compile until it is carried here.
+fn sweep_outcome(report: boss_protocol_client_operator::v1::RetentionReport) -> HomeRetentionSweepOutcome {
+    let boss_protocol_client_operator::v1::RetentionReport {
+        scanned,
+        deleted,
+        deleted_bytes,
+        skipped_live,
+        kept_in_policy,
+        errors,
+        already_absent,
+        kept_for_transcripts,
+        kept_for_transcripts_bytes,
+        // Counts only the execution and attachment passes report.
+        reclaimed_rows: _,
+        deleted_blobs: _,
+        reclaimed_bytes: _,
+        orphans_deleted: _,
+        driver_homes_reclaimed: _,
+    } = report;
+    HomeRetentionSweepOutcome {
+        scanned,
+        deleted,
+        deleted_bytes,
+        skipped_live,
+        kept_in_policy,
+        errors,
+        already_absent,
+        kept_for_transcripts,
+        kept_for_transcripts_bytes,
     }
 }
 
@@ -102,7 +105,7 @@ pub async fn homes_sweep(
         keep_per_work_item: 0,
     };
     let report = retention_api::run_retention_pass(socket_path, state_root.as_deref(), target, policy, dry_run).await?;
-    let outcome = HomeSweepOutcome::from(report);
+    let outcome = sweep_outcome(report);
     print_home_sweep(label, json, dry_run, older_than_days, max_total_bytes, &outcome);
     Ok(())
 }
@@ -113,7 +116,7 @@ fn print_home_sweep(
     dry_run: bool,
     older_than_days: u64,
     max_total_bytes: u64,
-    outcome: &HomeSweepOutcome,
+    outcome: &HomeRetentionSweepOutcome,
 ) {
     if json {
         let mut output = serde_json::to_value(outcome).expect("sweep counts serialize");
