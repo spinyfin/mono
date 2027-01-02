@@ -1,4 +1,4 @@
-//! When `run_done_proposals_seam` is on, revision prompts must end a
+//! Revision prompts must end a
 //! run-ending block through `propose done --outcome blocked` rather than
 //! teaching `propose blocked` then stop.
 
@@ -59,7 +59,6 @@ fn queue_ci_revision_prompt_does_not_teach_live_signal_then_stop_when_run_done_s
             .workspace_path(ws.path())
             .ci_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -96,7 +95,6 @@ fn conflict_revision_gate_points_at_propose_done_when_run_done_seam_is_on() {
             .workspace_path(ws.path())
             .conflict_attempt(&attempt)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -123,7 +121,6 @@ fn revision_directive_steers_blocked_progress_to_propose_done_when_run_done_seam
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert!(
@@ -155,7 +152,6 @@ fn chore_prompt_blocked_section_routes_run_ending_blocks_to_propose_done_when_ru
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .run_done_proposals_seam_enabled(true)
             .build(),
     );
     assert_run_done_blocked_section(&prompt);
@@ -171,8 +167,7 @@ fn slim_revision_prompt_blocked_section_uses_terminal_cli() {
             .work_item(&work_item)
             .workspace_path(std::path::Path::new("/tmp/workspace"))
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .slim_worker_brief(true)
-            .run_done_proposals_seam_enabled(true)
+            .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Legacy)
             .build(),
     );
     assert_run_done_blocked_section(&prompt);

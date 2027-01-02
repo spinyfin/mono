@@ -912,4 +912,3 @@ fn claude_md_steers_blocked_progress_to_propose_done_when_run_done_seam_is_on() 
         "worker rules, both seams on: must not teach the marker as the primary channel; got:\n{rendered}",
     );
 }
-
