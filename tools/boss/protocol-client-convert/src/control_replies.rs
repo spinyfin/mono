@@ -45,7 +45,7 @@ pub fn clear_predecessor_reply_to_proto(
     event: FrontendEvent,
 ) -> Result<proto::ClearPredecessorResponse, Box<FrontendEvent>> {
     match event {
-        FrontendEvent::PredecessorCleared { message } => Ok(proto::ClearPredecessorResponse { message: message }),
+        FrontendEvent::PredecessorCleared { message } => Ok(proto::ClearPredecessorResponse { message }),
         other => Err(Box::new(other)),
     }
 }
@@ -57,7 +57,7 @@ pub fn clear_predecessor_reply_from_proto(
 
 pub fn stop_run_reply_to_proto(event: FrontendEvent) -> Result<proto::RunControlResponse, Box<FrontendEvent>> {
     match event {
-        FrontendEvent::RunStopped { run_id } => Ok(proto::RunControlResponse { run_id: run_id }),
+        FrontendEvent::RunStopped { run_id } => Ok(proto::RunControlResponse { run_id }),
         other => Err(Box::new(other)),
     }
 }
@@ -67,10 +67,7 @@ pub fn stop_run_reply_from_proto(value: proto::RunControlResponse) -> Result<Fro
 
 pub fn hold_run_reply_to_proto(event: FrontendEvent) -> Result<proto::HoldRunResponse, Box<FrontendEvent>> {
     match event {
-        FrontendEvent::RunHeld { run_id, reason } => Ok(proto::HoldRunResponse {
-            run_id: run_id,
-            reason: reason,
-        }),
+        FrontendEvent::RunHeld { run_id, reason } => Ok(proto::HoldRunResponse { run_id, reason }),
         other => Err(Box::new(other)),
     }
 }
@@ -83,7 +80,7 @@ pub fn hold_run_reply_from_proto(value: proto::HoldRunResponse) -> Result<Fronte
 
 pub fn release_hold_run_reply_to_proto(event: FrontendEvent) -> Result<proto::RunControlResponse, Box<FrontendEvent>> {
     match event {
-        FrontendEvent::RunHoldReleased { run_id } => Ok(proto::RunControlResponse { run_id: run_id }),
+        FrontendEvent::RunHoldReleased { run_id } => Ok(proto::RunControlResponse { run_id }),
         other => Err(Box::new(other)),
     }
 }
@@ -94,7 +91,7 @@ pub fn release_hold_run_reply_from_proto(value: proto::RunControlResponse) -> Re
 pub fn reap_run_reply_to_proto(event: FrontendEvent) -> Result<proto::ReapRunResponse, Box<FrontendEvent>> {
     match event {
         FrontendEvent::RunReaped { run_id, execution } => Ok(proto::ReapRunResponse {
-            run_id: run_id,
+            run_id,
             execution: Some(work_execution_to_proto(&execution)),
         }),
         other => Err(Box::new(other)),
@@ -112,7 +109,7 @@ pub fn focus_worker_pane_reply_to_proto(
 ) -> Result<proto::WorkerPaneControlResponse, Box<FrontendEvent>> {
     match event {
         FrontendEvent::WorkerPaneFocused { run_id, slot_id } => Ok(proto::WorkerPaneControlResponse {
-            run_id: run_id,
+            run_id,
             slot_id: slot_id.into(),
         }),
         other => Err(Box::new(other)),
@@ -136,9 +133,9 @@ pub fn send_worker_input_reply_to_proto(
             slot_id,
             probe_id,
         } => Ok(proto::SendWorkerInputResponse {
-            run_id: run_id,
+            run_id,
             slot_id: slot_id.into(),
-            probe_id: probe_id,
+            probe_id,
         }),
         other => Err(Box::new(other)),
     }
@@ -158,7 +155,7 @@ pub fn interrupt_worker_reply_to_proto(
 ) -> Result<proto::WorkerPaneControlResponse, Box<FrontendEvent>> {
     match event {
         FrontendEvent::WorkerPaneInterrupted { run_id, slot_id } => Ok(proto::WorkerPaneControlResponse {
-            run_id: run_id,
+            run_id,
             slot_id: slot_id.into(),
         }),
         other => Err(Box::new(other)),
@@ -189,7 +186,7 @@ pub fn retire_pane_reply_from_proto(value: proto::RetirePaneResponse) -> Result<
 
 pub fn open_document_reply_to_proto(event: FrontendEvent) -> Result<proto::OpenDocumentResponse, Box<FrontendEvent>> {
     match event {
-        FrontendEvent::DocumentOpened { path } => Ok(proto::OpenDocumentResponse { path: path }),
+        FrontendEvent::DocumentOpened { path } => Ok(proto::OpenDocumentResponse { path }),
         other => Err(Box::new(other)),
     }
 }
