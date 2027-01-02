@@ -143,10 +143,32 @@ mod tests {
         use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
         let (_dir, db) = crate::test_support::open_db_arc();
         let product = crate::test_support::create_test_product(&db);
+        let chore = crate::test_support::create_test_chore(&db, &product.id, "New activity");
+        db.update_work_item(
+            &chore.id,
+            crate::work::WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some("https://github.com/example/repo/pull/1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let registry = CallbackRegistry::for_fixtures();
         let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
         let handle = registry.sync_scope(|| spawn_activity_invalidations(db.clone(), publisher.clone()).unwrap());
-        let chore = crate::test_support::create_test_chore(&db, &product.id, "New activity");
+        // Creating a task writes status history, not an activity-event row.
+        // Record a real required-check failure through the production writer.
+        db.update_task_pr_poll_state(
+            &chore.id,
+            crate::work::PrPollStateInput::builder()
+                .ci_required_state("fail")
+                .review_required_state("approved")
+                .pr_mergeable_state("mergeable")
+                .pr_head_sha("head")
+                .preserve_merge_queue_state(false)
+                .build(),
+        )
+        .unwrap();
         let coverage = Arc::new(StatementCoverage::new());
         let driver = FixtureDriver::new(registry.clone(), coverage.clone());
         let start = tokio::time::Instant::now();

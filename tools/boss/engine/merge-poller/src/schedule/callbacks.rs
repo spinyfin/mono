@@ -30,6 +30,8 @@ pub(super) struct PollCallbacks<C> {
 }
 
 impl<C: CompletionRequests> PollCallbacks<C> {
+    // Box the large reconciliation operations below so constructing a registered
+    // pass does not copy their state machines through the callback stack.
     pub async fn run(&self, request: PollRequest) -> PollResult {
         let work_db = &self.work_db;
         let probe = &self.probe;
@@ -69,7 +71,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                     pass_state.trace(),
                     gh_scope(
                         callers::MERGE_POLLER_SWEEP,
-                        run_one_pass_tracked(
+                        Box::pin(run_one_pass_tracked(
                             work_db.as_ref(),
                             probe.as_ref(),
                             publisher.as_ref(),
@@ -81,7 +83,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                             },
                             pass_state,
                             budget,
-                        ),
+                        )),
                     ),
                 )
                 .await;
@@ -130,7 +132,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                     metrics,
                     gh_scope(
                         callers::MERGE_POLLER_ADAPTIVE,
-                        crate::sweep::reconcile_batch_with_state(
+                        Box::pin(crate::sweep::reconcile_batch_with_state(
                             work_db.as_ref(),
                             probe.as_ref(),
                             publisher.as_ref(),
@@ -142,7 +144,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                             },
                             Some(pass_state),
                             &due,
-                        ),
+                        )),
                     ),
                     &due,
                 )
@@ -160,14 +162,14 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                     .host(host.as_ref())
                     .due(due)
                     .build();
-                let observations = handle_pr_reconcile_request(event, &mut closed, services, metrics).await;
+                let observations = Box::pin(handle_pr_reconcile_request(event, &mut closed, services, metrics)).await;
                 PollResult::Requested(closed, observations)
             }
             PollRequest::Trunk => {
                 let mut trunk_probe = self.trunk_probe.lock().await;
                 let outcome = gh_scope(
                     callers::TRUNK_QUEUE_POLLER,
-                    trunk_probe.run_pass(
+                    Box::pin(trunk_probe.run_pass(
                         &crate::trunk_queue_poller::TrunkSweepContext {
                             contract_fetcher: &crate::queue_ci_contract::ProviderFetcher,
                             work_db: work_db.as_ref(),
@@ -175,7 +177,7 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                             api: trunk_queue_api.as_ref(),
                         },
                         Instant::now(),
-                    ),
+                    )),
                 )
                 .await;
                 crate::trunk_queue_poller::record_pass_metrics(metrics, &outcome);
@@ -193,5 +195,25 @@ impl<C: CompletionRequests> PollCallbacks<C> {
                 PollResult::Trunk
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    #[test]
+    fn poll_callback_does_not_embed_large_reconciliation_futures() {
+        fn future_size<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        let size = future_size(
+            |callbacks: &'static PollCallbacks<Arc<dyn CompletionRequests>>, request| callbacks.run(request),
+        );
+        // Leave room for callback and runtime frames on the normal worker stack.
+        // Embedding a reconciliation future previously made this exceed 128 KiB.
+        assert!(size <= 16 * 1024, "merge-poller callback future is {size} bytes");
     }
 }
