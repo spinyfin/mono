@@ -2926,3 +2926,69 @@ async fn a_non_rate_limit_http_403_proceeds_without_a_snapshot_and_clears_a_prev
         "a classified non-rate-limit 403 must not leave the earlier attempt's head as the floor"
     );
 }
+
+#[tokio::test]
+async fn pinned_in_place_requeue_takes_no_new_start_and_records_movement() {
+    for moved in [false, true] {
+        for pin_switch in [true, false] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+            db.update_work_item(
+                &chore_id,
+                crate::work::WorkItemPatch {
+                    pr_url: Some("https://github.com/spinyfin/mono/pull/611".into()),
+                    ..crate::work::WorkItemPatch::default()
+                },
+            )
+            .unwrap();
+            db.set_execution_pr_head_before(&execution_id, "started-here").unwrap();
+            db.pin_execution_pr_head_before(&execution_id).unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions
+                     SET kind = 'ci_remediation', status = 'ready', started_at = NULL
+                     WHERE id = ?1",
+                    [&execution_id],
+                )
+                .unwrap();
+            let verifier = StubBranchVerifier::ok("boss/exec_old");
+            verifier
+                .set_head_oid(Ok(if moved { "outside" } else { "started-here" }.into()))
+                .await;
+            let flags = crate::test_support::legacy_inference_flags(workspace.path());
+            flags.set("pin_execution_pr_head_start", pin_switch).unwrap();
+            let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+                .handler
+                .with_branch_verifier(verifier)
+                .with_feature_flags(flags);
+
+            handler.snapshot_pr_head_before(&execution_id).await.unwrap();
+
+            let execution = db.get_execution(&execution_id).unwrap();
+            assert_eq!(execution.pr_head_before.as_deref(), Some("started-here"));
+            assert_eq!(
+                db.execution_pr_nudge_baseline(&execution_id).unwrap().as_deref(),
+                Some(if moved { "outside" } else { "started-here" })
+            );
+            assert_eq!(db.execution_pr_head_baseline_absorbed(&execution_id).unwrap(), moved);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_spawn_pin_kill_switch_leaves_new_starts_mutable_when_off() {
+    for enabled in [true, false] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+        let flags = crate::test_support::legacy_inference_flags(workspace.path());
+        flags.set("pin_execution_pr_head_start", enabled).unwrap();
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(flags);
+
+        handler.on_worker_spawned(&execution_id).await;
+
+        assert_eq!(db.execution_pr_head_start_pinned(&execution_id).unwrap(), enabled);
+    }
+}

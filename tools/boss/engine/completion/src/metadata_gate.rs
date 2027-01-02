@@ -517,7 +517,7 @@ impl WorkerCompletionHandler {
     /// machinery) as the authoritative PR identifier — never
     /// branch-search — and verifies "this run contributed" by
     /// comparing the bound PR's current head SHA against the
-    /// snapshot in `execution.pr_head_before`. See [`Self::on_execution_started`]
+    /// separate nudge baseline (initially `execution.pr_head_before`). See [`Self::on_execution_started`]
     /// for the snapshot path.
     pub(super) async fn evaluate_sha_delta_gate(
         &self,
@@ -567,13 +567,20 @@ impl WorkerCompletionHandler {
             }
             _ => return ShaDeltaGateOutcome::Inapplicable,
         };
-        let pr_head_before = match execution.pr_head_before.as_deref() {
+        let baseline = match self.work_db.execution_pr_nudge_baseline(execution_id) {
+            Ok(head) => head,
+            Err(err) => {
+                tracing::warn!(execution_id, ?err, "sha-delta gate: cannot read nudge baseline");
+                return ShaDeltaGateOutcome::Inapplicable;
+            }
+        };
+        let nudge_baseline = match baseline.as_deref() {
             Some(s) if !s.is_empty() => s.to_owned(),
             _ => {
                 tracing::debug!(
                     execution_id,
                     bound_pr_url = %bound_pr_url,
-                    "sha-delta gate: bound PR present but pr_head_before snapshot missing; falling through"
+                    "sha-delta gate: bound PR present but nudge_baseline snapshot missing; falling through"
                 );
                 return ShaDeltaGateOutcome::Inapplicable;
             }
@@ -613,12 +620,12 @@ impl WorkerCompletionHandler {
                 return ShaDeltaGateOutcome::Inapplicable;
             }
         };
-        if head_now == pr_head_before {
+        if head_now == nudge_baseline {
             tracing::info!(
                 execution_id,
                 bound_pr_url = %bound_pr_url,
-                pr_head_before = %pr_head_before,
-                "sha-delta gate: bound PR head unchanged — worker did not contribute"
+                nudge_baseline = %nudge_baseline,
+                "sha-delta gate: bound PR head unchanged from nudge baseline"
             );
             ShaDeltaGateOutcome::NoContribution {
                 pr_url: bound_pr_url,
@@ -628,9 +635,9 @@ impl WorkerCompletionHandler {
             tracing::info!(
                 execution_id,
                 bound_pr_url = %bound_pr_url,
-                pr_head_before = %pr_head_before,
+                nudge_baseline = %nudge_baseline,
                 head_now = %head_now,
-                "sha-delta gate: bound PR head moved — contribution verified"
+                "sha-delta gate: bound PR head moved — checking contribution evidence"
             );
             ShaDeltaGateOutcome::Contributed {
                 pr_url: bound_pr_url,

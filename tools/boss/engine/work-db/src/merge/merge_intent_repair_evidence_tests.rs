@@ -421,12 +421,37 @@ fn a_run_whose_starting_commit_was_replaced_does_not_account_for_its_finish() {
     let fix = f.ci_fix(APPROVED);
     f.retire_on(&fix, FIX_1);
     let run = f.start(&fix, Some(FIX_1));
-    f.db.set_execution_pr_head_before(&run, OUTSIDE).unwrap();
-    f.db.mark_execution_pr_head_baseline_absorbed(&run).unwrap();
+    f.db.absorb_execution_pr_nudge_baseline(&run, OUTSIDE).unwrap();
+    assert_eq!(f.db.get_execution(&run).unwrap().pr_head_before.as_deref(), Some(FIX_1));
     f.complete(&run, FIX_2);
 
     assert!(!f.accounts_for(FIX_2));
-    assert_eq!(f.gap(FIX_2), Some(Gap::RunStartReplaced));
+    // The poller can also have written a receipt for this head. Automatic
+    // continuation still rejects the run's untrusted start, and diagnostics
+    // must name that run rather than hiding it behind the receipt.
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET head_sha_after = ?2 WHERE id = ?1",
+            [&fix.attempt, FIX_2],
+        )
+        .unwrap();
+    assert!(!f.db.merge_bounce_has_automatic_chain(&f.intent, FIX_2).unwrap());
+    let log = crate::test_support::TraceLog::default();
+    {
+        let _capturing = log.install();
+        assert_eq!(f.gap(FIX_2), Some(Gap::RunStartReplaced));
+    }
+    assert_eq!(
+        log.count(&[
+            &f.intent.id,
+            &run,
+            &fix.attempt,
+            "ci_remediations",
+            "run_start_replaced"
+        ]),
+        1
+    );
 }
 
 #[test]
@@ -644,4 +669,64 @@ fn a_findings_revision_links_the_automatic_repair_chain() {
         "a later CI repair walks through the findings revision"
     );
     assert_eq!(f.gap(FIX_3), None);
+}
+
+#[test]
+fn a_broken_first_link_is_named_instead_of_the_clean_second_link() {
+    let f = fixture();
+    let first = f.ci_fix(APPROVED);
+    let first_run = f.start(&first, Some(APPROVED));
+    f.db.absorb_execution_pr_nudge_baseline(&first_run, OUTSIDE).unwrap();
+    f.complete(&first_run, FIX_1);
+    f.db.mark_ci_remediation_failed(&first.attempt, "no_push_no_classification")
+        .unwrap()
+        .unwrap();
+
+    let second = f.ci_fix(FIX_1);
+    let second_run = f.run(&second, FIX_1, FIX_2);
+    f.db.mark_ci_remediation_failed(&second.attempt, "checks_still_failing")
+        .unwrap()
+        .unwrap();
+
+    assert!(!f.accounts_for(FIX_2));
+    let log = crate::test_support::TraceLog::default();
+    let gap = {
+        let _capturing = log.install();
+        f.gap(FIX_2)
+    };
+    assert_eq!(gap, Some(Gap::RunStartUnaccounted { start: FIX_1.into() }));
+    assert_eq!(
+        log.count(&[
+            &f.intent.id,
+            &first_run,
+            &first.attempt,
+            "ci_remediations",
+            "run_start_unaccounted"
+        ]),
+        1,
+        "the broken first link is the record named"
+    );
+    assert_eq!(
+        log.count(&[&second_run, "run_start_unaccounted"]),
+        0,
+        "the clean second link is not the record named"
+    );
+}
+
+#[test]
+fn an_unrecorded_head_log_names_the_candidate_attempts_and_runs() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.retire_on(&fix, FIX_1);
+    let run = f.run(&fix, FIX_1, FIX_2);
+    f.archive(&fix);
+
+    assert!(!f.accounts_for(OUTSIDE));
+    let log = crate::test_support::TraceLog::default();
+    let gap = {
+        let _capturing = log.install();
+        f.gap(OUTSIDE)
+    };
+    assert!(matches!(gap, Some(Gap::Unrecorded { .. })));
+    assert_eq!(log.count(&[&f.intent.id, &fix.attempt, &run, "unrecorded"]), 1);
 }

@@ -389,9 +389,10 @@ impl WorkerCompletionHandler {
     }
 
     /// `Some(detail)` when a non-no-op ordinary revision has a readable head
-    /// equal to `pr_head_before` and no metadata, queue, or Stop-contribution
-    /// evidence. `None` means publication is proven or cannot be disproven.
-    fn ordinary_revision_unpublished_detail(
+    /// equal to its Stop/nudge baseline (or the baseline read failed) and no
+    /// metadata, queue, or Stop-contribution evidence. `None` means
+    /// publication is proven or cannot be disproven.
+    pub(super) fn ordinary_revision_unpublished_detail(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: &str,
@@ -416,18 +417,32 @@ impl WorkerCompletionHandler {
         if self.worker_signalled_no_op(&execution.id) {
             return None;
         }
+        let baseline = match self.work_db.execution_pr_nudge_baseline(&execution.id) {
+            Ok(baseline) => baseline
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: nudge baseline read failed; \
+                     treating publication as unproven",
+                );
+                return Some(format!(
+                    "Execution `{}` declared delivered to {pr_url}, but its recorded baseline could not be \
+                     read from the database ({err}), so publication could not be verified. Retry the delivery \
+                     declaration once the database is readable.",
+                    execution.id
+                ));
+            }
+        };
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();
-                if !stamped.is_empty() {
-                    let baseline = execution
-                        .pr_head_before
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if baseline.is_none_or(|before| before != stamped) {
-                        return None;
-                    }
+                if !stamped.is_empty() && baseline.as_deref().is_none_or(|before| before != stamped) {
+                    return None;
                 }
             }
             Ok(None) => {}
@@ -440,18 +455,14 @@ impl WorkerCompletionHandler {
                 );
             }
         }
-        let before = execution
-            .pr_head_before
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+        let before = baseline?;
         let after = delivered_head.map(str::trim).filter(|s| !s.is_empty())?;
         if after != before {
             return None;
         }
         Some(format!(
             "Execution `{}` declared delivered to {pr_url} without proving publication: the pull request \
-             head `{after}` is unchanged from the start of this run, and there is no metadata change, \
+             head `{after}` is unchanged from this run's recorded baseline, and there is no metadata change, \
              merge-queue, or no-changes-needed evidence. Push the published commit, or finish with \
              `propose done --outcome no-changes-needed`.",
             execution.id

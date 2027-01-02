@@ -1278,24 +1278,30 @@ async fn dispatch_live_worker_state_outcome_inner(
                         }
                     }
                 } // else (is_pr_url_binding_command)
+            }
 
-                // Revision push detection: record when a revision worker
-                // runs `cube pr update` (or, defensively, a direct
-                // `jj git push`) so the on_stop_inner SHA-delta gate can
-                // confirm the revision was the one that moved the PR
-                // head (not a concurrently-active parent worker).
-                // Nested under the URL-found branch intentionally —
-                // preserves the historical Claude control flow (a
-                // successful `cube pr update` always prints a PR URL).
-                if boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command) {
-                    let execution_id = run_id;
-                    match server_state.work_db.get_execution(execution_id) {
-                        Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
-                            server_state.background.staged_revision_pushes.record(execution_id);
-                            tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
-                        }
-                        _ => {}
+            let push_succeeded = !tool_response
+                .get("is_error")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let url_observed_binding = !observed_urls.is_empty()
+                && boss_engine_completion::pr_url_capture::is_pr_url_binding_command_str(&feed.command);
+            let record_url_less = !url_observed_binding
+                && server_state
+                    .feature_flags
+                    .is_enabled(&boss_engine_completion::flags::RETAIN_REPAIR_PUSH_EVIDENCE)
+                && url_less_push_output_confirms_update(&feed.output_text);
+            if push_succeeded
+                && (url_observed_binding || record_url_less)
+                && boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
+            {
+                let execution_id = run_id;
+                match server_state.work_db.get_execution(execution_id) {
+                    Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
+                        server_state.background.staged_revision_pushes.record(execution_id);
+                        tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
                     }
+                    _ => {}
                 }
             }
         }
@@ -1746,6 +1752,66 @@ pub(super) async fn dispatch_editorial_on_pretooluse(
 /// (the default feed and every override map command execution onto the
 /// Bash tool name). Return `None` before the DB/registry work so ordinary
 /// Read/Edit/etc. PostToolUse events do not pay a SQLite round-trip.
+/// Whether stdout/stderr from a URL-less direct push (`jj git push` /
+/// `git push`) positively shows a published ref update.
+///
+/// A zero exit status alone is not proof: piped commands (`jj git push 2>&1 | tail`),
+/// `|| true`, `Nothing changed.`, `Everything up-to-date`, and missing output
+/// all carry no `is_error` flag while publishing nothing.
+pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || pr_status::publication_pushed_nothing(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const REJECT_OR_NOOP_MARKERS: &[&str] = &[
+        "nothing changed",
+        "everything up-to-date",
+        "everything up to date",
+        "nothing pushed",
+        "no changes to push",
+        "[rejected]",
+        "remote rejected",
+        "was rejected",
+        "push rejected",
+        "rejected (",
+        "rejected:",
+        "failed to push",
+        "non-fast-forward",
+        "fetch first",
+        "stale info",
+        "pre-receive hook declined",
+        "permission denied",
+        "cannot lock ref",
+        "warning: ref",
+        "remote: error",
+        "error:",
+        "fatal:",
+    ];
+    if REJECT_OR_NOOP_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return false;
+    }
+    trimmed.lines().any(|raw_line| {
+        let line = raw_line.trim();
+        let line_lower = line.to_ascii_lowercase();
+        if line_lower.starts_with("changes pushed to ")
+            || line_lower.starts_with("move forward bookmark ")
+            || line_lower.starts_with("move sideways bookmark ")
+            || line_lower.starts_with("add bookmark ")
+            || line_lower.starts_with("move forward branch ")
+            || line_lower.starts_with("move sideways branch ")
+            || line_lower.starts_with("add branch ")
+        {
+            return true;
+        }
+        line.contains(" -> ")
+            && !line.starts_with('!')
+            && !line_lower.contains("[deleted]")
+            && !line_lower.contains("(deleted)")
+            && (line.contains("..") || line_lower.contains("[new branch]"))
+    })
+}
+
 fn pr_url_capture_feed_for_execution(
     server_state: &ServerState,
     execution_id: &str,

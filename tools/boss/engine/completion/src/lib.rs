@@ -114,6 +114,7 @@ pub use boss_observation_contracts::conflict_stop_gate;
 pub mod driver_teardown;
 pub mod driver_transcript;
 pub mod execution_publisher;
+pub mod flags;
 pub mod hold_registry;
 pub mod merge_parent_deletion;
 pub mod nudge_breaker;
@@ -2111,6 +2112,10 @@ impl boss_execution_contracts::ExecutionStartedHook for WorkerCompletionHandler 
     async fn snapshot_pr_head_before(&self, execution_id: &str) -> Result<()> {
         WorkerCompletionHandler::snapshot_pr_head_before(self, execution_id).await
     }
+
+    async fn on_worker_spawned(&self, execution_id: &str) {
+        WorkerCompletionHandler::on_worker_spawned(self, execution_id).await
+    }
 }
 
 #[async_trait]
@@ -2200,9 +2205,9 @@ enum ContributionEvidence {
     /// snapshot, and they are equal. This run did not move the PR —
     /// positive proof of non-contribution, not an absence of evidence.
     ///
-    /// Callers must only construct this when `pr_head_before` still holds
+    /// Callers must only construct this when the nudge baseline still equals
     /// the head captured at dispatch time. If the parent-push suppression
-    /// path in `on_stop_inner` has ever rewritten it (see
+    /// path in `on_stop_inner` has advanced the separate baseline (see
     /// `execution_pr_head_baseline_absorbed`), "unchanged" means "unchanged
     /// since that absorbed baseline", which is a weaker claim — use
     /// [`Self::Indeterminate`] instead.

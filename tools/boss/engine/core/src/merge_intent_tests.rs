@@ -5,6 +5,8 @@ mod append_fixes;
 mod base_freshness;
 #[path = "merge_intent_tests/queue_requeue.rs"]
 mod queue_requeue;
+#[path = "merge_intent_tests/repeated_repair_stops.rs"]
+mod repeated_repair_stops;
 
 struct EquivalentReview;
 #[async_trait::async_trait]

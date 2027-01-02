@@ -68,7 +68,10 @@ impl WorkDb {
         head: &str,
     ) -> Result<Option<MergeIntentRepairEvidenceGap>> {
         let conn = self.connect()?;
-        if crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)? {
+        // Match automatic continuation: a receipt cannot conceal a run with
+        // a recorded but untrusted start. Only receipts without a run baseline
+        // retain the legacy accounting path.
+        if run_pushed_head(&conn, intent, head)? || legacy_receipt_without_run_baseline(&conn, intent, head)? {
             return Ok(None);
         }
         gap(&conn, intent, head)
@@ -81,8 +84,8 @@ impl WorkDb {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MergeIntentRepairEvidenceGap {
     /// A completed repair run finished at the commit, but a push the engine
-    /// attributed to another worker arrived during the run and replaced the
-    /// commit it started from.
+    /// could not attribute to this run arrived while it was working. This
+    /// includes legacy rows whose starting commit was overwritten.
     RunStartReplaced,
     /// A completed repair run finished at the commit and recorded no commit
     /// it started from.
@@ -207,29 +210,84 @@ fn connected(
     head: &str,
     visiting: &mut std::collections::HashSet<String>,
 ) -> Result<bool> {
+    Ok(matches!(
+        chain_break(conn, intent, head, visiting)?,
+        ChainBreak::Connected
+    ))
+}
+
+#[derive(Debug)]
+enum ChainBreak {
+    Connected,
+    Broken { run: Option<RunRecord>, depth: usize },
+}
+
+fn deeper(best: &mut Option<ChainBreak>, candidate: ChainBreak) {
+    let candidate_depth = match &candidate {
+        ChainBreak::Broken { depth, .. } => *depth,
+        ChainBreak::Connected => return,
+    };
+    let replace = match best {
+        None => true,
+        Some(ChainBreak::Connected) => false,
+        Some(ChainBreak::Broken { depth, .. }) => candidate_depth > *depth,
+    };
+    if replace {
+        *best = Some(candidate);
+    }
+}
+
+fn chain_break(
+    conn: &Connection,
+    intent: &MergeIntent,
+    head: &str,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<ChainBreak> {
     if intent.approved_head_sha.as_deref() == Some(head)
         || crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
         || (crate::merge_intent_continuation::review_fix_settlement_enabled_in(conn)?
             && crate::merge_intent_continuation::merge_intent_review_fix_head_accounted_in(conn, intent, head)?)
     {
-        return Ok(true);
+        return Ok(ChainBreak::Connected);
     }
     if !visiting.insert(head.to_owned()) {
-        return Ok(false);
+        return Ok(ChainBreak::Broken { run: None, depth: 0 });
     }
+    let mut best: Option<ChainBreak> = None;
     for run in runs_naming(conn, intent, head)? {
-        if run.missing().is_none() && connected(conn, intent, run.start.as_deref().unwrap(), visiting)? {
-            visiting.remove(head);
-            return Ok(true);
+        if run.missing().is_some() {
+            deeper(
+                &mut best,
+                ChainBreak::Broken {
+                    run: Some(run),
+                    depth: 1,
+                },
+            );
+            continue;
+        }
+        match chain_break(conn, intent, run.start.as_deref().unwrap(), visiting)? {
+            ChainBreak::Connected => {
+                visiting.remove(head);
+                return Ok(ChainBreak::Connected);
+            }
+            ChainBreak::Broken { run: deep, depth } => {
+                let run = deep.or(Some(run));
+                deeper(&mut best, ChainBreak::Broken { run, depth: depth + 1 });
+            }
         }
     }
     visiting.remove(head);
-    Ok(false)
+    Ok(best.unwrap_or(ChainBreak::Broken { run: None, depth: 0 }))
 }
 
 /// What one run of a repair revision recorded about the commit it left the
 /// PR at.
+#[derive(Debug, bon::Builder)]
+#[builder(on(String, into))]
 struct RunRecord {
+    execution_id: String,
+    record_id: String,
+    record_table: String,
     completed: bool,
     /// Finished since the merge was requested and since the PR last left the
     /// merge queue.
@@ -277,7 +335,7 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                           AND CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at),
                     NULLIF(TRIM(e.pr_head_before), ''),
                     e.pr_head_baseline_absorbed != 0,
-                    TRIM(e.pr_head_after)
+                    TRIM(e.pr_head_after), e.id, a.id
              FROM {table} a JOIN work_executions e ON e.work_item_id = a.revision_task_id
              WHERE {ATTEMPT_IN_REQUEST}
                AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted')
@@ -299,6 +357,9 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                     start: row.get(2)?,
                     start_replaced: row.get(3)?,
                     finish: row.get(4)?,
+                    execution_id: row.get(5)?,
+                    record_id: row.get(6)?,
+                    record_table: table.into(),
                 })
             },
         )?;
@@ -315,7 +376,7 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                       AND CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at),
                 NULLIF(TRIM(e.pr_head_before), ''),
                 e.pr_head_baseline_absorbed != 0,
-                TRIM(e.pr_head_after)
+                TRIM(e.pr_head_after), e.id, t.id
          FROM tasks t JOIN work_executions e ON e.work_item_id = t.id
          WHERE {findings}
            AND e.kind = 'revision_implementation'
@@ -332,6 +393,9 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                 start: row.get(2)?,
                 start_replaced: row.get(3)?,
                 finish: row.get(4)?,
+                execution_id: row.get(5)?,
+                record_id: row.get(6)?,
+                record_table: "tasks".into(),
             })
         },
     )?;
@@ -344,15 +408,38 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
 fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<MergeIntentRepairEvidenceGap>> {
     let mut missing = Vec::new();
     for run in runs_naming(conn, intent, head)? {
-        if let Some(reason) = run.missing() {
-            missing.push(reason);
-        } else if let Some(start) = run.start
-            && !connected(conn, intent, &start, &mut std::collections::HashSet::new())?
+        let reason = if let Some(reason) = run.missing() {
+            Some(reason)
+        } else if let Some(start) = run.start.as_ref()
+            && !connected(conn, intent, start, &mut std::collections::HashSet::new())?
         {
-            missing.push(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start });
+            Some(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start: start.clone() })
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            missing.push((reason, run));
         }
     }
-    if let Some(closest) = missing.into_iter().min() {
+    if let Some((closest, run)) = missing.into_iter().min_by(|(a, _), (b, _)| a.cmp(b)) {
+        let mut broken = run;
+        if matches!(&closest, MergeIntentRepairEvidenceGap::RunStartUnaccounted { .. })
+            && let Some(start) = broken.start.clone()
+            && let ChainBreak::Broken { run: Some(deeper), .. } =
+                chain_break(conn, intent, &start, &mut std::collections::HashSet::new())?
+        {
+            broken = deeper;
+        }
+        tracing::warn!(
+            merge_intent_id = %intent.id,
+            execution_id = %broken.execution_id,
+            record_table = %broken.record_table,
+            record_id = %broken.record_id,
+            start_head = ?broken.start,
+            finish_head = %broken.finish,
+            missing = closest.code(),
+            "merge intent: repair record breaks the approved commit chain",
+        );
         return Ok(Some(closest));
     }
     let scope = params![intent.work_item_id, intent.pr_url, intent.requested_at];
@@ -361,21 +448,25 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
     let mut recorded: Option<(i64, String)> = None;
     // One revision can serve more than one attempt; count each of its runs once.
     let mut runs_without_commit = std::collections::HashSet::new();
+    let mut candidate_attempts = Vec::new();
+    let mut candidate_executions = Vec::new();
     for table in ATTEMPT_TABLES {
         let mut stmt = conn.prepare(&format!(
-            "SELECT a.status, NULLIF(TRIM(a.head_sha_after), ''), COALESCE(CAST(a.finished_at AS INTEGER), 0)
+            "SELECT a.id, a.status, NULLIF(TRIM(a.head_sha_after), ''), COALESCE(CAST(a.finished_at AS INTEGER), 0)
              FROM {table} a WHERE {ATTEMPT_IN_REQUEST} AND {STARTED}"
         ))?;
         let rows = stmt.query_map(scope, |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         for row in rows {
-            let (status, after, finished) = row?;
+            let (attempt_id, status, after, finished) = row?;
             attempts += 1;
+            candidate_attempts.push((table, attempt_id, status.clone(), after.clone()));
             if after.as_deref() == Some(head.trim()) {
                 naming_head.push(status);
             } else if let Some(after) = after {
@@ -397,8 +488,12 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
         })?;
         for row in rows {
             match row? {
-                (_, Some(after), finished) => newest(&mut recorded, finished, after),
+                (run, Some(after), finished) => {
+                    candidate_executions.push(run);
+                    newest(&mut recorded, finished, after);
+                }
                 (run, None, _) => {
+                    candidate_executions.push(run.clone());
                     runs_without_commit.insert(run);
                 }
             }
@@ -407,7 +502,7 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
     if attempts == 0 {
         return Ok(None);
     }
-    Ok(Some(match naming_head.as_slice() {
+    let outcome = match naming_head.as_slice() {
         [] => MergeIntentRepairEvidenceGap::Unrecorded {
             last_recorded: recorded.map(|(_, sha)| sha),
             runs_without_commit: u32::try_from(runs_without_commit.len()).unwrap_or(u32::MAX),
@@ -417,7 +512,26 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
         // account for it only when its receipt is older than the PR's last
         // departure from the merge queue.
         _ => MergeIntentRepairEvidenceGap::RecordOutdated,
-    }))
+    };
+    tracing::warn!(
+        merge_intent_id = %intent.id,
+        head,
+        missing = outcome.code(),
+        attempt_records = ?candidate_attempts
+            .iter()
+            .map(|(table, id, status, after)| format!(
+                "{table}:{id} status={status} head={}",
+                after.as_deref().unwrap_or("-"),
+            ))
+            .collect::<Vec<_>>(),
+        attempt_id = ?candidate_attempts
+            .iter()
+            .map(|(_, id, _, _)| id)
+            .collect::<Vec<_>>(),
+        execution_id = ?candidate_executions,
+        "merge intent: no repair run or attempt record accounts for the PR head",
+    );
+    Ok(Some(outcome))
 }
 
 fn newest(recorded: &mut Option<(i64, String)>, finished: i64, sha: String) {

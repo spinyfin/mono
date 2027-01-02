@@ -37,6 +37,9 @@ macro_rules! stub_branch_verifier {
             /// read fail as well.
             #[builder(default = Mutex::new(Ok("oid_unknown".to_owned())))]
             pub fresh_head_oid_result: Mutex<Result<String, String>>,
+            /// Published branch head, independent of GitHub PR-record reads.
+            #[builder(default = Mutex::new(Err("remote head not configured".to_owned())))]
+            pub remote_head_result: Mutex<Result<String, String>>,
             pub fresh_head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
             /// Line count returned by `fetch_diff_line_count`. Defaults to
             /// `999` (non-trivial) so tests that don't exercise the skip gate
@@ -211,6 +214,13 @@ macro_rules! stub_branch_verifier {
 
         #[async_trait]
         impl BranchVerifier for StubBranchVerifier {
+            async fn fetch_remote_head(&self, _remote: &str, _branch: &str) -> Result<String> {
+                self.remote_head_result
+                    .lock()
+                    .await
+                    .clone()
+                    .map_err(anyhow::Error::msg)
+            }
             async fn fetch_pr_head_ref(&self, _repo_slug: &str, _pr_number: u64) -> Result<String> {
                 self.head_ref_calls
                     .lock()

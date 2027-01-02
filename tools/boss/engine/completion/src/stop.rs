@@ -668,6 +668,18 @@ impl WorkerCompletionHandler {
         // the head without the revision contributing).
         let already_stop_seen = self.work_db.execution_stop_seen(execution_id).unwrap_or(false);
 
+        // Also cover runs that were already live when the schema upgraded.
+        // A Stop is worker activity; a launch timestamp alone is not, because
+        // failed pre-start attempts retain it while awaiting another attempt.
+        if self
+            .feature_flags
+            .is_enabled(&crate::flags::PIN_EXECUTION_PR_HEAD_START)
+            && let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id)
+        {
+            tracing::warn!(execution_id, ?err, "stop event: could not pin starting commit");
+            return StopOutcome::DbError;
+        }
+
         // Stamp the stop_seen marker so the merge poller's SHA-delta gate
         // knows at least one Stop boundary has been observed for this
         // execution. Best-effort — failure does not block the rest of
@@ -1316,7 +1328,7 @@ impl WorkerCompletionHandler {
         // on-Stop machinery), use that URL as the authoritative
         // identifier — never branch-search. If the bound PR's head
         // SHA moved since the last Stop boundary (captured in
-        // `execution.pr_head_before`) AND the revision has push evidence
+        // the separate nudge baseline) AND the revision has push evidence
         // (it ran `jj git push` in this turn, or this is the first stop
         // boundary), stamp `revision_stop_contributed_head` and finalize.
         // Without push evidence on a subsequent stop, the head movement
@@ -1333,7 +1345,25 @@ impl WorkerCompletionHandler {
                     // pre-first-Stop window was already guarded by recheck_for_pr.
                     // For subsequent stops (already_stop_seen=true) require push
                     // evidence, because the parent worker may have pushed between turns.
-                    let is_revision_contribution = push_staged || !already_stop_seen;
+                    // A prior Stop may have consumed the event and then failed
+                    // finalization. Reuse only that exact durable head, never a
+                    // push flag for an arbitrary later commit.
+                    let retained_head = if self
+                        .feature_flags
+                        .is_enabled(&crate::flags::RETAIN_REPAIR_PUSH_EVIDENCE)
+                    {
+                        match self.work_db.get_revision_stop_contributed_head(execution_id) {
+                            Ok(head) => head,
+                            Err(err) => {
+                                tracing::warn!(execution_id, ?err, "stop event: could not read durable push evidence");
+                                return StopOutcome::DbError;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let is_revision_contribution =
+                        push_staged || !already_stop_seen || retained_head.as_deref() == Some(head_now.as_str());
                     if is_revision_contribution {
                         // Stamp the head we're about to finalize on; recheck_for_pr
                         // uses this to recover if finalization fails transiently.
@@ -1362,39 +1392,16 @@ impl WorkerCompletionHandler {
                         );
                         return sha_outcome;
                     }
-                    // already_stop_seen=true with no push evidence: parent pushed.
-                    // Absorb the head into the baseline and fall through to the
-                    // NoContribution nudge path so the revision continues working.
-                    tracing::info!(
-                        execution_id,
-                        pr_url = %pr_url,
-                        head_now = %head_now,
-                        "stop event: revision SHA-delta Contributed suppressed \
-                         (already_stop_seen=true, no push evidence) — parent push assumed; \
-                         absorbing baseline",
-                    );
-                    if let Err(err) = self.work_db.set_execution_pr_head_before(execution_id, &head_now) {
+                    // No evidence for this exact head: retain the immutable
+                    // start and advance only the nudge baseline. This also
+                    // records an outside/unknown movement for merge evidence.
+                    if let Err(err) = self.work_db.absorb_execution_pr_nudge_baseline(execution_id, &head_now) {
                         tracing::warn!(
                             execution_id,
                             ?err,
-                            "stop event: failed to absorb pr_head_before after parent-push \
-                             suppression; next turn may re-trigger spuriously",
+                            "stop event: could not record unattributed head movement"
                         );
-                    }
-                    // Record that the baseline was rewritten, not just its
-                    // new value: a later Stop's "head unchanged" finding
-                    // against this absorbed baseline is a weaker claim than
-                    // "unchanged since dispatch" and must not be trusted as
-                    // `ContributionEvidence::ProvenAbsent` — see
-                    // `execution_pr_head_baseline_absorbed`'s doc comment.
-                    if let Err(err) = self.work_db.mark_execution_pr_head_baseline_absorbed(execution_id) {
-                        tracing::warn!(
-                            execution_id,
-                            ?err,
-                            "stop event: failed to stamp pr_head_baseline_absorbed after parent-push \
-                             suppression; a later Stop may wrongly treat the rewritten baseline as \
-                             proof of non-contribution",
-                        );
+                        return StopOutcome::DbError;
                     }
                     // Fall through to the NoContribution arm's nudge logic.
                     // We reach the nudge_or_park below directly.
@@ -1557,21 +1564,9 @@ impl WorkerCompletionHandler {
                 // boundary terminalizes the run as delivered. See
                 // `health_alone_satisfies_deliverable`.
                 //
-                // "Byte-identical to the snapshot taken when this run
-                // started" is only true when `pr_head_before` has never
-                // been rewritten. The parent-push suppression path earlier
-                // in this function absorbs a head movement it attributes to
-                // the concurrently-active parent worker by overwriting
-                // `pr_head_before` with the new head — so on a LATER Stop,
-                // "head unchanged" can mean "unchanged since that absorbed
-                // baseline", not "unchanged since dispatch". If this
-                // execution's baseline was ever absorbed, downgrade the
-                // finding to `Indeterminate`: "we could not measure" is the
-                // honest claim once the reference point is no longer the
-                // dispatch-time head, and refusing here would strand a
-                // revision whose own push evidence was missed and absorbed
-                // into the baseline, with no way to ever satisfy the gate
-                // (mono#2606 revision).
+                // Once an unattributed head has been absorbed into the
+                // separate nudge baseline, unchanged no longer means unchanged
+                // since dispatch. The original starting commit remains intact.
                 let contribution_evidence = match self.work_db.execution_pr_head_baseline_absorbed(execution_id) {
                     Ok(true) => ContributionEvidence::Indeterminate,
                     Ok(false) => ContributionEvidence::ProvenAbsent,

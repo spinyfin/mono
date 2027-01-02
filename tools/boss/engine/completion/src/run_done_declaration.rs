@@ -38,8 +38,8 @@
 //! head identifies a primary execution of the same work item. Prefer the
 //! current execution's branch over predecessors when both are staged.
 //! The post-hoc audit cannot be relied on to catch a wrong URL: it returns
-//! early without a `pr_head_before` snapshot,
-//! which only a small fraction of primary implementations have. Binding
+//! early without a nudge baseline snapshot, which only a small fraction of
+//! primary implementations have. Binding
 //! whatever publish-armed URL the hook stream staged would bind a follow-up's
 //! *origin* PR (already merged), echoed by its publish command ahead of the
 //! new PR's URL, instead of the PR it just opened (flunge, 2026-10-05; mono,
@@ -356,7 +356,7 @@ impl WorkerCompletionHandler {
     ///
     /// A staged or artifact URL is never trusted on its own. The post-hoc
     /// audit ([`Self::spawn_declared_delivery_audit`]) cannot catch a wrong
-    /// URL: it returns early without a `pr_head_before` snapshot, stamped for
+    /// URL: it returns early without a nudge baseline snapshot, stamped for
     /// only a small fraction of primary implementations. A follow-up's origin
     /// PR, echoed in the publish command's output ahead of the new PR's URL,
     /// would bind unopposed and the real PR would never be reviewed (flunge,
@@ -1356,10 +1356,11 @@ impl WorkerCompletionHandler {
     /// release. Best-effort and fire-and-forget: this handler doesn't even
     /// observe whether the spawned task finished.
     ///
-    /// No-ops when this execution has no `pr_head_before` dispatch-time
-    /// snapshot to compare against — there is nothing to audit against, and
-    /// silently accepting the declaration is correct (refusing would only
-    /// punish executions that predate reliable snapshotting).
+    /// No-ops when this execution has no nudge baseline snapshot to compare
+    /// against — there is nothing to audit against, and silently accepting
+    /// the declaration is correct (refusing would only punish executions
+    /// that predate reliable snapshotting). A read failure is likewise
+    /// unproven and skips the audit.
     fn spawn_declared_delivery_audit(&self, execution: &crate::work::WorkExecution, work_item_id: &str, pr_url: &str) {
         {
             let branch_verifier = self.branch_verifier.clone();
@@ -1381,7 +1382,18 @@ impl WorkerCompletionHandler {
                 .await;
             });
         }
-        let Some(pr_head_before) = execution.pr_head_before.clone().filter(|s| !s.is_empty()) else {
+        let baseline = match self.work_db.execution_pr_nudge_baseline(&execution.id) {
+            Ok(baseline) => baseline.filter(|s| !s.trim().is_empty()),
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "run_done audit: could not read the nudge baseline; skipping audit"
+                );
+                None
+            }
+        };
+        let Some(pr_head_before) = baseline else {
             return;
         };
         let branch_verifier = self.branch_verifier.clone();
@@ -1529,8 +1541,8 @@ fn resolve_superseding_pr_url(reference: &str, repo_remote_url: &str, closed_pr:
 /// same shape [`WorkerCompletionHandler::finalize_pr_transition`]'s own
 /// on-transition CI pre-fetch spawn already uses.
 ///
-/// Compares the bound PR's current head against this run's dispatch-time
-/// snapshot, the same comparison [`WorkerCompletionHandler::evaluate_sha_delta_gate`]
+/// Compares the bound PR's current head against this run's nudge baseline,
+/// the same comparison [`WorkerCompletionHandler::evaluate_sha_delta_gate`]
 /// makes on the Stop-boundary path. Unchanged means the declaration is
 /// contradicted by the evidence — nothing this execution did moved the PR —
 /// so a flagged attention is filed. Any failure along the way (unparseable
@@ -1592,14 +1604,14 @@ pub(super) async fn audit_declared_delivery(
         work_item_id,
         pr_url,
         "run_done audit: execution declared `delivered` but the bound PR's head is unchanged \
-         from this run's dispatch-time snapshot — filing a flagged attention for human review",
+         from this run's recorded baseline — filing a flagged attention for human review",
     );
     let body = format!(
         "This execution declared `boss propose done --outcome delivered`, and the run was \
          finalized on that declaration immediately — the declaration is the completion signal, \
          never a gate the engine held open pending verification (see the design doc's \"Run \
          completion\" section). A post-hoc audit then compared the bound PR's head against this \
-         run's dispatch-time snapshot and found **no movement**: {pr_url} is still at \
+         run's recorded baseline and found **no movement**: {pr_url} is still at \
          `{pr_head_before}`.\n\n\
          This does not undo the completion — the execution has already ended and its slot/lease \
          were already released — but the declaration itself looks contradicted by the evidence. \
