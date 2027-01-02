@@ -41,7 +41,7 @@ Only a coordinator can submit; the background coordinator may send only the `--r
 
 Hook prompts were rejected as an authorization source: `UserPromptSubmit` has session and prompt data but no verified human-origin field, and engine-injected pane input also produces that event. App confirmation supplies the human gesture instead. Pending requests are polled every five seconds, including after reconnect; no attention item is created.
 
-The `coordinator_critical_suggestions` flag (on by default) controls `--reason`. Off, only the owner's verbatim ask from the interactive coordinator is accepted. The iPhone app has no critical-priority confirmation; confirm in the Mac app.
+The `coordinator_critical_suggestions` flag (on by default) controls `--reason` and also decides whether the background coordinator may set `high` priority on create and update. Off, only the owner's verbatim ask from the interactive coordinator is accepted, and background `high` priority is refused. The iPhone app has no critical-priority confirmation; confirm in the Mac app.
 
 ## Surfaces
 

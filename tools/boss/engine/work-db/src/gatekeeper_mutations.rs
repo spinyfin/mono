@@ -133,13 +133,19 @@ impl WorkDb {
             let (response, kind, target) = match request {
                 FrontendRequest::UpdateWorkItem { id, patch } => {
                     let id = task_id(tx, &id)?;
-                    scoped_task(tx, event, &id)?;
+                    let task = scoped_task(tx, event, &id)?;
                     // Scope edits must not clear human-only holds, change PR
                     // ownership, or turn an unrelated follow-up into live work.
                     let fields = serde_json::to_value(&patch)?;
                     for (field, value) in fields.as_object().context("patch object")? {
                         if value.is_null() || (field == "force_shrink" && value == false) {
                             continue;
+                        }
+                        if field == "priority" && crate::critical_priority::is_critical(&task.priority) {
+                            return Err(refuse(
+                                Refusal::Scope,
+                                "Background updates cannot change the priority of a critical item.",
+                            ));
                         }
                         let allowed_field =
                             matches!(

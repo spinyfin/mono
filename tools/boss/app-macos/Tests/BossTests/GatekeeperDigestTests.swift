@@ -526,6 +526,18 @@ final class GatekeeperDigestTests: XCTestCase {
         )
         XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: effortAction).summaryText, "Set effort to high")
 
+        let priorityAction = GatekeeperAction(
+            id: "gka_pri",
+            gatekeeperEventID: "gk_1",
+            actionKind: .updateEffort,
+            createdAt: "1796399000",
+            detailJSON: #"{"patch":{"priority":"high"}}"#,
+            targetID: "task_1"
+        )
+        let parsedPriority = GatekeeperActionDetailPresentation.parse(action: priorityAction)
+        XCTAssertEqual(parsedPriority.summaryText, "Set priority to high")
+        XCTAssertEqual(parsedPriority.chipLabel, "Updated priority")
+
         let notesAction = GatekeeperAction(
             id: "gka_notes",
             gatekeeperEventID: "gk_1",

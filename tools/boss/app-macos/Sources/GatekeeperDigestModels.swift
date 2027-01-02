@@ -914,11 +914,16 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
         case .updateEffort:
             let patch = object["patch"] as? [String: Any]
             let level = nonEmpty(patch?["effort_level"] as? String)
-            let summary = level.map { "Set effort to \($0)" }
+            let priority = nonEmpty(patch?["priority"] as? String)
+            let summary = [
+                level.map { "Set effort to \($0)" },
+                priority.map { "Set priority to \($0)" },
+            ].compactMap { $0 }.joined(separator: "\n")
+            let label = level == nil && priority != nil ? "Updated priority" : chipLabel
             return GatekeeperActionDetailPresentation(
-                chipLabel: chipLabel,
+                chipLabel: label,
                 systemImage: systemImage,
-                summaryText: summary,
+                summaryText: summary.isEmpty ? nil : summary,
                 rewrittenQuestionText: nil,
                 rewrittenExplanation: nil
             )
