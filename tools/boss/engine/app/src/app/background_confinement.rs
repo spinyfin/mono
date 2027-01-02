@@ -37,19 +37,6 @@ impl ServerState {
         let mut background_admitted = false;
         match access {
             CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly if presence.background => {
-                if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG)
-                {
-                    return Some(WorkerTierDenial {
-                        verb: variant_name(request),
-                        reason: WorkerTierDenialReason::HumanOnly,
-                        message: "Background coordinator CI verbs are disabled (`bg_coordinator_ci_verbs` is off)."
-                            .to_owned(),
-                        use_instead: None,
-                    });
-                }
                 background_admitted = background_read(request)
                     || (matches!(peer, PeerClass::BackgroundCoordinator)
                         && (matches!(request, R::ResolveGatekeeperEvent { .. })

@@ -41,9 +41,6 @@ pub(crate) fn batch_for_execution_sql() -> &'static str {
 }
 
 pub(crate) fn fill_usage(conn: &Connection, runs: &mut [UsageRunRecord]) -> Result<()> {
-    if !enabled(conn)? {
-        return Ok(());
-    }
     let ids: Vec<_> = runs.iter().map(|r| r.execution_id.as_str()).collect();
     let attribution = execution_attribution(conn, &ids)?;
     for run in runs {
@@ -59,9 +56,6 @@ pub(crate) fn fill_usage(conn: &Connection, runs: &mut [UsageRunRecord]) -> Resu
 }
 
 pub(crate) fn fill_cost(conn: &Connection, runs: &mut [CostRunRecord]) -> Result<()> {
-    if !enabled(conn)? {
-        return Ok(());
-    }
     let ids: Vec<_> = runs.iter().map(|r| r.execution_id.as_str()).collect();
     let attribution = execution_attribution(conn, &ids)?;
     for run in runs {
@@ -122,9 +116,6 @@ fn round_of(phase: &str, prior: u32) -> Result<ReviewYieldPhase> {
 /// another family (a follow-up it minted), and the cost follows review activity
 /// instead of adding a lookup for every family and run read.
 pub(crate) fn fill_family_review_rounds(conn: &Connection, records: &mut [FamilyOutcomeRecord]) -> Result<()> {
-    if !enabled(conn)? {
-        return Ok(());
-    }
     let batches: Vec<String> = conn
         .prepare("SELECT id FROM pr_review_batches")?
         .query_map([], |r| r.get(0))?

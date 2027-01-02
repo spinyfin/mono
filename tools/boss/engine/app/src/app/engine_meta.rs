@@ -1077,11 +1077,6 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         server_state.execution_coordinator.kick();
         server_state.publish_driver_availability_if_changed().await;
     }
-    if name == boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG {
-        server_state.work_db.set_driver_credential_availability(enabled)?;
-        server_state.execution_coordinator.kick();
-        server_state.publish_driver_availability_if_changed().await;
-    }
     if name == boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG {
         server_state.work_db.set_claude_credit_aware(enabled)?;
         server_state.execution_coordinator.kick();

@@ -9,6 +9,7 @@ use boss_protocol::FrontendEvent;
 use tempfile::tempdir;
 
 use super::*;
+use crate::ci_log_reader::transient::LOG_TAIL_LINES;
 use crate::ci_log_reader::{JobOutcome, JobRetry, TestPassEvidence};
 use crate::ci_watch::on_ci_failure_detected;
 use crate::test_support::{create_test_chore_manual, create_test_product_with_repo};
@@ -17,44 +18,29 @@ use crate::work::{
 };
 use crate::{OpenPrCiStatus, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState};
 
-struct FlagPublisher {
-    infra_flag_enabled: bool,
-    early_failure_lines_enabled: bool,
-    test_history_enabled: bool,
-    remote_executor_connect_failure_enabled: bool,
-}
-
-impl FlagPublisher {
-    fn infra(on: bool) -> Self {
-        Self {
-            infra_flag_enabled: on,
-            early_failure_lines_enabled: false,
-            test_history_enabled: false,
-            remote_executor_connect_failure_enabled: true,
-        }
-    }
-
-    fn with_early_failure_lines(mut self) -> Self {
-        self.early_failure_lines_enabled = true;
-        self
-    }
-}
+struct TriagePublisher;
 
 #[async_trait]
-impl ExecutionPublisher for FlagPublisher {
+impl ExecutionPublisher for TriagePublisher {
     async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
     async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
     async fn publish_frontend_event_on_product(&self, _: &str, _: FrontendEvent) {}
     fn feature_flag_enabled(&self, flag_name: &str) -> bool {
-        match flag_name {
-            CI_INFRA_FAILURE_RETRY_FLAG => self.infra_flag_enabled,
-            name if name == boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name() => {
-                self.remote_executor_connect_failure_enabled
-            }
-            CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG => self.early_failure_lines_enabled,
-            boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG => self.test_history_enabled,
-            _ => false,
-        }
+        flag_name == boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name()
+    }
+}
+
+struct RemoteExecutorFlagPublisher {
+    enabled: bool,
+}
+
+#[async_trait]
+impl ExecutionPublisher for RemoteExecutorFlagPublisher {
+    async fn publish(&self, _: &str, _: &str, _: &str, _: &str) {}
+    async fn publish_work_item_changed(&self, _: &str, _: &str, _: &str) {}
+    async fn publish_frontend_event_on_product(&self, _: &str, _: FrontendEvent) {}
+    fn feature_flag_enabled(&self, flag_name: &str) -> bool {
+        flag_name == boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name() && self.enabled
     }
 }
 
@@ -311,10 +297,9 @@ async fn infra_match_retries_job_without_consuming_attempt_and_records_decision(
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-1", bk_failure(32156, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
 
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(!flagged, "infra retry must not block or spawn a CI-fix revision");
@@ -375,7 +360,7 @@ async fn a_card_waiting_on_ci_gets_its_infra_rebuild_before_any_fix_run() {
     let (probe, failures) = failing_probe(pr_url, "sha-1", bk_failure(32157, "job-1"));
     let flagged = on_ci_failure_detected(
         &db,
-        &FlagPublisher::infra(true),
+        &TriagePublisher,
         &StaticPrStateChecker(PrOpenState::Open),
         &candidate,
         &probe,
@@ -394,7 +379,6 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
     let (_dir, db) = open_temp_db();
     let pr_url = "https://github.com/spinyfin/mono/pull/4299";
     let candidate = setup_in_review_chore(&db, pr_url, "sha-1");
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
 
     // First failure on rascal -> auto-retried.
@@ -426,7 +410,7 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
         ..Default::default()
     });
     let (probe1, failures1) = failing_probe(pr_url, "sha-1", bk_failure(32156, "job-1"));
-    assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe1, &failures1).await);
+    assert!(!on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe1, &failures1).await);
     assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-1"]);
 
     // Second failure: retry job-2 ALSO lands on rascal and fails with disk full.
@@ -475,7 +459,7 @@ async fn one_retry_bound_falls_back_and_flags_same_host_retry() {
     }
 
     let (probe2, failures2) = failing_probe(pr_url, "sha-1", bk_failure(32156, "job-2"));
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe2, &failures2).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe2, &failures2).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(
@@ -588,8 +572,7 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-after-fix", bk_failure(32196, "job-32196"));
-    let pub_on = FlagPublisher::infra(true);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(!flagged, "must retry and refund rather than exhausting");
@@ -607,52 +590,6 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
         .unwrap();
     assert_eq!(records[0].decision, "retried_and_refunded");
     assert_eq!(records[0].refunded_attempt_id.as_deref(), Some(attempt.id.as_str()));
-}
-
-#[tokio::test]
-async fn infra_retry_off_dispatches_a_fix_without_retrying() {
-    let (_dir, db) = open_temp_db();
-    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
-    let candidate = setup_in_review_chore(&db, pr_url, "sha-flag-off");
-    let mock = install_mock(MockBuildkiteState {
-        build: Some(BuildkiteBuild {
-            commit: String::new(),
-            number: 32156,
-            branch: "feature/test".into(),
-            state: "failed".into(),
-            web_url: "https://buildkite.com/spinyfin/mono/builds/32156".into(),
-            jobs: vec![BuildkiteJob {
-                id: "job-1".into(),
-                agent_name: Some("rascal".into()),
-                outcome: JobOutcome {
-                    state: "failed".into(),
-                    exit_status: Some(1),
-                    signal_reason: None,
-                },
-                ..Default::default()
-            }],
-        }),
-        logs: HashMap::from([("job-1".into(), DISK_FULL_LOG.into())]),
-        ..Default::default()
-    });
-
-    let (probe, failures) = failing_probe(pr_url, "sha-flag-off", bk_failure(32156, "job-1"));
-    let pub_off = FlagPublisher::infra(false);
-    let checker = StaticPrStateChecker(PrOpenState::Open);
-
-    let flagged = on_ci_failure_detected(&db, &pub_off, &checker, &candidate, &probe, &failures).await;
-    crate::ci_watch::ci_log_reader_hooks::reset();
-
-    assert!(flagged, "flag-off must dispatch normal CI-fix revision");
-    assert!(mock.lock().unwrap().retried_jobs.is_empty());
-    assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
-    let records = db
-        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
-        .unwrap();
-    assert!(
-        !records.is_empty() && records.iter().all(|r| r.decision == "dispatch_fix"),
-        "flag-off must record no retry or refund: {records:?}"
-    );
 }
 
 #[tokio::test]
@@ -683,10 +620,9 @@ async fn non_infra_argument_list_too_long_dispatches_fix_and_records_classificat
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-real-bug", bk_failure(32182, "job-32182"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
 
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "real test failure must dispatch a CI-fix revision");
@@ -735,9 +671,8 @@ async fn mixed_infra_then_real_failure_assigns_only_the_real_check() {
             bk_failure_named("buildkite/mono/checks", 40001, "job-real"),
         ],
     );
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "real failure must still dispatch a CI-fix revision");
@@ -785,9 +720,8 @@ async fn sibling_jobs_under_one_check_classify_mixed_real_and_infra() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-siblings", bk_check_without_job(40002, "bazel-build-test"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "sibling real failure must dispatch a CI-fix revision");
@@ -830,9 +764,8 @@ async fn two_independent_infra_jobs_each_get_a_retry() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-two-infra", bk_check_without_job(40003, "bazel-build-test"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(!flagged, "pure infra siblings must not dispatch a CI-fix");
@@ -924,8 +857,7 @@ async fn infra_retry_api_error_still_refunds_at_budget_limit() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-after-fix-err", bk_failure(40004, "job-err"));
-    let pub_on = FlagPublisher::infra(true);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-err"]);
@@ -977,8 +909,7 @@ async fn infra_retry_timeout_still_refunds_at_budget_limit() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-after-fix-to", bk_failure(40005, "job-to"));
-    let pub_on = FlagPublisher::infra(true);
-    let detect = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures);
+    let detect = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures);
     tokio::pin!(detect);
     tokio::select! {
         biased;
@@ -1037,9 +968,8 @@ async fn ledger_lookup_error_fails_closed_without_retrying() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-ledger", bk_failure(40006, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "ledger errors must fall back to the CI-fix path");
@@ -1082,9 +1012,8 @@ async fn reserved_retry_is_not_issued_twice() {
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-pending", bk_failure(40007, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let _ = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let _ = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(
@@ -1114,9 +1043,8 @@ async fn same_host_flag_is_recorded_for_running_and_successful_retries() {
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "sha-host", bk_failure(40008, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+    assert!(!on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await);
 
     {
         let mut guard = mock.lock().unwrap();
@@ -1154,7 +1082,7 @@ async fn same_host_flag_is_recorded_for_running_and_successful_retries() {
         });
     }
 
-    reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-host", mock_factory).await;
+    reconcile_outstanding_infra_retries(&db, &TriagePublisher, &candidate, "sha-host", mock_factory).await;
     let running = db
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
         .unwrap()
@@ -1179,7 +1107,7 @@ async fn same_host_flag_is_recorded_for_running_and_successful_retries() {
             build.jobs[1].outcome.state = "passed".into();
         }
     }
-    reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-host", mock_factory).await;
+    reconcile_outstanding_infra_retries(&db, &TriagePublisher, &candidate, "sha-host", mock_factory).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
     assert_eq!(
         mock.lock().unwrap().build_reads,
@@ -1220,9 +1148,8 @@ async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "sha-diff-host", bk_failure(40010, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+    assert!(!on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await);
 
     {
         let mut guard = mock.lock().unwrap();
@@ -1259,7 +1186,7 @@ async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
         guard.build_reads = 0;
     }
 
-    reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-diff-host", mock_factory).await;
+    reconcile_outstanding_infra_retries(&db, &TriagePublisher, &candidate, "sha-diff-host", mock_factory).await;
     assert_eq!(mock.lock().unwrap().build_reads, 1);
     let rec = db
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
@@ -1272,7 +1199,7 @@ async fn different_host_retry_persists_retry_host_and_stops_reconcile_reads() {
 
     // Subsequent non-failing sweep makes zero build reads because retry_host is persisted.
     mock.lock().unwrap().build_reads = 0;
-    reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-diff-host", mock_factory).await;
+    reconcile_outstanding_infra_retries(&db, &TriagePublisher, &candidate, "sha-diff-host", mock_factory).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
     assert_eq!(mock.lock().unwrap().build_reads, 0);
 }
@@ -1295,16 +1222,16 @@ async fn already_classified_job_skips_provider_calls() {
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "sha-dedup", bk_failure(40009, "job-real"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    assert!(on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+    assert!(on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await);
     assert!(mock.lock().unwrap().build_reads > 0);
     mock.lock().unwrap().build_reads = 0;
     mock.lock().unwrap().log_reads = 0;
 
     // Second sweep on a terminal classification (dispatch_fix) skips provider calls entirely.
     let outcome =
-        triage_infra_failures_before_dispatch(&db, &pub_on, &candidate, "sha-dedup", &failures, mock_factory).await;
+        triage_infra_failures_before_dispatch(&db, &TriagePublisher, &candidate, "sha-dedup", &failures, mock_factory)
+            .await;
     crate::ci_watch::ci_log_reader_hooks::reset();
     assert!(matches!(outcome, InfraTriageOutcome::FallbackToFix { .. }));
     assert_eq!(
@@ -1336,9 +1263,8 @@ async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "sha-chain", bk_failure(40011, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+    assert!(!on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await);
     assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-1"]);
 
     // Second probe STILL carries the original #job-1 fragment, while job-2 has already failed on rascal.
@@ -1370,7 +1296,7 @@ async fn early_dedup_follows_retry_chain_and_dispatches_on_failed_child() {
         guard.logs.insert("job-2".into(), DISK_FULL_LOG.into());
     }
 
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(
@@ -1407,11 +1333,16 @@ async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
         ..Default::default()
     });
     let (probe1, failures1) = failing_probe(pr_url, "sha-to-accept", bk_failure(40012, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
 
-    let triage1 =
-        triage_infra_failures_before_dispatch(&db, &pub_on, &candidate, "sha-to-accept", &failures1, mock_factory);
+    let triage1 = triage_infra_failures_before_dispatch(
+        &db,
+        &TriagePublisher,
+        &candidate,
+        "sha-to-accept",
+        &failures1,
+        mock_factory,
+    );
     tokio::pin!(triage1);
     tokio::select! {
         biased;
@@ -1454,7 +1385,7 @@ async fn timed_out_retry_accepted_by_provider_never_triggers_second_retry() {
 
     let (probe2, failures2) = failing_probe(pr_url, "sha-to-accept", bk_failure(40012, "job-2"));
     let _ = probe1;
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe2, &failures2).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe2, &failures2).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "child of timed-out retry must fall back to CI-fix");
@@ -1499,9 +1430,8 @@ async fn reservation_insert_failure_dispatches_ci_fix_instead_of_stranding_check
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-ins-err", bk_failure(40013, "job-ins-err"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged, "reservation insert failure must not strand the check");
@@ -1532,9 +1462,8 @@ async fn reconcile_resolves_retry_via_chain_when_retry_stdout_has_no_url() {
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "sha-no-url", bk_failure(40014, "job-1"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    assert!(!on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await);
+    assert!(!on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await);
 
     let before = db
         .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
@@ -1575,7 +1504,7 @@ async fn reconcile_resolves_retry_via_chain_when_retry_stdout_has_no_url() {
         });
     }
 
-    reconcile_outstanding_infra_retries(&db, &pub_on, &candidate, "sha-no-url", mock_factory).await;
+    reconcile_outstanding_infra_retries(&db, &TriagePublisher, &candidate, "sha-no-url", mock_factory).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     let after = db
@@ -1619,9 +1548,8 @@ async fn build_level_check_with_only_passed_steps_falls_back_to_ci_fix() {
         "sha-build-level",
         bk_check_without_job(40015, "bazel-build-test"),
     );
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(
@@ -1690,9 +1618,8 @@ async fn job_fragment_canceled_job_without_exit_classifies_incomplete_build_even
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-job-fragment-canceled", bk_failure(40016, "job-canceled"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged);
@@ -1730,9 +1657,8 @@ async fn job_fragment_with_genuinely_failed_command_is_not_classified_as_incompl
     });
 
     let (probe, failures) = failing_probe(pr_url, "sha-job-fragment-failed", bk_failure(40017, "job-failed"));
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(flagged);
@@ -1787,9 +1713,8 @@ async fn failed_trigger_beside_failing_script_is_not_retried() {
             job_key: None,
         },
     );
-    let pub_on = FlagPublisher::infra(true);
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    let flagged = on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
 
     assert!(
@@ -1815,160 +1740,114 @@ fn exit_34_log_with_prefix_pushed_out_of_the_tail() -> String {
 }
 
 #[tokio::test]
-async fn early_exit_34_before_the_tail_retries_only_when_early_failure_lines_is_on() {
+async fn early_exit_34_before_the_tail_is_classified_and_retried() {
     let log = exit_34_log_with_prefix_pushed_out_of_the_tail();
     assert!(
         !crate::ci_log_reader::tail_lines(&log, LOG_TAIL_LINES).contains("(Exit 34)"),
         "the tail-only window must not contain the (Exit 34) line this test relies on"
     );
 
-    async fn run(log: &str, early_on: bool) -> (InfraTriageOutcome, Vec<String>, Vec<Option<String>>) {
-        let (_dir, db) = open_temp_db();
-        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
-        let sha = if early_on { "sha-early-on" } else { "sha-early-off" };
-        let candidate = setup_in_review_chore(&db, pr_url, sha);
-        let mock = install_mock(MockBuildkiteState {
-            build: Some(BuildkiteBuild {
-                commit: String::new(),
-                number: 40034,
-                branch: "feature/test".into(),
-                state: "failed".into(),
-                web_url: "https://buildkite.com/spinyfin/mono/builds/40034".into(),
-                jobs: vec![failed_job("job-34", "bazel-build-test", "rascal")],
-            }),
-            logs: HashMap::from([("job-34".into(), log.to_owned())]),
-            ..Default::default()
-        });
-        let publisher = if early_on {
-            FlagPublisher::infra(true).with_early_failure_lines()
-        } else {
-            FlagPublisher::infra(true)
-        };
-        let failures = vec![bk_failure(40034, "job-34")];
-        let outcome =
-            triage_infra_failures_before_dispatch(&db, &publisher, &candidate, sha, &failures, mock_factory).await;
-        crate::ci_watch::ci_log_reader_hooks::reset();
-        let retried = mock.lock().unwrap().retried_jobs.clone();
-        let signatures = db
-            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.matched_signature)
-            .collect();
-        (outcome, retried, signatures)
-    }
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let sha = "sha-early";
+    let candidate = setup_in_review_chore(&db, pr_url, sha);
+    let mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            commit: String::new(),
+            number: 40034,
+            branch: "feature/test".into(),
+            state: "failed".into(),
+            web_url: "https://buildkite.com/spinyfin/mono/builds/40034".into(),
+            jobs: vec![failed_job("job-34", "bazel-build-test", "rascal")],
+        }),
+        logs: HashMap::from([("job-34".into(), log)]),
+        ..Default::default()
+    });
+    let failures = vec![bk_failure(40034, "job-34")];
+    let outcome =
+        triage_infra_failures_before_dispatch(&db, &TriagePublisher, &candidate, sha, &failures, mock_factory).await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+    let retried = mock.lock().unwrap().retried_jobs.clone();
+    let signatures: Vec<Option<String>> = db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.matched_signature)
+        .collect();
 
-    let (on_outcome, on_retried, on_sigs) = run(&log, true).await;
-    assert_eq!(on_outcome, InfraTriageOutcome::HandledByInfraRetry);
-    assert_eq!(on_retried, vec!["job-34".to_owned()]);
+    assert_eq!(outcome, InfraTriageOutcome::HandledByInfraRetry);
+    assert_eq!(retried, vec!["job-34".to_owned()]);
     assert_eq!(
-        on_sigs.first().and_then(|s| s.as_deref()),
+        signatures.first().and_then(|s| s.as_deref()),
         Some("bazel_exit_34"),
-        "flag-on path must classify from the full log: {on_sigs:?}"
-    );
-
-    let (off_outcome, off_retried, off_sigs) = run(&log, false).await;
-    assert!(
-        matches!(off_outcome, InfraTriageOutcome::FallbackToFix { .. }),
-        "flag-off tail must not retry an (Exit 34) that sits above the tail: {off_outcome:?}"
-    );
-    assert!(off_retried.is_empty(), "flag-off must not retry: {off_retried:?}");
-    assert!(
-        off_sigs.iter().all(|s| s.as_deref() != Some("bazel_exit_34")),
-        "flag-off tail must not see bazel_exit_34: {off_sigs:?}"
-    );
-}
-
-#[test]
-fn infra_retry_flag_name_matches_the_registered_constant() {
-    assert_eq!(CI_INFRA_FAILURE_RETRY_FLAG, "ci_infra_failure_retry");
-    assert!(
-        boss_feature_flags::REGISTRY
-            .iter()
-            .any(|spec| spec.name == CI_INFRA_FAILURE_RETRY_FLAG),
-        "ci_infra_failure_retry must be a registered feature-flag name"
-    );
-    assert_eq!(
-        CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG,
-        "ci_classifier_early_failure_lines"
-    );
-    assert!(
-        boss_feature_flags::REGISTRY
-            .iter()
-            .any(|spec| spec.name == CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG),
-        "ci_classifier_early_failure_lines must be a registered feature-flag name"
+        "must classify from the full log: {signatures:?}"
     );
 }
 
 #[tokio::test]
 async fn flaky_test_history_changes_the_label_without_granting_an_infra_retry() {
-    for enabled in [false, true] {
-        let (_dir, db) = open_temp_db();
-        let pr_url = "https://github.com/spinyfin/mono/pull/4299";
-        let candidate = setup_in_review_chore(&db, pr_url, "test-head");
-        let mock = install_mock(MockBuildkiteState {
-            build: Some(BuildkiteBuild {
-                number: 32182,
-                jobs: vec![BuildkiteJob {
-                    id: "failed-test".into(),
-                    outcome: JobOutcome {
-                        state: "failed".into(),
-                        exit_status: Some(1),
-                        signal_reason: None,
-                    },
-                    ..Default::default()
-                }],
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let candidate = setup_in_review_chore(&db, pr_url, "test-head");
+    let mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            number: 32182,
+            jobs: vec![BuildkiteJob {
+                id: "failed-test".into(),
+                outcome: JobOutcome {
+                    state: "failed".into(),
+                    exit_status: Some(1),
+                    signal_reason: None,
+                },
                 ..Default::default()
-            }),
-            logs: HashMap::from([(
-                "failed-test".into(),
-                "FAIL: //pkg:test (Exit 1)\nassertion failed".into(),
-            )]),
-            passing_test_evidence: Some(TestPassEvidence::same_commit_only(
-                "//pkg:test",
-                "//pkg:test PASSED in build 32181, commit=same-head",
-            )),
+            }],
             ..Default::default()
-        });
-        let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
-        let mut publisher = FlagPublisher::infra(true);
-        publisher.test_history_enabled = enabled;
-        assert!(
-            on_ci_failure_detected(
-                &db,
-                &publisher,
-                &StaticPrStateChecker(PrOpenState::Open),
-                &candidate,
-                &probe,
-                &failures,
-            )
-            .await
-        );
-        crate::ci_watch::ci_log_reader_hooks::reset();
-        assert!(mock.lock().unwrap().retried_jobs.is_empty());
-        assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
-        let records = db
-            .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
-            .unwrap();
-        let record = records.iter().find(|r| r.job_id == "failed-test").unwrap();
-        assert_eq!(record.verdict, if enabled { "flaky" } else { "deterministic" });
-        assert_eq!(record.decision, "dispatch_fix");
-        if enabled {
-            assert!(
-                record
-                    .log_excerpt
-                    .as_deref()
-                    .unwrap()
-                    .contains("build 32181, commit=same-head")
-            );
-        }
-        let mut concrete = false;
-        let mut unclear = Vec::new();
-        record_settled_existing_verdict(record, &mut concrete, &mut unclear);
-        assert!(concrete);
-        assert!(unclear.is_empty());
-        assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
-    }
+        }),
+        logs: HashMap::from([(
+            "failed-test".into(),
+            "FAIL: //pkg:test (Exit 1)\nassertion failed".into(),
+        )]),
+        passing_test_evidence: Some(TestPassEvidence::same_commit_only(
+            "//pkg:test",
+            "//pkg:test PASSED in build 32181, commit=same-head",
+        )),
+        ..Default::default()
+    });
+    let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
+
+    assert!(
+        on_ci_failure_detected(
+            &db,
+            &TriagePublisher,
+            &StaticPrStateChecker(PrOpenState::Open),
+            &candidate,
+            &probe,
+            &failures,
+        )
+        .await
+    );
+    crate::ci_watch::ci_log_reader_hooks::reset();
+    assert!(mock.lock().unwrap().retried_jobs.is_empty());
+    assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
+    let records = db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap();
+    let record = records.iter().find(|r| r.job_id == "failed-test").unwrap();
+    assert_eq!(record.verdict, "flaky");
+    assert_eq!(record.decision, "dispatch_fix");
+    assert!(
+        record
+            .log_excerpt
+            .as_deref()
+            .unwrap()
+            .contains("build 32181, commit=same-head")
+    );
+    let mut concrete = false;
+    let mut unclear = Vec::new();
+    record_settled_existing_verdict(record, &mut concrete, &mut unclear);
+    assert!(concrete);
+    assert!(unclear.is_empty());
+    assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2001,12 +1880,10 @@ async fn other_commit_pass_stays_deterministic_and_does_not_grant_an_infra_retry
         ..Default::default()
     });
     let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
-    let mut publisher = FlagPublisher::infra(true);
-    publisher.test_history_enabled = true;
     assert!(
         on_ci_failure_detected(
             &db,
-            &publisher,
+            &TriagePublisher,
             &StaticPrStateChecker(PrOpenState::Open),
             &candidate,
             &probe,
@@ -2053,8 +1930,7 @@ async fn ci_env_connect_failure_triage_retries_only_when_flag_is_on() {
             logs: HashMap::from([("job-connect".into(), log.into())]),
             ..Default::default()
         });
-        let mut publisher = FlagPublisher::infra(true);
-        publisher.remote_executor_connect_failure_enabled = enabled;
+        let publisher = RemoteExecutorFlagPublisher { enabled };
         let outcome = triage_infra_failures_before_dispatch(
             &db,
             &publisher,

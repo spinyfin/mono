@@ -212,11 +212,6 @@ macro_rules! forward_test_server_runtime_traits {
                 let $self = self;
                 boss_engine_runtime::spawn_flow::WorkerSpawner::non_opus_auto_mode($delegate)
             }
-
-            fn agent_bazel_config_enabled(&self) -> bool {
-                let $self = self;
-                boss_engine_runtime::spawn_flow::WorkerSpawner::agent_bazel_config_enabled($delegate)
-            }
         }
 
         /// Production `TransientRecoveryReaper` on the opaque fixture facade.

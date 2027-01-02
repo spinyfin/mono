@@ -93,7 +93,6 @@ async fn sweep(
                 },
                 startup_grace_secs: STALE_GRACE_SECS,
             },
-            preserve_undeclared: true,
         },
     )
     .await;
@@ -198,7 +197,6 @@ async fn wake_grace_does_not_resolve_open_stale_worker_attention() {
                 },
                 startup_grace_secs: STALE_GRACE_SECS,
             },
-            preserve_undeclared: true,
         },
     )
     .await;

@@ -760,25 +760,7 @@ async fn kill_switch_blocks_bg_ci_verbs_and_scope_blocks_unrelated_pr() {
     assert_eq!(wrong_pr["reason"], "scope", "{wrong_pr}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 
-    // Flipping kill-switch off blocks both read and retry for background coordinator.
-    fx.state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG, false)
-        .unwrap();
-    let denied_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
-    assert_eq!(denied_read["type"], "worker_tier_denied", "{denied_read}");
-    let denied_retry = fx
-        .send(json!({
-            "type": "retry_ci_job",
-            "pr": "mono#42",
-            "job": "bazel-build-test",
-            "reason": "kill switch off"
-        }))
-        .await;
-    assert_eq!(denied_retry["type"], "worker_tier_denied", "{denied_retry}");
-    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
-
-    // Non-background caller can still read & retry even with the bg kill-switch off.
+    // Non-background caller can still read & retry.
     fx.state.set_bg_coordinator_pid(None);
     let caller_read = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
     assert_eq!(caller_read["type"], "ci_job_log", "{caller_read}");
@@ -2274,7 +2256,7 @@ async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
         }),
     );
 
-    // Flag ON (default): refuse immediately without querying history.
+    // Refuse immediately without querying history.
     let retry_on = fx
         .send(json!({
             "type": "retry_ci_job",
@@ -2288,27 +2270,6 @@ async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
     let msg_on = retry_on["message"].as_str().unwrap_or_default();
     assert!(msg_on.contains("classified as `deterministic`"), "{msg_on}");
     assert!(!msg_on.contains(citation), "{msg_on}");
-    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
-
-    // Flag OFF: retry is still refused as non-infra, and the refusal message
-    // reports the unrefined `deterministic` verdict.
-    fx.state
-        .feature_flags
-        .set(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG, false)
-        .unwrap();
-    let retry_off = fx
-        .send(json!({
-            "type": "retry_ci_job",
-            "pr": "mono#42",
-            "job": "bazel-build-test",
-            "reason": "attempting retry with flag off"
-        }))
-        .await;
-    assert_eq!(retry_off["type"], "gatekeeper_rejected", "{retry_off}");
-    assert_eq!(retry_off["reason"], "non_infra_failure", "{retry_off}");
-    let msg_off = retry_off["message"].as_str().unwrap_or_default();
-    assert!(msg_off.contains("classified as `deterministic`"), "{msg_off}");
-    assert!(!msg_off.contains("classified as `flaky`"), "{msg_off}");
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 }
 

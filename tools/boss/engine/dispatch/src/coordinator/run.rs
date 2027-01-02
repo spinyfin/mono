@@ -94,10 +94,7 @@ impl ExecutionCoordinator {
         &self,
         err: &'a anyhow::Error,
     ) -> Option<&'a boss_work_db::DriverCredentialsUnavailable> {
-        if !err.is::<boss_work_db::DriverCredentialsUnavailable>()
-            || !self.work_db.driver_credential_availability_enabled().unwrap_or(false)
-            || self.lifecycle.is_unconfirmed_spawn_abort(err)
-        {
+        if !err.is::<boss_work_db::DriverCredentialsUnavailable>() || self.lifecycle.is_unconfirmed_spawn_abort(err) {
             return None;
         }
         err.downcast_ref()

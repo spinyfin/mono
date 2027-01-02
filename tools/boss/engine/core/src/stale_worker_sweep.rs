@@ -84,9 +84,7 @@
 //!   on a `Rich` driver ⇒ genuinely stale. Raises (or updates) the
 //!   `stale_worker` attention with the session's attach command. If the same
 //!   checkpoint ALSO predates [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`] (matching
-//!   `DEFAULT_STALE_THRESHOLD_SECS`, or [`LEGACY_AUTO_REAP_THRESHOLD_SECS`]
-//!   (two hours) when the `hung_wait_probe_retry_escalate` kill switch is off),
-//!   the sweep does not stop at the attention — see the next section.
+//!   `DEFAULT_STALE_THRESHOLD_SECS`), the sweep does not stop at the attention — see the next section.
 //!
 //! ## Awake-time idle
 //!
@@ -107,9 +105,8 @@
 //!
 //! A `Working`, unheld, `Rich`, tmux-confirmed-live slot that reads
 //! `SemanticStaleness::Stale` against `stale_threshold_secs` is re-classified
-//! against `auto_reap_threshold_secs` (default [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`],
-//! or [`LEGACY_AUTO_REAP_THRESHOLD_SECS`] when `hung_wait_probe_retry_escalate`
-//! is disabled). If it clears that bar too, [`attempt_auto_reap`] re-verifies
+//! against `auto_reap_threshold_secs` (default [`DEFAULT_AUTO_REAP_THRESHOLD_SECS`]).
+//! If it clears that bar too, [`attempt_auto_reap`] re-verifies
 //! the candidate ONE more time, right before acting, rather than trusting the
 //! classification this pass already made — possibly several `.await`s earlier:
 //!
@@ -541,10 +538,6 @@ pub use boss_engine_storage_values::pool_policy::DEFAULT_STALE_THRESHOLD_SECS;
 /// spinning up and has not yet emitted its first hook.
 pub const STALE_GRACE_SECS: i64 = 60;
 
-/// Legacy two-hour auto-reap bar, restored when the
-/// `hung_wait_probe_retry_escalate` kill switch is turned off.
-pub const LEGACY_AUTO_REAP_THRESHOLD_SECS: i64 = 7_200;
-
 /// Destructive auto-reap bar for a confirmed-live (tmux-verified), `Rich`,
 /// `Working` slot whose tool condition is durably idle (`genuinely_stuck`).
 /// Matches [`DEFAULT_STALE_THRESHOLD_SECS`] so a `genuinely_stuck` verdict
@@ -752,20 +745,6 @@ pub struct StaleWorkerSweepTiming {
     pub startup_grace_secs: i64,
 }
 
-/// Resolve the effective auto-reap threshold for a sweep pass, falling back to
-/// [`LEGACY_AUTO_REAP_THRESHOLD_SECS`] when `hung_wait_probe_retry_escalate` is
-/// disabled.
-pub(crate) fn effective_auto_reap_threshold_secs(
-    auto_reap_threshold_secs: i64,
-    feature_flags: Option<&crate::feature_flags::FeatureFlagsStore>,
-) -> i64 {
-    if feature_flags.is_none_or(|flags| flags.is_enabled("hung_wait_probe_retry_escalate")) {
-        auto_reap_threshold_secs
-    } else {
-        LEGACY_AUTO_REAP_THRESHOLD_SECS
-    }
-}
-
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`.
 /// Fires immediately on spawn so a worker that wedged before the engine
 /// restarted is recovered at boot without waiting for the first interval.
@@ -801,8 +780,6 @@ pub fn spawn_loop(
         let feature_flags = feature_flags.clone();
         let clock = Arc::clone(&clock);
         async move {
-            let effective_auto_reap_threshold_secs =
-                effective_auto_reap_threshold_secs(auto_reap_threshold_secs, feature_flags.as_deref());
             let before = live_states.snapshot();
             let outcome = run_one_pass_with_policy(
                 work_db.as_ref(),
@@ -823,13 +800,10 @@ pub fn spawn_loop(
                     timing: StaleWorkerSweepTiming {
                         thresholds: StaleWorkerThresholds {
                             stale_threshold_secs,
-                            auto_reap_threshold_secs: effective_auto_reap_threshold_secs,
+                            auto_reap_threshold_secs,
                         },
                         startup_grace_secs: STALE_GRACE_SECS,
                     },
-                    preserve_undeclared: feature_flags
-                        .as_deref()
-                        .is_none_or(|flags| flags.is_enabled("run_done_stuck_run_backstop")),
                 },
             )
             .await;
@@ -931,18 +905,15 @@ pub async fn run_one_pass_with_terminal_and_grace(
         StaleWorkerSweepPolicy {
             idle_clock: None,
             timing,
-            preserve_undeclared: true,
         },
     )
     .await
 }
 
-/// Per-pass policy keeps the emergency switch live without changing callers
-/// that use the default protection for parked undeclared workers.
+/// Per-pass inputs for [`run_one_pass_with_policy`].
 struct StaleWorkerSweepPolicy<'a> {
     idle_clock: Option<&'a dyn HostClock>,
     timing: StaleWorkerSweepTiming,
-    preserve_undeclared: bool,
 }
 
 async fn run_one_pass_with_policy(
@@ -1005,7 +976,7 @@ async fn run_one_pass_with_policy(
         // Completion deliberately parks undeclared runs with their live pane
         // and lease attached. Silence is expected while a human decides; it
         // must not turn that park into an orphan and another dispatch.
-        if policy.preserve_undeclared && work_db.execution_run_undeclared(&state.run_id).unwrap_or(false) {
+        if work_db.execution_run_undeclared(&state.run_id).unwrap_or(false) {
             continue;
         }
 

@@ -270,9 +270,7 @@ pub fn spawn_loop(
             'wait: loop {
                 tokio::select! {
                     biased;
-                    _ = sweep_deadline::wait(deadline, interval, workers.nudger.feature_enabled(
-                        crate::feature_flags::TRANSIENT_RECOVERY_SWEEP_DEADLINE_FLAG,
-                    )) => {
+                    _ = sweep_deadline::wait(deadline) => {
                         break 'wait;
                     }
                     event = transient_error_idle.recv(), if !subscription_closed => {

@@ -17,9 +17,7 @@ use boss_ci_log_reader::transient::{
     ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
     is_ci_env_remote_executor_connect_failure_evidence,
 };
-use boss_ci_log_reader::{
-    BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
-};
+use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id};
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
@@ -695,18 +693,10 @@ async fn read_job_log_raw(reader: &dyn CiLogReader, job_id: &str) -> Result<Stri
 }
 
 /// The cleaned log text `classify_job` reads for one job: the trailing
-/// window plus, behind `ci_classifier_early_failure_lines`, the Bazel failure
+/// window plus the Bazel failure
 /// blocks printed before it (see `boss_ci_log_reader::classifier_window`).
-fn classifier_input(server_state: &ServerState, raw_log: &str) -> String {
-    let cleaned = clean_buildkite_log(raw_log);
-    if server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG)
-    {
-        classifier_log(&cleaned)
-    } else {
-        tail_lines(&cleaned, LOG_TAIL_LINES)
-    }
+fn classifier_input(raw_log: &str) -> String {
+    classifier_log(&clean_buildkite_log(raw_log))
 }
 
 fn classify_resolved_job(
@@ -792,16 +782,11 @@ fn classify_resolved_job(
 }
 
 async fn refine_classification(
-    server: &ServerState,
     resolved: &ResolvedCiJob,
     log: &str,
     mut classification: CiJobFailureClassification,
 ) -> CiJobFailureClassification {
-    if classification.verdict == "deterministic"
-        && server
-            .feature_flags
-            .is_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG)
-    {
+    if classification.verdict == "deterministic" {
         let verdict = Verdict::Deterministic {
             summary: classification.signal_label.clone().unwrap_or_default(),
             evidence: classification.evidence.clone().unwrap_or_default(),
@@ -887,7 +872,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: rpc::ReadCiJobLog
         parsed.os = parsed.os.or(os);
     }
 
-    let cleaned_tail = classifier_input(&server_state, &raw_log);
+    let cleaned_tail = classifier_input(&raw_log);
     let classification = classify_resolved_job(
         &server_state,
         &work_db,
@@ -897,8 +882,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: rpc::ReadCiJobLog
         (!cleaned_tail.is_empty()).then_some(cleaned_tail.as_str()),
     );
 
-    let classification =
-        refine_classification(&server_state, &resolved, &clean_buildkite_log(&raw_log), classification).await;
+    let classification = refine_classification(&resolved, &clean_buildkite_log(&raw_log), classification).await;
 
     let targets = parsed
         .targets
@@ -988,7 +972,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
         return;
     }
     let raw_log = resolved.read_log().await.ok();
-    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&server_state, raw));
+    let cleaned_tail = raw_log.as_deref().map(classifier_input);
     let classification = classify_resolved_job(
         &server_state,
         &work_db,
@@ -1006,7 +990,6 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: rpc::RetryCiJob) {
         }
     };
     let classification = refine_classification(
-        &server_state,
         &resolved,
         &clean_buildkite_log(raw_log.as_deref().unwrap_or_default()),
         classification,
@@ -1698,7 +1681,7 @@ pub(super) async fn execute_owner_approved_ci_rerun(
         return Err(OwnerCiRerunError::Provider(err));
     }
     let raw_log = resolved.read_log().await.ok();
-    let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(server_state, raw));
+    let cleaned_tail = raw_log.as_deref().map(classifier_input);
     let classification = classify_resolved_job(
         server_state,
         work_db,
@@ -1843,13 +1826,12 @@ struct VerifiedCiRetryTarget {
 /// `gatekeeper::handle` during an active evaluating gatekeeper event).
 ///
 /// Enforces:
-/// 1. Kill-switch feature flag `bg_coordinator_ci_verbs`.
-/// 2. Active event PR scope (the PR must belong to the active event's work item or revision chain).
-/// 3. Per-head-SHA retry limit (at most 1 automatic background retry per check per head commit,
+/// 1. Active event PR scope (the PR must belong to the active event's work item or revision chain).
+/// 2. Per-head-SHA retry limit (at most 1 automatic background retry per check per head commit,
 ///    falling back to 1 per hour when `head_sha` is unknown).
-/// 4. Infrastructure-only gate (reuses stored `ci_failure_classifications` and live `classify_job`;
+/// 3. Infrastructure-only gate (reuses stored `ci_failure_classifications` and live `classify_job`;
 ///    refuses deterministic or indeterminate failures with `GatekeeperRefusal::NonInfraFailure`).
-/// 5. Durable audit entry in `gatekeeper_actions` (`action_kind = 'retry_ci_job'`) plus card-visible
+/// 4. Durable audit entry in `gatekeeper_actions` (`action_kind = 'retry_ci_job'`) plus card-visible
 ///    `ci_failure_classifications` projection.
 pub(super) async fn handle_bg_retry_ci_job(
     ctx: Dispatch,
@@ -1870,17 +1852,6 @@ pub(super) async fn handle_bg_retry_ci_job(
         );
     };
 
-    if !ctx
-        .server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_CI_VERBS_FLAG)
-    {
-        reject(
-            GatekeeperRefusal::HumanOnly,
-            "Background coordinator CI verbs are disabled (`bg_coordinator_ci_verbs` is off).".to_owned(),
-        );
-        return;
-    }
     if reason.trim().is_empty() {
         reject(GatekeeperRefusal::InvalidResolution, "--reason is required.".to_owned());
         return;
@@ -1992,7 +1963,7 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
         let raw_log = resolved.read_log().await.ok();
-        let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(&ctx.server_state, raw));
+        let cleaned_tail = raw_log.as_deref().map(classifier_input);
         let classification = classify_resolved_job(
             &ctx.server_state,
             &ctx.work_db,

@@ -8,9 +8,7 @@ use boss_engine_utility_model::{
     AnthropicUtilityModel, PREVIOUS_HAIKU_MODEL, PREVIOUS_SONNET_MODEL, UtilityAttribution, UtilityModel,
     UtilityModelFamily, UtilityTask,
 };
-use boss_feature_flags::{
-    FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
-};
+use boss_feature_flags::{FeatureFlagsStore, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG};
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
@@ -137,20 +135,6 @@ async fn a_call_that_names_only_a_pr_counts_toward_the_task_owning_it() {
     assert_eq!(fixture.task_records(&task), 1);
 }
 
-#[tokio::test]
-async fn turning_the_flag_off_stops_recording_without_a_restart() {
-    let fixture = fixture().await;
-    fixture.call("msg_1", UtilityAttribution::unattributed()).await;
-
-    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, false).unwrap();
-    fixture.call("msg_2", UtilityAttribution::unattributed()).await;
-    assert_eq!(fixture.recorded(), 1);
-
-    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, true).unwrap();
-    fixture.call("msg_3", UtilityAttribution::unattributed()).await;
-    assert_eq!(fixture.recorded(), 2);
-}
-
 #[test]
 fn dropping_the_database_does_not_keep_it_alive_through_the_metered_wrapper() {
     let dir = TempDir::new().unwrap();
@@ -213,28 +197,8 @@ fn propose_usage(response_id: Option<&str>, model: Option<&str>) -> ReportedUsag
 
 impl Fixture {
     fn record_propose(&self, owner_task_id: Option<&str>, calls: &[ReportedUsage]) {
-        record_propose_agent_usage(
-            &self.db,
-            &self.flags,
-            UtilityTask::FindingDecision,
-            owner_task_id,
-            calls,
-        );
+        record_propose_agent_usage(&self.db, UtilityTask::FindingDecision, owner_task_id, calls);
     }
-}
-
-#[tokio::test]
-async fn propose_agent_usage_follows_the_recording_flag() {
-    let fixture = fixture().await;
-    let calls = [propose_usage(Some("msg_1"), Some("claude-test"))];
-
-    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, false).unwrap();
-    fixture.record_propose(None, &calls);
-    assert_eq!(fixture.recorded(), 0);
-
-    fixture.flags.set(UTILITY_CALL_USAGE_RECORDING_FLAG, true).unwrap();
-    fixture.record_propose(None, &calls);
-    assert_eq!(fixture.recorded(), 1);
 }
 
 #[tokio::test]

@@ -100,7 +100,6 @@ where
     let reported_calls: Vec<_> = run.calls.iter().map(ObservedModelCall::to_reported_usage).collect();
     boss_engine_utility_usage::record_propose_agent_usage(
         &state.work_db,
-        &state.feature_flags,
         usage_task,
         Some(work_item_id.as_str()),
         &reported_calls,

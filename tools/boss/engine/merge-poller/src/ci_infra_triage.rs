@@ -2,16 +2,13 @@
 //! retry, same-host retry flagging, and CI-fix attempt refund.
 //!
 //! Runs inside `ci_watch::on_ci_failure_detected` before the budget-exhaustion
-//! check and before spawning a CI-fix revision. Automatic job retry is gated
-//! behind the runtime feature flag `ci_infra_failure_retry` (listed by
-//! `bossctl flags`). Ambiguous failures go to the background coordinator for
-//! judgement whether or not that flag is on.
+//! check and before spawning a CI-fix revision. Ambiguous failures go to the
+//! background coordinator for judgement.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use boss_execution_contracts::ExecutionPublisher;
-use boss_feature_flags::{CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG, CI_INFRA_FAILURE_RETRY_FLAG};
 use boss_protocol::{
     BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
     CiCurrentFailureSummary, CiExhaustedBudgetRequest, CiFairTestJudgementRequest, CiJobHistorySummary,
@@ -21,8 +18,7 @@ use boss_protocol::{
 use crate::RequiredCheckFailure;
 use crate::ci_log_reader::classifier_window::classifier_log;
 use crate::ci_log_reader::transient::{
-    ClassifyOptions, JobEvidence, LOG_TAIL_LINES, Verdict, classify_job_with_options, clean_buildkite_log,
-    is_ambiguous_for_coordinator,
+    ClassifyOptions, JobEvidence, Verdict, classify_job_with_options, clean_buildkite_log, is_ambiguous_for_coordinator,
 };
 use crate::ci_log_reader::{
     BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
@@ -303,11 +299,9 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         }
     }
     let repair_after_retry = work_db.ci_retry_requires_repair_enabled().unwrap_or(true);
-    let infra_retry_flag = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG);
     if failures.is_empty() {
         return InfraTriageOutcome::fallback_empty();
     }
-    let early_failure_lines = publisher.feature_flag_enabled(CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG);
     let remote_executor_connect_failure =
         publisher.feature_flag_enabled(boss_ci_log_reader::flags::CI_REMOTE_EXECUTOR_CONNECT_FAILURE.name());
 
@@ -335,7 +329,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             && work_db
                 .ci_check_was_retried(&candidate.work_item_id, head_sha, &failure.name)
                 .unwrap_or(false);
-        let infra_retry_enabled = infra_retry_flag && !worker_already_retried;
+        let infra_retry_enabled = !worker_already_retried;
         if failure.provider != CiProvider::Buildkite {
             unclassifiable_or_prior_fallback += 1;
             record_tally(&mut tallies, &failure.name).unclassifiable += 1;
@@ -547,21 +541,13 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     };
                     let source_job_id = job_record.as_ref().and_then(|j| j.retry.source_job_id.clone());
 
-                    // Behind `ci_classifier_early_failure_lines`, classify the
-                    // trailing window plus the Bazel failure blocks printed
-                    // before it, so per-target `(Exit 34)` lines far above the
-                    // build summary still count.
-                    let cleaned_log = if early_failure_lines {
-                        provider_call(sweep_deadline, || reader.read_log_full(&job_id))
-                            .await
-                            .and_then(|r| r.ok())
-                            .map(|raw| classifier_log(&clean_buildkite_log(&raw)))
-                    } else {
-                        provider_call(sweep_deadline, || reader.read_log_tail(&job_id, LOG_TAIL_LINES))
-                            .await
-                            .and_then(|r| r.ok())
-                            .map(|raw| clean_buildkite_log(&raw))
-                    };
+                    // Classify the trailing window plus the Bazel failure
+                    // blocks printed before it, so per-target `(Exit 34)` lines
+                    // far above the build summary still count.
+                    let cleaned_log = provider_call(sweep_deadline, || reader.read_log_full(&job_id))
+                        .await
+                        .and_then(|r| r.ok())
+                        .map(|raw| classifier_log(&clean_buildkite_log(&raw)));
 
                     let evidence = JobEvidence {
                         state: job_record
@@ -578,20 +564,16 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                             ci_env_remote_executor_connect_failure: remote_executor_connect_failure,
                         },
                     );
-                    let verdict = if publisher.feature_flag_enabled(boss_feature_flags::CI_FLAKY_TEST_HISTORY_FLAG) {
-                        provider_call(sweep_deadline, || {
-                            boss_ci_log_reader::flaky::refine_test_failure(
-                                verdict.clone(),
-                                reader.as_ref(),
-                                &job_id,
-                                cleaned_log.as_deref().unwrap_or_default(),
-                            )
-                        })
-                        .await
-                        .unwrap_or(verdict)
-                    } else {
-                        verdict
-                    };
+                    let verdict = provider_call(sweep_deadline, || {
+                        boss_ci_log_reader::flaky::refine_test_failure(
+                            verdict.clone(),
+                            reader.as_ref(),
+                            &job_id,
+                            cleaned_log.as_deref().unwrap_or_default(),
+                        )
+                    })
+                    .await
+                    .unwrap_or(verdict);
                     let log_excerpt = build_log_excerpt(&verdict, cleaned_log.as_deref());
 
                     let prior_retry = match work_db.find_prior_infra_retry(

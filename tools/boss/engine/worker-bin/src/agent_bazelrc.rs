@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 pub const AGENT_BAZELRC_NAME: &str = ".boss-agent.bazelrc";
 
 const AGENT_BAZELRC_CONTENTS: &str = "# Written by the Boss engine when it spawns a worker; do not edit or commit.\n\
-     # Remove the `agent_bazel_config` feature flag override or turn the flag off to stop writing it.\n\
      common --config=agent\n";
 
 /// True when the workspace's root `.bazelrc` imports [`AGENT_BAZELRC_NAME`].
@@ -50,12 +49,12 @@ pub enum AgentBazelrcOutcome {
     Absent,
 }
 
-/// Write the agent rc file when `enabled` and the workspace opted in; otherwise
+/// Write the agent rc file when the workspace opted in; otherwise
 /// remove a stale one. A failure to remove or write is returned so the caller
 /// can log it; it must never block a spawn.
-pub fn sync_agent_bazelrc(workspace: &Path, enabled: bool) -> io::Result<AgentBazelrcOutcome> {
+pub fn sync_agent_bazelrc(workspace: &Path) -> io::Result<AgentBazelrcOutcome> {
     let path = workspace.join(AGENT_BAZELRC_NAME);
-    if enabled && workspace_imports_agent_bazelrc(workspace) {
+    if workspace_imports_agent_bazelrc(workspace) {
         if std::fs::read_to_string(&path).ok().as_deref() != Some(AGENT_BAZELRC_CONTENTS) {
             std::fs::write(&path, AGENT_BAZELRC_CONTENTS)?;
         }
@@ -87,9 +86,9 @@ mod tests {
     }
 
     #[test]
-    fn enabled_flag_writes_the_agent_config_for_an_opted_in_workspace() {
+    fn writes_the_agent_config_for_an_opted_in_workspace() {
         let dir = workspace(Some(OPTED_IN_RC));
-        let outcome = sync_agent_bazelrc(dir.path(), true).unwrap();
+        let outcome = sync_agent_bazelrc(dir.path()).unwrap();
         assert_eq!(outcome, AgentBazelrcOutcome::Written(agent_rc(&dir)));
         let written = std::fs::read_to_string(agent_rc(&dir)).unwrap();
         assert!(written.lines().any(|line| line == "common --config=agent"), "{written}");
@@ -98,29 +97,10 @@ mod tests {
     #[test]
     fn writing_twice_is_idempotent() {
         let dir = workspace(Some(OPTED_IN_RC));
-        sync_agent_bazelrc(dir.path(), true).unwrap();
+        sync_agent_bazelrc(dir.path()).unwrap();
         let first = std::fs::read_to_string(agent_rc(&dir)).unwrap();
-        sync_agent_bazelrc(dir.path(), true).unwrap();
+        sync_agent_bazelrc(dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(agent_rc(&dir)).unwrap(), first);
-    }
-
-    #[test]
-    fn disabled_flag_removes_a_stale_file() {
-        let dir = workspace(Some(OPTED_IN_RC));
-        sync_agent_bazelrc(dir.path(), true).unwrap();
-        let outcome = sync_agent_bazelrc(dir.path(), false).unwrap();
-        assert_eq!(outcome, AgentBazelrcOutcome::Removed(agent_rc(&dir)));
-        assert!(!agent_rc(&dir).exists());
-    }
-
-    #[test]
-    fn disabled_flag_with_no_file_is_a_no_op() {
-        let dir = workspace(Some(OPTED_IN_RC));
-        assert_eq!(
-            sync_agent_bazelrc(dir.path(), false).unwrap(),
-            AgentBazelrcOutcome::Absent
-        );
-        assert!(!agent_rc(&dir).exists());
     }
 
     #[test]
@@ -131,10 +111,7 @@ mod tests {
             Some("# try-import %workspace%/.boss-agent.bazelrc\n"),
         ] {
             let dir = workspace(rc);
-            assert_eq!(
-                sync_agent_bazelrc(dir.path(), true).unwrap(),
-                AgentBazelrcOutcome::Absent
-            );
+            assert_eq!(sync_agent_bazelrc(dir.path()).unwrap(), AgentBazelrcOutcome::Absent);
             assert!(!agent_rc(&dir).exists(), "rc: {rc:?}");
         }
     }
@@ -143,7 +120,7 @@ mod tests {
     fn workspace_that_dropped_the_import_loses_a_stale_file() {
         let dir = workspace(Some("build --jobs=4\n"));
         std::fs::write(agent_rc(&dir), "common --config=agent\n").unwrap();
-        let outcome = sync_agent_bazelrc(dir.path(), true).unwrap();
+        let outcome = sync_agent_bazelrc(dir.path()).unwrap();
         assert_eq!(outcome, AgentBazelrcOutcome::Removed(agent_rc(&dir)));
     }
 }

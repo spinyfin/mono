@@ -501,7 +501,7 @@ diagnostic both read that in-flight tool as healthy, so nothing else raised a
 signal either. The hung diagnostic now bounds this; see
 [Open tool calls](#open-tool-calls).
 
-With `run_done_stuck_run_backstop` (default on), once the driver has sent no
+Once the driver has sent no
 hook for 45 minutes (`STUCK_RUN_HORIZON_SECS`, the build-wait and
 background-child bound), or for 20 minutes with the last tool completed, an unobserved boundary or in-flight tool no longer
 holds the question. Tool completions, polls, model progress and subagent hooks
@@ -509,7 +509,7 @@ all reset that clock. The engine queues `boss propose done` as a
 non-interrupting probe that the pane posture guard writes into a parked
 prompt or a buffering composer. Drivers that reject mid-turn input keep it
 queued for their next boundary. The ask is a normal strike on the declaration
-fingerprint only when queued; transient queue refusals are retried without a strike. The 20-minute idle-tool bound leaves time to ask and park before the stale sweep can reap at 30 minutes. With the switch on, the stale sweep skips executions stamped `run_undeclared_at`, preserving the parked pane and lease until the park is lifted. Confirmed declaration asks can yield their reply slot to later questions without a Stop.
+fingerprint only when queued; transient queue refusals are retried without a strike. The 20-minute idle-tool bound leaves time to ask and park before the stale sweep can reap at 30 minutes. The stale sweep skips executions stamped `run_undeclared_at`, preserving the parked pane and lease until the park is lifted. Confirmed declaration asks can yield their reply slot to later questions without a Stop.
 If the driver sends nothing back within `NUDGE_DELIVERY_DEADLINE` (5 minutes),
 the question could not be queued or confirmed within that bound, or the breaker trips, the run parks in
 `waiting_human` with `run_undeclared_at` and a "Worker went silent without
@@ -525,8 +525,8 @@ The engine publishes a separate `hung_since` diagnostic and a “Worker hung”
 attention. The diagnostic itself does not change the hook-derived activity or
 execution status, though `hung_wait_probe` retries failed wait-probe deliveries
 with backoff and escalates a still-hung worker through shared recovery after
-repeated delivery failures (gated by `hung_wait_probe_retry_escalate`, default
-on). No wait probe is sent to a run that is waiting on a provider rate limit; see
+repeated delivery failures. No wait probe is sent to a run that is waiting on a
+provider rate limit; see
 [Moving a run stuck on a provider rate limit](driver-traffic-and-api-key-settings.md#moving-a-run-stuck-on-a-provider-rate-limit). The app shows “Hung” on the Doing card and worker pane, so an operator can
 inspect, interrupt, or restart the session without treating silence as a
 confirmed failure. The ten-second activity sweep reconciles the warning; resumed
@@ -565,8 +565,7 @@ uses the same reducer's `Working` turn state and defers while it is mid-turn.
 Neither sweep consumes the app's retained `hung_since` field, so a stale warning
 alone cannot reap or idle-park a worker. A silent, tool-idle Rich worker reaches
 the token-verified auto-reap deadline once past `DEFAULT_AUTO_REAP_THRESHOLD_SECS`
-(matching `DEFAULT_STALE_THRESHOLD_SECS`, or the legacy two-hour
-`LEGACY_AUTO_REAP_THRESHOLD_SECS` when `hung_wait_probe_retry_escalate` is off).
+(matching `DEFAULT_STALE_THRESHOLD_SECS`).
 
 Only a Rich driver with a confirmed open turn and an idle or yielded tool state is
 eligible. Unknown state, ended turns and permission waits are exempt, and so are

@@ -897,7 +897,7 @@ pub(crate) fn available_drivers<'a>(
     if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
         project_openrouter_model_holds_driver_wide(&mut entries, now);
     }
-    let credentials = crate::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::load(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
@@ -1029,7 +1029,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     if !crate::driver_allocation::openrouter_model_scoped_holds_enabled(conn)? {
         project_openrouter_model_holds_driver_wide(&mut entries, now);
     }
-    let credentials = crate::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::load(conn)?;
     let bedrock_budget_wait = drivers
         .contains(&boss_protocol::DRIVER_SLUG_BEDROCK)
         .then(|| crate::bedrock_budget::active_wait(conn, now, None, probe))
@@ -1457,7 +1457,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             format!("{driver} excluded: quota exhausted until {until}")
         });
     }
-    let credentials = crate::driver_credentials::active(conn)?;
+    let credentials = crate::driver_credentials::load(conn)?;
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         let Some(failure) = credentials.get(crate::driver_credentials::credential_owner(driver)) else {
             continue;
