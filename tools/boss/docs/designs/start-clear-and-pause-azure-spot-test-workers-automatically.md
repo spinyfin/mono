@@ -148,11 +148,15 @@ With `horza` alone ($13 fixed), $75 buys 365 VM-hours. **Recommendation: $75**, 
 
 ## Support for `balveda`
 
-PR 3 waits until `horza` has run real tests and passed runbook L10. `hub.json5` already lists `balveda` in `spot_hosts: ["horza", "balveda"]`. PR 3 adds `balveda` to `release/hosts.json`'s `ephemeral_hosts` (and updates the existing fleet tests, mirroring `mono#5554`), adds `balveda` to `spot/config.json` with `enabled: false` until the owner creates the VM and finishes manual qualification, and adds one small rule in `tick.py`:
+PR 3 waits until `horza` has run real tests and passed runbook L10. `hub.json5` already lists `balveda` in `spot_hosts: ["horza", "balveda"]`. PR 3 adds `balveda` to `release/hosts.json`'s `ephemeral_hosts` (and updates the existing fleet tests, mirroring `mono#5554`), adds `balveda` to `spot/config.json` with `enabled: false` until the owner creates the VM and finishes manual qualification, and adds one small rule in `tick.py`.
+
+Both second-VM thresholds are computed from each worker's `slots` value in `ephemeral_hosts` in [`release/hosts.json`](../../../remote-execution/nativelink/release/hosts.json), the only home for the slot count: neither `spot/config.json` nor `tick.py` keeps a copy. These rules replace the earlier fixed thresholds of 14 busy slots (start) and 12 combined running actions (pause), which assumed 16 slots per VM.
 
 - **Start order:** configured order (`horza`, then `balveda`), skipping any VM that is disabled, not found in Azure, in `retry_after`, or holding a `failed_reason`.
 - **When the second starts:** the first has been released for at least 20 minutes (so two cold caches do not burst at once), has had at least `ceil(0.875 * first_slots)` busy slots (7 of 8 with 8-slot VMs) for 5 minutes, and the queue condition still holds.
-- **Pausing:** when both are running and combined `running_actions <= floor(0.375 * combined_slots)` (at most 6 of 16 combined slots with 8-slot VMs) for 30 minutes, pause the second VM first; the lone remaining VM pauses under the normal 30-minute quiet rule.
+- **Pausing:** when both are running and combined `running_actions <= floor(0.75 * remaining_slots)` for 30 minutes, pause the second VM first. `remaining_slots` is the slot count of the one VM that would remain (the first), so the threshold is at most 6 running actions when that VM has 8 slots. The lone remaining VM pauses under the normal 30-minute quiet rule.
+
+The controller tests check both sides of each threshold at 8 slots and at one other slot count. At 8 slots, 7 busy slots meet the start threshold and 6 do not; 6 combined running actions meet the pause threshold and 7 do not.
 
 Note on home upload capacity: the 2026-12-23 hub-site measurement recorded 260 Mbps on 1 connection, ~520 Mbps on 4 connections, and ~340 Mbps on 8 connections (3 of 45 timed out) at ~49 ms RTT to Ashburn, against the simulation's 20-minute 50% offload burst of 155.19 Mbps cold / 88.55 Mbps warm for two workers (~222 Mbps raw needed for cold under a 70% budget). Actual Tailscale path capacity is checked per VM by runbook E9 before admission, and the 20-minute warm-up spacing prevents simultaneous cold bursts.
 
@@ -277,7 +281,7 @@ Dependencies: Move Spot helper scripts into the repo and add spotctl commands
 
 ### Add balveda configuration and second-VM start and pause rule
 
-Extends the controller to both VMs ('Bring the Azure Spot NativeLink test workers online') only after horza has proved useful on real tests and passed runbook L10. Register balveda in release/hosts.json ephemeral_hosts (hub.json5 already lists it in spot_hosts) and update the existing fleet tests, mirroring mono#5554. Add balveda (initially enabled: false until the owner creates the VM and completes its manual qualification; while disabled, tick.py never starts, re-clears or quiet-pauses it and only tracks hours and enforces the cap) to spot/config.json, and add the small second-VM rule in tick.py: start in configured order (skipping absent, disabled, failed or retrying VMs); start the second VM only when the first has been released for at least 20 minutes (so two cold caches never burst together), has at least `ceil(0.875 * first_slots)` busy slots (7 of 8 with 8-slot VMs) for 5 minutes, and the queue condition still holds; pause the second VM first when combined running actions are at most `floor(0.375 * combined_slots)` (6 of 16 combined slots with 8-slot VMs) for 30 minutes (or use the normal 30-minute quiet rule when only one VM runs); and charge the second VM's fixed disk/IP cost in the ledger once Azure reports it exists.
+Extends the controller to both VMs ('Bring the Azure Spot NativeLink test workers online') only after horza has proved useful on real tests and passed runbook L10. Register balveda in release/hosts.json ephemeral_hosts (hub.json5 already lists it in spot_hosts) and update the existing fleet tests, mirroring mono#5554. Add balveda (initially enabled: false until the owner creates the VM and completes its manual qualification; while disabled, tick.py never starts, re-clears or quiet-pauses it and only tracks hours and enforces the cap) to spot/config.json, and add the small second-VM rule in tick.py: start in configured order (skipping absent, disabled, failed or retrying VMs); start the second VM only when the first has been released for at least 20 minutes (so two cold caches never burst together), has at least `ceil(0.875 * first_slots)` busy slots (7 of 8 with 8-slot VMs) for 5 minutes, and the queue condition still holds; pause the second VM first when combined running actions are at most `floor(0.75 * remaining_slots)`, where `remaining_slots` belongs to the first VM, which would remain (6 with an 8-slot VM), for 30 minutes (or use the normal 30-minute quiet rule when only one VM runs); read slot counts only from `ephemeral_hosts` in `release/hosts.json`; and charge the second VM's fixed disk/IP cost in the ledger once Azure reports it exists.
 
 Task kind: project_task
 
@@ -285,7 +289,7 @@ Major deliverables:
 
 1. balveda added to release/hosts.json ephemeral_hosts and existing fleet/runbook tests updated, matching mono#5554
 2. balveda entry in spot/config.json (enabled: false until created) and sequential second-VM start/pause rule in tick.py with two-disk cap accounting once present in Azure
-3. tick_test.py cases covering warm-up spacing, busy-slot gate, stand-in when the first VM is absent or retrying, pause-second-first and two-disk ledger accounting
+3. tick_test.py cases covering warm-up spacing, busy-slot gate, stand-in when the first VM is absent or retrying, pause-second-first and two-disk ledger accounting, plus both sides of the start and pause thresholds at 8 slots and at one other slot count
 
 Likely changed files:
 
