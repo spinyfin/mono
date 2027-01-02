@@ -18,7 +18,7 @@ use boss_protocol::{
     UsageDimension, UsageFilter, UsageNote,
 };
 
-use crate::classify::{DimensionSource, NONE_VALUE, dimension_value_of, spend_class};
+use crate::classify::{DimensionSource, NONE_VALUE, dimension_value_of, harness_for_driver, spend_class};
 use crate::dimensions::{experiment_value, pipeline_stage};
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
 use crate::record::{
@@ -33,7 +33,7 @@ pub mod note {
     /// Non-null `agent_active_ms` without per-run turn-completeness evidence is
     /// classified as partial (lower bound) rather than complete-active.
     pub const ACTIVE_COMPLETENESS_UNPROVEN: &str = "active_completeness_unproven";
-    /// Driver filter excluded executions whose driver came only from current-routing inference.
+    /// Driver or harness filter excluded executions known only through current-routing inference.
     pub const DRIVER_FILTER_EXCLUDED_INFERRED: &str = "driver_filter_excluded_inferred";
     /// One or more executions had measured turns confirmed to overlap host sleep.
     pub const ACTIVE_SLEEP_OVERLAP: &str = "active_sleep_overlap";
@@ -47,7 +47,7 @@ pub mod note {
 /// launch tuple. Orthogonal to eligibility counts.
 pub const CAVEAT_DRIVER_INFERRED: &str = "driver_inferred";
 
-/// Executions excluded by a `driver` filter because their slug came only from
+/// Executions excluded by a `driver` or `harness` filter because their slug came only from
 /// current-routing inference rather than a recorded launch tuple.
 pub const CAVEAT_DRIVER_INFERRED_EXCLUDED: &str = "driver_inferred_excluded";
 
@@ -60,7 +60,7 @@ pub const CAVEAT_ACTIVE_SLEEP_UNKNOWN: &str = "active_sleep_unknown";
 /// Executions with open/untimed turns or unreadable subagent transcripts.
 pub const CAVEAT_ACTIVE_TURNS_INCOMPLETE: &str = "active_turns_incomplete";
 
-/// Why a model or coverage filter cannot select an execution cohort.
+/// Why a model, model-vendor, or coverage filter cannot select an execution cohort.
 pub fn duration_unavailable_reason(filters: &[UsageFilter]) -> Option<&'static str> {
     for filter in filters {
         if filter.values.is_empty() {
@@ -70,6 +70,11 @@ pub fn duration_unavailable_reason(filters: &[UsageFilter]) -> Option<&'static s
             UsageDimension::Model => {
                 return Some(
                     "Duration is not reported for a model filter: one execution can have runs on more than one model, so the filter cannot name an execution cohort.",
+                );
+            }
+            UsageDimension::ModelVendor => {
+                return Some(
+                    "Duration is not reported for a model-vendor filter: one execution can have runs on more than one model vendor, so the filter cannot name an execution cohort.",
                 );
             }
             UsageDimension::Coverage => {
@@ -235,7 +240,7 @@ pub fn build_execution_duration_report_observing(
         notes.push(UsageNote {
             code: note::DRIVER_FILTER_EXCLUDED_INFERRED.to_owned(),
             detail: format!(
-                "{inferred_driver_excluded} execution(s) matched the driver filter only via current-routing inference (not launch tuple) and were excluded from duration statistics."
+                "{inferred_driver_excluded} execution(s) matched the driver or harness filter only via current-routing inference (not launch tuple) and were excluded from duration statistics."
             ),
         });
     }
@@ -485,8 +490,13 @@ impl<'a> Sample<'a> {
         let mut matched_driver_filter = false;
         let src = self.dimension_source();
         for (dimension, values) in filters {
-            if *dimension == UsageDimension::Driver {
-                if !values.contains(resolved_slug) {
+            if matches!(dimension, UsageDimension::Driver | UsageDimension::Harness) {
+                let value = if *dimension == UsageDimension::Harness {
+                    harness_for_driver(resolved_slug)
+                } else {
+                    resolved_slug
+                };
+                if !values.contains(value) {
                     return false;
                 }
                 matched_driver_filter = true;

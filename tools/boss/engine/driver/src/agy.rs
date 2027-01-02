@@ -115,7 +115,7 @@ pub use transcript::BackgroundTaskCorrelation;
 
 static AGY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "agy",
-    harness: crate::HARNESS_AGY,
+    harness: boss_protocol::harness_for_driver("agy"),
     label: "Antigravity",
     binary: "agy",
     // Workspace-local leaf used only as the descriptor's config-dir name.

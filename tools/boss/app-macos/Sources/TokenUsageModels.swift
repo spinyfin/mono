@@ -18,7 +18,9 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
     case executionKind = "execution_kind"
     case spendClass = "spend_class"
     case driver
+    case harness
     case model
+    case modelVendor = "model_vendor"
     case effort
     case reasoning
     case taskStatus = "task_status"
@@ -40,7 +42,9 @@ enum UsageDimension: String, Codable, CaseIterable, Identifiable, Hashable, Send
         case .executionKind: return "Execution kind"
         case .spendClass: return "Spend class"
         case .driver: return "Driver"
+        case .harness: return "Harness"
         case .model: return "Model"
+        case .modelVendor: return "Model vendor"
         case .effort: return "Effort"
         case .reasoning: return "Reasoning (current)"
         case .taskStatus: return "Task status"

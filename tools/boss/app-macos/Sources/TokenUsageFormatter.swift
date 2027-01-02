@@ -736,6 +736,65 @@ enum TokenUsageFormatter {
         return driverLabel(value)
     }
 
+    static func harnessLabel(_ harness: String?) -> String {
+        switch harness {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "grok": return "Grok"
+        case "agy": return "Antigravity"
+        case "kiro": return "Kiro"
+        case "opencode": return "OpenCode"
+        case "(none)": return "not recorded"
+        case let value?: return value.isEmpty ? "not recorded" : value
+        case nil: return "not recorded"
+        }
+    }
+
+    static func modelVendorLabel(_ vendor: String?) -> String {
+        switch vendor {
+        case "anthropic": return "Anthropic"
+        case "openai": return "OpenAI"
+        case "google": return "Google"
+        case "xai": return "xAI"
+        case "deepseek": return "DeepSeek"
+        case "amazon": return "Amazon"
+        case "moonshot": return "Moonshot AI"
+        case "zhipu": return "Zhipu AI"
+        case "alibaba": return "Alibaba"
+        case "meta": return "Meta"
+        case "mistral": return "Mistral AI"
+        case "mixed": return "Mixed models"
+        case "other": return "Other"
+        case "(none)": return "no model recorded"
+        case let value?: return value.isEmpty ? "not recorded" : value
+        case nil: return "not recorded"
+        }
+    }
+
+    /// Harness-group heading. A distinct engine label wins so a future
+    /// rename on the wire still shows through.
+    static func harnessGroupLabel(value: String, engineLabel: String?) -> String {
+        if let engineLabel, !engineLabel.isEmpty, engineLabel != value {
+            return engineLabel
+        }
+        if value == "(none)" {
+            return "not recorded"
+        }
+        return harnessLabel(value)
+    }
+
+    /// Model-vendor-group heading. A distinct engine label wins so a future
+    /// rename on the wire still shows through.
+    static func modelVendorGroupLabel(value: String, engineLabel: String?) -> String {
+        if let engineLabel, !engineLabel.isEmpty, engineLabel != value {
+            return engineLabel
+        }
+        if value == "(none)" {
+            return "no model recorded"
+        }
+        return modelVendorLabel(value)
+    }
+
     static func duration(ms: Int64?) -> String {
         guard let ms else { return "—" }
         return unsignedDurationSeconds(UInt64(max(0, ms / 1000)), includeDays: false)

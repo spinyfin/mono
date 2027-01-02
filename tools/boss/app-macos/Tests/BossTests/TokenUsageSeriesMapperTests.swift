@@ -142,6 +142,15 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         )
     }
 
+    func testHarnessAndVendorSeriesUseDisplayLabels() {
+        let harness = UsageSeriesMapper(report: report(buckets: [(day0, [cell("agy")])], groups: ["agy"], groupBy: .harness))
+        XCTAssertEqual(harness.tokenBarsByGroup().first?.series, "Antigravity")
+        let vendor = UsageSeriesMapper(report: report(buckets: [(day0, [cell("anthropic")])], groups: ["anthropic"], groupBy: .modelVendor))
+        XCTAssertEqual(vendor.tokenBarsByGroup().first?.series, "Anthropic")
+        let amazon = UsageSeriesMapper(report: report(buckets: [(day0, [cell("amazon")])], groups: ["amazon"], groupBy: .modelVendor))
+        XCTAssertFalse(amazon.usdCaption(.total).contains("Bedrock"))
+    }
+
     private func report(
         buckets: [(Int64, [UsageCell])],
         groups: [String] = ["(all)"],

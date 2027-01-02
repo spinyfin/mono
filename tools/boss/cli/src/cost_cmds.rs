@@ -241,12 +241,12 @@ pub(crate) struct CostRowsArgs {
 
     /// Group runs by up to two dimensions, outermost first (e.g.
     /// `driver,model`). Dimensions: product, project, task_kind,
-    /// execution_kind, spend_class, driver, model, effort, reasoning,
-    /// task_status, execution_status, end_reason, coverage, host,
-    /// experiment_arm, pipeline_stage, pr_outcome, review_round, review_batch_outcome,
-    /// deleted, created_via. Reasoning is the task's current setting; the launch
-    /// tuple does not record it. Group figures and totals always cover every
-    /// matching run.
+    /// execution_kind, spend_class, driver, harness, model, model_vendor,
+    /// effort, reasoning, task_status, execution_status, end_reason, coverage,
+    /// host, experiment_arm, pipeline_stage, pr_outcome, review_round,
+    /// review_batch_outcome, deleted, created_via. Reasoning is the task's
+    /// current setting; the launch tuple does not record it. Group figures and
+    /// totals always cover every matching run.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -304,8 +304,8 @@ pub(crate) struct CostSeriesArgs {
     #[arg(long, value_name = "WIDTH")]
     pub(crate) bucket: Option<boss_protocol::UsageBucketWidth>,
 
-    /// Group series cells by one dimension (e.g. `driver`, `model`,
-    /// `end_reason`, `experiment_arm`, `pipeline_stage`).
+    /// Group series cells by one dimension (e.g. `driver`, `harness`, `model`,
+    /// `model_vendor`, `end_reason`, `experiment_arm`, `pipeline_stage`).
     #[arg(long, value_name = "DIMENSION")]
     pub(crate) group_by: Option<boss_protocol::UsageDimension>,
 

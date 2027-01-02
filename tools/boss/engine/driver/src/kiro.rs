@@ -151,7 +151,7 @@ pub const V3_LAUNCH_PROMPT_MARKER: &str = "Kiro CLI 3.0 is here.";
 
 static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "kiro",
-    harness: crate::HARNESS_KIRO,
+    harness: boss_protocol::harness_for_driver("kiro"),
     label: "Kiro",
     binary: "kiro-cli",
     config_dir: ".kiro",

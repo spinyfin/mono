@@ -132,6 +132,79 @@ pub const NONE_VALUE: &str = "(none)";
 
 pub(crate) const SYNTHETIC_MODEL: &str = "<synthetic>";
 
+pub use boss_protocol::harness_for_driver;
+
+/// Model-vendor identifiers for the `model_vendor` usage dimension.
+pub const MODEL_VENDOR_ANTHROPIC: &str = "anthropic";
+pub const MODEL_VENDOR_OPENAI: &str = "openai";
+pub const MODEL_VENDOR_GOOGLE: &str = "google";
+pub const MODEL_VENDOR_XAI: &str = "xai";
+pub const MODEL_VENDOR_DEEPSEEK: &str = "deepseek";
+pub const MODEL_VENDOR_AMAZON: &str = "amazon";
+pub const MODEL_VENDOR_MOONSHOT: &str = "moonshot";
+pub const MODEL_VENDOR_ZHIPU: &str = "zhipu";
+pub const MODEL_VENDOR_ALIBABA: &str = "alibaba";
+pub const MODEL_VENDOR_META: &str = "meta";
+pub const MODEL_VENDOR_MISTRAL: &str = "mistral";
+pub const MODEL_VENDOR_MIXED: &str = "mixed";
+pub const MODEL_VENDOR_OTHER: &str = "other";
+
+fn has_family(lower: &str, family: &str) -> bool {
+    lower == family || lower.strip_prefix(family).is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// The vendor of an observed model id. Family aliases (`opus`, `sonnet`, …)
+/// are classified too, because a launch record can carry the alias instead
+/// of a versioned id. Unknown models are `other`, never guessed.
+pub fn model_vendor(model: &str) -> &'static str {
+    match model {
+        MIXED_MODEL_SENTINEL => return MODEL_VENDOR_MIXED,
+        SYNTHETIC_MODEL => return NONE_VALUE,
+        _ => {}
+    }
+    let lower = model.to_ascii_lowercase();
+    let claude_alias = ["opus", "sonnet", "haiku", "fable"]
+        .into_iter()
+        .any(|family| has_family(&lower, family));
+    if lower.contains("claude") || claude_alias {
+        return MODEL_VENDOR_ANTHROPIC;
+    }
+    let openai_o_series = lower
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    if lower.contains("gpt") || lower.contains("codex") || openai_o_series {
+        return MODEL_VENDOR_OPENAI;
+    }
+    if lower.contains("gemini") {
+        return MODEL_VENDOR_GOOGLE;
+    }
+    if lower.contains("grok") {
+        return MODEL_VENDOR_XAI;
+    }
+    if lower.contains("deepseek") {
+        return MODEL_VENDOR_DEEPSEEK;
+    }
+    if lower.contains("amazon") || lower.contains("ergo") {
+        return MODEL_VENDOR_AMAZON;
+    }
+    if lower.contains("kimi") || lower.contains("moonshot") {
+        return MODEL_VENDOR_MOONSHOT;
+    }
+    if lower.contains("glm") || lower.contains("zhipu") {
+        return MODEL_VENDOR_ZHIPU;
+    }
+    if lower.contains("qwen") {
+        return MODEL_VENDOR_ALIBABA;
+    }
+    if lower.contains("llama") {
+        return MODEL_VENDOR_META;
+    }
+    if lower.contains("mistral") || lower.contains("mixtral") {
+        return MODEL_VENDOR_MISTRAL;
+    }
+    MODEL_VENDOR_OTHER
+}
+
 /// The token classes a USD estimate is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct PricedTokens {
@@ -1007,9 +1080,23 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .spend_class
             .map_or_else(|| none("(none)"), |class| same(class.as_str())),
         UsageDimension::Driver => src.driver.map_or_else(|| none("not recorded"), same),
+        UsageDimension::Harness => src.driver.map_or_else(
+            || none("not recorded"),
+            |driver| {
+                let harness = harness_for_driver(driver);
+                (harness, harness)
+            },
+        ),
         UsageDimension::Model => {
             effective_run_model(src.run_model, src.execution_model).map_or_else(|| none("(no model recorded)"), same)
         }
+        UsageDimension::ModelVendor => match effective_run_model(src.run_model, src.execution_model) {
+            Some(model) => {
+                let vendor = model_vendor(model);
+                (vendor, vendor)
+            }
+            None => none("(no model recorded)"),
+        },
         UsageDimension::Effort => src
             .execution_effort
             .or(src.task.and_then(|task| task.effort_level.as_deref()))
@@ -1078,7 +1165,9 @@ pub(crate) fn has_recorded_dimension(src: &DimensionSource<'_>, dimension: Usage
         UsageDimension::ExperimentArm => src.experiment_arm.is_some_and(|arm| arm != "not_recorded"),
         UsageDimension::PipelineStage => src.pipeline_stage.is_some_and(|stage| stage != "unclassified"),
         UsageDimension::Driver => src.driver_source == DriverSource::LaunchTuple,
+        UsageDimension::Harness => src.driver_source == DriverSource::LaunchTuple,
         UsageDimension::Model => src.run_model.is_some() || src.execution_model.is_some(),
+        UsageDimension::ModelVendor => src.run_model.is_some() || src.execution_model.is_some(),
         UsageDimension::Effort => src.execution_effort.is_some(),
         UsageDimension::EffortValue => {
             src.execution_effort_value.is_some() || src.execution_effort_source == Some(EFFORT_SOURCE_NO_KNOB)

@@ -11,17 +11,31 @@ enum TokenUsageOverTimeComponentScene {
         name: "token-usage-over-time",
         summary: "Token Usage window, Over time tab",
         defaultSize: defaultSize,
-        states: ["populated", "unpriced"],
+        states: ["populated", "unpriced", "harness", "vendor", "amazon"],
         makeView: { context in
             let unpriced = context.state == "unpriced"
-            let report = fixtureReport(unpriced: unpriced)
+            var report = fixtureReport(unpriced: unpriced)
+            if let state = context.state, ["harness", "vendor", "amazon"].contains(state) {
+                let values = state == "harness" ? ["agy", "opencode"] : (state == "amazon" ? ["amazon", "amazon"] : ["anthropic", "mixed"])
+                report.groupBy = state == "harness" ? .harness : .modelVendor
+                report.groups = Array(Set(values)).sorted()
+                report.buckets = report.buckets.map { bucket in
+                    var bucket = bucket
+                    bucket.cells = (state == "amazon" ? Array(bucket.cells.prefix(1)) : bucket.cells).enumerated().map { index, cell in
+                        var cell = cell
+                        cell.group = values[index]
+                        return cell
+                    }
+                    return bucket
+                }
+            }
             return AnyView(
                 TokenUsageOverTimeView(
                     report: report,
                     loading: false,
                     estimateUsd: true,
                     connected: true,
-                    requestedGroupBy: .driver,
+                    requestedGroupBy: report.groupBy,
                     initial: TokenUsageOverTimeInitial(tokensByClass: false)
                 )
                 .frame(width: context.size.width, height: context.size.height)

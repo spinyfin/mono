@@ -546,3 +546,230 @@ fn review_and_pr_dimensions_filter_group_and_serialize_run_provenance() {
         assert!(json.contains("\"review_batch_outcome\":\"findings\""));
     }
 }
+
+#[test]
+fn harness_groups_slugs_that_share_a_cli() {
+    let runs = vec![
+        with_driver(
+            tokens(run("claude", "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+            Some("claude"),
+        ),
+        with_driver(tokens(run("agy", "e2", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("agy")),
+        with_driver(
+            tokens(run("agy3p", "e3", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+            Some("agy-3p"),
+        ),
+        with_driver(
+            tokens(run("bedrock", "e4", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+            Some("bedrock"),
+        ),
+        with_driver(
+            tokens(run("openrouter", "e5", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+            Some("openrouter"),
+        ),
+        with_driver(
+            tokens(run("unknown", "e6", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+            Some("future-driver"),
+        ),
+    ];
+    let mut q = window();
+    q.group_by = vec![UsageDimension::Harness];
+    let report = build_usage_rows_report(&q, &records(runs, vec![task("t1", "t1", 6)]), None);
+    let groups: std::collections::BTreeMap<&str, (&str, u32)> = report
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.key[0].value.as_str(),
+                (group.key[0].label.as_str(), group.measurement.runs_total),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("agy", ("agy", 2)),
+            ("claude", ("claude", 1)),
+            ("future-driver", ("future-driver", 1)),
+            ("opencode", ("opencode", 2)),
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn model_vendor_groups_claude_models_across_every_driver() {
+    let runs = vec![
+        with_model(
+            with_driver(tokens(run("cc", "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("claude")),
+            "claude-opus-5-5",
+        ),
+        with_model(
+            with_driver(
+                tokens(run("agy3p", "e2", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                Some("agy-3p"),
+            ),
+            "claude-sonnet-5-5-high",
+        ),
+        with_model(
+            with_driver(tokens(run("kiro", "e3", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("kiro")),
+            "claude-sonnet-5.5",
+        ),
+        with_model(
+            with_driver(tokens(run("gemini", "e4", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("agy")),
+            "gemini-4-neon-high",
+        ),
+        with_model(
+            with_driver(tokens(run("gpt", "e5", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("codex")),
+            "gpt-6-astra",
+        ),
+        with_model(
+            with_driver(tokens(run("grok", "e6", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("grok")),
+            "grok-4.6",
+        ),
+        with_model(
+            with_driver(
+                tokens(run("deepseek", "e7", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                Some("openrouter"),
+            ),
+            "deepseek/deepseek-v4.1-flash-1214",
+        ),
+        with_model(
+            with_driver(
+                tokens(run("unknown", "e8", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                Some("openrouter"),
+            ),
+            "some-future-model",
+        ),
+    ];
+    let mut q = window();
+    q.group_by = vec![UsageDimension::ModelVendor];
+    let report = build_usage_rows_report(&q, &records(runs.clone(), vec![task("t1", "t1", 8)]), None);
+    let groups: std::collections::BTreeMap<&str, (&str, u32)> = report
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.key[0].value.as_str(),
+                (group.key[0].label.as_str(), group.measurement.runs_total),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("anthropic", ("anthropic", 3)),
+            ("deepseek", ("deepseek", 1)),
+            ("google", ("google", 1)),
+            ("openai", ("openai", 1)),
+            ("other", ("other", 1)),
+            ("xai", ("xai", 1)),
+        ]
+        .into()
+    );
+    assert!(!groups.contains_key("amazon"));
+
+    // The same query as a filter: all Claude models wherever they ran.
+    let mut q = window();
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::ModelVendor,
+        values: vec!["anthropic".into()],
+    }];
+    q.group_by = vec![UsageDimension::Driver];
+    let report = build_usage_rows_report(&q, &records(runs, vec![task("t1", "t1", 8)]), None);
+    let drivers: std::collections::BTreeSet<&str> =
+        report.groups.iter().map(|group| group.key[0].value.as_str()).collect();
+    assert_eq!(drivers, ["agy-3p", "claude", "kiro"].into());
+    assert_eq!(report.overall.runs_total, 3);
+}
+
+#[test]
+fn model_vendor_recognises_family_aliases_and_o_series_models() {
+    assert_eq!(crate::classify::model_vendor("opus"), "anthropic");
+    assert_eq!(crate::classify::model_vendor("sonnet"), "anthropic");
+    assert_eq!(crate::classify::model_vendor("claude-sonnet-5.5"), "anthropic");
+    assert_eq!(crate::classify::model_vendor("gpt-6.1-sol"), "openai");
+    assert_eq!(crate::classify::model_vendor("o3-mini"), "openai");
+    assert_eq!(crate::classify::model_vendor("gemini-4-neon"), "google");
+    assert_eq!(crate::classify::model_vendor("grok-4.6"), "xai");
+    assert_eq!(crate::classify::model_vendor("amazon-ergo"), "amazon");
+    assert_eq!(crate::classify::model_vendor("global.amazon.ergo-1.0"), "amazon");
+    assert_eq!(crate::classify::model_vendor("something-new"), "other");
+}
+
+#[test]
+fn series_groups_by_harness_and_model_vendor_with_a_recording_boundary() {
+    let runs = vec![
+        with_model(
+            with_driver(
+                tokens(run("agy3p", "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                Some("agy-3p"),
+            ),
+            "claude-sonnet-5-5-high",
+        ),
+        with_model(
+            with_driver(tokens(run("agy", "e2", "t1", BASE_EPOCH_S), 1, 1, 0, 0), Some("agy")),
+            "gemini-4-neon-high",
+        ),
+    ];
+    for (dimension, expected) in [
+        (UsageDimension::Harness, [("agy", 2)].into()),
+        (UsageDimension::ModelVendor, [("anthropic", 1), ("google", 1)].into()),
+    ] {
+        let q = UsageSeriesQuery::builder()
+            .since_epoch_s(BASE_EPOCH_S - 1)
+            .until_epoch_s(BASE_EPOCH_S + 100)
+            .generated_at_epoch_s(BASE_EPOCH_S + 100)
+            .capture_start_epoch_s(0)
+            .completed_at_start_epoch_s(0)
+            .retention_max_age_secs(RETENTION)
+            .group_by(dimension)
+            .build();
+        let report = build_usage_series_report(
+            &q,
+            &UsageSeriesRecords {
+                runs: runs.clone(),
+                tasks: vec![],
+                finished_executions: vec![],
+            },
+            None,
+        );
+        let groups: std::collections::BTreeMap<&str, u32> = report
+            .buckets
+            .iter()
+            .flat_map(|bucket| &bucket.cells)
+            .map(|cell| (cell.group.as_str(), cell.measurement.runs_total))
+            .collect();
+        assert_eq!(groups, expected);
+        if dimension == UsageDimension::Harness {
+            assert_eq!(report.group_labels.get("agy").map(String::as_str), Some("agy"));
+        }
+        assert!(report.coverage.dimension_from_epoch_s.is_some());
+    }
+}
+
+#[test]
+fn model_vendor_distinguishes_mixed_and_synthetic_runs() {
+    let runs = [boss_protocol::MIXED_MODEL_SENTINEL, "<synthetic>"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, model)| {
+            with_model(
+                tokens(run(&format!("r{index}"), "e1", "t1", BASE_EPOCH_S), 1, 1, 0, 0),
+                model,
+            )
+        })
+        .collect();
+    let mut q = window();
+    q.group_by = vec![UsageDimension::ModelVendor];
+    let records = records(runs, vec![task("t1", "t1", 2)]);
+    let report = build_usage_rows_report(&q, &records, None);
+    let groups: std::collections::BTreeSet<&str> =
+        report.groups.iter().map(|group| group.key[0].value.as_str()).collect();
+    assert_eq!(groups, ["mixed", "(none)"].into());
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::ModelVendor,
+        values: vec!["mixed".into()],
+    }];
+    assert_eq!(build_usage_rows_report(&q, &records, None).overall.runs_total, 1);
+}

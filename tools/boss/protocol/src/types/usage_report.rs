@@ -135,8 +135,15 @@ pub enum UsageDimension {
     ExecutionKind,
     SpendClass,
     Driver,
+    /// The CLI harness that ran the execution, derived from the driver slug.
+    /// `agy` and `agy-3p` share the `agy` harness; `bedrock` and `openrouter`
+    /// share `opencode`.
+    Harness,
     /// The run's observed model, falling back to the execution's launched model.
     Model,
+    /// The vendor of the run's observed model, derived from the model id:
+    /// `anthropic`, `openai`, `google`, `xai`, ….
+    ModelVendor,
     /// The execution's launched effort, falling back to the task's current setting.
     Effort,
     /// The execution's resolved driver-level reasoning effort at launch. `none`
@@ -167,14 +174,16 @@ pub enum UsageDimension {
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 23] = [
+    pub const ALL: [UsageDimension; 25] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
         Self::ExecutionKind,
         Self::SpendClass,
         Self::Driver,
+        Self::Harness,
         Self::Model,
+        Self::ModelVendor,
         Self::Effort,
         Self::EffortValue,
         Self::EffortSource,
@@ -201,7 +210,9 @@ impl UsageDimension {
             Self::ExecutionKind => "execution_kind",
             Self::SpendClass => "spend_class",
             Self::Driver => "driver",
+            Self::Harness => "harness",
             Self::Model => "model",
+            Self::ModelVendor => "model_vendor",
             Self::Effort => "effort",
             Self::EffortValue => "effort_value",
             Self::EffortSource => "effort_source",
@@ -2404,6 +2415,33 @@ mod tests {
             assert_eq!(encoded["group_by"], group_by);
             assert_eq!(encoded["filters"], json["filters"]);
         }
+    }
+
+    #[test]
+    fn harness_and_model_vendor_dimensions_round_trip_on_the_wire() {
+        let request = FrontendRequest::GetTokenUsageRows(
+            TokenUsageRowsRequest::builder()
+                .since_epoch_s(1)
+                .until_epoch_s(2)
+                .group_by(vec![UsageDimension::Harness, UsageDimension::ModelVendor])
+                .filters(vec![UsageFilter {
+                    dimension: UsageDimension::ModelVendor,
+                    values: vec!["anthropic".into()],
+                }])
+                .build(),
+        );
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["group_by"], serde_json::json!(["harness", "model_vendor"]));
+        assert_eq!(json["filters"][0]["dimension"], "model_vendor");
+        let decoded: FrontendRequest = serde_json::from_value(json).unwrap();
+        let FrontendRequest::GetTokenUsageRows(decoded) = decoded else {
+            panic!("expected GetTokenUsageRows");
+        };
+        assert_eq!(
+            decoded.group_by,
+            vec![UsageDimension::Harness, UsageDimension::ModelVendor]
+        );
+        assert_eq!(decoded.filters[0].dimension, UsageDimension::ModelVendor);
     }
 
     #[test]

@@ -13,6 +13,7 @@ enum TokenUsageBreakdownComponentScene {
         states: [
             "populated", "several-unpriced", "one-unpriced", "all-unpriced", "all-priced",
             "empty", "older-engine", "error",
+            "harness", "vendor", "vendor-single", "vendor-mixed",
         ],
         makeView: { context in
             let state = context.state ?? "populated"
@@ -26,7 +27,7 @@ enum TokenUsageBreakdownComponentScene {
                 }
             }
             return AnyView(
-                TokenUsageWindow(chatModel: model)
+                TokenUsageWindow(chatModel: model, captureGroupBy: state == "harness" ? .harness : (state.hasPrefix("vendor") ? .modelVendor : nil))
                     .environmentObject(model)
                     .frame(width: context.size.width, height: context.size.height)
                     .background(Color(nsColor: .windowBackgroundColor))
@@ -158,19 +159,29 @@ enum TokenUsageBreakdownComponentScene {
         let empty = state == "empty"
         let now: Int64 = 1_797_033_600
         let drivers = empty ? [] : fixtures(state: state)
-        let overall = empty ? CostMeasurement.empty : measurement(drivers)
+        let dimension: UsageDimension = state == "harness" ? .harness : (state.hasPrefix("vendor") ? .modelVendor : .driver)
+        let values = state == "harness" ? ["agy", "claude", "codex"] : (state == "vendor-mixed" ? ["mixed", "(none)", "other"] : ["google", "anthropic", "openai"])
+        let selectedDrivers = state == "vendor-single" ? Array(drivers.prefix(1)) : (dimension == .driver ? drivers : Array(drivers.prefix(values.count)))
+        let overall = empty ? CostMeasurement.empty : measurement(selectedDrivers)
+        let groups = selectedDrivers.enumerated().map { index, fixture in
+            var result = group(fixture)
+            if dimension != .driver {
+                result.key = [UsageGroupKey(dimension: dimension, value: values[index], label: values[index])]
+            }
+            return result
+        }
         return TokenUsageRowsReport(
             captureStartEpochS: 1_785_144_180,
             coverage: UsageCoverage(
                 runsComplete: empty ? 0 : 900, runsPartial: empty ? 0 : 620, runsTotal: overall.runsTotal,
                 runsUnmeasured: overall.runsUnmeasured, runsZero: 0, byCaveat: [], notes: [],
                 runsPriceable: nil, runsExcludedCreditBilled: overall.runsExcludedCreditBilled,
-                byDriver: state == "older-engine" ? [] : drivers.map(coverage)
+                byDriver: state == "older-engine" ? [] : selectedDrivers.map(coverage)
             ),
             generatedAtEpochS: now,
             overall: overall,
             runCap: 5_000, sinceEpochS: now - 7 * 86_400, spansCaptureBoundary: false, truncated: false,
-            untilEpochS: now, dimensionValues: [], groupBy: [.driver], groups: drivers.map(group),
+            untilEpochS: now, dimensionValues: dimension == .driver ? [] : [UsageDimensionValues(dimension: dimension, values: groups.map { UsageDimensionValue(value: $0.key[0].value, label: $0.key[0].label, runs: $0.measurement.runsTotal) })], groupBy: [dimension], groups: groups,
             pricingGaps: [], taskless: [], tasks: []
         )
     }

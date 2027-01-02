@@ -311,6 +311,7 @@ struct TokenUsageWindow: View {
     init(
         chatModel: ChatViewModel,
         captureScene: TokenUsageCaptureScene? = nil,
+        captureGroupBy: UsageDimension? = nil,
         comparisonMemo: ExperimentComparisonMemo = ExperimentComparisonMemo()
     ) {
         _store = StateObject(wrappedValue: TokenUsageWindowStore(model: chatModel))
@@ -406,6 +407,9 @@ struct TokenUsageWindow: View {
             _groupSecondary = State(initialValue: nil)
             _selectedExperiment = State(initialValue: nil)
             _selectedComparisonTarget = State(initialValue: nil)
+        }
+        if let captureGroupBy {
+            _groupPrimary = State(initialValue: captureGroupBy)
         }
         _rollUpRevisions = State(initialValue: true)
         _captureEstimateUsd = State(initialValue: captureScene == .inspector || captureScene == .overTime || captureScene == .topRuns || captureScene == .creditRow || captureScene?.isByStage == true || captureScene?.isWaste == true)
@@ -1114,6 +1118,12 @@ struct TokenUsageWindow: View {
     private func filterChipLabel(dimension: UsageDimension, value: UsageDimensionValue) -> String {
         if dimension == .driver {
             return TokenUsageFormatter.driverGroupLabel(value: value.value, engineLabel: value.label)
+        }
+        if dimension == .harness {
+            return TokenUsageFormatter.harnessGroupLabel(value: value.value, engineLabel: value.label)
+        }
+        if dimension == .modelVendor {
+            return TokenUsageFormatter.modelVendorGroupLabel(value: value.value, engineLabel: value.label)
         }
         return value.label
     }

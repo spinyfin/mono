@@ -474,6 +474,18 @@ struct UsageSeriesMapper {
                 engineLabel: report.groupLabels[key]
             )
         }
+        if report.groupBy == .harness, key != Self.allGroupKey {
+            return TokenUsageFormatter.harnessGroupLabel(
+                value: key,
+                engineLabel: report.groupLabels[key]
+            )
+        }
+        if report.groupBy == .modelVendor, key != Self.allGroupKey {
+            return TokenUsageFormatter.modelVendorGroupLabel(
+                value: key,
+                engineLabel: report.groupLabels[key]
+            )
+        }
         if let label = report.groupLabels[key], !label.isEmpty { return label }
         return key == Self.allGroupKey ? "All" : key
     }

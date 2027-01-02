@@ -1179,7 +1179,9 @@ fn dimension_has_recording_era(dimension: UsageDimension) -> bool {
     matches!(
         dimension,
         UsageDimension::Driver
+            | UsageDimension::Harness
             | UsageDimension::Model
+            | UsageDimension::ModelVendor
             | UsageDimension::Effort
             | UsageDimension::EffortValue
             | UsageDimension::EffortSource

@@ -102,7 +102,7 @@ use super::{
 
 static GROK_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "grok",
-    harness: crate::HARNESS_GROK,
+    harness: boss_protocol::harness_for_driver("grok"),
     label: "Grok Build",
     binary: "grok",
     config_dir: ".grok",
