@@ -2579,6 +2579,24 @@ fn background_prompt_quotes_interactive_classification_rules() {
 }
 
 #[test]
+fn system_prompt_asks_for_smallest_change_in_briefs() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "ask for the smallest change that solves the problem",
+        "a rough expected size, and what\nto leave out",
+        "One incident justifies\nfixing its cause, not a system for tracking that kind of incident",
+        "This never\nremoves tests, required safety checks, or root-cause work",
+        "Several small items beat one themed item",
+        "Combine only when they share the same cause and one small change fixes them all",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "Missing smallest-change brief guidance: {instruction}"
+        );
+    }
+}
+
+#[test]
 fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
     let prompt = environment::SYSTEM_PROMPT;
     for instruction in [

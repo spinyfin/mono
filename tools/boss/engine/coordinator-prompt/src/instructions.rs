@@ -286,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn smallest_change_brief_rule_is_present_for_all_drivers() {
+        for driver in [InstructionDriver::Claude, InstructionDriver::Codex] {
+            let prompt = render_instructions(driver, false, None);
+            assert!(prompt.contains("**Ask for the smallest change that solves the problem.**"));
+            assert!(prompt.contains("This never removes tests, required safety checks or root-cause work."));
+            assert!(prompt.contains("**Several small items beat one themed item.**"));
+            assert!(
+                prompt.contains("Being on the same screen, in the same file or found at the same time is not enough.")
+            );
+        }
+    }
+
+    #[test]
     fn no_unreplaced_placeholders_remain() {
         let memory = PathBuf::from("/tmp/memory");
         for driver in [InstructionDriver::Claude, InstructionDriver::Codex] {
