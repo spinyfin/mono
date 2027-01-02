@@ -23,15 +23,27 @@ pub struct FinishedIndexWorkCounts {
     pub lookups: usize,
     /// Finished-run index entries probed while binary-searching (`DriverFinishedIndex::prefix_sum`).
     pub entries_examined: usize,
+    /// Finished-run rows passed to [`DriverFinishedIndex::build`].
+    pub rows_indexed: usize,
+}
+
+/// Quota-sample work recorded during a shadow routing call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaSampleWorkCounts {
+    /// Quota samples inspected while finding the latest usable sample per driver.
+    pub visited: usize,
+    /// Quota samples grouped into per-driver history (`clone_samples_by_driver` or
+    /// `group_samples_by_driver`).
+    pub grouped: usize,
 }
 
 /// Work counters recorded during a shadow routing call for verifying that
 /// decision work does not scale with retained history.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DecisionWorkCounts {
-    /// Quota samples inspected while finding the latest usable sample per driver.
-    pub quota_samples_visited: usize,
-    /// Finished-run index lookups and entries examined.
+    /// Quota samples visited and grouped.
+    pub quota_samples: QuotaSampleWorkCounts,
+    /// Finished-run index lookups, entries examined, and rows indexed.
     pub finished_index: FinishedIndexWorkCounts,
     /// Live runs inspected across all drivers.
     pub live_runs_visited: usize,
@@ -55,7 +67,11 @@ fn bump_work_count(update: impl FnOnce(&mut DecisionWorkCounts)) {
 }
 
 pub(crate) fn record_quota_sample_visited() {
-    bump_work_count(|c| c.quota_samples_visited += 1);
+    bump_work_count(|c| c.quota_samples.visited += 1);
+}
+
+pub(crate) fn record_quota_samples_grouped(n: usize) {
+    bump_work_count(|c| c.quota_samples.grouped += n);
 }
 
 pub(crate) fn record_finished_index_lookup() {
@@ -64,6 +80,10 @@ pub(crate) fn record_finished_index_lookup() {
 
 pub(crate) fn record_finished_index_entry_examined() {
     bump_work_count(|c| c.finished_index.entries_examined += 1);
+}
+
+pub(crate) fn record_finished_rows_indexed(n: usize) {
+    bump_work_count(|c| c.finished_index.rows_indexed += n);
 }
 
 pub(crate) fn record_live_run_visited() {
@@ -116,6 +136,7 @@ pub(crate) struct DriverFinishedIndex {
 
 impl DriverFinishedIndex {
     pub(crate) fn build(runs: &[&RouterFleetFinished]) -> Self {
+        record_finished_rows_indexed(runs.len());
         if runs.is_empty() {
             return Self::default();
         }
@@ -169,17 +190,10 @@ impl DriverFinishedIndex {
 
     /// Cumulative worker-seconds on `(-inf, t]`.
     fn prefix_sum(&self, t: i64) -> u128 {
-        let mut lo = 0;
-        let mut hi = self.times.len();
-        while lo < hi {
+        let lo = self.times.partition_point(|&et| {
             record_finished_index_entry_examined();
-            let mid = lo + (hi - lo) / 2;
-            if self.times[mid] <= t {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+            et <= t
+        });
         if lo == 0 {
             return 0;
         }
@@ -209,6 +223,19 @@ pub(crate) fn build_finished_indices(finished: &[RouterFleetFinished]) -> [Drive
         }
     }
     std::array::from_fn(|di| DriverFinishedIndex::build(&grouped[di]))
+}
+
+/// Group quota samples by driver, cloning each entry so prepared decisions
+/// can reuse the grouped history without regrouping.
+fn clone_samples_by_driver(samples: &[DriverQuotaEntry]) -> [Vec<DriverQuotaEntry>; DRIVER_COUNT] {
+    record_quota_samples_grouped(samples.len());
+    let mut samples_by_driver: [Vec<DriverQuotaEntry>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
+    for sample in samples {
+        if let Some(di) = driver_index(sample.driver.as_str()) {
+            samples_by_driver[di].push(sample.clone());
+        }
+    }
+    samples_by_driver
 }
 
 #[derive(Debug)]
@@ -299,12 +326,7 @@ impl PreparedFleetSnapshot {
             }
         }
 
-        let mut samples_by_driver: [Vec<DriverQuotaEntry>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
-        for sample in &inputs.quota_samples {
-            if let Some(di) = driver_index(sample.driver.as_str()) {
-                samples_by_driver[di].push(sample.clone());
-            }
-        }
+        let samples_by_driver = clone_samples_by_driver(&inputs.quota_samples);
 
         let mut base_drivers = BTreeMap::new();
         for slug in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {

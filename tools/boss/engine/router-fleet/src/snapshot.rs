@@ -19,7 +19,7 @@ use boss_work_db::{
 
 use crate::prepared::{
     DRIVER_COUNT, DriverFinishedIndex, build_finished_indices, driver_index, record_burn_interval_built,
-    record_quota_sample_visited,
+    record_quota_sample_visited, record_quota_samples_grouped,
 };
 
 /// Cache TTL and sampler cadence: a completed sample is fresh through this age.
@@ -165,6 +165,7 @@ pub(crate) fn populate_driver_windows<S>(
 pub(crate) fn group_samples_by_driver<'a>(
     samples: &'a [DriverQuotaEntry],
 ) -> [Vec<&'a DriverQuotaEntry>; DRIVER_COUNT] {
+    record_quota_samples_grouped(samples.len());
     let mut by_driver: [Vec<&'a DriverQuotaEntry>; DRIVER_COUNT] = std::array::from_fn(|_| Vec::new());
     for sample in samples {
         if let Some(di) = driver_index(sample.driver.as_str()) {

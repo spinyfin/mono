@@ -2,6 +2,7 @@
 //! `perf_opt_test`.
 
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use boss_protocol::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_KIRO, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit,
@@ -9,9 +10,24 @@ use boss_protocol::{
 };
 use boss_work_db::{RouterFleetFinished, RouterFleetInputs, RouterFleetLive, ShadowRouteRequest, WorkDb};
 
+/// Oldest fixture rows sit this far inside the 30-day retention window so a
+/// later wall-clock load still returns every seeded row.
+const RETENTION_WINDOW_SLACK_SECS: i64 = 3_600;
+
+pub fn current_epoch_secs() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_secs(),
+    )
+    .expect("current epoch seconds fit in i64")
+}
+
 pub fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample_interval_s: i64) -> RouterFleetInputs {
     let span_s = sample_days * 86_400;
-    let start = now - span_s;
+    let start = now.saturating_sub(span_s).saturating_add(RETENTION_WINDOW_SLACK_SECS);
+    let window_s = now.saturating_sub(start).max(1);
     let weekly_period_s = 7 * 86_400_i64;
     let short_period_s = 5 * 3_600_i64;
     let mut quota_samples = Vec::new();
@@ -104,8 +120,8 @@ pub fn realistic_inputs(now: i64, finished_runs: usize, sample_days: i64, sample
     };
     for _ in 0..finished_runs {
         let driver = drivers[(next_u64() as usize) % drivers.len()];
-        let duration = 60 + (next_u64() % 2_400) as i64;
-        let finished_at = start + duration + (next_u64() as i64).rem_euclid(span_s - duration);
+        let duration = (60 + (next_u64() % 2_400) as i64).min(window_s.saturating_sub(1).max(1));
+        let finished_at = start + duration + (next_u64() as i64).rem_euclid((window_s - duration).max(1));
         finished.push(RouterFleetFinished {
             driver: driver.to_owned(),
             started_at_epoch_s: finished_at - duration,

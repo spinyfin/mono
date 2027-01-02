@@ -19,12 +19,12 @@ mod opt_only {
 
     use boss_engine_router_fleet::PolicyShadowRouter;
     use boss_work_db::{DispatchClaimOutcome, ShadowRouter, WorkDb};
-    use perf_fixtures::{populate_db, realistic_inputs, sample_request, seed_claimable_execution};
+    use perf_fixtures::{current_epoch_secs, populate_db, realistic_inputs, sample_request, seed_claimable_execution};
 
     #[test]
     fn realistic_30_day_history_meets_20ms_budgets() {
         let test_start = Instant::now();
-        let now = 1_767_139_200; // 2025-12-31T00:00:00Z
+        let now = current_epoch_secs();
         // 30 days of 15-minute quota samples across all 8 drivers (~23k entries, ~46k windows)
         // and 30,000 finished runs + 16 live runs, with realistic weekly and 5-hour reset cycles.
         let t = Instant::now();
@@ -137,6 +137,19 @@ mod opt_only {
         seed_claimable_execution(&db);
         db.install_shadow_router(Arc::new(PolicyShadowRouter::default()))
             .unwrap();
+
+        let wall_now = current_epoch_secs();
+        let visible = db.load_router_fleet_inputs(wall_now).unwrap();
+        assert_eq!(
+            visible.quota_samples.len(),
+            inputs.quota_samples.len(),
+            "wall-clock load at {wall_now} must return all seeded quota samples so claim/refresh/release retries see the 30-day history"
+        );
+        assert_eq!(
+            visible.finished.len(),
+            inputs.finished.len(),
+            "wall-clock load at {wall_now} must return all seeded finished runs so claim/refresh/release retries see the 30-day history"
+        );
 
         let cycle = || {
             assert_eq!(
