@@ -1574,8 +1574,8 @@ fn materialize_guards_for(
     }
 
     let use_chain = config.feature_flags_path.as_deref().is_none_or(|path| {
-        boss_feature_flags::FeatureFlagsStore::new(path.to_path_buf())
-            .peek_enabled(boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG)
+        crate::flags::store_for_path(path.to_path_buf())
+            .peek_enabled(crate::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name)
     });
 
     if !use_chain {

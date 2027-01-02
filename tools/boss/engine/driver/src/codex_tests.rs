@@ -1127,10 +1127,7 @@ fn every_guard_is_armed_in_the_single_chain_manifest() {
     let flags_path = per_guard_tmp.path().join("feature-flags.toml");
     fs::write(
         &flags_path,
-        format!(
-            "{} = false\n",
-            boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG
-        ),
+        format!("{} = false\n", crate::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name),
     )
     .unwrap();
     config.feature_flags_path = Some(flags_path);
@@ -2678,10 +2675,7 @@ fn disabling_guard_chain_flag_restores_per_guard_wrappers() {
     let flags_path = tmp.path().join("feature-flags.toml");
     fs::write(
         &flags_path,
-        format!(
-            "{} = false\n",
-            boss_feature_flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN_FLAG
-        ),
+        format!("{} = false\n", crate::flags::CODEX_SINGLE_PROCESS_GUARD_CHAIN.name),
     )
     .unwrap();
     config.feature_flags_path = Some(flags_path);

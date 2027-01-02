@@ -649,8 +649,8 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         let single_registration = environment
             .get(boss_engine_driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV)
             .is_none_or(|path| {
-                boss_feature_flags::FeatureFlagsStore::new(PathBuf::from(path))
-                    .peek_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG)
+                boss_engine_driver::flags::store_for_path(PathBuf::from(path))
+                    .peek_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name)
             });
         environment.insert(
             boss_worker_processes::SINGLE_REGISTRATION_ENV.to_owned(),

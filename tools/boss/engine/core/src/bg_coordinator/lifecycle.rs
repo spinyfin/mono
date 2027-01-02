@@ -202,7 +202,7 @@ impl Host {
                 boss_worker_processes::SINGLE_REGISTRATION_ENV.into(),
                 if self
                     .feature_flags
-                    .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG)
+                    .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name)
                 {
                     "1"
                 } else {

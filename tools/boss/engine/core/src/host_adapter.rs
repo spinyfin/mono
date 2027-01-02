@@ -1314,7 +1314,7 @@ impl HostAdapter for SshHostAdapter {
                 .pr_url_output(pr_url_output)
                 .worker_shell_single_registration(
                     self.feature_flags
-                        .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG),
+                        .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
                 )
                 .build();
             let engine_socket = engine_socket.clone();

@@ -536,7 +536,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
                 .worker_shell_single_registration(
                     server_state
                         .feature_flags
-                        .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG),
+                        .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
                 )
                 .build(),
         )
@@ -1574,7 +1574,7 @@ async fn replace_coordinator_through_handoff(
                 .worker_shell_single_registration(
                     server_state
                         .feature_flags
-                        .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG),
+                        .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
                 )
                 .build(),
         )
@@ -1848,7 +1848,7 @@ async fn replace_coordinator_through_handoff(
             .worker_shell_single_registration(
                 server_state
                     .feature_flags
-                    .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG),
+                    .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name),
             )
             .build(),
         expected_spawn_token,

@@ -1655,7 +1655,7 @@ impl PaneSpawnRunner {
         // repobin shim was winning.
         let single_registration = self
             .feature_flags
-            .is_enabled(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG);
+            .is_enabled(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name);
         let worker_bin_dir = ensure_worker_bin_dir_with_options(&settings_dir, workspace_path, single_registration)
             .context("materializing the worker tool environment")?;
         let priority_clause = spawner.throttle_clause(&self.work_db)?;

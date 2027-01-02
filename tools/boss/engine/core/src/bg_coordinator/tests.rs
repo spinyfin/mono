@@ -559,9 +559,7 @@ impl Fixture {
     fn new() -> Self {
         let (dir, db) = crate::test_support::open_db_arc();
         let paths = environment::Paths::under(dir.path());
-        let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
-            dir.path().join("flags.toml"),
-        ));
+        let flags = Arc::new(boss_engine_driver::flags::store_for_path(dir.path().join("flags.toml")));
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         let design_docs = Arc::new(boss_engine_design_docs::DesignDocsService::new(
@@ -2887,7 +2885,7 @@ async fn adoption_after_withdrawn_structured_delta_delivers_removals_once() {
 async fn launch_environment_carries_the_single_registration_kill_switch() {
     let f = Fixture::new();
     f.flags
-        .set(boss_feature_flags::WORKER_SHELL_SINGLE_REGISTRATION_FLAG, false)
+        .set(boss_engine_driver::flags::WORKER_SHELL_SINGLE_REGISTRATION.name, false)
         .unwrap();
     let host = f.host();
     let session = host.launch().await.unwrap();
