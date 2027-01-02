@@ -5,8 +5,8 @@ use boss_protocol::{
     BedrockBudgetState, BedrockConcurrencyLimit, BedrockMonthlyBudgetStatus, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER,
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
     DRIVER_SLUG_KIRO, DRIVER_SLUG_OPENROUTER, DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus,
-    DriverTrafficLevel, DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, FrontendRequest,
-    OpenRouterWeeklyBudgetStatus,
+    DriverTrafficLevel, DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, OpenRouterWeeklyBudgetStatus,
+    rpc,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -125,39 +125,47 @@ pub(crate) struct TrafficSplitView {
 }
 
 async fn read(socket_path: &Option<String>) -> Result<TrafficSplitView> {
-    request(socket_path, FrontendRequest::GetDriverTrafficSplit).await
+    request(socket_path, rpc::GetDriverTrafficSplit).await
 }
 
-fn view_from_event(event: FrontendEvent) -> Result<TrafficSplitView> {
+fn view_from_reply(reply: rpc::replies::DriverTrafficSplitResult) -> Result<TrafficSplitView> {
+    let rpc::replies::DriverTrafficSplitResult { split, routing, levels } = reply;
+    split
+        .validate()
+        .context("engine returned an invalid driver traffic split")?;
+    if let Some(effective) = routing.effective.as_ref() {
+        effective
+            .validate()
+            .context("engine returned an invalid effective driver traffic split")?;
+    }
+    Ok(TrafficSplitView { split, routing, levels })
+}
+
+fn traffic_split_error(event: FrontendEvent) -> anyhow::Error {
     match event {
-        FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => {
-            split
-                .validate()
-                .context("engine returned an invalid driver traffic split")?;
-            if let Some(effective) = routing.effective.as_ref() {
-                effective
-                    .validate()
-                    .context("engine returned an invalid effective driver traffic split")?;
-            }
-            Ok(TrafficSplitView { split, routing, levels })
-        }
         FrontendEvent::WorkerTierDenied { denial } => {
-            bail!("driver traffic split request refused: {}", denial.message)
+            anyhow::anyhow!("driver traffic split request refused: {}", denial.message)
         }
         FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("driver traffic split request failed: {message}")
+            anyhow::anyhow!("driver traffic split request failed: {message}")
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
+        other => anyhow::anyhow!("engine returned unexpected response: {other:?}"),
     }
 }
 
-pub(crate) async fn request(socket_path: &Option<String>, request: FrontendRequest) -> Result<TrafficSplitView> {
+pub(crate) async fn request<R>(socket_path: &Option<String>, request: R) -> Result<TrafficSplitView>
+where
+    R: rpc::RpcRequest<Reply = rpc::replies::DriverTrafficSplitResult>,
+{
     let mut client = super::connect(socket_path).await?;
-    let event = client
-        .send_request(&request)
-        .await
-        .context("sending driver traffic split request")?;
-    view_from_event(event)
+    let reply = match client.call(request).await {
+        Ok(reply) => reply,
+        Err(boss_client::RpcCallError::Transport(error)) => {
+            return Err(error).context("sending driver traffic split request");
+        }
+        Err(boss_client::RpcCallError::Reply(event)) => return Err(traffic_split_error(*event)),
+    };
+    view_from_reply(reply)
 }
 
 fn exclusions(view: &TrafficSplitView) -> Vec<String> {
@@ -237,7 +245,7 @@ fn openrouter_budget_json(budget: &OpenRouterWeeklyBudgetStatus) -> Result<serde
 pub(crate) async fn run_openrouter_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     let (view, audited) = match set {
         Some(limit_usd) => (
-            request(socket_path, FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd }).await?,
+            request(socket_path, rpc::SetOpenRouterWeeklyBudget { limit_usd }).await?,
             true,
         ),
         None => (read(socket_path).await?, false),
@@ -303,7 +311,7 @@ fn bedrock_budget_json(budget: &BedrockMonthlyBudgetStatus) -> Result<serde_json
 pub(crate) async fn run_bedrock_budget(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     let (view, audited) = match set {
         Some(limit_usd) => (
-            request(socket_path, FrontendRequest::SetBedrockMonthlyBudget { limit_usd }).await?,
+            request(socket_path, rpc::SetBedrockMonthlyBudget { limit_usd }).await?,
             true,
         ),
         None => (read(socket_path).await?, false),
@@ -621,7 +629,7 @@ pub(crate) async fn run_pacing(socket_path: &Option<String>, json: bool, args: P
             let driver = driver_filter.clone().expect("validated driver for override");
             request(
                 socket_path,
-                FrontendRequest::SetDriverPacingOverride {
+                rpc::SetDriverPacingOverride {
                     driver,
                     override_mode: mode,
                 },
@@ -655,13 +663,13 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficS
             bail!("--level cannot be combined with exact percentage flags");
         }
         let (driver, level) = parse_level_spec(&spec)?;
-        let view = request(socket_path, FrontendRequest::SetDriverTrafficLevel { driver, level }).await?;
+        let view = request(socket_path, rpc::SetDriverTrafficLevel { driver, level }).await?;
         println!("{}", render_with_audit(&view, json, true)?);
         return Ok(());
     }
     let (view, audited) = match args.into_target_split()? {
         Some(target) => (
-            request(socket_path, FrontendRequest::SetDriverTrafficSplit { split: target }).await?,
+            request(socket_path, rpc::SetDriverTrafficSplit { split: target }).await?,
             true,
         ),
         None => (read(socket_path).await?, false),
@@ -673,6 +681,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_protocol::FrontendRequest;
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -870,7 +879,7 @@ mod tests {
         assert!(read_json.get("audited").is_none());
 
         let denial = boss_protocol::WorkerTierDenial::human_only("SetDriverTrafficSplit");
-        let err = view_from_event(FrontendEvent::WorkerTierDenied { denial }).unwrap_err();
+        let err = traffic_split_error(FrontendEvent::WorkerTierDenied { denial });
         let message = err.to_string();
         assert!(message.contains("refused"), "{message}");
         assert!(!message.contains("unexpected response"), "{message}");

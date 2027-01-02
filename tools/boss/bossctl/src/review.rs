@@ -21,13 +21,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use boss_engine::pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
-use boss_protocol::{
-    FrontendEvent, FrontendRequest, ReviewBatch, ReviewBatchMember, ReviewDrivers, ReviewScopeStatsReport,
-};
+use boss_protocol::{FrontendEvent, ReviewBatch, ReviewBatchMember, ReviewDrivers, ReviewScopeStatsReport, rpc};
 use boss_protocol_client_operator::v1 as proto;
 use clap::Subcommand;
 
-use super::connect;
+use super::{connect, typed_rpc_reply};
 use crate::api_client::{ApiClient, PermissionHint};
 use crate::review_views::{
     self, BatchListing, BatchVerdict, MemberReport, RenderedBatch, RenderedBatchMember, ReviewSummary,
@@ -936,64 +934,58 @@ pub(crate) async fn review_start(
     repo: Option<String>,
 ) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::TriggerPrReview { pr_number, repo })
-        .await
-        .context("sending TriggerPrReview")?;
-    match response {
-        FrontendEvent::PrReviewTriggered {
-            execution,
-            work_item_id,
-            pr_url,
-            batch_id,
-            batch_generation,
-            batch_execution_ids,
-            already_active,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "execution": &execution,
-                        "work_item_id": &work_item_id,
-                        "pr_url": &pr_url,
-                        "batch_id": &batch_id,
-                        "batch_generation": &batch_generation,
-                        "batch_execution_ids": &batch_execution_ids,
-                        "already_active": already_active,
-                    }))
-                    .expect("response serializes")
-                );
-            } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
-                if already_active {
-                    println!(
-                        "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
-                         eligible pending members queued for dispatch"
-                    );
-                } else {
-                    println!(
-                        "admitted review batch {batch_id} (generation {batch_generation}) - {} reviewers",
-                        batch_execution_ids.len()
-                    );
-                }
-                println!("  work item: {work_item_id}");
-                println!("  pr url:    {pr_url}");
-                for execution_id in &batch_execution_ids {
-                    println!("  execution: {execution_id}");
-                }
-            } else {
-                println!("re-enqueued review for PR #{pr_number}");
-                println!("  work item: {work_item_id}");
-                println!("  pr url:    {pr_url}");
-                println!("  execution: {}  [{}]", execution.id, execution.status);
-            }
-            Ok(())
+    let reply = typed_rpc_reply(
+        client.call(rpc::TriggerPrReview { pr_number, repo }).await,
+        "sending TriggerPrReview",
+        "review start",
+    )?;
+    let rpc::replies::PrReviewTriggered {
+        execution,
+        work_item_id,
+        pr_url,
+        batch_id,
+        batch_generation,
+        batch_execution_ids,
+        already_active,
+    } = reply;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "execution": &execution,
+                "work_item_id": &work_item_id,
+                "pr_url": &pr_url,
+                "batch_id": &batch_id,
+                "batch_generation": &batch_generation,
+                "batch_execution_ids": &batch_execution_ids,
+                "already_active": already_active,
+            }))
+            .expect("response serializes")
+        );
+    } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
+        if already_active {
+            println!(
+                "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
+                 eligible pending members queued for dispatch"
+            );
+        } else {
+            println!(
+                "admitted review batch {batch_id} (generation {batch_generation}) - {} reviewers",
+                batch_execution_ids.len()
+            );
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected review start: {message}")
+        println!("  work item: {work_item_id}");
+        println!("  pr url:    {pr_url}");
+        for execution_id in &batch_execution_ids {
+            println!("  execution: {execution_id}");
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    } else {
+        println!("re-enqueued review for PR #{pr_number}");
+        println!("  work item: {work_item_id}");
+        println!("  pr url:    {pr_url}");
+        println!("  execution: {}  [{}]", execution.id, execution.status);
     }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1014,19 +1006,27 @@ fn validate_review_drivers_pair(first: &str, second: &str) -> Result<ReviewDrive
     Ok(ReviewDrivers::new(first, second))
 }
 
-async fn request_review_drivers(socket_path: &Option<String>, request: FrontendRequest) -> Result<ReviewDriversView> {
+async fn request_review_drivers<R>(socket_path: &Option<String>, request: R) -> Result<ReviewDriversView>
+where
+    R: rpc::RpcRequest<Reply = rpc::replies::ReviewDriversResult>,
+{
     let mut client = connect(socket_path).await?;
-    match client
-        .send_request(&request)
-        .await
-        .context("sending review drivers request")?
-    {
-        FrontendEvent::ReviewDriversResult { current, eligible } => Ok(ReviewDriversView { current, eligible }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("review drivers request failed: {message}")
+    let reply = match client.call(request).await {
+        Ok(reply) => reply,
+        Err(boss_client::RpcCallError::Transport(error)) => {
+            return Err(error).context("sending review drivers request");
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+        Err(boss_client::RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("review drivers request failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    Ok(ReviewDriversView {
+        current: reply.current,
+        eligible: reply.eligible,
+    })
 }
 
 fn render_review_drivers(view: &ReviewDriversView, json: bool) -> Result<String> {
@@ -1049,13 +1049,18 @@ pub(crate) async fn review_drivers(
     json: bool,
     action: Option<ReviewDriversAction>,
 ) -> Result<()> {
-    let request = match action.unwrap_or(ReviewDriversAction::Get) {
-        ReviewDriversAction::Get => FrontendRequest::GetReviewDrivers,
-        ReviewDriversAction::Set { first, second } => FrontendRequest::SetReviewDrivers {
-            drivers: validate_review_drivers_pair(&first, &second)?,
-        },
+    let view = match action.unwrap_or(ReviewDriversAction::Get) {
+        ReviewDriversAction::Get => request_review_drivers(socket_path, rpc::GetReviewDrivers).await?,
+        ReviewDriversAction::Set { first, second } => {
+            request_review_drivers(
+                socket_path,
+                rpc::SetReviewDrivers {
+                    drivers: validate_review_drivers_pair(&first, &second)?,
+                },
+            )
+            .await?
+        }
     };
-    let view = request_review_drivers(socket_path, request).await?;
     println!("{}", render_review_drivers(&view, json)?);
     Ok(())
 }
@@ -1065,6 +1070,7 @@ mod tests {
     use boss_engine::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN;
     use boss_engine::work::REVIEW_GATE_OUTCOME_GAVE_UP;
     use boss_engine::work::is_informative_gate_outcome;
+    use boss_protocol::FrontendRequest;
 
     use super::*;
     use crate::review_views::{LoadedMemberReport, finding_outcome_json};
@@ -1509,9 +1515,7 @@ mod tests {
         });
 
         let sock = Some(socket.to_string_lossy().into_owned());
-        let got = request_review_drivers(&sock, FrontendRequest::GetReviewDrivers)
-            .await
-            .unwrap();
+        let got = request_review_drivers(&sock, rpc::GetReviewDrivers).await.unwrap();
         assert_eq!(got.current, ReviewDrivers::default());
         assert_eq!(got.eligible, vec!["agy", "claude", "codex"]);
 

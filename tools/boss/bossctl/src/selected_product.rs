@@ -13,24 +13,19 @@
 //! mistake for one: a non-zero exit in both output modes, a specific
 //! reason on stderr, and a machine-readable `status` in `--json`.
 
-use anyhow::{Context, Result, bail};
-use boss_protocol::{FrontendEvent, FrontendRequest, SelectedProductState};
+use anyhow::{Result, bail};
+use boss_protocol::{SelectedProductState, rpc};
 
-use super::connect;
+use super::{connect, typed_rpc_reply};
 
 pub(crate) async fn selected_product(socket_path: &Option<String>, json: bool) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetSelectedProduct)
-        .await
-        .context("sending GetSelectedProduct")?;
-    let state = match response {
-        FrontendEvent::SelectedProductResult { state } => state,
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected selected-product: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    };
+    let state = typed_rpc_reply(
+        client.call(rpc::GetSelectedProduct).await,
+        "sending GetSelectedProduct",
+        "selected-product",
+    )?
+    .state;
     report(&state, json)
 }
 

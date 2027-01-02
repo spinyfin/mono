@@ -2,7 +2,7 @@
 //! concurrent OpenRouter workers.
 
 use anyhow::{Context, Result};
-use boss_protocol::{FrontendRequest, OpenRouterMaxWorkersSetting};
+use boss_protocol::{OpenRouterMaxWorkersSetting, rpc};
 
 use super::traffic_split;
 
@@ -25,11 +25,10 @@ fn render(setting: &OpenRouterMaxWorkersSetting, json: bool) -> Result<String> {
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     // The engine owns the bounds, so an out-of-range value is sent and refused there.
-    let request = match set {
-        Some(max_workers) => FrontendRequest::SetOpenRouterMaxWorkers { max_workers },
-        None => FrontendRequest::GetDriverTrafficSplit,
+    let view = match set {
+        Some(max_workers) => traffic_split::request(socket_path, rpc::SetOpenRouterMaxWorkers { max_workers }).await?,
+        None => traffic_split::request(socket_path, rpc::GetDriverTrafficSplit).await?,
     };
-    let view = traffic_split::request(socket_path, request).await?;
     let setting = view
         .routing
         .openrouter_max_workers

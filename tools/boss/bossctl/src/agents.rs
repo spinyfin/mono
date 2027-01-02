@@ -9,6 +9,7 @@
 
 use super::*;
 
+use boss_client::RpcCallError;
 use boss_engine::work::dispatch_halt_headline;
 
 /// `println!` into a `String`, so a report can be built and asserted on.
@@ -160,28 +161,27 @@ pub(crate) async fn resolve_work_item_ref(client: &mut BossClient, reference: &s
         boss_protocol::WorkItemSelector::ShortId(n) => boss_protocol::short_id_wire_form(n),
         _ => reference.to_owned(),
     };
-    match client
-        .send_request(&FrontendRequest::GetWorkItem { id: wire_id })
-        .await
-        .context("resolving work item")?
-    {
-        FrontendEvent::WorkItemResult { item } => Ok(Some(item)),
-        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-            // Discriminate via protocol markers (not free-form English) so
-            // a reworded engine message cannot silently flip this back to
-            // "pick the first product". Ambiguity must surface; not-found
-            // falls through to no_worker_matches_error.
-            if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
+    match client.call(rpc::GetWorkItem { id: wire_id }).await {
+        Ok(reply) => Ok(Some(reply.item)),
+        Err(RpcCallError::Transport(error)) => Err(error).context("resolving work item"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                // Discriminate via protocol markers (not free-form English) so
+                // a reworded engine message cannot silently flip this back to
+                // "pick the first product". Ambiguity must surface; not-found
+                // falls through to no_worker_matches_error.
+                if message.contains(boss_protocol::WORK_ITEM_ID_AMBIGUOUS_MARKER) {
+                    bail!("{message}");
+                }
+                if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
+                    return Ok(None);
+                }
+                // Unknown error class from the engine — surface it rather
+                // than swallow.
                 bail!("{message}");
             }
-            if message.contains(boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER) {
-                return Ok(None);
-            }
-            // Unknown error class from the engine — surface it rather
-            // than swallow.
-            bail!("{message}");
-        }
-        _ => Ok(None),
+            _ => Ok(None),
+        },
     }
 }
 
@@ -250,32 +250,26 @@ async fn resolve_agent_ref_or_work_item(
 }
 
 pub(crate) async fn fetch_live_states(client: &mut BossClient) -> Result<Vec<LiveWorkerState>> {
-    match client
-        .send_request(&FrontendRequest::ListWorkerLiveStates)
-        .await
-        .context("sending ListWorkerLiveStates")?
-    {
-        FrontendEvent::WorkerLiveStatesList { states, .. } => Ok(states),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected list: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::ListWorkerLiveStates).await,
+        "sending ListWorkerLiveStates",
+        "list",
+    )?;
+    Ok(reply.states)
 }
 
 /// Fetch the on-demand tmux evidence paired with the live-state snapshot.
 /// The engine deliberately avoids putting process probes in hook broadcasts.
 pub(crate) async fn fetch_tmux_worker_statuses(client: &mut BossClient) -> Result<Vec<TmuxWorkerStatus>> {
-    match client
-        .send_request(&FrontendRequest::ListTmuxWorkerStatuses)
-        .await
-        .context("sending ListTmuxWorkerStatuses")?
-    {
-        FrontendEvent::TmuxWorkerStatusesList { statuses } => Ok(statuses),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected tmux status list: {message}")
-        }
-        other => bail!("engine returned unexpected tmux status response: {other:?}"),
+    match client.call(rpc::ListTmuxWorkerStatuses).await {
+        Ok(reply) => Ok(reply.statuses),
+        Err(RpcCallError::Transport(error)) => Err(error).context("sending ListTmuxWorkerStatuses"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected tmux status list: {message}")
+            }
+            other => bail!("engine returned unexpected tmux status response: {other:?}"),
+        },
     }
 }
 
@@ -287,17 +281,12 @@ pub(crate) async fn fetch_tmux_worker_statuses(client: &mut BossClient) -> Resul
 /// so a crew name or slot id shown in the app still
 /// resolves after the engine drops the live registry entry.
 pub(crate) async fn fetch_hosted_pane_statuses(client: &mut BossClient) -> Result<Vec<HostedPaneStatus>> {
-    match client
-        .send_request(&FrontendRequest::ListHostedPaneStatuses)
-        .await
-        .context("sending ListHostedPaneStatuses")?
-    {
-        FrontendEvent::HostedPaneStatusList { panes } => Ok(panes),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected list: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let reply = typed_rpc_reply(
+        client.call(rpc::ListHostedPaneStatuses).await,
+        "sending ListHostedPaneStatuses",
+        "list",
+    )?;
+    Ok(reply.panes)
 }
 
 /// Resolve `reference` against the durable/hosted-pane roster: exact
@@ -416,17 +405,12 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
 
     // No live entry and the reference doesn't look like a name or
     // slot — assume it's a historical run id.
-    let response = client
-        .send_request(&FrontendRequest::GetRun { id: agent.clone() })
-        .await
-        .context("sending GetRun")?;
-    let run = match response {
-        FrontendEvent::RunResult { run } => run,
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected status: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    };
+    let run = typed_rpc_reply(
+        client.call(rpc::GetRun { id: agent.clone() }).await,
+        "sending GetRun",
+        "status",
+    )?
+    .run;
 
     // Prefer live worker state for activity. Keep the execution fallback for
     // legacy run rows closed at spawn and launches with lifetime tracking off.
@@ -438,14 +422,16 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
         None
     } else {
         match client
-            .send_request(&FrontendRequest::GetExecution {
+            .call(rpc::GetExecution {
                 id: run.execution_id.clone(),
             })
             .await
-            .context("sending GetExecution")?
         {
-            FrontendEvent::ExecutionResult { execution } => Some(execution),
-            _ => None,
+            Ok(reply) => Some(reply.execution),
+            Err(RpcCallError::Transport(error)) => {
+                return Err(error).context("sending GetExecution");
+            }
+            Err(RpcCallError::Reply(_)) => None,
         }
     };
 
@@ -538,23 +524,20 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
     let primary_id = work_item.primary_id().to_owned();
 
     let runtime = match client
-        .send_request(&FrontendRequest::GetTaskRuntime {
+        .call(rpc::GetTaskRuntime {
             work_item_id: primary_id.clone(),
         })
         .await
-        .context("sending GetTaskRuntime")?
     {
-        FrontendEvent::TaskRuntimeResult { runtime } => Some(runtime),
-        _ => None,
+        Ok(reply) => Some(reply.runtime),
+        Err(RpcCallError::Transport(error)) => return Err(error).context("sending GetTaskRuntime"),
+        Err(RpcCallError::Reply(_)) => None,
     };
     let execution = match runtime.as_ref().and_then(|runtime| runtime.execution_id.clone()) {
-        Some(id) => match client
-            .send_request(&FrontendRequest::GetExecution { id })
-            .await
-            .context("sending GetExecution")?
-        {
-            FrontendEvent::ExecutionResult { execution } => Some(execution),
-            _ => None,
+        Some(id) => match client.call(rpc::GetExecution { id }).await {
+            Ok(reply) => Some(reply.execution),
+            Err(RpcCallError::Transport(error)) => return Err(error).context("sending GetExecution"),
+            Err(RpcCallError::Reply(_)) => None,
         },
         None => None,
     };
@@ -563,14 +546,16 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
         None => None,
     };
     let attention_items = match client
-        .send_request(&FrontendRequest::ListAttentionItemsForWorkItem {
+        .call(rpc::ListAttentionItemsForWorkItem {
             work_item_id: primary_id.clone(),
         })
         .await
-        .context("sending ListAttentionItemsForWorkItem")?
     {
-        FrontendEvent::AttentionItemsForWorkItemList { items, .. } => items,
-        _ => Vec::new(),
+        Ok(reply) => reply.items,
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("sending ListAttentionItemsForWorkItem");
+        }
+        Err(RpcCallError::Reply(_)) => Vec::new(),
     };
     let open_attention_items: Vec<_> = attention_items
         .into_iter()
@@ -638,13 +623,13 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
 /// fails a status read.
 async fn fetch_latest_run(client: &mut BossClient, execution_id: &str) -> Option<WorkRun> {
     match client
-        .send_request(&FrontendRequest::ListRuns {
+        .call(rpc::ListRuns {
             execution_id: execution_id.to_owned(),
         })
         .await
     {
-        Ok(FrontendEvent::RunsList { runs, .. }) => runs.into_iter().max_by(|a, b| a.created_at.cmp(&b.created_at)),
-        _ => None,
+        Ok(reply) => reply.runs.into_iter().max_by(|a, b| a.created_at.cmp(&b.created_at)),
+        Err(_) => None,
     }
 }
 
@@ -654,12 +639,14 @@ async fn fetch_pane_stored_records(
     client: &mut BossClient,
     execution_id: &str,
 ) -> (Option<WorkRun>, Option<WorkExecution>) {
-    let request = FrontendRequest::GetExecution {
-        id: execution_id.to_owned(),
-    };
-    let execution = match client.send_request(&request).await {
-        Ok(FrontendEvent::ExecutionResult { execution }) => Some(execution),
-        _ => None,
+    let execution = match client
+        .call(rpc::GetExecution {
+            id: execution_id.to_owned(),
+        })
+        .await
+    {
+        Ok(reply) => Some(reply.execution),
+        Err(_) => None,
     };
     (fetch_latest_run(client, execution_id).await, execution)
 }
@@ -931,30 +918,24 @@ async fn resolve_retire_pane_slot(client: &mut BossClient, agent: &str) -> Resul
 pub(crate) async fn agents_retire_pane(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
     let mut client = connect(socket_path).await?;
     let slot_id = resolve_retire_pane_slot(&mut client, &agent).await?;
-    let response = client
-        .send_request(&FrontendRequest::RetirePane { slot_id })
-        .await
-        .context("sending RetirePane")?;
-    match response {
-        FrontendEvent::PaneRetired { slot_id } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "retired",
-                        "slot_id": slot_id,
-                    })
-                );
-            } else {
-                println!("retired pane in slot {slot_id}");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected retire-pane: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let reply = typed_rpc_reply(
+        client.call(rpc::RetirePane { slot_id }).await,
+        "sending RetirePane",
+        "retire-pane",
+    )?;
+    let slot_id = reply.slot_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "retired",
+                "slot_id": slot_id,
+            })
+        );
+    } else {
+        println!("retired pane in slot {slot_id}");
     }
+    Ok(())
 }
 
 /// True when `reference` has the shape of an execution id (`exec_…`).
@@ -1003,30 +984,24 @@ pub(crate) async fn agents_stop(socket_path: &Option<String>, json: bool, agent:
         }
         Err(err) => return Err(err),
     };
-    let response = client
-        .send_request(&FrontendRequest::StopRun { run_id: run_id.clone() })
-        .await
-        .context("sending StopRun")?;
-    match response {
-        FrontendEvent::RunStopped { run_id: returned } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "stopped",
-                        "run_id": returned,
-                    })
-                );
-            } else {
-                println!("stopped run {returned}");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected stop: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let returned = typed_rpc_reply(
+        client.call(rpc::StopRun { run_id: run_id.clone() }).await,
+        "sending StopRun",
+        "stop",
+    )?
+    .run_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "stopped",
+                "run_id": returned,
+            })
+        );
+    } else {
+        println!("stopped run {returned}");
     }
+    Ok(())
 }
 
 /// Place an explicit hold on the worker referenced by `agent`, exempting
@@ -1041,40 +1016,33 @@ pub(crate) async fn agents_hold(
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::HoldRun {
-            run_id: run_id.clone(),
-            reason,
-        })
-        .await
-        .context("sending HoldRun")?;
-    match response {
-        FrontendEvent::RunHeld {
-            run_id: returned,
-            reason,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "held",
-                        "run_id": returned,
-                        "reason": reason,
-                    })
-                );
-            } else {
-                match reason {
-                    Some(reason) => println!("held run {returned} ({reason})"),
-                    None => println!("held run {returned}"),
-                }
-            }
-            Ok(())
+    let reply = typed_rpc_reply(
+        client
+            .call(rpc::HoldRun {
+                run_id: run_id.clone(),
+                reason,
+            })
+            .await,
+        "sending HoldRun",
+        "hold",
+    )?;
+    let returned = reply.run_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "held",
+                "run_id": returned,
+                "reason": reply.reason,
+            })
+        );
+    } else {
+        match reply.reason {
+            Some(reason) => println!("held run {returned} ({reason})"),
+            None => println!("held run {returned}"),
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected hold: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 /// Release a hold previously placed by `agents hold` on the worker
@@ -1083,85 +1051,78 @@ pub(crate) async fn agents_release_hold(socket_path: &Option<String>, json: bool
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::ReleaseHoldRun { run_id: run_id.clone() })
-        .await
-        .context("sending ReleaseHoldRun")?;
-    match response {
-        FrontendEvent::RunHoldReleased { run_id: returned } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "hold_released",
-                        "run_id": returned,
-                    })
-                );
-            } else {
-                println!("released hold on run {returned}");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected release-hold: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let returned = typed_rpc_reply(
+        client.call(rpc::ReleaseHoldRun { run_id: run_id.clone() }).await,
+        "sending ReleaseHoldRun",
+        "release-hold",
+    )?
+    .run_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "hold_released",
+                "run_id": returned,
+            })
+        );
+    } else {
+        println!("released hold on run {returned}");
     }
+    Ok(())
 }
 
 pub(crate) async fn agents_focus(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::FocusWorkerPane { run_id: run_id.clone() })
-        .await
-        .context("sending FocusWorkerPane")?;
-    match response {
-        FrontendEvent::WorkerPaneFocused {
-            run_id: returned,
-            slot_id,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "focused",
-                        "run_id": returned,
-                        "slot_id": slot_id,
-                    })
-                );
-            } else {
-                println!("focused slot {slot_id} (run {returned})");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected focus: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let reply = typed_rpc_reply(
+        client.call(rpc::FocusWorkerPane { run_id: run_id.clone() }).await,
+        "sending FocusWorkerPane",
+        "focus",
+    )?;
+    let returned = reply.run_id;
+    let slot_id = reply.slot_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "focused",
+                "run_id": returned,
+                "slot_id": slot_id,
+            })
+        );
+    } else {
+        println!("focused slot {slot_id} (run {returned})");
     }
+    Ok(())
 }
 
 pub(crate) async fn reveal_work_item(socket_path: &Option<String>, json: bool, id: String) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::RevealWorkItem { id: id.clone() })
-        .await
-        .context("sending RevealWorkItem")?;
+    let reply = match client.call(rpc::RevealWorkItem { id: id.clone() }).await {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => return Err(error).context("sending RevealWorkItem"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected reveal: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
-    handle_reveal_response(response, json, &mut stdout, &mut stderr)
+    handle_reveal_reply(reply, json, &mut stdout, &mut stderr)
 }
 
-fn handle_reveal_response(
-    response: FrontendEvent,
+fn handle_reveal_reply(
+    reply: rpc::replies::RevealWorkItemReply,
     json: bool,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<()> {
-    match response {
-        FrontendEvent::WorkItemRevealed { id: canonical_id } => {
+    match reply {
+        rpc::replies::RevealWorkItemReply::WorkItemRevealed(reply) => {
+            let canonical_id = reply.id;
             if json {
                 writeln!(
                     out,
@@ -1176,11 +1137,12 @@ fn handle_reveal_response(
             }
             Ok(())
         }
-        FrontendEvent::WorkItemRevealAmbiguous {
-            selector,
-            message,
-            candidates,
-        } => {
+        rpc::replies::RevealWorkItemReply::WorkItemRevealAmbiguous(reply) => {
+            let rpc::replies::WorkItemRevealAmbiguous {
+                selector,
+                message,
+                candidates,
+            } = *reply;
             if json {
                 writeln!(
                     out,
@@ -1209,10 +1171,6 @@ fn handle_reveal_response(
             }
             bail!("ambiguous selector {selector}; pass one of the ids above")
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected reveal: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
 }
 
@@ -1242,30 +1200,24 @@ pub(crate) async fn open_document(socket_path: &Option<String>, json: bool, path
     let cwd = std::env::current_dir().context("resolving current directory for a relative path")?;
     let resolved = resolve_document_path(&cwd, &path);
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::OpenDocument { path: resolved.clone() })
-        .await
-        .context("sending OpenDocument")?;
-    match response {
-        FrontendEvent::DocumentOpened { path } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "opened",
-                        "path": path,
-                    })
-                );
-            } else {
-                println!("opened {path}");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected open: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let path = typed_rpc_reply(
+        client.call(rpc::OpenDocument { path: resolved.clone() }).await,
+        "sending OpenDocument",
+        "open",
+    )?
+    .path;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "opened",
+                "path": path,
+            })
+        );
+    } else {
+        println!("opened {path}");
     }
+    Ok(())
 }
 
 /// Send a nudge through the engine's pane delivery path. Busy interactive
@@ -1275,33 +1227,27 @@ pub(crate) async fn agents_send(socket_path: &Option<String>, json: bool, agent:
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::SendInputToWorker {
-            run_id: run_id.clone(),
-            text,
-        })
-        .await
-        .context("sending SendInputToWorker")?;
-    match response {
-        FrontendEvent::WorkerInputSent {
-            run_id: returned,
-            slot_id,
-            probe_id,
-        } => {
-            if json {
-                println!("{}", worker_input_sent_json(&returned, slot_id, probe_id.as_deref()));
-            } else {
-                for line in worker_input_sent_lines(&returned, slot_id, probe_id.as_deref()) {
-                    println!("{line}");
-                }
-            }
-            Ok(())
+    let reply = typed_rpc_reply(
+        client
+            .call(rpc::SendInputToWorker {
+                run_id: run_id.clone(),
+                text,
+            })
+            .await,
+        "sending SendInputToWorker",
+        "send",
+    )?;
+    let returned = reply.run_id;
+    let slot_id = reply.slot_id;
+    let probe_id = reply.probe_id;
+    if json {
+        println!("{}", worker_input_sent_json(&returned, slot_id, probe_id.as_deref()));
+    } else {
+        for line in worker_input_sent_lines(&returned, slot_id, probe_id.as_deref()) {
+            println!("{line}");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected send: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 /// `--json` body of a successful `agents send`. `probe_id` is the receipt for
@@ -1331,34 +1277,26 @@ pub(crate) async fn agents_interrupt(socket_path: &Option<String>, json: bool, a
     let mut client = connect(socket_path).await?;
     let states = fetch_live_states(&mut client).await?;
     let run_id = resolve_agent_ref_or_work_item(&mut client, &agent, &states).await?;
-    let response = client
-        .send_request(&FrontendRequest::InterruptWorkerPane { run_id: run_id.clone() })
-        .await
-        .context("sending InterruptWorkerPane")?;
-    match response {
-        FrontendEvent::WorkerPaneInterrupted {
-            run_id: returned,
-            slot_id,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "interrupted",
-                        "run_id": returned,
-                        "slot_id": slot_id,
-                    })
-                );
-            } else {
-                println!("interrupted slot {slot_id} (run {returned})");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected interrupt: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+    let reply = typed_rpc_reply(
+        client.call(rpc::InterruptWorkerPane { run_id: run_id.clone() }).await,
+        "sending InterruptWorkerPane",
+        "interrupt",
+    )?;
+    let returned = reply.run_id;
+    let slot_id = reply.slot_id;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "interrupted",
+                "run_id": returned,
+                "slot_id": slot_id,
+            })
+        );
+    } else {
+        println!("interrupted slot {slot_id} (run {returned})");
     }
+    Ok(())
 }
 
 /// Retry capacity refusals until the deadline. The interval doubles after
@@ -1371,11 +1309,11 @@ async fn launch_with_retry<F, Fut, N>(
     interval: std::time::Duration,
     max_interval: std::time::Duration,
     mut notice: N,
-) -> Result<FrontendEvent>
+) -> Result<rpc::replies::RequestExecutionReply, RpcCallError>
 where
     F: FnMut() -> Fut,
     N: FnMut(&str),
-    Fut: std::future::Future<Output = Result<FrontendEvent>>,
+    Fut: std::future::Future<Output = Result<rpc::replies::RequestExecutionReply, RpcCallError>>,
 {
     let mut last: Option<String> = None;
     let mut doublings: u32 = 0;
@@ -1385,27 +1323,32 @@ where
         // committed. The deadline gates submission of every new request.
         if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
             let Some(message) = last else {
-                bail!("timed out before requesting execution");
+                return Err(RpcCallError::Transport(anyhow::anyhow!(
+                    "timed out before requesting execution"
+                )));
             };
-            bail!(
+            return Err(RpcCallError::Transport(anyhow::anyhow!(
                 "timed out after {}s waiting for a worker slot: {message}",
                 started.elapsed().as_secs()
-            );
+            )));
         }
-        let response = send().await?;
+        let response = send().await;
         let at_cap = matches!(
             &response,
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message }
-                if boss_protocol::is_pool_hard_cap_refusal(message)
+            Err(RpcCallError::Reply(event))
+                if matches!(event.as_ref(), FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message }
+                    if boss_protocol::is_pool_hard_cap_refusal(message))
         );
         if !wait || !at_cap {
-            return Ok(response);
+            return response;
         }
         if last.is_none() {
             notice("waiting for a worker slot (pool at hard cap)");
         }
-        if let FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } = response {
-            last = Some(message);
+        if let Err(RpcCallError::Reply(event)) = &response
+            && let FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } = event.as_ref()
+        {
+            last = Some(message.clone());
         }
         let delay = boss_backoff::exponential_delay(interval, max_interval, doublings);
         let wake = tokio::time::Instant::now() + delay;
@@ -1434,7 +1377,7 @@ pub(crate) async fn agents_launch(
         None => connect(socket_path).await?,
     };
     let client = tokio::sync::Mutex::new(client);
-    let request = FrontendRequest::RequestExecution {
+    let request = rpc::RequestExecution {
         input: RequestExecutionInput::builder()
             .work_item_id(work_item_id)
             .maybe_preferred_workspace_id(preferred_workspace_id)
@@ -1445,12 +1388,13 @@ pub(crate) async fn agents_launch(
     };
     let response = launch_with_retry(
         || async {
-            client
-                .lock()
-                .await
-                .send_request(&request)
-                .await
-                .context("sending RequestExecution (force)")
+            let result = client.lock().await.call(request.clone()).await;
+            result.map_err(|error| match error {
+                RpcCallError::Transport(error) => {
+                    RpcCallError::Transport(error.context("sending RequestExecution (force)"))
+                }
+                other => other,
+            })
         },
         wait_for_slot.is_some(),
         deadline,
@@ -1458,19 +1402,21 @@ pub(crate) async fn agents_launch(
         std::time::Duration::from_secs(60),
         |message| eprintln!("{message}"),
     )
-    .await?;
-    match response {
-        FrontendEvent::ExecutionRequested { execution }
-        | FrontendEvent::ExecutionCreated { execution }
-        | FrontendEvent::ExecutionResult { execution } => {
-            print_execution(json, &execution);
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected agents launch: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    .await;
+    let execution = match response {
+        Ok(rpc::replies::RequestExecutionReply::ExecutionRequested(reply)) => reply.execution,
+        Ok(rpc::replies::RequestExecutionReply::ExecutionCreated(reply)) => reply.execution,
+        Ok(rpc::replies::RequestExecutionReply::ExecutionResult(reply)) => reply.execution,
+        Err(RpcCallError::Transport(error)) => return Err(error),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("engine rejected agents launch: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    print_execution(json, &execution);
+    Ok(())
 }
 
 pub(crate) async fn work_start(
@@ -1491,38 +1437,39 @@ pub(crate) async fn work_start(
         .bypass_dispatch_pause(force)
         .maybe_entry_point(force.then_some(DispatchAdmissionEntryPoint::Cli))
         .build();
-    let response = client
-        .send_request(&FrontendRequest::RequestExecution { input })
-        .await
-        .context("sending RequestExecution")?;
-    match response {
-        FrontendEvent::ExecutionRequested { execution }
-        | FrontendEvent::ExecutionCreated { execution }
-        | FrontendEvent::ExecutionResult { execution } => {
-            print_execution(json, &execution);
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            // Surface the engine's refusal reason in both human (stderr,
-            // via `main`'s `bail!` propagation) and `--json` output — a
-            // forced refusal names the specific non-overridable blocker
-            // (interactive cap, unmet dependency, ineligible status, or a
-            // non-overridable breaker pause) rather than silently no-op'ing.
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "refused",
-                        "work_item_id": work_item_id,
-                        "forced": force,
-                        "reason": message,
-                    })
-                );
+    let reply = match client.call(rpc::RequestExecution { input }).await {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => return Err(error).context("sending RequestExecution"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                // Surface the engine's refusal reason in both human (stderr,
+                // via `main`'s `bail!` propagation) and `--json` output — a
+                // forced refusal names the specific non-overridable blocker
+                // (interactive cap, unmet dependency, ineligible status, or a
+                // non-overridable breaker pause) rather than silently no-op'ing.
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "refused",
+                            "work_item_id": work_item_id,
+                            "forced": force,
+                            "reason": message,
+                        })
+                    );
+                }
+                bail!("engine rejected work start: {message}")
             }
-            bail!("engine rejected work start: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    let execution = match reply {
+        rpc::replies::RequestExecutionReply::ExecutionRequested(reply) => reply.execution,
+        rpc::replies::RequestExecutionReply::ExecutionCreated(reply) => reply.execution,
+        rpc::replies::RequestExecutionReply::ExecutionResult(reply) => reply.execution,
+    };
+    print_execution(json, &execution);
+    Ok(())
 }
 
 pub(crate) async fn work_cancel(socket_path: &Option<String>, json: bool, execution_id: String) -> Result<()> {
@@ -1588,34 +1535,28 @@ async fn executions_cancel_for_work_item(
     // `ListExecutions` filters on the primary key and does not do this
     // itself. Mirrors `GetWorkItem`'s resolving contract.
     let resolved_work_item_id = {
-        let response = client
-            .send_request(&FrontendRequest::GetWorkItem {
-                id: work_item_id.clone(),
+        let reply = typed_rpc_reply(
+            client
+                .call(rpc::GetWorkItem {
+                    id: work_item_id.clone(),
+                })
+                .await,
+            "sending GetWorkItem",
+            &format!("work-item lookup for {work_item_id}"),
+        )?;
+        reply.item.primary_id().to_owned()
+    };
+    let executions = typed_rpc_reply(
+        client
+            .call(rpc::ListExecutions {
+                work_item_id: Some(resolved_work_item_id.clone()),
+                include_revision_chain: false,
             })
-            .await
-            .context("sending GetWorkItem")?;
-        match response {
-            FrontendEvent::WorkItemResult { item } => item.primary_id().to_owned(),
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected work-item lookup for {work_item_id}: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
-        }
-    };
-    let response = client
-        .send_request(&FrontendRequest::ListExecutions {
-            work_item_id: Some(resolved_work_item_id.clone()),
-            include_revision_chain: false,
-        })
-        .await
-        .context("sending ListExecutions")?;
-    let executions = match response {
-        FrontendEvent::ExecutionsList { executions, .. } => executions,
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected list executions: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    };
+            .await,
+        "sending ListExecutions",
+        "list executions",
+    )?
+    .executions;
     // Prefer the operator-supplied label in user-facing output, but use
     // the resolved id for RPC filters above.
     let work_item_id = resolved_work_item_id;
@@ -1643,23 +1584,19 @@ async fn executions_cancel_for_work_item(
 
     let mut cancelled = Vec::new();
     for exec in candidates {
-        let response = client
-            .send_request(&FrontendRequest::CancelExecution {
-                execution_id: exec.id.clone(),
-                reason: reason.clone(),
-                queued_only: true,
-            })
-            .await
-            .with_context(|| format!("sending CancelExecution for {}", exec.id))?;
-        match response {
-            FrontendEvent::ExecutionCancelled { execution } => {
-                cancelled.push(execution);
-            }
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected executions cancel for {}: {message}", exec.id)
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
-        }
+        let execution = typed_rpc_reply(
+            client
+                .call(rpc::CancelExecution {
+                    execution_id: exec.id.clone(),
+                    reason: reason.clone(),
+                    queued_only: true,
+                })
+                .await,
+            &format!("sending CancelExecution for {}", exec.id),
+            &format!("executions cancel for {}", exec.id),
+        )?
+        .execution;
+        cancelled.push(execution);
     }
 
     if json {
@@ -1692,35 +1629,31 @@ async fn cancel_execution_rpc(
     verb_label: &str,
 ) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::CancelExecution {
-            execution_id: execution_id.clone(),
-            reason,
-            queued_only,
-        })
-        .await
-        .context("sending CancelExecution")?;
-    match response {
-        FrontendEvent::ExecutionCancelled { execution } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&execution).expect("WorkExecution serializes")
-                );
-            } else {
-                println!("cancelled execution {}", execution.id);
-                println!("  status:    {}", execution.status);
-                if let Some(f) = &execution.finished_at {
-                    println!("  finished:  {f}");
-                }
-            }
-            Ok(())
+    let execution = typed_rpc_reply(
+        client
+            .call(rpc::CancelExecution {
+                execution_id: execution_id.clone(),
+                reason,
+                queued_only,
+            })
+            .await,
+        "sending CancelExecution",
+        verb_label,
+    )?
+    .execution;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&execution).expect("WorkExecution serializes")
+        );
+    } else {
+        println!("cancelled execution {}", execution.id);
+        println!("  status:    {}", execution.status);
+        if let Some(f) = &execution.finished_at {
+            println!("  finished:  {f}");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected {verb_label}: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 const GET_EXECUTION_TRANSCRIPT_PATH: &str = "/boss.client.v1.RunsService/GetExecutionTranscript";
@@ -1909,94 +1842,80 @@ pub(crate) async fn agents_reap(socket_path: &Option<String>, json: bool, agent:
         Err(_) if looks_like_execution_id(&agent) => agent.clone(),
         Err(err) => return Err(err),
     };
-    let response = client
-        .send_request(&FrontendRequest::ReapRun { run_id: run_id.clone() })
-        .await
-        .context("sending ReapRun")?;
-    match response {
-        FrontendEvent::RunReaped {
-            run_id: returned,
-            execution,
-        } => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "reaped",
-                        "run_id": returned,
-                        "execution": execution,
-                    })
-                );
-            } else {
-                println!("reaped run {returned}");
-                println!("  execution:        {}", execution.id);
-                println!("  status:           {}", execution.status);
-                if let Some(ws) = &execution.cube_workspace_id {
-                    println!("  workspace_id:     {ws}  (preserved for re-lease)");
-                }
-                if let Some(path) = &execution.workspace_path {
-                    println!("  workspace_path:   {path}");
-                }
-            }
-            Ok(())
+    let reply = typed_rpc_reply(
+        client.call(rpc::ReapRun { run_id: run_id.clone() }).await,
+        "sending ReapRun",
+        "reap",
+    )?;
+    let returned = reply.run_id;
+    let execution = reply.execution;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "reaped",
+                "run_id": returned,
+                "execution": execution,
+            })
+        );
+    } else {
+        println!("reaped run {returned}");
+        println!("  execution:        {}", execution.id);
+        println!("  status:           {}", execution.status);
+        if let Some(ws) = &execution.cube_workspace_id {
+            println!("  workspace_id:     {ws}  (preserved for re-lease)");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected reap: {message}")
+        if let Some(path) = &execution.workspace_path {
+            println!("  workspace_path:   {path}");
         }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 pub(crate) async fn agents_pools(socket_path: &Option<String>, json: bool) -> Result<()> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::WorkerPoolSummary)
-        .await
-        .context("sending WorkerPoolSummary")?;
-    match response {
-        FrontendEvent::WorkerPoolSummaryResult { pools } => {
-            if json {
-                println!("{}", serde_json::json!({ "pools": pools }));
-            } else {
-                for pool in &pools {
-                    let cap_suffix = pool
-                        .effective_cap
-                        .map(|cap| format!("  [concurrency cap: {cap}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "{}: {}/{} claimed ({} idle){}",
-                        pool.name,
-                        pool.claims.len(),
-                        pool.capacity,
-                        pool.idle,
-                        cap_suffix,
-                    );
-                    for claim in &pool.claims {
-                        let status = claim.execution_status.as_deref().unwrap_or("?");
-                        let work_item = claim.work_item_id.as_deref().unwrap_or("-");
-                        let flag = if claim.live { "" } else { "  <-- LEAKED?" };
-                        // A spilled claim sits in this pool's slot but is
-                        // someone else's work — say so, or the reader will
-                        // miscount per-pool load.
-                        let spilled = claim
-                            .spilled_from_pool
-                            .as_deref()
-                            .map(|from| format!("  (spilled from {from})"))
-                            .unwrap_or_default();
-                        println!(
-                            "  {}  execution={}  status={}  work_item={}{}{}",
-                            claim.worker_id, claim.execution_id, status, work_item, spilled, flag,
-                        );
-                    }
-                }
+    let pools = typed_rpc_reply(
+        client.call(rpc::WorkerPoolSummary).await,
+        "sending WorkerPoolSummary",
+        "pool summary",
+    )?
+    .pools;
+    if json {
+        println!("{}", serde_json::json!({ "pools": pools }));
+    } else {
+        for pool in &pools {
+            let cap_suffix = pool
+                .effective_cap
+                .map(|cap| format!("  [concurrency cap: {cap}]"))
+                .unwrap_or_default();
+            println!(
+                "{}: {}/{} claimed ({} idle){}",
+                pool.name,
+                pool.claims.len(),
+                pool.capacity,
+                pool.idle,
+                cap_suffix,
+            );
+            for claim in &pool.claims {
+                let status = claim.execution_status.as_deref().unwrap_or("?");
+                let work_item = claim.work_item_id.as_deref().unwrap_or("-");
+                let flag = if claim.live { "" } else { "  <-- LEAKED?" };
+                // A spilled claim sits in this pool's slot but is
+                // someone else's work — say so, or the reader will
+                // miscount per-pool load.
+                let spilled = claim
+                    .spilled_from_pool
+                    .as_deref()
+                    .map(|from| format!("  (spilled from {from})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {}  execution={}  status={}  work_item={}{}{}",
+                    claim.worker_id, claim.execution_id, status, work_item, spilled, flag,
+                );
             }
-            Ok(())
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected pool summary: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
     }
+    Ok(())
 }
 
 fn print_live_state(json: bool, state: &LiveWorkerState) {
@@ -2389,23 +2308,25 @@ pub(crate) async fn clear_predecessor(
     work_item_id: String,
     discard_predecessor_work: bool,
 ) -> Result<()> {
-    let response = connect(socket_path)
+    let reply = match connect(socket_path)
         .await?
-        .send_request(&FrontendRequest::ClearPredecessor {
+        .call(rpc::ClearPredecessor {
             work_item_id,
             discard_predecessor_work,
         })
-        .await?;
-    match response {
-        FrontendEvent::PredecessorCleared { message } => {
-            if json {
-                println!("{}", serde_json::json!({ "message": message }));
-            } else {
-                println!("{message}");
-            }
-            Ok(())
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => bail!("{message}"),
-        other => bail!("engine returned unexpected response: {other:?}"),
+        .await
+    {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => return Err(error),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => bail!("{message}"),
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    if json {
+        println!("{}", serde_json::json!({ "message": reply.message }));
+    } else {
+        println!("{}", reply.message);
     }
+    Ok(())
 }

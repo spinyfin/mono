@@ -1,8 +1,8 @@
 //! `bossctl dispatch concurrency`: read or set the interactive-pool
 //! concurrency cap.
 
-use anyhow::{Context, Result, bail};
-use boss_protocol::{FrontendEvent, FrontendRequest};
+use anyhow::Result;
+use boss_protocol::rpc::{self, replies::DispatchConcurrencyResult};
 
 use super::connect;
 
@@ -16,48 +16,38 @@ struct DispatchConcurrencyState {
 
 async fn get_dispatch_concurrency_raw(socket_path: &Option<String>) -> Result<DispatchConcurrencyState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::GetDispatchConcurrency)
-        .await
-        .context("sending GetDispatchConcurrency")?;
-    match response {
-        FrontendEvent::DispatchConcurrencyResult {
-            limit,
-            max,
-            clamped_from,
-        } => Ok(DispatchConcurrencyState {
-            limit,
-            max,
-            clamped_from,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected GetDispatchConcurrency: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let DispatchConcurrencyResult {
+        limit,
+        max,
+        clamped_from,
+    } = super::typed_rpc_reply(
+        client.call(rpc::GetDispatchConcurrency).await,
+        "sending GetDispatchConcurrency",
+        "GetDispatchConcurrency",
+    )?;
+    Ok(DispatchConcurrencyState {
+        limit,
+        max,
+        clamped_from,
+    })
 }
 
 async fn set_dispatch_concurrency_raw(socket_path: &Option<String>, limit: usize) -> Result<DispatchConcurrencyState> {
     let mut client = connect(socket_path).await?;
-    let response = client
-        .send_request(&FrontendRequest::SetDispatchConcurrency { limit })
-        .await
-        .context("sending SetDispatchConcurrency")?;
-    match response {
-        FrontendEvent::DispatchConcurrencyResult {
-            limit,
-            max,
-            clamped_from,
-        } => Ok(DispatchConcurrencyState {
-            limit,
-            max,
-            clamped_from,
-        }),
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("engine rejected SetDispatchConcurrency: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+    let DispatchConcurrencyResult {
+        limit,
+        max,
+        clamped_from,
+    } = super::typed_rpc_reply(
+        client.call(rpc::SetDispatchConcurrency { limit }).await,
+        "sending SetDispatchConcurrency",
+        "SetDispatchConcurrency",
+    )?;
+    Ok(DispatchConcurrencyState {
+        limit,
+        max,
+        clamped_from,
+    })
 }
 
 fn print_dispatch_concurrency(json: bool, state: &DispatchConcurrencyState) {

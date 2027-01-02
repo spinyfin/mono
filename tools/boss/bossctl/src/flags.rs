@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use boss_client::BossClient;
+use boss_client::{BossClient, RpcCallError};
 use boss_engine::cost_report::outcomes::experiment_list_entry;
 use boss_engine::feature_flags::{EXPERIMENT_FLAG_CATEGORY, EXPERIMENT_REGISTRY, ab_split_flag_name, list_experiments};
-use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, FrontendRequest};
+use boss_protocol::{ExperimentListEntry, FeatureFlagSnapshot, FrontendEvent, rpc};
 use clap::Subcommand;
 use serde_json::json;
 
@@ -74,7 +74,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
             let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
-                FrontendRequest::SetFeatureFlag {
+                rpc::SetFeatureFlag {
                     name: key.clone(),
                     enabled: value,
                     source: Some(FLAG_CHANGE_SOURCE.to_owned()),
@@ -87,7 +87,7 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
             let before = known_flag(&fetch(&mut client).await?.flags, &key)?;
             change(
                 &mut client,
-                FrontendRequest::UnsetFeatureFlag {
+                rpc::UnsetFeatureFlag {
                     name: key.clone(),
                     source: Some(FLAG_CHANGE_SOURCE.to_owned()),
                 },
@@ -101,41 +101,46 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: FlagsA
 }
 
 async fn fetch(client: &mut BossClient) -> Result<FlagsSnapshot> {
-    match client
-        .send_request(&FrontendRequest::ListFeatureFlags)
-        .await
-        .context("listing feature flags")?
-    {
-        FrontendEvent::FeatureFlagsList { flags, experiments } => {
-            let experiments = if experiments.is_empty() {
-                // Older engines predate the `experiments` field on FeatureFlagsList.
-                fallback_experiment_entries(&flags)
-            } else {
-                experiments
-            };
-            Ok(FlagsSnapshot { flags, experiments })
+    let reply = match client.call(rpc::ListFeatureFlags).await {
+        Ok(reply) => reply,
+        Err(RpcCallError::Transport(error)) => {
+            return Err(error).context("listing feature flags");
         }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("listing feature flags failed: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
-    }
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("listing feature flags failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
+    };
+    let experiments = if reply.experiments.is_empty() {
+        // Older engines predate the `experiments` field on FeatureFlagsList.
+        fallback_experiment_entries(&reply.flags)
+    } else {
+        reply.experiments
+    };
+    Ok(FlagsSnapshot {
+        flags: reply.flags,
+        experiments,
+    })
 }
 
-async fn change(client: &mut BossClient, request: FrontendRequest) -> Result<()> {
-    match client
-        .send_request(&request)
-        .await
-        .context("sending feature flag change")?
-    {
-        FrontendEvent::FeatureFlagSet { .. } => Ok(()),
-        FrontendEvent::WorkerTierDenied { denial } => {
-            bail!("feature flag change refused: {}", denial.message)
-        }
-        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-            bail!("feature flag change failed: {message}")
-        }
-        other => bail!("engine returned unexpected response: {other:?}"),
+async fn change<R>(client: &mut BossClient, request: R) -> Result<()>
+where
+    R: rpc::RpcRequest<Reply = rpc::replies::FeatureFlagSet>,
+{
+    match client.call(request).await {
+        Ok(_) => Ok(()),
+        Err(RpcCallError::Transport(error)) => Err(error).context("sending feature flag change"),
+        Err(RpcCallError::Reply(event)) => match *event {
+            FrontendEvent::WorkerTierDenied { denial } => {
+                bail!("feature flag change refused: {}", denial.message)
+            }
+            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+                bail!("feature flag change failed: {message}")
+            }
+            other => bail!("engine returned unexpected response: {other:?}"),
+        },
     }
 }
 
@@ -316,7 +321,7 @@ mod tests {
 
     use boss_engine::feature_flags::FeatureFlagsStore;
     use boss_engine::feature_flags::test_support::{self, experiment};
-    use boss_protocol::{FrontendEventEnvelope, FrontendRequestEnvelope};
+    use boss_protocol::{FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
