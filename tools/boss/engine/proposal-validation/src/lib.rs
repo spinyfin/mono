@@ -37,15 +37,16 @@ pub use boss_engine_planner_validation::validate_project_plan;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,
-    DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDecisionEntry,
-    FindingDecisionProposalPayload, FindingDisposition, FindingDispositionProposalPayload, FollowupTaskProposalPayload,
-    MergeIntentReviewDecision, MergeIntentReviewDifference, MergeIntentReviewProposalPayload,
-    PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION, PlanEntryContinuation,
-    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan,
-    ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind,
-    ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
-    ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload,
-    WAIT_MAX_DURATION_SECS, WaitProposalPayload,
+    DeferredScopeProposalPayload, DependProposalPayload, DesignQuestionProposalPayload,
+    EffortEscalationProposalPayload, FindingDecisionEntry, FindingDecisionProposalPayload, FindingDisposition,
+    FindingDispositionProposalPayload, FollowupTaskProposalPayload, MergeIntentReviewDecision,
+    MergeIntentReviewDifference, MergeIntentReviewProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION,
+    PROPOSAL_CAP_TOTAL_PER_EXECUTION, PlanEntryContinuation, PrCreatedProposalPayload, PrecursorProposalPayload,
+    ProgressionQuestionCriterion, ProjectPlan, ProjectPlanProposalPayload, ProjectPlanValidationContext,
+    ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError, RedispatchProposalPayload,
+    ReviewReportProposalPayload, ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome,
+    RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS,
+    WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -263,6 +264,50 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 rationale: rationale.unwrap_or_default(),
                 proposed_effort,
                 proposed_work_kind,
+            })
+        }
+        ProposalKind::DesignQuestion => {
+            let question_type = reader.required_one_of("question_type", &["yes_no", "multiple_choice", "prompt"]);
+            let prompt = reader.required_text("prompt", MAX_LONG_FIELD_CHARS);
+            let heading = reader.required_text("heading", MAX_SHORT_FIELD_CHARS);
+            let recommendation = reader.required_text("recommendation", MAX_LONG_FIELD_CHARS);
+            let choices = match reader.raw("choices") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::new();
+                    for (index, item) in items.iter().enumerate() {
+                        match item.as_str() {
+                            Some(choice) => out.push(choice.to_owned()),
+                            None => {
+                                reader.error("choices", format!("choice {} must be a string", index + 1));
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(_) => {
+                    reader.error("choices", "must be an array of strings");
+                    Vec::new()
+                }
+            };
+            match question_type.as_deref() {
+                Some("multiple_choice") => {
+                    if let Err(message) = boss_protocol::OperatorAnswerType::validate_choices(&choices) {
+                        reader.error("choices", message);
+                    }
+                }
+                Some("yes_no" | "prompt") if !choices.is_empty() => {
+                    reader.error("choices", "choices are only valid for multiple-choice questions");
+                }
+                _ => {}
+            }
+            reader.finish()?;
+            to_json(&DesignQuestionProposalPayload {
+                question_type: question_type.unwrap_or_default(),
+                prompt: prompt.unwrap_or_default(),
+                heading: heading.unwrap_or_default(),
+                recommendation: recommendation.unwrap_or_default(),
+                choices,
             })
         }
         ProposalKind::AutomationOutcome => {

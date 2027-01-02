@@ -1750,6 +1750,12 @@ async fn every_kind_can_be_submitted() {
             ProposalKind::FollowupTask => {
                 json!({"proposed_name": "N", "proposed_description": "D", "rationale": "R"})
             }
+            ProposalKind::DesignQuestion => json!({
+                "question_type": "yes_no",
+                "prompt": "Gate extraction behind a flag?",
+                "heading": "rollout",
+                "recommendation": "Yes, so the change can be turned off.",
+            }),
             ProposalKind::AutomationOutcome => json!({"outcome": "skip", "reason": "clean"}),
             ProposalKind::PrCreated => json!({"pr_url": "https://github.com/o/r/pull/1"}),
             ProposalKind::ProjectPlan => json!({

@@ -1417,6 +1417,9 @@ mod tests {
             ProposalKind::FollowupTask => {
                 format!(r#"{{"proposed_name":"N{i}","proposed_description":"D{i}","rationale":"R{i}"}}"#)
             }
+            ProposalKind::DesignQuestion => {
+                format!(r#"{{"question_type":"yes_no","prompt":"P{i}","heading":"h{i}","recommendation":"R{i}"}}"#)
+            }
             ProposalKind::AutomationOutcome => format!(r#"{{"outcome":"skip","reason":"n{i}"}}"#),
             // `spinyfin/mono` matches `TEST_REPO_REMOTE_URL`, the repo every
             // `create_test_product` call in this module uses, so this

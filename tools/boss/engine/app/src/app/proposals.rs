@@ -93,6 +93,11 @@ boss_metrics::register_counter!(
     "SubmitProposal accepted a proposal of kind `followup_task`.",
 );
 boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_DESIGN_QUESTION,
+    "worker_proposals.submitted.design_question",
+    "SubmitProposal accepted a proposal of kind `design_question`.",
+);
+boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_AUTOMATION_OUTCOME,
     "worker_proposals.submitted.automation_outcome",
     "SubmitProposal accepted a proposal of kind `automation_outcome`.",
@@ -212,6 +217,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_BLOCKED);
     registry.register_counter(&PROPOSAL_SUBMITTED_DEFERRED_SCOPE);
     registry.register_counter(&PROPOSAL_SUBMITTED_FOLLOWUP_TASK);
+    registry.register_counter(&PROPOSAL_SUBMITTED_DESIGN_QUESTION);
     registry.register_counter(&PROPOSAL_SUBMITTED_AUTOMATION_OUTCOME);
     registry.register_counter(&PROPOSAL_SUBMITTED_PR_CREATED);
     registry.register_counter(&PROPOSAL_SUBMITTED_PROJECT_PLAN);
@@ -251,6 +257,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::Blocked => PROPOSAL_SUBMITTED_BLOCKED.inc(metrics),
         ProposalKind::DeferredScope => PROPOSAL_SUBMITTED_DEFERRED_SCOPE.inc(metrics),
         ProposalKind::FollowupTask => PROPOSAL_SUBMITTED_FOLLOWUP_TASK.inc(metrics),
+        ProposalKind::DesignQuestion => PROPOSAL_SUBMITTED_DESIGN_QUESTION.inc(metrics),
         ProposalKind::AutomationOutcome => PROPOSAL_SUBMITTED_AUTOMATION_OUTCOME.inc(metrics),
         ProposalKind::PrCreated => PROPOSAL_SUBMITTED_PR_CREATED.inc(metrics),
         ProposalKind::ProjectPlan => PROPOSAL_SUBMITTED_PROJECT_PLAN.inc(metrics),

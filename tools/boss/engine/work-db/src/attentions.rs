@@ -54,7 +54,7 @@ const DISMISSED_GROUP_CANNOT_BE_ACTIONED: &str = "a dismissed group cannot be ac
 ///   doc sections, so the anchor is part of the identity).
 /// - **followup** → `proposed_name` (the title is the human-meaningful
 ///   identity; re-phrased descriptions of the same proposal collapse).
-fn content_key(
+pub(crate) fn content_key(
     kind: &str,
     question_type: Option<&str>,
     prompt_text: Option<&str>,
@@ -488,6 +488,15 @@ impl WorkDb {
         self.query_vec(
             "SELECT g.id FROM attention_groups g
              WHERE g.kind = 'question' AND g.state IN ('open', 'partially_answered')
+             AND (
+                 g.collection_required = 0
+                 OR g.collection_complete_at IS NOT NULL
+                 OR EXISTS (
+                     SELECT 1 FROM work_executions we
+                     WHERE we.id = g.collection_execution_id
+                       AND we.status IN ('completed', 'failed', 'abandoned', 'cancelled', 'orphaned')
+                 )
+             )
              AND EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'answered')
              AND NOT EXISTS (SELECT 1 FROM attentions a WHERE a.group_id = g.id AND a.answer_state = 'open')",
             [],
@@ -545,69 +554,14 @@ impl WorkDb {
         &self,
         inputs: Vec<CreateAttentionInput>,
     ) -> Result<Option<(AttentionGroup, Vec<Attention>)>> {
-        let Some(first) = inputs.first() else {
+        if inputs.is_empty() {
             return Ok(None);
-        };
-
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        let group = resolve_or_create_group(&tx, first)?;
-        // `resolve_or_create_group` always returns a non-terminal group (it
-        // bumps past a closed one), so members can be appended safely.
-        debug_assert!(!group_is_terminal(&group.state));
-
-        // Seed the dedup set + ordinal counter from the group's existing
-        // members so re-runs are no-ops and ordinals stay monotonic.
-        let existing = {
-            let mut stmt = tx.prepare(&format!("SELECT {ATTN_COLS} FROM attentions WHERE group_id = ?1"))?;
-            collect_rows(stmt.query_map([group.id.as_str()], map_attention)?)?
-        };
-        let mut seen: HashSet<String> = existing
-            .iter()
-            .map(|a| {
-                content_key(
-                    &group.kind,
-                    a.question_type.as_deref(),
-                    a.prompt_text.as_deref(),
-                    a.source_anchor.as_deref(),
-                    a.proposed_name.as_deref(),
-                )
-            })
-            .collect();
-        let mut ordinal = existing.iter().map(|a| a.ordinal).max().unwrap_or(0);
-
-        let mut created = Vec::new();
-        for input in &inputs {
-            if input.kind != group.kind {
-                bail!(
-                    "attention kind {:?} does not match group {} kind {:?}",
-                    input.kind,
-                    group.id,
-                    group.kind
-                );
-            }
-            validate_member_input(input)?;
-            let key = content_key(
-                &group.kind,
-                input.question_type.as_deref(),
-                input.prompt_text.as_deref(),
-                input.source_anchor.as_deref(),
-                input.proposed_name.as_deref(),
-            );
-            // Skips both members already in the group and intra-batch dupes.
-            if !seen.insert(key) {
-                continue;
-            }
-            ordinal += 1;
-            created.push(insert_member(&tx, &group.id, ordinal, input)?);
-        }
-
-        recompute_group_state(&tx, &group.id, None, boss_protocol::LAST_STATUS_ACTOR_ENGINE)?;
-        let group = query_attention_group(&tx, &group.id)?
-            .with_context(|| format!("missing attention group after reconcile: {}", group.id))?;
+        let result = reconcile_attentions_in_tx(&tx, inputs)?;
         tx.commit()?;
-        Ok(Some((group, created)))
+        Ok(result)
     }
 
     /// List groups for `product_id`, newest first. Optional filters narrow
@@ -745,6 +699,15 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let group = resolve_group(&tx, id).require("attention group", id)?;
+        if group.kind == "question"
+            && crate::design_questions::collection_required(&tx, &group.id)?
+            && !crate::design_questions::collection_ready(&tx, &group.id)?
+        {
+            bail!(
+                "attention group {} is still collecting design questions; wait for the design worker to finish",
+                group.id
+            );
+        }
         match group.state.as_str() {
             // Idempotent: dismissing an already-dismissed group is a no-op.
             "dismissed" => {
@@ -797,61 +760,159 @@ impl WorkDb {
     ) -> Result<AttentionGroup> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let before = query_attention(&tx, member_id).require("attention", member_id)?;
-        let group = query_attention_group(&tx, &before.group_id)?
-            .with_context(|| format!("attention {member_id} references a missing group"))?;
-        if group_is_terminal(&group.state) {
-            bail!(
-                "attention group {} is {} {}; its members can no longer be changed",
-                group.id,
-                group.state,
-                TERMINAL_GROUP_REFUSAL_MARKER
-            );
-        }
-        if new_state == "answered" && group.kind == "question" && answer.is_none() {
-            bail!("answering a question attention requires an answer value");
-        }
-        // A yes/no question that names its two options is answered by the
-        // option's name or by the canonical tag; store only the canonical tag
-        // so downstream consumers (prerequisite creation, file-count bypass)
-        // see `yes` / `no`, and a typo fails instead of silently applying
-        // neither path.
-        let answer = match (new_state, answer) {
-            ("answered", Some(value)) if before.question_type.as_deref() == Some("yes_no") => {
-                let labels = before
-                    .choice_options
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<boss_protocol::AnswerOptionLabels>(raw).ok());
-                match labels {
-                    Some(labels) if value == labels.yes => Some("yes".to_owned()),
-                    Some(labels) if value == labels.no => Some("no".to_owned()),
-                    Some(labels) if value != "yes" && value != "no" => bail!(
-                        "answer {value:?} is not one of this question's options: {:?}, {:?} (or yes / no)",
-                        labels.yes,
-                        labels.no
-                    ),
-                    _ => Some(value),
-                }
-            }
-            (_, answer) => answer,
-        };
-        let answered_at = if new_state == "answered" {
-            Some(now_string())
-        } else {
-            None
-        };
-        tx.execute(
-            "UPDATE attentions
-                SET answer_state = ?2, answer = ?3, answered_at = ?4, answer_actor = ?5
-              WHERE id = ?1",
-            params![member_id, new_state, answer, answered_at, actor],
-        )?;
-        recompute_group_state(&tx, &group.id, reason, actor)?;
-        let group = query_attention_group(&tx, &group.id)?
-            .with_context(|| format!("missing attention group after update: {}", group.id))?;
+        let group = set_member_answer_state_in_tx(&tx, member_id, new_state, answer, actor, reason)?;
         tx.commit()?;
         Ok(group)
     }
+}
+
+/// Content-idempotent batch upsert used by the JSON-file reader and by
+/// `boss propose design-question`. Callers already hold the write transaction.
+pub(crate) fn reconcile_attentions_in_tx(
+    tx: &Connection,
+    inputs: Vec<CreateAttentionInput>,
+) -> Result<Option<(AttentionGroup, Vec<Attention>)>> {
+    let inputs = crate::design_questions::filter_settled_design_inputs(tx, inputs)?;
+    let Some(first) = inputs.first() else {
+        return Ok(None);
+    };
+
+    let group = if first.kind == "question"
+        && first.source_kind.as_deref() == Some("design_doc")
+        && first.group_id.as_deref().filter(|id| !id.is_empty()).is_none()
+        && let Some(project_id) = first.association_project_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(source_task_id) = first.source_task_id.as_deref().filter(|id| !id.is_empty())
+        && let Some(group_id) = crate::design_questions::open_design_group_id(tx, project_id, source_task_id)?
+    {
+        let group = resolve_group(tx, &group_id).require("attention group", &group_id)?;
+        if let Some(path) = first.source_doc_path.as_deref().filter(|path| !path.is_empty()) {
+            tx.execute(
+                "UPDATE attention_groups SET source_doc_path = ?2 WHERE id = ?1",
+                params![group.id, path],
+            )?;
+        }
+        group
+    } else {
+        resolve_or_create_group(tx, first)?
+    };
+    // `resolve_or_create_group` always returns a non-terminal group (it
+    // bumps past a closed one), so members can be appended safely.
+    debug_assert!(!group_is_terminal(&group.state));
+
+    // Seed the dedup set + ordinal counter from the group's existing
+    // members so re-runs are no-ops and ordinals stay monotonic.
+    let existing = {
+        let mut stmt = tx.prepare(&format!("SELECT {ATTN_COLS} FROM attentions WHERE group_id = ?1"))?;
+        collect_rows(stmt.query_map([group.id.as_str()], map_attention)?)?
+    };
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .map(|a| {
+            content_key(
+                &group.kind,
+                a.question_type.as_deref(),
+                a.prompt_text.as_deref(),
+                a.source_anchor.as_deref(),
+                a.proposed_name.as_deref(),
+            )
+        })
+        .collect();
+    let mut ordinal = existing.iter().map(|a| a.ordinal).max().unwrap_or(0);
+
+    let mut created = Vec::new();
+    for input in &inputs {
+        if input.kind != group.kind {
+            bail!(
+                "attention kind {:?} does not match group {} kind {:?}",
+                input.kind,
+                group.id,
+                group.kind
+            );
+        }
+        validate_member_input(input)?;
+        let key = content_key(
+            &group.kind,
+            input.question_type.as_deref(),
+            input.prompt_text.as_deref(),
+            input.source_anchor.as_deref(),
+            input.proposed_name.as_deref(),
+        );
+        // Skips both members already in the group and intra-batch dupes.
+        if !seen.insert(key) {
+            continue;
+        }
+        ordinal += 1;
+        created.push(insert_member(tx, &group.id, ordinal, input)?);
+    }
+
+    recompute_group_state(tx, &group.id, None, boss_protocol::LAST_STATUS_ACTOR_ENGINE)?;
+    let group = query_attention_group(tx, &group.id)?
+        .with_context(|| format!("missing attention group after reconcile: {}", group.id))?;
+    Ok(Some((group, created)))
+}
+
+/// Shared member-state transition for `answer_attention` /
+/// `dismiss_attention` / `withdraw_attention`. Refuses to mutate a member
+/// whose group is terminal, then recomputes and returns the group.
+pub(crate) fn set_member_answer_state_in_tx(
+    tx: &Connection,
+    member_id: &str,
+    new_state: &str,
+    answer: Option<String>,
+    actor: &str,
+    reason: Option<&str>,
+) -> Result<AttentionGroup> {
+    let before = query_attention(tx, member_id).require("attention", member_id)?;
+    let group = query_attention_group(tx, &before.group_id)?
+        .with_context(|| format!("attention {member_id} references a missing group"))?;
+    if group_is_terminal(&group.state) {
+        bail!(
+            "attention group {} is {} {}; its members can no longer be changed",
+            group.id,
+            group.state,
+            TERMINAL_GROUP_REFUSAL_MARKER
+        );
+    }
+    if new_state == "answered" && group.kind == "question" && answer.is_none() {
+        bail!("answering a question attention requires an answer value");
+    }
+    // A yes/no question that names its two options is answered by the
+    // option's name or by the canonical tag; store only the canonical tag
+    // so downstream consumers (prerequisite creation, file-count bypass)
+    // see `yes` / `no`, and a typo fails instead of silently applying
+    // neither path.
+    let answer = match (new_state, answer) {
+        ("answered", Some(value)) if before.question_type.as_deref() == Some("yes_no") => {
+            let labels = before
+                .choice_options
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<boss_protocol::AnswerOptionLabels>(raw).ok());
+            match labels {
+                Some(labels) if value == labels.yes => Some("yes".to_owned()),
+                Some(labels) if value == labels.no => Some("no".to_owned()),
+                Some(labels) if value != "yes" && value != "no" => bail!(
+                    "answer {value:?} is not one of this question's options: {:?}, {:?} (or yes / no)",
+                    labels.yes,
+                    labels.no
+                ),
+                _ => Some(value),
+            }
+        }
+        (_, answer) => answer,
+    };
+    let answered_at = if new_state == "answered" {
+        Some(now_string())
+    } else {
+        None
+    };
+    tx.execute(
+        "UPDATE attentions
+                SET answer_state = ?2, answer = ?3, answered_at = ?4, answer_actor = ?5
+              WHERE id = ?1",
+        params![member_id, new_state, answer, answered_at, actor],
+    )?;
+    recompute_group_state(tx, &group.id, reason, actor)?;
+    query_attention_group(tx, &group.id)?.with_context(|| format!("missing attention group after update: {}", group.id))
 }
 
 // ===========================================================================
@@ -872,7 +933,7 @@ pub struct ActionedAttentionGroup {
 }
 
 /// Load a group's members in display order within an open transaction.
-fn members_in_tx(conn: &Connection, group_id: &str) -> Result<Vec<Attention>> {
+pub(crate) fn members_in_tx(conn: &Connection, group_id: &str) -> Result<Vec<Attention>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {ATTN_COLS} FROM attentions WHERE group_id = ?1 ORDER BY ordinal ASC, id ASC"
     ))?;
@@ -1147,6 +1208,13 @@ fn action_question_group(
                 ));
             }
             Err(err) => {
+                // Proposal-backed design-question groups only produce their
+                // answer revision against the still-open design PR. Without
+                // that PR, leave the group untouched for recovery instead of
+                // seeding a new design task or chore.
+                if crate::design_questions::collection_required(conn, &group.id)? {
+                    return Err(err);
+                }
                 // Fall back to a fresh design task only when the gate refused
                 // (the source doc has no open PR to revise). The gate's checks
                 // run before it inserts anything, so the transaction is still

@@ -4,11 +4,12 @@
 //! Two structured producers feed the engine-owned store
 //! ([`WorkDb::reconcile_attentions`]):
 //!
-//! - **Questions** — a `kind=design` worker emits a sibling questions
-//!   manifest at `<slug>.attentions.json` next to its design doc. When the
-//!   design PR is detected (or merged), [`reconcile_design_doc_questions`]
-//!   fetches the manifest from the PR branch, parses it, and upserts a
-//!   `question|{project_id}|doc:{path}` group plus its members.
+//! - **Questions** — a design worker sends questions with
+//!   `boss propose design-question`. [`reconcile_design_doc_questions`] also
+//!   reads a sibling `<slug>.attentions.json` from already-open design PRs,
+//!   sharing the same group identity and `content_key` so a PR with both does
+//!   not double-ask. Open members are withdrawn only from a successful
+//!   snapshot.
 //! - **Followups** — an implementation worker proposes follow-ups with
 //!   `boss propose followup-task`, which upserts a `followup|{task_id}`
 //!   group synchronously. At completion, [`reconcile_task_followups`] also
@@ -96,94 +97,64 @@ fn reconcile_and_log(
 
 // ── Questions: design-doc manifest ──────────────────────────────────────────
 
-/// Fired from `completion::finalize_pr_transition` for a `kind=design` task.
-/// Scans the PR for its single design doc, fetches the sibling
-/// `<slug>.attentions.json` from the PR branch, and upserts the question
-/// group + members. Returns the group and the members newly inserted on this
-/// call (so the caller can push `AttentionCreated`), or `None` when there is
-/// no manifest / no new questions. All failures are logged and swallowed —
-/// they must never mask the surrounding PR transition.
+#[derive(Debug)]
+enum ManifestLoad {
+    Found {
+        inputs: Vec<CreateAttentionInput>,
+        complete: bool,
+    },
+    Absent,
+    Failed,
+}
+
+/// Fired from `completion::finalize_pr_transition` for a design or a
+/// revision of a design. Withdraws open members using only positive
+/// evidence from this execution (a successfully read manifest and/or its
+/// design-question proposals), then upserts the manifest entries still on
+/// already-open PRs. Missing and failed manifest reads leave existing
+/// questions untouched.
 pub async fn reconcile_design_doc_questions(
     work_db: &WorkDb,
     task_id: &str,
+    execution_id: &str,
     project_id: &str,
     pr_url: &str,
     merged: bool,
 ) -> Option<(AttentionGroup, Vec<Attention>)> {
-    let scan = design_detector::scan_pr(
+    let source_task_id = work_db.design_question_source_task_id(task_id).ok().flatten()?;
+    let allow_doc_only_manifest_pairing = work_db.doc_only_manifest_pairing_enabled().unwrap_or(true);
+    let load = load_design_question_manifest(
         task_id,
+        &source_task_id,
+        project_id,
         pr_url,
-        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+        merged,
+        allow_doc_only_manifest_pairing,
     )
-    .await?;
-    let doc_path = scan.doc_path?;
-    let manifest_path = sibling_manifest_path(&doc_path)?;
-    let (owner, repo) = match parse_owner_repo_from_pr_url(pr_url) {
-        Some(or) => or,
-        None => {
-            tracing::warn!(
-                task_id,
-                pr_url,
-                "attentions detector: cannot parse owner/repo from PR URL; skipping question manifest"
-            );
-            return None;
-        }
-    };
-
-    // Prefer the head branch while the PR is open (the doc lives there);
-    // prefer the base branch once merged (the head may be deleted). Try both
-    // so a fast create-and-merge still resolves.
-    let mut branches: Vec<String> = Vec::new();
-    let (primary, secondary) = if merged {
-        (scan.base_ref_name.clone(), scan.head_ref_name.clone())
-    } else {
-        (scan.head_ref_name.clone(), scan.base_ref_name.clone())
-    };
-    for b in [primary, secondary].into_iter().flatten() {
-        if !b.is_empty() && !branches.contains(&b) {
-            branches.push(b);
-        }
-    }
-
-    let mut found: Option<(String, String)> = None;
-    for branch in &branches {
-        match boss_github::contents::fetch_repo_file(&owner, &repo, &manifest_path, branch).await {
-            Ok(Some(content)) => {
-                found = Some((content, branch.clone()));
-                break;
-            }
-            Ok(None) => {}
-            Err(err) => {
+    .await;
+    let inputs = match load {
+        ManifestLoad::Found { inputs, complete } => {
+            let manifest = complete.then_some(inputs.as_slice());
+            if let Err(err) = work_db.withdraw_dropped_design_questions(task_id, execution_id, manifest) {
                 tracing::warn!(
                     task_id,
-                    manifest_path,
-                    branch,
                     ?err,
-                    "attentions detector: failed to fetch question manifest"
+                    "attentions detector: failed to withdraw dropped design questions"
                 );
             }
+            inputs
         }
-    }
-    let (raw, branch) = found?;
-
-    let entries = match parse_question_manifest(&raw) {
-        Ok(entries) => entries,
-        Err(err) => {
-            tracing::warn!(
-                task_id,
-                manifest_path,
-                ?err,
-                "attentions detector: question manifest is not valid JSON; skipping"
-            );
-            return None;
+        ManifestLoad::Absent | ManifestLoad::Failed => {
+            if let Err(err) = work_db.withdraw_dropped_design_questions(task_id, execution_id, None) {
+                tracing::warn!(
+                    task_id,
+                    ?err,
+                    "attentions detector: failed to preserve design questions"
+                );
+            }
+            Vec::new()
         }
     };
-
-    let repo_remote_url = format!("https://github.com/{owner}/{repo}");
-    let inputs: Vec<CreateAttentionInput> = entries
-        .iter()
-        .filter_map(|entry| build_question_input(entry, project_id, task_id, &doc_path, &repo_remote_url, &branch))
-        .collect();
     if inputs.is_empty() {
         return None;
     }
@@ -211,14 +182,112 @@ pub async fn reconcile_design_doc_questions(
     )
 }
 
+async fn load_design_question_manifest(
+    task_id: &str,
+    source_task_id: &str,
+    project_id: &str,
+    pr_url: &str,
+    merged: bool,
+    allow_doc_only_manifest_pairing: bool,
+) -> ManifestLoad {
+    let Some(scan) = design_detector::scan_pr(task_id, pr_url, allow_doc_only_manifest_pairing).await else {
+        return ManifestLoad::Failed;
+    };
+    let Some(doc_path) = scan.doc_path else {
+        return ManifestLoad::Absent;
+    };
+    let Some(manifest_path) = sibling_manifest_path(&doc_path) else {
+        return ManifestLoad::Absent;
+    };
+    let Some((owner, repo)) = parse_owner_repo_from_pr_url(pr_url) else {
+        tracing::warn!(
+            task_id,
+            pr_url,
+            "attentions detector: cannot parse owner/repo from PR URL; skipping question manifest"
+        );
+        return ManifestLoad::Failed;
+    };
+
+    // Prefer the head branch while the PR is open (the doc lives there);
+    // prefer the base branch once merged (the head may be deleted). Try both
+    // so a fast create-and-merge still resolves.
+    let mut branches: Vec<String> = Vec::new();
+    let (primary, secondary) = if merged {
+        (scan.base_ref_name.clone(), scan.head_ref_name.clone())
+    } else {
+        (scan.head_ref_name.clone(), scan.base_ref_name.clone())
+    };
+    for b in [primary, secondary].into_iter().flatten() {
+        if !b.is_empty() && !branches.contains(&b) {
+            branches.push(b);
+        }
+    }
+
+    let mut found: Option<(String, String)> = None;
+    let mut saw_error = false;
+    for branch in &branches {
+        match boss_github::contents::fetch_repo_file(&owner, &repo, &manifest_path, branch).await {
+            Ok(Some(content)) => {
+                found = Some((content, branch.clone()));
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                saw_error = true;
+                tracing::warn!(
+                    task_id,
+                    manifest_path,
+                    branch,
+                    ?err,
+                    "attentions detector: failed to fetch question manifest"
+                );
+            }
+        }
+    }
+    let Some((raw, branch)) = found else {
+        return if saw_error {
+            ManifestLoad::Failed
+        } else {
+            ManifestLoad::Absent
+        };
+    };
+
+    let entries = match parse_question_manifest(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(
+                task_id,
+                manifest_path,
+                ?err,
+                "attentions detector: question manifest is not valid JSON; skipping"
+            );
+            return ManifestLoad::Failed;
+        }
+    };
+
+    let repo_remote_url = format!("https://github.com/{owner}/{repo}");
+    let mut complete = true;
+    let inputs: Vec<CreateAttentionInput> = entries
+        .iter()
+        .filter_map(|entry| {
+            let input = build_question_input(entry, project_id, source_task_id, &doc_path, &repo_remote_url, &branch);
+            if input.is_none() {
+                complete = false;
+            }
+            input
+        })
+        .collect();
+    ManifestLoad::Found { inputs, complete }
+}
+
 /// Build a `question` [`CreateAttentionInput`] from a manifest entry, or
 /// `None` when the entry is malformed (unknown `question_type`, empty prompt,
-/// or a `multiple_choice` with no choices). Filtering here keeps the store's
-/// batch reconcile from aborting on a single bad entry.
+/// or a `multiple_choice` with no choices). `source_task_id` is the design
+/// chain's stable root so a pointer change cannot fork the group.
 fn build_question_input(
     entry: &QuestionManifestEntry,
     project_id: &str,
-    task_id: &str,
+    source_task_id: &str,
     doc_path: &str,
     repo_remote_url: &str,
     branch: &str,
@@ -252,7 +321,7 @@ fn build_question_input(
             .kind("question")
             .association_project_id(project_id)
             .source_kind("design_doc")
-            .source_task_id(task_id)
+            .source_task_id(source_task_id)
             .source_doc_path(doc_path)
             .source_doc_repo_remote_url(repo_remote_url)
             .source_doc_branch(branch)

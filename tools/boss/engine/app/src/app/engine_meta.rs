@@ -1070,6 +1070,7 @@ async fn apply_driver_flags(server_state: &Arc<ServerState>, name: &str, enabled
         || name == boss_feature_flags::FOLLOWUP_KEEP_ORIGIN_PROJECT_FLAG
         || name == boss_feature_flags::COORDINATOR_THREAD_TOPIC_GROUPING_FLAG
         || name == boss_work_db::flags::SCOPED_BOARD_REFRESH.name
+        || name == boss_work_db::flags::DESIGN_QUESTION_CARDS.name
     {
         server_state.work_db.set_metadata(name, &enabled.to_string())?;
     }

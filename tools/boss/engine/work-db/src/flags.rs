@@ -56,6 +56,17 @@ boss_feature_flags::declare_flags! {
         added_on: boss_feature_flags::FlagDate::new(2026, 12, 31),
     };
 
+    /// Project `boss propose design-question` onto the design's card.
+    pub const DESIGN_QUESTION_CARDS: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "design_question_cards",
+        description: "Stage design questions from `boss propose design-question` onto the design's \
+             card and keep the design in review while they are open. DEFAULT ON. Turn off to store \
+             the proposal without a card; the JSON-file reader still works.",
+        category: "work",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+    };
     /// Unpinned OpenRouter work over the worker maximum overflows onto remaining
     /// eligible drivers. Off restores waiting at the OpenRouter maximum.
     pub const OPENROUTER_CONCURRENCY_OVERFLOW: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {

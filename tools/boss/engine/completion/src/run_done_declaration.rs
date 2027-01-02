@@ -2107,7 +2107,7 @@ async fn run_declared_delivery_doc_link_detection(
 
         if let Some((group, created)) = collaborators
             .attentions_detection
-            .reconcile_design_doc_questions(work_db, &task.id, project_id, pr_url, false)
+            .reconcile_design_doc_questions(work_db, &task.id, &execution.id, project_id, pr_url, false)
             .await
         {
             for attention in created {
@@ -2121,6 +2121,46 @@ async fn run_declared_delivery_doc_link_detection(
                     )
                     .await;
             }
+        }
+        if task.kind == TaskKind::Design
+            && let Err(err) = work_db.complete_design_question_collection(&task.id, &execution.id, pr_url)
+        {
+            tracing::warn!(
+                task_id = %task.id,
+                ?err,
+                "failed to mark design-question collection complete"
+            );
+        }
+    }
+
+    if task.kind == TaskKind::Revision
+        && let Some(ref project_id) = task.project_id
+    {
+        let scan_allowed = work_db.design_question_revision_scan_allowed(&task.id).unwrap_or(false);
+        if scan_allowed
+            && let Some((group, created)) = collaborators
+                .attentions_detection
+                .reconcile_design_doc_questions(work_db, &task.id, &execution.id, project_id, pr_url, false)
+                .await
+        {
+            for attention in created {
+                publisher
+                    .publish_frontend_event_on_product(
+                        &task.product_id,
+                        FrontendEvent::AttentionCreated {
+                            attention,
+                            group: group.clone(),
+                        },
+                    )
+                    .await;
+            }
+        }
+        if let Err(err) = work_db.complete_design_question_collection(&task.id, &execution.id, pr_url) {
+            tracing::warn!(
+                task_id = %task.id,
+                ?err,
+                "failed to mark design-question collection complete"
+            );
         }
     }
 
@@ -2450,6 +2490,183 @@ mod main_red_finalize_tests {
                 .contains("Could not read main CI status"),
             "expected loud failure diagnostic on task, got: {:?}",
             rev.blocked_detail
+        );
+    }
+
+    #[tokio::test]
+    async fn design_question_revision_scan_requires_design_chain_and_flag() {
+        use crate::work::CreateProjectInput;
+        use boss_execution_contracts::NoopExecutionPublisher;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDetection(AtomicUsize);
+
+        #[async_trait]
+        impl boss_observation_contracts::AttentionsDetection for CountingDetection {
+            async fn reconcile_design_doc_questions(
+                &self,
+                _: &crate::work::WorkDb,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> boss_observation_contracts::AttentionsCreated {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+
+            async fn reconcile_task_followups(
+                &self,
+                _: &crate::work::WorkDb,
+                _: &str,
+                _: &str,
+                _: Option<&std::path::Path>,
+            ) -> boss_observation_contracts::AttentionsCreated {
+                None
+            }
+        }
+
+        let db = Arc::new(WorkDb::open_in_memory().unwrap());
+        let product = db
+            .create_product(CreateProductInput {
+                name: "Mono".into(),
+                repo_remote_url: Some("https://github.com/spinyfin/mono.git".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Design")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let design = db
+            .list_tasks(&product.id, Some(&project.id), None, false)
+            .unwrap()
+            .into_iter()
+            .find(|task| task.kind == TaskKind::Design)
+            .unwrap();
+        let pr_url = "https://github.com/spinyfin/mono/pull/500";
+        db.update_work_item(
+            &design.id,
+            boss_protocol::WorkItemPatch {
+                status: Some(TaskStatus::InReview.as_str().to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&design.id)
+                    .description("design revision")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let revision_execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+
+        let detection = Arc::new(CountingDetection(AtomicUsize::new(0)));
+        let mut collaborators = CompletionCollaborators::noop();
+        collaborators.attentions_detection = detection.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let flags = crate::feature_flags::FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        let publisher = NoopExecutionPublisher;
+
+        run_declared_delivery_doc_link_detection(
+            &db,
+            &collaborators,
+            &publisher,
+            &flags,
+            dir.path(),
+            &revision_execution,
+            pr_url,
+        )
+        .await;
+        assert_eq!(detection.0.load(Ordering::SeqCst), 1);
+
+        db.set_metadata(boss_work_db::flags::DESIGN_QUESTION_CARDS.name, "false")
+            .unwrap();
+        run_declared_delivery_doc_link_detection(
+            &db,
+            &collaborators,
+            &publisher,
+            &flags,
+            dir.path(),
+            &revision_execution,
+            pr_url,
+        )
+        .await;
+        assert_eq!(
+            detection.0.load(Ordering::SeqCst),
+            1,
+            "flag-off design revisions must not invoke the detector"
+        );
+
+        let chore = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Implementation")
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        db.update_work_item(
+            &chore.id,
+            boss_protocol::WorkItemPatch {
+                status: Some(TaskStatus::InReview.as_str().to_owned()),
+                pr_url: Some(pr_url.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let implementation_revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&chore.id)
+                    .description("implementation revision")
+                    .build(),
+                &checker,
+            )
+            .unwrap();
+        let implementation_execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&implementation_revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        run_declared_delivery_doc_link_detection(
+            &db,
+            &collaborators,
+            &publisher,
+            &flags,
+            dir.path(),
+            &implementation_execution,
+            pr_url,
+        )
+        .await;
+        assert_eq!(
+            detection.0.load(Ordering::SeqCst),
+            1,
+            "implementation revisions must not invoke the design detector"
         );
     }
 

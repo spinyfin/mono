@@ -158,11 +158,13 @@ impl AttentionsDetection for CoreDocDetection {
         &self,
         work_db: &WorkDb,
         task_id: &str,
+        execution_id: &str,
         project_id: &str,
         pr_url: &str,
         merged: bool,
     ) -> AttentionsCreated {
-        attentions_detector::reconcile_design_doc_questions(work_db, task_id, project_id, pr_url, merged).await
+        attentions_detector::reconcile_design_doc_questions(work_db, task_id, execution_id, project_id, pr_url, merged)
+            .await
     }
 
     async fn reconcile_task_followups(

@@ -99,6 +99,17 @@ pub(crate) enum ProposeCommand {
     /// client" --description-file d.md --effort small --work-kind task
     /// --rationale "observed transient 5xx during this task"`
     FollowupTask(FollowupTaskArgs),
+    /// Ask a design-doc question for the repo owner. Applied synchronously:
+    /// the question lands on the design's card (yes/no, multiple-choice, or
+    /// free text) and the design stays in review. Answers collect into one
+    /// revision. Keep the question in the document itself, with a
+    /// recommendation.
+    ///
+    /// Examples:
+    /// `boss propose design-question --type yes-no --question "Gate behind a flag?" --heading rollout --recommendation "Yes, so it can be turned off."`
+    /// `boss propose design-question --type multiple-choice --question "One table or two?" --choices one --choices two --heading data-model --recommendation "One table."`
+    /// `boss propose design-question --type prompt --question "What timeout?" --heading timeouts --recommendation "30s."`
+    DesignQuestion(DesignQuestionArgs),
     /// Record scope you consciously decided not to deliver from this run's
     /// task, classified explicitly as `later` work (routed to candidates and
     /// reviewer triage) or `blocked` here (recorded as an origin gap or one
@@ -703,6 +714,50 @@ pub(crate) struct FollowupTaskArgs {
     common: IdempotencyArgs,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum DesignQuestionTypeArg {
+    YesNo,
+    MultipleChoice,
+    Prompt,
+}
+
+impl DesignQuestionTypeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::YesNo => "yes_no",
+            Self::MultipleChoice => "multiple_choice",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct DesignQuestionArgs {
+    /// `yes-no`, `multiple-choice`, or `prompt` (free text).
+    #[arg(long = "type", value_enum)]
+    question_type: DesignQuestionTypeArg,
+
+    /// The question shown on the design's card.
+    #[arg(long)]
+    question: String,
+
+    /// Design-doc heading this question is about.
+    #[arg(long)]
+    heading: String,
+
+    /// Recommended answer, shown with the question.
+    #[arg(long)]
+    recommendation: String,
+
+    /// Options for `--type multiple-choice`. Repeat the flag. Invalid on
+    /// yes/no and prompt questions.
+    #[arg(long = "choices")]
+    choices: Vec<String>,
+
+    #[command(flatten)]
+    common: IdempotencyArgs,
+}
+
 #[derive(Debug, Clone, Args)]
 pub(crate) struct AutomationOutcomeArgs {
     /// The task id you created for this triage pass. Mutually exclusive
@@ -1094,6 +1149,7 @@ pub(crate) enum ProposalKindArg {
     Blocked,
     DeferredScope,
     FollowupTask,
+    DesignQuestion,
     AutomationOutcome,
     PrCreated,
     ProjectPlan,
@@ -1125,6 +1181,7 @@ impl From<ProposalKindArg> for ProposalKind {
             ProposalKindArg::Blocked => ProposalKind::Blocked,
             ProposalKindArg::DeferredScope => ProposalKind::DeferredScope,
             ProposalKindArg::FollowupTask => ProposalKind::FollowupTask,
+            ProposalKindArg::DesignQuestion => ProposalKind::DesignQuestion,
             ProposalKindArg::AutomationOutcome => ProposalKind::AutomationOutcome,
             ProposalKindArg::PrCreated => ProposalKind::PrCreated,
             ProposalKindArg::ProjectPlan => ProposalKind::ProjectPlan,
@@ -1323,8 +1380,8 @@ fn render_project_plan(args: &ProjectPlanArgs) -> Result<(), CliError> {
 fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Value, Option<String>), CliError> {
     use boss_protocol::{
         AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
-        EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload, PrCreatedProposalPayload,
-        ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
+        DesignQuestionProposalPayload, EffortEscalationProposalPayload, EffortLevel, FollowupTaskProposalPayload,
+        PrCreatedProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload, RunDoneProposalPayload,
     };
 
     Ok(match command {
@@ -1385,6 +1442,18 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
                 args.common.idempotency_key,
             )
         }
+        ProposeCommand::DesignQuestion(args) => (
+            ProposalKind::DesignQuestion,
+            serde_json::to_value(DesignQuestionProposalPayload {
+                question_type: args.question_type.as_str().to_owned(),
+                prompt: args.question,
+                heading: args.heading,
+                recommendation: args.recommendation,
+                choices: args.choices,
+            })
+            .map_err(CliError::internal)?,
+            args.common.idempotency_key,
+        ),
         ProposeCommand::AutomationOutcome(args) => {
             let payload = match (args.produced_task, args.skip, args.reason) {
                 (Some(task_id), false, None) => AutomationOutcomeProposalPayload::ProducedTask { task_id },
@@ -2370,6 +2439,11 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::FollowupTask, "rationale") => Some("--rationale"),
         (ProposalKind::FollowupTask, "proposed_effort") => Some("--effort"),
         (ProposalKind::FollowupTask, "proposed_work_kind") => Some("--work-kind"),
+        (ProposalKind::DesignQuestion, "question_type") => Some("--type"),
+        (ProposalKind::DesignQuestion, "prompt") => Some("--question"),
+        (ProposalKind::DesignQuestion, "heading") => Some("--heading"),
+        (ProposalKind::DesignQuestion, "recommendation") => Some("--recommendation"),
+        (ProposalKind::DesignQuestion, "choices") => Some("--choices"),
         (ProposalKind::AutomationOutcome, "outcome") => Some("--produced-task / --skip"),
         (ProposalKind::AutomationOutcome, "task_id") => Some("--produced-task"),
         (ProposalKind::AutomationOutcome, "reason") => Some("--reason"),

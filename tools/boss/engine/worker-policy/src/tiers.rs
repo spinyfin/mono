@@ -95,6 +95,7 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
         ProposalKind::Attention
         | ProposalKind::Blocked
         | ProposalKind::DeferredScope
+        | ProposalKind::DesignQuestion
         | ProposalKind::AutomationOutcome
         | ProposalKind::PrCreated
         | ProposalKind::ProjectPlan

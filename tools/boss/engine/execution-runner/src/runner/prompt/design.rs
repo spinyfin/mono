@@ -216,23 +216,24 @@ pub(super) fn compose_design_postmortem_directive(
     out
 }
 
-/// Attentions question-manifest emission instruction (design:
+/// Open-question instruction for a design worker (design:
 /// `tools/boss/docs/designs/attentions.md`, "Creation pipeline"). Appended
 /// to the `project_design` directive: a design worker that has genuine open
-/// questions for the human emits a sibling `<slug>.attentions.json` manifest
-/// next to the doc. The engine's `DesignDetector` parses it off the PR
-/// branch and upserts an inline question group the human answers in the doc
-/// viewer, batched into a single revision.
+/// questions for the human sends them with `"$BOSS_BIN" propose design-question`.
+/// The engine stages them onto the design's card; answers collect into one
+/// revision while the design stays in review.
 fn design_questions_manifest_block() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let mut out = String::new();
-    out.push_str("- OPTIONAL — open questions for the human: if, while writing the doc, you have specific decisions you want a human to make (yes/no calls, multiple-choice forks, or free-text prompts), emit a **questions manifest** as a sibling file next to the design doc — the same path with the `.md` extension replaced by `.attentions.json` (e.g. `…/designs/<slug>.attentions.json`).\n");
-    out.push_str("  - The file is a JSON array. Each entry is an object:\n");
-    out.push_str("    - `question_type` (required): one of `yes_no` | `multiple_choice` | `prompt` (free text).\n");
-    out.push_str("    - `prompt` (required): the question shown to the human.\n");
-    out.push_str("    - `choices` (required only for `multiple_choice`): a JSON array of option strings.\n");
-    out.push_str("    - `anchor` (optional but encouraged): the heading slug the question is about, so it renders next to the relevant section.\n");
-    out.push_str("  - Example: `[{\"question_type\":\"yes_no\",\"prompt\":\"Gate extraction behind a flag?\",\"anchor\":\"rollout\"},{\"question_type\":\"multiple_choice\",\"prompt\":\"One table or two?\",\"choices\":[\"one\",\"two\"],\"anchor\":\"data-model\"}]`\n");
-    out.push_str("  - Only emit this when you genuinely need the human to decide something; omit the file entirely otherwise. Do NOT restate the doc's \"Risks / open questions\" prose here — the manifest is just the machine-actionable subset you want answered. The engine batches all entries into one group, so answering them yields a single doc revision.\n");
+    out.push_str(&format!("- OPTIONAL — open questions for the human: if, while writing the doc, you have specific decisions you want a human to make (yes/no calls, multiple-choice forks, or free-text prompts), send each one with `{boss} propose design-question`.\n"));
+    out.push_str("  - Required flags: `--type yes-no|multiple-choice|prompt`, `--question` (the question shown on the card), `--heading` (the document heading the question is about), `--recommendation` (your recommended answer).\n");
+    out.push_str("  - For `--type multiple-choice`, repeat `--choices` once per option (at least two).\n");
+    out.push_str("  - Examples:\n");
+    out.push_str(&format!("    `{boss} propose design-question --type yes-no --question \"Gate extraction behind a flag?\" --heading rollout --recommendation \"Yes, so the change can be turned off.\"`\n"));
+    out.push_str(&format!("    `{boss} propose design-question --type multiple-choice --question \"One table or two?\" --choices one --choices two --heading data-model --recommendation \"One table.\"`\n"));
+    out.push_str(&format!("    `{boss} propose design-question --type prompt --question \"What timeout should we use?\" --heading timeouts --recommendation \"30s.\"`\n"));
+    out.push_str("  - Also write each question in the document itself, with the same recommendation. The command is the machine-actionable copy; the document is what a reviewer reads.\n");
+    out.push_str("  - Only send these when you genuinely need the human to decide something. Do NOT restate the doc's \"Risks / open questions\" prose as commands. The engine keeps the design in review and batches answers into one revision. A later revision that drops a question withdraws it.\n");
     out
 }
 
@@ -348,6 +349,13 @@ pub(super) const PROJECT_PLAN_SCOPE_REQUIREMENTS_WITH_UNREQUESTED_CHECK: &str = 
 #[cfg(test)]
 mod plan_prompt_tests {
     use super::*;
+
+    #[test]
+    fn design_questions_use_the_command_without_a_manifest_file() {
+        let directive = compose_design_directive(None, None, true);
+        assert!(directive.contains("propose design-question"));
+        assert!(!directive.contains(".attentions.json"));
+    }
 
     #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
