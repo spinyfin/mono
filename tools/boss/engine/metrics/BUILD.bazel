@@ -67,6 +67,7 @@ rust_test(
         "//tools/boss/engine/callback-loops",
         "//tools/boss/engine/callback-registry",
         "//tools/boss/engine/metrics-registry:metrics_registry",
+        "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/log-files",
         "//tools/boss/protocol",

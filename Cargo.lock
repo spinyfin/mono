@@ -2752,6 +2752,7 @@ dependencies = [
  "boss-engine-utils",
  "boss-log-files",
  "boss-protocol",
+ "boss-task-scope",
  "serde",
  "serde_json",
  "tempfile",

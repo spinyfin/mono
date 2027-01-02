@@ -79,6 +79,8 @@ pub fn spawn_sampler(
     spawn_fixed(
         TaskScope,
         Callback::named("host_load_sampler"),
+        // After a stall (machine sleep) one fresh sample is wanted, not a
+        // burst of catch-up samples.
         FixedTimer::ticks(config.interval).missed_tick_behavior(tokio::time::MissedTickBehavior::Skip),
         move || {
             let state = Arc::clone(&state);

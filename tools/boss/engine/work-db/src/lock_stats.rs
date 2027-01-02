@@ -222,6 +222,11 @@ fn returned_with<T>(stats: &LockStats, result: anyhow::Result<T>) -> anyhow::Res
     })
 }
 
+/// Serializes tests that record into or drain the process-wide lock-stats
+/// and read-volume windows.
+#[cfg(test)]
+pub(crate) static GLOBAL_TEST: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 #[path = "lock_stats_busy_tests.rs"]
 mod busy_tests;
@@ -229,8 +234,6 @@ mod busy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static GLOBAL_TEST: Mutex<()> = Mutex::new(());
     use crate::test_support::log_capture;
 
     #[track_caller]
@@ -403,21 +406,28 @@ mod callback_tests {
     use super::*;
     use boss_engine_callback_registry::{CallbackRegistry, FixtureDriver, StatementCoverage};
 
-    #[tokio::test]
-    async fn fixture_summary_publishes_and_drains_the_real_window() {
-        let metrics = Arc::new(Registry::new());
-        register_metrics(&metrics);
-        crate::db_diagnostics::read_volume::register_metrics(&metrics);
-        DB_LOCK_LONGEST_HOLD_MS.set(&metrics, -1);
-        let registry = CallbackRegistry::for_fixtures();
-        let handle = registry.sync_scope(|| spawn_summary_task(metrics.clone()));
-        tokio::task::yield_now().await;
-        assert_eq!(metrics.gauge_value("db_lock.longest_hold_ms"), Some(-1));
-        global().record_timing(std::panic::Location::caller(), Duration::from_millis(123));
-        let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
-        driver.invoke_all().await;
-        assert!(metrics.gauge_value("db_lock.longest_hold_ms").unwrap() >= 123);
-        assert!(metrics.counter_value("db_lock.timing_events").unwrap() > 0);
-        handle.abort();
+    #[test]
+    fn fixture_summary_publishes_and_drains_the_real_window() {
+        let _serial = GLOBAL_TEST.lock().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let metrics = Arc::new(Registry::new());
+                register_metrics(&metrics);
+                crate::db_diagnostics::read_volume::register_metrics(&metrics);
+                DB_LOCK_LONGEST_HOLD_MS.set(&metrics, -1);
+                let registry = CallbackRegistry::for_fixtures();
+                let handle = registry.sync_scope(|| spawn_summary_task(metrics.clone()));
+                tokio::task::yield_now().await;
+                assert_eq!(metrics.gauge_value("db_lock.longest_hold_ms"), Some(-1));
+                global().record_timing(std::panic::Location::caller(), Duration::from_millis(123));
+                let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+                driver.invoke_all().await;
+                assert!(metrics.gauge_value("db_lock.longest_hold_ms").unwrap() >= 123);
+                assert!(metrics.counter_value("db_lock.timing_events").unwrap() > 0);
+                handle.abort();
+            });
     }
 }

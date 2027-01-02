@@ -771,6 +771,8 @@ pub fn spawn_stage_stalled_detector(
     spawn_fixed(
         TaskScope,
         Callback::named("stage_stalled_detector"),
+        // Stagger startup so an engine bring-up isn't paying for this
+        // sweep while the rest of init is still running.
         FixedTimer::after_pass(interval).initial_delay(interval),
         move || {
             let index = index.clone();
