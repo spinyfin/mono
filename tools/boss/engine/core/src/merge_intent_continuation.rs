@@ -322,13 +322,27 @@ async fn assess_comparison(
         Ok(Decision::NeedsOwnerJudgement(escalation)) => {
             match kind {
                 ReviewKind::Repair => {
-                    let note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
+                    let mut note = escalation.ending.map(|note| *note).unwrap_or_else(|| {
                         boss_work_db::merge_request_ended::legacy_explanation(
                             approved,
                             head,
                             &format!("{}\n{}", escalation.reason, escalation.detail),
                         )
                     });
+                    if note.reason == boss_protocol::MergeRequestEndReason::OutsideScope
+                        && !note.files.is_empty()
+                        && let Some(assessment) = broken_main::try_start_broken_main_exception(
+                            db,
+                            intent,
+                            head,
+                            delta_review,
+                            &mut note,
+                            &broken_main::LiveMainTestEvidenceProbe,
+                        )
+                        .await?
+                    {
+                        return Ok(assessment);
+                    }
                     db.end_merge_request_after_repair(&intent.id, &note)?;
                     return Ok(Assessment::Progress);
                 }

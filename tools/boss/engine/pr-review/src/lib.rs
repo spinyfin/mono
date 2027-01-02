@@ -103,7 +103,8 @@ pub use supervisor_types::{
     SupervisorVerdict, VerdictIdError, scope_reason_is_well_formed,
 };
 pub use types::{
-    PrReviewContext, RegressionCheck, RemediationReviewContext, ReviewCoverage, ReviewFinding, ReviewFindingCategory,
-    ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity, ReviewResult, ReviewScope, ReviewerReport,
-    ReviewerReportFinding, leaf_finding_id, leaf_finding_role, resolution_fields_error,
+    BrokenMainTestExceptionContext, PrReviewContext, RegressionCheck, RemediationReviewContext, ReviewCoverage,
+    ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution, ReviewFindingSeverity,
+    ReviewResult, ReviewScope, ReviewerReport, ReviewerReportFinding, leaf_finding_id, leaf_finding_role,
+    resolution_fields_error,
 };

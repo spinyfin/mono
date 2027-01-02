@@ -399,6 +399,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_freshness::migrate,
         },
         Migration {
+            id: crate::merge::broken_main_test_exception::MIGRATION_ID.into(),
+            apply: crate::merge::broken_main_test_exception::migrate,
+        },
+        Migration {
             id: "20261229_0000_merge_intent_review_runs".into(),
             apply: crate::merge::merge_intent_review_runs::migrate,
         },

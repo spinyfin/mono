@@ -1135,7 +1135,18 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
         intent.head_bounce.as_ref().unwrap().reason,
         MergeHeadBounceReason::ReviewedCommitsRewritten
     );
-    assert_eq!(card.merge_popover_status.unwrap().ended_request, Some(note));
+    let actual = card
+        .merge_popover_status
+        .unwrap()
+        .ended_request
+        .expect("ended request note");
+    assert_eq!(actual.reason, note.reason);
+    assert_eq!(actual.files, note.files);
+    assert_eq!(actual.approved_head, note.approved_head);
+    assert_eq!(actual.repaired_head, note.repaired_head);
+    assert_eq!(actual.comparison, note.comparison);
+    assert!(actual.detail.starts_with(&note.detail), "{:?}", actual.detail);
+    assert!(actual.detail.contains("Condition 2 not met"), "{:?}", actual.detail);
 }
 
 #[tokio::test]

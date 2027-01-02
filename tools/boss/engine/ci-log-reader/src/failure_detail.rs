@@ -125,6 +125,52 @@ fn provider_name(provider: boss_github::CiProvider) -> String {
     }
 }
 
+/// Extract unique Bazel test target labels whose status in `log` is a test
+/// failure (`FAIL`, `TIMEOUT`, or `FLAKY`), excluding `BUILD_ERROR`.
+pub fn extract_failing_test_targets(log: &str) -> Vec<String> {
+    let cleaned = super::transient::clean_buildkite_log(log);
+    let mut labels = Vec::new();
+    for (status, label) in cleaned.lines().filter_map(target_from_line) {
+        if matches!(status.as_str(), "FAIL" | "TIMEOUT" | "FLAKY") && !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Extract unique failing test target labels (`FAIL`, `TIMEOUT`, or `FLAKY`,
+/// excluding `BUILD_ERROR`) from a parsed [`JobDetail`].
+pub fn failing_test_targets_from_job(job: &JobDetail) -> Vec<String> {
+    let mut labels = Vec::new();
+    for target in &job.targets {
+        if matches!(target.status.as_str(), "FAIL" | "TIMEOUT" | "FLAKY") && !labels.contains(&target.label) {
+            labels.push(target.label.clone());
+        }
+    }
+    labels
+}
+
+/// Extract unique failing test target labels (`FAIL`, `TIMEOUT`, or `FLAKY`,
+/// excluding `BUILD_ERROR`) from a stored [`FailureDetail`] JSON payload.
+pub fn failing_test_targets_from_detail(raw: &str) -> Vec<(String, String)> {
+    let Some(detail) = FailureDetail::from_json(raw) else {
+        return Vec::new();
+    };
+    if !detail.ok {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for job in &detail.jobs {
+        for label in failing_test_targets_from_job(job) {
+            let entry = (label, job.url.clone());
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
 /// Parse one job log into a [`JobDetail`]. Public for unit tests.
 pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let cleaned = super::transient::clean_buildkite_log(log);

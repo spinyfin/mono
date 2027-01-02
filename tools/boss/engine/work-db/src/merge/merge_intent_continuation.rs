@@ -1750,7 +1750,16 @@ impl WorkDb {
         else {
             return Ok(false);
         };
-        let approved = approve_merge_intent_after_delta_review_in_tx(&tx, &mut pending, &work_item_id, &pr_url, head)?;
+        let approved_flag =
+            crate::broken_main_test_exception::latest_verdict_broken_main_approved_in(&tx, &work_item_id, head)?;
+        let approved = approve_merge_intent_after_delta_review_in_tx(
+            &tx,
+            &mut pending,
+            &work_item_id,
+            &pr_url,
+            head,
+            approved_flag,
+        )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(approved)
     }
@@ -2016,6 +2025,7 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     work_item_id: &str,
     pr_url: &str,
     head: &str,
+    broken_main_approved: Option<bool>,
 ) -> Result<bool> {
     let head = head.trim();
     if head.is_empty() {
@@ -2058,6 +2068,20 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     if has_open_revision || scope_hold_vetoes_approval_in(tx, work_item_id)? {
         return Ok(false);
     }
+    if let Some(exc) = crate::broken_main_test_exception::awaiting_exception_in(tx, &intent_id, head)? {
+        if broken_main_approved != Some(true) {
+            let _ = crate::broken_main_test_exception::finalize_on_clean_review_in_tx(
+                tx,
+                pending,
+                work_item_id,
+                &intent_id,
+                head,
+                broken_main_approved,
+            )?;
+            return Ok(false);
+        }
+        let _ = exc;
+    }
     let updated = tx.execute(
         "UPDATE merge_intents
          SET approved_head_sha = ?2,
@@ -2077,6 +2101,14 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
     if updated == 0 {
         return Ok(false);
     }
+    let _ = crate::broken_main_test_exception::finalize_on_clean_review_in_tx(
+        tx,
+        pending,
+        work_item_id,
+        &intent_id,
+        head,
+        broken_main_approved,
+    )?;
     tx.execute(
         "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
          VALUES (?1, ?2, 1, unixepoch(), ?3, json_object('cleared_revisions', json((SELECT json_group_array(id) FROM tasks WHERE parent_task_id = ?4 AND kind = 'revision'))))

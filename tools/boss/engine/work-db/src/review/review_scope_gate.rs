@@ -1539,6 +1539,7 @@ fn scope_findings_review_result(pr_url: &str, findings: &[ConsolidatedFinding]) 
         findings: findings.to_vec(),
         contradictions: Vec::new(),
         rejected: Vec::new(),
+        broken_main_test_fix_approved: None,
     }
     .to_review_result()
 }

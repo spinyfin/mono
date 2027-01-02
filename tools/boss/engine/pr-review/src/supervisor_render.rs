@@ -169,6 +169,11 @@ pub fn render_supervisor_initial_prompt_with_remediation(
     let remediation_scope_block = remediation_review
         .map(crate::delta_render::render_supervisor_remediation_scope_block)
         .unwrap_or_default();
+    let broken_main_schema_tail = if remediation_review.is_some_and(|r| r.broken_main_test_exception.is_some()) {
+        ",\n  \"broken_main_test_fix_approved\": false"
+    } else {
+        ""
+    };
 
     format!(
         "# PR review consolidation\n\
@@ -310,7 +315,7 @@ pub fn render_supervisor_initial_prompt_with_remediation(
                \"resolution\": \"<how you resolved it and why>\",\n\
                \"resolved_in_favor_of\": \"{example_second}\"\n\
              }}\n\
-           ]\n\
+           ]{broken_main_schema_tail}\n\
          }}\n\
          ```\n\
          \n\

@@ -1657,6 +1657,24 @@ pub async fn compose_worker_spawn(
                 );
             }
 
+            let broken_main_exception_ctx = remediation_review_scope.as_ref().and_then(|rem_scope| {
+                work_db
+                    .active_broken_main_test_exception_for_item(&cycle_root_id, &rem_scope.target_sha)
+                    .ok()
+                    .flatten()
+                    .map(|exc| {
+                        crate::pr_review::BrokenMainTestExceptionContext::builder()
+                            .tests(exc.tests)
+                            .out_of_scope_files(exc.out_of_scope_files)
+                            .evidence(
+                                exc.evidence
+                                    .into_iter()
+                                    .map(|e| e.display_citation())
+                                    .collect::<Vec<_>>(),
+                            )
+                            .build()
+                    })
+            });
             if let Some(ref rem_scope) = remediation_review_scope {
                 let fetched_rem_diff = match delta_diff_source.as_deref() {
                     Some(src) => {
@@ -1681,6 +1699,7 @@ pub async fn compose_worker_spawn(
                                 .then(|| rem_diff.approved_hunks_reference.clone()),
                         )
                         .diff_computed(true)
+                        .maybe_broken_main_test_exception(broken_main_exception_ctx.clone())
                         .build();
                     let prompt_diff = rem_diff.rendered_prompt_diff();
                     if let Some(ref mut ctx) = pr_review_context {
@@ -1712,6 +1731,7 @@ pub async fn compose_worker_spawn(
                         .approved_head_sha(rem_scope.approved_head_sha.clone())
                         .target_sha(rem_scope.target_sha.clone())
                         .diff_computed(false)
+                        .maybe_broken_main_test_exception(broken_main_exception_ctx.clone())
                         .build();
                     let linear_fallback = if let Some(slug) = parsed_repo_slug.as_deref() {
                         let history = match delta_diff_source.as_deref() {

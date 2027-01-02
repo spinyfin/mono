@@ -74,6 +74,24 @@ pub struct PrReviewContext {
     pub remediation_review: Option<RemediationReviewContext>,
 }
 
+/// Evidence and scope details when an automatic repair's out-of-scope edits are
+/// eligible for the narrow broken-main test-fix exception and must be verified
+/// by delta review.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct BrokenMainTestExceptionContext {
+    /// Bazel test target labels proven failing both on main / another PR and on
+    /// this PR before the repair.
+    #[builder(default)]
+    pub tests: Vec<String>,
+    /// Exact repo-relative files touched outside the approved PR's scope.
+    #[builder(default)]
+    pub out_of_scope_files: Vec<String>,
+    /// Engine-recorded evidence citations (main build / other PR URLs and SHAs).
+    #[builder(default)]
+    pub evidence: Vec<String>,
+}
+
 /// Scoping metadata when a pre-merge review runs on an automatic remediation
 /// head (`conflict_resolution`, rebase, or `ci_fix`) while a standing merge
 /// request is active for `approved_head_sha`.
@@ -96,6 +114,9 @@ pub struct RemediationReviewContext {
     /// metadata).
     #[builder(default)]
     pub diff_computed: bool,
+    /// Present only when this review is judging the narrow broken-main test-fix
+    /// exception for out-of-scope repair edits.
+    pub broken_main_test_exception: Option<BrokenMainTestExceptionContext>,
 }
 
 /// Which review rubric to apply to a PR.

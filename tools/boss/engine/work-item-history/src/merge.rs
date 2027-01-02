@@ -443,6 +443,10 @@ impl Folder {
                 let title = named("Could not withdraw the merge request".into(), &pr);
                 self.separate(r, event, Kind::MergeEnded, title);
             }
+            E::BrokenMainTestContinued => {
+                let title = named("Merge request continued for broken-main test fix".into(), &pr);
+                self.separate(r, event, Kind::MergeNote, title);
+            }
         }
     }
 

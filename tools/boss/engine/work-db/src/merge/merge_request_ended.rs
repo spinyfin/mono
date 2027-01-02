@@ -3,7 +3,7 @@
 use crate::*;
 use boss_protocol::{MergeIntent, MergeRequestEndReason, MergeRequestEnded};
 
-fn end_in_tx(
+pub(crate) fn end_in_tx(
     conn: &Connection,
     pending: &mut PendingEvents,
     intent_id: &str,

@@ -1103,6 +1103,11 @@ async fn settle_with_remediation_options(
                                 return Ok(Some(Settled::ReviewProgress));
                             };
                             intent = refreshed;
+                        } else if db
+                            .broken_main_test_exception(&intent.id, head)?
+                            .is_some_and(|e| e.status == "rejected")
+                        {
+                            return Ok(Some(Settled::ReviewProgress));
                         } else if db.merge_intent_scope_hold_vetoes_approval(&intent.work_item_id)? {
                             // Falling through would request a repair review of
                             // this already reviewed head.
@@ -1111,6 +1116,15 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::CompletedWithFindings { .. } => {
+                        if let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)? {
+                            let reason = format!(
+                                "Condition 3 not met: delta review found issues with the out-of-scope broken-main test fix for {} (files: {}). Review these changes before requesting the merge again.",
+                                boss_work_db::broken_main_test_exception::format_names(&exc.tests),
+                                boss_work_db::broken_main_test_exception::format_names(&exc.out_of_scope_files),
+                            );
+                            let _ = db.reject_broken_main_test_exception_and_end(&intent.id, head, &reason)?;
+                            return Ok(Some(Settled::ReviewProgress));
+                        }
                         match db.merge_intent_delta_findings_wait(&intent)? {
                             MergeIntentDeltaFindingsWait::Waiting => {
                                 observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
@@ -1146,6 +1160,17 @@ async fn settle_with_remediation_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
+                        if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS
+                            && let Some(exc) = db.awaiting_broken_main_test_exception(&intent.id, head)?
+                        {
+                            let reason = format!(
+                                "Condition 3 not met: delta review failed after {attempts} attempts on commit {head} (last batch: {batch_id}) and could not verify the out-of-scope broken-main test fix for {} (files: {}). Review these changes before requesting the merge again.",
+                                boss_work_db::broken_main_test_exception::format_names(&exc.tests),
+                                boss_work_db::broken_main_test_exception::format_names(&exc.out_of_scope_files),
+                            );
+                            let _ = db.reject_broken_main_test_exception_and_end(&intent.id, head, &reason)?;
+                            return Ok(Some(Settled::ReviewProgress));
+                        }
                         if let Some(dispatcher) = delta_review {
                             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
                                 db.report_merge_intent_delta_review_failure(&intent.id, &format!(
@@ -1651,6 +1676,9 @@ fn first_line(message: &str) -> String {
     }
 }
 
+#[path = "merge_intent_broken_main.rs"]
+mod broken_main;
+
 #[path = "merge_intent_continuation.rs"]
 mod continuation;
 
@@ -1676,3 +1704,7 @@ mod bounce;
 #[cfg(test)]
 #[path = "merge_intent_remediation_review_tests.rs"]
 mod remediation_review_tests;
+
+#[cfg(test)]
+#[path = "merge_intent_broken_main_tests.rs"]
+mod broken_main_tests;
