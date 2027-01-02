@@ -404,9 +404,6 @@ async fn kill_switch_off_resumes_in_place_and_ignores_exclusions() {
         fn feature_enabled(&self, name: &str) -> bool {
             name != boss_provider_stall::flags::PROVIDER_STALL_MOVE.name
         }
-        fn verified_kiro_resume_enabled(&self) -> bool {
-            self.0.verified
-        }
         async fn capture_worker(&self, id: &str) -> Result<String, String> {
             self.0.capture_worker(id).await
         }
