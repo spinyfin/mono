@@ -10,8 +10,11 @@ use crate::*;
 /// source of truth — is:
 ///
 /// ```text
-/// (DispatchClass ASC, work_executions.priority DESC, created_at ASC, id ASC)
+/// (critical first, high next, DispatchClass ASC, work_executions.priority DESC, created_at ASC, id ASC)
 /// ```
+///
+/// `high` is the main-pool `high`-priority tier (see
+/// [`dispatch_high_tier_sql`]): class order applies within it and below it.
 ///
 /// [`WorkDb::list_ready_executions`] applies this key via an `ORDER BY
 /// CASE …` clause built from the same `CREATED_VIA_*` prefixes this
@@ -125,17 +128,46 @@ pub(crate) fn dispatch_class_order_sql(we_alias: &str, task_alias: &str) -> Stri
     )
 }
 
-/// Full ready-queue ordering: critical work first, then dispatch class,
-/// execution priority, FIFO. Used by `list_ready_executions` to drain the
+/// Sort key putting `high` mainline work (0) ahead of everything else (1),
+/// whatever its dispatch class. Automation-produced work is never raised. With
+/// `high_priority_dispatch_first` off every row ranks 1, leaving class to decide.
+pub(crate) fn dispatch_high_tier_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "CASE WHEN {t}.priority = 'high' AND {t}.source_automation_id IS NULL \
+              AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = '{flag}' AND value = 'false') \
+         THEN 0 ELSE 1 END",
+        t = task_alias,
+        flag = crate::flags::HIGH_PRIORITY_DISPATCH_FIRST.name,
+    )
+}
+
+/// [`dispatch_high_tier_sql`] for a `work_executions we` row: review,
+/// automation-triage and progression runs keep their pools' own order.
+pub(crate) fn dispatch_execution_high_tier_sql(we_alias: &str, task_alias: &str) -> String {
+    format!(
+        "CASE WHEN {we}.kind IN ('pr_review', 'pr_review_guide', 'automation_triage', 'progression') \
+         THEN 1 ELSE {tier} END",
+        we = we_alias,
+        tier = dispatch_high_tier_sql(task_alias),
+    )
+}
+
+/// Full ready-queue ordering: critical work first, then high, then dispatch
+/// class, execution priority, FIFO. Used by `list_ready_executions` to drain the
 /// ready queue. `{we}.priority` is INTEGER, so `DESC` is numeric. Admission
 /// of unminted overflow uses [`dispatch_task_queue_order_sql`], which
-/// matches this class order and maps the task's TEXT priority onto a
+/// matches this order and maps the task's TEXT priority onto a
 /// numeric rank so high work is admitted before medium and low.
 pub(crate) fn dispatch_queue_order_sql(we_alias: &str, task_alias: &str) -> String {
     format!(
         "CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN 0 ELSE 1 END ASC, \
          CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN {we}.created_at END ASC, \
-         {class} ASC, {we}.priority DESC, {we}.created_at ASC, {we}.id ASC",
+         {high} ASC, {class} ASC, {we}.priority DESC, {we}.created_at ASC, {we}.id ASC",
+        high = dispatch_execution_high_tier_sql(we_alias, task_alias),
         we = we_alias,
         t = task_alias,
         critical = crate::critical_priority::PRIORITY_CRITICAL,
@@ -175,7 +207,8 @@ pub(crate) fn dispatch_task_queue_order_sql(task_alias: &str) -> String {
     format!(
         "CASE WHEN {t}.priority = '{critical}' THEN 0 ELSE 1 END ASC, \
          CASE WHEN {t}.priority = '{critical}' THEN {t}.created_at END ASC, \
-         {class} ASC, {rank} DESC, {t}.created_at ASC, {t}.id ASC",
+         {high} ASC, {class} ASC, {rank} DESC, {t}.created_at ASC, {t}.id ASC",
+        high = dispatch_high_tier_sql(task_alias),
         t = task_alias,
         critical = crate::critical_priority::PRIORITY_CRITICAL,
         class = dispatch_task_class_order_sql(task_alias),
@@ -576,6 +609,70 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "a task with no merge_order edge is never staggered",
+        );
+    }
+
+    #[test]
+    fn high_priority_goes_after_critical_and_before_every_class() {
+        let db = open_db();
+        let product = product_with_repo(&db, Some("git@github.com:spinyfin/mono.git"));
+        let set = |sql: &str, params: [&str; 2]| {
+            db.connect().unwrap().execute(sql, params).unwrap();
+        };
+        let ready = |kind: &str, created_via: &str, priority: &str| {
+            let id = insert_raw_task_with_created_via(&db.connect().unwrap(), &product, kind, created_via);
+            set("UPDATE tasks SET priority = ?2 WHERE id = ?1", [&id, priority]);
+            (ready_execution_for(&db, &id, ExecutionKind::ChoreImplementation), id)
+        };
+        let (conflict, _) = ready("revision", "merge-conflict:crz_1", "medium");
+        let (ci_fix, _) = ready("revision", "ci-fix:cir_1", "medium");
+        let (review_fix, _) = ready("revision", "pr_review:exec_1", "medium");
+        let (medium, _) = ready("chore", "cli", "medium");
+        let (high, root) = ready("chore", "cli", "high");
+        let (high_revision, revision_id) = ready("revision", "pr_review:exec_2", "medium");
+        set(
+            "UPDATE tasks SET parent_task_id = ?2 WHERE id = ?1",
+            [&revision_id, &root],
+        );
+        crate::chain_helpers::cascade_priority_to_open_revisions(
+            &db.connect().unwrap(),
+            &root,
+            "high",
+            None,
+            None,
+            &now_string(),
+        )
+        .unwrap();
+        let (critical, _) = ready("chore", "cli", "critical");
+
+        let order = || -> Vec<String> { db.list_ready_executions().unwrap().into_iter().map(|e| e.id).collect() };
+        assert_eq!(
+            order(),
+            [
+                &critical,
+                &high_revision,
+                &high,
+                &conflict,
+                &ci_fix,
+                &review_fix,
+                &medium
+            ]
+            .map(String::clone),
+        );
+        db.set_metadata(crate::flags::HIGH_PRIORITY_DISPATCH_FIRST.name, "false")
+            .unwrap();
+        assert_eq!(
+            order(),
+            [
+                &critical,
+                &conflict,
+                &ci_fix,
+                &review_fix,
+                &high_revision,
+                &medium,
+                &high
+            ]
+            .map(String::clone),
         );
     }
 }

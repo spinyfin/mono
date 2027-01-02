@@ -400,20 +400,28 @@ fn task_dispatch_class(conn: &Connection, work_item_id: &str) -> Result<Dispatch
     })
 }
 
-/// Demote one unstarted lower-class `ready` row so a later higher-class
-/// item can take its mint slot. Returns the displaced work-item id.
+/// Demote one unstarted lower-ranked `ready` row so a later higher-ranked
+/// item (high tier first, then class) can take its mint slot. Returns the
+/// displaced work-item id.
 fn displace_lower_class_ready(
     pending: &mut PendingEvents,
     conn: &Connection,
     candidate_id: &str,
 ) -> Result<Option<String>> {
     let candidate_class = task_dispatch_class(conn, candidate_id)?;
-    if candidate_class == DispatchClass::OtherWork {
-        return Ok(None);
-    }
+    let tier = crate::dispatch_class::dispatch_execution_high_tier_sql("we", "t");
+    let candidate_tier: i64 = conn.query_row(
+        &format!(
+            "SELECT {tier} FROM tasks t WHERE t.id = ?1",
+            tier = crate::dispatch_class::dispatch_high_tier_sql("t"),
+        ),
+        [candidate_id],
+        |row| row.get(0),
+    )?;
+    let candidate_rank = (candidate_tier, candidate_class.as_ordinal());
     let order = crate::dispatch_class::dispatch_class_order_sql("we", "t");
     let sql = format!(
-        "SELECT we.id, we.work_item_id, {order} \
+        "SELECT we.id, we.work_item_id, {tier}, {order} \
          FROM work_executions we \
          JOIN tasks t ON t.id = we.work_item_id \
          WHERE we.status = 'ready' \
@@ -423,7 +431,7 @@ fn displace_lower_class_ready(
            AND (we.dispatch_not_before IS NULL \
                 OR CAST(we.dispatch_not_before AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER)) \
            AND NOT EXISTS (SELECT 1 FROM work_runs r WHERE r.execution_id = we.id) \
-         ORDER BY {order} DESC, we.created_at DESC, we.id DESC",
+         ORDER BY {tier} DESC, {order} DESC, we.created_at DESC, we.id DESC",
         order = order,
         kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
         critical = crate::critical_priority::PRIORITY_CRITICAL,
@@ -434,14 +442,13 @@ fn displace_lower_class_ready(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                (row.get::<_, i64>(2)?, row.get::<_, i64>(3)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let focus = crate::dispatch_focus::load_dispatch_focus_on(conn)?;
-    let candidate_ordinal = candidate_class.as_ordinal();
-    for (execution_id, work_item_id, ordinal) in rows {
-        if ordinal <= candidate_ordinal {
+    for (execution_id, work_item_id, rank) in rows {
+        if rank <= candidate_rank {
             continue;
         }
         if focus.is_active() && !crate::dispatch_focus::work_item_in_dispatch_focus_on(conn, &work_item_id, &focus)? {
@@ -456,7 +463,7 @@ fn displace_lower_class_ready(
             candidate_id,
             displaced_work_item_id = %work_item_id,
             displaced_execution_id = %updated.id,
-            "admit: demoting a lower-class unstarted ready row so higher-class work can take the slot",
+            "admit: demoting a lower-ranked unstarted ready row so higher-ranked work can take the slot",
         );
         crate::board_notifications::stage_task_board_change(pending, conn, &work_item_id)?;
         return Ok(Some(work_item_id));
@@ -1887,6 +1894,55 @@ mod automatic_admission_tests {
         assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
         assert_eq!(execution_statuses(&db, &revision.id), vec![ExecutionStatus::Ready]);
         assert_eq!(execution_statuses(&db, &parent.id), vec![ExecutionStatus::Queued]);
+    }
+
+    #[test]
+    fn high_priority_work_displaces_but_is_not_displaced_by_a_ci_fix() {
+        struct OpenPr;
+        impl crate::PrStateChecker for OpenPr {
+            fn check(&self, _pr_url: &str) -> anyhow::Result<crate::PrOpenState> {
+                Ok(crate::PrOpenState::Open)
+            }
+        }
+
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let medium = create_test_chore(&db, &product.id, "medium");
+        db.reconcile_product_executions(&product.id).unwrap();
+        let high = create_test_chore(&db, &product.id, "high");
+        set_task_priority(&db, &high.id, "high");
+
+        let flag = crate::flags::HIGH_PRIORITY_DISPATCH_FIRST.name;
+        db.set_metadata(flag, "false").unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 0);
+        db.set_metadata(flag, "true").unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        assert_eq!(execution_statuses(&db, &high.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(execution_statuses(&db, &medium.id), vec![ExecutionStatus::Queued]);
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/example/repo/pull/99' WHERE id = ?1",
+                [&medium.id],
+            )
+            .unwrap();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&medium.id)
+                    .name("CI fix")
+                    .description("fix CI")
+                    .created_via(format!("{}rem_1", boss_protocol::CREATED_VIA_CI_FIX_PREFIX))
+                    .autostart(true)
+                    .build(),
+                &OpenPr,
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 0);
+        assert_eq!(execution_statuses(&db, &high.id), vec![ExecutionStatus::Ready]);
+        assert!(execution_statuses(&db, &revision.id).is_empty());
     }
 
     #[test]
