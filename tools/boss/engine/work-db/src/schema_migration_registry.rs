@@ -467,6 +467,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: project_plans::migrate_correction,
         },
         Migration {
+            id: project_plans::correction::CORRECTION_OPENING_MIGRATION_ID.into(),
+            apply: project_plans::correction::migrate_rust_correction_opening,
+        },
+        Migration {
             id: project_plans::MERGE_SIGNOFF_MIGRATION_ID.into(),
             apply: project_plans::migrate_merge_signoff,
         },

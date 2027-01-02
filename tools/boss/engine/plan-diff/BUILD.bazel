@@ -1,0 +1,29 @@
+load("@mono_crates_rs//boss-engine-plan-diff:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "plan-diff",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_plan_diff",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+    deps = ["//tools/boss/protocol"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "plan-diff_test",
+    size = "small",
+    crate = ":plan-diff",
+    edition = "2024",
+    deps = ["//tools/boss/protocol"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

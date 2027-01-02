@@ -87,13 +87,29 @@ fn corrected_plan() -> ProjectPlan {
 fn materialize(db: &WorkDb, design: &str, plan: &ProjectPlan) {
     let owner = task(db, design);
     let project_id = owner.project_id.clone().expect("design is in a project");
-    for entry in &plan.entries {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_path = ?2 WHERE id = ?1",
+            params![project_id, "docs/design.md"],
+        )
+        .unwrap();
+    for (index, entry) in plan.entries.iter().enumerate() {
+        if db
+            .list_tasks(&owner.product_id, Some(&project_id), None, false)
+            .unwrap()
+            .iter()
+            .any(|task| task.name == entry.title)
+        {
+            continue;
+        }
+        let projected = boss_engine_planner_validation::plan_projection::project_entry(entry, index);
         db.create_task(
             CreateTaskInput::builder()
                 .product_id(owner.product_id.clone())
                 .project_id(project_id.clone())
                 .name(entry.title.clone())
-                .description(entry.description.clone())
+                .description(projected.description)
                 .effort_level(entry.effort)
                 .autostart(false)
                 .build(),
@@ -157,7 +173,7 @@ fn open_followup(db: &WorkDb, design: &str, name: &str, pr_url: &str) -> (String
                 .product_id(owner.product_id)
                 .project_id(owner.project_id.unwrap())
                 .name(name)
-                .description("Post-merge review findings.")
+                .description(format!("Post-merge review findings. See {DESIGN_PR}"))
                 .build(),
         )
         .unwrap();
@@ -180,8 +196,7 @@ fn open_followup(db: &WorkDb, design: &str, name: &str, pr_url: &str) -> (String
     (followup.id, execution.id)
 }
 
-/// A follow-up whose description names the design PR, started through Ready
-/// then Running so the SQL trigger holds unstarted mapped tasks.
+/// A recorded review follow-up starts through the production claim path.
 fn start_followup_from_design(db: &WorkDb, design: &str, name: &str, pr_url: &str) -> (String, String) {
     let owner = task(db, design);
     let followup = db
@@ -211,13 +226,11 @@ fn start_followup_from_design(db: &WorkDb, design: &str, name: &str, pr_url: &st
                 .build(),
         )
         .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_executions SET status = 'running' WHERE id = ?1",
-            [&execution.id],
-        )
-        .unwrap();
+    record_review_origin(db, &followup.id, DESIGN_PR);
+    assert_eq!(
+        db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        crate::DispatchClaimOutcome::Won
+    );
     (followup.id, execution.id)
 }
 
@@ -427,6 +440,7 @@ fn identical_resubmission_does_not_hold_or_change_tasks() {
 #[test]
 fn closing_the_correction_without_merging_releases_holds() {
     let (_dir, db, design, _, project) = seeded();
+    let original_description = task_named(&db, &project, "Fix the importer").description;
     let (followup, follow_exec) = open_followup(&db, &design, "Abandoned correction", CORRECTION_PR);
     submit_correction(
         &db,
@@ -446,7 +460,7 @@ fn closing_the_correction_without_merging_releases_holds() {
     );
     assert_eq!(
         task_named(&db, &project, "Fix the importer").description,
-        "Implement Fix the importer."
+        original_description
     );
 }
 
@@ -505,7 +519,7 @@ fn hand_edited_unstarted_task_is_not_overwritten() {
     merge_correction(&db, &followup, CORRECTION_PR);
     let after = task(&db, &edit.id);
     assert_eq!(after.name, "Importer (owner rewrite)");
-    assert_eq!(after.description, "Implement Fix the importer.");
+    assert_eq!(after.description, edit.description);
     let question = open_question(&db, &design);
     assert!(
         question.question.text.contains("left unchanged"),
@@ -550,7 +564,7 @@ fn running_task_is_left_alone_and_raised_as_a_decision() {
     );
     assert!(hold_reason(&db, &edit.id).is_none());
     merge_correction(&db, &followup, CORRECTION_PR);
-    assert_eq!(task(&db, &edit.id).description, "Implement Fix the importer.");
+    assert_eq!(task(&db, &edit.id).description, edit.description);
     assert!(open_question(&db, &design).question.explanation.contains("running"));
 }
 
@@ -781,7 +795,11 @@ fn a_partial_continues_list_refuses_an_unlisted_matching_entry() {
 fn changed_breakdown() -> Vec<ChangedBreakdown> {
     let base = original_plan().render_markdown();
     let head = format!("{base}\n### One more row\n");
-    vec![ChangedBreakdown { base, head }]
+    vec![ChangedBreakdown {
+        path: "docs/design.md".into(),
+        base,
+        head,
+    }]
 }
 
 fn refusal(db: &WorkDb, execution: &str, changed: &[ChangedBreakdown]) -> Option<String> {
@@ -1161,6 +1179,7 @@ fn idless_plan_keeps_the_edges_of_a_running_task_and_changes_nothing_else() {
         dependent: "new-b".into(),
         prerequisite: "new-a".into(),
     }];
+    let original_description = task_named(&db, &project, "Clean flags B").description;
     let (followup, follow_exec) = open_followup(&db, &design, "Add ids", CORRECTION_PR);
     let submitted = submit_correction(&db, &design, &follow_exec, &old, continues, CORRECTION_PR, "ids");
     assert_eq!(submitted.state, ProposalState::Applied);
@@ -1169,7 +1188,7 @@ fn idless_plan_keeps_the_edges_of_a_running_task_and_changes_nothing_else() {
 
     let second = task_named(&db, &project, "Clean flags B");
     assert_eq!(waits_on(&db, &second.id), ["Clean flags A"]);
-    assert_eq!(second.description, "Implement Clean flags B.");
+    assert_eq!(second.description, original_description);
     assert!(db.list_operator_questions(&design).unwrap().is_empty());
     assert_eq!(
         count(
@@ -1726,7 +1745,8 @@ fn an_interrupted_merge_applies_exactly_once_after_restart() {
         )
         .unwrap();
     execute(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &followup);
-    assert!(db.mark_chore_pr_merged(&followup, CORRECTION_PR).is_err());
+    db.mark_chore_pr_merged(&followup, CORRECTION_PR).unwrap();
+    assert_eq!(task(&db, &followup).status, TaskStatus::Done);
     assert_eq!(tasks_named(&db, "Cover remaining flags"), 0);
     assert!(hold_count(&db) > 0);
     db.connect()
@@ -1871,6 +1891,11 @@ fn a_follow_up_binds_to_the_design_it_names_and_is_refused_when_ambiguous() {
     let (_dir, db, design, _, _) = seeded();
     let other = second_design(&db, &design);
     let (followup, follow_exec) = open_followup(&db, &design, "Which design?", CORRECTION_PR);
+    execute(
+        &db,
+        "UPDATE tasks SET description = 'No design specified' WHERE id = ?1",
+        &followup,
+    );
     let refused = try_submit_correction(
         &db,
         &design,
@@ -1883,11 +1908,14 @@ fn a_follow_up_binds_to_the_design_it_names_and_is_refused_when_ambiguous() {
     let reason = refused.expect_err("ambiguous").to_string();
     assert!(reason.contains("2 designs"), "{reason}");
     let unidentified = vec![ChangedBreakdown {
+        path: "docs/unrelated.md".into(),
         base: "no headings".to_owned(),
         head: "still none".to_owned(),
     }];
-    let reason = refusal(&db, &follow_exec, &unidentified).expect("ambiguous breakdown change");
-    assert!(reason.contains("does not identify"), "{reason}");
+    assert!(
+        refusal(&db, &follow_exec, &unidentified).is_none(),
+        "unrelated paths do not belong to either approved design"
+    );
 
     db.connect()
         .unwrap()
@@ -1923,6 +1951,7 @@ fn a_follow_up_binds_to_the_design_it_names_and_is_refused_when_ambiguous() {
 fn a_correction_whose_task_is_deleted_or_archived_releases_its_holds() {
     for delete in [true, false] {
         let (_dir, db, design, _, project) = seeded();
+        let original_description = task_named(&db, &project, "Fix the importer").description;
         let (followup, follow_exec) = open_followup(&db, &design, "Gone", CORRECTION_PR);
         submit_correction(
             &db,
@@ -1943,7 +1972,7 @@ fn a_correction_whose_task_is_deleted_or_archived_releases_its_holds() {
         assert_eq!(hold_count(&db), 0, "delete={delete}");
         assert_eq!(
             task_named(&db, &project, "Fix the importer").description,
-            "Implement Fix the importer."
+            original_description
         );
         let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
         assert_eq!(stored.plan, original_plan(), "delete={delete}");
@@ -2434,7 +2463,7 @@ fn reopen_as_pre_correction(dir: &tempfile::TempDir, db: WorkDb) -> WorkDb {
         .unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
-        "DROP TRIGGER project_plan_correction_opens;
+        "DROP TRIGGER IF EXISTS project_plan_correction_opens;
          DROP TABLE project_plan_entry_tasks;
          DROP TABLE project_plan_holds;
          DROP TABLE project_plan_correction_decisions;",
@@ -2457,8 +2486,11 @@ fn reopen_as_pre_correction(dir: &tempfile::TempDir, db: WorkDb) -> WorkDb {
             .unwrap();
     }
     conn.execute(
-        "DELETE FROM schema_migrations WHERE id = ?1",
-        [crate::project_plans::CORRECTION_MIGRATION_ID],
+        "DELETE FROM schema_migrations WHERE id IN (?1, ?2)",
+        [
+            crate::project_plans::CORRECTION_MIGRATION_ID,
+            crate::project_plans::correction::CORRECTION_OPENING_MIGRATION_ID,
+        ],
     )
     .unwrap();
     drop(conn);
@@ -2546,4 +2578,23 @@ fn an_unidentified_legacy_entry_is_reported_when_counts_do_not_match() {
             .any(|item| item.body_markdown.contains("could not be identified")
                 && item.body_markdown.contains("Never created"))
     );
+}
+
+mod regression_tests;
+
+fn record_review_origin(db: &WorkDb, task_id: &str, pr_url: &str) {
+    let conn = db.connect().unwrap();
+    let trigger = boss_protocol::CreationTrigger::ReviewFindings {
+        pr: crate::creation_triggers::trigger_pull_request(pr_url),
+        review_batch_id: None,
+        proposal_id: None,
+        review_run_id: None,
+        post_merge: true,
+    };
+    let existing = crate::creation_triggers::load(&conn, &serde_json::to_string(&[task_id]).unwrap()).unwrap();
+    if existing.contains_key(task_id) {
+        crate::creation_triggers::replace_in_tx(&conn, task_id, &trigger).unwrap();
+    } else {
+        crate::creation_triggers::record_in_tx(&conn, task_id, Some(&trigger), &crate::now_string()).unwrap();
+    }
 }

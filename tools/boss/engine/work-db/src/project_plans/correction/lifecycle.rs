@@ -199,16 +199,21 @@ pub(crate) fn reconcile_open_corrections_in_tx(
     }
     let designs: Vec<String> = {
         let mut stmt =
-            tx.prepare("SELECT design_task_id FROM project_plan_proposals WHERE correction_work_item_id IS NOT NULL")?;
+            tx.prepare("SELECT design_task_id FROM project_plan_proposals WHERE correction_work_item_id IS NOT NULL UNION SELECT design_task_id FROM project_plan_holds")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     for design_task_id in designs {
-        reconcile_one(tx, pending, &design_task_id, background_coordinator_enabled, now)?;
+        isolate_correction(tx, pending, &design_task_id, |events| {
+            reconcile_one(tx, events, &design_task_id, background_coordinator_enabled, now)?;
+            apply::settle_keep_gating_holds_in_tx(tx, events, now, Some(&design_task_id), None, None)
+        })?;
     }
-    apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, None, None)?;
     for design_task_id in decisions::pending_designs(tx)? {
-        decisions::raise_next(tx, pending, &design_task_id, now)?;
+        isolate_correction(tx, pending, &design_task_id, |events| {
+            apply::settle_keep_gating_holds_in_tx(tx, events, now, Some(&design_task_id), None, None)?;
+            decisions::raise_next(tx, events, &design_task_id, now)
+        })?;
     }
     Ok(())
 }
@@ -259,6 +264,37 @@ fn raise_blocked(tx: &Transaction<'_>, design_task_id: &str, body: &str) -> Resu
     )
 }
 
+/// Keep both task writes and their staged events local to one correction.
+/// An apply failure must not undo a PR merge or another design's progress.
+fn isolate_correction<T>(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    design_task_id: &str,
+    operation: impl FnOnce(&mut PendingEvents) -> Result<T>,
+) -> Result<Option<T>> {
+    tx.execute_batch("SAVEPOINT plan_correction_apply")?;
+    let mut events = PendingEvents::new();
+    match operation(&mut events) {
+        Ok(value) => {
+            tx.execute_batch("RELEASE plan_correction_apply")?;
+            pending.append(events);
+            Ok(Some(value))
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO plan_correction_apply; RELEASE plan_correction_apply")?;
+            raise_blocked(
+                tx,
+                design_task_id,
+                &format!(
+                    "The plan correction could not be applied: {error:#}. No partial task changes were kept. \
+                 The correction remains pending and will be retried after the cause is resolved."
+                ),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
 /// Apply the open correction bound to a merged PR. A plan that has not cleared
 /// the same review as a first plan is kept pending and the owner is told.
 pub(crate) fn apply_merged_correction_in_tx(
@@ -303,6 +339,19 @@ pub(crate) fn apply_deferred_correction_in_tx(
     if !correction_enabled(tx)? {
         return Ok(false);
     }
+    Ok(isolate_correction(tx, pending, design_task_id, |events| {
+        apply_deferred_correction(tx, events, design_task_id, background_coordinator_enabled, now)
+    })?
+    .unwrap_or(false))
+}
+
+fn apply_deferred_correction(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    design_task_id: &str,
+    background_coordinator_enabled: bool,
+    now: &str,
+) -> Result<bool> {
     let merged: Option<(String, Option<String>, String)> = tx
         .query_row(
             "SELECT correction_merged_pr_url, correction_merged_pr_sha, continues_json

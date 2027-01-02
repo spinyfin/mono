@@ -15,7 +15,7 @@ impl std::fmt::Display for PrerequisiteDispatchHold {
 impl std::error::Error for PrerequisiteDispatchHold {}
 
 pub(crate) fn claim_execution_in_tx(
-    conn: &Connection,
+    conn: &rusqlite::Transaction<'_>,
     pending: &mut PendingEvents,
     execution_id: &str,
 ) -> Result<DispatchClaimOutcome> {
@@ -98,6 +98,7 @@ pub(crate) fn claim_execution_in_tx(
         }
     }
     if updated > 0 {
+        crate::project_plans::correction::open_execution_correction_in_tx(conn, pending, execution_id)?;
         return Ok(DispatchClaimOutcome::Won);
     }
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;

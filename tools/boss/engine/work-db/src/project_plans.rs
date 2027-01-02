@@ -185,8 +185,8 @@ pub(super) fn refuse_completion_without_plan(
     }))
 }
 
-/// Resolve a design execution, a revision of a design task, or a follow-up
-/// in a project whose design already has a materialized plan.
+/// Resolve a design execution, its revision, or a correction of an approved
+/// document, independently of the correcting task's project.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
     execution_id: &str,
@@ -210,17 +210,14 @@ pub(super) fn validation_context_for_execution(
             },
         )
         .optional()?;
-    let Some((owner_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
+    let Some((owner_task_id, kind, _project_id, pr_url, pr_head_sha)) = row else {
         anyhow::bail!("execution `{execution_id}` is not attached to a work item");
     };
-    let Some(project_id) = project_id else {
-        if kind != boss_protocol::TaskKind::Design.as_str() {
-            anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
-        }
-        anyhow::bail!("design task `{owner_task_id}` is not attached to a project");
-    };
-    let design_task_id =
-        correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind, &project_id)?;
+    let design_task_id = correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind)?;
+    let project_id: String =
+        conn.query_row("SELECT project_id FROM tasks WHERE id = ?1", [&design_task_id], |row| {
+            row.get(0)
+        })?;
     // A correcting work item's PR may not be bound to its row yet; the
     // breakdown gate recorded it when it opened the correction.
     let pr_url = match non_blank(pr_url) {
