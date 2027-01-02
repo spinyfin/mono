@@ -934,12 +934,6 @@ pub trait CompletionRequests: Send + Sync {
     /// A delivery that was waiting on CI passed it: admit what the completion
     /// deferred. The default does nothing, leaving the hold for a later pass.
     async fn release_ci_continuation(&self, _row: &CiContinuation) {}
-    /// Whether ready-triggered review-guide generation is enabled for
-    /// conflicting PRs whose conflict resolution waits on a human
-    /// (`review_guide_conflicting_ready` kill switch).
-    fn review_guide_conflicting_ready_enabled(&self) -> bool {
-        true
-    }
     /// Reconcile missed review admission after persisting an open PR's head.
     async fn reconcile_observed_head_review(
         &self,
@@ -1149,10 +1143,6 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
 
     async fn release_ci_continuation(&self, row: &CiContinuation) {
         T::release_ci_continuation(self.as_ref(), row).await;
-    }
-
-    fn review_guide_conflicting_ready_enabled(&self) -> bool {
-        T::review_guide_conflicting_ready_enabled(self.as_ref())
     }
 
     async fn reconcile_observed_head_review(

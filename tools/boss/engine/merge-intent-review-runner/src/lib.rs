@@ -301,14 +301,6 @@ impl BackgroundRepairReview {
 
 #[async_trait]
 impl RepairReview for BackgroundRepairReview {
-    fn main_snapshot_recovery_enabled(&self) -> bool {
-        self.inner.main_snapshot_recovery_enabled()
-    }
-
-    fn workspace_snapshots_enabled(&self) -> bool {
-        self.inner.workspace_snapshots_enabled()
-    }
-
     fn review_state(&self, pr_url: &str, approved: &str, repaired: &str, kind: AssessmentKind) -> ReviewRunState {
         if !(self.enabled)() {
             return ReviewRunState::Idle;

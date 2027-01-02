@@ -40,22 +40,6 @@ use crate::work::{
 /// Maximum failed delta review batches before reporting an operational failure.
 const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 
-/// Runtime options controlling kill-switched merge-intent continuation paths.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SettleOptions {
-    /// Automatically re-review a head published by engine repairs.
-    pub auto_review_bounce: bool,
-}
-
-/// Runtime options pairing [`SettleOptions`] with the
-/// `merge_intent_remediation_diff_review` kill-switch state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemediationSettleOptions {
-    pub settle: SettleOptions,
-    /// Whether `merge_intent_remediation_diff_review` is enabled.
-    pub remediation_diff_review: bool,
-}
-
 /// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
 /// repaired PR head whose diff check flagged changes.
 #[async_trait::async_trait]
@@ -502,46 +486,12 @@ pub async fn settle_after_clean_probe(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) {
-    settle_after_clean_probe_with_options(
-        db,
-        publisher,
-        candidate,
-        executor,
-        review,
-        None,
-        SettleOptions::default(),
-    )
-    .await;
+    settle_after_clean_probe_with_remediation_review(db, publisher, candidate, executor, review, None, true).await;
 }
 
-/// Like [`settle_after_clean_probe`], passing live kill-switch options and the
-/// delta AI review dispatcher so flagged automatic repairs can dispatch the
-/// normal AI reviewer pair on the delta instead of asking the owner.
-pub async fn settle_after_clean_probe_with_options(
-    db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    candidate: &PendingMergeCheck,
-    executor: &dyn DirectMergeExecutor,
-    review: &dyn boss_engine_merge_intent_review::RepairReview,
-    delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: SettleOptions,
-) {
-    settle_after_clean_probe_with_remediation_review(
-        db,
-        publisher,
-        candidate,
-        executor,
-        review,
-        delta_review,
-        RemediationSettleOptions {
-            settle: options,
-            remediation_diff_review: true,
-        },
-    )
-    .await;
-}
-
-/// Like [`settle_after_clean_probe_with_options`], also carrying the live
+/// Like [`settle_after_clean_probe`], passing the delta AI review dispatcher so
+/// flagged automatic repairs can dispatch the normal AI reviewer pair on the
+/// delta instead of asking the owner, and the live
 /// `merge_intent_remediation_diff_review` kill-switch state.
 pub async fn settle_after_clean_probe_with_remediation_review(
     db: &WorkDb,
@@ -550,7 +500,7 @@ pub async fn settle_after_clean_probe_with_remediation_review(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: RemediationSettleOptions,
+    remediation_diff_review: bool,
 ) {
     if matches!(
         db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
@@ -573,7 +523,7 @@ pub async fn settle_after_clean_probe_with_remediation_review(
         executor,
         review,
         delta_review,
-        options,
+        remediation_diff_review,
         publisher.feature_flag_enabled("background_coordinator"),
     )
     .await
@@ -707,31 +657,18 @@ async fn settle(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) -> anyhow::Result<Option<Settled>> {
-    settle_with_delta_options(db, candidate, executor, review, None, SettleOptions::default()).await
+    settle_with_delta_review(db, candidate, executor, review, None).await
 }
 
 #[cfg(test)]
-async fn settle_with_delta_options(
+async fn settle_with_delta_review(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    options: SettleOptions,
 ) -> anyhow::Result<Option<Settled>> {
-    settle_with_remediation_options(
-        db,
-        candidate,
-        executor,
-        review,
-        delta_review,
-        RemediationSettleOptions {
-            settle: options,
-            remediation_diff_review: true,
-        },
-        false,
-    )
-    .await
+    settle_with_remediation_options(db, candidate, executor, review, delta_review, true, false).await
 }
 
 /// Settle a human's standing merge request after a clean probe.
@@ -745,11 +682,9 @@ async fn settle_with_remediation_options(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
-    full_options: RemediationSettleOptions,
+    remediation_diff_review: bool,
     background_coordinator_enabled: bool,
 ) -> anyhow::Result<Option<Settled>> {
-    let options = full_options.settle;
-    let remediation_diff_review = full_options.remediation_diff_review;
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
@@ -872,8 +807,7 @@ async fn settle_with_remediation_options(
             .as_deref()
             .is_some_and(|approved| approved != head)
     });
-    let bounce_may_apply = options.auto_review_bounce
-        && !merge_task.has_in_progress_revision
+    let bounce_may_apply = !merge_task.has_in_progress_revision
         && delta_review.is_some()
         && bounce::automatic_bounce_ready(&merge_task)
         && head_moved;
@@ -948,32 +882,7 @@ async fn settle_with_remediation_options(
         return end_request(db, &intent, end, parked_trunk.as_ref());
     }
 
-    // The bounce switch owns retries of reviews it admitted. Turning it off
-    // stops new bounce batches, so delta review is only available when no
-    // bounce is live for this head. A stale bounce after approval or a later
-    // head move must not redirect.
-    let bounce_for_head = intent
-        .head_bounce
-        .as_ref()
-        .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
-    let delta_review = delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
-    if !options.auto_review_bounce
-        && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-        && let Some(bounce) = bounce_for_head
-    {
-        let end = MergeIntentEnd {
-            status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
-            detail: Some(format!(
-                "{}\nAutomatic re-review is off. Review the current head, then request the merge again.",
-                bounce.explanation()
-            )),
-            decided_head_sha: Some(bounce.current_head.clone()),
-        };
-        return end_request(db, &intent, end, parked_trunk.as_ref());
-    }
-    if options.auto_review_bounce
-        && !task.has_in_progress_revision
+    if !task.has_in_progress_revision
         && let (Some(head), Some(dispatcher)) = (current_head.as_deref(), delta_review)
     {
         match bounce::reconcile(
@@ -986,7 +895,7 @@ async fn settle_with_remediation_options(
             },
             review,
             dispatcher,
-            full_options,
+            remediation_diff_review,
         )
         .await?
         {
@@ -1245,18 +1154,7 @@ async fn settle_with_remediation_options(
                 let assessment = match basis {
                     RemergeBasis::ReviewFix => continuation::assess_review_fix(db, &intent, &head, review).await?,
                     RemergeBasis::Repair | RemergeBasis::Unchanged => {
-                        continuation::assess(
-                            db,
-                            &intent,
-                            &head,
-                            review,
-                            delta_review,
-                            RemediationSettleOptions {
-                                settle: options,
-                                remediation_diff_review,
-                            },
-                        )
-                        .await?
+                        continuation::assess(db, &intent, &head, review, delta_review, remediation_diff_review).await?
                     }
                 };
                 match assessment {

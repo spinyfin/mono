@@ -112,12 +112,6 @@ fn publish_findings(f: &DeltaReviewScene, before: &str, after: &str) {
         .unwrap();
 }
 
-fn options(enabled: bool) -> SettleOptions {
-    SettleOptions {
-        auto_review_bounce: enabled,
-    }
-}
-
 fn last_deferred_reason(f: &DeltaReviewScene) -> Option<String> {
     f.db.connect()
         .unwrap()
@@ -139,28 +133,6 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
         MergeHeadBounceReason::CommitsAppended,
     ] {
         let review = AncestryReview(reason);
-        let before = DeltaReviewScene::new(APPROVED, FIXED);
-        publish(&before, APPROVED, FIXED);
-        before.probe_with_prior_review(FIXED, "success");
-        let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &before.db,
-            &before.candidate,
-            &before.github,
-            &review,
-            Some(&dispatcher),
-            options(false),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            before.github.merges(),
-            vec![FIXED],
-            "flag off restores semantic comparison without a new review"
-        );
-        assert!(before.standing().unwrap().head_bounce.is_none());
-        assert!(dispatcher.dispatched().is_empty());
-
         let f = DeltaReviewScene::new(APPROVED, FIXED);
         publish(&f, APPROVED, FIXED);
         let original = f.standing().unwrap();
@@ -170,16 +142,9 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
             .execute("DELETE FROM pr_review_verdicts", [])
             .unwrap();
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            options(true),
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         let held = f.standing().unwrap();
         assert_eq!(held.id, original.id);
         assert_eq!(held.approved_head_sha, original.approved_head_sha);
@@ -194,16 +159,9 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
         assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
         assert!(status.detail.contains(&FIXED[..8]));
         assert!(!status.detail.contains("Compare commits"));
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            options(true),
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         assert_eq!(
             dispatcher.dispatched(),
             vec![FIXED],
@@ -217,65 +175,51 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
             "approval of the bounced head clears the bounce note"
         );
         f.observe(FIXED, "success");
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            options(true),
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         assert_eq!(f.github.merges(), vec![FIXED]);
     }
 }
 
 #[tokio::test]
 async fn merge_intent_bounce_unknown_changes_require_an_explicit_decision() {
-    for enabled in [false, true] {
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        // A later engine repair cannot account for the unknown intervening head.
-        publish(&f, REVISED, FIXED);
-        f.probe_with_prior_review(FIXED, "success");
-        if enabled {
-            // An endpoint alone must not hide the unknown intervening change.
-            f.db.connect()
-                .unwrap()
-                .execute("UPDATE ci_remediations SET head_sha_after = ?1", [FIXED])
-                .unwrap();
-        }
-        let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
-            Some(&dispatcher),
-            options(enabled),
-        )
-        .await
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    // A later engine repair cannot account for the unknown intervening head.
+    publish(&f, REVISED, FIXED);
+    f.probe_with_prior_review(FIXED, "success");
+    // An endpoint alone must not hide the unknown intervening change.
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE ci_remediations SET head_sha_after = ?1", [FIXED])
         .unwrap();
-        assert!(f.standing().is_none());
-        assert!(dispatcher.dispatched().is_empty());
-        assert!(f.github.merges().is_empty());
-        let card = ending_card(&f);
-        if enabled {
-            assert_eq!(
-                card.merge_intent.unwrap().head_bounce.unwrap().reason,
-                MergeHeadBounceReason::HumanOrUnknownChanges
-            );
-            let status = card.merge_popover_status.unwrap();
-            assert_eq!(status.next_actor.as_deref(), Some("human"));
-            assert!(
-                status
-                    .detail
-                    .contains("Decide whether these changes should be included")
-            );
-            assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
-            assert!(status.detail.contains(&FIXED[..8]));
-        }
-    }
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_review(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+        Some(&dispatcher),
+    )
+    .await
+    .unwrap();
+    assert!(f.standing().is_none());
+    assert!(dispatcher.dispatched().is_empty());
+    assert!(f.github.merges().is_empty());
+    let card = ending_card(&f);
+    assert_eq!(
+        card.merge_intent.unwrap().head_bounce.unwrap().reason,
+        MergeHeadBounceReason::HumanOrUnknownChanges
+    );
+    let status = card.merge_popover_status.unwrap();
+    assert_eq!(status.next_actor.as_deref(), Some("human"));
+    assert!(
+        status
+            .detail
+            .contains("Decide whether these changes should be included")
+    );
+    assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
+    assert!(status.detail.contains(&FIXED[..8]));
 }
 
 #[test]
@@ -316,67 +260,20 @@ fn merge_intent_bounce_requires_continuous_publication_evidence_and_current_head
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_live_kill_switch_defaults_on_and_restores_old_behavior() {
-    let dir = tempfile::tempdir().unwrap();
-    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    let flag = boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG;
-    assert!(flags.is_enabled(flag));
-    for enabled in [true, false] {
-        flags.set(flag, enabled).unwrap();
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        publish(&f, APPROVED, FIXED);
-        if !enabled {
-            f.probe_with_prior_review(FIXED, "success");
-        }
-        let dispatcher = Arc::new(StubDeltaReviewDispatcher::new("base111"));
-        let github = Arc::new(RecordingMergeExecutor::new());
-        let host = crate::merge_poller_adapters::CoreSweepHost::with_remediation(None)
-            .with_merge_executor(github.clone())
-            .with_merge_review(Arc::new(AncestryReview(
-                MergeHeadBounceReason::ReviewedCommitsRewritten,
-            )))
-            .with_delta_review_dispatcher(dispatcher.clone())
-            .with_feature_flags(flags.clone());
-        host.resume_merge_after_conflict(&f.db, &NoopExecutionPublisher, &f.candidate)
-            .await;
-        assert!(f.standing().is_some());
-        assert_eq!(
-            github.merges(),
-            if enabled { Vec::new() } else { vec![FIXED.to_owned()] }
-        );
-        assert_eq!(!dispatcher.dispatched().is_empty(), enabled);
-    }
-}
-
-#[tokio::test]
 async fn merge_intent_bounce_reviews_a_newer_automatic_publication_while_review_is_pending() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     let original = f.standing().unwrap();
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     publish(&f, FIXED, REVISED);
     f.observe(REVISED, "success");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert_eq!(dispatcher.dispatched(), vec![FIXED, REVISED]);
     let held = f.standing().unwrap();
     assert_eq!(held.id, original.id);
@@ -386,17 +283,14 @@ async fn merge_intent_bounce_reviews_a_newer_automatic_publication_while_review_
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
+async fn merge_intent_bounce_admission_retries_without_delta_ai_review() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     reserve_review_pair(&f).await;
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
     let mut full_pool = StubDeltaReviewDispatcher::new("base111");
     full_pool.pool_size = 0;
-    let enabled = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&full_pool), enabled)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&full_pool))
         .await
         .unwrap();
     assert_eq!(full_pool.dispatched(), vec![FIXED]);
@@ -413,7 +307,7 @@ async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
             .is_none()
     );
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), enabled)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(
@@ -424,27 +318,6 @@ async fn merge_intent_bounce_switch_controls_admission_retries_independently() {
         ending_card(&f).merge_popover_status
     );
     assert!(f.github.merges().is_empty());
-
-    let off = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&off, APPROVED, FIXED);
-    reserve_review_pair(&off).await;
-    settle_with_delta_options(&off.db, &off.candidate, &off.github, &review, Some(&full_pool), enabled)
-        .await
-        .unwrap();
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &off.db,
-        &off.candidate,
-        &off.github,
-        &review,
-        Some(&dispatcher),
-        options(false),
-    )
-    .await
-    .unwrap();
-    assert!(dispatcher.dispatched().is_empty());
-    assert!(off.standing().is_none());
-    assert!(off.github.merges().is_empty());
 }
 
 async fn reserve_review_pair(f: &DeltaReviewScene) {
@@ -517,13 +390,12 @@ async fn merge_intent_bounce_waits_when_the_card_is_blocked_or_ci_is_red() {
         .unwrap();
         f.observe(FIXED, ci_state);
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
+        settle_with_delta_review(
             &f.db,
             &f.candidate,
             &f.github,
             &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
             Some(&dispatcher),
-            options(true),
         )
         .await
         .unwrap();
@@ -547,13 +419,12 @@ async fn merge_intent_bounce_does_not_remint_a_completed_full_pair_review() {
         ReviewBatchDispatch::Created { .. }
     ));
     apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
-    settle_with_delta_options(
+    settle_with_delta_review(
         &f.db,
         &f.candidate,
         &f.github,
         &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
         Some(&dispatcher),
-        options(true),
     )
     .await
     .unwrap();
@@ -572,13 +443,12 @@ async fn merge_intent_bounce_does_not_remint_a_completed_full_pair_review() {
     assert_eq!(generation, 1);
     assert!(f.standing().is_some());
     f.observe(FIXED, "success");
-    settle_with_delta_options(
+    settle_with_delta_review(
         &f.db,
         &f.candidate,
         &f.github,
         &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
         Some(&dispatcher),
-        options(true),
     )
     .await
     .unwrap();
@@ -600,18 +470,9 @@ async fn merge_intent_bounce_completed_full_pair_wakeup_enqueues_in_single_pass(
         ReviewBatchDispatch::Created { .. }
     ));
     apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert_eq!(
         f.github.merges(),
         vec![FIXED],
@@ -625,28 +486,14 @@ async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
     publish(&f, APPROVED, FIXED);
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     publish_findings(&f, FIXED, REVISED);
     f.observe(REVISED, "success");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(
         f.standing().is_some(),
         "a findings revision must not end the merge request as unknown changes"
@@ -662,16 +509,9 @@ async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
     );
     publish(&f, REVISED, LATER);
     f.observe(LATER, "success");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(f.standing().is_some());
     assert!(
         dispatcher.dispatched().contains(&LATER.to_owned()),
@@ -682,31 +522,16 @@ async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_clears_on_approval_and_ignores_stale_note_when_switch_is_off() {
+async fn merge_intent_bounce_clears_on_approval() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
-    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
-    assert!(f.standing().unwrap().head_bounce.is_none());
-    publish(&f, FIXED, REVISED);
-    f.probe_with_prior_review(REVISED, "success");
-    let off = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&off), options(false))
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
-    assert!(off.dispatched().is_empty());
-    assert_eq!(f.github.merges(), vec![REVISED]);
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
+    assert!(f.standing().unwrap().head_bounce.is_none());
 }
 
 #[tokio::test]
@@ -715,31 +540,17 @@ async fn merge_intent_bounce_ends_a_human_push_while_bounce_review_is_pending() 
     publish(&f, APPROVED, FIXED);
     let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert_eq!(
         f.standing().unwrap().reason.as_deref(),
         Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
     );
     f.observe(HUMAN, "success");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(f.standing().is_none());
     let card = ending_card(&f);
     let ended = card.merge_intent.as_ref().unwrap();
@@ -760,16 +571,9 @@ async fn merge_intent_bounce_backs_off_classify_failures_then_reviews_the_curren
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &FailingClassify,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &FailingClassify, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(f.standing().is_some());
     assert!(dispatcher.dispatched().is_empty());
     assert!(f.github.merges().is_empty());
@@ -782,16 +586,9 @@ async fn merge_intent_bounce_backs_off_classify_failures_then_reviews_the_curren
             [],
         )
         .unwrap();
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &FailingClassify,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &FailingClassify, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(f.standing().is_some());
     assert_eq!(dispatcher.dispatched(), vec![FIXED]);
     assert!(f.github.merges().is_empty());
@@ -815,12 +612,12 @@ async fn merge_intent_bounce_does_not_rewrite_an_unchanged_note_on_backoff() {
     let mut full_pool = StubDeltaReviewDispatcher::new("base111");
     full_pool.pool_size = 0;
     reserve_review_pair(&f).await;
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&full_pool), options(true))
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&full_pool))
         .await
         .unwrap();
     let first = f.standing().unwrap().head_bounce.clone();
     assert!(first.is_some());
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&full_pool), options(true))
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&full_pool))
         .await
         .unwrap();
     assert_eq!(f.standing().unwrap().head_bounce, first);
@@ -828,85 +625,81 @@ async fn merge_intent_bounce_does_not_rewrite_an_unchanged_note_on_backoff() {
 
 #[tokio::test]
 async fn merge_intent_records_not_ready_wait_when_bounce_cannot_apply() {
-    for enabled in [false, true] {
-        for (blocked_reason, mergeable, active_ci, expected) in [
-            ("merge_conflict", "dirty", false, "waiting_for_conflict_resolution"),
-            ("ci_failure", "mergeable", true, "waiting_for_ci_fix"),
-        ] {
-            let f = DeltaReviewScene::new(APPROVED, FIXED);
-            if active_ci {
-                let conn = f.db.connect().unwrap();
-                conn.execute(
-                    "UPDATE ci_remediations SET status = 'running', head_sha_after = NULL",
-                    [],
-                )
-                .unwrap();
-            }
-            f.db.update_work_item(
-                &f.candidate.work_item_id,
-                WorkItemPatch {
-                    status: Some(TaskStatus::Blocked.as_str().into()),
-                    blocked_reason: Some(blocked_reason.into()),
-                    ..Default::default()
-                },
+    for (blocked_reason, mergeable, active_ci, expected) in [
+        ("merge_conflict", "dirty", false, "waiting_for_conflict_resolution"),
+        ("ci_failure", "mergeable", true, "waiting_for_ci_fix"),
+    ] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        if active_ci {
+            let conn = f.db.connect().unwrap();
+            conn.execute(
+                "UPDATE ci_remediations SET status = 'running', head_sha_after = NULL",
+                [],
             )
             .unwrap();
-            f.db.connect()
-                .unwrap()
-                .execute(
-                    "UPDATE tasks SET pr_mergeable_state = ?2 WHERE id = ?1",
-                    rusqlite::params![f.candidate.work_item_id, mergeable],
-                )
-                .unwrap();
-            let dispatcher = StubDeltaReviewDispatcher::new("base111");
-            settle_with_delta_options(
-                &f.db,
-                &f.candidate,
-                &f.github,
-                &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
-                Some(&dispatcher),
-                options(enabled),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                last_deferred_reason(&f).as_deref(),
-                Some(expected),
-                "enabled={enabled} blocked_reason={blocked_reason}"
-            );
-            assert!(dispatcher.dispatched().is_empty(), "enabled={enabled} {blocked_reason}");
-            assert!(f.standing().is_some(), "enabled={enabled} {blocked_reason}");
         }
-
-        // Unchanged head on a non-ready InReview card also keeps the original
-        // not-ready wait reason even when bounce is enabled.
-        let unchanged = DeltaReviewScene::new(APPROVED, APPROVED);
-        unchanged
-            .db
-            .connect()
+        f.db.update_work_item(
+            &f.candidate.work_item_id,
+            WorkItemPatch {
+                status: Some(TaskStatus::Blocked.as_str().into()),
+                blocked_reason: Some(blocked_reason.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.db.connect()
             .unwrap()
-            .execute("DELETE FROM pr_review_verdicts", [])
+            .execute(
+                "UPDATE tasks SET pr_mergeable_state = ?2 WHERE id = ?1",
+                rusqlite::params![f.candidate.work_item_id, mergeable],
+            )
             .unwrap();
-        unchanged.observe(APPROVED, "success");
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &unchanged.db,
-            &unchanged.candidate,
-            &unchanged.github,
+        settle_with_delta_review(
+            &f.db,
+            &f.candidate,
+            &f.github,
             &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
             Some(&dispatcher),
-            options(enabled),
         )
         .await
         .unwrap();
         assert_eq!(
-            last_deferred_reason(&unchanged).as_deref(),
-            Some("waiting_for_review"),
-            "enabled={enabled} unchanged head"
+            last_deferred_reason(&f).as_deref(),
+            Some(expected),
+            "blocked_reason={blocked_reason}"
         );
-        assert!(dispatcher.dispatched().is_empty());
-        assert!(unchanged.standing().is_some());
+        assert!(dispatcher.dispatched().is_empty(), "{blocked_reason}");
+        assert!(f.standing().is_some(), "{blocked_reason}");
     }
+
+    // Unchanged head on a non-ready InReview card also keeps the original
+    // not-ready wait reason even when bounce is enabled.
+    let unchanged = DeltaReviewScene::new(APPROVED, APPROVED);
+    unchanged
+        .db
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM pr_review_verdicts", [])
+        .unwrap();
+    unchanged.observe(APPROVED, "success");
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_review(
+        &unchanged.db,
+        &unchanged.candidate,
+        &unchanged.github,
+        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+        Some(&dispatcher),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last_deferred_reason(&unchanged).as_deref(),
+        Some("waiting_for_review"),
+        "unchanged head"
+    );
+    assert!(dispatcher.dispatched().is_empty());
+    assert!(unchanged.standing().is_some());
 }
 
 struct BounceDecisionReview {
@@ -1026,15 +819,12 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix() {
         Decision::Equivalent("minor wording tweak".into()),
     );
     let minor_dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
+    settle_with_delta_review(
         &minor.db,
         &minor.candidate,
         &minor.github,
         &minor_review,
         Some(&minor_dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
     )
     .await
     .unwrap();
@@ -1073,15 +863,12 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix() {
         Decision::NeedsReview("changed public API behavior".into()),
     );
     let sig_dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
+    settle_with_delta_review(
         &significant.db,
         &significant.candidate,
         &significant.github,
         &sig_review,
         Some(&sig_dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
     )
     .await
     .unwrap();
@@ -1112,18 +899,9 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
         }),
     );
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert!(f.standing().is_none());
     assert!(f.open_decision_chores().is_empty());
     assert!(dispatcher.dispatched().is_empty());
@@ -1148,29 +926,15 @@ async fn merge_intent_bounce_dispatch_errors_exhaust_with_durable_chain() {
         defer: false,
     };
     for attempt in 1..=3 {
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            options(true),
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         assert_eq!(dispatcher.calls.load(Ordering::SeqCst), attempt);
         assert!(
-            settle_with_delta_options(
-                &f.db,
-                &f.candidate,
-                &f.github,
-                &review,
-                Some(&dispatcher),
-                options(true)
-            )
-            .await
-            .unwrap()
-            .is_none()
+            settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+                .await
+                .unwrap()
+                .is_none()
         );
         f.db.connect()
             .unwrap()
@@ -1180,16 +944,9 @@ async fn merge_intent_bounce_dispatch_errors_exhaust_with_durable_chain() {
             )
             .unwrap();
     }
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 3);
     let held = f.standing().unwrap();
     assert_eq!(
@@ -1208,16 +965,9 @@ async fn merge_intent_bounce_failed_batches_exhaust_with_durable_chain() {
     let review = AncestryReview(MergeHeadBounceReason::CommitsAppended);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     for _ in 0..3 {
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            options(true),
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         let conn = f.db.connect().unwrap();
         conn.execute(
             "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
@@ -1232,16 +982,9 @@ async fn merge_intent_bounce_failed_batches_exhaust_with_durable_chain() {
         )
         .unwrap();
     }
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+        .await
+        .unwrap();
     assert_eq!(dispatcher.dispatched().len(), 3);
     let held = f.standing().unwrap();
     assert_eq!(

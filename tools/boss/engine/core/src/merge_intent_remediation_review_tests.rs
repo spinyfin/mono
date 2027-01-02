@@ -833,16 +833,14 @@ fn out_of_diff_scope_expanding_finding_awaits_the_owner_without_holding_the_merg
     let publisher = NoopExecutionPublisher;
     tokio::runtime::Runtime::new()
         .unwrap()
-        .block_on(settle_after_clean_probe_with_options(
+        .block_on(settle_after_clean_probe_with_remediation_review(
             &scene.db,
             &publisher,
             &scene.candidate,
             &executor,
             &review,
             Some(&delta_review),
-            SettleOptions {
-                auto_review_bounce: true,
-            },
+            true,
         ));
     assert!(
         !executor.merges().is_empty()
@@ -1104,10 +1102,7 @@ async fn settlement_waits_on_unanswered_scope_hold_instead_of_requesting_repair_
         &executor,
         &review,
         Some(&dispatcher),
-        RemediationSettleOptions {
-            settle: SettleOptions::default(),
-            remediation_diff_review: true,
-        },
+        true,
     )
     .await;
 

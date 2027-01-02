@@ -17,24 +17,6 @@ pub(super) fn outside_scope(comparison: &RangeDiff) -> Option<crate::Decision> {
     Some(escalation(note))
 }
 
-pub(super) fn missing_main(comparison: &RangeDiff, renames: bool, main_aware: bool) -> Option<crate::Decision> {
-    let files = crate::authored_file_changes_with(comparison, renames);
-    if !main_aware
-        || comparison.before.merge_base == comparison.after.merge_base
-        || comparison.current_main.is_some()
-        || files.is_empty()
-    {
-        return None;
-    }
-    let note = explanation(
-        MergeRequestEndReason::MissingMainSnapshot,
-        files,
-        comparison,
-        String::new(),
-    );
-    Some(escalation(note))
-}
-
 fn escalation(note: MergeRequestEnded) -> crate::Decision {
     crate::Decision::NeedsOwnerJudgement(crate::OwnerJudgementEscalation {
         reason: note.detail.clone(),

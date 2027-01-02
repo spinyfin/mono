@@ -1538,17 +1538,13 @@ async fn review_fix_owner_holds_survive_delta_review_recovery() {
             )))
         });
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        let options = SettleOptions {
-            auto_review_bounce: true,
-        };
         for _ in 0..if exhausted { 3 } else { 1 } {
-            settle_with_delta_options(
+            settle_with_delta_review(
                 &scene.db,
                 &scene.candidate,
                 &scene.executor,
                 &reviewer,
                 Some(&dispatcher),
-                options,
             )
             .await
             .unwrap();
@@ -1565,13 +1561,12 @@ async fn review_fix_owner_holds_survive_delta_review_recovery() {
         let original = scene.open_decision_chores();
         assert_eq!(original.len(), 1);
         for _ in 0..2 {
-            settle_with_delta_options(
+            settle_with_delta_review(
                 &scene.db,
                 &scene.candidate,
                 &scene.executor,
                 &reviewer,
                 Some(&dispatcher),
-                options,
             )
             .await
             .unwrap();

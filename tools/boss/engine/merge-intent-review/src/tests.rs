@@ -115,7 +115,7 @@ async fn out_of_scope_file_in_repair_escalates_to_owner_judgement() {
         "The fix modified an unrelated module.",
         &["src/feature.rs", "src/unrelated.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
         .await
         .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
@@ -172,7 +172,7 @@ async fn rebased_file_touched_by_main_is_not_flagged_out_of_scope() {
         "Feature logic changed during conflict resolution.",
         &["src/feature.rs", "src/caller.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
         .await
         .unwrap();
     assert!(
@@ -215,7 +215,7 @@ async fn rebased_repair_without_current_main_flags_unrelated_files() {
         "The fix modified an unrelated module.",
         &["src/feature.rs", "src/unrelated.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
         .await
         .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
@@ -256,9 +256,7 @@ async fn reversed_owner_decision_escalates_to_owner_judgement() {
     let ctx = RepairReviewContext {
         owner_decisions: vec!["Question: Keep exponential backoff? -> Owner answered: Yes".into()],
     };
-    let decision = assess_comparison_with_context(&comparison, &model, &ctx, true)
-        .await
-        .unwrap();
+    let decision = assess_comparison_with_context(&comparison, &model, &ctx).await.unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
         panic!("expected owner judgement escalation, got {decision:?}");
     };
@@ -914,7 +912,7 @@ async fn loader_fetches_each_head_against_the_pinned_base() {
         comparison: Ok(diff("base", "@@ -1 +1 @@\n-old\n+new")),
         requests: Mutex::new(vec![]),
     };
-    let result = source::load_using(&fetcher, "url", "approved", "repaired")
+    let result = source::load_verified(&fetcher, None, "url", "approved", "repaired")
         .await
         .unwrap();
     assert_eq!(result.before.merge_base, "merge-base-of-approved");
@@ -951,7 +949,7 @@ async fn loader_routes_metadata_and_compare_failures_without_model_calls() {
                 requests: Mutex::new(vec![]),
             };
             let model = reviewer("equivalent", "must not be called", &["src/feature.rs"]);
-            let result = match source::load_using(&fetcher, "url", "approved", "repaired").await {
+            let result = match source::load_verified(&fetcher, None, "url", "approved", "repaired").await {
                 Ok(comparison) => assess_comparison(&comparison, &model).await,
                 Err(err) => from_source_error(err),
             };
@@ -1086,7 +1084,7 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
 }
 
 #[test]
-fn missing_main_ends_rebased_changes_inside_the_original_scope() {
+fn outside_scope_explanation_keeps_the_pinned_comparison() {
     let mut comparison = RangeDiff::new(
         source::parse_diff(
             &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
@@ -1099,17 +1097,6 @@ fn missing_main_ends_rebased_changes_inside_the_original_scope() {
         )
         .unwrap(),
     );
-    let Decision::NeedsOwnerJudgement(escalation) = ending::missing_main(&comparison, true, true).unwrap() else {
-        panic!("missing main must prevent automatic approval");
-    };
-    let note = escalation.ending.unwrap();
-    assert_eq!(note.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
-    assert_eq!(note.files, vec!["src/feature.rs"]);
-    assert!(
-        note.comparison.unwrap().files[0]
-            .repaired_patch
-            .contains("@@ -12 +12 @@")
-    );
     comparison.current_main = Some(
         source::parse_diff(
             &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+upstream")]),
@@ -1117,7 +1104,6 @@ fn missing_main_ends_rebased_changes_inside_the_original_scope() {
         )
         .unwrap(),
     );
-    assert!(ending::missing_main(&comparison, true, true).is_none());
     let note = ending::explanation(
         boss_protocol::MergeRequestEndReason::OutsideScope,
         vec![],
@@ -1162,96 +1148,13 @@ impl SourceFetcher for ReadyTestFetcher {
     }
 }
 
-#[tokio::test]
-async fn snapshot_recovery_off_failed_main_fetch_ends_as_missing_main_without_model_call() {
-    let fetcher = ReadyTestFetcher {
-        before_diff: files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
-        after_diff: files_diff("base-new", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+c")]),
-        main_diff: Err(SourceError::Fetch("503 Service Unavailable".into())),
-        main_calls: std::sync::atomic::AtomicUsize::new(0),
-    };
-    let model = reviewer("equivalent", "Preserves approved behavior.", &["src/feature.rs"]);
-    let review = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_recovery_enabled(|| false);
-    let decision = review
-        .assess_for_ready_with_reviewer(
-            &fetcher,
-            &model,
-            "https://github.com/acme/widget/pull/1",
-            "approved",
-            "repaired",
-            &RepairReviewContext::default(),
-        )
-        .await
-        .unwrap();
-    let Decision::NeedsOwnerJudgement(escalation) = decision else {
-        panic!("failed main fetch under Ready policy must end as MissingMainSnapshot, got {decision:?}");
-    };
-    assert_eq!(
-        escalation.ending.unwrap().reason,
-        boss_protocol::MergeRequestEndReason::MissingMainSnapshot
-    );
-    assert!(model.prompts.lock().unwrap().is_empty());
-}
+struct FixedSnapshot(Result<String, SourceError>);
 
-#[tokio::test]
-async fn assess_for_ready_with_main_aware_disabled_uses_two_patch_review() {
-    let fetcher = ReadyTestFetcher {
-        before_diff: files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
-        after_diff: files_diff("base-new", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+c")]),
-        main_diff: Err(SourceError::Fetch("should not be called".into())),
-        main_calls: std::sync::atomic::AtomicUsize::new(0),
-    };
-    let model = reviewer("equivalent", "Preserves approved behavior.", &["src/feature.rs"]);
-    let review = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_aware_enabled(|| false);
-    let decision = review
-        .assess_for_ready_with_reviewer(
-            &fetcher,
-            &model,
-            "https://github.com/acme/widget/pull/1",
-            "approved",
-            "repaired",
-            &RepairReviewContext::default(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
-    assert_eq!(fetcher.main_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(model.prompts.lock().unwrap().len(), 1);
-
-    // Extra out-of-scope file with main_aware disabled must classify as OutsideScope, not MissingMainSnapshot.
-    let comparison = RangeDiff::new(
-        source::parse_diff(
-            &files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]),
-            "approved",
-        )
-        .unwrap(),
-        source::parse_diff(
-            &files_diff(
-                "base-new",
-                &[
-                    ("src/feature.rs", "@@ -1 +1 @@\n-a\n+c"),
-                    ("src/extra.rs", "@@ -1 +1 @@\n-x\n+y"),
-                ],
-            ),
-            "repaired",
-        )
-        .unwrap(),
-    );
-    assert!(ending::missing_main(&comparison, true, false).is_none());
-    let escalated = maybe_escalate_out_of_scope(Decision::NeedsReview("changed".into()), &comparison, false);
-    let Decision::NeedsOwnerJudgement(escalation) = escalated else {
-        panic!("expected OutsideScope escalation, got {escalated:?}");
-    };
-    assert_eq!(
-        escalation.ending.unwrap().reason,
-        boss_protocol::MergeRequestEndReason::OutsideScope
-    );
+#[async_trait]
+impl MainSnapshotSource for FixedSnapshot {
+    async fn snapshot(&self, _: &SnapshotRequest<'_>) -> Result<String, SourceError> {
+        self.0.clone()
+    }
 }
 
 #[tokio::test]
@@ -1329,7 +1232,7 @@ async fn model_flagged_behavior_change_in_main_touched_file_escalates_outside_sc
         "Unrelated behavior change in main-touched file.",
         &["src/caller.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
         .await
         .unwrap();
     let Decision::NeedsOwnerJudgement(escalation) = decision else {
@@ -1373,7 +1276,7 @@ async fn rebased_file_touched_by_main_reconciliation_can_pass_as_equivalent() {
         "Updated main's new call site to match the approved signature.",
         &["src/caller.rs"],
     );
-    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default(), true)
+    let decision = assess_comparison_with_context(&comparison, &model, &RepairReviewContext::default())
         .await
         .unwrap();
     assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
@@ -1381,9 +1284,6 @@ async fn rebased_file_touched_by_main_reconciliation_can_pass_as_equivalent() {
 
 #[tokio::test]
 async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
-    let review = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false);
     let before = files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]);
     let after_extra = files_diff(
         "base-new",
@@ -1400,7 +1300,10 @@ async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
         main_calls: std::sync::atomic::AtomicUsize::new(0),
     };
     let model = reviewer("equivalent", "ok", &["src/feature.rs"]);
-    let decision = review
+    let missing_review = LiveRepairReview::new().with_main_snapshot_source(Arc::new(FixedSnapshot(Err(
+        SourceError::Incomplete("missing main".into()),
+    ))));
+    let decision = missing_review
         .assess_for_ready_with_reviewer(
             &missing_main_fetcher,
             &model,
@@ -1411,8 +1314,12 @@ async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
         )
         .await
         .unwrap();
-    assert!(matches!(decision, Decision::AwaitingMainSnapshot(detail) if detail.contains("missing main")));
+    assert!(matches!(decision, Decision::CannotVerifyRebase(detail) if detail.contains("missing main")));
     assert!(model.prompts.lock().unwrap().is_empty());
+
+    let review = LiveRepairReview::new().with_main_snapshot_source(Arc::new(FixedSnapshot(Ok(
+        "diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+m\n".into(),
+    ))));
 
     // 2. With main present, outside-scope runs before model review.
     let outside_scope_fetcher = ReadyTestFetcher {
@@ -1480,8 +1387,9 @@ async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_regio
     };
     let model = reviewer("equivalent", "Preserves approved behavior.", &["src/moved.rs"]);
     let decision = LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false)
+        .with_main_snapshot_source(Arc::new(FixedSnapshot(Ok(
+            "diff --git a/src/feature.rs b/src/moved.rs\nsimilarity index 80%\nrename from src/feature.rs\nrename to src/moved.rs\n--- a/src/feature.rs\n+++ b/src/moved.rs\n@@ -50 +50 @@\n-old_main()\n+new_main()\n".into(),
+        ))))
         .assess_for_ready_with_reviewer(
             &fetcher,
             &model,
@@ -1493,11 +1401,7 @@ async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_regio
         .await
         .unwrap();
     assert!(matches!(decision, Decision::Equivalent(_)), "got {decision:?}");
-    assert_eq!(fetcher.main_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
-
-#[path = "main_snapshot_tests.rs"]
-mod main_snapshot_tests;
 
 #[tokio::test]
 async fn remediation_loader_ignores_patchless_generated_lockfiles_only() {

@@ -65,7 +65,6 @@ pub struct SubmissionCheck {
     binding: ReviewBinding,
     comparison: Arc<RangeDiff>,
     kind: ComparisonKind,
-    rename_comparison_enabled: bool,
 }
 
 impl SubmissionCheck {
@@ -94,7 +93,7 @@ impl SubmissionCheck {
             files: payload.files,
         };
         self.kind
-            .parse(&reply, &self.comparison, self.rename_comparison_enabled)
+            .parse(&reply, &self.comparison)
             .map_err(SubmissionRefusal::Invalid)?;
         Ok(AcceptedReview(reply))
     }
@@ -146,7 +145,6 @@ impl SemanticReviewer for AgentReviewer {
                 binding: binding.clone(),
                 comparison: Arc::new(submission.comparison.clone()),
                 kind: submission.kind,
-                rename_comparison_enabled: submission.rename_comparison_enabled,
             },
             binding,
         };

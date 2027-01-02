@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use boss_engine_merge_intent_review::{
-    Decision, LiveRepairReview, RepairReviewAgent, RepairReviewContext, SourceError, SourceFetcher, TransientFailure,
+    Decision, LiveRepairReview, MainSnapshotSource, RepairReviewAgent, RepairReviewContext, SnapshotRequest,
+    SourceError, SourceFetcher, TransientFailure,
 };
 use boss_feature_flags::MERGE_INTENT_REVIEW_PROPOSE_AGENT_FLAG;
 use boss_protocol::{CreateChoreInput, CreateProductInput};
@@ -53,11 +54,17 @@ impl SourceFetcher for Fetcher {
 }
 
 async fn assess(agent: Arc<dyn RepairReviewAgent>) -> Result<Decision, TransientFailure> {
+    struct EmptyMainSnapshot;
+
+    #[async_trait]
+    impl MainSnapshotSource for EmptyMainSnapshot {
+        async fn snapshot(&self, _: &SnapshotRequest<'_>) -> Result<String, SourceError> {
+            Ok(String::new())
+        }
+    }
+
     LiveRepairReview::new()
-        .with_workspace_snapshots_enabled(|| false)
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_recovery_enabled(|| false)
-        .with_main_aware_enabled(|| false)
+        .with_main_snapshot_source(Arc::new(EmptyMainSnapshot))
         .with_repair_review_agent(agent)
         .assess_for_ready_with(
             &Fetcher,

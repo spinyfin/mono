@@ -9,7 +9,6 @@ struct RecordingCompletionHandler {
     released: Mutex<Vec<String>>,
     /// `(root_task_id, pr_url, head_sha)` of every ready-for-a-person observation.
     ready: Mutex<Vec<(String, String, String)>>,
-    conflicting_ready_enabled: bool,
     enqueuer: NoopReviewBatchEnqueuer,
 }
 
@@ -18,7 +17,6 @@ impl Default for RecordingCompletionHandler {
         Self {
             released: Mutex::new(Vec::new()),
             ready: Mutex::new(Vec::new()),
-            conflicting_ready_enabled: true,
             enqueuer: NoopReviewBatchEnqueuer,
         }
     }
@@ -83,9 +81,6 @@ impl CompletionRequests for RecordingCompletionHandler {
             .unwrap()
             .push((root_task_id.to_owned(), pr_url.to_owned(), head_sha.to_owned()));
     }
-    fn review_guide_conflicting_ready_enabled(&self) -> bool {
-        self.conflicting_ready_enabled
-    }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         &self.enqueuer
     }
@@ -140,7 +135,7 @@ async fn open_pr_is_reported_ready_for_a_guide_only_with_green_checks_and_no_con
 }
 
 #[tokio::test]
-async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_is_on() {
+async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human() {
     use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus};
     use boss_work_db::ConflictResolutionInsertInput;
 
@@ -181,26 +176,7 @@ async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_
         "a deferred-conflict PR with green required checks sits in Review Ready and must get a guide"
     );
 
-    // 2. Kill switch disabled: restores previous Clean-only behavior.
-    let disabled_handler = RecordingCompletionHandler {
-        conflicting_ready_enabled: false,
-        ..Default::default()
-    };
-    let _ = run_one_pass(
-        &db,
-        probe.as_ref(),
-        publisher.as_ref(),
-        None,
-        Some(&disabled_handler),
-        None,
-    )
-    .await;
-    assert!(
-        disabled_handler.ready.lock().unwrap().is_empty(),
-        "turning off review_guide_conflicting_ready must suppress conflicting ready notifications"
-    );
-
-    // 3. Once the deferral ends and an active (`pending`) conflict resolution starts,
+    // 2. Once the deferral ends and an active (`pending`) conflict resolution starts,
     //    the PR is about to be rebased and must NOT trigger a guide on the conflicting head.
     db.end_conflict_deferral(&deferred_chore, boss_work_db::ConflictDeferralEnd::MergeRequested)
         .unwrap();

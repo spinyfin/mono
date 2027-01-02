@@ -34,10 +34,7 @@ async fn permanent_snapshot_failure_holds_the_same_request_without_retries_or_de
         calls: AtomicUsize::new(0),
     });
     let mut review = review();
-    review.inner = review
-        .inner
-        .with_workspace_snapshots_enabled(|| true)
-        .with_main_snapshot_source(source.clone());
+    review.inner = review.inner.with_main_snapshot_source(source.clone());
     let dispatcher = StubDeltaReviewDispatcher::new("base-new");
     settle(&f, &review, &dispatcher).await;
     assert_eq!(
@@ -107,10 +104,7 @@ async fn workspace_snapshot_recovers_and_continues_the_original_request() {
         calls: AtomicUsize::new(0),
     });
     let mut review = review();
-    review.inner = review
-        .inner
-        .with_workspace_snapshots_enabled(|| true)
-        .with_main_snapshot_source(source.clone());
+    review.inner = review.inner.with_main_snapshot_source(source.clone());
     let dispatcher = StubDeltaReviewDispatcher::new("base-new");
     settle(&f, &review, &dispatcher).await;
     *source.result.lock().unwrap() = Ok("diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+b\n".into());
@@ -125,11 +119,10 @@ async fn workspace_snapshot_recovers_and_continues_the_original_request() {
 }
 
 #[tokio::test]
-async fn pr_comparison_failure_still_dispatches_delta_review_with_workspace_snapshots_enabled() {
+async fn pr_comparison_failure_still_dispatches_delta_review() {
     use boss_engine_merge_intent_review::SourceError;
     let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let mut review = review();
-    review.inner = review.inner.with_workspace_snapshots_enabled(|| true);
+    let review = review();
     *review.fetcher.prerequisite_failure.lock().unwrap() = Some((
         Prerequisite::After,
         SourceError::Incomplete("PR comparison reached GitHub's 300-file cap".into()),
@@ -157,10 +150,7 @@ async fn stale_waiting_for_main_snapshot_reason_clears_after_head_moves() {
         calls: AtomicUsize::new(0),
     });
     let mut review = review();
-    review.inner = review
-        .inner
-        .with_workspace_snapshots_enabled(|| true)
-        .with_main_snapshot_source(source.clone());
+    review.inner = review.inner.with_main_snapshot_source(source.clone());
     let dispatcher = StubDeltaReviewDispatcher::new("base-new");
     settle(&f, &review, &dispatcher).await;
     assert_eq!(
@@ -213,9 +203,7 @@ async fn stale_waiting_for_main_snapshot_reason_clears_after_head_moves() {
 
 fn review() -> FetcherBackedRepairReview {
     FetcherBackedRepairReview {
-        inner: boss_engine_merge_intent_review::LiveRepairReview::new()
-            .with_workspace_snapshots_enabled(|| false)
-            .with_lockfile_verification_enabled(|| false),
+        inner: boss_engine_merge_intent_review::LiveRepairReview::new(),
         fetcher: FailingMainFetcher {
             repaired_head: FIXED.into(),
             recovered: std::sync::atomic::AtomicBool::new(false),
@@ -226,18 +214,9 @@ fn review() -> FetcherBackedRepairReview {
 }
 
 async fn settle(f: &DeltaReviewScene, review: &FetcherBackedRepairReview, dispatcher: &StubDeltaReviewDispatcher) {
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        review,
-        Some(dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, review, Some(dispatcher))
+        .await
+        .unwrap();
 }
 
 fn retry_due(f: &DeltaReviewScene) {
@@ -260,128 +239,63 @@ fn capture_fixture(f: &DeltaReviewScene, name: &str) {
     }
 }
 
-fn record_rebase_instead_of_ci_fix(f: &DeltaReviewScene) {
-    f.db.connect()
-        .unwrap()
-        .execute("DELETE FROM ci_remediations", [])
-        .unwrap();
-    let attempt =
-        f.db.insert_conflict_resolution(
-            boss_work_db::ConflictResolutionInsertInput::builder()
-                .product_id(&f.candidate.product_id)
-                .work_item_id(&f.candidate.work_item_id)
-                .pr_url(PR)
-                .pr_number(4652)
-                .head_branch("feature")
-                .base_branch("main")
-                .base_sha_at_trigger("base-new")
-                .head_sha_before(APPROVED)
-                .build(),
-        )
-        .unwrap()
-        .unwrap();
-    f.db.mark_conflict_resolution_succeeded(&attempt.id, Some(FIXED))
-        .unwrap();
-}
-
-#[tokio::test]
-async fn missing_snapshot_retries_past_review_limit_then_merges_rebase_or_fix_under_same_request() {
-    for rebase in [false, true] {
-        let f = DeltaReviewScene::new(APPROVED, FIXED);
-        if rebase {
-            record_rebase_instead_of_ci_fix(&f);
-        }
-        let requested = f.standing().unwrap();
-        let review = review();
-        let dispatcher = StubDeltaReviewDispatcher::new("base-new");
-        for attempt in 1..=5 {
-            settle(&f, &review, &dispatcher).await;
-            let standing = f
-                .standing()
-                .expect("missing infrastructure evidence cannot end the request");
-            assert_eq!(standing.id, requested.id);
-            assert_eq!(standing.approved_head_sha.as_deref(), Some(APPROVED));
-            assert!(standing.detail.unwrap().contains("503 Service Unavailable"));
-            assert!(f.github.merges().is_empty());
-            assert!(
-                dispatcher.dispatched().is_empty(),
-                "delta review cannot replace missing main evidence"
-            );
-            assert!(f.open_decision_chores().is_empty());
-            if rebase && attempt == 1 {
-                capture_fixture(&f, "main-snapshot-retrying");
-            }
-            assert_eq!(review.fetcher.calls.load(Ordering::SeqCst), attempt);
-            settle(&f, &review, &dispatcher).await;
-            assert_eq!(
-                review.fetcher.calls.load(Ordering::SeqCst),
-                attempt,
-                "backoff must suppress repeated probes"
-            );
-            retry_due(&f);
-        }
-        // A complete main snapshot, with the relevant file beyond the capped
-        // JSON prefix, proves which approved hunk main absorbed.
-        review.fetcher.recovered.store(true, Ordering::SeqCst);
-        settle(&f, &review, &dispatcher).await;
-        assert_eq!(f.github.merges(), [FIXED]);
-        let standing = f.standing().unwrap();
-        assert_eq!(standing.id, requested.id);
-        assert_eq!(standing.decided_head_sha.as_deref(), Some(FIXED));
-        assert!(f.open_decision_chores().is_empty());
-        assert!(dispatcher.dispatched().is_empty());
-        if rebase {
-            capture_fixture(&f, "main-snapshot-recovered");
-        }
-    }
-}
-
 #[tokio::test]
 async fn prerequisite_failures_keep_the_main_check_outstanding() {
     use boss_engine_merge_intent_review::SourceError;
     let errors = [
-        SourceError::Fetch("502 Bad Gateway".into()),
-        SourceError::Incomplete("HTTP 404: Not Found".into()),
-        SourceError::Incomplete("invalid or truncated unified patch".into()),
+        (SourceError::Fetch("502 Bad Gateway".into()), true),
+        (SourceError::Incomplete("HTTP 404: Not Found".into()), false),
+        (
+            SourceError::Incomplete("invalid or truncated unified patch".into()),
+            false,
+        ),
     ];
-    for error in &errors {
+    for (error, retryable) in errors.iter().map(|(e, r)| (e, *r)) {
         for failing in [Prerequisite::Metadata, Prerequisite::Before, Prerequisite::After] {
             let f = DeltaReviewScene::new(APPROVED, FIXED);
             let requested = f.standing().unwrap();
-            let review = review();
+            let source = Arc::new(WorkspaceSnapshot {
+                result: std::sync::Mutex::new(Err(SourceError::Fetch("503 Service Unavailable".into()))),
+                calls: AtomicUsize::new(0),
+            });
+            let mut review = review();
+            review.inner = review.inner.with_main_snapshot_source(source.clone());
             let dispatcher = StubDeltaReviewDispatcher::new("base-new");
-            let options = SettleOptions {
-                auto_review_bounce: true,
-            };
             let settle = async || {
-                settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+                settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
                     .await
                     .unwrap();
                 retry_due(&f);
             };
             settle().await;
             *review.fetcher.prerequisite_failure.lock().unwrap() = Some((failing, error.clone()));
-            for _ in 0..5 {
-                settle().await;
-                let standing = f.standing().expect("the request must survive the outage");
-                assert_eq!(standing.id, requested.id);
-                let detail = standing.detail.unwrap();
+            settle().await;
+            let standing = f.standing().expect("the request must survive the failure");
+            assert_eq!(standing.id, requested.id);
+            let detail = standing.detail.unwrap();
+            if retryable {
                 assert!(detail.contains("cannot yet check the rebase against main"), "{detail}");
                 assert!(detail.contains(&error.to_string()), "{detail}");
-                assert!(f.github.merges().is_empty());
+                assert!(f.open_decision_chores().is_empty());
+            } else {
+                assert!(detail.contains("Can't verify rebase equivalence"), "{detail}");
+                assert_eq!(f.open_decision_chores().len(), 1);
+            }
+            assert!(f.github.merges().is_empty());
+            assert!(dispatcher.dispatched().is_empty());
+            if retryable {
+                *review.fetcher.prerequisite_failure.lock().unwrap() = None;
+                *source.result.lock().unwrap() = Ok(
+                    "diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+b\n"
+                        .into(),
+                );
+                review.fetcher.recovered.store(true, Ordering::SeqCst);
+                settle().await;
+                assert_eq!(f.github.merges(), [FIXED]);
+                assert_eq!(f.standing().unwrap().id, requested.id);
                 assert!(dispatcher.dispatched().is_empty());
                 assert!(f.open_decision_chores().is_empty());
             }
-            if matches!(failing, Prerequisite::After) && error.to_string() == "invalid or truncated unified patch" {
-                capture_fixture(&f, "legacy-snapshot-unverifiable");
-            }
-            *review.fetcher.prerequisite_failure.lock().unwrap() = None;
-            review.fetcher.recovered.store(true, Ordering::SeqCst);
-            settle().await;
-            assert_eq!(f.github.merges(), [FIXED]);
-            assert_eq!(f.standing().unwrap().id, requested.id);
-            assert!(dispatcher.dispatched().is_empty());
-            assert!(f.open_decision_chores().is_empty());
         }
     }
 }
@@ -391,9 +305,6 @@ struct ModelDownAfterSnapshot(AtomicUsize);
 
 #[async_trait::async_trait]
 impl RepairReview for ModelDownAfterSnapshot {
-    fn main_snapshot_recovery_enabled(&self) -> bool {
-        true
-    }
     async fn assess_for_ready(
         &self,
         _: &str,
@@ -414,11 +325,8 @@ impl RepairReview for ModelDownAfterSnapshot {
 async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = ModelDownAfterSnapshot(AtomicUsize::new(0));
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
     let settle = async || {
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, None, options)
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, None)
             .await
             .unwrap();
         retry_due(&f);
@@ -433,37 +341,4 @@ async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
     settle().await;
     assert_eq!(f.open_decision_chores().len(), 1);
     assert!(f.github.merges().is_empty());
-}
-
-#[tokio::test]
-async fn disabling_recovery_during_backoff_restores_missing_snapshot_handback() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let flag = enabled.clone();
-    let mut review = review();
-    review.inner = review
-        .inner
-        .with_main_snapshot_recovery_enabled(move || flag.load(Ordering::SeqCst));
-    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
-    for _ in 0..5 {
-        settle(&f, &review, &dispatcher).await;
-        retry_due(&f);
-    }
-    enabled.store(false, Ordering::SeqCst);
-    settle(&f, &review, &dispatcher).await;
-    assert!(f.standing().is_none());
-    assert_eq!(
-        ending_card(&f)
-            .merge_popover_status
-            .unwrap()
-            .ended_request
-            .unwrap()
-            .reason,
-        boss_protocol::MergeRequestEndReason::MissingMainSnapshot
-    );
-    assert!(f.github.merges().is_empty());
-    let popover = ending_card(&f).merge_popover_status.unwrap();
-    assert!(popover.next_step.unwrap().contains("rebased PR"));
-    assert!(!popover.detail.contains("automatic fix"));
-    capture_fixture(&f, "main-snapshot-flag-off");
 }

@@ -97,18 +97,9 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
         let note = ended_note(reason, count);
         let review = ending_review(note.clone());
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
-        settle_with_delta_options(
-            &f.db,
-            &f.candidate,
-            &f.github,
-            &review,
-            Some(&dispatcher),
-            SettleOptions {
-                auto_review_bounce: true,
-            },
-        )
-        .await
-        .unwrap();
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
+            .await
+            .unwrap();
         assert!(f.standing().is_none());
         assert!(f.github.merges().is_empty());
         assert!(f.open_decision_chores().is_empty());
@@ -239,18 +230,9 @@ fn repair_return_to_ready_poller_audit_migrates_legacy_questions() {
 async fn repair_return_to_ready_ends_without_a_delta_review_dispatcher() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let note = ended_note(boss_protocol::MergeRequestEndReason::OutsideScope, 1);
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &ending_review(note.clone()),
-        None,
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &ending_review(note.clone()), None)
+        .await
+        .unwrap();
     assert!(f.standing().is_none());
     assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
@@ -508,13 +490,6 @@ struct FetcherBackedRepairReview {
 
 #[async_trait::async_trait]
 impl RepairReview for FetcherBackedRepairReview {
-    fn main_snapshot_recovery_enabled(&self) -> bool {
-        self.inner.main_snapshot_recovery_enabled()
-    }
-
-    fn workspace_snapshots_enabled(&self) -> bool {
-        self.inner.workspace_snapshots_enabled()
-    }
     async fn assess_for_ready(
         &self,
         pr_url: &str,
@@ -526,42 +501,6 @@ impl RepairReview for FetcherBackedRepairReview {
             .assess_for_ready_with(&self.fetcher, pr_url, approved, repaired, context)
             .await
     }
-}
-
-#[tokio::test]
-async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_question() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let review = FetcherBackedRepairReview {
-        inner: boss_engine_merge_intent_review::LiveRepairReview::new()
-            .with_workspace_snapshots_enabled(|| false)
-            .with_main_snapshot_recovery_enabled(|| false)
-            .with_lockfile_verification_enabled(|| false),
-        fetcher: FailingMainFetcher {
-            repaired_head: FIXED.into(),
-            recovered: std::sync::atomic::AtomicBool::new(false),
-            calls: AtomicUsize::new(0),
-            prerequisite_failure: Default::default(),
-        },
-    };
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &review,
-        Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(f.standing().is_none(), "request must end when main fetch fails");
-    assert!(f.github.merges().is_empty(), "must never auto-merge");
-    assert!(dispatcher.dispatched().is_empty(), "must not dispatch delta AI review");
-    assert!(f.open_decision_chores().is_empty(), "must not raise an owner question");
-    let ended = ending_card(&f).merge_popover_status.unwrap().ended_request.unwrap();
-    assert_eq!(ended.reason, boss_protocol::MergeRequestEndReason::MissingMainSnapshot);
 }
 
 #[test]
@@ -1133,11 +1072,7 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
     let id = &f.candidate.work_item_id;
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
 
@@ -1196,7 +1131,7 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
 
     // 4. Next clean probe proceeds to merge FIXED automatically.
     f.observe(FIXED, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(f.github.merges(), vec![FIXED.to_owned()]);
@@ -1213,12 +1148,8 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     let id = &f.candidate.work_item_id;
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-
     // 1. Flagged diff -> dispatches delta AI review.
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert!(f.open_decision_chores().is_empty());
@@ -1252,7 +1183,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     f.observe(REVISED, "success");
 
     // 4. Clean review on REVISED re-approves REVISED.
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(dispatcher.dispatched(), vec![FIXED.to_owned(), REVISED.to_owned()]);
@@ -1270,7 +1201,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     let later = "dddd4444dddd4444dddd4444dddd4444dddd4444";
     f.complete_further_ci_repair(REVISED, later);
     f.probe_with_prior_review(later, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(
@@ -1282,7 +1213,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
 
     // 5. Next clean probe with passing CI merges the latest reviewed repair automatically!
     f.observe(later, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(f.github.merges(), vec![later.to_owned()]);
@@ -1304,16 +1235,14 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
     );
 
     // 2. The next evaluation retires the stale question and dispatches delta review.
-    settle_after_clean_probe_with_options(
+    settle_after_clean_probe_with_remediation_review(
         &f.db,
         &NoopExecutionPublisher,
         &f.candidate,
         &f.github,
         &review,
         Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
+        true,
     )
     .await;
 
@@ -1351,21 +1280,20 @@ async fn recovered_parked_item_still_ends_on_owner_judgement() {
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,
     }));
-    settle_after_clean_probe_with_options(
+    settle_after_clean_probe_with_remediation_review(
         &f.db,
         &NoopExecutionPublisher,
         &f.candidate,
         &f.github,
         &judgement,
         Some(&dispatcher),
-        SettleOptions {
-            auto_review_bounce: true,
-        },
+        true,
     )
     .await;
     assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
     assert!(dispatcher.dispatched().is_empty());
-    assert!(f.standing().is_none(), "the merge request ends");
+    assert!(f.standing().is_none());
+    assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_some());
     assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
 }
@@ -1374,10 +1302,6 @@ async fn recovered_parked_item_still_ends_on_owner_judgement() {
 async fn core_sweep_host_dispatches_delta_ai_review_instead_of_asking_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    assert!(
-        flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG),
-        "merge_bounce_auto_review must default ON"
-    );
 
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let dispatcher = Arc::new(StubDeltaReviewDispatcher::new("base111"));
@@ -1399,10 +1323,7 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     f.observe(REVISED, "success");
@@ -1422,7 +1343,7 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
             .unwrap()
             .is_none()
     );
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert!(f.github.merges().is_empty());
@@ -1434,10 +1355,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     f.complete_further_ci_repair(FIXED, REVISED);
@@ -1455,12 +1373,13 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
         detail: "src/unrelated.rs is outside the approved scope.".into(),
         review: None,
     }));
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &judgement, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &judgement, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(judgement.calls.load(Ordering::SeqCst), 1);
-    assert!(f.standing().is_none(), "the merge request ends");
+    assert!(f.standing().is_none());
     assert!(f.open_decision_chores().is_empty());
+    assert!(ending_card(&f).merge_popover_status.unwrap().ended_request.is_some());
     assert!(f.github.merges().is_empty());
 }
 
@@ -1495,16 +1414,13 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
         calls: AtomicUsize::new(0),
         defer: false,
     };
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
     for attempt in 1..=3 {
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
             .await
             .unwrap();
         assert_eq!(dispatcher.calls.load(Ordering::SeqCst), attempt);
         assert!(
-            settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
                 .await
                 .unwrap()
                 .is_none()
@@ -1517,7 +1433,7 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
             )
             .unwrap();
     }
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 3);
@@ -1565,8 +1481,7 @@ async fn failed_batch_pacing_uses_attempt_scaled_retry_delay() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions::default();
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let conn = f.db.connect().unwrap();
@@ -1578,7 +1493,7 @@ async fn failed_batch_pacing_uses_attempt_scaled_retry_delay() {
     conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
         .unwrap();
     drop(conn);
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(
@@ -1593,7 +1508,7 @@ async fn failed_batch_pacing_uses_attempt_scaled_retry_delay() {
             [],
         )
         .unwrap();
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(dispatcher.dispatched().len(), 2);
@@ -1605,11 +1520,8 @@ async fn failed_batches_exhaust_as_operational_failure() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
     for _ in 0..3 {
-        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+        settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
             .await
             .unwrap();
         let conn = f.db.connect().unwrap();
@@ -1626,7 +1538,7 @@ async fn failed_batches_exhaust_as_operational_failure() {
         )
         .unwrap();
     }
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(dispatcher.dispatched().len(), 3);
@@ -1641,10 +1553,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     let id = &f.candidate.work_item_id;
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let revision_id =
@@ -1664,7 +1573,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     let later = "dddd4444dddd4444dddd4444dddd4444dddd4444";
     f.complete_further_ci_repair(REVISED, later);
     f.probe_with_prior_review(later, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let standing = f.standing().expect("merge request must stay active for the repair");
@@ -1677,7 +1586,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     assert!(f.github.merges().is_empty());
     apply_batch_verdict(&f.db, id, PR, later, false);
     f.observe(later, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(f.github.merges(), vec![later.to_owned()]);
@@ -1688,10 +1597,7 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let revision = apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, true).unwrap();
@@ -1706,7 +1612,7 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     .unwrap();
     drop(conn);
     f.observe(FIXED, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let stalled = f.standing().unwrap();
@@ -1732,10 +1638,7 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    let options = SettleOptions {
-        auto_review_bounce: true,
-    };
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let revision = apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, true).unwrap();
@@ -1757,14 +1660,14 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
         "dropped findings must not look like an in-flight repair"
     );
     f.observe(FIXED, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     let standing = f.standing().expect("request stays active after dropped findings");
     assert_eq!(standing.approved_head_sha.as_deref(), Some(FIXED));
     assert_eq!(standing.reason, None);
     f.observe(FIXED, "success");
-    settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+    settle_with_delta_review(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher))
         .await
         .unwrap();
     assert_eq!(f.github.merges(), vec![FIXED.to_owned()]);

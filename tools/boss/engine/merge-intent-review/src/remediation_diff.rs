@@ -570,7 +570,7 @@ pub async fn load_remediation_diff_with(
 ) -> Result<RemediationDiff, SourceError> {
     let mut comparison = source::load_remediation_using(fetcher, pr_url, approved, repaired).await?;
     if comparison.before.merge_base != comparison.after.merge_base {
-        match source::load_main_snapshot(fetcher, pr_url, &mut comparison, true).await {
+        match source::load_main_snapshot(fetcher, pr_url, &mut comparison).await {
             Ok(()) => {
                 if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
                     comparison.current_main = None;

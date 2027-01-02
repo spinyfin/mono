@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Snapshot(Result<String, SourceError>);
 
@@ -41,9 +40,7 @@ impl SourceFetcher for Fetcher {
 }
 
 fn live(snapshot: Result<String, SourceError>) -> LiveRepairReview {
-    LiveRepairReview::new()
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_source(Arc::new(Snapshot(snapshot)))
+    LiveRepairReview::new().with_main_snapshot_source(Arc::new(Snapshot(snapshot)))
 }
 
 async fn assess(review: &LiveRepairReview) -> Decision {
@@ -54,9 +51,7 @@ async fn assess(review: &LiveRepairReview) -> Decision {
 }
 
 #[tokio::test]
-async fn workspace_evidence_survives_truncated_compare_and_runtime_switch_restores_legacy() {
-    let enabled = Arc::new(AtomicBool::new(true));
-    let flag = enabled.clone();
+async fn workspace_evidence_survives_truncated_compare() {
     let mut diff = String::new();
     for index in 0..400 {
         diff.push_str(&format!("diff --git a/unrelated/{index} b/unrelated/{index}\n--- a/unrelated/{index}\n+++ b/unrelated/{index}\n@@ -1 +1 @@\n-before\n+after\n"));
@@ -64,10 +59,8 @@ async fn workspace_evidence_survives_truncated_compare_and_runtime_switch_restor
     diff.push_str(
         "diff --git a/feature.rs b/feature.rs\n--- a/feature.rs\n+++ b/feature.rs\n@@ -1 +1 @@\n-old\n+approved\n",
     );
-    let review = live(Ok(diff)).with_workspace_snapshots_enabled(move || flag.load(Ordering::SeqCst));
+    let review = live(Ok(diff));
     assert!(matches!(assess(&review).await, Decision::Equivalent(_)));
-    enabled.store(false, Ordering::SeqCst);
-    assert!(matches!(assess(&review).await, Decision::AwaitingMainSnapshot(detail) if detail.contains("truncated")));
 }
 
 #[tokio::test]
@@ -282,9 +275,7 @@ async fn real_git_full_index_snapshot_proves_absorbed_change_without_model_call(
         }
     }
 
-    let review = LiveRepairReview::new()
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_source(Arc::new(RealGitSource(root.to_path_buf())));
+    let review = LiveRepairReview::new().with_main_snapshot_source(Arc::new(RealGitSource(root.to_path_buf())));
     let decision = review
         .assess_for_ready_with_reviewer(
             &RealShasFetcher { base, head },
@@ -335,9 +326,7 @@ async fn same_merge_base_skips_workspace_snapshot_source() {
         }
     }
 
-    let review = LiveRepairReview::new()
-        .with_lockfile_verification_enabled(|| false)
-        .with_main_snapshot_source(Arc::new(PanicSnapshotSource));
+    let review = LiveRepairReview::new().with_main_snapshot_source(Arc::new(PanicSnapshotSource));
     let comparison = review
         .repair_comparison_with(&SameBaseFetcher, "url", "approved", "repaired")
         .await
