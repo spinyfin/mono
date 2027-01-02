@@ -436,10 +436,8 @@ impl WorkerCompletionHandler {
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();
-                if !stamped.is_empty() {
-                    if baseline.as_deref().is_none_or(|before| before != stamped) {
-                        return None;
-                    }
+                if !stamped.is_empty() && baseline.as_deref().is_none_or(|before| before != stamped) {
+                    return None;
                 }
             }
             Ok(None) => {}
