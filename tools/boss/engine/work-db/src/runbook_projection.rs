@@ -28,18 +28,10 @@ pub(crate) fn project(conn: &Connection, task: &Task) -> Result<Option<boss_prot
         }
     }
     projection.can_complete = !task.status.is_terminal()
-        && !task.is_parked()
+        && !parking::is_parked(conn, &task.id)?
         && projection.applicable_total > 0
         && projection.unverifiable_done > 0
         && projection.checked + projection.unverifiable_done == projection.applicable_total
         && deps::gating_prereqs_for(conn, &task.id)?.is_empty();
-    if projection.can_complete {
-        let parked: bool = conn.query_row(
-            &format!("SELECT {} FROM tasks t WHERE id = ?1", parking::parked_task_sql("t")),
-            [&task.id],
-            |r| r.get(0),
-        )?;
-        projection.can_complete = !parked;
-    }
     Ok(Some(projection))
 }

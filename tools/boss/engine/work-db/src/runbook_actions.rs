@@ -31,10 +31,41 @@ fn proposal_sha256(proposal_json: &str) -> String {
     format!("{:x}", Sha256::digest(proposal_json.as_bytes()))
 }
 
+/// Checks do not end an action attempt. Its last action event is the durable
+/// contract, even when a check has already verified the step.
+fn running_contract(conn: &Connection, run: &str, step: &str) -> Result<Option<serde_json::Value>> {
+    let event: Option<(String, String)> = conn
+        .query_row(
+            "SELECT event_kind, detail_json FROM runbook_step_events
+         WHERE run_id = ?1 AND step_id = ?2
+             AND (actor = 'action' OR event_kind = 'retired')
+         ORDER BY rowid DESC LIMIT 1",
+            params![run, step],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let contract: Option<serde_json::Value> = event
+        .filter(|(kind, _)| kind == "AGENT_RUNNING")
+        .map(|(_, detail)| serde_json::from_str(&detail).map_err(anyhow::Error::from))
+        .transpose()?;
+    let (check, act): (String, Option<String>) = conn.query_row(
+        "SELECT check_fingerprint_sha256, act_fingerprint_sha256 FROM runbook_step_states
+         WHERE run_id = ?1 AND step_id = ?2",
+        params![run, step],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(contract.filter(|c| {
+        c["check_fingerprint_sha256"].as_str() == Some(check.as_str())
+            && c["act_fingerprint_sha256"].as_str() == act.as_deref()
+    }))
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Caller authorizes execution before recording Running. Payloads contain
     /// redacted declarative requests/handbacks, never credentials or shell output.
+    /// Terminal updates supply the digest used to start the action, not a newer
+    /// document digest. The saved check and act fingerprints bind that report.
     pub fn record_runbook_action(
         &self,
         run: &str,
@@ -49,7 +80,20 @@ impl WorkDb {
         let current: String = tx.query_row("SELECT definition_sha256 FROM runbook_runs WHERE id = ?1", [run], |r| {
             r.get(0)
         })?;
-        anyhow::ensure!(current == definition_sha256, "action definition changed");
+        let contract = running_contract(&tx, run, step)?;
+        let starting = matches!(
+            update,
+            RunbookActionUpdate::AwaitingApproval { .. } | RunbookActionUpdate::Running
+        );
+        if starting {
+            anyhow::ensure!(current == definition_sha256, "action definition changed");
+            anyhow::ensure!(contract.is_none(), "an action is still running");
+        } else if let Some(contract) = &contract {
+            anyhow::ensure!(
+                contract["definition_sha256"].as_str() == Some(definition_sha256),
+                "action contract changed"
+            );
+        }
         let (state, proposal, handback, event_proposal, event_pending_proposal) = match update {
             RunbookActionUpdate::AwaitingApproval { proposal_json } => {
                 anyhow::ensure!(
@@ -87,29 +131,50 @@ impl WorkDb {
                     "step prerequisites are not satisfied"
                 );
                 let pending = previous.pending_proposal_json.as_deref();
-                ("AGENT_RUNNING", None, None, pending.map(proposal_sha256), pending)
+                ("AGENT_RUNNING", pending, None, pending.map(proposal_sha256), pending)
             }
             RunbookActionUpdate::Finished => {
-                anyhow::ensure!(
-                    previous.state == crate::runbooks::StepState::AgentRunning,
-                    "only a running action can finish"
-                );
-                ("CHECKING", None, None, None, None)
+                anyhow::ensure!(contract.is_some(), "only a running action can finish");
+                let state = if previous.state == crate::runbooks::StepState::Checked {
+                    "CHECKED"
+                } else if previous.check_kind == "none" {
+                    "READY"
+                } else {
+                    "CHECKING"
+                };
+                (state, None, None, None, None)
             }
             RunbookActionUpdate::Cancelled => {
                 anyhow::ensure!(
-                    previous.state == crate::runbooks::StepState::AwaitingApproval,
-                    "only pending approval can be cancelled"
+                    previous.state == crate::runbooks::StepState::AwaitingApproval || contract.is_some(),
+                    "only pending approval or a running action can be cancelled"
                 );
-                ("READY", None, None, None, None)
+                (
+                    if previous.state == crate::runbooks::StepState::Checked {
+                        "CHECKED"
+                    } else {
+                        "READY"
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             }
             RunbookActionUpdate::Failed { handback_json } => {
-                anyhow::ensure!(
-                    previous.state == crate::runbooks::StepState::AgentRunning,
-                    "only a running action can hand back"
-                );
+                anyhow::ensure!(contract.is_some(), "only a running action can hand back");
                 serde_json::from_str::<serde_json::Value>(handback_json)?;
-                ("FAILED", None, Some(handback_json.as_str()), None, None)
+                (
+                    if previous.state == crate::runbooks::StepState::Checked {
+                        "CHECKED"
+                    } else {
+                        "FAILED"
+                    },
+                    None,
+                    Some(handback_json.as_str()),
+                    None,
+                    None,
+                )
             }
         };
         tx.execute(
@@ -121,7 +186,12 @@ impl WorkDb {
             &tx,
             run,
             step,
-            state,
+            match update {
+                RunbookActionUpdate::Finished => "action_finished",
+                RunbookActionUpdate::Failed { .. } => "action_failed",
+                RunbookActionUpdate::Cancelled => "action_cancelled",
+                _ => state,
+            },
             "action",
             state,
             EventProposal {

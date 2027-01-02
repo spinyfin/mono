@@ -1,6 +1,253 @@
 use super::*;
 use crate::runbooks::*;
 
+#[test]
+fn runbooks_explicit_nonpass_keeps_action_and_proposal() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    let proposal = r#"{"target":"release"}"#;
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::AwaitingApproval {
+            proposal_json: proposal.into(),
+        },
+    )
+    .unwrap();
+    for running in [false, true] {
+        if running {
+            db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+                .unwrap();
+        }
+        for outcome in [CheckOutcome::NotYetPresent, CheckOutcome::FailMalformed] {
+            let mut check = result(&db, &id, "check", outcome);
+            check.reason = CheckReason::Explicit;
+            db.record_runbook_check(&run, "check", &check).unwrap();
+            let observed = state(&db, &id, "check");
+            assert_eq!(
+                observed.state,
+                if running {
+                    StepState::AgentRunning
+                } else {
+                    StepState::AwaitingApproval
+                }
+            );
+            assert_eq!(observed.pending_proposal_json.as_deref(), Some(proposal));
+            assert!(
+                db.record_runbook_action(
+                    &run,
+                    "check",
+                    &digest,
+                    &RunbookActionUpdate::AwaitingApproval {
+                        proposal_json: proposal.into(),
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
+        .unwrap();
+    let mut check = result(&db, &id, "check", CheckOutcome::NotYetPresent);
+    db.record_runbook_check(&run, "check", &check).unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Checking);
+    assert!(
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .is_err()
+    );
+    check.reason = CheckReason::PostAction;
+    db.record_runbook_check(&run, "check", &check).unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Failed);
+}
+
+#[test]
+fn runbooks_prose_edit_preserves_handback_and_running_can_cancel() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = checked_step("check");
+    let run = db.reconcile_runbook(&id, &source, None).unwrap();
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap();
+    db.reconcile_runbook(&id, &source.replace("Setup", "Updated instructions"), None)
+        .unwrap();
+    let handback = r#"{"error":"service unavailable"}"#;
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Failed {
+            handback_json: handback.into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Failed);
+    assert_eq!(state(&db, &id, "check").handback_json.as_deref(), Some(handback));
+    let events = db.runbook_step_events(&run).unwrap();
+    let event = events.last().unwrap();
+    assert_eq!(event.event_kind, "action_failed");
+    assert!(event.detail_json.as_ref().unwrap().contains("service unavailable"));
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::AwaitingApproval {
+            proposal_json: "{}".into(),
+        },
+    )
+    .unwrap();
+    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap();
+    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Cancelled)
+        .unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Ready);
+    assert!(
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Finished)
+            .is_err()
+    );
+}
+
+#[test]
+fn runbooks_passing_check_keeps_late_action_outcomes_in_audit() {
+    for update in [
+        RunbookActionUpdate::Finished,
+        RunbookActionUpdate::Failed {
+            handback_json: r#"{"error":"late failure"}"#.into(),
+        },
+    ] {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let run = db.reconcile_runbook(&id, &checked_step("check"), None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap();
+        db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
+            .unwrap();
+        let before = state(&db, &id, "check");
+        db.record_runbook_action(&run, "check", &digest, &update).unwrap();
+        let after = state(&db, &id, "check");
+        assert_eq!(after.state, StepState::Checked);
+        assert_eq!(after.satisfied_at, before.satisfied_at);
+        assert_eq!(after.evidence_summary, before.evidence_summary);
+        let events = db.runbook_step_events(&run).unwrap();
+        assert_eq!(
+            events.last().unwrap().event_kind,
+            match update {
+                RunbookActionUpdate::Finished => "action_finished",
+                _ => "action_failed",
+            }
+        );
+        assert!(db.record_runbook_action(&run, "check", &digest, &update).is_err());
+    }
+}
+
+#[test]
+fn runbooks_manual_action_returns_to_owner_confirmation() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let source = manual_step() + "\n  ```runbook-act\n  kind: buildkite.upsert_pipeline\n  target: release\n  ```\n";
+    let run = db.reconcile_runbook(&id, &source, None).unwrap();
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    db.record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Running)
+        .unwrap();
+    db.record_runbook_action(&run, "cable", &digest, &RunbookActionUpdate::Finished)
+        .unwrap();
+    assert_eq!(state(&db, &id, "cable").state, StepState::Ready);
+    db.mark_unverifiable_step_done(&run, "cable", true).unwrap();
+    db.update_work_item(&id, WorkItemPatch::builder().parked(true).build())
+        .unwrap();
+    assert!(!projection(&db, &id).unwrap().can_complete);
+    assert!(db.complete_owner_confirmed_runbook(&run).is_err());
+    db.update_work_item(&id, WorkItemPatch::builder().parked(false).build())
+        .unwrap();
+    assert!(projection(&db, &id).unwrap().can_complete);
+    db.complete_owner_confirmed_runbook(&run).unwrap();
+    assert_eq!(
+        db.get_task_including_deleted(&id).unwrap().unwrap().status,
+        TaskStatus::Done
+    );
+}
+
+#[test]
+fn runbooks_changed_action_contract_rejects_old_handback() {
+    for (from, to) in [
+        ("query: ready", "query: replacement"),
+        ("target: release", "target: staging"),
+    ] {
+        let (_dir, db) = open_db();
+        let id = task(&db);
+        let source =
+            checked_step("check") + "\n  ```runbook-act\n  kind: buildkite.upsert_pipeline\n  target: release\n  ```\n";
+        let run = db.reconcile_runbook(&id, &source, None).unwrap();
+        let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+        db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+            .unwrap();
+        db.reconcile_runbook(&id, &source.replace(from, to), None).unwrap();
+        assert!(
+            db.record_runbook_action(
+                &run,
+                "check",
+                &digest,
+                &RunbookActionUpdate::Failed {
+                    handback_json: "{}".into(),
+                }
+            )
+            .is_err()
+        );
+        assert!(state(&db, &id, "check").handback_json.is_none());
+    }
+}
+
+#[test]
+fn runbooks_regression_after_mid_action_pass_does_not_permit_duplicate_action() {
+    let (_dir, db) = open_db();
+    let id = task(&db);
+    let run = db
+        .reconcile_runbook(&id, &(checked_step("check") + &manual_step()), None)
+        .unwrap();
+    let digest = db.get_runbook(&id).unwrap().unwrap().definition_sha256;
+    db.record_runbook_action(&run, "check", &digest, &RunbookActionUpdate::Running)
+        .unwrap();
+    db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::Pass))
+        .unwrap();
+    db.record_runbook_check(&run, "check", &result(&db, &id, "check", CheckOutcome::NotYetPresent))
+        .unwrap();
+    assert_eq!(state(&db, &id, "check").state, StepState::Regressed);
+    assert!(
+        db.record_runbook_action(
+            &run,
+            "check",
+            &digest,
+            &RunbookActionUpdate::AwaitingApproval {
+                proposal_json: "{}".into(),
+            }
+        )
+        .is_err()
+    );
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::Failed {
+            handback_json: "{}".into(),
+        },
+    )
+    .unwrap();
+    db.record_runbook_action(
+        &run,
+        "check",
+        &digest,
+        &RunbookActionUpdate::AwaitingApproval {
+            proposal_json: "{}".into(),
+        },
+    )
+    .unwrap();
+}
+
 fn task(db: &WorkDb) -> String {
     let product = make_revision_product(db, "runbooks");
     db.create_chore(
@@ -529,7 +776,7 @@ fn runbooks_actions_require_satisfied_prerequisites() {
     let mut explicit = result(&db, &id, "release", CheckOutcome::NotYetPresent);
     explicit.reason = CheckReason::Explicit;
     db.record_runbook_check(&run, "release", &explicit).unwrap();
-    assert_eq!(state(&db, &id, "release").state, StepState::Failed);
+    assert_eq!(state(&db, &id, "release").state, StepState::AwaitingApproval);
     assert!(
         db.record_runbook_action(
             &run,
@@ -569,7 +816,7 @@ fn runbooks_actions_require_owner_confirmed_prerequisite() {
     let mut explicit = result(&db, &id, "release", CheckOutcome::NotYetPresent);
     explicit.reason = CheckReason::Explicit;
     db.record_runbook_check(&run, "release", &explicit).unwrap();
-    assert_eq!(state(&db, &id, "release").state, StepState::Failed);
+    assert_eq!(state(&db, &id, "release").state, StepState::AwaitingApproval);
     assert!(
         db.record_runbook_action(
             &run,
