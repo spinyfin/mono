@@ -416,18 +416,6 @@ async fn the_doc_to_read_is_the_projects_own_or_else_every_markdown_file() {
 }
 
 #[tokio::test]
-async fn kill_switch_off_restores_approval_without_a_recorded_read() {
-    let fx = fixture_with_pr(&DesignPr::new(&[(DOC, "# Design\n")]));
-    let event_id = start_review(&fx).await;
-    assert_approval_refused(&fx, &event_id, "no page read").await;
-    fx.server_state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG, false)
-        .unwrap();
-    assert_approved(&fx, &event_id).await;
-}
-
-#[tokio::test]
 async fn merge_signoff_verdict_requires_reading_the_design_doc_completely() {
     let fx = fixture_with_pr(&DesignPr::new(&[(DOC, "# Design\n")]));
     let event_id = start_review(&fx).await;

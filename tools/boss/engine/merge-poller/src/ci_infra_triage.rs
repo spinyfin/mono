@@ -2,18 +2,16 @@
 //! retry, same-host retry flagging, and CI-fix attempt refund.
 //!
 //! Runs inside `ci_watch::on_ci_failure_detected` before the budget-exhaustion
-//! check and before spawning a CI-fix revision, gated behind the runtime
-//! feature flag `ci_infra_failure_retry` (listed by `bossctl flags`). When the
-//! flag is off, this module returns immediately with no side effects and
-//! behaviour is identical to the pre-existing path.
+//! check and before spawning a CI-fix revision. Automatic job retry is gated
+//! behind the runtime feature flag `ci_infra_failure_retry` (listed by
+//! `bossctl flags`). Ambiguous failures go to the background coordinator for
+//! judgement whether or not that flag is on.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use boss_execution_contracts::ExecutionPublisher;
-use boss_feature_flags::{
-    CI_BG_COORDINATOR_JUDGEMENT_FLAG, CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG, CI_INFRA_FAILURE_RETRY_FLAG,
-};
+use boss_feature_flags::{CI_CLASSIFIER_EARLY_FAILURE_LINES_FLAG, CI_INFRA_FAILURE_RETRY_FLAG};
 use boss_protocol::{
     BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
     CiCurrentFailureSummary, CiExhaustedBudgetRequest, CiFairTestJudgementRequest, CiJobHistorySummary,
@@ -256,7 +254,8 @@ pub fn incomplete_build_classification_input(
 
 /// Classify failing Buildkite jobs before dispatching a CI-fix worker.
 ///
-/// - Feature flag off -> immediate `FallbackToFix` (no API/DB side effects).
+/// - `ci_infra_failure_retry` off -> no job is retried; failures are still
+///   classified, and ambiguous ones still go to the background coordinator.
 /// - Infra match with no prior retry -> calls Buildkite per-job retry API,
 ///   refunds the prior CI-fix attempt if this build followed one and failed
 ///   purely due to infra, records the classification decision, and returns
@@ -305,10 +304,6 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     }
     let repair_after_retry = work_db.ci_retry_requires_repair_enabled().unwrap_or(true);
     let infra_retry_flag = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG);
-    let coordinator_enabled = publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG);
-    if !infra_retry_flag && !coordinator_enabled && !repair_after_retry {
-        return InfraTriageOutcome::fallback_empty();
-    }
     if failures.is_empty() {
         return InfraTriageOutcome::fallback_empty();
     }
@@ -341,11 +336,6 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                 .ci_check_was_retried(&candidate.work_item_id, head_sha, &failure.name)
                 .unwrap_or(false);
         let infra_retry_enabled = infra_retry_flag && !worker_already_retried;
-        if !infra_retry_enabled && !coordinator_enabled && !worker_already_retried {
-            unclassifiable_or_prior_fallback += 1;
-            record_tally(&mut tallies, &failure.name).unclassifiable += 1;
-            continue;
-        }
         if failure.provider != CiProvider::Buildkite {
             unclassifiable_or_prior_fallback += 1;
             record_tally(&mut tallies, &failure.name).unclassifiable += 1;
@@ -645,7 +635,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                     }
 
                     let ambiguous = is_ambiguous_for_coordinator(&evidence, &verdict);
-                    if coordinator_enabled && !worker_already_retried && classified.prior_retry.is_none() && ambiguous {
+                    if !worker_already_retried && classified.prior_retry.is_none() && ambiguous {
                         match evaluate_ambiguous_with_coordinator(
                             work_db,
                             candidate,
@@ -703,7 +693,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
 
                     if !ambiguous && !matches!(classified.verdict, Verdict::Transient { .. }) {
                         saw_concrete_code_failure = true;
-                    } else if coordinator_enabled {
+                    } else {
                         unclear_jobs.push(
                             CiUnclearJobSummary::builder()
                                 .job_id(classified.job_id.clone())
@@ -1000,8 +990,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     // no concrete code failure and no in-flight auto-retry), ask the background
     // coordinator whether to refund the preceding attempt before `ci_watch`
     // checks budget exhaustion or spawns the next worker.
-    if coordinator_enabled
-        && in_flight_retry_count == 0
+    if in_flight_retry_count == 0
         && !saw_concrete_code_failure
         && !unclear_jobs.is_empty()
         && maybe_defer_for_fair_test_judgement(
@@ -1068,11 +1057,6 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
     head_sha: &str,
     make_reader: CiLogReaderFactory,
 ) {
-    if !publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG)
-        && !publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG)
-    {
-        return;
-    }
     let Ok(rows) = work_db.list_outstanding_infra_retries(&candidate.work_item_id, head_sha) else {
         return;
     };

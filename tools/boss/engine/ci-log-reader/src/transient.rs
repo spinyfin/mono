@@ -996,8 +996,7 @@ pub fn retry_allowed(retries_used: u32, additional: u32, budget: u32) -> bool {
 }
 
 /// Whether a non-transient failing job is ambiguous enough to ask the
-/// background coordinator (`ci_bg_coordinator_judgement`) before spending a
-/// CI-fix attempt.
+/// background coordinator before spending a CI-fix attempt.
 ///
 /// Returns `true` when the job matched no deterministic infrastructure
 /// signature (`!matches!(verdict, Verdict::Transient { .. })`), was not

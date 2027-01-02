@@ -36,19 +36,6 @@ impl ServerState {
         let access = boss_protocol::request_contract(request).coordinator;
         let mut background_admitted = false;
         match access {
-            CoordinatorAccess::InteractiveConditional
-                if presence.interactive && targets_coordinator_permission_switch(request) =>
-            {
-                return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message: format!(
-                        "Coordinator sessions may not change the coordinator permission switch ({}); this action requires the human.",
-                        boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
-                    ),
-                    use_instead: None,
-                });
-            }
             CoordinatorAccess::Allow | CoordinatorAccess::HumanOnly if presence.background => {
                 if matches!(request, R::ReadCiJobLog { .. } | R::RetryCiJob { .. })
                     && !self
@@ -62,34 +49,6 @@ impl ServerState {
                             .to_owned(),
                         use_instead: None,
                     });
-                }
-                if matches!(request, R::TriageFollowupProposal { .. })
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
-                {
-                    return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message:
-                        "Background coordinator follow-up triage is disabled (`bg_coordinator_followup_triage` is off)."
-                            .to_owned(),
-                    use_instead: None,
-                });
-                }
-                if matches!(request, R::GetGatekeeperPrFile { .. })
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::BG_COORDINATOR_PR_FILE_READ_FLAG)
-                {
-                    return Some(WorkerTierDenial {
-                    verb: variant_name(request),
-                    reason: WorkerTierDenialReason::HumanOnly,
-                    message:
-                        "Background coordinator pull request file reads are disabled (`bg_coordinator_pr_file_read` is off)."
-                            .to_owned(),
-                    use_instead: None,
-                });
                 }
                 background_admitted = background_read(request)
                     || (matches!(peer, PeerClass::BackgroundCoordinator)
@@ -189,20 +148,6 @@ impl ServerState {
                 WorkerTierDenialReason::HumanOnly,
                 "This action requires the human; the background coordinator cannot authorize it.".to_owned(),
             ),
-            CoordinatorAccess::InteractiveConditional
-                if interactive
-                    && !self
-                        .feature_flags
-                        .is_enabled(boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG) =>
-            {
-                (
-                    WorkerTierDenialReason::HumanOnly,
-                    format!(
-                        "Coordinator sessions may not change runtime configuration while {} is switched off; this action requires the human.",
-                        boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
-                    ),
-                )
-            }
             CoordinatorAccess::InteractiveConditional => return None,
             // The frontend socket also refuses these callers earlier, in its
             // worker-tier check.
@@ -229,18 +174,6 @@ impl ServerState {
 pub(super) struct CoordinatorPresence {
     background: bool,
     interactive: bool,
-}
-
-/// Whether a request names the coordinator permission switch itself. Only the
-/// human may change that flag; every other flag is an ordinary runtime
-/// configuration write for the interactive coordinator.
-fn targets_coordinator_permission_switch(request: &FrontendRequest) -> bool {
-    use FrontendRequest as R;
-    matches!(
-        request,
-        R::SetFeatureFlag { name, .. } | R::UnsetFeatureFlag { name, .. }
-            if name == boss_feature_flags::COORDINATOR_CONFIG_WRITES_FLAG
-    )
 }
 
 /// Deliberate read allowlist, independent of replay safety or queue selection.

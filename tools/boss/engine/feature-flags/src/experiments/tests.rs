@@ -1387,12 +1387,7 @@ fn is_token_experiment_flag_derives_from_registry_and_excludes_non_experiments()
         let split = ab_split_flag_name(spec.key);
         assert_eq!(is_token_experiment_flag(&split), spec.splits, "{split}");
     }
-    for non_experiment in [
-        "token_experiments",
-        "coordinator_config_writes",
-        "background_coordinator",
-        "not_a_real_flag",
-    ] {
+    for non_experiment in ["token_experiments", "background_coordinator", "not_a_real_flag"] {
         assert!(!is_token_experiment_flag(non_experiment), "{non_experiment}");
     }
 }

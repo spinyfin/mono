@@ -172,20 +172,6 @@ async fn a_wait_an_open_card_offers_to_remove_stays_the_owners_choice() {
 }
 
 #[tokio::test]
-async fn the_kill_switch_closes_background_removal() {
-    let (state, _dir, _item, root, fix) = spurious_cycle_fixture();
-    state
-        .feature_flags
-        .set(boss_feature_flags::BG_COORDINATOR_DEPENDENCY_REMOVAL_FLAG, false)
-        .unwrap();
-    let before = snapshot(&state);
-    let reply = request(&state, remove(&fix.id, &root.id, Some(REASON))).await;
-    assert_eq!(reply["reason"], "human_only", "{reply}");
-    assert!(edge_exists(&state, &fix.id, &root.id));
-    assert_eq!(snapshot(&state), before);
-}
-
-#[tokio::test]
 async fn friendly_prerequisite_selectors_work_for_remove_and_add_and_refuse_cross_product() {
     let (state, _dir, item, root, fix) = spurious_cycle_fixture();
     let product = state.work_db.get_product(&item.product_id).unwrap().unwrap();

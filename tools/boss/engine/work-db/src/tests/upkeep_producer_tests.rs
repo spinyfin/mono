@@ -808,16 +808,12 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "fail-open kill-switch drain that restores visibility of hidden pending_gatekeeper questions; mints no execution or upkeep",
     ),
     (
-        "promote_active_followup_gatekeeper_events_unavailable",
-        "fail-open kill-switch drain when bg_coordinator_followup_triage is disabled at runtime; leaves follow-up groups intact and mints no execution or upkeep",
-    ),
-    (
         "promote_active_candidate_review_events_unavailable",
         "fail-open kill-switch drain when candidate review is unavailable; leaves stored candidates unreviewed and mints no execution or upkeep",
     ),
     (
-        "promote_active_gatekeeper_events_unavailable_matching",
-        "per-feature-flag fail-open kill-switch drain for worker-question vs CI-judgement gatekeeper events; mints no execution or upkeep",
+        "promote_active_non_ci_gatekeeper_events_unavailable",
+        "fail-open kill-switch drain of non-CI gatekeeper events when background_coordinator is off; mints no execution or upkeep",
     ),
     (
         "promote_gatekeeper_event_passthrough",
@@ -997,7 +993,6 @@ mod followup_triage_tests {
             },
             ProposalApplyFlags {
                 background_coordinator: true,
-                bg_coordinator_followup_triage: true,
                 ..Default::default()
             },
         )

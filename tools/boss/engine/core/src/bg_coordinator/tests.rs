@@ -871,9 +871,6 @@ async fn supervisor_launches_for_work_adopts_then_rotates_only_after_the_turn_fi
         f.db.bg_coordinator_record().unwrap().unwrap().spawn_token,
         record.spawn_token
     );
-    f.flags.set("background_coordinator", false).unwrap();
-    eventually(|| f.tmux.token.lock().unwrap().is_none()).await;
-    assert!(f.observer.binding.lock().unwrap().is_none());
     stop.send(true).unwrap();
     task.await.unwrap();
 }

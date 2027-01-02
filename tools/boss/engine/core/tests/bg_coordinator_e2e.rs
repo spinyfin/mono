@@ -1743,57 +1743,5 @@ async fn husk_pane_sweep_preserves_owned_bg_coordinator_and_destroys_unowned_ses
         Some(initial.spawn_token.as_str())
     );
 
-    // Disable the background coordinator so the engine retires ownership.
-    match human
-        .send_request(&FrontendRequest::SetFeatureFlag {
-            name: "background_coordinator".to_owned(),
-            enabled: false,
-            source: Some("full-stack-e2e".into()),
-        })
-        .await?
-    {
-        FrontendEvent::FeatureFlagSet { enabled, .. } => assert!(!enabled),
-        other => return Err(anyhow!("unexpected SetFeatureFlag(false): {other:?}")),
-    }
-
-    let retire_deadline = Instant::now() + Duration::from_secs(10);
-    while stack.tmux.session_token(lifecycle::SESSION).is_some()
-        || db.bg_coordinator_record()?.is_none_or(|record| record.is_active())
-    {
-        if Instant::now() >= retire_deadline {
-            return Err(anyhow!("timed out waiting for background coordinator retirement"));
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // With the supervisor now quiescent (`started == true` while disabled),
-    // plant a lingering `boss-bg-coordinator` session carrying the retired
-    // token and verify `husk_pane_sweep` destroys it across two passes.
-    stack.tmux.insert_session(lifecycle::SESSION, &initial.spawn_token);
-    let retired_sweep_deadline = Instant::now() + Duration::from_secs(10);
-    while stack.tmux.session_token(lifecycle::SESSION).is_some() {
-        if Instant::now() >= retired_sweep_deadline {
-            return Err(anyhow!(
-                "husk_pane_sweep did not destroy retired boss-bg-coordinator session"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    // Plant a `boss-bg-coordinator` session carrying an unrecorded token as
-    // well to verify session name `boss-bg-coordinator` is never exempted.
-    stack
-        .tmux
-        .insert_session(lifecycle::SESSION, "tok-unowned-after-disable");
-    let unowned_sweep_deadline = Instant::now() + Duration::from_secs(10);
-    while stack.tmux.session_token(lifecycle::SESSION).is_some() {
-        if Instant::now() >= unowned_sweep_deadline {
-            return Err(anyhow!(
-                "husk_pane_sweep did not destroy unowned boss-bg-coordinator session"
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
     Ok(())
 }

@@ -249,6 +249,8 @@ async fn cross_flow_conflict_then_ci_fires_in_order() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
     let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
+    // Coordinator closed: the deterministic CI fallback is under test.
+    db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/941";
     let (_product_id, chore) = make_chore_in_review(&db, "C-cross", pr);
     db.record_merge_intent(&chore, pr, None).unwrap();

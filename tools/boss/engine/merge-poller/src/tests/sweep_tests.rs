@@ -1182,6 +1182,7 @@ async fn budget_exhausted_surfaces_attention_item() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
     let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
+    db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/888";
     let (_product_id, chore) = make_chore_in_review(&db, "C-exhaust", pr);
 
@@ -1507,6 +1508,9 @@ async fn polymorphic_clear_routes_ci_failure_signal_and_resets_budget() {
 async fn advanced_pr_head_retires_queue_attempt_and_new_failure_mints_again() {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    // Coordinator closed, so the new failure mints a fix instead of waiting
+    // for a judgement.
+    db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/2650";
     let (product_id, chore) = make_chore_in_review(&db, "C-queue-reaper", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -2758,6 +2762,7 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
 async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_when_later_head_passes() {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/4299";
     let (_product, chore) = make_chore_in_review(&db, "C-budget-head-green", pr);
 
@@ -2857,6 +2862,7 @@ async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_
 async fn queue_budget_exhaustion_preserves_queue_provenance_across_same_head_clean_poll_and_retirement() {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    db.set_bg_coordinator_available(false).unwrap();
     let pr = "https://github.com/foo/bar/pull/4351";
     let (product, chore) = make_chore_in_review(&db, "C-queue-budget-clean-poll", pr);
 

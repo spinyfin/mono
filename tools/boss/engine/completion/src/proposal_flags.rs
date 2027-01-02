@@ -8,7 +8,6 @@ use boss_work_db::ProposalApplyFlags;
 pub fn proposal_apply_flags(flags: &FeatureFlagsStore) -> ProposalApplyFlags {
     ProposalApplyFlags {
         background_coordinator: flags.is_enabled("background_coordinator"),
-        bg_coordinator_followup_triage: flags.is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG),
         worker_effort_escalation_caps_at_large: flags
             .is_enabled(boss_feature_flags::WORKER_EFFORT_ESCALATION_CAPS_AT_LARGE_FLAG),
         file_count_small_overage_allowance: flags

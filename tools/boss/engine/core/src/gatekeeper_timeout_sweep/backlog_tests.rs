@@ -85,9 +85,6 @@ fn flags(dir: &tempfile::TempDir, pickup_deadlines: bool) -> Arc<FeatureFlagsSto
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
     flags.set("background_coordinator", true).unwrap();
-    flags
-        .set(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG, true)
-        .unwrap();
     flags.set(GATEKEEPER_PICKUP_DEADLINES_FLAG, pickup_deadlines).unwrap();
     flags
 }
@@ -413,4 +410,42 @@ async fn pickup_queue_bound_override_controls_timeout() {
     assert_eq!(report.promoted, 1);
     assert_eq!(report.timed_out_queue_bound, 1);
     assert_eq!(report.timed_out_queued + report.timed_out_evaluating, 0);
+}
+
+#[tokio::test]
+async fn followup_backlog_waits_for_background_coordinator_flag() {
+    let (dir, db) = open_db();
+    let db = Arc::new(db);
+    let product = create_product(&db);
+    stage_followup_groups(&db, &product, 1);
+    let flags = flags(&dir, true);
+    flags.set("background_coordinator", false).unwrap();
+    let sweep = sweep_with(&db, &flags, 4);
+
+    for tick in 0..3 {
+        sweep.run_pass_report(CLOCK0 + tick * TICK_SECS).await;
+    }
+    assert!(
+        db.active_bg_coordinator_events().unwrap().is_empty(),
+        "follow-up groups must not be queued while background_coordinator is off"
+    );
+    let count: i64 = {
+        let conn = db.connect().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM gatekeeper_events WHERE trigger_kind = 'followup_proposals'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        count, 0,
+        "no followup_proposals event should be created while the coordinator is off"
+    );
+
+    flags.set("background_coordinator", true).unwrap();
+    sweep.run_pass_report(CLOCK0 + 3 * TICK_SECS).await;
+    let events = db.active_bg_coordinator_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].trigger_kind, GatekeeperTriggerKind::FollowupProposals);
 }

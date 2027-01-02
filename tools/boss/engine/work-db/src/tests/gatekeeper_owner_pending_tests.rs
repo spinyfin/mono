@@ -354,7 +354,6 @@ fn submit_followup(db: &WorkDb, exec: &str, task: &str, key: &str, name: &str) {
         },
         ProposalApplyFlags {
             background_coordinator: true,
-            bg_coordinator_followup_triage: true,
             ..ProposalApplyFlags::default()
         },
     )

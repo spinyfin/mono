@@ -12,9 +12,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: BG_COORDINATOR_CROSS_PRODUCT_EDGE_REMOVAL_FLAG,
     description: "Let the background coordinator's dependency removal reach an edge whose other end \
          belongs to another product, when one end is the event's item or its pull request chain, for \
-         example the wait a cross-product follow-up is created with. Also requires \
-         `bg_coordinator_dependency_removal`. DEFAULT ON. Kill switch: set false to refuse every \
-         removal that touches another product again \
+         example the wait a cross-product follow-up is created with. DEFAULT ON. Kill switch: set \
+         false to refuse every removal that touches another product again \
          (`bossctl flags set bg_coordinator_cross_product_edge_removal off`).",
     category: "coordinator",
     default_enabled: true,

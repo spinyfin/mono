@@ -151,9 +151,12 @@ fn install_mock(state: MockBuildkiteState) -> Arc<Mutex<MockBuildkiteState>> {
     arc
 }
 
+/// The background coordinator is closed, so ambiguous CI failures take the
+/// deterministic fallback instead of waiting for a judgement.
 fn open_temp_db() -> (tempfile::TempDir, WorkDb) {
     let dir = tempdir().unwrap();
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    db.set_bg_coordinator_available(false).unwrap();
     (dir, db)
 }
 
@@ -607,7 +610,7 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
 }
 
 #[tokio::test]
-async fn flag_off_preserves_exact_existing_behavior_without_retries_or_classifications() {
+async fn infra_retry_off_dispatches_a_fix_without_retrying() {
     let (_dir, db) = open_temp_db();
     let pr_url = "https://github.com/spinyfin/mono/pull/4299";
     let candidate = setup_in_review_chore(&db, pr_url, "sha-flag-off");
@@ -643,11 +646,12 @@ async fn flag_off_preserves_exact_existing_behavior_without_retries_or_classific
     assert!(flagged, "flag-off must dispatch normal CI-fix revision");
     assert!(mock.lock().unwrap().retried_jobs.is_empty());
     assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
+    let records = db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap();
     assert!(
-        db.list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
-            .unwrap()
-            .is_empty(),
-        "flag-off must write no classification records"
+        !records.is_empty() && records.iter().all(|r| r.decision == "dispatch_fix"),
+        "flag-off must record no retry or refund: {records:?}"
     );
 }
 
