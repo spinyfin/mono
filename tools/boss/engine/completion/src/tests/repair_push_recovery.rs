@@ -220,33 +220,54 @@ const OWN_PUSH: &str = "dddddddddddddddddddddddddddddddddddddddd";
 /// merely because it differs from the starting baseline.
 #[tokio::test]
 async fn declared_delivery_does_not_credit_an_outside_head_without_a_prior_stop() {
-    let workspace = tempdir().unwrap();
-    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
-    db.pin_execution_pr_head_before(&run).unwrap();
-    let verifier = StubBranchVerifier::ok("boss/parent");
-    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
-    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_branch_verifier(verifier)
-        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
-            mergeability: boss_observation_contracts::OpenPrMergeability::Clean,
-        }))
-        .with_feature_flags(legacy_inference_flags(workspace.path()));
+    for (conflict, skip_gate) in [(false, true), (false, false), (true, true)] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, run) = if conflict {
+            let (dir, db, _, _, _, run, _) = conflict_revision_fixture(workspace.path(), PR, START);
+            (dir, db, run)
+        } else {
+            let (dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+            (dir, db, run)
+        };
+        let flags = legacy_inference_flags(workspace.path());
+        flags
+            .set(
+                boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
+                skip_gate,
+            )
+            .unwrap();
+        db.pin_execution_pr_head_before(&run).unwrap();
+        let verifier = StubBranchVerifier::ok("boss/parent");
+        verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+        verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(conflict_delivery::published_verifier(verifier, Ok(OUTSIDE)))
+            .with_merge_probe(conflict_delivery::published_probe(
+                Arc::new(FixedMergeabilityProbe {
+                    mergeability: boss_observation_contracts::OpenPrMergeability::Clean,
+                }),
+                OUTSIDE,
+            ))
+            .with_feature_flags(flags);
 
-    report_pr_created(&db, &run, PR);
-    crate::test_support::declare_delivered(&db, &run);
-    let outcome = handler
-        .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
-        .await;
-    assert!(
-        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(db.get_execution(&run).unwrap().status, ExecutionStatus::Failed);
-    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
-    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
-    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+        report_pr_created(&db, &run, PR);
+        crate::test_support::declare_delivered(&db, &run);
+        let outcome = handler
+            .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                StopOutcome::RunDoneDeclaredWithoutDelivery { .. } | StopOutcome::ConflictDeliveryUnverified { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(db.get_execution(&run).unwrap().status, ExecutionStatus::Failed);
+        assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+        assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+        assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+    }
 }
 
 /// C2: the run pushes P, then another party moves the PR head to H before
@@ -295,11 +316,10 @@ fn jj_commit_id(workspace: &std::path::Path, revset: &str) -> String {
         .to_owned()
 }
 
-/// C3/C6: a workspace commit the run published is credited through the local
-/// jj lookup when the captured pushed ref is abbreviated; a merely checked-out
-/// outside parent (`@-`) is never credited.
+/// Abbreviated push output proves publication even after the workspace moves
+/// away from the pushed commit.
 #[tokio::test]
-async fn a_published_workspace_commit_is_credited() {
+async fn an_abbreviated_push_is_credited_after_the_workspace_moves() {
     let root = tempdir().unwrap();
     let repo = boss_engine_test_git::jj::JjRepo::new(root.path());
     std::fs::write(repo.worker.join("fix.txt"), "fix\n").unwrap();
@@ -307,11 +327,14 @@ async fn a_published_workspace_commit_is_credited() {
     let published = jj_commit_id(&repo.worker, "@");
     assert_ne!(published, START);
     let abbreviated = &published[..7];
+    boss_engine_test_git::jj::JjRepo::run(&repo.worker, &["new", "root()", "-m", "Other work"]);
+    assert_ne!(jj_commit_id(&repo.worker, "@"), published);
+    assert_ne!(jj_commit_id(&repo.worker, "@-"), published);
 
     let (_dir, db, _, _, run) = revision_fixture(&repo.worker, PR, START);
     db.pin_execution_pr_head_before(&run).unwrap();
     let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
-    pushes.record_head(&run, abbreviated);
+    pushes.record_head(&run, &abbreviated.to_ascii_uppercase());
     let verifier = StubBranchVerifier::ok("boss/parent");
     verifier.set_head_oid(Ok(published.clone())).await;
     verifier.set_fresh_head_oid(Ok(published.clone())).await;
@@ -425,5 +448,83 @@ async fn staged_url_unreadable_head_is_retryable_when_flag_on_and_legacy_when_of
             assert_ne!(outcome, StopOutcome::DetectorFailed);
             assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
         }
+    }
+}
+
+#[tokio::test]
+async fn metadata_delivery_at_an_absorbed_head_does_not_stamp_or_hold_it() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    db.mark_execution_metadata_fix_confirmed(&run).unwrap();
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(MergeableInFlightProbe),
+            OUTSIDE,
+        ))
+        .with_enable_revision_triggered_reviews(true)
+        .with_feature_flags(legacy_inference_flags(workspace.path()));
+    report_pr_created(&db, &run, PR);
+    crate::test_support::declare_delivered(&db, &run);
+    let outcome = handler
+        .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+    let execution = db.get_execution(&run).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+}
+
+#[tokio::test]
+async fn retryable_contribution_write_keeps_staged_push_evidence() {
+    for attribution_read_fails in [false, true] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+        db.pin_execution_pr_head_before(&run).unwrap();
+        let pushes = staged_revision_push(&run, PUSHED);
+        let verifier = StubBranchVerifier::ok("boss/parent");
+        verifier
+            .set_head_oid(Ok(if attribution_read_fails { OUTSIDE } else { PUSHED }.into()))
+            .await;
+        verifier.set_fresh_head_oid(Ok(PUSHED.into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier.clone())
+            .with_merge_probe(Arc::new(MergeableInFlightProbe))
+            .with_staged_revision_pushes(pushes.clone())
+            .with_feature_flags(legacy_inference_flags(workspace.path()));
+        let column = if attribution_read_fails {
+            "pr_head_nudge_baseline"
+        } else {
+            "revision_stop_contributed_head"
+        };
+        db.connect().unwrap().execute_batch(&format!("CREATE TRIGGER fail_contribution BEFORE UPDATE OF {column} ON work_executions BEGIN SELECT RAISE(ABORT, 'retry contribution'); END;")).unwrap();
+        let outcome = handler.on_stop(&run).await;
+        assert_eq!(
+            outcome,
+            if attribution_read_fails {
+                StopOutcome::DetectorFailed
+            } else {
+                StopOutcome::DbError
+            }
+        );
+        assert_eq!(pushes.heads(&run), vec![PUSHED.to_owned()]);
+        db.connect()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_contribution")
+            .unwrap();
+        verifier.set_head_oid(Ok(PUSHED.into())).await;
+        let outcome = handler.on_stop(&run).await;
+        assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+        assert_eq!(
+            db.get_revision_stop_contributed_head(&run).unwrap().as_deref(),
+            Some(PUSHED)
+        );
     }
 }

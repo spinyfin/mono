@@ -1696,6 +1696,16 @@ async fn revision_push_capture_records_the_pushed_commit_sha() {
             "Changes to push to origin:\n  Move forward bookmark fix from abcdef1 to 1234567\n",
             "1234567",
         ),
+        (
+            "git push --force origin fix",
+            " + abcdef1...1234567 fix -> fix (forced update)\n",
+            "1234567",
+        ),
+        (
+            "jj git push",
+            "Changes to push to origin:\n  Move backward bookmark fix from abcdef1 to 1234567\n",
+            "1234567",
+        ),
     ] {
         let (server_state, _dir) = test_server_state_with_fakes();
         let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);

@@ -193,7 +193,17 @@ impl WorkerCompletionHandler {
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         let delivered_head = match self
-            .recheck_and_record_delivered_head(execution, pr_url, observed_head.clone(), &mode, false)
+            .recheck_and_record_delivered_head(
+                execution,
+                pr_url,
+                observed_head.clone(),
+                &mode,
+                !mode.recheck_authority
+                    && !matches!(
+                        result,
+                        Ok(ConflictClearance::Merged | ConflictClearance::ClosedUnmerged)
+                    ),
+            )
             .await
         {
             Ok(head) => head,
@@ -202,6 +212,22 @@ impl WorkerCompletionHandler {
         let retry_key = format!("conflict-delivery:{}", execution.id);
         let reason = match &result {
             Ok(ConflictClearance::Cleared) => {
+                if !mode.is_no_op
+                    && !mode.recheck_authority
+                    && self
+                        .feature_flags
+                        .is_enabled(&crate::flags::ATTRIBUTE_REPAIR_HEAD_TO_KNOWN_PUBLICATION)
+                    && let Some(detail) =
+                        self.ordinary_revision_unpublished_detail(execution, pr_url, delivered_head.as_deref(), false)
+                {
+                    if !self
+                        .finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
+                        .await
+                    {
+                        return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
+                    }
+                    return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
+                }
                 let verified_head = observed_head;
                 let current_base = probe.base.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(attempt) = self.queue_eviction_attempt_for_revision(&execution.work_item_id)
@@ -294,7 +320,7 @@ impl WorkerCompletionHandler {
         } else {
             self.delivered_revision_head(execution, pr_url, observed_head).await
         };
-        // A declared ordinary-revision delivery reaches this funnel without
+        // A declared revision delivery reaches this funnel without
         // any earlier Stop attribution. Establish publication evidence before
         // the head is stamped or recorded: an unmatched moved head is absorbed
         // into the nudge baseline, so the unpublished-delivery refusal below
@@ -335,9 +361,11 @@ impl WorkerCompletionHandler {
                             ?err,
                             "declared delivery: failed to stamp revision_stop_contributed_head",
                         );
+                        return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DbError));
                     }
                 }
-                crate::revision_head_attribution::RevisionHeadAttribution::Absorbed => {
+                crate::revision_head_attribution::RevisionHeadAttribution::Absorbed
+                | crate::revision_head_attribution::RevisionHeadAttribution::Unchanged => {
                     tracing::info!(
                         execution_id = %execution.id,
                         head,
@@ -345,7 +373,6 @@ impl WorkerCompletionHandler {
                     );
                     return Ok(Some(head.to_owned()));
                 }
-                crate::revision_head_attribution::RevisionHeadAttribution::Unchanged => {}
                 crate::revision_head_attribution::RevisionHeadAttribution::Unread => {
                     return Err(ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed));
                 }
@@ -458,23 +485,25 @@ impl WorkerCompletionHandler {
         delivered_head: Option<&str>,
         queued_for_merge: bool,
     ) -> Option<String> {
-        if queued_for_merge {
-            return None;
-        }
-        match self.work_db.execution_metadata_fix_confirmed(&execution.id) {
-            Ok(true) => return None,
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    ?err,
-                    "ordinary revision publication: metadata_fix_confirmed read failed; \
-                     continuing other evidence checks",
-                );
+        if !self.is_merge_conflict_revision(execution) {
+            if queued_for_merge {
+                return None;
             }
-        }
-        if self.worker_signalled_no_op(&execution.id) {
-            return None;
+            match self.work_db.execution_metadata_fix_confirmed(&execution.id) {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "ordinary revision publication: metadata_fix_confirmed read failed; \
+                         continuing other evidence checks",
+                    );
+                }
+            }
+            if self.worker_signalled_no_op(&execution.id) {
+                return None;
+            }
         }
         let baseline = match self.work_db.execution_pr_nudge_baseline(&execution.id) {
             Ok(baseline) => baseline
@@ -500,7 +529,10 @@ impl WorkerCompletionHandler {
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();
-                if !stamped.is_empty() && baseline.as_deref().is_none_or(|before| before != stamped) {
+                if !stamped.is_empty()
+                    && delivered_head == Some(stamped)
+                    && baseline.as_deref().is_none_or(|before| before != stamped)
+                {
                     return None;
                 }
             }

@@ -137,9 +137,13 @@ async fn ordinary_revision_requires_mergeability_when_flag_is_off() {
             verifier.set_head_oid(Ok("rebased-head".into())).await;
             let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
                 .handler
+                .with_staged_revision_pushes(staged_revision_push(&execution_id, "rebased-head"))
                 .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
                 .with_branch_verifier(verifier)
-                .with_merge_probe(Arc::new(FixedMergeabilityProbe { mergeability }))
+                .with_merge_probe(conflict_delivery::published_probe(
+                    Arc::new(FixedMergeabilityProbe { mergeability }),
+                    "rebased-head",
+                ))
                 .with_conflict_unknown_backoff(std::time::Duration::ZERO);
             let outcome = match boundary {
                 "declared" => {
@@ -228,6 +232,7 @@ async fn ordinary_revision_does_not_retry_unknown_when_flag_is_on_and_rechecks_w
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_feature_flags(flags_with_skip_gate(workspace.path(), false))
+        .with_staged_revision_pushes(staged_revision_push(&execution_id, "pushed-head"))
         .with_merge_probe(probe.clone())
         .with_conflict_unknown_backoff(std::time::Duration::ZERO);
     let outcome = handler

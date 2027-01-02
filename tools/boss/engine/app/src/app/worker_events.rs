@@ -1796,6 +1796,7 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
         if line_lower.starts_with("changes pushed to ")
             || line_lower.starts_with("move forward bookmark ")
             || line_lower.starts_with("move sideways bookmark ")
+            || line_lower.starts_with("move backward bookmark ")
             || line_lower.starts_with("add bookmark ")
             || line_lower.starts_with("move forward branch ")
             || line_lower.starts_with("move sideways branch ")
@@ -1834,14 +1835,16 @@ fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
     for raw_line in output.lines() {
         let line = raw_line.trim();
         let lower = line.to_ascii_lowercase();
-        if (lower.starts_with("move forward bookmark ") || lower.starts_with("move sideways bookmark "))
+        if (lower.starts_with("move forward bookmark ")
+            || lower.starts_with("move sideways bookmark ")
+            || lower.starts_with("move backward bookmark "))
             && let Some((_, new_ref)) = line.rsplit_once(" to ")
             && let Some(sha) = as_sha(new_ref)
         {
             return Some(sha);
         }
         if line.contains(" -> ")
-            && let Some((_, rest)) = line.split_once("..")
+            && let Some((_, rest)) = line.split_once("...").or_else(|| line.split_once(".."))
             && let Some(sha) = rest.split_whitespace().next().and_then(as_sha)
         {
             return Some(sha);

@@ -6,7 +6,7 @@
 //! head with the moving nudge baseline alone cannot tell the revision's own
 //! commit from an outside push. This module checks the live head against the
 //! run's publication evidence — the pushed ref SHAs parsed from its push
-//! output, resolved against the execution workspace or its bookmarks, or a
+//! output, including abbreviated ref SHAs, or a
 //! previously stamped contribution — and absorbs an unmatched head into the
 //! nudge baseline so no later confirmation gate credits it to the run.
 
@@ -46,90 +46,15 @@ impl WorkerCompletionHandler {
         Ok(head.map(|head| head.trim().to_owned()).filter(|head| !head.is_empty()))
     }
 
-    /// Commits present in the execution's workspace: working copy, its
-    /// parent, and the execution's publication bookmarks. Empty when the
-    /// workspace is missing or `jj` cannot answer; lookup errors and timeouts
-    /// are logged rather than silently treated as a non-match.
-    ///
-    /// These are only candidate commits. [`Self::revision_head_is_known_publication`]
-    /// credits one only when it also matches a ref this run pushed, so a
-    /// merely checked-out parent (`@-`) is never evidence by itself.
-    async fn local_published_heads(&self, execution: &crate::work::WorkExecution) -> Vec<String> {
-        let Some(path) = execution.workspace_path.as_deref().filter(|path| !path.is_empty()) else {
-            return Vec::new();
-        };
-        let path = std::path::Path::new(path);
-        if !path.is_dir() {
-            return Vec::new();
-        }
-        let mut revsets = vec!["@".to_owned(), "@-".to_owned()];
-        for branch in self.work_item_branches(execution) {
-            if !revsets.contains(&branch) {
-                revsets.push(branch);
-            }
-        }
-        const LOCAL_HEAD_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let lookup = async {
-            use boss_engine_recovery::execution_bookmark::{Jj, LocalJj};
-            let mut heads = Vec::new();
-            for revset in &revsets {
-                match LocalJj
-                    .run(
-                        path,
-                        &[
-                            "log",
-                            "-r",
-                            revset,
-                            "--no-graph",
-                            "-T",
-                            "commit_id",
-                            "--ignore-working-copy",
-                        ],
-                    )
-                    .await
-                {
-                    Ok(sha) => {
-                        let sha = sha.trim();
-                        if !sha.is_empty() && !heads.iter().any(|head| head == sha) {
-                            heads.push(sha.to_owned());
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            execution_id = %execution.id,
-                            workspace = %path.display(),
-                            revset = %revset,
-                            ?err,
-                            "revision head attribution: jj commit lookup failed",
-                        );
-                    }
-                }
-            }
-            heads
-        };
-        match tokio::time::timeout(LOCAL_HEAD_LOOKUP_TIMEOUT, lookup).await {
-            Ok(heads) => heads,
-            Err(_) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    workspace = %path.display(),
-                    "revision head attribution: jj commit lookup timed out",
-                );
-                Vec::new()
-            }
-        }
-    }
-
     /// Whether `live_head` is a commit this run is known to have published.
     ///
     /// Evidence is the ref SHA(s) parsed from the run's own push output
-    /// (`push_heads`), resolved against the execution workspace or its
-    /// bookmarks so an abbreviated pushed ref matches its full local commit,
+    /// (`push_heads`), matching abbreviated refs directly against the live head,
     /// plus a previously stamped contribution. A workspace commit by itself
     /// is not publication evidence.
     pub(super) async fn revision_head_is_known_publication(
         &self,
-        execution: &crate::work::WorkExecution,
+        _execution: &crate::work::WorkExecution,
         live_head: &str,
         push_heads: &[String],
         retained_head: Option<&str>,
@@ -144,19 +69,8 @@ impl WorkerCompletionHandler {
         if push_heads.iter().any(|head| head.trim() == live_head) {
             return true;
         }
-        let abbreviated: Vec<&str> = push_heads
-            .iter()
-            .map(|head| head.trim())
-            .filter(|head| is_push_sha(head))
-            .collect();
-        if abbreviated.is_empty() {
-            return false;
-        }
-        self.local_published_heads(execution).await.iter().any(|local| {
-            local == live_head
-                && abbreviated
-                    .iter()
-                    .any(|pushed| local.to_ascii_lowercase().starts_with(&pushed.to_ascii_lowercase()))
+        push_heads.iter().map(|head| head.trim()).any(|pushed| {
+            is_push_sha(pushed) && live_head.to_ascii_lowercase().starts_with(&pushed.to_ascii_lowercase())
         })
     }
 

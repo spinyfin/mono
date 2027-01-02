@@ -1428,8 +1428,8 @@ impl WorkerCompletionHandler {
         // identifier — never branch-search. If the bound PR's head
         // SHA moved since the last Stop boundary (captured in
         // the separate nudge baseline) AND that live head is a commit
-        // this run is known to have published (workspace, bookmark,
-        // staged push, or a previously stamped contribution), stamp
+        // this run is known to have published (staged push output or a
+        // previously stamped contribution), stamp
         // `revision_stop_contributed_head` and finalize. An unmatched
         // live head is absorbed as an outside push. The first-stop
         // auto-credit (`!already_stop_seen`) is restored only when
@@ -1437,7 +1437,8 @@ impl WorkerCompletionHandler {
         match on_heap(|| self.evaluate_sha_delta_gate(execution_id, &execution)).await {
             ShaDeltaGateOutcome::Contributed { pr_url, head_now } => {
                 if execution.kind == ExecutionKind::RevisionImplementation {
-                    let (push_staged, push_heads) = self.staged_revision_pushes.take_entry(execution_id);
+                    let push_staged = self.staged_revision_pushes.contains(execution_id);
+                    let push_heads = self.staged_revision_pushes.heads(execution_id);
                     // A prior Stop may have consumed the event and then failed
                     // finalization. Reuse only that exact durable head, never a
                     // push flag for an arbitrary later commit.
@@ -1492,7 +1493,9 @@ impl WorkerCompletionHandler {
                                 "stop event: failed to stamp revision_stop_contributed_head; \
                                  recheck_for_pr transient-failure recovery may not fire",
                             );
+                            return StopOutcome::DbError;
                         }
+                        self.staged_revision_pushes.take_entry(execution_id);
                         let sha_outcome = on_heap(|| {
                             self.finalize_automatic_pr_transition(
                                 execution_id,
@@ -1524,6 +1527,7 @@ impl WorkerCompletionHandler {
                         );
                         return StopOutcome::DbError;
                     }
+                    self.staged_revision_pushes.take_entry(execution_id);
                     // Fall through to the NoContribution arm's nudge logic.
                     // We reach the nudge_or_park below directly.
                     let _pr_url_for_nudge = pr_url;
