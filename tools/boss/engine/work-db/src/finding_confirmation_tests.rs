@@ -2137,3 +2137,82 @@ fn open_left_out_cards_are_normalized_on_read() {
         assert_eq!(updated.explanation, expected_explanation);
     }
 }
+
+#[test]
+fn open_left_out_finding_card_keeps_brief_notice_on_read_and_answer() {
+    let review = ReviewResult {
+        pr_url: "https://github.com/org/repo/pull/42".into(),
+        head_sha: "cafebabe".into(),
+        summary: "One deferral.".into(),
+        revision_warranted: true,
+        findings: vec![
+            ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(ReviewFindingCategory::DeferredScope)
+                .file("src/lib.rs")
+                .title("Byte-level stall timeout missing")
+                .detail("Skipped stall timeout.")
+                .confidence(ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, task, execution, _) = fixture_for_review("left-out-brief-notice", &review);
+    db.set_left_out_work_outcomes(true).unwrap();
+    let rev = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    let parent_id = rev.parent_task_id.unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            rusqlite::params![
+                parent_id,
+                "Implement release upload with a byte-level stall timeout so hung transfers abort."
+            ],
+        )
+        .unwrap();
+    dispose(&db, &task, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    let question = crate::left_out_work::offer_outcomes(&conn, question).unwrap();
+    drop(conn);
+
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+
+    let expected_intro = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let expected_explanation = format!("The original brief required this: C1.\n\n{expected_intro}");
+
+    let open = db.list_operator_questions(&task).unwrap().remove(0).question;
+    let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &open.answer_type else {
+        panic!("expected a per-item card, got {:?}", open.answer_type);
+    };
+    assert_eq!(items.len(), 1);
+    assert!(bulk_labels.is_empty());
+    assert_eq!(open.explanation, expected_explanation);
+
+    db.answer_operator_question(&open.id, per_item(&[("C1", LEFT_OUT_DROP)]))
+        .unwrap();
+    let stored_json: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT question_json FROM operator_questions WHERE id = ?1",
+            rusqlite::params![open.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: OperatorQuestion = serde_json::from_str(&stored_json).unwrap();
+    assert_eq!(stored.explanation, expected_explanation);
+}
