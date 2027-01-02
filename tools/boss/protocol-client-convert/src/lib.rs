@@ -14,6 +14,8 @@ pub use hosts::*;
 use plan_review::{round_from_proto, round_to_proto};
 mod metrics;
 pub use metrics::*;
+mod flags;
+pub use flags::*;
 
 use boss_protocol::{
     Confidence, EffortLevel, ProjectPlan, ProjectPlanEditorialReview, ProjectPlanEntry, ProjectPlanGeneratedDeletions,
@@ -79,6 +81,8 @@ pub mod review;
 pub use dispatch::*;
 mod runs_inspection;
 pub use runs_inspection::*;
+mod traffic;
+pub use traffic::*;
 
 /// Every non-zero value the protobuf enum declares must map to a domain value
 /// and back to itself.
@@ -97,6 +101,13 @@ pub(crate) fn assert_enum_round_trips<D, P: TryFrom<i32> + Into<i32>>(
 
 pub(crate) fn u64_to_usize(field: &'static str, value: u64) -> Result<usize, ConvertError> {
     usize::try_from(value).map_err(|_| ConvertError::OutOfRange { field, value })
+}
+
+pub(crate) fn u32_to_u8(field: &'static str, value: u32) -> Result<u8, ConvertError> {
+    u8::try_from(value).map_err(|_| ConvertError::OutOfRange {
+        field,
+        value: u64::from(value),
+    })
 }
 
 fn confidence_to_proto(value: Confidence) -> proto::PlanConfidence {

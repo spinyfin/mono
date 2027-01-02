@@ -11,9 +11,11 @@ mod runs_inspection;
 pub mod runs_service;
 pub mod settings_app_update;
 pub mod settings_dispatch;
+mod settings_flags;
 pub mod settings_hosts;
 pub mod settings_metrics;
 pub mod settings_retention;
+mod settings_traffic;
 pub mod transcript;
 pub mod work_catalog_service;
 
@@ -135,6 +137,8 @@ impl OperatorServices {
         policies.extend_from_slice(settings_metrics::POLICIES);
         policies.extend_from_slice(settings_retention::POLICIES);
         policies.extend_from_slice(settings_dispatch::POLICIES);
+        policies.extend_from_slice(settings_flags::POLICIES);
+        policies.extend_from_slice(settings_traffic::POLICIES);
         policies.extend_from_slice(runs_service::POLICIES);
         policies
     }

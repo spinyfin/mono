@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boss_client_auth::{ClientApiConfig, ClientAuthStore};
@@ -13,20 +14,21 @@ use boss_client_grpc::{
 };
 use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
-use boss_feature_flags::FeatureFlagsStore;
+use boss_feature_flags::{FeatureFlagsStore, experiment_list_entry};
 use boss_protocol::{
-    CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CoordinatorAccess, CoordinatorConfigStatus,
-    CoordinatorsConfigSnapshot, DispatchFocusAction, DispatchFocusState, DispatchFocusTarget, DispatchFocusTargetKind,
-    DispatchPauseScope, DispatcherStatsReport, EngineHealthReport, ExecutionExperiments, ExecutionKind,
-    ExecutionStatus, ExperimentApplication, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, HostedPaneState,
-    HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
-    LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, MetricLiveEntry,
-    ProbeDeliveryState, ProbeResumeEvidence, SelectedProductState, StuckReport, Task, TaskKind, TaskRuntime,
-    TaskStatus, TmuxAdoptionState, TmuxWorkerStatus, WorkExecution, WorkItem, WorkRun, WorkerActivity,
-    WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
+    BedrockMaxWorkersSetting, BranchNaming, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt,
+    CoordinatorAccess, CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DispatchFocusAction, DispatchFocusState,
+    DispatchFocusTarget, DispatchFocusTargetKind, DispatchPauseScope, DispatcherStatsReport, DriverEffectiveRouting,
+    DriverTrafficLevelsStatus, DriverTrafficSplit, EngineHealthReport, ExecutionExperiments, ExecutionKind,
+    ExecutionStatus, ExperimentApplication, FeatureFlagSnapshot, FrontendEvent, FrontendRequest,
+    FrontendRequestEnvelope, HostedPaneState, HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload,
+    LaunchOptionsSummary, LaunchPromptState, LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug,
+    LiveWorkerState, MergeClickHistoryReport, MetricLiveEntry, ProbeDeliveryState, ProbeResumeEvidence, ReviewDrivers,
+    SelectedProductState, StuckReport, Task, TaskKind, TaskRuntime, TaskStatus, TmuxAdoptionState, TmuxWorkerStatus,
+    WorkExecution, WorkItem, WorkRun, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry, WorkspacePoolEntry,
 };
 use boss_protocol_client::v1::ListAttachmentsResponse;
-use boss_work_db::WorkDb;
+use boss_work_db::{PRE_MERGE_BATCH_RESERVATION_UNITS, WorkDb};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, watch};
 use tonic::Status;
@@ -339,6 +341,166 @@ pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEve
     Some(event)
 }
 
+struct TrafficFixture {
+    split: DriverTrafficSplit,
+    max_workers: u32,
+}
+
+#[derive(Clone)]
+struct OperatorFixture {
+    flags: Arc<FeatureFlagsStore>,
+    traffic: Arc<Mutex<TrafficFixture>>,
+    review_drivers: Arc<Mutex<ReviewDrivers>>,
+}
+
+fn wire_flag(snap: boss_feature_flags::FeatureFlagSnapshot) -> FeatureFlagSnapshot {
+    FeatureFlagSnapshot {
+        name: snap.name,
+        description: snap.description,
+        category: snap.category,
+        default_enabled: snap.default_enabled,
+        enabled: snap.enabled,
+        capability_present: snap.capability_present,
+        overridden: snap.overridden,
+        state_since_epoch_s: snap.state_since_epoch_s,
+        state_since_exact: snap.state_since_exact,
+    }
+}
+
+fn traffic_result(traffic: &TrafficFixture) -> FrontendEvent {
+    FrontendEvent::DriverTrafficSplitResult {
+        split: traffic.split,
+        routing: DriverEffectiveRouting {
+            bedrock_max_workers: Some(BedrockMaxWorkersSetting {
+                max_workers: traffic.max_workers,
+                upper_bound: 8,
+                cap_enabled: true,
+            }),
+            ..DriverEffectiveRouting::default()
+        },
+        levels: DriverTrafficLevelsStatus::default(),
+    }
+}
+
+fn sample_review_execution() -> WorkExecution {
+    WorkExecution::builder()
+        .id("exec-one")
+        .work_item_id("chore-example")
+        .repo_remote_url("https://github.com/example/repo")
+        .kind(ExecutionKind::PrReview)
+        .status(ExecutionStatus::Ready)
+        .created_at("1700000000")
+        .branch_naming(BranchNaming::BossExecPrefix)
+        .build()
+}
+
+fn handle_moved_request(fixture: &OperatorFixture, request: FrontendRequest) -> Result<FrontendEvent, FrontendRequest> {
+    Ok(match request {
+        FrontendRequest::ListFeatureFlags => FrontendEvent::FeatureFlagsList {
+            flags: fixture.flags.snapshot_all(None).into_iter().map(wire_flag).collect(),
+            experiments: fixture
+                .flags
+                .list_experiments()
+                .into_iter()
+                .map(experiment_list_entry)
+                .collect(),
+        },
+        FrontendRequest::SetFeatureFlag { name, enabled, source } => {
+            if source.as_deref() != Some("bossctl") {
+                return Ok(FrontendEvent::WorkError {
+                    message: format!("unexpected flag source {source:?}"),
+                });
+            }
+            match fixture.flags.set(&name, enabled) {
+                Ok(()) => FrontendEvent::FeatureFlagSet { name, enabled },
+                Err(error) => FrontendEvent::WorkError {
+                    message: error.to_string(),
+                },
+            }
+        }
+        FrontendRequest::UnsetFeatureFlag { name, source } => {
+            if source.as_deref() != Some("bossctl") {
+                return Ok(FrontendEvent::WorkError {
+                    message: format!("unexpected flag source {source:?}"),
+                });
+            }
+            match fixture.flags.unset(&name) {
+                Ok(_) => FrontendEvent::FeatureFlagSet {
+                    enabled: fixture.flags.is_enabled(&name),
+                    name,
+                },
+                Err(error) => FrontendEvent::WorkError {
+                    message: error.to_string(),
+                },
+            }
+        }
+        FrontendRequest::GetDriverTrafficSplit => traffic_result(&fixture.traffic.lock().unwrap()),
+        FrontendRequest::SetDriverTrafficLevel { .. } => traffic_result(&fixture.traffic.lock().unwrap()),
+        FrontendRequest::SetDriverTrafficSplit { split } => {
+            fixture.traffic.lock().unwrap().split = split;
+            traffic_result(&fixture.traffic.lock().unwrap())
+        }
+        FrontendRequest::SetDriverPacingOverride { .. } => traffic_result(&fixture.traffic.lock().unwrap()),
+        FrontendRequest::SetBedrockMaxWorkers { max_workers } => {
+            fixture.traffic.lock().unwrap().max_workers = max_workers;
+            traffic_result(&fixture.traffic.lock().unwrap())
+        }
+        FrontendRequest::TriggerPrReview { pr_number, .. } => match pr_number {
+            1 => FrontendEvent::WorkError {
+                message: format!(
+                    "cannot start review batch: review-pool reservation capacity exhausted \
+                     (requires {PRE_MERGE_BATCH_RESERVATION_UNITS} units)"
+                ),
+            },
+            42 => FrontendEvent::PrReviewTriggered {
+                execution: sample_review_execution(),
+                work_item_id: "chore-example".into(),
+                pr_url: "https://github.com/example/repo/pull/42".into(),
+                batch_id: Some("batch-example".into()),
+                batch_generation: Some(2),
+                batch_execution_ids: vec!["exec-one".into(), "exec-two".into(), "exec-three".into()],
+                already_active: false,
+            },
+            43 => FrontendEvent::PrReviewTriggered {
+                execution: sample_review_execution(),
+                work_item_id: "chore-example".into(),
+                pr_url: "https://github.com/example/repo/pull/43".into(),
+                batch_id: Some("batch-example".into()),
+                batch_generation: Some(2),
+                batch_execution_ids: vec!["exec-one".into(), "exec-two".into(), "exec-three".into()],
+                already_active: true,
+            },
+            _ => FrontendEvent::PrReviewTriggered {
+                execution: sample_review_execution(),
+                work_item_id: "chore-example".into(),
+                pr_url: format!("https://github.com/example/repo/pull/{pr_number}"),
+                batch_id: None,
+                batch_generation: None,
+                batch_execution_ids: Vec::new(),
+                already_active: false,
+            },
+        },
+        FrontendRequest::GetReviewDrivers => FrontendEvent::ReviewDriversResult {
+            current: fixture.review_drivers.lock().unwrap().clone(),
+            eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+        },
+        FrontendRequest::SetReviewDrivers { drivers } => {
+            *fixture.review_drivers.lock().unwrap() = drivers.clone();
+            FrontendEvent::ReviewDriversResult {
+                current: drivers,
+                eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+            }
+        }
+        FrontendRequest::GetMergeClickHistory { filter } => FrontendEvent::MergeClickHistory {
+            report: MergeClickHistoryReport {
+                filter,
+                ..MergeClickHistoryReport::default()
+            },
+        },
+        other => return Err(other),
+    })
+}
+
 /// The metrics, retention, and local-request operations behind the fixture's
 /// typed API surface.
 #[derive(bon::Builder)]
@@ -347,6 +509,7 @@ struct EngineOperations {
     reads: Arc<AtomicUsize>,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     retention_calls: RetentionCalls,
+    operator: OperatorFixture,
 }
 
 fn reset_live_entries(entries: &mut [MetricLiveEntry], name: Option<&str>) -> (u64, u64) {
@@ -418,12 +581,16 @@ impl RuntimeExtension for EngineOperations {
             self.reads.fetch_add(1, Ordering::SeqCst);
             return Ok(event);
         }
-        match request {
-            FrontendRequest::TailRunTranscript { run_id, lines } => {
+        if let FrontendRequest::TailRunTranscript { run_id, lines } = &request {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            return Ok(fixture_transcript_reply(run_id.clone(), *lines));
+        }
+        match handle_moved_request(&self.operator, request) {
+            Ok(event) => {
                 self.reads.fetch_add(1, Ordering::SeqCst);
-                Ok(fixture_transcript_reply(run_id, lines))
+                Ok(event)
             }
-            other => match fixture_operator_event(other) {
+            Err(other) => match fixture_operator_event(other) {
                 Some(event) => {
                     self.reads.fetch_add(1, Ordering::SeqCst);
                     Ok(event)
@@ -686,6 +853,8 @@ pub struct Engine {
     api_inspection_log: RequestLog,
     /// Worker-inspection requests served by the legacy frontend handler.
     legacy_inspection_log: RequestLog,
+    /// Calls that reached the legacy frontend for flags, traffic, review, or merge-clicks.
+    legacy_operator: Arc<AtomicUsize>,
     server: RunningServer,
     frontend_task: tokio::task::JoinHandle<()>,
 }
@@ -698,6 +867,19 @@ impl Engine {
         let legacy_inspection = Arc::new(AtomicUsize::new(0));
         let api_inspection_log = RequestLog::default();
         let legacy_inspection_log = RequestLog::default();
+        let legacy_operator = Arc::new(AtomicUsize::new(0));
+        let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
+        let operator = OperatorFixture {
+            flags: flags.clone(),
+            traffic: Arc::new(Mutex::new(TrafficFixture {
+                split: DriverTrafficSplit {
+                    claude: 100,
+                    ..DriverTrafficSplit::default()
+                },
+                max_workers: 2,
+            })),
+            review_drivers: Arc::new(Mutex::new(ReviewDrivers::default())),
+        };
         let frontend_task = bind_fixture_frontend(
             &frontend,
             db.clone(),
@@ -705,9 +887,10 @@ impl Engine {
             legacy_transcripts.clone(),
             legacy_inspection.clone(),
             legacy_inspection_log.clone(),
+            legacy_operator.clone(),
+            operator.clone(),
         )
         .await;
-        let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
         let reads = Arc::new(AtomicUsize::new(0));
         let retention_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (_status_tx, status_rx) = watch::channel(EngineStatus {
@@ -721,6 +904,7 @@ impl Engine {
             .reads(reads.clone())
             .live_metrics(live_metrics.clone())
             .retention_calls(retention_calls.clone())
+            .operator(operator)
             .build();
         let operator = OperatorServices::new(Arc::new(
             TestRuntime::new(db.clone())
@@ -764,6 +948,7 @@ impl Engine {
             .legacy_inspection(legacy_inspection)
             .api_inspection_log(api_inspection_log)
             .legacy_inspection_log(legacy_inspection_log)
+            .legacy_operator(legacy_operator)
             .server(server)
             .frontend_task(frontend_task)
             .build()
@@ -791,6 +976,9 @@ impl Engine {
         std::mem::take(&mut *self.legacy_inspection_log.lock().unwrap())
     }
 
+    pub fn legacy_operator(&self) -> usize {
+        self.legacy_operator.load(Ordering::SeqCst)
+    }
     pub async fn stop(self) {
         self.server.shutdown().await;
         self.frontend_task.abort();
@@ -804,6 +992,8 @@ async fn bind_fixture_frontend(
     legacy_transcripts: Arc<AtomicUsize>,
     legacy_inspection: Arc<AtomicUsize>,
     legacy_inspection_log: RequestLog,
+    legacy_operator: Arc<AtomicUsize>,
+    operator: OperatorFixture,
 ) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
@@ -813,6 +1003,8 @@ async fn bind_fixture_frontend(
             let legacy_transcripts = legacy_transcripts.clone();
             let legacy_inspection = legacy_inspection.clone();
             let legacy_inspection_log = legacy_inspection_log.clone();
+            let legacy_operator = legacy_operator.clone();
+            let operator = operator.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
@@ -860,13 +1052,19 @@ async fn bind_fixture_frontend(
                                 legacy_transcripts.fetch_add(1, Ordering::SeqCst);
                                 fixture_transcript_reply(run_id, lines)
                             }
-                            other => match fixture_operator_event(other) {
-                                Some(event) => {
-                                    legacy_transcripts.fetch_add(1, Ordering::SeqCst);
+                            other => match handle_moved_request(&operator, other) {
+                                Ok(event) => {
+                                    legacy_operator.fetch_add(1, Ordering::SeqCst);
                                     event
                                 }
-                                None => FrontendEvent::Error {
-                                    message: "unexpected legacy request".into(),
+                                Err(other) => match fixture_operator_event(other) {
+                                    Some(event) => {
+                                        legacy_transcripts.fetch_add(1, Ordering::SeqCst);
+                                        event
+                                    }
+                                    None => FrontendEvent::Error {
+                                        message: "unexpected legacy request".into(),
+                                    },
                                 },
                             },
                         }

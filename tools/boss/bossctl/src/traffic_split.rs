@@ -8,8 +8,16 @@ use boss_protocol::{
     DriverTrafficLevel, DriverTrafficLevelsStatus, DriverTrafficSplit, FrontendEvent, OpenRouterWeeklyBudgetStatus,
     rpc,
 };
+use boss_protocol_client_convert::{
+    driver_pacing_override_to_proto, driver_traffic_response_from_proto, driver_traffic_split_to_proto,
+    traffic_level_to_proto,
+};
+use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient;
 
-#[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
+use crate::api_client::{ApiClient, PermissionHint, request as api_request};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct TrafficSplitArgs {
     pub(crate) set: Option<String>,
@@ -478,7 +486,7 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq, clap::Args)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
 pub(crate) struct PacingArgs {
     /// Show calculation reasons, all model groups, and run-history rates.
     #[arg(long)]
@@ -621,7 +629,115 @@ fn render_pacing(view: &TrafficSplitView, filter_driver: Option<&str>, json: boo
     Ok(lines.join("\n"))
 }
 
+const GET_PATH: &str = "/boss.client.v1.SettingsService/GetDriverTraffic";
+const SET_LEVEL_PATH: &str = "/boss.client.v1.SettingsService/SetDriverTrafficLevel";
+const SET_SPLIT_PATH: &str = "/boss.client.v1.SettingsService/SetDriverTrafficSplit";
+const SET_PACING_PATH: &str = "/boss.client.v1.SettingsService/SetDriverPacingOverride";
+
+fn view_from_proto(response: proto::DriverTrafficResponse) -> Result<TrafficSplitView> {
+    let (split, routing, levels) = driver_traffic_response_from_proto(response)?;
+    view_from_reply(rpc::replies::DriverTrafficSplitResult { split, routing, levels })
+}
+
+async fn try_get_api(socket_path: &Option<String>) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let response = api
+        .try_operator_call(GET_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .get_driver_traffic(api_request(proto::GetDriverTrafficRequest {}))
+                    .await
+            }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
+async fn try_set_level_api(
+    socket_path: &Option<String>,
+    driver: &str,
+    level: DriverTrafficLevel,
+) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let body = proto::SetDriverTrafficLevelRequest {
+        driver: driver.to_owned(),
+        level: traffic_level_to_proto(level) as i32,
+    };
+    let response = api
+        .try_operator_call(SET_LEVEL_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move { client.set_driver_traffic_level(api_request(body)).await }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
+async fn try_set_split_api(
+    socket_path: &Option<String>,
+    split: DriverTrafficSplit,
+) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let body = proto::SetDriverTrafficSplitRequest {
+        split: Some(driver_traffic_split_to_proto(split)),
+    };
+    let response = api
+        .try_operator_call(SET_SPLIT_PATH, || {
+            let mut client = client.clone();
+            async move { client.set_driver_traffic_split(api_request(body)).await }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
+async fn try_set_pacing_api(
+    socket_path: &Option<String>,
+    driver: String,
+    override_mode: DriverPacingOverride,
+) -> Result<Option<TrafficSplitView>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    let body = proto::SetDriverPacingOverrideRequest {
+        driver,
+        override_mode: Some(driver_pacing_override_to_proto(override_mode)),
+    };
+    let response = api
+        .try_operator_call(SET_PACING_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move { client.set_driver_pacing_override(api_request(body)).await }
+        })
+        .await?;
+    response.map(|reply| view_from_proto(reply.into_inner())).transpose()
+}
+
 pub(crate) async fn run_pacing(socket_path: &Option<String>, json: bool, args: PacingArgs) -> Result<()> {
+    let details = args.details;
+    let (driver_filter, override_mode) = args.clone().validate_and_split()?;
+    let view = match override_mode {
+        Some(mode) => {
+            let driver = driver_filter.clone().expect("validated driver for override");
+            match try_set_pacing_api(socket_path, driver, mode).await? {
+                Some(view) => view,
+                None => {
+                    return run_pacing_legacy(socket_path, json, args).await;
+                }
+            }
+        }
+        None => match try_get_api(socket_path).await? {
+            Some(view) => view,
+            None => return run_pacing_legacy(socket_path, json, args).await,
+        },
+    };
+    println!("{}", render_pacing(&view, driver_filter.as_deref(), json, details)?);
+    Ok(())
+}
+
+async fn run_pacing_legacy(socket_path: &Option<String>, json: bool, args: PacingArgs) -> Result<()> {
     let details = args.details;
     let (driver_filter, override_mode) = args.validate_and_split()?;
     let view = match override_mode {
@@ -658,6 +774,38 @@ fn parse_level_spec(spec: &str) -> Result<(String, DriverTrafficLevel)> {
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
+    if let Some(spec) = args.level.clone() {
+        if args.clone().into_target_split()?.is_some() {
+            bail!("--level cannot be combined with exact percentage flags");
+        }
+        let (driver, level) = parse_level_spec(&spec)?;
+        let view = match try_set_level_api(socket_path, &driver, level).await? {
+            Some(view) => view,
+            None => return run_legacy(socket_path, json, args).await,
+        };
+        println!("{}", render_with_audit(&view, json, true)?);
+        return Ok(());
+    }
+    match args.clone().into_target_split()? {
+        Some(target) => {
+            let view = match try_set_split_api(socket_path, target).await? {
+                Some(view) => view,
+                None => return run_legacy(socket_path, json, args).await,
+            };
+            println!("{}", render_with_audit(&view, json, true)?);
+        }
+        None => {
+            let view = match try_get_api(socket_path).await? {
+                Some(view) => view,
+                None => return run_legacy(socket_path, json, args).await,
+            };
+            println!("{}", render_with_audit(&view, json, false)?);
+        }
+    }
+    Ok(())
+}
+
+async fn run_legacy(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
     if let Some(spec) = args.level.clone() {
         if args.into_target_split()?.is_some() {
             bail!("--level cannot be combined with exact percentage flags");
@@ -1334,7 +1482,7 @@ mod tests {
         });
 
         let sock_str = Some(socket.to_string_lossy().into_owned());
-        run(
+        run_legacy(
             &sock_str,
             true,
             TrafficSplitArgs::builder()
@@ -1507,7 +1655,7 @@ mod tests {
             bytes.push(b'\n');
             writer.write_all(&bytes).await.unwrap();
         });
-        run_pacing(
+        run_pacing_legacy(
             &Some(socket.to_string_lossy().into_owned()),
             false,
             PacingArgs {

@@ -269,6 +269,7 @@ async fn opencode_acp_path_grows_bossctl_progress_and_steps_limit_up_to_two() {
     let (driver, options, workspace) = test_opencode_driver(replay.dir.path());
     let socket = replay.dir.path().join("frontend.sock");
     let frontend = spawn_frontend(replay.server.clone(), &socket);
+    let _grpc = crate::app::server::client_grpc::start_for_test(replay.server.clone(), &socket).await;
 
     play_opencode_run(&mut replay, &driver, &options, &workspace, &socket, &PROD_RUN_1, true).await;
     let between: serde_json::Value = serde_json::from_str(

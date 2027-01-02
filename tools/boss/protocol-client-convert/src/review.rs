@@ -1,10 +1,12 @@
 //! Conversions for the merge review reads.
 
 use boss_protocol::{
-    DeltaRereviewBatchArm, ProposalState, ReviewBatch, ReviewBatchMember, ReviewBatchMemberRole,
-    ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification, ReviewComplexityFlag,
-    ReviewLanguageBucket, ReviewMetadataField, ReviewProfile, ReviewScopeAnswerCounts, ReviewScopeFindingRow,
-    ReviewScopeProductStats, ReviewScopeStatsBucket, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
+    DeltaRereviewBatchArm, MergeClick, MergeClickCoverage, MergeClickCoverageGap, MergeClickEvent,
+    MergeClickHistoryFilter, MergeClickHistoryReport, MergeClickTotals, MergeEngineRequest, ProposalState, ReviewBatch,
+    ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
+    ReviewClassification, ReviewComplexityFlag, ReviewDrivers, ReviewLanguageBucket, ReviewMetadataField,
+    ReviewProfile, ReviewScopeAnswerCounts, ReviewScopeFindingRow, ReviewScopeProductStats, ReviewScopeStatsBucket,
+    ReviewScopeStatsReport, ReviewScopeTriggerCounts, rpc,
 };
 use boss_protocol_client_operator::v1 as proto;
 
@@ -394,10 +396,241 @@ pub fn review_scope_stats_from_proto(
     })
 }
 
+pub fn review_drivers_to_proto(drivers: &ReviewDrivers) -> proto::ReviewDrivers {
+    proto::ReviewDrivers {
+        first: drivers.drivers[0].clone(),
+        second: drivers.drivers[1].clone(),
+    }
+}
+
+pub fn review_drivers_from_proto(drivers: proto::ReviewDrivers) -> Result<ReviewDrivers, ConvertError> {
+    if drivers.first.is_empty() {
+        return Err(ConvertError::MissingField("drivers.first"));
+    }
+    if drivers.second.is_empty() {
+        return Err(ConvertError::MissingField("drivers.second"));
+    }
+    Ok(ReviewDrivers::new(drivers.first, drivers.second))
+}
+
+pub fn merge_click_history_filter_to_proto(filter: &MergeClickHistoryFilter) -> proto::MergeClickHistoryFilter {
+    proto::MergeClickHistoryFilter {
+        work_item_id: filter.work_item_id.clone(),
+        pr: filter.pr.clone(),
+        since_epoch_ms: filter.since_epoch_ms,
+        until_epoch_ms: filter.until_epoch_ms,
+        limit: filter.limit,
+    }
+}
+
+pub fn merge_click_history_filter_from_proto(filter: proto::MergeClickHistoryFilter) -> MergeClickHistoryFilter {
+    MergeClickHistoryFilter {
+        work_item_id: filter.work_item_id,
+        pr: filter.pr,
+        since_epoch_ms: filter.since_epoch_ms,
+        until_epoch_ms: filter.until_epoch_ms,
+        limit: filter.limit,
+    }
+}
+
+fn merge_click_event_to_proto(event: &MergeClickEvent) -> proto::MergeClickEvent {
+    proto::MergeClickEvent {
+        ts_epoch_ms: event.ts_epoch_ms,
+        event: event.event.clone(),
+        request_id: event.request_id.clone(),
+        reason: event.reason.clone(),
+        detail: event.detail.clone(),
+    }
+}
+
+fn merge_click_event_from_proto(event: proto::MergeClickEvent) -> MergeClickEvent {
+    MergeClickEvent {
+        ts_epoch_ms: event.ts_epoch_ms,
+        event: event.event,
+        request_id: event.request_id,
+        reason: event.reason,
+        detail: event.detail,
+    }
+}
+
+fn merge_click_to_proto(click: &MergeClick) -> proto::MergeClick {
+    proto::MergeClick {
+        click_id: click.click_id.clone(),
+        source: click.source.clone(),
+        certainty: click.certainty.clone(),
+        kind: click.kind.clone(),
+        pressed_at_epoch_ms: click.pressed_at_epoch_ms,
+        work_item_id: click.work_item_id.clone(),
+        pr_url: click.pr_url.clone(),
+        reviewed_head_sha: click.reviewed_head_sha.clone(),
+        surface: click.surface.clone(),
+        input: click.input.clone(),
+        outcome: click.outcome.clone(),
+        request_ids: click.request_ids.clone(),
+        engine_receipts: click.engine_receipts.clone(),
+        events: click.events.iter().map(merge_click_event_to_proto).collect(),
+    }
+}
+
+fn merge_click_from_proto(click: proto::MergeClick) -> MergeClick {
+    MergeClick {
+        click_id: click.click_id,
+        source: click.source,
+        certainty: click.certainty,
+        kind: click.kind,
+        pressed_at_epoch_ms: click.pressed_at_epoch_ms,
+        work_item_id: click.work_item_id,
+        pr_url: click.pr_url,
+        reviewed_head_sha: click.reviewed_head_sha,
+        surface: click.surface,
+        input: click.input,
+        outcome: click.outcome,
+        request_ids: click.request_ids,
+        engine_receipts: click.engine_receipts,
+        events: click.events.into_iter().map(merge_click_event_from_proto).collect(),
+    }
+}
+
+fn merge_engine_request_to_proto(request: &MergeEngineRequest) -> proto::MergeEngineRequest {
+    proto::MergeEngineRequest {
+        received_at_epoch_ms: request.received_at_epoch_ms,
+        work_item_id: request.work_item_id.clone(),
+        surface: request.surface.clone(),
+        request_id: request.request_id.clone(),
+        head_sha: request.head_sha.clone(),
+        click_id: request.click_id.clone(),
+    }
+}
+
+fn merge_engine_request_from_proto(request: proto::MergeEngineRequest) -> MergeEngineRequest {
+    MergeEngineRequest {
+        received_at_epoch_ms: request.received_at_epoch_ms,
+        work_item_id: request.work_item_id,
+        surface: request.surface,
+        request_id: request.request_id,
+        head_sha: request.head_sha,
+        click_id: request.click_id,
+    }
+}
+
+pub fn merge_click_history_report_to_proto(report: &MergeClickHistoryReport) -> proto::MergeClickHistoryReport {
+    proto::MergeClickHistoryReport {
+        filter: Some(merge_click_history_filter_to_proto(&report.filter)),
+        work_item_ids: report.work_item_ids.clone(),
+        prs: report.prs.clone(),
+        clicks: report.clicks.iter().map(merge_click_to_proto).collect(),
+        engine_requests: report
+            .engine_requests
+            .iter()
+            .map(merge_engine_request_to_proto)
+            .collect(),
+        totals: Some(proto::MergeClickTotals {
+            clicks: report.totals.clicks,
+            blocked_presses: report.totals.blocked_presses,
+            legacy_clicks: report.totals.legacy_clicks,
+            requests_sent: report.totals.requests_sent,
+            engine_requests: report.totals.engine_requests,
+            engine_requests_linked: report.totals.engine_requests_linked,
+        }),
+        coverage: Some(proto::MergeClickCoverage {
+            journal_starts_at_epoch_ms: report.coverage.journal_starts_at_epoch_ms,
+            journal_files_scanned: report.coverage.journal_files_scanned,
+            legacy_files_scanned: report.coverage.legacy_files_scanned,
+            unparseable_lines: report.coverage.unparseable_lines,
+            gaps: report
+                .coverage
+                .gaps
+                .iter()
+                .map(|gap| proto::MergeClickCoverageGap {
+                    kind: gap.kind.clone(),
+                    from_epoch_ms: gap.from_epoch_ms,
+                    until_epoch_ms: gap.until_epoch_ms,
+                    detail: gap.detail.clone(),
+                })
+                .collect(),
+        }),
+        matching_clicks: report.matching_clicks,
+        truncated: report.truncated,
+    }
+}
+
+pub fn merge_click_history_report_from_proto(
+    report: proto::MergeClickHistoryReport,
+) -> Result<MergeClickHistoryReport, ConvertError> {
+    let totals = report.totals.unwrap_or_default();
+    let coverage = report.coverage.unwrap_or_default();
+    Ok(MergeClickHistoryReport {
+        filter: merge_click_history_filter_from_proto(report.filter.ok_or(ConvertError::MissingField("filter"))?),
+        work_item_ids: report.work_item_ids,
+        prs: report.prs,
+        clicks: report.clicks.into_iter().map(merge_click_from_proto).collect(),
+        engine_requests: report
+            .engine_requests
+            .into_iter()
+            .map(merge_engine_request_from_proto)
+            .collect(),
+        totals: MergeClickTotals {
+            clicks: totals.clicks,
+            blocked_presses: totals.blocked_presses,
+            legacy_clicks: totals.legacy_clicks,
+            requests_sent: totals.requests_sent,
+            engine_requests: totals.engine_requests,
+            engine_requests_linked: totals.engine_requests_linked,
+        },
+        coverage: MergeClickCoverage {
+            journal_starts_at_epoch_ms: coverage.journal_starts_at_epoch_ms,
+            journal_files_scanned: coverage.journal_files_scanned,
+            legacy_files_scanned: coverage.legacy_files_scanned,
+            unparseable_lines: coverage.unparseable_lines,
+            gaps: coverage
+                .gaps
+                .into_iter()
+                .map(|gap| MergeClickCoverageGap {
+                    kind: gap.kind,
+                    from_epoch_ms: gap.from_epoch_ms,
+                    until_epoch_ms: gap.until_epoch_ms,
+                    detail: gap.detail,
+                })
+                .collect(),
+        },
+        matching_clicks: report.matching_clicks,
+        truncated: report.truncated,
+    })
+}
+
+pub fn trigger_pr_review_to_proto(value: &rpc::replies::PrReviewTriggered) -> proto::TriggerPrReviewResponse {
+    proto::TriggerPrReviewResponse {
+        execution: Some(crate::work_execution_to_proto(&value.execution)),
+        work_item_id: value.work_item_id.clone(),
+        pr_url: value.pr_url.clone(),
+        batch_id: value.batch_id.clone(),
+        batch_generation: value.batch_generation,
+        batch_execution_ids: value.batch_execution_ids.clone(),
+        already_active: value.already_active,
+    }
+}
+
+pub fn trigger_pr_review_from_proto(
+    response: proto::TriggerPrReviewResponse,
+) -> Result<rpc::replies::PrReviewTriggered, ConvertError> {
+    Ok(rpc::replies::PrReviewTriggered {
+        execution: crate::work_execution_from_proto(
+            response.execution.ok_or(ConvertError::MissingField("execution"))?,
+        )?,
+        work_item_id: response.work_item_id,
+        pr_url: response.pr_url,
+        batch_id: response.batch_id,
+        batch_generation: response.batch_generation,
+        batch_execution_ids: response.batch_execution_ids,
+        already_active: response.already_active,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::assert_enum_round_trips;
+    use boss_protocol::WorkExecution;
 
     #[test]
     fn every_enum_value_round_trips() {
@@ -516,5 +749,139 @@ mod tests {
             review_scope_stats_from_proto(review_scope_stats_to_proto(&report)).unwrap(),
             report
         );
+    }
+
+    #[test]
+    fn review_drivers_round_trip_and_reject_empty_slots() {
+        let original = ReviewDrivers::new("claude", "codex");
+        assert_eq!(
+            review_drivers_from_proto(review_drivers_to_proto(&original)).unwrap(),
+            original
+        );
+        assert_eq!(
+            review_drivers_from_proto(proto::ReviewDrivers {
+                first: String::new(),
+                second: "codex".into(),
+            }),
+            Err(ConvertError::MissingField("drivers.first"))
+        );
+    }
+
+    #[test]
+    fn merge_click_history_report_round_trips_nested_rows() {
+        let original = MergeClickHistoryReport {
+            filter: MergeClickHistoryFilter::builder()
+                .work_item_id("task_1")
+                .pr("spinyfin/mono#42")
+                .since_epoch_ms(1)
+                .until_epoch_ms(2)
+                .limit(10)
+                .build(),
+            work_item_ids: vec!["task_1".into()],
+            prs: vec!["spinyfin/mono#42".into()],
+            clicks: vec![
+                MergeClick::builder()
+                    .click_id("click_1")
+                    .source("journal")
+                    .certainty("recorded")
+                    .kind("press")
+                    .pressed_at_epoch_ms(3)
+                    .work_item_id("task_1")
+                    .pr_url("https://github.com/spinyfin/mono/pull/42")
+                    .reviewed_head_sha("abc")
+                    .surface("board_card")
+                    .input("pointer")
+                    .outcome("reply:accepted")
+                    .request_ids(vec!["req_1".into()])
+                    .engine_receipts(vec!["req_1".into()])
+                    .events(vec![
+                        MergeClickEvent::builder()
+                            .ts_epoch_ms(3)
+                            .event("press")
+                            .request_id("req_1")
+                            .reason("ok")
+                            .detail("detail")
+                            .build(),
+                    ])
+                    .build(),
+            ],
+            engine_requests: vec![
+                MergeEngineRequest::builder()
+                    .received_at_epoch_ms(4)
+                    .work_item_id("task_1")
+                    .surface("app_button")
+                    .request_id("req_1")
+                    .head_sha("abc")
+                    .click_id("click_1")
+                    .build(),
+            ],
+            totals: MergeClickTotals::builder()
+                .clicks(1)
+                .blocked_presses(0)
+                .legacy_clicks(0)
+                .requests_sent(1)
+                .engine_requests(1)
+                .engine_requests_linked(1)
+                .build(),
+            coverage: MergeClickCoverage {
+                journal_starts_at_epoch_ms: Some(1),
+                journal_files_scanned: 2,
+                legacy_files_scanned: 1,
+                unparseable_lines: 0,
+                gaps: vec![
+                    MergeClickCoverageGap::builder()
+                        .kind("before_journal")
+                        .from_epoch_ms(0)
+                        .until_epoch_ms(1)
+                        .detail("started later")
+                        .build(),
+                ],
+            },
+            matching_clicks: 1,
+            truncated: false,
+        };
+        assert_eq!(
+            merge_click_history_report_from_proto(merge_click_history_report_to_proto(&original)).unwrap(),
+            original
+        );
+        let empty = MergeClickHistoryReport::default();
+        assert_eq!(
+            merge_click_history_report_from_proto(merge_click_history_report_to_proto(&empty)).unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn trigger_pr_review_round_trips_execution_and_batch() {
+        let execution = WorkExecution::builder()
+            .id("exec-one")
+            .work_item_id("chore-example")
+            .repo_remote_url("https://github.com/example/repo")
+            .kind(boss_protocol::ExecutionKind::PrReview)
+            .status(boss_protocol::ExecutionStatus::Ready)
+            .created_at("1700000000")
+            .branch_naming(boss_protocol::BranchNaming::BossExecPrefix)
+            .build();
+        let original = rpc::replies::PrReviewTriggered {
+            execution,
+            work_item_id: "chore-example".into(),
+            pr_url: "https://github.com/example/repo/pull/42".into(),
+            batch_id: Some("batch-example".into()),
+            batch_generation: Some(2),
+            batch_execution_ids: vec!["exec-one".into(), "exec-two".into()],
+            already_active: true,
+        };
+        let decoded = trigger_pr_review_from_proto(trigger_pr_review_to_proto(&original)).unwrap();
+        assert_eq!(decoded.execution.id, original.execution.id);
+        assert_eq!(decoded.execution.work_item_id, original.execution.work_item_id);
+        assert_eq!(decoded.execution.kind, original.execution.kind);
+        assert_eq!(decoded.execution.status, original.execution.status);
+        assert_eq!(decoded.execution.repo_remote_url, original.execution.repo_remote_url);
+        assert_eq!(decoded.work_item_id, "chore-example");
+        assert_eq!(decoded.pr_url, "https://github.com/example/repo/pull/42");
+        assert_eq!(decoded.batch_id.as_deref(), Some("batch-example"));
+        assert_eq!(decoded.batch_generation, Some(2));
+        assert_eq!(decoded.batch_execution_ids, vec!["exec-one", "exec-two"]);
+        assert!(decoded.already_active);
     }
 }

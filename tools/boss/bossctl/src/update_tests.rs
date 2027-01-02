@@ -3,13 +3,16 @@ use std::sync::Mutex;
 use boss_protocol_client_operator::v1::settings_service_server::{SettingsService, SettingsServiceServer};
 use boss_protocol_client_operator::v1::{
     AddHostRequest, AddHostResponse, AutomationPauseState, DispatchFocusState, DispatchPauseState,
-    GetConditionsRequest, GetConditionsResponse, GetDispatchStateRequest, GetDispatchStateResponse,
-    GetGithubApiUsageRequest, GetGithubApiUsageResponse, GetHostLoadRequest, GetHostLoadResponse, GetHostRequest,
-    GetHostResponse, GetStuckReportRequest, GetStuckReportResponse, ListHostsRequest, ListHostsResponse,
+    DriverTrafficResponse, GetConditionsRequest, GetConditionsResponse, GetDispatchStateRequest,
+    GetDispatchStateResponse, GetDriverTrafficRequest, GetGithubApiUsageRequest, GetGithubApiUsageResponse,
+    GetHostLoadRequest, GetHostLoadResponse, GetHostRequest, GetHostResponse, GetStuckReportRequest,
+    GetStuckReportResponse, ListFeatureFlagsRequest, ListFeatureFlagsResponse, ListHostsRequest, ListHostsResponse,
     ListMetricsRequest, ListMetricsResponse, ProbeHostRequest, ProbeHostResponse, RemoveHostRequest,
     RemoveHostResponse, ResetMetricsRequest, ResetMetricsResponse, RunRetentionPassRequest, RunRetentionPassResponse,
-    SetAutomationPausedRequest, SetDispatchConcurrencyRequest, SetDispatchConcurrencyResponse,
-    SetDispatchPausedRequest, SetHostEnabledRequest, SetHostEnabledResponse, SetSettingRequest, SetSettingResponse,
+    SetAutomationPausedRequest, SetBedrockMaxWorkersRequest, SetDispatchConcurrencyRequest,
+    SetDispatchConcurrencyResponse, SetDispatchPausedRequest, SetDriverPacingOverrideRequest,
+    SetDriverTrafficLevelRequest, SetDriverTrafficSplitRequest, SetFeatureFlagRequest, SetFeatureFlagResponse,
+    SetHostEnabledRequest, SetHostEnabledResponse, SetSettingRequest, SetSettingResponse, UnsetFeatureFlagRequest,
     UpdateDispatchFocusRequest, UpdateHostTagsRequest, UpdateHostTagsResponse,
 };
 use tokio::net::UnixListener;
@@ -131,7 +134,6 @@ impl SettingsService for FakeSettings {
     ) -> Result<Response<RunRetentionPassResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
-
     async fn get_dispatch_state(
         &self,
         _: Request<GetDispatchStateRequest>,
@@ -182,6 +184,62 @@ impl SettingsService for FakeSettings {
     }
 
     async fn set_setting(&self, _: Request<SetSettingRequest>) -> Result<Response<SetSettingResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn list_feature_flags(
+        &self,
+        _: Request<ListFeatureFlagsRequest>,
+    ) -> Result<Response<ListFeatureFlagsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_feature_flag(
+        &self,
+        _: Request<SetFeatureFlagRequest>,
+    ) -> Result<Response<SetFeatureFlagResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn unset_feature_flag(
+        &self,
+        _: Request<UnsetFeatureFlagRequest>,
+    ) -> Result<Response<SetFeatureFlagResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_driver_traffic(
+        &self,
+        _: Request<GetDriverTrafficRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_driver_traffic_level(
+        &self,
+        _: Request<SetDriverTrafficLevelRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_driver_traffic_split(
+        &self,
+        _: Request<SetDriverTrafficSplitRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_driver_pacing_override(
+        &self,
+        _: Request<SetDriverPacingOverrideRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_bedrock_max_workers(
+        &self,
+        _: Request<SetBedrockMaxWorkersRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
 }

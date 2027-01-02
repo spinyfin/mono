@@ -1,6 +1,8 @@
 syntax = "proto3";
 package boss.client.v1;
 
+import "boss/client/v1/runs.proto";
+
 // Operator reads over merge review state (local Unix socket only; excluded from
 // the iOS Swift proto bundle until a mobile client needs them).
 //
@@ -32,6 +34,17 @@ service MergeReviewService {
   }
   // Not replay-safe: a second call can retry the job twice.
   rpc RetryCiJob(RetryCiJobRequest) returns (RetryCiJobResponse);
+  // Starts a review pass; must not be resent (ordered, unreplayable).
+  rpc TriggerPrReview(TriggerPrReviewRequest) returns (TriggerPrReviewResponse);
+  rpc GetReviewDrivers(GetReviewDriversRequest) returns (ReviewDriversResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc SetReviewDrivers(SetReviewDriversRequest) returns (ReviewDriversResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc ListMergeClicks(ListMergeClicksRequest) returns (ListMergeClicksResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 enum ReviewProfile {
@@ -348,7 +361,6 @@ message GetReviewScopeStatsResponse {
   ReviewScopeStatsBucket totals = 4;
   repeated ReviewScopeFindingRow rows = 5;
 }
-
 enum CiRetryTarget {
   CI_RETRY_TARGET_UNSPECIFIED = 0;
   CI_RETRY_TARGET_JOB = 1;
@@ -421,4 +433,118 @@ message RetryCiJobRequest {
 
 message RetryCiJobResponse {
   CiJobRetryReceipt receipt = 1;
+}
+
+message TriggerPrReviewRequest {
+  int64 pr_number = 1;
+  optional string repo = 2;
+}
+
+message TriggerPrReviewResponse {
+  WorkExecution execution = 1;
+  string work_item_id = 2;
+  string pr_url = 3;
+  optional string batch_id = 4;
+  optional int64 batch_generation = 5;
+  repeated string batch_execution_ids = 6;
+  bool already_active = 7;
+}
+
+message ReviewDrivers {
+  string first = 1;
+  string second = 2;
+}
+
+message GetReviewDriversRequest {}
+message SetReviewDriversRequest {
+  ReviewDrivers drivers = 1;
+}
+message ReviewDriversResponse {
+  ReviewDrivers current = 1;
+  repeated string eligible = 2;
+}
+
+message MergeClickHistoryFilter {
+  optional string work_item_id = 1;
+  optional string pr = 2;
+  optional int64 since_epoch_ms = 3;
+  optional int64 until_epoch_ms = 4;
+  optional uint32 limit = 5;
+}
+
+message MergeClickEvent {
+  int64 ts_epoch_ms = 1;
+  string event = 2;
+  optional string request_id = 3;
+  optional string reason = 4;
+  optional string detail = 5;
+}
+
+message MergeClick {
+  string click_id = 1;
+  string source = 2;
+  string certainty = 3;
+  string kind = 4;
+  int64 pressed_at_epoch_ms = 5;
+  optional string work_item_id = 6;
+  optional string pr_url = 7;
+  optional string reviewed_head_sha = 8;
+  optional string surface = 9;
+  optional string input = 10;
+  string outcome = 11;
+  repeated string request_ids = 12;
+  repeated string engine_receipts = 13;
+  repeated MergeClickEvent events = 14;
+}
+
+message MergeEngineRequest {
+  int64 received_at_epoch_ms = 1;
+  string work_item_id = 2;
+  string surface = 3;
+  optional string request_id = 4;
+  optional string head_sha = 5;
+  optional string click_id = 6;
+}
+
+message MergeClickTotals {
+  uint64 clicks = 1;
+  uint64 blocked_presses = 2;
+  uint64 legacy_clicks = 3;
+  uint64 requests_sent = 4;
+  uint64 engine_requests = 5;
+  uint64 engine_requests_linked = 6;
+}
+
+message MergeClickCoverageGap {
+  string kind = 1;
+  optional int64 from_epoch_ms = 2;
+  optional int64 until_epoch_ms = 3;
+  string detail = 4;
+}
+
+message MergeClickCoverage {
+  optional int64 journal_starts_at_epoch_ms = 1;
+  uint64 journal_files_scanned = 2;
+  uint64 legacy_files_scanned = 3;
+  uint64 unparseable_lines = 4;
+  repeated MergeClickCoverageGap gaps = 5;
+}
+
+message MergeClickHistoryReport {
+  MergeClickHistoryFilter filter = 1;
+  repeated string work_item_ids = 2;
+  repeated string prs = 3;
+  repeated MergeClick clicks = 4;
+  repeated MergeEngineRequest engine_requests = 5;
+  MergeClickTotals totals = 6;
+  MergeClickCoverage coverage = 7;
+  uint64 matching_clicks = 8;
+  bool truncated = 9;
+}
+
+message ListMergeClicksRequest {
+  MergeClickHistoryFilter filter = 1;
+}
+message ListMergeClicksResponse {
+  MergeClickHistoryReport report = 1;
 }

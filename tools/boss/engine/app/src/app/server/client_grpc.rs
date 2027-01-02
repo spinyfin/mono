@@ -647,6 +647,17 @@ async fn subscribe_product(
     });
 }
 
+/// Serve the client API beside a test frontend socket so `bossctl` can
+/// reach SettingsService and MergeReviewService the same way a running
+/// engine does.
+#[cfg(test)]
+pub(in crate::app) async fn start_for_test(state: Arc<ServerState>, socket: &std::path::Path) -> RunningServer {
+    let isolation = IsolationPaths::derive(&socket.to_string_lossy());
+    start(state, socket, &isolation)
+        .await
+        .expect("test client API should bind beside the frontend socket")
+}
+
 pub(in crate::app) async fn start(
     state: Arc<ServerState>,
     socket: &std::path::Path,

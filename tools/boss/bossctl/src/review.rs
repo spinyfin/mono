@@ -22,11 +22,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use boss_pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
 use boss_protocol::{FrontendEvent, ReviewBatch, ReviewBatchMember, ReviewDrivers, ReviewScopeStatsReport, rpc};
+use boss_protocol_client_convert::review::{
+    review_drivers_from_proto, review_drivers_to_proto, trigger_pr_review_from_proto,
+};
 use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient;
 use clap::Subcommand;
 
 use super::{connect, typed_rpc_reply};
-use crate::api_client::{ApiClient, PermissionHint};
+use crate::api_client::{ApiClient, PermissionHint, request};
 use crate::review_views::{
     self, BatchListing, BatchVerdict, MemberReport, RenderedBatch, RenderedBatchMember, ReviewSummary,
     ReviewerReportView, VerdictView,
@@ -156,7 +160,7 @@ pub(crate) enum ReviewAction {
     },
 }
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReviewDriversAction {
     /// Show the current pre-merge reviewer pair and eligible review drivers.
     Get,
@@ -927,7 +931,47 @@ fn verdict_json_with_informative_flag(v: &VerdictView) -> serde_json::Value {
     value
 }
 
+const TRIGGER_PATH: &str = "/boss.client.v1.MergeReviewService/TriggerPrReview";
+const GET_DRIVERS_PATH: &str = "/boss.client.v1.MergeReviewService/GetReviewDrivers";
+const SET_DRIVERS_PATH: &str = "/boss.client.v1.MergeReviewService/SetReviewDrivers";
+
 pub(crate) async fn review_start(
+    socket_path: &Option<String>,
+    json: bool,
+    pr_number: i64,
+    repo: Option<String>,
+) -> Result<()> {
+    match try_review_start_api(socket_path, json, pr_number, repo.clone()).await? {
+        Some(()) => Ok(()),
+        None => review_start_legacy(socket_path, json, pr_number, repo).await,
+    }
+}
+
+async fn try_review_start_api(
+    socket_path: &Option<String>,
+    json: bool,
+    pr_number: i64,
+    repo: Option<String>,
+) -> Result<Option<()>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = MergeReviewServiceClient::new(api.channel());
+    let body = proto::TriggerPrReviewRequest { pr_number, repo };
+    let Some(reply) = api
+        .try_operator_call(TRIGGER_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move { client.trigger_pr_review(request(body)).await }
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let reply = trigger_pr_review_from_proto(reply.into_inner())?;
+    print_review_start(json, pr_number, &reply);
+    Ok(Some(()))
+}
+
+async fn review_start_legacy(
     socket_path: &Option<String>,
     json: bool,
     pr_number: i64,
@@ -939,31 +983,27 @@ pub(crate) async fn review_start(
         "sending TriggerPrReview",
         "review start",
     )?;
-    let rpc::replies::PrReviewTriggered {
-        execution,
-        work_item_id,
-        pr_url,
-        batch_id,
-        batch_generation,
-        batch_execution_ids,
-        already_active,
-    } = reply;
+    print_review_start(json, pr_number, &reply);
+    Ok(())
+}
+
+fn print_review_start(json: bool, pr_number: i64, reply: &rpc::replies::PrReviewTriggered) {
     if json {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "execution": &execution,
-                "work_item_id": &work_item_id,
-                "pr_url": &pr_url,
-                "batch_id": &batch_id,
-                "batch_generation": &batch_generation,
-                "batch_execution_ids": &batch_execution_ids,
-                "already_active": already_active,
+                "execution": reply.execution,
+                "work_item_id": reply.work_item_id,
+                "pr_url": reply.pr_url,
+                "batch_id": &reply.batch_id,
+                "batch_generation": reply.batch_generation,
+                "batch_execution_ids": reply.batch_execution_ids,
+                "already_active": reply.already_active,
             }))
             .expect("response serializes")
         );
-    } else if let (Some(batch_id), Some(batch_generation)) = (batch_id, batch_generation) {
-        if already_active {
+    } else if let (Some(batch_id), Some(batch_generation)) = (&reply.batch_id, reply.batch_generation) {
+        if reply.already_active {
             println!(
                 "re-evaluated existing review batch {batch_id} (generation {batch_generation}); \
                  eligible pending members queued for dispatch"
@@ -971,21 +1011,20 @@ pub(crate) async fn review_start(
         } else {
             println!(
                 "admitted review batch {batch_id} (generation {batch_generation}) - {} reviewers",
-                batch_execution_ids.len()
+                reply.batch_execution_ids.len()
             );
         }
-        println!("  work item: {work_item_id}");
-        println!("  pr url:    {pr_url}");
-        for execution_id in &batch_execution_ids {
+        println!("  work item: {}", reply.work_item_id);
+        println!("  pr url:    {}", reply.pr_url);
+        for execution_id in &reply.batch_execution_ids {
             println!("  execution: {execution_id}");
         }
     } else {
         println!("re-enqueued review for PR #{pr_number}");
-        println!("  work item: {work_item_id}");
-        println!("  pr url:    {pr_url}");
-        println!("  execution: {}  [{}]", execution.id, execution.status);
+        println!("  work item: {}", reply.work_item_id);
+        println!("  pr url:    {}", reply.pr_url);
+        println!("  execution: {}  [{}]", reply.execution.id, reply.execution.status);
     }
-    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1045,6 +1084,71 @@ fn render_review_drivers(view: &ReviewDriversView, json: bool) -> Result<String>
 }
 
 pub(crate) async fn review_drivers(
+    socket_path: &Option<String>,
+    json: bool,
+    action: Option<ReviewDriversAction>,
+) -> Result<()> {
+    let action = action.unwrap_or(ReviewDriversAction::Get);
+    if let ReviewDriversAction::Set { first, second } = &action {
+        validate_review_drivers_pair(first, second)?;
+    }
+    match try_review_drivers_api(socket_path, json, &action).await? {
+        Some(()) => Ok(()),
+        None => review_drivers_legacy(socket_path, json, Some(action)).await,
+    }
+}
+
+async fn try_review_drivers_api(
+    socket_path: &Option<String>,
+    json: bool,
+    action: &ReviewDriversAction,
+) -> Result<Option<()>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = MergeReviewServiceClient::new(api.channel());
+    let reply = match action {
+        ReviewDriversAction::Get => {
+            api.try_operator_call(GET_DRIVERS_PATH, || {
+                let mut client = client.clone();
+                async move {
+                    client
+                        .get_review_drivers(request(proto::GetReviewDriversRequest {}))
+                        .await
+                }
+            })
+            .await?
+        }
+        ReviewDriversAction::Set { first, second } => {
+            let drivers = review_drivers_to_proto(&validate_review_drivers_pair(first, second)?);
+            api.try_operator_call(SET_DRIVERS_PATH, || {
+                let mut client = client.clone();
+                let drivers = drivers.clone();
+                async move {
+                    client
+                        .set_review_drivers(request(proto::SetReviewDriversRequest { drivers: Some(drivers) }))
+                        .await
+                }
+            })
+            .await?
+        }
+    };
+    let Some(reply) = reply else {
+        return Ok(None);
+    };
+    let reply = reply.into_inner();
+    let current = review_drivers_from_proto(
+        reply
+            .current
+            .ok_or_else(|| anyhow::anyhow!("missing required field `current`"))?,
+    )?;
+    let view = ReviewDriversView {
+        current,
+        eligible: reply.eligible,
+    };
+    println!("{}", render_review_drivers(&view, json)?);
+    Ok(Some(()))
+}
+
+async fn review_drivers_legacy(
     socket_path: &Option<String>,
     json: bool,
     action: Option<ReviewDriversAction>,
@@ -1519,7 +1623,7 @@ mod tests {
         assert_eq!(got.current, ReviewDrivers::default());
         assert_eq!(got.eligible, vec!["agy", "claude", "codex"]);
 
-        review_drivers(
+        review_drivers_legacy(
             &sock,
             true,
             Some(ReviewDriversAction::Set {
@@ -1530,7 +1634,7 @@ mod tests {
         .await
         .unwrap();
 
-        let err = review_drivers(
+        let err = review_drivers_legacy(
             &sock,
             false,
             Some(ReviewDriversAction::Set {

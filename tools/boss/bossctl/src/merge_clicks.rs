@@ -1,6 +1,15 @@
 //! `bossctl merge-clicks`: the Merge click history, scoped by item or PR.
 use anyhow::Result;
+use boss_protocol_client_convert::review::{
+    merge_click_history_filter_to_proto, merge_click_history_report_from_proto,
+};
+use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient;
 use clap::Args;
+
+use crate::api_client::{ApiClient, MAX_REPLY_BYTES, PermissionHint, request};
+
+const LIST_PATH: &str = "/boss.client.v1.MergeReviewService/ListMergeClicks";
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct MergeClicksArgs {
@@ -34,12 +43,57 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: &MergeCl
         },
         boss_engine_utils::epoch_time::now_epoch_secs(),
     )?;
+    match try_api(socket_path, json, &filter).await? {
+        Some(()) => Ok(()),
+        None => run_legacy(socket_path, json, filter).await,
+    }
+}
+
+async fn try_api(
+    socket_path: &Option<String>,
+    json: bool,
+    filter: &boss_protocol::MergeClickHistoryFilter,
+) -> Result<Option<()>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = MergeReviewServiceClient::new(api.channel()).max_decoding_message_size(MAX_REPLY_BYTES);
+    let body = proto::ListMergeClicksRequest {
+        filter: Some(merge_click_history_filter_to_proto(filter)),
+    };
+    let Some(reply) = api
+        .try_operator_call(LIST_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move { client.list_merge_clicks(request(body)).await }
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let report = merge_click_history_report_from_proto(
+        reply
+            .into_inner()
+            .report
+            .ok_or_else(|| anyhow::anyhow!("missing required field `report`"))?,
+    )?;
+    print_merge_clicks(json, &report)?;
+    Ok(Some(()))
+}
+
+async fn run_legacy(
+    socket_path: &Option<String>,
+    json: bool,
+    filter: boss_protocol::MergeClickHistoryFilter,
+) -> Result<()> {
     let mut client = super::connect(socket_path).await?;
     let report = boss_client::merge_click_history::fetch(&mut client, filter).await?;
+    print_merge_clicks(json, &report)
+}
+
+fn print_merge_clicks(json: bool, report: &boss_protocol::MergeClickHistoryReport) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(report)?);
     } else {
-        print!("{}", boss_client::merge_click_history::render(&report));
+        print!("{}", boss_client::merge_click_history::render(report));
     }
     Ok(())
 }

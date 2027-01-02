@@ -427,6 +427,33 @@ impl ApiClient {
         self.call_domain(method_path, call).await
     }
 
+    /// Call `method_path` and return `Ok(None)` only when the engine reports
+    /// the operation disabled by a feature flag. Domain `InvalidArgument` /
+    /// `FailedPrecondition` (and similar) messages are preserved; every other
+    /// status is rendered through [`Self::explain_call_status`].
+    pub(crate) async fn try_operator_call<T, F, Fut>(&self, method_path: &str, call: F) -> Result<Option<T>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Status>>,
+    {
+        match self.call_outcome_with_status(method_path, call).await {
+            Ok(ApiCallOutcome::Ok(value)) => Ok(Some(value)),
+            Ok(ApiCallOutcome::DisabledByFlag { .. }) => Ok(None),
+            Err(status) => Err(self.domain_or_explained(method_path, *status)),
+        }
+    }
+
+    fn domain_or_explained(&self, method_path: &str, status: Status) -> anyhow::Error {
+        if matches!(
+            status.code(),
+            Code::InvalidArgument | Code::NotFound | Code::AlreadyExists | Code::FailedPrecondition
+        ) {
+            anyhow!(status.message().to_owned())
+        } else {
+            self.explain_call_status(method_path, status)
+        }
+    }
+
     /// Convenience wrapper for operations with no fallback path.
     pub(crate) async fn call<T, F, Fut>(&self, method_path: &str, call: F) -> Result<T>
     where

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
 use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
-use boss_protocol::CoordinatorAccess;
+use boss_protocol::{CoordinatorAccess, FrontendEvent};
+use boss_protocol_client_convert::ConvertError;
 use boss_work_db::WorkDb;
 use tonic::{Request, Response, Status};
 
@@ -64,6 +65,20 @@ pub(crate) const fn operator_request(path: &'static str) -> MethodPolicy {
     }
 }
 
+/// Local-only operator RPC gated by `client_operator_api`.
+pub(crate) const fn gated_policy(path: &'static str, is_read: bool) -> MethodPolicy {
+    MethodPolicy {
+        path,
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    }
+}
+
 pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
     match request.extensions().get::<CallerIdentity>() {
         Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
@@ -71,6 +86,28 @@ pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
     }
 }
 
+pub(crate) fn convert_failed(error: ConvertError) -> Box<Status> {
+    Box::new(Status::invalid_argument(error.to_string()))
+}
+
+pub(crate) fn unexpected_event(context: &str, event: &FrontendEvent) -> Box<Status> {
+    Box::new(Status::internal(format!("unexpected {context} response: {event:?}")))
+}
+
+/// Map a worker-tier refusal or engine error onto the same prefixes the
+/// older-socket commands print; leave success events for the caller.
+pub(crate) fn engine_error(refused: &str, failed: &str, event: FrontendEvent) -> Result<FrontendEvent, Box<Status>> {
+    match event {
+        FrontendEvent::WorkerTierDenied { denial } => Err(Box::new(Status::failed_precondition(format!(
+            "{refused}: {}",
+            denial.message
+        )))),
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+            Err(Box::new(Status::failed_precondition(format!("{failed}: {message}"))))
+        }
+        other => Ok(other),
+    }
+}
 /// Run one read against its own database connection on a blocking thread.
 /// The error stays boxed to keep it under clippy's `result_large_err` limit;
 /// handlers unbox it at the wire boundary.

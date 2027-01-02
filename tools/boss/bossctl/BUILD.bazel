@@ -149,6 +149,7 @@ rust_test(
     name = "switch_parity_test",
     size = "small",
     srcs = [
+        "tests/flags_traffic_review_parity.rs",
         "tests/hosts_switch_parity.rs",
         "tests/switch_parity.rs",
         "tests/worker_inspection_switch_parity.rs",
