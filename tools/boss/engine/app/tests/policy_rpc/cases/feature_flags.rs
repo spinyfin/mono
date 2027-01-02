@@ -76,32 +76,8 @@ async fn forwarded_card_decision_set_and_unset_reach_work_db() {
 }
 
 #[tokio::test]
-async fn owner_question_placement_set_and_unset_reach_board_policy() {
-    let flag = boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG;
+async fn forwarded_rewrite_is_projected_at_startup() {
     let (state, _dir) = test_server_state();
-    let sink = make_session_sink();
-    set(&state, &sink, "owner-question-off", flag, false, None).await;
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "owner-question-default"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: flag.into(),
-            source: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "owner-question-default").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
-}
-
-#[tokio::test]
-async fn forwarded_question_rewrites_set_and_unset_toggle_projected_cards() {
-    let flag = boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG;
-    let (state, _dir) = test_server_state();
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
     let product = state
         .work_db
         .create_product(
@@ -160,18 +136,6 @@ async fn forwarded_question_rewrites_set_and_unset_toggle_projected_cards() {
         )
         .unwrap();
     }
-    let metadata_changes = || -> i64 {
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM board_changes WHERE source = 'metadata'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
     let projected = || {
         let (boss_protocol::WorkItem::Task(item) | boss_protocol::WorkItem::Chore(item)) =
             state.work_db.get_work_item(&task.id).unwrap()
@@ -181,44 +145,6 @@ async fn forwarded_question_rewrites_set_and_unset_toggle_projected_cards() {
         item.operator_question.unwrap()
     };
 
-    assert_eq!(projected().text, "Coordinator headline?");
-    assert!(projected().provenance.as_ref().unwrap().forwarded_rewrite);
-    assert_eq!(
-        state.work_db.list_operator_questions(&task.id).unwrap()[0]
-            .question
-            .text,
-        "Coordinator headline?"
-    );
-
-    let sink = make_session_sink();
-    let changes_before_off = metadata_changes();
-    set(&state, &sink, "forward-off", flag, false, Some("bossctl")).await;
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
-    assert_eq!(metadata_changes(), changes_before_off + 1);
-    assert_eq!(projected().text, "Original question");
-    assert!(!projected().provenance.as_ref().unwrap().forwarded_rewrite);
-    assert_eq!(
-        state.work_db.list_operator_questions(&task.id).unwrap()[0]
-            .question
-            .text,
-        "Original question"
-    );
-
-    let changes_before_unset = metadata_changes();
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "forward-default"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: flag.into(),
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "forward-default").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
-    assert_eq!(metadata_changes(), changes_before_unset + 1);
     assert_eq!(projected().text, "Coordinator headline?");
     assert!(projected().provenance.as_ref().unwrap().forwarded_rewrite);
     assert_eq!(
@@ -293,53 +219,6 @@ async fn list(state: &TestServer, sink: &Arc<SessionSink>, id: &str) -> Vec<boss
 
 fn find<'a>(flags: &'a [boss_protocol::FeatureFlagSnapshot], name: &str) -> &'a boss_protocol::FeatureFlagSnapshot {
     flags.iter().find(|flag| flag.name == name).unwrap()
-}
-
-#[tokio::test]
-async fn review_guide_files_rule_set_and_unset_updates_storage_eligibility() {
-    let (state, _dir) = test_server_state();
-    let db = &state.work_db;
-    let product = db
-        .create_product(
-            CreateProductInput::builder()
-                .name("Guides")
-                .repo_remote_url("https://github.com/acme/widget")
-                .build(),
-        )
-        .unwrap();
-    let task = db
-        .create_chore(
-            CreateChoreInput::builder()
-                .product_id(product.id)
-                .name("Investigate code")
-                .build(),
-        )
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute("UPDATE tasks SET kind = 'investigation' WHERE id = ?1", [&task.id])
-        .unwrap();
-    // With no file evidence, the default rule cannot call this doc-only.
-    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
-    let sink = make_session_sink();
-    let name = boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG;
-    set(&state, &sink, "off", name, false, Some("bossctl")).await;
-    assert!(db.review_guide_root_is_doc_only(&task.id).unwrap());
-    assert!(db.review_guide_skip_source_capture(&task.id).unwrap());
-    engine_meta::handle_unset_feature_flag(
-        dispatch(&state, &sink, "unset"),
-        FrontendRequest::UnsetFeatureFlag {
-            name: name.into(),
-            source: Some("bossctl".into()),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_event(&sink, "unset").await,
-        FrontendEvent::FeatureFlagSet { enabled: true, .. }
-    ));
-    assert!(!db.review_guide_root_is_doc_only(&task.id).unwrap());
-    assert!(!db.review_guide_skip_source_capture(&task.id).unwrap());
 }
 
 #[tokio::test]

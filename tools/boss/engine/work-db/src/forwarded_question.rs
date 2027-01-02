@@ -2,28 +2,12 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
-
-use crate::WorkDb;
-
-pub(crate) const METADATA_KEY: &str = "forwarded_question_rewrites";
-
-/// Default-on kill switch mirrored in `metadata`. Missing rows keep rewrites on.
-pub(crate) fn rewrites_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key = ?1", [METADATA_KEY], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
 
 /// Private SQL inputs never leave the engine; every client receives the same primary prose.
 pub(crate) fn parse(json: &str) -> serde_json::Result<boss_protocol::OperatorQuestionView> {
     let mut payload: Value = serde_json::from_str(json)?;
-    if payload["_forward_enabled"] == 1 && payload["provenance"]["origin"] == "rewritten" {
+    if payload["provenance"]["origin"] == "rewritten" {
         let resolution = &payload["_forward_resolution"];
         let rewrite = resolution["text"]
             .as_str()
@@ -57,31 +41,6 @@ pub(crate) fn parse(json: &str) -> serde_json::Result<boss_protocol::OperatorQue
         }
     }
     Ok(view)
-}
-
-impl WorkDb {
-    /// Mirror the kill switch and invalidate retained board projections in
-    /// the same transaction, so toggling it requires no task edit or restart.
-    pub fn set_forwarded_question_rewrites(&self, enabled: bool) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
-            params![METADATA_KEY, if enabled { "true" } else { "false" }],
-        )?;
-        if changed != 0 {
-            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Read the mirrored `forwarded_question_rewrites` kill switch (defaults on).
-    pub fn forwarded_question_rewrites_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        rewrites_enabled(&conn)
-    }
 }
 
 fn warn_missing_forward_rewrite(question_id: Option<&str>) {

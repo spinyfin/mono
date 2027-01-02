@@ -26,22 +26,17 @@ pub(crate) fn attach_review_guide_eligibility(
         .filter_map(|task| task.pr_url.as_deref().map(|url| (task.id.as_str(), url)))
         .collect();
     let states = query_review_guide_card_states(conn, &roots)?;
-    project_review_guide_eligibility(conn, tasks, chores, &states)
+    project_review_guide_eligibility(tasks, chores, &states);
+    Ok(())
 }
 
 fn project_review_guide_eligibility(
-    conn: &Connection,
     tasks: &mut [Task],
     chores: &mut [Task],
     states: &HashMap<String, ReviewGuideCardState>,
-) -> Result<()> {
-    let files_rule = crate::review_guide_sources::doc_only::files_rule_enabled(conn)?;
+) {
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        let doc_only = crate::review_guide_sources::doc_only::is_doc_only(
-            &task.kind,
-            files_rule,
-            states.get(&task.id).and_then(|state| state.doc_only),
-        );
+        let doc_only = states.get(&task.id).and_then(|state| state.doc_only).unwrap_or(false);
         let is_root = task.kind != TaskKind::Revision;
         task.review_guide_eligible = Some(is_root && !doc_only);
         let has_pr = task.pr_url.as_deref().is_some_and(|url| !url.trim().is_empty());
@@ -49,7 +44,6 @@ fn project_review_guide_eligibility(
             (is_root && doc_only && has_pr && task.review_guide_readable_version_id.is_none())
                 .then(|| crate::DOC_ONLY_GUIDE_SKIP_REASON.to_owned());
     }
-    Ok(())
 }
 
 pub(crate) fn attach_review_guide_state(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
@@ -74,7 +68,8 @@ pub(crate) fn attach_review_guide_state(conn: &Connection, tasks: &mut [Task], c
             }
         }
     }
-    project_review_guide_eligibility(conn, tasks, chores, &states)
+    project_review_guide_eligibility(tasks, chores, &states);
+    Ok(())
 }
 
 /// One series' derived card state, as returned by

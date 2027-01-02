@@ -13,9 +13,6 @@ use boss_protocol::{
 /// Metadata key mirroring the `bg_coordinator_resume_question_repair` kill switch.
 const RESUME_QUESTION_REPAIR_METADATA_KEY: &str = "bg_coordinator_resume_question_repair";
 
-/// Metadata key mirroring the `gatekeeper_closed_item_card_guard` feature flag.
-const CLOSED_ITEM_CARD_GUARD_METADATA_KEY: &str = "gatekeeper_closed_item_card_guard";
-
 fn resume_question_repair_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
@@ -45,18 +42,6 @@ fn all_plain_resume_options(answer_type: &OperatorAnswerType) -> bool {
         }
         _ => false,
     }
-}
-
-fn closed_item_card_guard_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [CLOSED_ITEM_CARD_GUARD_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    // Matches the flag's default-on value when no override has been mirrored yet.
-    Ok(value.as_deref() != Some("false"))
 }
 
 /// Whether a background-coordinator `--answer` on this card is still
@@ -337,14 +322,9 @@ fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswe
 }
 
 pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
-    let sql = if closed_item_card_guard_enabled(conn)? {
-        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
+    let sql = "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
          updated_at = ?3, last_status_actor = ?4
-         WHERE id = ?1 AND status NOT IN ('done', 'archived')"
-    } else {
-        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-         updated_at = ?3, last_status_actor = ?4 WHERE id = ?1"
-    };
+         WHERE id = ?1 AND status NOT IN ('done', 'archived')";
     crate::task_status_audit::execute(conn, "gatekeeper_card", ACTOR, sql, params![item, text, now, ACTOR])?;
     Ok(())
 }
@@ -729,7 +709,6 @@ fn replaceable_question(
         _ => {
             crate::declared_incomplete::is_decision(&record.question)
                 || (replacing
-                    && crate::operator_disposition::card_effect_guard_enabled(conn)?
                     && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some())
         }
     };
@@ -903,18 +882,6 @@ impl WorkDb {
     pub fn bg_coordinator_resume_question_repair_enabled(&self) -> Result<bool> {
         let conn = self.connect()?;
         resume_question_repair_enabled(&conn)
-    }
-
-    /// Mirror `gatekeeper_closed_item_card_guard` into the transactional read
-    /// model. Missing metadata keeps the flag on (default-on kill switch).
-    pub fn set_gatekeeper_closed_item_card_guard(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![CLOSED_ITEM_CARD_GUARD_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
     }
 
     /// Cube workspace IDs excluded for `execution_id` (for example after a
@@ -1332,7 +1299,6 @@ impl WorkDb {
                         explanation,
                         ci_reason,
                     )?;
-                    let rewrites_enabled = crate::forwarded_question::rewrites_enabled(tx)?;
                     let mut answer_type = record.question.answer_type.clone();
                     let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
                         if answer_type != OperatorAnswerType::YesNo
@@ -1378,44 +1344,28 @@ impl WorkDb {
                             &event.execution_id,
                             &probe_q,
                         )?;
-                        if rewrites_enabled {
-                            let submitted_user_facing = format!(
-                                "{submitted_text}\n{}",
-                                boss_protocol::explanation_user_facing_text(&submitted_explanation)
-                            );
-                            let has_untracked_deferral = match &resolved.answer_type {
-                                boss_protocol::OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
-                                    scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())
-                                }
-                                boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } => items
-                                    .iter()
-                                    .any(|item| item.scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())),
-                                _ => false,
-                            };
-                            if has_untracked_deferral
-                                && crate::finding_confirmation::claims_deferral_tracked(&submitted_user_facing)
-                            {
-                                return Err(refuse(
-                                    Refusal::InvalidResolution,
-                                    "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
-                                ));
+                        let submitted_user_facing = format!(
+                            "{submitted_text}\n{}",
+                            boss_protocol::explanation_user_facing_text(&submitted_explanation)
+                        );
+                        let has_untracked_deferral = match &resolved.answer_type {
+                            boss_protocol::OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
+                                scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())
                             }
+                            boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } => items
+                                .iter()
+                                .any(|item| item.scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())),
+                            _ => false,
+                        };
+                        if has_untracked_deferral
+                            && crate::finding_confirmation::claims_deferral_tracked(&submitted_user_facing)
+                        {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                            ));
                         }
                         if let Some(deferral) = resolved.answer_type.scope_deferral() {
-                            if !rewrites_enabled {
-                                let user_facing = format!(
-                                    "{text}\n{}",
-                                    boss_protocol::explanation_user_facing_text(&explanation)
-                                );
-                                if deferral.records.is_empty()
-                                    && crate::finding_confirmation::claims_deferral_tracked(&user_facing)
-                                {
-                                    return Err(refuse(
-                                        Refusal::InvalidResolution,
-                                        "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
-                                    ));
-                                }
-                            }
                             if deferral.required_by_original_brief
                                 && !explanation.contains("The original brief required this.")
                             {
@@ -1424,12 +1374,7 @@ impl WorkDb {
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
                     }
-                    // Read-time forwarding overlays the persisted resolution, even after the
-                    // rewrite switch is turned back on. So a card that stays as built records
-                    // its stored prose when the submitted prose was not validated (switch off)
-                    // or never replaces it (declared-incomplete). Per-item cards forwarded with
-                    // the switch on project the coordinator's rewrite.
-                    if immutable && (!rewrites_enabled || crate::declared_incomplete::is_decision(&record.question)) {
+                    if immutable && crate::declared_incomplete::is_decision(&record.question) {
                         resolution_detail["text"] = text.clone().into();
                         resolution_detail["explanation"] = explanation.clone().into();
                     } else {
@@ -1437,14 +1382,13 @@ impl WorkDb {
                         resolution_detail["explanation"] = submitted_explanation.clone().into();
                     }
                     let question = OperatorQuestion { text, explanation, answer_type };
-                    if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &event.work_item_id)? {
+                    if item_is_closed_for_worker_card(tx, &event.work_item_id)? {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;
                         (Disposition::QuestionWithdrawn, None, Kind::ResolveEvent, event.work_item_id.clone())
                     } else {
                         // Options were checked when the worker filed the card;
                         // their targets may have changed since.
                         if !immutable
-                            && crate::operator_disposition::card_effect_guard_enabled(tx)?
                             && let Some(reason) = refused_card_option(tx, &event.work_item_id, &question.answer_type)?
                         {
                             return Err(refuse(
@@ -1520,7 +1464,7 @@ impl WorkDb {
                     } else {
                         None
                     };
-                    if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &id)? {
+                    if item_is_closed_for_worker_card(tx, &id)? {
                         if let Some(pending_id) = event.operator_question_id.as_deref() {
                             withdraw_card_for_closed_item(tx, pending_id)?;
                         }

@@ -256,25 +256,6 @@ fn forwarding_a_stale_option_is_refused_and_the_card_can_be_replaced() {
 }
 
 #[test]
-fn switching_the_guard_off_forwards_a_stale_option() {
-    let fx = stalled_review_fix();
-    let question = pending_card_with_running_target(&fx);
-    fx.db.set_gatekeeper_card_effect_guard(false).unwrap();
-    forward(&fx, &question).unwrap();
-}
-
-#[test]
-fn switching_the_guard_off_restores_unchecked_raising() {
-    let fx = stalled_review_fix();
-    fx.db.set_gatekeeper_card_effect_guard(false).unwrap();
-    fx.raise(&card(OperatorChoiceOption::archive_revision(
-        "Retire it",
-        &fx.review_fix,
-    )))
-    .unwrap();
-}
-
-#[test]
 fn a_worker_card_cannot_archive_its_own_revision() {
     let fx = stalled_review_fix();
     let asking = load_task(&fx.db, &fx.review_fix);
@@ -285,6 +266,4 @@ fn a_worker_card_cannot_archive_its_own_revision() {
     };
 
     assert!(check().unwrap_err().contains("use archive to retire it"));
-    fx.db.set_gatekeeper_card_effect_guard(false).unwrap();
-    check().unwrap();
 }

@@ -95,9 +95,6 @@ pub(crate) struct EffectRefusal {
     /// finishes. Filing a worker card tolerates it for that reason; forwarding
     /// the card to the owner checks again and does not.
     pub clears_on_its_own: bool,
-    /// The rule is enforced on worker cards only while
-    /// `gatekeeper_card_effect_guard` is on.
-    pub guard_only: bool,
 }
 
 /// The rules an option's effect must satisfy to be performed on `asking`.
@@ -114,11 +111,6 @@ pub(crate) fn option_effect_refusal(
     let refusal = |message: String| EffectRefusal {
         message,
         clears_on_its_own: false,
-        guard_only: false,
-    };
-    let guard_only = |message: String| EffectRefusal {
-        guard_only: true,
-        ..refusal(message)
     };
     let target = option.target.as_deref().unwrap_or_default();
     Ok(match option.disposition {
@@ -137,7 +129,7 @@ pub(crate) fn option_effect_refusal(
         }),
         // A non-revision naming itself falls through to "is not a revision".
         ChoiceDisposition::ArchiveRevision if target == asking.id && asking.kind == TaskKind::Revision => Some(
-            guard_only("archive_revision cannot target the asking item; use archive to retire it".to_owned()),
+            refusal("archive_revision cannot target the asking item; use archive to retire it".to_owned()),
         ),
         ChoiceDisposition::ArchiveRevision => match archivable_chain_revision(conn, &asking.id, target)? {
             Ok(_) => None,
@@ -158,13 +150,13 @@ pub(crate) fn option_effect_refusal(
         ChoiceDisposition::Park => {
             let root = get_chain_root_task(conn, &asking.id)?.unwrap_or_else(|| asking.clone());
             (root.deleted_at.is_some() || root.status.is_terminal())
-                .then(|| guard_only(format!("{} is finished, so it cannot be parked", root.id)))
+                .then(|| refusal(format!("{} is finished, so it cannot be parked", root.id)))
         }
         ChoiceDisposition::RetryCi => {
             let ci_target = retry_ci_target(conn, asking)?;
             query_task(conn, &ci_target.id)?
                 .is_none_or(|task| task.deleted_at.is_some())
-                .then(|| guard_only(format!("{} is not an open work item that can retry CI", ci_target.id)))
+                .then(|| refusal(format!("{} is not an open work item that can retry CI", ci_target.id)))
         }
         _ => None,
     })
@@ -200,33 +192,6 @@ fn retry_ci_target(conn: &Connection, asking: &Task) -> Result<Task> {
     })
 }
 
-/// Metadata key mirroring the `gatekeeper_card_effect_guard` feature flag.
-const CARD_EFFECT_GUARD_METADATA_KEY: &str = "gatekeeper_card_effect_guard";
-
-/// Missing metadata keeps the guard on (default-on kill switch).
-pub(crate) fn card_effect_guard_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [CARD_EFFECT_GUARD_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
-impl WorkDb {
-    /// Mirror `gatekeeper_card_effect_guard` into the transactional read model.
-    pub fn set_gatekeeper_card_effect_guard(&self, enabled: bool) -> Result<()> {
-        self.connect()?.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![CARD_EFFECT_GUARD_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
-}
-
 /// The item-aware half of `validate_gatekeeper_card`: every option of a card
 /// the background coordinator raises on `task` must be one the owner's answer
 /// can perform. The error goes back to the coordinator to fix and re-raise.
@@ -235,9 +200,6 @@ pub(crate) fn validate_gatekeeper_card_effects(
     task: &Task,
     question: &OperatorQuestion,
 ) -> Result<std::result::Result<(), String>> {
-    if !card_effect_guard_enabled(conn)? {
-        return Ok(Ok(()));
-    }
     if let Err(reason) = validate_question_for_creation(Some(task), question) {
         return Ok(Err(reason));
     }
@@ -254,7 +216,7 @@ pub(crate) fn validate_gatekeeper_card_effects(
 /// Validate the targets of a worker card's executable options against the
 /// asking item: a `remove_dependency` target must be a current prerequisite of
 /// it and an `archive_revision` target must be an open revision of its chain.
-/// With the effect guard on, the rest of [`option_effect_refusal`] applies too,
+/// The rest of [`option_effect_refusal`] applies too,
 /// except refusals that a finishing run clears.
 pub(crate) fn validate_question_targets(
     conn: &Connection,
@@ -264,10 +226,7 @@ pub(crate) fn validate_question_targets(
     let Some(task) = asking else {
         return Ok(Ok(()));
     };
-    let guard = card_effect_guard_enabled(conn)?;
-    let refused = first_refused_option(conn, task, &question.answer_type, |refusal| {
-        !refusal.clears_on_its_own && (guard || !refusal.guard_only)
-    })?;
+    let refused = first_refused_option(conn, task, &question.answer_type, |refusal| !refusal.clears_on_its_own)?;
     Ok(refused.map_or(Ok(()), Err))
 }
 

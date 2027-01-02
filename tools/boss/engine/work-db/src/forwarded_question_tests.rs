@@ -1,10 +1,39 @@
 use super::*;
+use crate::WorkDb;
 use crate::test_support::{create_test_chore, create_test_product, open_db};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 #[test]
-fn stored_forward_rewrite_is_primary_on_board_and_detail_and_switch_is_reversible() {
-    let (_dir, db) = open_db();
+fn stored_forward_rewrite_is_primary_after_upgrading_a_database_with_a_stale_override() {
+    let (dir, db) = open_db();
+    {
+        let conn = db.connect().unwrap();
+        // Restore the released projection and mark only this upgrade unapplied.
+        let baseline = include_str!("schema_baseline_sql_b.sql");
+        let view = baseline
+            .split_once("CREATE VIEW open_operator_questions AS")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        conn.execute_batch(&format!(
+            "DROP VIEW open_operator_questions; CREATE VIEW open_operator_questions AS{view};"
+        ))
+        .unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?1",
+            [crate::schema_forwarded_question_projection::MIGRATION_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES ('forwarded_question_rewrites', 'false')",
+            [],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, product.id.clone(), "Storage cleanup");
     let conn = db.connect().unwrap();
@@ -60,20 +89,16 @@ fn stored_forward_rewrite_is_primary_on_board_and_detail_and_switch_is_reversibl
     drop(conn);
     assert_eq!(db.list_operator_questions(&task.id).unwrap()[0].question, rewritten);
     let conn = db.connect().unwrap();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'open_operator_questions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!sql.contains("_forward_enabled"));
     let serialized = serde_json::to_value(&rewritten).unwrap();
     assert!(serialized.get("_forward_resolution").is_none());
-    conn.execute(
-        "INSERT INTO metadata(key, value) VALUES ('forwarded_question_rewrites', 'false')",
-        [],
-    )
-    .unwrap();
-    assert_eq!(load(&conn).text, "Original question");
-    conn.execute(
-        "UPDATE metadata SET value = 'true' WHERE key = 'forwarded_question_rewrites'",
-        [],
-    )
-    .unwrap();
-    assert_eq!(load(&conn), rewritten);
     conn.execute(
         "UPDATE gatekeeper_actions SET detail_json = json_set(detail_json, '$.resolution.explanation', '  ')",
         [],
@@ -87,7 +112,7 @@ fn raw_summary_is_secondary_and_nonforwarded_cards_are_unchanged() {
     let payload = serde_json::json!({
         "id": "oq_incomplete_example", "text": "Original question", "explanation": "Original explanation",
         "answer_type": boss_protocol::OperatorAnswerType::YesNo, "asked_at": "1",
-        "run_summary": "Verbatim worker report", "_forward_enabled": 1,
+        "run_summary": "Verbatim worker report",
         "_forward_resolution": {"text": "Rewritten question", "explanation": "Rewritten explanation"},
         "provenance": {"gatekeeper_event_id": "event", "origin": "rewritten", "decision_summary": "Audit notes"}
     });
@@ -695,18 +720,7 @@ fn forward_per_item_scope_card(db: &WorkDb, text: &str, explanation: &str) -> St
 }
 
 #[test]
-fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
-    let (_dir, db) = open_db();
-    db.set_forwarded_question_rewrites(false).unwrap();
-    forward_per_item_scope_card(
-        &db,
-        "Line one\nLine two",
-        "Context:\nThis work is already tracked in a follow-up task.",
-    );
-}
-
-#[test]
-fn per_item_forward_with_rewrites_on_shows_the_rewrite() {
+fn per_item_forward_shows_the_rewrite() {
     let (_dir, db) = open_db();
     let text = "Should we leave the cleanup out of this PR?";
     let explanation = "Context:\nThe worker left cleanup out and no follow-up is filed.\nAccept:\nThe PR ships without it.\nFix in this PR:\nThe worker adds it.\nRecommendation:\nFix it in this PR.";
@@ -717,27 +731,5 @@ fn per_item_forward_with_rewrites_on_shows_the_rewrite() {
         listed.explanation.contains("The worker left cleanup out"),
         "{}",
         listed.explanation
-    );
-}
-
-#[test]
-fn per_item_forward_with_rewrites_off_keeps_engine_text_after_re_enabling() {
-    let (_dir, db) = open_db();
-    db.set_forwarded_question_rewrites(false).unwrap();
-    let task_id = forward_per_item_scope_card(
-        &db,
-        "Line one\nLine two",
-        "Context:\nThis work is already tracked in a follow-up task.",
-    );
-    let while_off = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
-    db.set_forwarded_question_rewrites(true).unwrap();
-    let re_enabled = db.list_operator_questions(&task_id).unwrap()[0].question.clone();
-    assert_eq!(re_enabled.text, while_off.text);
-    assert_eq!(re_enabled.explanation, while_off.explanation);
-    assert!(!re_enabled.text.contains("Line one"), "{}", re_enabled.text);
-    assert!(
-        !re_enabled.explanation.contains("already tracked"),
-        "{}",
-        re_enabled.explanation
     );
 }

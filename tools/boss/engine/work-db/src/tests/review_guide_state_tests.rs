@@ -10,9 +10,8 @@ use super::*;
 use crate::test_support::{review_guide_source_packet, seed_review_guide_series, seed_review_guide_series_for_pr};
 
 #[test]
-fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
+fn unknown_files_keep_every_root_kind_eligible() {
     let (_dir, db) = open_db();
-    db.set_review_guide_doc_only_files(false).unwrap();
     let ts = "2026-05-14T00:00:00Z";
     let mut tasks = vec![
         make_bare_task(
@@ -65,10 +64,9 @@ fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
             .unwrap()
             .review_guide_eligible
     };
-    // Doc-only deliverables never get a guide, matching the automatic
-    // scheduler's predicate, and surface a visible skip reason on PR cards.
-    assert_eq!(eligibility("task_design"), Some(false));
-    assert_eq!(eligibility("task_investigation"), Some(false));
+    // Task kind alone cannot establish that a PR changes only documentation.
+    assert_eq!(eligibility("task_design"), Some(true));
+    assert_eq!(eligibility("task_investigation"), Some(true));
     // Implementation work is eligible even when it has a PR.
     assert_eq!(eligibility("task_impl"), Some(true));
     assert_eq!(eligibility("chore_impl"), Some(true));
@@ -84,8 +82,8 @@ fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
             .review_guide_skip_reason
             .as_deref()
     };
-    assert_eq!(skip_reason("task_design"), Some("No guide: doc-only PR"));
-    assert_eq!(skip_reason("task_investigation"), Some("No guide: doc-only PR"));
+    assert_eq!(skip_reason("task_design"), None);
+    assert_eq!(skip_reason("task_investigation"), None);
     assert_eq!(skip_reason("task_impl"), None);
     assert_eq!(skip_reason("chore_impl"), None);
     assert_eq!(
@@ -98,7 +96,6 @@ fn disabled_files_rule_restores_kind_eligibility_for_every_card_shape() {
 #[test]
 fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exists() {
     let (_dir, db) = open_db();
-    db.set_review_guide_doc_only_files(false).unwrap();
     let product_id = create_product(&db);
     let root = create_active_chore(&db, &product_id, "design with manual guide");
     db.connect()
@@ -110,7 +107,7 @@ fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exist
     let WorkItem::Task(without_pr) = db.get_work_item(&root).unwrap() else {
         panic!("design row must be a Task");
     };
-    assert_eq!(without_pr.review_guide_eligible, Some(false));
+    assert_eq!(without_pr.review_guide_eligible, Some(true));
     assert_eq!(without_pr.review_guide_skip_reason, None);
 
     // Once a PR is bound and no guide exists, the deliberate skip reason is attached.
@@ -122,6 +119,22 @@ fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exist
             params![root, pr_url],
         )
         .unwrap();
+    let mut packet = review_guide_source_packet("base", "head");
+    packet.canonical_pr_url = pr_url.to_owned();
+    packet.files = vec![
+        boss_pr_review_sources::SourceFile::builder()
+            .path("docs/design.md")
+            .change_kind(boss_pr_review_sources::ChangeKind::Modified)
+            .additions(1)
+            .deletions(0)
+            .build(),
+    ];
+    let PrSourceCapturePersistOutcome::Stored(capture) = db
+        .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
+        .unwrap()
+    else {
+        panic!("capture expected")
+    };
     let WorkItem::Task(with_pr) = db.get_work_item(&root).unwrap() else {
         panic!("design row must be a Task");
     };
@@ -132,7 +145,7 @@ fn doc_only_skip_reason_requires_bound_pr_and_clears_when_a_readable_guide_exist
 
     // If a historical or manually generated guide version exists for that PR,
     // the card offers the readable guide rather than saying there is none.
-    let (series_id, comparison_id) = seed_review_guide_series_for_pr(&db, &root, pr_url, "base", "head");
+    let (series_id, comparison_id) = (capture.series_id, capture.comparison_id);
     let attempt = db
         .create_pr_review_guide_attempt(&series_id, &comparison_id, "review-guide-v1")
         .unwrap();

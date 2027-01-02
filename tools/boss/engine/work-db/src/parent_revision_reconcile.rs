@@ -14,21 +14,6 @@
 use super::*;
 use boss_protocol::{TaskKind, TaskStatus};
 
-/// Metadata key mirroring the `reconcile_parent_on_active_revision` feature flag.
-const RECONCILE_PARENT_ON_ACTIVE_REVISION_METADATA_KEY: &str = "reconcile_parent_on_active_revision";
-
-pub(crate) fn reconcile_parent_on_active_revision_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [RECONCILE_PARENT_ON_ACTIVE_REVISION_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    // Matches the flag's default-on value when no override has been mirrored yet.
-    Ok(value.as_deref() != Some("false"))
-}
-
 /// Which caller triggered parent-revision reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParentRevisionReconcileMode {
@@ -70,9 +55,6 @@ pub(crate) fn reconcile_parent_in_review_for_active_revision_in_tx(
     audit_basis: &str,
     mode: ParentRevisionReconcileMode,
 ) -> Result<bool> {
-    if !reconcile_parent_on_active_revision_enabled(conn)? {
-        return Ok(false);
-    }
     let Some(subject) = query_task(conn, work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
         return Ok(false);
     };
@@ -361,19 +343,4 @@ fn sync_in_flight_blocked_signals(conn: &Connection, root_id: &str, now: &str) -
         upsert_task_blocked_signal(conn, root_id, "merge_conflict", Some(&conflict_attempt_id), now)?;
     }
     Ok(())
-}
-
-#[work_db_boundary::instrument]
-impl WorkDb {
-    /// Mirror `reconcile_parent_on_active_revision` into the transactional read
-    /// model. Missing metadata keeps the flag on (default-on kill switch).
-    pub fn set_reconcile_parent_on_active_revision(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![RECONCILE_PARENT_ON_ACTIVE_REVISION_METADATA_KEY, enabled.to_string()],
-        )?;
-        Ok(())
-    }
 }

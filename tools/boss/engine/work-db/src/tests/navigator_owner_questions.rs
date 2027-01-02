@@ -88,7 +88,7 @@ fn capture(model: &Model, name: &str, ids: &[&str]) {
 }
 
 #[test]
-fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
+fn forwarded_owner_questions_stay_visible_until_cleared() {
     let db = crate::test_support::open_with_cached_schema(temp_db_path("forwarded-owner-question-placement")).unwrap();
     let product = make_revision_product(&db, "forwarded-owner-question-placement");
     let root = make_in_review_chore(&db, &product, PR);
@@ -128,11 +128,6 @@ fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
         params![sibling, asked],
     ).unwrap();
     let mut model = None;
-    db.set_owner_question_placement(false).unwrap();
-    step(&db, &product, &mut model);
-    assert_eq!(card(&model, &asked).review_section, None);
-    capture(&model, "single-before", &[&asked]);
-    db.set_owner_question_placement(true).unwrap();
     step(&db, &product, &mut model);
     let task = card(&model, &asked);
     assert!(!task.autostart);
@@ -153,7 +148,7 @@ fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
         panic!("revision expected")
     };
     assert_eq!(single.review_section, task.review_section);
-    capture(&model, "single-after", &[&asked]);
+    capture(&model, "single", &[&asked]);
 
     let second = insert_revision_row(&db, &product, &root);
     update(
@@ -162,17 +157,11 @@ fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
         &second,
     );
     forward_question(&db, &second, &sample_question("Keep the revised rollout?"));
-    for (enabled, name) in [(false, "multiple-before"), (true, "multiple-after")] {
-        db.set_owner_question_placement(enabled).unwrap();
-        step(&db, &product, &mut model);
-        for id in [&asked, &second] {
-            assert_eq!(
-                card(&model, id).review_section,
-                enabled.then_some(ReviewSection::NeedsAttention)
-            );
-        }
-        capture(&model, name, &[&asked, &second]);
+    step(&db, &product, &mut model);
+    for id in [&asked, &second] {
+        assert_eq!(card(&model, id).review_section, Some(ReviewSection::NeedsAttention));
     }
+    capture(&model, "multiple", &[&asked, &second]);
     assert_eq!(actions(&model, &root).len(), 2);
 
     // Dispatch progress cannot hide either owner decision.
@@ -193,12 +182,9 @@ fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
             params![asked, second],
         )
         .unwrap();
-    for (enabled, name) in [(false, "cleared-before"), (true, "cleared-after")] {
-        db.set_owner_question_placement(enabled).unwrap();
-        step(&db, &product, &mut model);
-        assert_eq!(card(&model, &asked).review_section, None);
-        assert!(card(&model, &asked).operator_question.is_none());
-        assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
-        capture(&model, name, &[&asked, &second]);
-    }
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &asked).review_section, None);
+    assert!(card(&model, &asked).operator_question.is_none());
+    assert_ne!(row(&model, &root).section, NavigatorSection::NeedsAttention);
+    capture(&model, "cleared", &[&asked, &second]);
 }
