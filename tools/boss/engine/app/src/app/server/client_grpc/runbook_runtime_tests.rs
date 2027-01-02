@@ -563,17 +563,20 @@ async fn idle_watch_stream_does_not_loop_reconcile_or_refetch_linked_doc() {
     );
 
     // Drain any events emitted during the initial open/reconcile.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    while bus_rx.try_recv().is_ok() {}
+    while tokio::time::timeout(Duration::from_millis(50), bus_rx.recv())
+        .await
+        .is_ok()
+    {}
     let initial_updated_at = state.work_db.get_runbook(&id).unwrap().unwrap().updated_at;
     let initial_fetches = source.blob_calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(initial_fetches, 1, "initial open should fetch linked doc once");
 
     // Idle wait: an open WatchRunbook stream must not reconcile, emit
     // WorkItemChanged, update runbook_runs.updated_at, or refetch GitHub.
-    tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
-        bus_rx.try_recv().is_err(),
+        tokio::time::timeout(Duration::from_millis(250), bus_rx.recv())
+            .await
+            .is_err(),
         "idle WatchRunbook stream must not emit WorkItemChanged"
     );
     let after_updated_at = state.work_db.get_runbook(&id).unwrap().unwrap().updated_at;

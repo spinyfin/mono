@@ -144,6 +144,8 @@ server_state_fields! {
     github_auth,
     trunk_token_store,
     trunk_client,
+    runbook_asc_credentials,
+    runbook_buildkite_credentials,
     tracker_credential_resolver,
     pr_reconciler_kick,
     sweep_host,
