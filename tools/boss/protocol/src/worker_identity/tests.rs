@@ -116,3 +116,35 @@ fn canonical_indexes_are_positive_and_independent_of_legacy_capacity() {
     }
     assert!(serde_json::from_str::<WorkerSlotIdentity>(r#"{"pool":{"local":"main"},"index":0}"#).is_err());
 }
+
+#[test]
+fn main_ordinals_walk_regular_blocks_then_overflow() {
+    let mut ordinal = 0;
+    let mut indexes = Vec::new();
+    while let Some(index) = main_index_for_ordinal(ordinal) {
+        assert_eq!(ordinal_for_main_index(index), Some(ordinal), "index {index}");
+        let identity = WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), index).unwrap();
+        let slot = identity.to_legacy_slot().unwrap();
+        assert_eq!(is_overflow_slot(slot), ordinal >= MAIN_WORKER_CAPACITY, "{index}");
+        indexes.push(index);
+        ordinal += 1;
+    }
+    assert_eq!(indexes.len(), MAIN_WORKER_CAPACITY + MAX_WORKER_OVERFLOW);
+    assert_eq!(main_index_for_ordinal(indexes.len()), None);
+}
+
+#[test]
+fn persisted_main_identities_keep_their_ordinals() {
+    assert_eq!(main_index_for_ordinal(0), Some(1));
+    let worker_17 = WorkerSlotIdentity::from_legacy_worker_id("worker-17").unwrap();
+    assert_eq!(worker_17.to_legacy_slot(), Some(45));
+    assert_eq!(ordinal_for_main_index(worker_17.index.get()), Some(16));
+    assert_eq!(main_index_for_ordinal(16), Some(17));
+    let worker_33 = WorkerSlotIdentity::from_legacy_worker_id("worker-33").unwrap();
+    assert_eq!(worker_33.to_legacy_slot(), Some(61));
+    assert_eq!(
+        ordinal_for_main_index(worker_33.index.get()),
+        Some(MAIN_WORKER_CAPACITY)
+    );
+    assert_eq!(main_index_for_ordinal(MAIN_WORKER_CAPACITY), Some(33));
+}

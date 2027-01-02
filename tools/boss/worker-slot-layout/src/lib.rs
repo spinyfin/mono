@@ -119,3 +119,54 @@ pub fn slot_for_index(pool: SlotPool, index: u32) -> Option<u8> {
         .find(|block| block.pool == pool && (block.first_index..=block.last_index()).contains(&index))
         .map(|block| block.first_slot + (index - block.first_index) as u8)
 }
+
+const fn pool_eq(left: SlotPool, right: SlotPool) -> bool {
+    left as u8 == right as u8
+}
+
+/// Pool-local index of the `ordinal`-th allocated slot of `pool`.
+///
+/// Regular blocks are visited in table order, then overflow blocks.
+/// `ordinal` is 0-based across that sequence, which is also a worker
+/// pool's slot-vector position. Appending a regular block therefore
+/// keeps overflow identities on overflow ordinals.
+pub const fn index_for_ordinal(pool: SlotPool, mut ordinal: usize) -> Option<u32> {
+    let mut pass = 0;
+    while pass < 2 {
+        let overflow = pass == 1;
+        let mut i = 0;
+        while i < BLOCKS.len() {
+            if pool_eq(BLOCKS[i].pool, pool) && BLOCKS[i].overflow == overflow {
+                let len = BLOCKS[i].len as usize;
+                if ordinal < len {
+                    return Some(BLOCKS[i].first_index + ordinal as u32);
+                }
+                ordinal -= len;
+            }
+            i += 1;
+        }
+        pass += 1;
+    }
+    None
+}
+
+/// Inverse of [`index_for_ordinal`]: the 0-based ordinal of `index` in `pool`.
+pub const fn ordinal_for_index(pool: SlotPool, index: u32) -> Option<usize> {
+    let mut ordinal = 0;
+    let mut pass = 0;
+    while pass < 2 {
+        let overflow = pass == 1;
+        let mut i = 0;
+        while i < BLOCKS.len() {
+            if pool_eq(BLOCKS[i].pool, pool) && BLOCKS[i].overflow == overflow {
+                if index >= BLOCKS[i].first_index && index <= BLOCKS[i].last_index() {
+                    return Some(ordinal + (index - BLOCKS[i].first_index) as usize);
+                }
+                ordinal += BLOCKS[i].len as usize;
+            }
+            i += 1;
+        }
+        pass += 1;
+    }
+    None
+}

@@ -34,3 +34,27 @@ fn pool_indexes_are_contiguous_and_rejected_outside_the_allocation() {
         assert_eq!(slot_for_index(pool, total + 1), None);
     }
 }
+
+#[test]
+fn ordinals_walk_regular_blocks_then_overflow() {
+    for pool in SlotPool::ALL {
+        let mut ordinal = 0;
+        let mut indexes = Vec::new();
+        while let Some(index) = index_for_ordinal(pool, ordinal) {
+            assert_eq!(ordinal_for_index(pool, index), Some(ordinal), "{pool:?} {index}");
+            indexes.push(index);
+            ordinal += 1;
+        }
+        let overflow = if pool == SlotPool::Main { OVERFLOW_CAPACITY } else { 0 };
+        assert_eq!(indexes.len(), regular_capacity(pool) + overflow);
+        assert_eq!(index_for_ordinal(pool, indexes.len()), None);
+        assert_eq!(ordinal_for_index(pool, 0), None);
+
+        let regular = regular_capacity(pool);
+        for (position, index) in indexes.iter().copied().enumerate() {
+            let slot = slot_for_index(pool, index).unwrap();
+            let block = block_for_slot(slot).unwrap();
+            assert_eq!(block.overflow, position >= regular, "{pool:?} ordinal {position}");
+        }
+    }
+}

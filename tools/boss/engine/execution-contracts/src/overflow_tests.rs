@@ -12,8 +12,17 @@ async fn overflow_is_bounded_reusable_and_excluded_from_ordinary_claims() {
             .claim_worker_force_with_overflow(&format!("overflow-{n}"), None, true)
             .await
             .unwrap();
-        assert_eq!(id, format!("worker-{}", MAX_WORKER_POOL_SIZE + n + 1));
-        assert_eq!(slot_id_from_worker_id(&id), Some(61 + n as u8));
+        let index = boss_protocol::worker_identity::main_index_for_ordinal(MAX_WORKER_POOL_SIZE + n).unwrap();
+        assert_eq!(id, format!("worker-{index}"));
+        assert_eq!(
+            slot_id_from_worker_id(&id),
+            boss_protocol::worker_identity::WorkerSlotIdentity::new(
+                boss_protocol::worker_identity::WorkerSlotPool::Local(boss_protocol::DispatchPool::Main),
+                index,
+            )
+            .unwrap()
+            .to_legacy_slot()
+        );
         pool.mark_working(&id).await;
     }
     assert_eq!(pool.busy_count().await, MAX_WORKER_POOL_SIZE + MAX_WORKER_OVERFLOW);

@@ -26,6 +26,30 @@ pub fn is_overflow_slot(slot: u8) -> bool {
     layout::block_for_slot(slot).is_some_and(|block| block.overflow)
 }
 
+/// Pool-local index of the `ordinal`-th allocated slot of `pool`.
+/// Regular blocks are visited in table order, then overflow.
+/// `ordinal` is 0-based and matches a worker pool's slot-vector position.
+pub fn index_for_ordinal(pool: DispatchPool, ordinal: usize) -> Option<u32> {
+    layout::index_for_ordinal(slot_pool(pool), ordinal)
+}
+
+/// Inverse of [`index_for_ordinal`].
+pub fn ordinal_for_index(pool: DispatchPool, index: u32) -> Option<usize> {
+    layout::ordinal_for_index(slot_pool(pool), index)
+}
+
+/// Main-pool form of [`index_for_ordinal`]. Worker-pool construction, force-grow
+/// and overflow re-adoption mint `worker-N` from this so appending a regular
+/// main block cannot reuse overflow identities.
+pub fn main_index_for_ordinal(ordinal: usize) -> Option<u32> {
+    index_for_ordinal(DispatchPool::Main, ordinal)
+}
+
+/// Inverse of [`main_index_for_ordinal`].
+pub fn ordinal_for_main_index(index: u32) -> Option<usize> {
+    ordinal_for_index(DispatchPool::Main, index)
+}
+
 fn dispatch_pool(pool: SlotPool) -> DispatchPool {
     match pool {
         SlotPool::Main => DispatchPool::Main,
