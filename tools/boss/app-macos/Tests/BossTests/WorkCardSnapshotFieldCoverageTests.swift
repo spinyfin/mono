@@ -61,7 +61,6 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
         "mergeIntent",
         "mergeBlockingState",
         "mergePopoverStatus",
-        "backgroundReviewState",
         "fileCountAllowance",
         "prMergeableState",
         "conflictResolutionDeferred",
@@ -81,6 +80,9 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
     /// `isAutoBlocked` on the context, `docLinkState` → `designDocState` on
     /// the context, `dispatchFailed*` banners not yet on the snapshot).
     private static let nonRenderedWorkTaskFieldNames: Set<String> = [
+        // Event activity alone does not hold the card. Its actual hold and
+        // merge projection arrive through blockedReason and mergePopoverStatus.
+        "backgroundReviewState",
         "productID",
         "projectID",
         "description",
@@ -236,6 +238,7 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
     func testEveryNonRenderedWorkTaskFieldPreservesSnapshotEquality() {
         let ctx = WorkCardSnapshotContext(column: .backlog)
         let cases: [(String, (WorkTask) -> WorkTask)] = [
+            ("backgroundReviewState", { t in var t = t; t.backgroundReviewState = "evaluating"; return t }),
             ("productID", { _ in Self.makeTask(id: "task_shared", productID: "prod_other") }),
             ("projectID", { _ in Self.makeTask(id: "task_shared", projectID: "proj_other") }),
             ("description", { t in var t = t; t.description = "other prose"; return t }),
@@ -1019,16 +1022,6 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
                 }
             ),
             Case(
-                name: "backgroundReviewState",
-                context: review,
-                base: { Self.makeTask(id: "task_1", status: "in_review", prURL: "https://github.com/x/y/pull/4") },
-                mutate: {
-                    var t = $0
-                    t.backgroundReviewState = "evaluating"
-                    return t
-                }
-            ),
-            Case(
                 name: "fileCountAllowance",
                 context: review,
                 base: {
@@ -1147,6 +1140,21 @@ final class WorkCardSnapshotFieldCoverageTests: XCTestCase {
                 b,
                 "rendered field \(c.name) must participate in snapshot equality"
             )
+        }
+    }
+
+    func testNonBlockingReviewerActivityPreservesReviewCardSnapshot() {
+        var task = Self.makeTask(id: "review-card", status: "in_review", prURL: "https://github.com/x/y/pull/4")
+        task.ciRequiredState = "fail"
+        task.aiReviewState = "review_not_required"
+        task.hasInProgressRevision = true
+        task.inProgressRevisionStatus = StatusReasonSummary(tone: "attention", summary: "Revision needs a decision", nextActor: "human")
+        let context = WorkCardSnapshotContext(column: .review)
+        let original = WorkCardSnapshot.build(task: task, context: context)
+        for activity in ["queued", "evaluating"] {
+            task.backgroundReviewState = activity
+            XCTAssertEqual(WorkCardSnapshot.build(task: task, context: context), original,
+                           "Non-blocking \(activity) activity must preserve the card and its owner actions")
         }
     }
 
