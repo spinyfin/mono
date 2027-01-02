@@ -1477,6 +1477,29 @@ fn credit_funded_plan_windows_are_not_holds() {
 }
 
 #[test]
+fn router_state_preserves_window_duration_and_supports_older_reports() {
+    for minutes in [0, 300, 10_080, 90] {
+        let window = QuotaWindow::builder()
+            .id("codex:primary")
+            .allowance(AllowanceId::Codex)
+            .window_minutes(minutes)
+            .build();
+        let report = router_state(
+            &fleet_with(1_000, &[("codex", driver(vec![window]))]),
+            &Policy::default(),
+        );
+        let codex = report.drivers.iter().find(|driver| driver.driver == "codex").unwrap();
+        let projected = &codex.allowances[0].windows[0];
+        assert_eq!(projected.window_minutes, (minutes > 0).then_some(minutes));
+        let mut wire = serde_json::to_value(projected).unwrap();
+        assert_eq!(wire["window_minutes"], serde_json::json!(projected.window_minutes));
+        wire.as_object_mut().unwrap().remove("window_minutes");
+        let older: boss_protocol::RouteWindowState = serde_json::from_value(wire).unwrap();
+        assert_eq!(older.window_minutes, None);
+    }
+}
+
+#[test]
 fn router_state_reports_each_drivers_credit_coverage() {
     // Distinct values so that swapped or dropped fields are caught.
     let mut covered = enabled();

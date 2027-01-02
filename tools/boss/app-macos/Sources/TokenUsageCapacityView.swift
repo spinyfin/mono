@@ -86,7 +86,7 @@ struct TokenUsageCapacityView: View {
                       color: driver.enabled ? .green : .secondary)
                 badge(RouteCapacityFormatter.healthLabel(driver.health),
                       color: driver.health == "held" ? .orange : .green)
-                badge(RouteCapacityFormatter.bandLabel(driver.band),
+                badge(RouteFormatter.bandLabel(driver.band),
                       color: bandColor(driver.band))
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 2) {
@@ -142,7 +142,7 @@ struct TokenUsageCapacityView: View {
                     badge("Binding", color: .orange)
                 }
                 Spacer(minLength: 8)
-                Text("Band \(RouteCapacityFormatter.bandLabel(allowance.band)) · Sustainable \(RouteCapacityFormatter.workers(milli: allowance.sustainableWorkersMilli)) · Running \(RouteCapacityFormatter.runningWorkers(allowance.runningWorkers))")
+                Text("Band \(RouteFormatter.bandLabel(allowance.band)) · Sustainable \(RouteCapacityFormatter.workers(milli: allowance.sustainableWorkersMilli)) · Running \(RouteCapacityFormatter.runningWorkers(allowance.runningWorkers))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -177,7 +177,7 @@ struct TokenUsageCapacityView: View {
     private func windowRow(_ window: RouteWindowState) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(RouteCapacityFormatter.windowLabel(window.id))
+                Text(RouteCapacityFormatter.windowLabel(window.id, windowMinutes: window.windowMinutes))
                     .font(.callout.weight(.medium))
                 badge(RouteCapacityFormatter.roleLabel(window.role), color: .secondary)
                 if window.status != "fresh" {

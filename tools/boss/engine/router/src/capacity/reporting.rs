@@ -136,6 +136,7 @@ fn window_state(window: &QuotaWindow, fleet: &FleetSnapshot, policy: &Policy) ->
     };
     RouteWindowState {
         id: window.id.clone(),
+        window_minutes: (window.window_minutes > 0).then_some(window.window_minutes),
         role: name(window.role),
         status: name(window.status),
         included_budget: name(window.included_budget),

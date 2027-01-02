@@ -75,6 +75,9 @@ pub struct RouteAllowanceState {
 #[builder(on(String, into))]
 pub struct RouteWindowState {
     pub id: String,
+    /// Provider-reported duration; absent for unsized windows and older engines.
+    #[serde(default)]
+    pub window_minutes: Option<u32>,
     pub role: String,
     pub status: String,
     pub included_budget: String,

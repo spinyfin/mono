@@ -573,6 +573,7 @@ struct RouteAllowanceState: Codable, Equatable, Identifiable, Sendable {
 
 struct RouteWindowState: Codable, Equatable, Identifiable, Sendable {
     var id: String
+    var windowMinutes: UInt32? = nil
     var role: String
     var status: String
     var includedBudget: String
@@ -599,8 +600,6 @@ struct RouteSingleDriverClass: Codable, Equatable, Identifiable, Sendable {
     var id: String { workClass }
 }
 
-/// Display strings for the Capacity tab. The engine owns every figure; this
-/// formatter only names them in plain language.
 /// One displayed row of the Capacity tab's single-driver class list.
 struct RouteSingleDriverClassRow: Identifiable, Equatable {
     let id: String
@@ -608,21 +607,12 @@ struct RouteSingleDriverClassRow: Identifiable, Equatable {
     let driver: String
 }
 
+/// Display strings for the Capacity tab. The engine owns every figure; this
+/// formatter only names them in plain language.
 enum RouteCapacityFormatter {
     static func healthLabel(_ raw: String) -> String {
         switch raw {
         case "healthy": return "Healthy"
-        case "held": return "Held"
-        default: return RouteFormatter.titleCase(raw)
-        }
-    }
-
-    static func bandLabel(_ raw: String) -> String {
-        switch raw {
-        case "open": return "Open"
-        case "paced": return "Paced"
-        case "reserved": return "Reserved"
-        case "metered": return "Metered"
         case "held": return "Held"
         default: return RouteFormatter.titleCase(raw)
         }
@@ -645,7 +635,19 @@ enum RouteCapacityFormatter {
         }
     }
 
-    static func windowLabel(_ raw: String) -> String {
+    static func windowLabel(_ raw: String, windowMinutes: UInt32? = nil) -> String {
+        if let separator = raw.lastIndex(of: ":") {
+            let group = String(raw[..<separator])
+            let slot = String(raw[raw.index(after: separator)...])
+            let label: String
+            switch slot {
+            case "individual": label = "Individual spending limit"
+            case "primary", "secondary":
+                label = durationLabel(windowMinutes) ?? RouteFormatter.titleCase(slot) + " window"
+            default: return raw
+            }
+            return group == "codex" ? label : group + " · " + label
+        }
         switch raw {
         case "5h": return "5-hour"
         case "weekly": return "Weekly"
@@ -660,6 +662,17 @@ enum RouteCapacityFormatter {
             return raw.split(separator: "-")
                 .map { $0.prefix(1).uppercased() + $0.dropFirst() }
                 .joined(separator: " ")
+        }
+    }
+
+    private static func durationLabel(_ minutes: UInt32?) -> String? {
+        guard let minutes, minutes > 0 else { return nil }
+        switch minutes {
+        case 1_440: return "Daily"
+        case 10_080: return "Weekly"
+        case let value where value.isMultiple(of: 1_440): return "\(value / 1_440)-day"
+        case let value where value.isMultiple(of: 60): return "\(value / 60)-hour"
+        default: return "\(minutes)-minute"
         }
     }
 
