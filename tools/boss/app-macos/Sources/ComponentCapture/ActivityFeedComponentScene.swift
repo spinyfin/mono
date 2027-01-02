@@ -29,6 +29,7 @@ enum ActivityFeedFixtures {
     static func event(
         ledger: Int64, kind: String, title: String, item: Item, at epoch: Int64,
         product: ActivityFeedProduct = boss, importance: String = "normal", pullRequest: Int? = nil,
+        extraLinks: [WorkItemHistoryLink] = [],
         actors: [ActivityActor] = []
     ) -> ActivityFeedEvent {
         var links = [WorkItemHistoryLink(kind: "work_item", label: item.name, target: item.id)]
@@ -36,6 +37,7 @@ enum ActivityFeedFixtures {
             links.append(WorkItemHistoryLink(
                 kind: "pull_request", label: item.name, target: pullRequestBase + String(pullRequest)))
         }
+        links.append(contentsOf: extraLinks)
         var history = WorkItemHistoryEvent(id: "audit:\(ledger)", workItemId: item.id, kind: kind, title: title)
         history.links = links
         history.occurredAtEpochS = epoch
@@ -47,6 +49,55 @@ enum ActivityFeedFixtures {
     /// Midnight today in the local calendar plus `seconds`.
     static func today(_ seconds: Int64, calendar: Calendar = .current) -> Int64 {
         Int64(calendar.startOfDay(for: Date()).timeIntervalSince1970) + seconds
+    }
+
+    /// The same created events worded from `created_via` (before) and from
+    /// recorded provenance (after), for the feed before/after evidence.
+    static func createdOrigins(usingProvenance: Bool, calendar: Calendar = .current) -> [ActivityFeedEvent] {
+        let coordinator = Item(id: "task_coord", shortID: 5610, name: "Add cache metrics")
+        let terminal = Item(id: "task_term", shortID: 5611, name: "Fix flaky reconnect test")
+        let app = Item(id: "task_app", shortID: 5612, name: "Polish empty state copy")
+        let followup = Item(id: "task_followup", shortID: 5613, name: "Follow up on review finding")
+        let agent = Item(id: "task_agent", shortID: 5614, name: "Document retry policy")
+        let plan = Item(id: "task_plan", shortID: 5615, name: "Implement approved plan")
+        let hour: Int64 = 3600
+        func at(_ h: Int64, _ m: Int64) -> Int64 { today(h * hour + m * 60, calendar: calendar) }
+        let chatLink = WorkItemHistoryLink(
+            kind: "coordinator_chat",
+            label: "Coordinator chat",
+            target: #"{"session_id":"sess_1","generation_id":"gen_1","transport":"chat"}"#)
+        let originLink = WorkItemHistoryLink(kind: "work_item", label: "Source item", target: "task_source")
+        let planLink = WorkItemHistoryLink(
+            kind: "origin", label: "PR #5600", target: pullRequestBase + "5600")
+        return [
+            event(ledger: 220, kind: "work_item_created",
+                  title: usingProvenance ? "Created from the approved plan in PR #5600"
+                    : "Work item created from the command line",
+                  item: plan, at: at(17, 40),
+                  extraLinks: usingProvenance ? [planLink] : []),
+            event(ledger: 219, kind: "work_item_created",
+                  title: usingProvenance ? "Agent on Source item proposed this"
+                    : "Work item created from a follow-up proposal",
+                  item: agent, at: at(16, 25),
+                  extraLinks: usingProvenance ? [originLink] : []),
+            event(ledger: 218, kind: "work_item_created",
+                  title: usingProvenance ? "Background coordinator created a follow-up"
+                    : "Work item created from a follow-up card",
+                  item: followup, at: at(15, 10)),
+            event(ledger: 217, kind: "work_item_created",
+                  title: usingProvenance ? "You created a task in the app"
+                    : "Work item created in the Boss app",
+                  item: app, at: at(13, 55)),
+            event(ledger: 216, kind: "work_item_created",
+                  title: usingProvenance ? "You created a task from the command line"
+                    : "Work item created from the command line",
+                  item: terminal, at: at(12, 30)),
+            event(ledger: 215, kind: "work_item_created",
+                  title: usingProvenance ? "Coordinator created a task"
+                    : "Work item created from the command line",
+                  item: coordinator, at: at(11, 5),
+                  extraLinks: usingProvenance ? [chatLink] : []),
+        ]
     }
 
     /// A busy day for one product, newest first.
@@ -224,7 +275,7 @@ enum ActivityFeedComponentScene {
         states: [
             "busy-day", "reported-titles", "single", "empty", "error", "filtered", "all-products", "new-events",
             "disabled", "question-decisions", "expanded", "expanded-plain", "started-worker-only",
-            "started-coordinator",
+            "started-coordinator", "created-origins-before", "created-origins-after",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -298,6 +349,10 @@ enum ActivityFeedComponentScene {
             return ActivityFeedFixtures.loaded([
                 ActivityFeedFixtures.startedWork(at: ActivityFeedFixtures.today(11 * 3600 + 5 * 60), coordinator: true)
             ])
+        case "created-origins-before":
+            return ActivityFeedFixtures.loaded(ActivityFeedFixtures.createdOrigins(usingProvenance: false))
+        case "created-origins-after":
+            return ActivityFeedFixtures.loaded(ActivityFeedFixtures.createdOrigins(usingProvenance: true))
         case "disabled":
             var off = ActivityFeedState()
             let key = off.filters.requestKey(selectedProductID: ActivityFeedFixtures.boss.id)

@@ -425,7 +425,14 @@ impl Folder {
                     self.absorb(r, &pr, event);
                 } else {
                     self.requests[r].seen.ended = true;
-                    let title = named(format!("Merge request cancelled{plain_why}"), &pr);
+                    let label = (!pr.is_empty()).then(|| short_pr_label(&pr));
+                    let title = crate::merge_intent_title(
+                        "cleared",
+                        label.as_deref(),
+                        &reason,
+                        event.actor.as_deref(),
+                        event.metadata.get("basis").and_then(Value::as_str),
+                    );
                     self.separate(r, event, Kind::MergeCancelled, title);
                 }
             }
@@ -475,13 +482,25 @@ impl Folder {
             let Some(event) = self.out[asked].as_mut() else {
                 continue;
             };
-            let verb = match event.actor.as_deref() {
-                Some("human") => "You asked to merge",
-                Some("engine") => "Boss started a merge",
-                _ => "Merge requested",
-            };
             let pr = pr_of(event);
-            event.title = named(format!("{verb}{how}"), &pr);
+            let basis = event.metadata.get("basis").and_then(Value::as_str);
+            let is_accepted = matches!(text(event, "merge_event"), Some("accepted" | "historical_state"));
+            if is_accepted {
+                let label = (!pr.is_empty()).then(|| short_pr_label(&pr));
+                event.title =
+                    crate::merge_intent_title("accepted", label.as_deref(), "", event.actor.as_deref(), basis);
+            } else {
+                let verb = match event.actor.as_deref() {
+                    Some(actor) => match boss_protocol::actor_subject_with_basis(actor, basis).as_str() {
+                        "You" => "You asked to merge".to_owned(),
+                        "Boss engine" => "Boss started a merge".to_owned(),
+                        "Someone" => "Merge requested".to_owned(),
+                        subject => format!("{subject} asked to merge"),
+                    },
+                    None => "Merge requested".to_owned(),
+                };
+                event.title = named(format!("{verb}{how}"), &pr);
+            }
         }
         let mut events: Vec<_> = self.out.into_iter().flatten().collect();
         for event in &mut events {

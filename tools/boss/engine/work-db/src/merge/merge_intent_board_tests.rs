@@ -388,6 +388,42 @@ fn assert_halted_conflict_repair(db: &WorkDb, product: &str, parent: &str, revis
 }
 
 #[test]
+fn withdrawing_a_request_records_the_caller_and_history_names_you() {
+    let (db, _product, id, _attempt) = fixture(true);
+    record_earlier_intent(&db, &id);
+    let basis = "rpc:withdraw_merge_request peer=mac_app pid=20";
+    assert!(
+        db.withdraw_merge_request_as_actor(&id, boss_protocol::LAST_STATUS_ACTOR_HUMAN, Some(basis))
+            .unwrap()
+    );
+    let snapshot = db.work_item_history_snapshot(&id).unwrap();
+    let cleared = snapshot
+        .audit_rows
+        .iter()
+        .find(|row| {
+            row.property == "merge_intent"
+                && row
+                    .new_value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("\"event\":\"cleared\""))
+        })
+        .expect("withdraw writes a cleared merge ledger row");
+    assert_eq!(cleared.actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
+    assert_eq!(cleared.basis, basis);
+    assert_eq!(cleared.reason_code.as_deref(), Some("withdrawn_by_user"));
+    let history = boss_work_item_history::build_work_item_history(&snapshot, false, 1_800_000_000);
+    let cancelled = history
+        .events
+        .iter()
+        .find(|event| event.kind == boss_protocol::WorkItemHistoryEventKind::MergeCancelled)
+        .expect("history folds the cleared row");
+    assert_eq!(
+        cancelled.title,
+        "You cancelled merging PR #42 — you withdrew the request"
+    );
+}
+
+#[test]
 fn withdrawing_a_request_calls_off_its_github_submission() {
     let (db, _product, id, _attempt) = fixture(true);
     record_earlier_intent(&db, &id);

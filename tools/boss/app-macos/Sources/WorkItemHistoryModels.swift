@@ -41,6 +41,50 @@ struct WorkItemHistoryLink: Decodable, Equatable, Sendable, Hashable {
     let kind: String
     let label: String
     let target: String
+
+    struct TranscriptTarget: Equatable, Sendable {
+        let executionId: String
+        let workItemId: String?
+    }
+
+    struct DocumentTarget: Equatable, Sendable {
+        let path: String
+        let repoRemoteURL: String?
+        let gitRef: String?
+    }
+
+    func transcriptTarget(requireJSON: Bool = false) -> TranscriptTarget? {
+        if let data = target.data(using: .utf8),
+           let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let execId = (payload["execution_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !execId.isEmpty {
+            let itemId = (payload["work_item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return TranscriptTarget(
+                executionId: execId,
+                workItemId: (itemId?.isEmpty == false) ? itemId : nil
+            )
+        }
+        if requireJSON { return nil }
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return TranscriptTarget(executionId: trimmed, workItemId: nil)
+    }
+
+    func documentTarget() -> DocumentTarget {
+        if let data = target.data(using: .utf8),
+           let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let path = (payload["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !path.isEmpty {
+            let repo = (payload["repo_remote_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gitRef = (payload["git_ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return DocumentTarget(
+                path: path,
+                repoRemoteURL: (repo?.isEmpty == false) ? repo : nil,
+                gitRef: (gitRef?.isEmpty == false) ? gitRef : nil
+            )
+        }
+        return DocumentTarget(path: target, repoRemoteURL: nil, gitRef: nil)
+    }
 }
 
 /// Preserves heterogeneous engine metadata, including future nested fields.

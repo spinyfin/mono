@@ -13,7 +13,7 @@ use boss_engine_storage_values::work_item_history::{
     HistoryTaskRecord, PR_REVIEW_DISPATCH_FAILED_BASIS, QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE,
     QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE, QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE,
     QUESTION_CARD_MERGE_DECISION_PREFIX, QUESTION_CARD_SCOPE_GATE_PREFIX, SCOPE_GATE_CHOICE_FOLLOW_UP,
-    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, question_card_owner_id,
+    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, START_EXECUTION_RUN_BASIS, question_card_owner_id,
 };
 use boss_protocol::{
     ActivityCursor, ActivityEvent, ActivityFeed, ActivityFeedQuery, ActivityImportance, ActivityProduct,
@@ -264,7 +264,11 @@ fn append_created(
     }
     let mut event = build_created_event(root, root.source_automation_name.as_deref());
     event.id = format!("audit:{}", row.id);
-    event.actor = Some(row.actor.clone());
+    event.actor = root
+        .provenance
+        .as_deref()
+        .and_then(|provenance| provenance.creator_actor.clone())
+        .or_else(|| Some(row.actor.clone()));
     let (epoch, rfc, mut metadata) = row_time(row);
     metadata.insert("audit_id".into(), json!(row.id));
     metadata.insert("property".into(), json!(row.property));
@@ -316,10 +320,22 @@ fn append_started_resumed(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let title = if kind == WorkItemHistoryEventKind::WorkItemStarted {
-            "Started work"
+        let noun = boss_protocol::work_item_kind_noun(&root.kind);
+        let title = if row.basis == START_EXECUTION_RUN_BASIS {
+            // The engine is the writer of a run-start row, not necessarily
+            // who asked for the run; the actor chips name the requester.
+            if kind == WorkItemHistoryEventKind::WorkItemStarted {
+                "Started work".to_owned()
+            } else {
+                "Resumed work".to_owned()
+            }
         } else {
-            "Resumed work"
+            let subject = boss_protocol::actor_subject_with_basis(&row.actor, Some(&row.basis));
+            if kind == WorkItemHistoryEventKind::WorkItemStarted {
+                format!("{subject} started a {noun}")
+            } else {
+                format!("{subject} resumed work on a {noun}")
+            }
         };
         let (epoch, rfc, _) = row_time(row);
         let mut metadata = base_metadata(row);
@@ -331,7 +347,7 @@ fn append_started_resumed(
             .work_item_id(&root.id)
             .kind(kind)
             .actor(&row.actor)
-            .title(title)
+            .title(title.clone())
             .metadata(metadata)
             .maybe_occurred_at_epoch_s(epoch)
             .maybe_occurred_at_rfc3339(rfc)
@@ -409,7 +425,7 @@ fn append_pr_events(
             "pr_draft_returned" => (WorkItemHistoryEventKind::PrReturnedToDraft, ActivityImportance::Normal),
             _ => continue,
         };
-        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind) else {
             continue;
         };
         event.kind = kind;
@@ -444,7 +460,7 @@ fn append_merge_events(
     let folded = crate::merge::fold(
         merge_rows
             .iter()
-            .filter_map(|row| build_audit_event(row, root.short_id, root.pr_url.as_deref()))
+            .filter_map(|row| build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind))
             .collect(),
         0,
     );
@@ -480,7 +496,13 @@ fn append_merge_events(
             event.kind = WorkItemHistoryEventKind::MergeRequested;
             let pr = event.links.iter().find(|link| link.target.contains("/pull/"));
             let label = pr.map(|link| short_pr_label(&link.target));
-            event.title = crate::merge_intent_title("accepted", label.as_deref(), "");
+            event.title = crate::merge_intent_title(
+                "accepted",
+                label.as_deref(),
+                "",
+                event.actor.as_deref(),
+                event.metadata.get("basis").and_then(Value::as_str),
+            );
         }
         let importance = match event.kind {
             WorkItemHistoryEventKind::PrMerged => ActivityImportance::Key,
@@ -561,7 +583,7 @@ fn append_activity_rows(
             "review_batch" => ActivityImportance::Normal,
             _ => continue,
         };
-        let Some(event) = build_audit_event(row, root_short_id, root_pr_url) else {
+        let Some(event) = build_audit_event(row, root_short_id, root_pr_url, &root.kind) else {
             continue;
         };
         events.push(wrap(event, row.id, importance, root, product));
@@ -771,7 +793,7 @@ fn append_lifecycle_events(
         if !matches!(row.property.as_str(), "status" | "deleted_at") {
             continue;
         }
-        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref()) else {
+        let Some(mut event) = build_audit_event(row, root.short_id, root.pr_url.as_deref(), &root.kind) else {
             continue;
         };
         if !matches!(

@@ -244,6 +244,7 @@ rust_test(
         "//tools/boss/engine/usage-report",
         "//tools/boss/engine/utils",
         "//tools/boss/engine/work-db-test-support",
+        "//tools/boss/engine/work-item-history",
         "//tools/boss/engine/work-navigator",
         "//tools/boss/engine/worker-bin",
         "//tools/boss/engine/write-batch",

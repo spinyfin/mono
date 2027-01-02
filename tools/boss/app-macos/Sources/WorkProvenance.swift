@@ -93,8 +93,30 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
             case "worker_execution":
                 guard let executionId, let workItemId else { return workItemId.map(WorkOriginTarget.workItem) }
                 return .execution(executionId, workItemId: workItemId)
+            case "coordinator_chat":
+                return Self.coordinatorTarget(sessionId: sessionId, generationId: generationId,
+                                              messageId: messageId, sentAt: sentAt, transport: transport)
+            case "thread":
+                return Self.coordinatorTarget(messageId: messageId, threadId: threadId)
             default: return nil
             }
+        }
+
+        private static func coordinatorTarget(
+            sessionId: String? = nil, generationId: String? = nil, messageId: String? = nil,
+            sentAt: String? = nil, transport: String? = nil, threadId: String? = nil
+        ) -> WorkOriginTarget? {
+            var payload: [String: String] = [:]
+            if let sessionId { payload["session_id"] = sessionId }
+            if let generationId { payload["generation_id"] = generationId }
+            if let messageId { payload["message_id"] = messageId }
+            if let sentAt { payload["sent_at"] = sentAt }
+            if let transport { payload["transport"] = transport }
+            if let threadId { payload["thread_id"] = threadId }
+            guard !payload.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                  let text = String(data: data, encoding: .utf8) else { return nil }
+            return .coordinatorChat(text)
         }
 
         var displayLabel: String? {
@@ -143,6 +165,7 @@ struct WorkProvenance: Decodable, Hashable, Sendable {
 enum WorkOriginTarget: Hashable, Sendable {
     case workItem(String), digest(String), automation(String), idea(String), project(String), web(URL)
     case execution(String, workItemId: String)
+    case coordinatorChat(String)
 }
 
 struct WorkOriginPresentation: Equatable {
@@ -189,19 +212,23 @@ struct WorkOriginPresentation: Equatable {
             result.append(Segment(text: label, target: target))
         }
         for (index, source) in sources.enumerated() {
-            if !used.contains(index), let target = source.target, let label = source.displayLabel {
+            let isConversation = source.kind == "coordinator_chat" || source.kind == "thread"
+            if !used.contains(index), !isConversation, let target = source.target, let label = source.displayLabel {
                 append(label, target: target)
             }
             if source.kind == "digest_event", let id = source.eventId { append("Digest entry", target: .digest(id)) }
             if source.kind == "coordinator_chat" {
                 let isChat = source.transport == "chat" || source.messageId != nil
                 if let time = FriendlyDate.format(source.sentAt, now: now, calendar: calendar, includeTodayLabel: true) {
-                    append("Request: \(time)" + (isChat ? " (chat message link unavailable)" : ""))
+                    append("Request: \(time)", target: source.target)
                 } else if isChat {
-                    append("Chat message time and link unavailable")
+                    append(source.target == nil ? "Chat message time and link unavailable" : "Chat request",
+                           target: source.target)
                 }
             }
-            if source.kind == "thread" { append("Thread link unavailable") }
+            if source.kind == "thread" {
+                append(source.label?.isEmpty == false ? source.label! : "Thread", target: source.target)
+            }
         }
         segments = result
     }

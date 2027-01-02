@@ -576,6 +576,7 @@ fn rpc_creation_provenance(
     server_state: &ServerState,
     peer_pid: Option<libc::pid_t>,
     actor: &str,
+    provenance_basis: &str,
 ) -> Option<boss_work_db::work_provenance::CreationProvenance> {
     if let PeerClass::Worker { run_id } = server_state.classify_peer(peer_pid) {
         let source_work_item_id = server_state
@@ -594,7 +595,20 @@ fn rpc_creation_provenance(
         );
     }
     if actor != boss_protocol::LAST_STATUS_ACTOR_BOSS {
-        return None;
+        // Positive evidence that a person ran the command requires either the
+        // Mac app session or a socket client with a controlling terminal and
+        // no agent ancestry. A bare peer PID is never enough.
+        let source_kind = if basis_has_human_evidence(provenance_basis) {
+            "human_rpc"
+        } else {
+            "unidentified_rpc"
+        };
+        return Some(
+            boss_work_db::work_provenance::CreationProvenance::builder()
+                .creator_actor(actor)
+                .source_kind(source_kind)
+                .build(),
+        );
     }
     let live_chat = server_state.live_coordinator_chat_service();
     let coord_record = server_state.work_db.coordinator_tmux_record().ok().flatten();
@@ -648,14 +662,14 @@ async fn prepare_batch_create_attribution(
     } else {
         boss_protocol::LAST_STATUS_ACTOR_ENGINE
     };
-    let mut creation_prov = rpc_creation_provenance(server_state, peer_pid, resolved_actor);
+    let provenance = resolve_write_basis(server_state, peer_pid, session_id, request_id, source).await;
+    let mut creation_prov = rpc_creation_provenance(server_state, peer_pid, resolved_actor, &provenance);
     if resolved_actor != batch_actor {
         let prov = creation_prov.get_or_insert_with(Default::default);
         if prov.creator_actor.is_none() {
             prov.creator_actor = Some(resolved_actor.to_owned());
         }
     }
-    let provenance = resolve_write_basis(server_state, peer_pid, session_id, request_id, source).await;
     (batch_actor, provenance, creation_prov)
 }
 
@@ -681,7 +695,7 @@ pub(super) async fn handle_create_task(ctx: Dispatch, req: rpc::CreateTask) {
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_task").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &provenance);
             let trigger = direct_request(actor, input.created_via.as_deref());
             work_db.create_task_with_creation_provenance(
                 input,
@@ -728,7 +742,7 @@ pub(super) async fn handle_create_chore(ctx: Dispatch, req: rpc::CreateChore) {
     let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_chore").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &provenance);
             let trigger = direct_request(actor, input.created_via.as_deref());
             work_db.create_chore_with_creation_provenance(
                 input,
@@ -1082,7 +1096,16 @@ fn reply_with_current_row(ctx: &Dispatch, id: &str) {
 /// Withdraw the card's standing merge request, tell the boards, and wake the
 /// poller so any queue submission or armed auto-merge is called off promptly.
 async fn withdraw_merge_request(ctx: &Dispatch, id: &str) -> Result<()> {
-    if !ctx.work_db.withdraw_merge_request(id)? {
+    let actor = resolve_status_actor(&ctx.server_state, ctx.peer_pid);
+    let basis = resolve_write_basis(
+        &ctx.server_state,
+        ctx.peer_pid,
+        &ctx.session_id,
+        &ctx.request_id,
+        "rpc:withdraw_merge_request",
+    )
+    .await;
+    if !ctx.work_db.withdraw_merge_request_as_actor(id, actor, Some(&basis))? {
         return Ok(());
     }
     if let WorkItem::Task(task) | WorkItem::Chore(task) = ctx.work_db.get_work_item(id)? {
@@ -1408,15 +1431,15 @@ pub(super) async fn apply_work_item_patch_from(
         // An un-park reports the rows it released, so the reconciliation
         // sequence's background steps can be scheduled from them below.
         let unparking = patch.parked == Some(false);
+        let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, source).await;
         let applied = if patch.touches_park() {
             work_db
-                .apply_parking_patch_reporting(&id, &patch, actor)
+                .apply_parking_patch_reporting_with_basis(&id, &patch, actor, Some(&basis))
                 .map(|outcome| {
                     park_wake::release_workers(&server_state, outcome.released_executions);
                     (outcome.item, Some(outcome.report))
                 })
         } else {
-            let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, source).await;
             work_db
                 .update_work_item_with_basis(&id, patch, actor, &basis)
                 .map(|item| (item, None))
@@ -1862,8 +1885,9 @@ pub(super) async fn handle_delete_work_item(ctx: Dispatch, req: rpc::DeleteWorkI
     } else {
         resolve_status_actor(&server_state, peer_pid)
     };
+    let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "task_deleted").await;
     match work_db.get_work_item(&id) {
-        Ok(item) => match work_db.delete_work_item_as_actor(&id, status_actor) {
+        Ok(item) => match work_db.delete_work_item_as_actor_with_basis(&id, status_actor, &basis) {
             Ok(tombstoned_ids) => {
                 // If the deleted task/chore (or any revision cascade-
                 // deleted alongside it — `delete_work_item` tombstones
@@ -1940,6 +1964,7 @@ pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: rpc::RestoreWor
         sink,
         session_id,
         request_id,
+        peer_pid,
         ..
     } = ctx;
     let rpc::RestoreWorkItem { id } = req;
@@ -1950,7 +1975,13 @@ pub(super) async fn handle_restore_work_item(ctx: Dispatch, req: rpc::RestoreWor
             return;
         }
     };
-    match work_db.restore_work_item(&id) {
+    let status_actor = if server_state.classify_peer(peer_pid).is_worker() {
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE
+    } else {
+        resolve_status_actor(&server_state, peer_pid)
+    };
+    let basis = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "restore_task").await;
+    match work_db.restore_work_item_as_actor_with_basis(&id, status_actor, &basis) {
         Ok(item) => {
             // Restore makes a tombstoned row live again, so the
             // kanban / list consumers need to reload exactly as
@@ -2270,7 +2301,7 @@ pub(super) async fn handle_create_investigation(ctx: Dispatch, req: rpc::CreateI
     .await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &provenance);
             let trigger = direct_request(actor, Some(&trigger_transport));
             work_db.create_investigation_with_creation_provenance(
                 input,
@@ -2314,7 +2345,7 @@ pub(super) async fn handle_create_revision(ctx: Dispatch, req: rpc::CreateRevisi
         resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_revision").await;
     let created = resolve_write_actor(&server_state, peer_pid, input.priority.as_deref(), None)
         .and_then(|actor| {
-            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor);
+            let creation_prov = rpc_creation_provenance(&server_state, peer_pid, actor, &provenance);
             let trigger = direct_request(actor, Some(&trigger_transport));
             work_db.create_revision_with_creation_provenance(
                 input,
@@ -2575,13 +2606,14 @@ mod provenance_tests {
         let task_prov = created_task.provenance.as_ref().unwrap();
         assert_eq!(
             task_prov.creator_kind,
-            boss_protocol::WorkProvenanceCreatorKind::HumanCli
+            boss_protocol::WorkProvenanceCreatorKind::LegacyUnknown
         );
-        assert_eq!(task_prov.creator_label, "CLI");
         assert_eq!(
             task_prov.availability,
-            boss_protocol::WorkProvenanceAvailability::Recorded
+            boss_protocol::WorkProvenanceAvailability::Unavailable
         );
+        assert_eq!(task_prov.summary, "Created from the command line");
+        assert!(!task_prov.summary.to_lowercase().contains("you"));
         assert_eq!(
             task_prov.creator_actor.as_deref(),
             Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
@@ -2628,13 +2660,14 @@ mod provenance_tests {
         let chore_prov = created_chore.provenance.as_ref().unwrap();
         assert_eq!(
             chore_prov.creator_kind,
-            boss_protocol::WorkProvenanceCreatorKind::HumanCli
+            boss_protocol::WorkProvenanceCreatorKind::LegacyUnknown
         );
-        assert_eq!(chore_prov.creator_label, "CLI");
         assert_eq!(
             chore_prov.availability,
-            boss_protocol::WorkProvenanceAvailability::Recorded
+            boss_protocol::WorkProvenanceAvailability::Unavailable
         );
+        assert_eq!(chore_prov.summary, "Created from the command line");
+        assert!(!chore_prov.summary.to_lowercase().contains("you"));
         assert_eq!(
             chore_prov.creator_actor.as_deref(),
             Some(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
@@ -2643,6 +2676,142 @@ mod provenance_tests {
             panic!("expected chore on read");
         };
         assert_eq!(created_chore.provenance, read_chore.provenance);
+    }
+
+    #[tokio::test]
+    async fn unidentified_socket_peer_with_pid_creates_without_you_wording() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Unidentified peer provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Unidentified project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let pid = std::process::id() as libc::pid_t;
+        assert!(
+            !crate::app::process_signals::has_positive_human_cli_evidence(Some(pid)),
+            "test process should not present interactive human CLI evidence"
+        );
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("unidentified-cli-session")
+            .request_id("unidentified-create-task")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_task(
+            ctx,
+            rpc::CreateTask {
+                input: boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Created by unidentified process")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let WorkItem::Task(created) = (match response.payload {
+            FrontendEvent::WorkItemCreated { item } => item,
+            other => panic!("expected WorkItemCreated response: {other:?}"),
+        }) else {
+            panic!("expected task item");
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(
+            prov.creator_kind,
+            boss_protocol::WorkProvenanceCreatorKind::LegacyUnknown
+        );
+        assert_eq!(prov.summary, "Created from the command line");
+        assert!(!prov.summary.to_lowercase().contains("you"));
+    }
+
+    #[tokio::test]
+    async fn person_in_a_terminal_creates_with_you_wording() {
+        let (state, _dir) = crate::app::tests::test_server_state();
+        let product = state
+            .work_db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Human CLI provenance")
+                    .repo_remote_url("git@github.com:acme/widget.git")
+                    .build(),
+            )
+            .unwrap();
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Human CLI project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let pid = 10_000;
+        let _guard = crate::app::process_signals::HumanCliAncestryGuard::install(pid);
+        assert!(crate::app::process_signals::has_positive_human_cli_evidence(Some(pid)));
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let sink = Arc::new(SessionSink::new(
+            shutdown_tx,
+            crate::app::frontend_metrics::test_registry(),
+        ));
+        let ctx = Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(sink.clone())
+            .session_id("human-cli-session")
+            .request_id("human-create-task")
+            .peer_pid(pid)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build();
+        handle_create_task(
+            ctx,
+            rpc::CreateTask {
+                input: boss_protocol::CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Created from a terminal")
+                    .created_via(boss_protocol::CREATED_VIA_CLI)
+                    .autostart(false)
+                    .build(),
+            },
+        )
+        .await;
+        let response = sink.next().await.unwrap();
+        let WorkItem::Task(created) = (match response.payload {
+            FrontendEvent::WorkItemCreated { item } => item,
+            other => panic!("expected WorkItemCreated response: {other:?}"),
+        }) else {
+            panic!("expected task item");
+        };
+        let prov = created.provenance.as_ref().unwrap();
+        assert_eq!(prov.creator_kind, boss_protocol::WorkProvenanceCreatorKind::HumanCli);
+        assert_eq!(prov.summary, "You created a task from the command line");
     }
 
     #[tokio::test]

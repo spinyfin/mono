@@ -79,6 +79,8 @@ struct WorkOriginView: View, @MainActor Equatable {
         case .execution(let id, let itemID):
             model.requestTranscriptSelection(taskId: itemID, executionId: id, runId: nil)
             openWindow(id: "transcript-viewer", value: TranscriptViewerRef(taskId: itemID, preselectExecutionId: id))
+        case .coordinatorChat(let target):
+            model.openCoordinatorConversation(target: target)
         }
     }
 }
@@ -86,6 +88,8 @@ struct WorkOriginView: View, @MainActor Equatable {
 extension ChatViewModel {
     func revealWorkOrigin(_ target: WorkOriginTarget, productID: String) {
         switch target {
+        case .coordinatorChat(let target):
+            openCoordinatorConversation(target: target)
         case .workItem(let id): engine.sendRevealWorkItem(id: id)
         case .automation(let id):
             selectWorkProduct(productID)

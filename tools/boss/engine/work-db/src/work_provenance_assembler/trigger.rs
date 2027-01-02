@@ -15,12 +15,15 @@ pub(super) fn apply(provenance: &mut WorkProvenance, trigger: &CreationTrigger, 
     match trigger {
         // A direct request adds nothing to the worker, chat or app line, which
         // carries the source links. The generic engine and unknown lines say
-        // nothing, so they are replaced.
+        // nothing, so they are replaced — except an unidentified CLI RPC whose
+        // neutral "Created from the command line" wording is already exact.
         CreationTrigger::DirectRequest { .. }
             if !matches!(
                 provenance.creator_kind,
                 WorkProvenanceCreatorKind::LegacyUnknown | WorkProvenanceCreatorKind::EngineAuto
-            ) =>
+            ) || (provenance.creator_kind == WorkProvenanceCreatorKind::LegacyUnknown
+                && matches!(provenance.created_via.as_deref(), Some("cli" | "bossctl"))
+                && provenance.summary == "Created from the command line") =>
         {
             return;
         }
@@ -314,9 +317,10 @@ fn describe(line: &mut Line, trigger: &CreationTrigger, pf: &Prefetch) {
         T::WorkerFollowupProposal {
             origin_work_item_id, ..
         } => {
-            line.text("Created from an accepted worker follow-up proposal");
             if let Some(id) = origin_work_item_id {
-                line.text(" from ").item(id, pf);
+                line.text("Agent on ").item(id, pf).text(" proposed this");
+            } else {
+                line.text("Agent proposed this");
             }
         }
         T::AnsweredQuestionGroup { attention_group_id } => {

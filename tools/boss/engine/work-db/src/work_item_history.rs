@@ -70,7 +70,25 @@ pub(crate) fn map_history_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hist
         product_name: None,
         product_slug: None,
         source_automation_name: None,
+        provenance: None,
     })
+}
+
+/// Assemble provenance for history task rows in one batch. Callers copy each
+/// entry onto its [`HistoryTaskRecord`].
+pub(crate) fn load_provenance_map(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<HashMap<String, Box<boss_protocol::WorkProvenance>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut tasks = crate::query_ensure::query_tasks(conn, ids)?;
+    crate::work_provenance::attach(conn, &mut tasks, &mut [], "work_item_history");
+    Ok(tasks
+        .into_iter()
+        .filter_map(|task| task.provenance.map(|prov| (task.id, prov)))
+        .collect())
 }
 
 sql_table_mapper! {
@@ -647,11 +665,11 @@ impl WorkDb {
         }
 
         let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
-        let Some(root) = load_task(&conn, &root_id)? else {
+        let Some(mut root) = load_task(&conn, &root_id)? else {
             bail!("work item chain root not found: {root_id}");
         };
         let revision_ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root.id)?;
-        let revisions = load_tasks(&conn, &revision_ids)?;
+        let mut revisions = load_tasks(&conn, &revision_ids)?;
 
         let mut family_ids = Vec::with_capacity(1 + revisions.len());
         family_ids.push(root.id.clone());
@@ -672,7 +690,7 @@ impl WorkDb {
             .flatten()
         });
 
-        let origin = match root.origin_task_short_id {
+        let mut origin = match root.origin_task_short_id {
             Some(short_id) => {
                 let sql = format!(
                     "SELECT {TASK_SELECT_COLS} FROM tasks \
@@ -683,6 +701,19 @@ impl WorkDb {
             }
             None => None,
         };
+        let mut provenance_ids = vec![root.id.clone()];
+        provenance_ids.extend(revisions.iter().map(|task| task.id.clone()));
+        if let Some(task) = &origin {
+            provenance_ids.push(task.id.clone());
+        }
+        let mut provenance = load_provenance_map(&conn, &provenance_ids)?;
+        root.provenance = provenance.remove(&root.id);
+        if let Some(task) = &mut origin {
+            task.provenance = provenance.remove(&task.id);
+        }
+        for task in &mut revisions {
+            task.provenance = provenance.remove(&task.id);
+        }
         let family_refs: Vec<&str> = family_ids.iter().map(String::as_str).collect();
         let pr_title = crate::review_scope_gate::recorded_pr_title(&conn, &family_refs)?;
         let executions = load_executions(&conn, &family_ids)?;

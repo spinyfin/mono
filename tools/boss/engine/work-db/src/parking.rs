@@ -529,6 +529,20 @@ impl WorkDb {
         wake: Option<&ParkWake>,
         actor: &str,
     ) -> Result<ParkOutcome> {
+        self.park_work_item_with_wake_and_basis(id, parked, reason, wake, actor, None)
+    }
+
+    /// Like [`Self::park_work_item_with_wake`] but records the caller's write
+    /// `basis` in both the status audit ledger and `park_schedule_events`.
+    pub fn park_work_item_with_wake_and_basis(
+        &self,
+        id: &str,
+        parked: bool,
+        reason: Option<&str>,
+        wake: Option<&ParkWake>,
+        actor: &str,
+        basis: Option<&str>,
+    ) -> Result<ParkOutcome> {
         authorize_actor(actor)?;
         let reason = reason.map(str::trim).filter(|reason| !reason.is_empty());
         let mut conn = self.connect()?;
@@ -538,7 +552,7 @@ impl WorkDb {
         let (item, report, released_executions) = match classify_id(id)? {
             ItemKind::Task => {
                 let (report, released) =
-                    crate::park_wake::apply_to_task(&tx, &mut pending, id, parked, reason, wake, actor, &now)?;
+                    crate::park_wake::apply_to_task(&tx, &mut pending, id, parked, reason, wake, actor, &now, basis)?;
                 let mut task = query_task(&tx, id).require("task", id)?;
                 project_for_work_item_updated(&tx, &mut task, "park_work_item");
                 (task_to_item(task), report, released)
@@ -577,6 +591,18 @@ impl WorkDb {
     /// [`Self::apply_parking_patch`] with the un-park report, for the request
     /// handler that schedules the reconciliation sequence.
     pub fn apply_parking_patch_reporting(&self, id: &str, patch: &WorkItemPatch, actor: &str) -> Result<ParkOutcome> {
+        self.apply_parking_patch_reporting_with_basis(id, patch, actor, None)
+    }
+
+    /// Like [`Self::apply_parking_patch_reporting`] but records the caller's
+    /// write `basis` in the status audit ledger and wake-schedule events.
+    pub fn apply_parking_patch_reporting_with_basis(
+        &self,
+        id: &str,
+        patch: &WorkItemPatch,
+        actor: &str,
+        basis: Option<&str>,
+    ) -> Result<ParkOutcome> {
         anyhow::ensure!(
             patch.is_parking_only(),
             "`parked` cannot be combined with other fields in one update: send park and un-park as their own request"
@@ -586,12 +612,13 @@ impl WorkDb {
                 "`parked_reason` and `parked_wake` need `parked`: pass `parked = true` to park with a reason or a date"
             );
         };
-        self.park_work_item_with_wake(
+        self.park_work_item_with_wake_and_basis(
             id,
             parked,
             patch.parked_reason.as_deref(),
             patch.parked_wake.as_ref(),
             actor,
+            basis,
         )
     }
 
@@ -663,6 +690,14 @@ impl WorkDb {
     }
 }
 
+/// Who is parking or un-parking a task, when, and with what audit basis.
+#[derive(Clone, Copy)]
+pub(crate) struct ParkActor<'a> {
+    pub actor: &'a str,
+    pub now: &'a str,
+    pub basis: Option<&'a str>,
+}
+
 /// Park or un-park one task. An un-park returns the rows it released (the
 /// task and the revisions that inherited its stamp); a park returns none.
 pub(crate) fn set_task_parked(
@@ -674,6 +709,31 @@ pub(crate) fn set_task_parked(
     actor: &str,
     now: &str,
 ) -> Result<UnparkReport> {
+    set_task_parked_with_basis(
+        tx,
+        pending,
+        id,
+        parked,
+        reason,
+        ParkActor {
+            actor,
+            now,
+            basis: None,
+        },
+    )
+}
+
+pub(crate) fn set_task_parked_with_basis(
+    tx: &Connection,
+    pending: &mut PendingEvents,
+    id: &str,
+    parked: bool,
+    reason: Option<&str>,
+    who: ParkActor<'_>,
+) -> Result<UnparkReport> {
+    let ParkActor { actor, now, basis } = who;
+    let park_basis = basis.filter(|s| !s.is_empty()).unwrap_or(BASIS_PARKED);
+    let unpark_basis = basis.filter(|s| !s.is_empty()).unwrap_or(BASIS_UNPARKED);
     let task = query_task(tx, id).require("task", id)?;
     let verb = if parked { "park" } else { "un-park" };
     if task.deleted_at.is_some() {
@@ -702,11 +762,11 @@ pub(crate) fn set_task_parked(
                     params![id, PARKED_VIA_DIRECT, actor, reason, now],
                 )?;
             }
-            inherit_park_stamp_onto_open_revisions(tx, pending, id, actor, now, BASIS_PARKED)?;
+            inherit_park_stamp_onto_open_revisions(tx, pending, id, actor, now, park_basis)?;
             return Ok(UnparkReport::default());
         }
-        stamp_task(tx, id, actor, reason, PARKED_VIA_DIRECT, now, BASIS_PARKED)?;
-        inherit_park_stamp_onto_open_revisions(tx, pending, id, actor, now, BASIS_PARKED)?;
+        stamp_task(tx, id, actor, reason, PARKED_VIA_DIRECT, now, park_basis)?;
+        inherit_park_stamp_onto_open_revisions(tx, pending, id, actor, now, park_basis)?;
         return Ok(UnparkReport::default());
     }
     if task.parked_at.is_none() {
@@ -730,7 +790,7 @@ pub(crate) fn set_task_parked(
     }
     crate::task_status_audit::execute(
         tx,
-        BASIS_UNPARKED,
+        unpark_basis,
         actor,
         "UPDATE tasks SET parked_at = NULL, parked_by = NULL, parked_reason = NULL, parked_via = NULL, updated_at = ?2
          WHERE id = ?1",
@@ -738,7 +798,7 @@ pub(crate) fn set_task_parked(
     )?;
     crate::task_status_audit::execute(
         tx,
-        BASIS_UNPARKED,
+        unpark_basis,
         actor,
         "UPDATE tasks SET parked_at = NULL, parked_by = NULL, parked_reason = NULL, parked_via = NULL, updated_at = ?2
          WHERE parent_task_id = ?1 AND kind = 'revision' AND parked_via = ?3

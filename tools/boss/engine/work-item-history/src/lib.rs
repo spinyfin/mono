@@ -16,7 +16,8 @@ use boss_engine_storage_values::work_item_history::{
 };
 use boss_protocol::{
     WorkItemHistory, WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLink, WorkItemHistoryLinkKind,
-    WorkItemHistorySummary,
+    WorkItemHistorySummary, WorkProvenanceAvailability, WorkProvenanceCreatorKind, actor_subject_with_basis,
+    creation_sentence, legacy_created_via_sentence,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +29,7 @@ mod activity_actors;
 mod attempts;
 mod drafts;
 mod merge;
+mod provenance_links;
 mod timeline;
 #[cfg(test)]
 mod timeline_tests;
@@ -91,14 +93,21 @@ pub fn build_work_item_history_with(
     ));
     if let Some(origin) = &snapshot.origin {
         let created = &mut events[0];
-        if created.metadata.contains_key("origin_task_short_id") {
+        if snapshot.root.provenance.is_none() && created.metadata.contains_key("origin_task_short_id") {
             created.title = format!("Created from {}", origin.name);
         }
-        created.links.push(WorkItemHistoryLink {
+        let link = WorkItemHistoryLink {
             kind: WorkItemHistoryLinkKind::WorkItem,
             label: origin.name.clone(),
             target: origin.id.clone(),
-        });
+        };
+        if !created
+            .links
+            .iter()
+            .any(|existing| existing.kind == link.kind && existing.target == link.target)
+        {
+            created.links.push(link);
+        }
     }
 
     // 2. Actual run starts & finishes.
@@ -130,7 +139,7 @@ pub fn build_work_item_history_with(
             continue;
         }
         let short_id = short_ids.get(row.work_item_id.as_str()).copied().flatten();
-        if let Some(mut ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref()) {
+        if let Some(mut ev) = build_audit_event(row, short_id, snapshot.root.pr_url.as_deref(), &snapshot.root.kind) {
             if plain_timeline && row.property == "merge_intent" {
                 merge_rows.push(ev);
                 continue;
@@ -562,7 +571,29 @@ fn build_created_event(root: &HistoryTaskRecord, automation_name: Option<&str>) 
     let external_canonical = root.external_ref_canonical_id.as_deref().filter(|s| !s.is_empty());
     let external_web_url = root.external_ref_web_url.as_deref().filter(|s| !s.is_empty());
 
-    let title = if let Some(origin_label) = external_upstream.or(external_canonical) {
+    let provenance_links = root
+        .provenance
+        .as_deref()
+        .map(provenance_links::provenance_history_links)
+        .unwrap_or_default();
+    let title = if let Some(provenance) = root.provenance.as_deref() {
+        metadata.insert(
+            "creator_kind".into(),
+            serde_json::to_value(provenance.creator_kind).unwrap_or(Value::Null),
+        );
+        if let Some(actor) = &provenance.creator_actor {
+            metadata.insert("creator_actor".into(), json!(actor));
+        }
+        links.extend(provenance_links.clone());
+        if provenance.creator_kind == WorkProvenanceCreatorKind::LegacyUnknown
+            && provenance.availability == WorkProvenanceAvailability::Legacy
+            && provenance.sources.is_empty()
+        {
+            legacy_created_via_sentence(&root.created_via)
+        } else {
+            creation_sentence(provenance, &root.kind)
+        }
+    } else if let Some(origin_label) = external_upstream.or(external_canonical) {
         if let Some(ref_kind) = &root.external_ref_kind {
             metadata.insert("external_ref_kind".into(), json!(ref_kind));
         }
@@ -901,16 +932,43 @@ pub(crate) fn plain_merge_reason(reason: &str) -> String {
     }
 }
 
-pub(crate) fn merge_intent_title(event_name: &str, pr_label: Option<&str>, reason: &str) -> String {
+pub(crate) fn merge_intent_title(
+    event_name: &str,
+    pr_label: Option<&str>,
+    reason: &str,
+    actor: Option<&str>,
+    basis: Option<&str>,
+) -> String {
     let label = pr_label.unwrap_or("pull request");
     let why = plain_merge_reason(reason);
     match event_name {
-        "accepted" => format!("Set to merge: {label}"),
+        "accepted" => match actor {
+            Some(actor) => {
+                let subject = actor_subject_with_basis(actor, basis);
+                format!("{subject} set {label} to merge")
+            }
+            None => format!("Set to merge: {label}"),
+        },
         "cleared" => {
-            if why.is_empty() {
-                format!("Merge cancelled: {label}")
-            } else {
-                format!("Merge cancelled: {label} — {why}")
+            // Legacy withdrawals stamped `engine` (production did not record
+            // the person) must not read as "Boss engine cancelled merging".
+            let named = actor.filter(|actor| !(actor.trim() == "engine" && reason == "withdrawn_by_user"));
+            match named {
+                Some(actor) => {
+                    let subject = actor_subject_with_basis(actor, basis);
+                    if why.is_empty() {
+                        format!("{subject} cancelled merging {label}")
+                    } else {
+                        format!("{subject} cancelled merging {label} — {why}")
+                    }
+                }
+                None => {
+                    if why.is_empty() {
+                        format!("Merge cancelled: {label}")
+                    } else {
+                        format!("Merge cancelled: {label} — {why}")
+                    }
+                }
             }
         }
         "dequeued" => {
@@ -954,12 +1012,16 @@ fn archive_title(actor: Option<&str>) -> String {
     }
 }
 
-fn actor_phrase(actor: &str) -> &str {
-    match actor {
-        "human" => "a person",
-        "engine" => "the engine",
-        "boss" => "a worker",
-        other => other,
+fn actor_phrase(actor: &str, basis: Option<&str>) -> String {
+    match actor_subject_with_basis(actor, basis).as_str() {
+        "You" => "you".to_owned(),
+        "Boss engine" => "the engine".to_owned(),
+        "Coordinator" => "the coordinator".to_owned(),
+        "Agent" => "an agent".to_owned(),
+        "Background coordinator" => "the background coordinator".to_owned(),
+        "Progression" => "progression".to_owned(),
+        "Someone" => "someone".to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -971,27 +1033,20 @@ pub(crate) fn lifecycle_reason(row: &HistoryAuditRow) -> Option<String> {
         .as_deref()
         .filter(|s| !s.is_empty())
         .or_else(|| (!row.basis.is_empty()).then_some(row.basis.as_str()))?;
-    let text = match code {
+    let head = code.split_whitespace().next().unwrap_or(code);
+    let text = match head {
         "task_deleted" | "delete_task" | "soft_delete" | "delete_work_item" => {
-            return Some(format!("Deleted by {}", actor_phrase(&row.actor)));
+            return Some(format!("Deleted by {}", actor_phrase(&row.actor, Some(&row.basis))));
         }
         "restore_task" | "restore_work_item" | "undelete" | "undelete_task" => {
-            return Some(format!("Restored by {}", actor_phrase(&row.actor)));
+            return Some(format!("Restored by {}", actor_phrase(&row.actor, Some(&row.basis))));
         }
-        "manual_status_change" => "Changed manually",
-        "boss_status_change" => "Changed by a worker",
-        "engine_status_change" => "Changed by the engine",
         "parent_close_sweep" | "revision_parent_close_sweep" => "Parent pull request closed",
         "revision_parent_close_dispatch_reconciliation" => "Parent pull request closed",
         "ci_watch_supersession" => "Superseded by a newer CI run",
         "conflict_watch_supersession" => "Superseded by a newer conflict check",
         "progression_archive_revision" => "Archived during progression",
-        "test" | "unknown_legacy" | "unattributed_write" => return None,
-        _ => match row.actor.as_str() {
-            "human" => "Changed by a person",
-            "engine" => "Changed by the engine",
-            _ => return None,
-        },
+        _ => return None,
     };
     Some(text.to_owned())
 }
@@ -1000,6 +1055,7 @@ fn build_audit_event(
     row: &HistoryAuditRow,
     short_id: Option<i64>,
     root_pr_url: Option<&str>,
+    item_kind: &str,
 ) -> Option<WorkItemHistoryEvent> {
     let mut metadata = BTreeMap::new();
     metadata.insert("audit_id".into(), json!(row.id));
@@ -1273,7 +1329,13 @@ fn build_audit_event(
             let (kind, title, outcome) = match event_name {
                 "accepted" => (
                     WorkItemHistoryEventKind::MergeRequested,
-                    merge_intent_title("accepted", pr_label.as_deref(), reason),
+                    merge_intent_title(
+                        "accepted",
+                        pr_label.as_deref(),
+                        reason,
+                        Some(&row.actor),
+                        Some(&row.basis),
+                    ),
                     "requested",
                 ),
                 "enqueued" => (
@@ -1293,7 +1355,7 @@ fn build_audit_event(
                 ),
                 "dequeued" => (
                     WorkItemHistoryEventKind::MergeDequeued,
-                    merge_intent_title("dequeued", pr_label.as_deref(), reason),
+                    merge_intent_title("dequeued", pr_label.as_deref(), reason, None, None),
                     "dequeued",
                 ),
                 "merged" => (
@@ -1303,7 +1365,13 @@ fn build_audit_event(
                 ),
                 "cleared" => (
                     WorkItemHistoryEventKind::MergeCancelled,
-                    merge_intent_title("cleared", pr_label.as_deref(), reason),
+                    merge_intent_title(
+                        "cleared",
+                        pr_label.as_deref(),
+                        reason,
+                        Some(&row.actor),
+                        Some(&row.basis),
+                    ),
                     "cancelled",
                 ),
                 "attempt_ended" | "disarm_failed" => (
@@ -1319,7 +1387,13 @@ fn build_audit_event(
                     ),
                     Some("active") | Some("requested") => (
                         WorkItemHistoryEventKind::MergeRequested,
-                        merge_intent_title("accepted", pr_label.as_deref(), reason),
+                        merge_intent_title(
+                            "accepted",
+                            pr_label.as_deref(),
+                            reason,
+                            Some(&row.actor),
+                            Some(&row.basis),
+                        ),
                         "requested",
                     ),
                     _ => (
@@ -1343,10 +1417,12 @@ fn build_audit_event(
         "status" => {
             let old = row.old_value.as_deref();
             let new = row.new_value.as_deref();
+            let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
+            let noun = boss_protocol::work_item_kind_noun(item_kind);
             if new == Some("archived") && old != Some("archived") {
                 (
                     WorkItemHistoryEventKind::WorkItemArchived,
-                    archive_title(Some(&row.actor)),
+                    format!("{subject} archived a {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("archived".to_owned()),
                     Vec::new(),
@@ -1355,7 +1431,7 @@ fn build_audit_event(
                 let target = new.unwrap_or("active");
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    format!("Work item restored to {}", humanize_code(target)),
+                    format!("{subject} restored a {noun} to {}", humanize_code(target)),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some(target.to_owned()),
                     Vec::new(),
@@ -1367,11 +1443,13 @@ fn build_audit_event(
         "deleted_at" => {
             let old = row.old_value.as_deref().filter(|s| !s.is_empty());
             let new = row.new_value.as_deref().filter(|s| !s.is_empty());
+            let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
+            let noun = boss_protocol::work_item_kind_noun(item_kind);
             if old.is_none() && new.is_some() {
                 metadata.insert("soft_deleted".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemDeleted,
-                    "Work item deleted".to_owned(),
+                    format!("{subject} deleted a {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("deleted".to_owned()),
                     Vec::new(),
@@ -1380,7 +1458,7 @@ fn build_audit_event(
                 metadata.insert("restored_from_delete".into(), json!(true));
                 (
                     WorkItemHistoryEventKind::WorkItemRestored,
-                    "Work item restored".to_owned(),
+                    format!("{subject} restored a {noun}"),
                     row.detail.clone().or_else(|| lifecycle_reason(row)),
                     Some("restored".to_owned()),
                     Vec::new(),
@@ -1396,14 +1474,16 @@ fn build_audit_event(
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
             let event = payload.get("event").and_then(Value::as_str)?;
+            let subject = actor_subject_with_basis(&row.actor, Some(&row.basis));
+            let noun = boss_protocol::work_item_kind_noun(item_kind);
             let title = match event {
-                "scheduled" => "Parked until a date",
-                "changed" => "Wake time changed",
-                "removed" => "Wake time removed",
-                "woken" => "Resumed at the scheduled time",
-                "started_early" => "Parked item started early",
-                "held_by_project" => "Wake time passed while the project is parked",
-                "cancelled" => "Scheduled wake cancelled",
+                "scheduled" => format!("{subject} parked a {noun} until a date"),
+                "changed" => format!("{subject} changed the wake time"),
+                "removed" => format!("{subject} removed the wake time"),
+                "woken" => format!("{subject} resumed a {noun} at the scheduled time"),
+                "started_early" => format!("{subject} started a parked {noun} early"),
+                "held_by_project" => "Wake time passed while the project is parked".to_owned(),
+                "cancelled" => format!("{subject} cancelled the scheduled wake"),
                 _ => return None,
             };
             metadata.insert("park_event".into(), json!(event));
@@ -1419,7 +1499,7 @@ fn build_audit_event(
             }
             (
                 WorkItemHistoryEventKind::ParkScheduleChanged,
-                title.to_owned(),
+                title,
                 (!detail.is_empty()).then(|| detail.join("\n")),
                 None,
                 Vec::new(),
@@ -1992,71 +2072,7 @@ pub(crate) fn human_execution_kind(kind: &str) -> String {
 }
 
 fn human_created_via_sentence(created_via: &str) -> String {
-    let trimmed = created_via.trim();
-    if trimmed.is_empty() || trimmed == "unknown" {
-        return "Work item created".to_owned();
-    }
-    if trimmed == "cli" || trimmed == "bossctl" {
-        return "Work item created from the command line".to_owned();
-    }
-    if trimmed == "mac_app" {
-        return "Work item created in the Boss app".to_owned();
-    }
-    if trimmed == "engine_auto" {
-        return "Work item created automatically".to_owned();
-    }
-    if trimmed == "external_tracker_sync" {
-        return "Work item created from an external tracker".to_owned();
-    }
-    if trimmed == "attention" {
-        return "Work item created from an attention item".to_owned();
-    }
-    if trimmed == "explicit-start" {
-        return "Work item created by explicit start".to_owned();
-    }
-    if trimmed == "engine:revision-reconcile" {
-        return "Work item created by revision reconciliation".to_owned();
-    }
-    if trimmed.starts_with("idea-graduation:") {
-        return "Work item created from an idea".to_owned();
-    }
-    if trimmed.starts_with("deferred-scope:") {
-        return "Work item created from deferred scope".to_owned();
-    }
-    if trimmed.starts_with("doc-comment:") {
-        return "Work item created from a document comment".to_owned();
-    }
-    if trimmed.starts_with("guide-comment:") {
-        return "Work item created from a review guide comment".to_owned();
-    }
-    if trimmed.starts_with("feature-flag-cleanup:") {
-        return "Work item created for feature flag cleanup".to_owned();
-    }
-    if trimmed.starts_with("merge-conflict:") || trimmed.starts_with("attention_conflict_recovery:") {
-        return "Work item created for merge conflict resolution".to_owned();
-    }
-    if trimmed.starts_with("ci-fix:") {
-        return "Work item created for CI repair".to_owned();
-    }
-    if trimmed.starts_with("pr_review:") {
-        return "Work item created from a review".to_owned();
-    }
-    if trimmed.starts_with("progression:") {
-        return "Work item created by progression".to_owned();
-    }
-    if trimmed.starts_with("bg_coordinator:followup_proposal:") {
-        return "Work item created from a follow-up proposal".to_owned();
-    }
-    if trimmed.starts_with("bg_coordinator:followup_card:") {
-        return "Work item created from a follow-up card".to_owned();
-    }
-    let base = trimmed.split(':').next().unwrap_or(trimmed).trim();
-    if base.is_empty() || base == "unknown" {
-        "Work item created".to_owned()
-    } else {
-        let plain = base.replace(['_', '-'], " ");
-        format!("Work item created via {plain}")
-    }
+    legacy_created_via_sentence(created_via)
 }
 
 pub(crate) fn humanize_code(code: &str) -> String {

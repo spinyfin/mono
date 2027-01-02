@@ -298,6 +298,14 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: rpc::Unpopulat
     } else {
         resolve_status_actor(&server_state, peer_pid)
     };
+    let basis = resolve_write_basis(
+        &server_state,
+        peer_pid,
+        &session_id,
+        &request_id,
+        "rpc:unpopulate_project",
+    )
+    .await;
 
     let mut deleted = Vec::new();
     let mut preserved = Vec::new();
@@ -324,7 +332,7 @@ pub(super) async fn handle_unpopulate_project(ctx: Dispatch, req: rpc::Unpopulat
             });
             continue;
         }
-        match work_db.delete_work_item_as_actor(task_id, status_actor) {
+        match work_db.delete_work_item_as_actor_with_basis(task_id, status_actor, &basis) {
             Ok(tombstoned_ids) => {
                 boss_engine_runtime::audit::record_event(
                     "work_item_deleted",

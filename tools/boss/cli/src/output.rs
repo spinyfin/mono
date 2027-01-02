@@ -1218,6 +1218,17 @@ fn task_reference_detail_lines(task: &Task) -> Vec<String> {
     lines
 }
 
+/// The one origin sentence `work show` prints, shared with the engine's
+/// provenance wording so the CLI, task details and activity feed agree.
+fn task_origin_line(task: &Task) -> Option<String> {
+    task.provenance.as_deref().map(|provenance| {
+        format!(
+            "Origin: {}",
+            boss_protocol::creation_sentence(provenance, task.kind.as_str())
+        )
+    })
+}
+
 pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Option<&Product>, with_primary_id: bool) {
     println!("{title}");
     if let Some(n) = task.short_id {
@@ -1304,6 +1315,9 @@ pub(crate) fn print_task_details(title: &str, task: &Task, parent_product: Optio
         println!("Model override: {model}");
     }
     println!("Source: {}", task.created_via);
+    if let Some(line) = task_origin_line(task) {
+        println!("{line}");
+    }
     if let Some(ordinal) = task.ordinal {
         println!("Ordinal: {}", ordinal);
     }
@@ -1843,6 +1857,34 @@ mod parked_list_tests {
 
     fn ids(tasks: &[Task]) -> Vec<&str> {
         tasks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn task_show_prints_the_shared_provenance_origin_sentence() {
+        let mut task = Task::builder()
+            .id("task_origin")
+            .product_id("prod_1")
+            .kind(TaskKind::Task)
+            .name("Explain where this came from")
+            .description("")
+            .status(TaskStatus::Todo)
+            .created_at("")
+            .updated_at("")
+            .created_via("cli")
+            .build();
+        assert_eq!(task_origin_line(&task), None);
+        task.provenance = Some(Box::new(
+            boss_protocol::WorkProvenance::builder()
+                .creator_kind(boss_protocol::WorkProvenanceCreatorKind::CoordinatorChat)
+                .creator_label("Coordinator chat")
+                .created_at("1790000000")
+                .summary("Coordinator created a task")
+                .build(),
+        ));
+        assert_eq!(
+            task_origin_line(&task).as_deref(),
+            Some("Origin: Coordinator created a task")
+        );
     }
 
     #[test]

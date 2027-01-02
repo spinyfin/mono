@@ -115,7 +115,12 @@ final class WorkProvenanceTests: XCTestCase {
         let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "", now: now, calendar: calendar)
         XCTAssertTrue(presentation.text.contains("Today 12:00 PM"))
         XCTAssertFalse(presentation.text.contains(stamp))
-        XCTAssertTrue(presentation.segments.compactMap(\.target).isEmpty)
+        let targets = presentation.segments.compactMap(\.target)
+        XCTAssertEqual(targets.count, 1)
+        guard case .coordinatorChat(let target)? = targets.first else {
+            return XCTFail("expected a coordinator chat target, got \(targets)")
+        }
+        XCTAssertTrue(target.contains("\"session_id\":\"session\""))
         XCTAssertEqual(provenance.sources?.first?.messageId, "message")
         XCTAssertTrue(presentation.tooltip(calendar: calendar).contains("12:00:00 PM GMT-06:00"))
     }
@@ -138,8 +143,9 @@ final class WorkProvenanceTests: XCTestCase {
                                      "sources": [["kind": "coordinator_chat", "transport": "chat", "session_id": "session"]]])
         let presentation = WorkOriginPresentation(provenance: provenance, createdAt: "")
         XCTAssertEqual(presentation.createdAt, stamp)
-        XCTAssertTrue(presentation.text.contains("Chat message time and link unavailable"))
+        XCTAssertTrue(presentation.text.contains("Chat request"))
         XCTAssertFalse(presentation.text.contains("Request:"))
+        XCTAssertEqual(presentation.segments.compactMap(\.target).count, 1)
     }
 
     func testMalformedIndexAndUnsafeURLNeverCreateAFalseDestination() throws {

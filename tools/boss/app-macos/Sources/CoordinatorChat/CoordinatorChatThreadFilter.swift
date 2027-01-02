@@ -224,6 +224,81 @@ extension CoordinatorChatModel {
         clearThreadFilter(jumpToEntryID: itemUid)
     }
 
+    /// Open the coordinator conversation at the point a provenance link
+    /// records. The link carries JSON with the session, generation, message
+    /// and request time; when only the generation is known, land on that
+    /// session's divider. With no usable point, show the latest conversation.
+    func revealConversation(target: String) {
+        guard let data = target.data(using: .utf8),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            pendingScrollJump = .pinToBottom
+            bumpScrollVersion()
+            return
+        }
+        func value(_ key: String) -> String? {
+            guard let raw = payload[key] as? String else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let threadId = value("thread_id"), threads.thread(id: threadId) != nil {
+            if activeFilterThreadID != threadId {
+                selectThreadFilter(threadId, unfilteredSnapshot: followState.captureScrollSnapshot())
+            }
+            return
+        }
+        let sessionId = value("session_id")
+        let generationId = value("generation_id")
+        let messageId = value("message_id")
+        if let messageId {
+            if let entry = timelineEntries.first(where: { entry in
+                guard case let .item(item) = entry, item.item.id == messageId else { return false }
+                guard let generationId else { return true }
+                return item.generationId == generationId
+                    || item.sessionId == "gen:\(generationId)"
+                    || sessionDividersById[item.sessionId]?.generationId == generationId
+            }) {
+                showInFullChat(itemUid: entry.id)
+                return
+            }
+            var candidates: [String] = []
+            if let generationId { candidates.append("gen:\(generationId):\(messageId)") }
+            if let sessionId { candidates.append("\(sessionId):\(messageId)") }
+            if let entry = candidates.first(where: canJumpToTimelineEntry) {
+                showInFullChat(itemUid: entry)
+                return
+            }
+            if let candidate = candidates.first {
+                showInFullChat(itemUid: candidate)
+                return
+            }
+        }
+        if let generationId {
+            let liveDivider = "session-divider:gen:\(generationId)"
+            if canJumpToTimelineEntry(liveDivider) {
+                showInFullChat(itemUid: liveDivider)
+                return
+            }
+            if let divider = sessionDividersById.values.first(where: { $0.generationId == generationId }) {
+                let dividerId = "session-divider:\(divider.sessionId)"
+                if canJumpToTimelineEntry(dividerId) {
+                    showInFullChat(itemUid: dividerId)
+                    return
+                }
+            }
+            showInFullChat(itemUid: liveDivider)
+            return
+        }
+        if let sessionId {
+            let dividerId = "session-divider:\(sessionId)"
+            showInFullChat(itemUid: dividerId)
+            return
+        }
+        clearThreadFilter()
+        pendingScrollJump = .pinToBottom
+        bumpScrollVersion()
+    }
+
     private func seekFullChatEntry(_ entryID: String) {
         guard !canJumpToTimelineEntry(entryID) else {
             seekingFullChatEntryID = nil

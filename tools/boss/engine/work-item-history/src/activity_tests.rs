@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use boss_engine_storage_values::work_item_history::{
     ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord,
-    SCOPE_GATE_CHOICE_FOLLOW_UP, SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE,
+    SCOPE_GATE_CHOICE_FOLLOW_UP, SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, START_EXECUTION_RUN_BASIS,
 };
 use boss_protocol::{ActivityCategory, ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
 use serde_json::json;
@@ -79,7 +79,10 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
     let root = task("root", "chore", None);
     let rows = vec![
         row(1, "root", "status", None, Some("todo")),
-        row(2, "root", "status", Some("todo"), Some("active")),
+        HistoryAuditRow {
+            basis: START_EXECUTION_RUN_BASIS.into(),
+            ..row(2, "root", "status", Some("todo"), Some("active"))
+        },
         HistoryAuditRow {
             basis: "demote_active_work_item_to_todo".into(),
             ..row(3, "root", "status", Some("active"), Some("todo"))
@@ -93,7 +96,10 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
         // Engine moves blocked -> todo -> active (two rows): still a real stop.
         row(7, "root", "status", Some("active"), Some("blocked")),
         row(8, "root", "status", Some("blocked"), Some("todo")),
-        row(9, "root", "status", Some("todo"), Some("active")),
+        HistoryAuditRow {
+            basis: START_EXECUTION_RUN_BASIS.into(),
+            ..row(9, "root", "status", Some("todo"), Some("active"))
+        },
     ];
     let feed = build(&snapshot(rows, vec![root]));
     assert_eq!(
@@ -108,6 +114,7 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
     assert_eq!(feed.events[0].ledger_id, 9);
     assert_eq!(feed.events[0].event.title, "Resumed work");
     assert_eq!(feed.events[1].ledger_id, 6);
+    assert_eq!(feed.events[1].event.title, "Someone resumed work on a task");
     assert_eq!(feed.events[2].event.title, "Started work");
     assert_eq!(feed.events[3].event.title, "Work item created from the command line");
 }
@@ -541,11 +548,13 @@ fn deleted_and_archived_carry_actor_and_reason() {
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "task_deleted peer=mac_app".into(),
             reason_code: Some("task_deleted".into()),
             ..row(5, "root", "deleted_at", None, Some("1790000100"))
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "restore_task peer=mac_app".into(),
             reason_code: Some("restore_task".into()),
             ..row(6, "root", "deleted_at", Some("1790000100"), None)
         },
@@ -570,13 +579,13 @@ fn deleted_and_archived_carry_actor_and_reason() {
         .find(|event| event.event.kind == Kind::WorkItemDeleted)
         .unwrap();
     assert_eq!(deleted.event.actor.as_deref(), Some("human"));
-    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by a person"));
+    assert_eq!(deleted.event.detail.as_deref(), Some("Deleted by you"));
     let restored = feed
         .events
         .iter()
         .find(|event| event.event.kind == Kind::WorkItemRestored && event.ledger_id == 6)
         .unwrap();
-    assert_eq!(restored.event.detail.as_deref(), Some("Restored by a person"));
+    assert_eq!(restored.event.detail.as_deref(), Some("Restored by you"));
 }
 
 #[test]
@@ -655,11 +664,13 @@ fn common_events_agree_with_per_item_history() {
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "task_deleted peer=mac_app".into(),
             reason_code: Some("task_deleted".into()),
             ..row(5, "root", "deleted_at", None, Some("1790000100"))
         },
         HistoryAuditRow {
             actor: "human".into(),
+            basis: "restore_task peer=mac_app".into(),
             reason_code: Some("restore_task".into()),
             ..row(6, "root", "deleted_at", Some("1790000100"), None)
         },
@@ -1108,7 +1119,9 @@ fn merge_endings_use_plain_reasons_in_both_surfaces() {
                 1_790_001_000,
             );
             let feed = build(&snapshot(rows, vec![root]));
-            let expected = if phrase.is_empty() {
+            let expected = if ending == "cleared" {
+                crate::merge_intent_title("cleared", Some("PR #7"), reason, Some("engine"), Some("test"))
+            } else if phrase.is_empty() {
                 format!("{title}: PR #7")
             } else {
                 format!("{title} ({phrase}): PR #7")
@@ -1419,7 +1432,7 @@ fn ordinary_archived_task_still_shows_archive_with_reason_and_actor() {
     assert_eq!(feed.events.len(), 1, "events: {:?}", feed.events);
     let event = &feed.events[0];
     assert_eq!(event.event.kind, Kind::WorkItemArchived);
-    assert_eq!(event.event.title, "You archived this work item");
+    assert_eq!(event.event.title, "Someone archived a task");
     assert_eq!(event.event.detail.as_deref(), Some("duplicate of the shipped change"));
     assert_eq!(event.event.actor.as_deref(), Some("human"));
 }
@@ -1558,12 +1571,12 @@ fn legacy_resolution_only_suppresses_the_first_archive() {
 #[test]
 fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
     for (actor, title) in [
-        ("human", "You archived this work item"),
-        ("engine", "Boss archived this work item"),
-        ("boss", "The Boss coordinator archived this work item"),
-        ("bg_coordinator", "The background coordinator archived this work item"),
-        ("", "Work item archived"),
-        ("unknown", "Work item archived"),
+        ("human", "Someone archived a task"),
+        ("engine", "Boss engine archived a task"),
+        ("boss", "Coordinator archived a task"),
+        ("bg_coordinator", "Background coordinator archived a task"),
+        ("", "Someone archived a task"),
+        ("unknown", "Unknown archived a task"),
     ] {
         let mut audit = row(1, "root", "status", Some("todo"), Some("archived"));
         audit.actor = actor.into();
@@ -1606,4 +1619,317 @@ fn archive_titles_name_audit_actors_and_legacy_archive_provenance() {
         assert_eq!(archive.title, title);
         assert_eq!(archive.detail.as_deref(), Some("duplicate"));
     }
+}
+
+#[test]
+fn created_event_uses_recorded_provenance_and_links_recorded_sources() {
+    let mut root = task("root", "task", None);
+    root.created_via = "cli".into();
+    root.provenance = Some(Box::new(
+        boss_protocol::WorkProvenance::builder()
+            .creator_kind(boss_protocol::WorkProvenanceCreatorKind::CoordinatorChat)
+            .creator_label("Coordinator chat")
+            .created_at("1790000000")
+            .summary("Coordinator created a task")
+            .creator_actor("boss")
+            .sources(vec![
+                boss_protocol::WorkProvenanceSource::CoordinatorChat {
+                    session_id: Some("sess_1".into()),
+                    generation_id: Some("gen_1".into()),
+                    message_id: Some("msg_1".into()),
+                    sent_at: Some("1790000000".into()),
+                    transport: Some("chat".into()),
+                },
+                boss_protocol::WorkProvenanceSource::WorkItem {
+                    id: "origin_item".into(),
+                    short_id: Some(9),
+                    product_id: Some("prod".into()),
+                    product_slug: Some("product".into()),
+                    name: Some("Origin work".into()),
+                    unavailable: false,
+                },
+                boss_protocol::WorkProvenanceSource::DesignDoc {
+                    path: "docs/plan.md".into(),
+                    repo_remote_url: Some("https://github.com/acme/repo".into()),
+                    git_ref: Some("main".into()),
+                    web_url: Some("https://github.com/acme/repo/blob/main/docs/plan.md".into()),
+                },
+            ])
+            .build(),
+    ));
+    let rows = vec![row(1, "root", "status", None, Some("todo"))];
+    let feed = build(&snapshot(rows, vec![root]));
+    let created = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemCreated)
+        .unwrap();
+    assert_eq!(created.event.title, "Coordinator created a task");
+    assert_eq!(created.event.actor.as_deref(), Some("boss"));
+    assert!(created.event.links.iter().any(|link| {
+        link.kind == boss_protocol::WorkItemHistoryLinkKind::CoordinatorChat
+            && link.target.contains("sess_1")
+            && link.target.contains("msg_1")
+    }));
+    assert!(
+        created.event.links.iter().any(|link| {
+            link.kind == boss_protocol::WorkItemHistoryLinkKind::WorkItem && link.target == "origin_item"
+        })
+    );
+    assert!(created.event.links.iter().any(|link| {
+        link.kind == boss_protocol::WorkItemHistoryLinkKind::Origin
+            && link.target == "https://github.com/acme/repo/blob/main/docs/plan.md"
+    }));
+}
+
+#[test]
+fn old_created_via_only_item_keeps_the_legacy_created_wording() {
+    for (via, expected) in [
+        ("cli", "Work item created from the command line"),
+        ("unknown", "Work item created"),
+        ("", "Work item created"),
+        ("engine_auto", "Work item created automatically"),
+        ("mac_app", "Work item created in the Boss app"),
+    ] {
+        let mut root = task("root", "task", None);
+        root.created_via = via.into();
+        root.provenance = Some(Box::new(
+            boss_protocol::WorkProvenance::builder()
+                .creator_kind(boss_protocol::WorkProvenanceCreatorKind::LegacyUnknown)
+                .creator_label("Unknown")
+                .availability(boss_protocol::WorkProvenanceAvailability::Legacy)
+                .created_at("1790000000")
+                .summary("Origin unavailable (legacy item)")
+                .build(),
+        ));
+        let rows = vec![row(1, "root", "status", None, Some("todo"))];
+        let feed = build(&snapshot(rows, vec![root]));
+        let created = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == Kind::WorkItemCreated)
+            .unwrap();
+        assert_eq!(created.event.title, expected, "via={via}");
+        assert!(!created.event.title.to_lowercase().contains("you"), "via={via}");
+    }
+}
+
+#[test]
+fn worker_peer_archive_with_human_actor_is_not_worded_as_you() {
+    let root = task("root", "task", None);
+    let mut archived = row(2, "root", "status", Some("todo"), Some("archived"));
+    archived.actor = "human".into();
+    archived.basis = "rpc:update_task peer=worker:exec_1 pid=1234 session=s1 request=r1".into();
+    let feed = build(&snapshot(vec![archived], vec![root]));
+    let event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemArchived)
+        .unwrap();
+    assert_eq!(event.event.title, "Agent archived a task");
+    assert!(!event.event.title.to_lowercase().contains("you"));
+}
+
+#[test]
+fn merge_accepted_and_cancelled_name_actor_and_basis() {
+    let root = task("root", "task", None);
+    let mut accepted = row(
+        2,
+        "root",
+        "merge_intent",
+        None,
+        Some(&json!({"event":"accepted","pr_url":PR}).to_string()),
+    );
+    accepted.actor = "boss".into();
+    accepted.basis = "rpc:accept_merge peer=socket_client pid=10".into();
+    let mut cleared = row(
+        3,
+        "root",
+        "merge_intent",
+        None,
+        Some(&json!({"event":"cleared","pr_url":PR}).to_string()),
+    );
+    cleared.actor = "human".into();
+    cleared.basis = "rpc:cancel_merge peer=mac_app pid=20".into();
+    cleared.reason_code = Some("withdrawn_by_user".into());
+    let feed = build(&snapshot(vec![accepted, cleared], vec![root]));
+    let accepted_event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::MergeRequested)
+        .unwrap();
+    assert_eq!(accepted_event.event.title, "Coordinator set PR #7 to merge");
+    let cleared_event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::MergeCancelled)
+        .unwrap();
+    assert_eq!(
+        cleared_event.event.title,
+        "You cancelled merging PR #7 — you withdrew the request"
+    );
+}
+
+#[test]
+fn engine_stamped_user_withdrawal_does_not_name_the_engine() {
+    let root = task("root", "task", None);
+    let mut cleared = row(
+        3,
+        "root",
+        "merge_intent",
+        None,
+        Some(&json!({"event":"cleared","pr_url":PR}).to_string()),
+    );
+    cleared.actor = "engine".into();
+    cleared.basis = "merge_intent::end_by_id caller=work.rs:1".into();
+    cleared.reason_code = Some("withdrawn_by_user".into());
+    let feed = build(&snapshot(vec![cleared], vec![root]));
+    let cleared_event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::MergeCancelled)
+        .unwrap();
+    assert_eq!(
+        cleared_event.event.title,
+        "Merge cancelled: PR #7 — you withdrew the request"
+    );
+    assert!(!cleared_event.event.title.contains("Boss engine"));
+}
+
+#[test]
+fn delete_restore_and_wake_schedule_use_recorded_peer_basis() {
+    for (basis, expected_subject, expected_phrase) in [
+        ("peer=mac_app pid=20", "You", "you"),
+        ("peer=worker:exec_1 pid=21", "Agent", "an agent"),
+    ] {
+        let root = task("root", "task", None);
+        let mut deleted = row(2, "root", "deleted_at", None, Some("1790000100"));
+        deleted.actor = "human".into();
+        deleted.basis = format!("task_deleted {basis}");
+        let mut restored = row(3, "root", "deleted_at", Some("1790000100"), None);
+        restored.actor = "human".into();
+        restored.basis = format!("restore_task {basis}");
+        let mut scheduled = row(
+            4,
+            "root",
+            "park_schedule",
+            None,
+            Some(&json!({"event":"scheduled","wake_at":1_790_086_400}).to_string()),
+        );
+        scheduled.actor = "human".into();
+        scheduled.basis = format!("rpc:park_work_item {basis}");
+        let feed = build(&snapshot(vec![deleted, restored], vec![root.clone()]));
+
+        let del_event = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == Kind::WorkItemDeleted)
+            .unwrap();
+        assert_eq!(del_event.event.title, format!("{expected_subject} deleted a task"));
+        assert_eq!(
+            del_event.event.detail.as_deref(),
+            Some(format!("Deleted by {expected_phrase}").as_str())
+        );
+
+        let res_event = feed
+            .events
+            .iter()
+            .find(|event| event.event.kind == Kind::WorkItemRestored)
+            .unwrap();
+        assert_eq!(res_event.event.title, format!("{expected_subject} restored a task"));
+        assert_eq!(
+            res_event.event.detail.as_deref(),
+            Some(format!("Restored by {expected_phrase}").as_str())
+        );
+
+        let timeline = build_work_item_history(
+            &boss_engine_storage_values::work_item_history::WorkItemHistorySnapshot {
+                requested_work_item_id: "root".into(),
+                root: root.clone(),
+                audit_rows: vec![scheduled],
+                ..Default::default()
+            },
+            false,
+            1_790_100_000,
+        );
+        let wake_event = timeline
+            .events
+            .iter()
+            .find(|event| event.kind == Kind::ParkScheduleChanged)
+            .unwrap();
+        assert!(
+            wake_event.title.starts_with(expected_subject),
+            "expected {expected_subject} prefix, got: {}",
+            wake_event.title
+        );
+    }
+}
+
+#[test]
+fn boss_status_change_has_no_contradicting_worker_detail_and_uses_item_kind() {
+    let root = task("root", "task", None);
+    let mut archived = row(2, "root", "status", Some("in_review"), Some("archived"));
+    archived.actor = "boss".into();
+    archived.basis = "boss_status_change".into();
+    let feed = build(&snapshot(vec![archived], vec![root]));
+    let event = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemArchived)
+        .unwrap();
+    assert_eq!(event.event.title, "Coordinator archived a task");
+    assert_eq!(event.event.detail, None);
+}
+
+#[test]
+fn source_transcript_and_document_links_carry_owning_item_and_doc_context() {
+    let mut root = task("new_item", "task", None);
+    root.provenance = Some(Box::new(
+        boss_protocol::WorkProvenance::builder()
+            .creator_kind(boss_protocol::WorkProvenanceCreatorKind::Worker)
+            .creator_label("Worker")
+            .created_at("1790000000")
+            .summary("Agent on origin created a task")
+            .sources(vec![
+                boss_protocol::WorkProvenanceSource::WorkerExecution {
+                    execution_id: "exec_origin".into(),
+                    work_item_id: Some("origin_task".into()),
+                },
+                boss_protocol::WorkProvenanceSource::DesignDoc {
+                    path: "docs/plan.md".into(),
+                    repo_remote_url: Some("https://github.com/acme/repo".into()),
+                    git_ref: Some("main".into()),
+                    web_url: None,
+                },
+            ])
+            .build(),
+    ));
+    let feed = build(&snapshot(
+        vec![row(1, "new_item", "status", None, Some("todo"))],
+        vec![root],
+    ));
+    let created = feed
+        .events
+        .iter()
+        .find(|event| event.event.kind == Kind::WorkItemCreated)
+        .unwrap();
+    let transcript = created
+        .event
+        .links
+        .iter()
+        .find(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::Transcript)
+        .unwrap();
+    let transcript_json: serde_json::Value = serde_json::from_str(&transcript.target).unwrap();
+    assert_eq!(transcript_json["execution_id"], "exec_origin");
+    assert_eq!(transcript_json["work_item_id"], "origin_task");
+    let doc = created
+        .event
+        .links
+        .iter()
+        .find(|link| link.kind == boss_protocol::WorkItemHistoryLinkKind::Document)
+        .unwrap();
+    let doc_json: serde_json::Value = serde_json::from_str(&doc.target).unwrap();
+    assert_eq!(doc_json["path"], "docs/plan.md");
+    assert_eq!(doc_json["repo_remote_url"], "https://github.com/acme/repo");
+    assert_eq!(doc_json["git_ref"], "main");
 }

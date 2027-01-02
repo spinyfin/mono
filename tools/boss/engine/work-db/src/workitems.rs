@@ -1013,6 +1013,13 @@ impl WorkDb {
     /// revisions are restored together with the parent by
     /// [`Self::restore_work_item`], keyed off the parent's `deleted_at`.
     pub fn delete_work_item_as_actor(&self, id: &str, actor: &str) -> Result<Vec<String>> {
+        self.delete_work_item_as_actor_with_basis(id, actor, "task_deleted")
+    }
+
+    /// Like [`Self::delete_work_item_as_actor`] but records the caller's
+    /// write `basis` in the status audit ledger so provenance (e.g.
+    /// `peer=mac_app` vs `peer=worker:...`) is preserved.
+    pub fn delete_work_item_as_actor_with_basis(&self, id: &str, actor: &str, basis: &str) -> Result<Vec<String>> {
         match classify_id(id)? {
             ItemKind::Task => {
                 let mut conn = self.connect()?;
@@ -1020,7 +1027,7 @@ impl WorkDb {
                 let now = now_string();
                 let rows = crate::task_status_audit::execute(
                     &tx,
-                    "task_deleted",
+                    basis,
                     actor,
                     "UPDATE tasks SET deleted_at = ?2, updated_at = ?2, last_status_actor = ?3
                      WHERE id = ?1 AND deleted_at IS NULL",
@@ -1112,6 +1119,13 @@ impl WorkDb {
     /// `actor`. See [`Self::delete_work_item_as_actor`] for why only the
     /// parent is stamped with it, not each cascade-restored revision.
     pub fn restore_work_item_as_actor(&self, id: &str, actor: &str) -> Result<WorkItem> {
+        self.restore_work_item_as_actor_with_basis(id, actor, "restore_task")
+    }
+
+    /// Like [`Self::restore_work_item_as_actor`] but records the caller's
+    /// write `basis` in the status audit ledger so provenance (e.g.
+    /// `peer=mac_app` vs `peer=worker:...`) is preserved.
+    pub fn restore_work_item_as_actor_with_basis(&self, id: &str, actor: &str, basis: &str) -> Result<WorkItem> {
         let mut conn = self.connect()?;
         let canonical = resolve_friendly_work_item_id_inner(&conn, id, true)?.unwrap_or_else(|| id.to_owned());
         match classify_id(&canonical)? {
@@ -1144,7 +1158,7 @@ impl WorkDb {
                     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     crate::task_status_audit::execute(
                         &tx,
-                        "restore_task",
+                        basis,
                         actor,
                         "UPDATE tasks SET deleted_at = NULL, updated_at = ?2, last_status_actor = ?3
                          WHERE id = ?1 AND deleted_at IS NOT NULL",

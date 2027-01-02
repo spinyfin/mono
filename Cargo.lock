@@ -3683,6 +3683,7 @@ dependencies = [
  "boss-usage-report",
  "boss-work-db-fixtures",
  "boss-work-db-test-support",
+ "boss-work-item-history",
  "boss-work-navigator",
  "boss-write-batch",
  "chrono",

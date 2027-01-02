@@ -76,7 +76,8 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Attribution");
 
-    // 1. User CLI chore.
+    // 1. User CLI chore (with positive human terminal evidence).
+    let cli_ctx = CreationProvenance::builder().source_kind("human_rpc").build();
     let cli_chore = db
         .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
@@ -85,8 +86,8 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
                 .created_via(CREATED_VIA_CLI)
                 .build(),
             LAST_STATUS_ACTOR_HUMAN,
-            Some("rpc:create_chore"),
-            None,
+            Some("rpc:create_chore peer=socket_client human_evidence=tty"),
+            Some(&cli_ctx),
             crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
@@ -152,16 +153,16 @@ fn cli_mac_app_and_coordinator_attribution_are_distinct_and_never_invent_message
     );
 
     let bossctl_chore = db
-        .create_chore_with_attribution(
+        .create_chore_with_creation_provenance(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Bossctl chore")
                 .created_via(CREATED_VIA_BOSSCTL)
                 .build(),
-            WriteAttribution {
-                actor: LAST_STATUS_ACTOR_HUMAN,
-                provenance: None,
-            },
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client human_evidence=tty"),
+            Some(&cli_ctx),
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
     assert_eq!(
@@ -1234,9 +1235,17 @@ fn linked_summary_matches_parts_for_document_and_coordinator_revisions() {
                 boss_protocol::WorkProvenancePart::Timestamp { value } => value.as_str(),
             })
             .collect();
-        assert_eq!(prov.summary, text);
+        if name == "Document" {
+            assert!(!prov.parts.is_empty(), "document revision should have linked parts");
+            assert_eq!(prov.summary, text);
+        } else {
+            assert!(
+                prov.parts.is_empty(),
+                "coordinator text-only parts should be compacted away"
+            );
+        }
         assert!(prov.summary.contains(if name == "Coordinator" {
-            "Revision created by Coordinator chat"
+            "Coordinator created a revision"
         } else {
             "for "
         }));
@@ -1256,9 +1265,11 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
         )
         .unwrap();
 
-    // Batch write actor "engine" with CreationProvenance::creator_actor("human") -> HumanCli.
+    // Batch write actor "engine" with CreationProvenance::creator_actor("human")
+    // and positive `source_kind = "human_rpc"` -> HumanCli.
     let human_override = CreationProvenance::builder()
         .creator_actor(boss_protocol::LAST_STATUS_ACTOR_HUMAN)
+        .source_kind("human_rpc")
         .build();
     let batch_items = db
         .create_many_chores_with_creation_provenance(
@@ -1329,7 +1340,7 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             "operator",
             "human",
             WorkProvenanceCreatorKind::HumanApp,
-            "Human-requested revision via macOS app",
+            "You created a revision in the app",
         ),
         (
             "major-deferred-scope-continue:question",
@@ -1409,6 +1420,12 @@ fn live_revision_and_merge_decision_stamps_link_their_origin() {
             }
             let read = task_from_item(db.get_work_item(&created.id).unwrap());
             let prov = read.provenance.unwrap();
+            if legacy && via == "operator" {
+                // Without the creation record or a peer=mac_app audit basis,
+                // an old operator row keeps neutral legacy wording.
+                assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+                continue;
+            }
             assert_eq!(prov.creator_kind, kind);
             assert_ne!(prov.availability, WorkProvenanceAvailability::Unavailable);
             assert!(prov.summary.starts_with(summary), "{}", prov.summary);
@@ -1501,11 +1518,11 @@ fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_cla
         assert_eq!(prov.availability, WorkProvenanceAvailability::Unavailable);
     }
 
-    // 5. peer=socket_client with known pid rules out a worker -> HumanCli (Recovered).
-    let human_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
-    assert_eq!(human_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
-    assert_eq!(human_prov.availability, WorkProvenanceAvailability::Recovered);
-    assert_eq!(human_prov.creator_actor.as_deref(), Some(LAST_STATUS_ACTOR_HUMAN));
+    // 5. peer=socket_client with a pid but no positive human evidence must NOT claim HumanCli.
+    let socket_prov = task_from_item(db.get_work_item(&ids[4]).unwrap()).provenance.unwrap();
+    assert_eq!(socket_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+    assert_eq!(socket_prov.availability, WorkProvenanceAvailability::Unavailable);
+    assert!(!socket_prov.summary.to_lowercase().contains("you"));
 }
 
 #[test]
@@ -1764,5 +1781,177 @@ fn provenance_reason_counts_toward_cold_and_incremental_retention_limits() {
             serde_json::to_value(&tree).unwrap(),
             serde_json::to_value(db.get_work_tree_at(&product.id, 100).unwrap()).unwrap()
         );
+    }
+}
+
+#[test]
+fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_items() {
+    let (_dir, db) = open_db();
+    let product = create_test_product_named(&db, "Command provenance");
+
+    let coordinator = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Coordinator command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_BOSS,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
+            Some(
+                &CreationProvenance::builder()
+                    .source_kind("coordinator_rpc")
+                    .coordinator_session_id("sess_1")
+                    .coordinator_generation_id("gen_1")
+                    .coordinator_transport("chat")
+                    .build(),
+            ),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let coordinator_prov = coordinator.provenance.as_deref().unwrap();
+    assert_eq!(
+        coordinator_prov.creator_kind,
+        WorkProvenanceCreatorKind::CoordinatorChat
+    );
+    assert_eq!(coordinator_prov.summary, "Coordinator created a task");
+    assert!(coordinator_prov.sources.iter().any(|source| matches!(
+        source,
+        WorkProvenanceSource::CoordinatorChat {
+            session_id: Some(session),
+            generation_id: Some(generation),
+            transport: Some(transport),
+            ..
+        } if session == "sess_1" && generation == "gen_1" && transport == "chat"
+    )));
+
+    let person_ctx = CreationProvenance::builder().source_kind("human_rpc").build();
+    let person = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Person command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=1234 session=s2 request=r2 human_evidence=tty"),
+            Some(&person_ctx),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let person_prov = person.provenance.as_deref().unwrap();
+    assert_eq!(person_prov.creator_kind, WorkProvenanceCreatorKind::HumanCli);
+    assert_eq!(person_prov.summary, "You created a task from the command line");
+
+    let agent_source = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Agent source")
+                .build(),
+        )
+        .unwrap();
+    let agent = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Agent command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=worker:exec_1 pid=2345 session=s3 request=r3"),
+            Some(
+                &CreationProvenance::builder()
+                    .creator_actor("worker")
+                    .source_kind("worker")
+                    .source_execution_id("exec_1")
+                    .source_work_item_id(&agent_source.id)
+                    .build(),
+            ),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let agent_prov = agent.provenance.as_deref().unwrap();
+    assert_eq!(agent_prov.creator_kind, WorkProvenanceCreatorKind::Worker);
+    assert!(agent_prov.summary.starts_with("Agent on T"), "{}", agent_prov.summary);
+    assert!(
+        agent_prov.summary.ends_with(" created a task"),
+        "{}",
+        agent_prov.summary
+    );
+
+    let unidentified = db
+        .create_chore_with_creation_provenance(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Unidentified command")
+                .created_via(CREATED_VIA_CLI)
+                .build(),
+            LAST_STATUS_ACTOR_HUMAN,
+            Some("rpc:create_chore peer=socket_client pid=unknown session=s4 request=r4"),
+            Some(
+                &CreationProvenance::builder()
+                    .creator_actor(LAST_STATUS_ACTOR_HUMAN)
+                    .source_kind("unidentified_rpc")
+                    .build(),
+            ),
+            crate::insert_helpers::RowTrigger::fixture(),
+        )
+        .unwrap();
+    let unidentified_prov = unidentified.provenance.as_deref().unwrap();
+    assert_eq!(unidentified_prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown);
+    assert_eq!(unidentified_prov.summary, "Created from the command line");
+    assert!(!unidentified_prov.summary.to_lowercase().contains("you"));
+
+    // Legacy items with only `created_via` (no creation record or audit row)
+    // keep their legacy wording and never say "You".
+    let mut legacy_items = Vec::new();
+    for (name, via, expected) in [
+        ("Old CLI", CREATED_VIA_CLI, "Work item created from the command line"),
+        (
+            "Old app",
+            boss_protocol::CREATED_VIA_MAC_APP,
+            "Work item created in the Boss app",
+        ),
+        (
+            "Old engine auto",
+            boss_protocol::CREATED_VIA_ENGINE_AUTO,
+            "Work item created automatically",
+        ),
+        (
+            "Old unknown",
+            boss_protocol::CREATED_VIA_UNKNOWN,
+            "Origin unavailable (legacy item)",
+        ),
+    ] {
+        let item = db
+            .create_chore_with_creation_provenance(
+                CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name(name)
+                    .created_via(via)
+                    .build(),
+                LAST_STATUS_ACTOR_HUMAN,
+                None,
+                None,
+                crate::insert_helpers::RowTrigger::fixture(),
+            )
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM task_status_audit WHERE work_item_id = ?1", [&item.id])
+            .unwrap();
+        legacy_items.push((item.id, expected));
+    }
+    for (id, expected) in legacy_items {
+        let read = task_from_item(db.get_work_item(&id).unwrap());
+        let prov = read.provenance.as_deref().unwrap();
+        assert_eq!(prov.creator_kind, WorkProvenanceCreatorKind::LegacyUnknown, "{id}");
+        assert_eq!(prov.summary, expected, "{id}");
+        assert!(!prov.summary.to_lowercase().contains("you"), "{id}: {}", prov.summary);
     }
 }
