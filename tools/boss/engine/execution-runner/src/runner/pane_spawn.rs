@@ -570,7 +570,6 @@ fn worker_launch_options_in(
         exploration_subagent: is_claude
             && standard_worker
             && arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
-        ..crate::driver::LaunchOptions::default()
     }
 }
 
@@ -1493,7 +1492,7 @@ impl PaneSpawnRunner {
         // checkleft push guard for every driver and non-treated runs
         // explicitly unset the opt-out env var.
         let RunLaunchWiring {
-            mut launch_options,
+            launch_options,
             checkleft_guard_script,
             checkleft_gate_env,
         } = resolve_run_launch_wiring(
