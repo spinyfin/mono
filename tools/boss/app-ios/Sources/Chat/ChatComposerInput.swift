@@ -35,6 +35,8 @@ struct ChatComposerInput: UIViewRepresentable {
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
         view.backgroundColor = .clear
+        view.textColor = .label
+        view.scrollsToTop = false
         view.textContainerInset = UIEdgeInsets(top: 5, left: 2, bottom: 5, right: 2)
         view.accessibilityLabel = "Message"
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
