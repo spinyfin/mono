@@ -168,6 +168,10 @@ impl JournalState {
                 }]);
             }
             if request["method"] == "session/set_config_option" {
+                // A rejected change confirms nothing, least of all the requested value.
+                if frame.get("error").is_some() {
+                    return Ok(vec![]);
+                }
                 let model = extract_model_from_config_options(frame["result"].get("configOptions"))
                     .or_else(|| extract_model_from_set_config_request(&request));
                 if let Some(model) = model

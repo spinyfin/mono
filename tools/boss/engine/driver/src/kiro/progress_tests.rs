@@ -136,6 +136,41 @@ async fn measured_lifecycle_has_five_boundaries_and_cancel_has_no_stop() {
     );
 }
 
+fn session_start_model(events: &[WorkerEvent]) -> Option<&str> {
+    events
+        .iter()
+        .find_map(|event| match event {
+            WorkerEvent::SessionStart { model, .. } => Some(model.as_deref()),
+            _ => None,
+        })
+        .expect("SessionStart")
+}
+
+#[tokio::test]
+async fn session_start_reports_the_model_kiro_recorded_not_the_requested_one() {
+    let fx = NativeFixture::new("recorded-model").await;
+    let session_json = fx.messages.with_file_name("session.json");
+    let mut session: Value = serde_json::from_str(&fs::read_to_string(&session_json).unwrap()).unwrap();
+    session["modelId"] = json!("kiro-selected-model");
+    fs::write(&session_json, session.to_string()).unwrap();
+    let events = fx
+        .reader()
+        .normalize_progress_events(&record("turn_start", "first"))
+        .unwrap();
+    assert_eq!(session_start_model(&events), Some("kiro-selected-model"));
+}
+
+#[tokio::test]
+async fn session_start_has_no_model_without_a_kiro_record() {
+    let fx = NativeFixture::new("unrecorded-model").await;
+    fs::remove_file(fx.messages.with_file_name("session.json")).unwrap();
+    let events = fx
+        .reader()
+        .normalize_progress_events(&record("turn_start", "first"))
+        .unwrap();
+    assert_eq!(session_start_model(&events), None);
+}
+
 #[tokio::test]
 async fn restart_late_stop_replay_and_child_cannot_end_new_generation() {
     let fx = NativeFixture::new("native-restart").await;
