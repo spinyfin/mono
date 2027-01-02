@@ -29,8 +29,8 @@ final class MergeWhenReadyController {
         let isSubmitting: Bool
         let disabledReason: String?
 
-        /// The reason shown under the button in the bottom bar, which caps it
-        /// with a line limit. The full text also stays in the scrolling list.
+        /// The full disabled reason. The view shows short reasons in the bottom
+        /// bar and routes long or multi-paragraph reasons to scrolling details.
         var disabledSummary: String? {
             guard let disabledReason, !disabledReason.isEmpty else { return nil }
             return disabledReason
@@ -756,8 +756,11 @@ struct MergeWhenReadyBottomBarView: View {
     /// above it or the scrolling details section already shows it.
     static func disabledSummary(for state: MergeWhenReadyController.ViewState) -> String? {
         guard let summary = state.button?.disabledSummary else { return nil }
-        if state.feedbackBanner != nil {
-            return nil
+        if let feedback = state.feedbackBanner {
+            switch feedback {
+            case let .refused(text), let .error(text), let .unknownOutcome(text):
+                if text == summary { return nil }
+            }
         }
         if needsScrollingDetail(summary) {
             return "See details above."
@@ -800,7 +803,7 @@ struct MergeWhenReadyBottomBarView: View {
                             Text(summary)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -842,7 +845,8 @@ struct MergeWhenReadyFeedbackRow: View {
     static func summary(for feedback: MergeWhenReadyController.FeedbackBanner) -> String {
         switch feedback {
         case .unknownOutcome: "Merge outcome unknown. See details above."
-        case let .refused(text), let .error(text): text
+        case let .refused(text), let .error(text):
+            MergeWhenReadyBottomBarView.needsScrollingDetail(text) ? "See details above." : text
         }
     }
 
@@ -850,7 +854,7 @@ struct MergeWhenReadyFeedbackRow: View {
         Label(Self.summary(for: feedback), systemImage: icon)
             .font(.footnote)
             .foregroundStyle(color)
-            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var icon: String {

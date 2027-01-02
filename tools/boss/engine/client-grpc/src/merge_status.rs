@@ -405,13 +405,17 @@ pub fn evaluate_eligibility(
 }
 
 fn dropped_out_detail(task: &Task, can_merge: bool) -> String {
-    let fallback = if can_merge {
+    let fallback = if can_merge || task.blocked_reason.as_deref() != Some("question_dismissed") {
         "The previous merge request ended before merging."
     } else {
         ""
     };
     match task.merge_popover_status.as_ref() {
-        Some(popover) if popover.stage != Stage::Ended => fallback.to_owned(),
+        Some(popover)
+            if task.blocked_reason.as_deref() == Some("question_dismissed") && popover.stage != Stage::Ended =>
+        {
+            fallback.to_owned()
+        }
         _ => clean_popover_text(task, fallback),
     }
 }
@@ -565,6 +569,34 @@ mod tests {
         let merge = work_item_merge_from_task(&task, &facts);
         assert_eq!(merge.drop_reason, i32::from(MergeDropReason::RemovedFromQueue));
         assert_eq!(merge.attempt_id, "attempt-stable");
+    }
+
+    #[test]
+    fn dropped_out_keeps_non_ended_detail_for_other_blockers() {
+        let mut task = base_ready_task();
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some("merge_blocked".into());
+        task.merge_blocking_state = Some(Box::new(
+            boss_protocol::MergeBlockingState::builder()
+                .kind("queue_rejected_ci")
+                .badge_label("Queue rejected: CI")
+                .status_line("Rejected")
+                .tooltip("Evicted.")
+                .build(),
+        ));
+        task.merge_popover_status = Some(
+            MergePopoverStatus::builder()
+                .stage(Stage::Requested)
+                .request_merge(false)
+                .summary("Merge: working")
+                .detail("Boss is working on the requirements for merging.")
+                .tone("progress")
+                .build(),
+        );
+        let merge = work_item_merge_from_task(&task, &facts_with_head("sha-123"));
+        assert_eq!(merge.state(), MergeState::DroppedOut);
+        assert!(!merge.can_merge);
+        assert_eq!(merge.detail, "Boss is working on the requirements for merging.");
     }
 
     #[test]
