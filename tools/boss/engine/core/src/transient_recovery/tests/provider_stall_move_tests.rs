@@ -242,6 +242,15 @@ async fn a_retry_hint_longer_than_ten_minutes_moves_at_once() {
 }
 
 #[tokio::test]
+async fn a_quota_class_retry_hint_moves_without_holding_the_successor() {
+    let mut s = Stalled::new(MOVABLE).await;
+    let nudger = s.f.nudger(false);
+    s.refuse("credit_consumption_rate_exceeded retryAfterHintMs: 3600000");
+    s.f.pass(&nudger, 0).await;
+    s.assert_moved().await;
+}
+
+#[tokio::test]
 async fn a_completed_tool_call_restarts_the_ten_minutes() {
     let mut s = Stalled::new(MOVABLE).await;
     let nudger = s.f.nudger(false);

@@ -1226,8 +1226,9 @@ fn bedrock_concurrency_cap_switch_removes_enforcement_and_provider_limit_handlin
 }
 
 #[test]
-fn repeated_bedrock_terminal_429s_exhaust_persisted_budget_and_raise_attention() {
+fn repeated_bedrock_terminal_429s_without_an_alternative_exhaust_budget_and_raise_attention() {
     let (_dir, db) = open_db();
+    fund_bedrock(&db, 100, 0);
     let product = create_test_product(&db);
     let mut current = seed_live_bedrock(&db, &product.id, 1).remove(0);
     let work_item = db.get_execution(&current).unwrap().work_item_id;
@@ -1580,11 +1581,36 @@ fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_
         .unwrap()
     };
 
-    let second = refuse(&first, start);
-    let third = refuse(&second.id, start + 599);
-    assert_eq!(third.transient_failure_count, 2, "not yet due");
-    let moved = refuse(&third.id, start + 600);
-    assert_eq!(moved.transient_failure_count, 2, "a move is not a retry");
+    // Even a budget already spent on earlier failures must reach the move.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET transient_failure_count = 3 WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+    let mut previous = first;
+    for offset in [0, 90, 180, 270, 599] {
+        let successor = refuse(&previous, start + offset);
+        assert_eq!(
+            successor.transient_failure_count, 3,
+            "waiting for a move is not a retry"
+        );
+        assert_eq!(successor.status, ExecutionStatus::Ready);
+        let until: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT dispatch_not_before FROM work_executions WHERE id = ?1",
+                [&successor.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(until.parse::<i64>().unwrap() >= start + 600);
+        previous = successor.id;
+    }
+    let moved = refuse(&previous, start + 600);
+    assert_eq!(moved.transient_failure_count, 3, "a move is not a retry");
 
     let routing = crate::driver_allocation::decide_execution_driver_for_probe(
         &db.connect().unwrap(),
@@ -1594,6 +1620,29 @@ fn bedrock_429s_across_successors_move_the_work_at_ten_minutes_without_spending_
     )
     .unwrap();
     assert_eq!(routing.decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+}
+
+#[test]
+fn disabled_stall_move_keeps_bedrock_retry_exhaustion_with_an_alternative() {
+    let (_dir, db) = open_db();
+    fund_bedrock(&db, 99, 1);
+    db.set_provider_stall_move(false).unwrap();
+    let product = create_test_product(&db);
+    let first = seed_live_bedrock(&db, &product.id, 1).remove(0);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET transient_failure_count = 3 WHERE id = ?1",
+            [&first],
+        )
+        .unwrap();
+    let at = now();
+    assert!(matches!(
+        db.requeue_provider_limit(&first, DRIVER_SLUG_BEDROCK, &bedrock_429_signal(at), at, "terminal 429")
+            .unwrap(),
+        crate::ProviderLimitRequeue::RetryBudgetExhausted
+    ));
+    assert_eq!(db.get_execution(&first).unwrap().status, ExecutionStatus::Failed);
 }
 
 #[test]

@@ -60,6 +60,7 @@ fn exclude_if_movable(
     refused: &str,
     reported_wait_secs: Option<u64>,
     now: i64,
+    persist: bool,
 ) -> Result<bool> {
     let key = exclusion_key(work_item_id);
     let previous: Option<Exclusions> = load(conn, &key)?;
@@ -72,7 +73,7 @@ fn exclude_if_movable(
         .ok()
         .and_then(|routing| routing.decision.driver)
         .is_some_and(|target| target != refused && !exclusions.excludes(&target, now));
-    if !movable {
+    if !movable || !persist {
         match previous {
             Some(previous) => store(conn, &key, &previous)?,
             None => delete(conn, &key)?,
@@ -114,7 +115,44 @@ pub(crate) fn begin_move_in(
     if !record.due(now) {
         return Ok(false);
     }
-    exclude_if_movable(conn, &dead.work_item_id, dead.kind.clone(), driver, wait, now)
+    exclude_if_movable(conn, &dead.work_item_id, dead.kind.clone(), driver, wait, now, true)
+}
+
+/// Hold a Bedrock retry until the stall is due when another provider can take
+/// it. Probe without retaining exclusions: the successor stays on its provider
+/// until the deadline, and ordinary exhaustion still applies without a move.
+pub(crate) fn pending_move_until_in(
+    conn: &Connection,
+    dead: &WorkExecution,
+    driver: &str,
+    signal: &ProviderLimitSignal,
+    now: i64,
+) -> Result<Option<i64>> {
+    if signal.kind != ProviderLimitKind::RateLimit
+        || !enabled(conn)?
+        || crate::review_batches::member_for_execution_in(conn, &dead.id)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(record) = load::<StallRecord>(conn, &stall_key(&dead.id))? else {
+        return Ok(None);
+    };
+    if record.due(now)
+        || !exclude_if_movable(
+            conn,
+            &dead.work_item_id,
+            dead.kind.clone(),
+            driver,
+            signal.wait_secs(now),
+            now,
+            false,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        record.first_refusal_at.saturating_add(boss_provider_stall::STALL_SECS),
+    ))
 }
 
 /// Hand a stalled run's record to the run that continues it. A move ends the
@@ -246,6 +284,7 @@ impl WorkDb {
             driver,
             reported_wait_secs,
             now,
+            false,
         )
     }
 }

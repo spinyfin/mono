@@ -733,6 +733,7 @@ impl WorkDb {
         let mut source = "failure_backoff";
         let mut bedrock_retry_exhausted = false;
         let mut moved = false;
+        let mut pending_move_until = None;
         if let Some(provider) = provider.as_ref() {
             let driver = provider.driver;
             let signal = provider.signal;
@@ -752,8 +753,12 @@ impl WorkDb {
             // A move to another provider is never charged to the retry budget.
             moved = crate::driver::provider_move::begin_move_in(&tx, &dead, driver, signal, now)?;
             if !moved && crate::kiro_concurrency::signals_bedrock_concurrency_cap(driver, signal) {
-                bedrock_retry_exhausted = new_count >= provider_retry::MAX_BEDROCK_RETRIES;
-                new_count = new_count.saturating_add(1);
+                pending_move_until =
+                    crate::driver::provider_move::pending_move_until_in(&tx, &dead, driver, signal, now)?;
+                if pending_move_until.is_none() {
+                    bedrock_retry_exhausted = new_count >= provider_retry::MAX_BEDROCK_RETRIES;
+                    new_count = new_count.saturating_add(1);
+                }
             }
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
                 if provider.record_driver_exhaustion {
@@ -780,6 +785,10 @@ impl WorkDb {
                     )?;
                 }
             }
+        }
+
+        if let Some(until) = pending_move_until {
+            dispatch_not_before_epoch = dispatch_not_before_epoch.max(until);
         }
 
         // Only a run that will actually be retried says it was requeued.

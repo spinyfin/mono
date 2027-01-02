@@ -6,8 +6,9 @@ use super::*;
 use crate::test_support::{create_test_product, open_db};
 
 #[tokio::test]
-async fn exhausted_automation_triage_fails_and_settles_its_run() {
+async fn exhausted_automation_triage_with_stall_moves_disabled_fails_and_settles_its_run() {
     let (_dir, db) = open_db();
+    db.set_provider_stall_move(false).unwrap();
     let product = create_test_product(&db);
     let automation = db
         .create_automation(boss_protocol::CreateAutomationInput {
