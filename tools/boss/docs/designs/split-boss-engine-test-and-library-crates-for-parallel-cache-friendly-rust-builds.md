@@ -1,15 +1,17 @@
 # Independently compiled Boss tests need shared fixture libraries and smaller production owners
 
 - Date: 2026-12-15.
-- Status: proposed; this document changes no executable behavior.
-- Source inspected: `bd49b194`, with 310 app Rust files and 469 runtime Rust files.
+- Status: implemented; ordinary-CI acceptance is measured with unmet criteria recorded in the [acceptance report](../investigations/engine-crate-split-acceptance.md).
+- Source inspected: `bd49b194`, with 310 app Rust files and 469 runtime Rust files; final acceptance source `aaafb55cab463fb8eb062f92c7ca0d099834b4bd`.
 - Related: [original engine extraction](split-engine-core-for-build-incrementality.md), [credential dependency cuts](shorten-the-boss-engine-s-rust-build-critical-path.md), and [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md).
 
 The central bet is that separately compiled test suites, sharing compiled fixtures rather than production source, will reduce both the longest Rust action and repeated compiler work. Library extraction is also necessary: replacing a large test action with a long production-library → fixture → test chain would merely move the bottleneck.
 
 ## Verdict
 
-Split the public-behavior suites first, extract narrowly owned runtime and app libraries alongside that work, and retain private tests with their implementation owners. Introduce a failing source-ownership and size ratchet before the migration, not a warning after it. Keep the existing cache, compiler settings, sandbox, native execution shards, and credential boundaries.
+Split the public-behavior suites first, extract narrowly owned runtime and app libraries alongside that work, and retain private tests with their implementation owners. ~~Introduce a failing source-ownership and size ratchet before the migration, not a warning after it.~~ **Superseded (2026-12-18):** the repo owner dropped the compilation-ownership growth-budget check; do not add a ratchet, ceilings, or a replacement guard. Keep the existing cache, compiler settings, sandbox, native execution shards, and credential boundaries.
+
+**Implementation update (2026-12-31):** the suite/library migrations landed. The proposed ownership/growth-budget guard did not land and was dropped by repo-owner decision on 2026-12-18; no ceilings or replacement guard exist. Ordinary-CI acceptance is measured in the [acceptance report](../investigations/engine-crate-split-acceptance.md). The broad 100-job cohort misses the 8/18-minute targets. The owner-approved shortened final sample, after excluding two jobs whose built trees still contain the pre-#5762 teardown adapters, is four Linux WorkDb/protocol jobs and is directionally better but insufficient. Residual compilation owners in that eligible sample (Linux `k8-fastbuild` Rustc, successful misses n=3) are `app:app_test` 97.140 s median / 109.983 s p90, `core:engine_lib_test` 89.685 / 108.807 s, `work-db:work_db_test` 79.248 / 98.820 s, and `app:app_test_support` 64.539 / 75.485 s. No further ownership cut is currently planned. WorkDb/protocol remains the residual _edit class_; those four targets are the residual _compilation owners_.
 
 Move each crate's and test suite's sources into that crate's own folder in the same PR that creates it. Compilation ownership is the cache boundary, and a predictable source layout is the ownership boundary: do not leave files in the old tree and compile them through filegroups, `#[path]`, `include!`, or `exclude` lists. A mechanical file move may exceed the changed-file limit; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the row. Content changes beyond the move go in their own PR.
 
@@ -19,7 +21,7 @@ Move each crate's and test suite's sources into that crate's own folder in the s
 - Stop a test-only edit from changing production Rustc inputs; stop a focused library edit from rebuilding unrelated sibling libraries.
 - Reduce the cost of unavoidable WorkDb/protocol invalidation without claiming those real dependencies can all disappear.
 - Preserve test membership, assertions, platform coverage, jj compatibility twins, fixture behavior, transaction boundaries, and engine behavior.
-- Enforce a continuing bound on compilation units so new capabilities cannot silently accumulate in app/runtime again.
+- ~~Enforce a continuing bound on compilation units so new capabilities cannot silently accumulate in app/runtime again.~~ Dropped by repo-owner decision on 2026-12-18; no budget check or ceilings were created.
 
 ## Non-goals
 
@@ -98,7 +100,7 @@ Preserve **Rust type identity** as well as behavior. Existing runtime fixture al
 
 During migration, retain the existing `runtime_test_support` rlib and permit one analogous app fixture rlib if a test hook cannot yet use the production API. They compile without `--test`, once each, not once per suite. This design does **not** claim to eliminate all feature variants: moving test helpers alone cannot do that. Move variant-specific hooks into extracted small owners when possible; measure the remaining rlib and Clippy cost explicitly. No test fixture may cause test behavior to ship in production accidentally.
 
-Private algorithm/state-machine tests remain with their owner, especially inline tests that cannot be relocated by an import change. Extract the owning production module with those tests when that is the smaller boundary. Residual app/runtime private-test targets remain during and after v1, but lose the large external cohorts, acquire enforced non-growth budgets, and must meet the final action-time target. Their existence is not credited as eliminating a production recompile. This bounded split is the chosen v1 scope; complete elimination of every private-test compile is not needed for the stated performance target.
+Private algorithm/state-machine tests remain with their owner, especially inline tests that cannot be relocated by an import change. Extract the owning production module with those tests when that is the smaller boundary. Residual app/runtime private-test targets remain during and after v1, but lose the large external cohorts, ~~acquire enforced non-growth budgets,~~ **(superseded 2026-12-18: no budgets were created)** and must meet the final action-time target. Their existence is not credited as eliminating a production recompile. This bounded split is the chosen v1 scope; complete elimination of every private-test compile is not needed for the stated performance target.
 
 ### Test-suite shape
 
@@ -163,7 +165,9 @@ flowchart TD
 
 Arrows mean compile dependencies. Fixture variants use the same shape with consistent type identities. A test edit changes its suite, not the production inputs; a shared storage edit may still rebuild both test families.
 
-### Enforced regrowth guard
+### Enforced regrowth guard (historical; dropped)
+
+> **Status update (2026-12-31):** this guard was never implemented. The repo owner dropped the compilation-ownership growth-budget check on 2026-12-18. Do not create `compilation_budgets.json`, ceilings, or a replacement guard from this section. The text below is retained only as historical design rationale.
 
 Add a mandatory Bazel architecture test, reusing the `genquery`/compile-attribute walker precedent in `core/tests/credential_compile_boundary_test.py`. Refactor reusable graph parsing only as needed; do not build an unrelated graph framework. Feed it declared source files and graph outputs; never start nested Bazel in a hermetic test.
 
@@ -188,6 +192,8 @@ For matched Linux jobs additionally target at least a 30% reduction in the measu
 
 Use the first 100 qualifying post-migration PR jobs over at least seven days, comparing a frozen pre-migration cohort with the same inclusion rules. Record sample sizes per action; if there are fewer than 20 misses for a target, report its timing sample as insufficient instead of treating a cached run as a zero-second compile. Keep failures, retries and load strata visible. Obtain that evidence through ordinary CI, without new cache-busting edits or synthetic key changes.
 
+**Observed acceptance (2026-12-31):** the [acceptance report](../investigations/engine-crate-split-acceptance.md) freezes a 100-job broad post-suite cohort and a four-job eligible post-final-fixture cohort (two time-window candidates excluded because their built trees still contain the `install_teardown_inner` / `seed_teardown_inner` adapters that #5762 removes). The broad cohort spans eight days and misses PR p50/p90 at 723.083/2,045.602 s. Its largest Linux Rustc median is `app:app_test` at 233.243 s. The eligible final sample is four Linux WorkDb/protocol jobs: job p50/p90 352.237/427.975 s and largest action `app:app_test` 97.140/109.983 s (n=3 misses). That sample cannot attribute the drop from the broad-column action times to the split: #5755 merged hours before #5762 and cut trait-solving work on exactly `app`, `app_test_support`, and `app_test` (median per-action −40%, −54%, −28%; [engine-app-compile-cost-2026-12-28.md](../investigations/engine-app-compile-cost-2026-12-28.md)). WorkDb/protocol worker-seconds rise 24.6% in the broad cohort. Matched Linux WorkDb/protocol strata by compiler queue-seconds tertile miss the 30% build-critical and 20% worker-seconds targets (low −15.7% / +32.4%, mid −4.5% / +16.2%, high −3.9% / +52.4%). Leaf edits drive most of the observed cache benefit. The strict sample is shorter than seven days and smaller than 100 jobs, so all unmet criteria remain explicit. No further ownership cut is currently planned.
+
 Per-PR structural acceptance uses genuine configured `aquery` inputs plus ordinary builds/tests: a moved-test edit affects only its suite/support; a queue implementation edit does not rebuild runtime/settings; a WorkDb edit leaves proved storage-independent owners reusable; a protocol edit may invalidate legitimate consumers. Existing feature flags, credential boundaries and runtime behavior stay unchanged. Run affected tests, the full required Clippy target set, and `bin/checkleft run`; final acceptance runs `bazel test //tools/boss/engine/...` with the repository sandbox.
 
 Clippy is part of the cost model. Every new test root adds a Clippy front end and linker work, while shared production/fixture libraries are checked once per variant. Record total actions, uncached worker-seconds, longest Clippy action and test runtime as well as Rustc. Keep aspect coverage of all suites, including existing manual-target coverage. If a split lowers one action but raises the total or creates a longer serial fixture chain, rebalance within the same behavior family; do not suppress Clippy or drop coverage.
@@ -195,7 +201,7 @@ Clippy is part of the cost model. Every new test root adds a Clippy front end an
 ## Risks / open questions
 
 - **Privacy and footprint:** the complete access classification is an explicit investigation gate. Existing app tests access private `ServerState`, nested handlers and sibling helpers. A narrow test API may be more expensive than expected; the plan must be amended before an oversized conversion, not after starting it. The API design is selected here; no blanket visibility widening is authorized.
-- **Residual compile cost:** private inline tests and whole-library fixture variants remain real work. The final report must measure them, state any missed target, and revise the design if further cuts are necessary. Renaming a surviving giant action is not success.
+- **Residual compile cost:** private inline tests and whole-library fixture variants remain real work. Measured residual owners in the eligible four-job final sample (Linux `k8-fastbuild` Rustc, n=3 successful misses) are `app:app_test` (97.140 / 109.983 s), `core:engine_lib_test` (89.685 / 108.807 s), `work-db:work_db_test` (79.248 / 98.820 s), and `app:app_test_support` (64.539 / 75.485 s). No further ownership cut is currently planned. Renaming a surviving giant action is not success.
 - **Stale old-package declarations:** after a move, a glob or module path left in the old package can recapture transferred files and compile them twice. Module-root and configured-action checks must fail when the old package still lists a moved file. Rust visibility remains narrow at crate/package boundaries; filesystem location does not grant ownership.
 - **Behavioral equivalence:** preserve transaction atomicity, commit-before-publication, shutdown/cancellation, response ordering, and process isolation. A fixture that simulates routing is not equivalent to the real server. Library extractions must have exercising production callers and real composition tests in the same PR.
 - **Concurrent changes:** the scale-test removal and credential project may change target names or aliases. Rebase each PR on the default branch and preserve their changes; no stacked PR or dependency on an unmerged implementation is required by this design.
@@ -208,13 +214,15 @@ The breakdown starts with the baseline, enforced guard and exercised fixture con
 
 Each row states its projected Rustc effect, bound on largest-action improvement, critical-path range and cache effect. A row that lands two crates states one range per crate. The timing ranges are planning hypotheses based on the measured parent actions and the inspected cohort sizes/access boundaries, not fitted estimates or new measurements; the baseline investigation must revise them if the actual action graph contradicts the ranking. A zero lower bound on critical-path improvement is intentional: another parallel branch may remain critical. Never add the ranges, deduct the same fixture work twice, or interpret them as predicted cache-hit percentages. WorkDb (44/100 historical PRs) and protocol (23/100) remain real invalidators for integration suites and DB-backed handlers; those cuts reduce repeated front-end work or enable parallelism. Only proved storage-independent library closures receive a WorkDb cache-isolation claim.
 
-After `engine-test-support` lands, the remaining six runtime suites may proceed in parallel as four PRs. After `app-test-support` lands, the remaining eight app suites may proceed in parallel as five PRs. All eight library owners may start after the guard, in parallel, as five PRs. Suite completion does not gate library extraction. The closing row joins all these branches: it reconciles final ownership and measures ordinary CI in one report. The required guard still checks ownership on every earlier PR, so nothing waits for that row to be verified.
+After `engine-test-support` lands, the remaining six runtime suites may proceed in parallel as four PRs. After `app-test-support` lands, the remaining eight app suites may proceed in parallel as five PRs. All eight library owners may start in parallel as five PRs; the dropped guard is not a prerequisite. Suite completion does not gate library extraction. The closing row joins all these branches: it reconciles final ownership and measures ordinary CI in one report.
 
 Shared BUILD/root, fixture and budget edits are handled by non-blocking merge-order hints. They define which ready PR lands first and require the later PR to forward-port both changes preservingly; they do not make one suite wait to begin work on another. Root manifest/lockfile additions alone are incidental overlap. Effort is medium for the established suite pattern and bounded library cuts. Large is reserved for the baseline, the guard, the two fixture rows, the two widest suite rows, the two extractions that establish a new interface between crates, and the closing CI measurement.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 19 entries (19 in-scope, 0 deferred) — Sized against the 45-changed-file PR limit and 40-file planning target that mono#5088 put in place (this plan was first cut at 28 entries for the old 30-file limit and 25-file target). Nine former pairs that split one capability, or two halves of one boundary, now land as one entry each. The two fixture rows and the guard stay separate because each is a contract other rows consume and merging them would pass 1,500 changed lines. Board/dispatch, coordinator conversations, worker settings, live status, conflict reconciliation and the completion/merge adapters stay separate because they are unrelated capabilities. There are no deferred entries. With more than ten entries, the plan needs the repo owner's approval before implementation starts. Estimates count the files a new crate costs (BUILD.bazel, Cargo.toml, crate root, root Cargo.toml, Cargo.lock), shared wiring once per PR, and the transferred source files from a census of the current tree. A purely mechanical move of those files into the new crate may exceed 45; the row records `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>`. Success is measured on ordinary CI after the last migration: PR p50 at most 8 minutes and p90 at most 18 minutes (11.4 and 24.7 today), and the largest Linux engine Rustc action at a median of at most 100 seconds (about 190 today).
+The compilation-ownership growth-budget work item is dropped (not implemented). Later rows that listed it as a dependency, and any deliverable that said to lower source ceilings or record residual unit budgets, no longer apply: the owner forbade creating those checks on 2026-12-18. Suite and library rows that already landed keep their source moves; they do not grow a guard.
+
+Breakdown size: 19 entries (18 in-scope, 1 dropped) — Sized against the 45-changed-file PR limit and 40-file planning target that mono#5088 put in place (this plan was first cut at 28 entries for the old 30-file limit and 25-file target). Nine former pairs that split one capability, or two halves of one boundary, now land as one entry each. The two fixture rows and the guard stay separate because each is a contract other rows consume and merging them would pass 1,500 changed lines. Board/dispatch, coordinator conversations, worker settings, live status, conflict reconciliation and the completion/merge adapters stay separate because they are unrelated capabilities. There are no deferred entries. With more than ten entries, the plan needs the repo owner's approval before implementation starts. Estimates count the files a new crate costs (BUILD.bazel, Cargo.toml, crate root, root Cargo.toml, Cargo.lock), shared wiring once per PR, and the transferred source files from a census of the current tree. A purely mechanical move of those files into the new crate may exceed 45; the row records `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>`. Success is measured on ordinary CI after the last migration: PR p50 at most 8 minutes and p90 at most 18 minutes (11.4 and 24.7 today), and the largest Linux engine Rustc action at a median of at most 100 seconds (about 190 today).
 
 ### Freeze compiler baseline and test ownership
 
@@ -254,7 +262,9 @@ Dependencies: none
 
 ### Enforce engine compilation ownership and growth budgets
 
-Goal served: "with a guardrail so they don't regrow".
+**Status: dropped / not implemented.** The repo owner dropped this check on 2026-12-18. Do not create `compilation_budgets.json`, ceilings, a ratchet, or a replacement guard from this row. Later rows that still name this dependency or a "lower source ceilings" deliverable inherit that drop.
+
+Goal served: "with a guardrail so they don't regrow" — that goal is withdrawn.
 
 Add a required Bazel architecture check over real source ownership and compile attributes, with measured legacy ceilings that fail on growth immediately. Reuse the credential-boundary graph walker and Rust parsing precedents. Link the separately filed modularity guidance to the design when that guidance exists; do not create a duplicate guidance task.
 
@@ -275,7 +285,6 @@ Likely changed files:
 - `tools/boss/engine/core/tests/compile_graph.py`
 - `tools/boss/engine/core/tests/compilation_ownership_test.py`
 - `tools/boss/engine/core/tests/compilation_ownership_test.sh`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/build-analysis/source_ownership.rs`
 - `tools/boss/build-analysis/BUILD.bazel`
 - `tools/boss/build-analysis/Cargo.toml`
@@ -289,7 +298,7 @@ Estimated size: ~14 files / ~1450 changed lines
 
 Reasoning: One required check with its parser, data and wiring; splitting the check from its wiring would land an unenforced guard. Files: five check/graph files, one budget file, three for the source-ownership tool, root Cargo.toml and Cargo.lock, CHECKS.yaml and two guidance files.
 
-Scope: in-scope
+Scope: dropped
 
 Effort: large
 
@@ -317,7 +326,6 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
@@ -335,7 +343,7 @@ Scope: in-scope
 
 Effort: large
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Share app fixtures and split frontend session tests
 
@@ -366,7 +374,6 @@ Likely changed files:
 - `tools/boss/engine/frontend-session/src/**/*.rs` (~8 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
@@ -416,7 +423,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~44 files / ~1250 changed lines
 
@@ -460,7 +466,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~44 files / ~950 changed lines
 
@@ -503,7 +508,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~39 files / ~1200 changed lines
 
@@ -547,7 +551,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~40 files / ~1100 changed lines
 
@@ -587,7 +590,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~22 files / ~650 changed lines
 
@@ -627,7 +629,6 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~25 files / ~700 changed lines
 
@@ -647,7 +648,7 @@ Extract two handler owners from app over one shared contract. A small `rpc-handl
 
 Projected effect: remove 5–12 seconds (reporting) and 2–6 seconds (catalog) from app/app_test execution, with 0–12 seconds off the critical path from reporting alone. Both still depend on WorkDb and protocol, so for those edits this is parallelism and smaller actions, not cache isolation: they stop waiting for runtime and compile beside it. Handler edits leave the other owner cached.
 
-Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+Prerequisite consumed: the baseline ownership map (the dropped guard is not required); no suite migration or sibling library is required.
 
 Task kind: project_task
 
@@ -672,7 +673,6 @@ Likely changed files:
 - `tools/boss/engine/rpc-work-catalog/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app.rs`
@@ -690,7 +690,7 @@ Scope: in-scope
 
 Effort: large
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Split storage orchestration tests
 
@@ -723,7 +723,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~35 files / ~900 changed lines
 
@@ -743,7 +742,7 @@ Extract usage accounting from runtime as two layers in one PR. `run-cost-capture
 
 Projected effect: remove 4–12 seconds (run cost) and 2–6 seconds (coordinator usage) from engine_lib_test, and about 2–5 and 1–3 seconds from runtime execution, with 0–12 seconds off the critical path. Coordinator usage compiles after run cost, so do not add their savings. Parser and capture actions must survive WorkDb implementation edits; usage keeps WorkDb/protocol coupling where persistence requires it.
 
-Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+Prerequisite consumed: the baseline ownership map (the dropped guard is not required); no suite migration or sibling library is required.
 
 Task kind: project_task
 
@@ -765,7 +764,6 @@ Likely changed files:
 - `tools/boss/engine/coordinator-usage/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -784,7 +782,7 @@ Scope: in-scope
 
 Effort: large
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Extract worker settings compilation owner
 
@@ -794,7 +792,7 @@ Extract worker_setup and its submodules, directly reusing driver, execution-runn
 
 Projected effect: remove 3–10 seconds from engine_lib_test and about 1–3 seconds from runtime execution; largest-action improvement is bounded by 10 seconds and critical-path saving by 0–10 seconds. The new owner must exclude WorkDb from its configured compile closure, which addresses that frequent invalidator directly; protocol can still propagate through driver contracts.
 
-Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+Prerequisite consumed: the baseline ownership map (the dropped guard is not required); no suite migration or sibling library is required.
 
 Task kind: project_task
 
@@ -811,7 +809,6 @@ Likely changed files:
 - `tools/boss/engine/worker-settings/src/**/*.rs` (~27 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -830,7 +827,7 @@ Scope: in-scope
 
 Effort: medium
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Split conflict reconciliation behavior tests
 
@@ -859,7 +856,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/src/conflict_watch.rs`
 
 Estimated size: ~28 files / ~850 changed lines
@@ -880,7 +876,7 @@ Separate live status processing and refresh observations using the existing broa
 
 Projected effect: remove 3–8 seconds from engine_lib_test and about 1–4 seconds from runtime execution; largest-action reduction is at most 8 seconds and critical-path saving 0–8 seconds. Status edits no longer rebuild sibling production owners. No immunity from WorkDb or protocol through live-state and driver dependencies is claimed without configured-closure proof.
 
-Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+Prerequisite consumed: the baseline ownership map (the dropped guard is not required); no suite migration or sibling library is required.
 
 Task kind: project_task
 
@@ -899,7 +895,6 @@ Likely changed files:
 - `tools/boss/engine/live-status-runtime/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
@@ -926,7 +921,7 @@ Scope: in-scope
 
 Effort: medium
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Split completion and merge adapter tests
 
@@ -955,7 +950,6 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 
 Estimated size: ~25 files / ~650 changed lines
 
@@ -975,7 +969,7 @@ Extract the two halves of the app's connection layer. `rpc-session-queue` owns t
 
 Projected effect: remove 2–6 seconds (queue) and 1–4 seconds (admission) from app/app_test execution, with 0–6 seconds off the critical path from the queue alone. Neither owner may have WorkDb or runtime in its compile closure, so WorkDb edits leave both cached; protocol envelope changes still rebuild the queue.
 
-Prerequisite consumed: the baseline ownership map and the required guard; no suite migration or sibling library is required.
+Prerequisite consumed: the baseline ownership map (the dropped guard is not required); no suite migration or sibling library is required.
 
 Task kind: project_task
 
@@ -997,7 +991,6 @@ Likely changed files:
 - `tools/boss/engine/rpc-read-admission/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app.rs`
@@ -1020,13 +1013,13 @@ Scope: in-scope
 
 Effort: medium
 
-Dependencies: Enforce engine compilation ownership and growth budgets
+Dependencies: Enforce engine compilation ownership and growth budgets (dropped; do not wait on it)
 
 ### Reconcile final ownership and measure ordinary CI
 
 Goal served: "Cut the Boss engine's CI critical path and worker CPU"; this row decides whether that happened.
 
-Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days after the last suite or library row merges, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. In the same report, reconcile source-derived test names from before and after the split on Linux and Darwin, set the final ceilings, and remove source declarations and fixture hooks the census proves have no owner. Do not delete tests. Open the PR once the CI sample is complete. Record missed targets plainly and update the design if a residual owner is still the bottleneck.
+Replay the baseline collector on the first 100 qualifying PR jobs over at least seven days after the last suite or library row merges, with no special cache settings or synthetic key changes. Compare full and matched cohorts, all remaining Rustc/Clippy variants, cache coverage, worker-seconds and measured critical paths. In the same report, reconcile source-derived test names from before and after the split on Linux and Darwin, record that the compilation ceilings were dropped and must not be recreated, and remove source declarations and fixture hooks the census proves have no owner. Do not delete tests. Open the PR once the CI sample is complete. Record missed targets plainly and update the design if a residual owner is still the bottleneck.
 
 Projected effect: 0 additional compiler seconds saved; this checks the cumulative goals of PR p50 ≤8 minutes, p90 ≤18 minutes and largest Linux engine Rustc median ≤100 seconds against ordinary CI. Report changes by WorkDb/protocol, leaf and test-only edit classes rather than attributing all wins to narrower invalidation.
 
@@ -1035,8 +1028,8 @@ Task kind: project_task
 Major deliverables:
 
 1. Before/after CI evidence against the 8/18-minute job targets and the 100-second largest-action target, with sample sizes, queueing, retries and unknown cache observations.
-2. Whole-engine test-name reconciliation, final reduced ceilings and removal of stale declarations, with full engine test and Clippy results.
-3. Updated design identifying observed gains and unmet criteria.
+2. Whole-engine test-name reconciliation and removal of stale declarations/fixture hooks with no owner, with full engine test and Clippy results. No test deletion or compilation ceilings.
+3. Updated design identifying observed gains and unmet criteria, including the dropped growth-budget guard.
 
 Likely changed files:
 
@@ -1046,7 +1039,6 @@ Likely changed files:
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
-- `tools/boss/engine/core/tests/compilation_budgets.json`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/docs/investigations/engine-crate-split-acceptance.md`
@@ -1054,7 +1046,7 @@ Likely changed files:
 
 Estimated size: ~11 files / ~1200 changed lines
 
-Reasoning: Merged from the separate ownership audit and CI measurement: both write one acceptance report, and the required guard already checks ownership on every earlier PR. Files: nine wiring and budget files, the report and this design.
+Reasoning: Merged from the separate ownership audit and CI measurement: both write one acceptance report. Files: the report and this design, plus any source/fixture declaration the final census proves ownerless. The actual acceptance change removes one orphaned app test fixture file; earlier split PRs made the BUILD and fixture changes. No budget file exists or was added.
 
 Scope: in-scope
 
