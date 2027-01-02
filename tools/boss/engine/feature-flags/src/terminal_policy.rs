@@ -45,13 +45,6 @@ mod tests {
         let path = dir.path().join("flags.toml");
         let store = FeatureFlagsStore::new(path.clone());
         store.load().unwrap();
-        for name in [
-            "worker_proposals",
-            "pr_created_proposals_seam",
-            "run_done_proposals_seam",
-        ] {
-            store.set(name, false).unwrap();
-        }
         assert_eq!(
             store.worker_terminal_policy(),
             WorkerTerminalPolicy {
