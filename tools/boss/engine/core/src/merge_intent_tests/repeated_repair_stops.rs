@@ -1,7 +1,18 @@
 use super::*;
 use boss_engine_completion::tests::{MergeableInFlightProbe, StubBranchVerifier, StubPrDetector, TestHarness};
-use boss_engine_completion::{StopOutcome, pr_url_capture::StagedRevisionPushCache};
+use boss_engine_completion::{MergeProbe, StopOutcome, pr_url_capture::StagedRevisionPushCache};
 use std::sync::Arc;
+
+struct RepairHeadProbe(String);
+
+#[async_trait::async_trait]
+impl MergeProbe for RepairHeadProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<boss_observation_contracts::PrLifecycleProbe> {
+        let mut probe = MergeableInFlightProbe.probe(url).await?;
+        probe.head_ref_oid = Some(self.0.clone());
+        Ok(probe)
+    }
+}
 
 /// Exercise the real Stop handler against the same DB the merge reconciler
 /// reads. Finalization fails twice after the one push event was consumed.
@@ -25,11 +36,12 @@ async fn repair_stops(f: &Fixture, revision: &Task, before: &str, pushed: &str, 
     let verifier = StubBranchVerifier::ok("feature");
     verifier.set_head_oid(Ok(pushed.into())).await;
     verifier.set_fresh_head_oid(Ok(pushed.into())).await;
+    *verifier.remote_head_result.lock().await = Ok(pushed.into());
     let handler = TestHarness::new(Arc::new(f.db.clone()), StubPrDetector::ok(None))
         .handler
         .with_staged_revision_pushes(pushes)
         .with_branch_verifier(verifier.clone())
-        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_merge_probe(Arc::new(RepairHeadProbe(pushed.into())))
         .with_feature_flags(boss_engine_completion::test_support::legacy_inference_flags(
             workspace.path(),
         ));
