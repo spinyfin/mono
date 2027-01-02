@@ -366,6 +366,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: coordinator::working_notes::migrate,
         },
         Migration {
+            id: critical_requests::SUGGESTION_MIGRATION_ID.into(),
+            apply: critical_requests::migrate_suggestion,
+        },
+        Migration {
             id: driver_quota_history::WINDOW_AMOUNTS_MIGRATION_ID.into(),
             apply: driver_quota_history::migrate_window_amounts,
         },

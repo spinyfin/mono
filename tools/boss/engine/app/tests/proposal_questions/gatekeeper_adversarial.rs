@@ -1667,7 +1667,7 @@ async fn gatekeeper_creation_refuses_forbidden_input_fields_with_no_writes() {
         json!({"driver": "codex"}),
         json!({"model_override": "claude-opus-4"}),
         json!({"reasoning": "investigation"}),
-        json!({"priority": "high"}),
+        json!({"priority": "low"}),
     ];
     for extra in &forbidden_chore_fields {
         let mut chore_input = json!({"product_id": item.product_id, "name": "Bad chore", "autostart": false});
@@ -1699,7 +1699,7 @@ async fn gatekeeper_creation_refuses_forbidden_input_fields_with_no_writes() {
         json!({"driver": "codex"}),
         json!({"model_override": "claude-opus-4"}),
         json!({"reasoning": "investigation"}),
-        json!({"priority": "high"}),
+        json!({"priority": "low"}),
         json!({"ci_fix": true}),
     ] {
         let mut rev_input = json!({"parent_task_id": item.id, "description": "Bad rev", "autostart": false});
@@ -1713,6 +1713,142 @@ async fn gatekeeper_creation_refuses_forbidden_input_fields_with_no_writes() {
         assert_eq!(reply["reason"], "scope", "{extra}: {reply}");
         assert_eq!(snapshot(&state), before, "{extra}");
     }
+}
+
+#[tokio::test]
+async fn background_creation_and_update_accept_only_high_priority() {
+    let key = boss_work_db::flags::COORDINATOR_CRITICAL_SUGGESTIONS_KEY;
+    let priority_of = |state: &Arc<ServerState>, id: &str| -> String {
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row("SELECT priority FROM tasks WHERE id = ?1", [id], |row| row.get(0))
+            .unwrap()
+    };
+
+    // A chore may be filed directly at high.
+    let (state, _dir, item) = fixture();
+    let reply = request(
+        &state,
+        json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "High chore", "autostart": false, "priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "work_item_created", "{reply}");
+    let chore_id = reply["item"]["id"].as_str().unwrap();
+    assert_eq!(priority_of(&state, chore_id), "high");
+
+    // A task may be filed directly at high.
+    let (state, _dir, item) = fixture();
+    let project = state
+        .work_db
+        .create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&item.product_id)
+                .name("Project")
+                .build(),
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        json!({"type": "create_task", "input": {"product_id": item.product_id, "project_id": project.id, "name": "High task", "autostart": false, "priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "work_item_created", "{reply}");
+    let task_id = reply["item"]["id"].as_str().unwrap();
+    assert_eq!(priority_of(&state, task_id), "high");
+
+    // A scoped update may raise the event's own item to high.
+    let (state, _dir, item) = fixture();
+    let reply = request(
+        &state,
+        json!({"type": "update_work_item", "id": item.id, "patch": {"priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "work_item_updated", "{reply}");
+    assert_eq!(priority_of(&state, &item.id), "high");
+
+    // A scoped update may not demote an owner-confirmed critical item.
+    let (state, _dir, item) = fixture();
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET priority = 'critical', critical_set_by = 'human' WHERE id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+    }
+    let reply = request(
+        &state,
+        json!({"type": "update_work_item", "id": item.id, "patch": {"priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    let (priority, critical_set_by): (String, Option<String>) = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT priority, critical_set_by FROM tasks WHERE id = ?1",
+            [&item.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(priority, "critical");
+    assert_eq!(critical_set_by.as_deref(), Some("human"));
+
+    // Raising a chain root may not cascade over an owner-confirmed critical revision.
+    let (state, _dir, item) = fixture();
+    let revision = create_test_chore_manual(&state.work_db, item.product_id.clone(), "Critical revision");
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, priority = 'critical', critical_set_by = 'human' WHERE id = ?1",
+            params![revision.id, item.id],
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        json!({"type": "update_work_item", "id": item.id, "patch": {"priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    assert_eq!(priority_of(&state, &item.id), "medium");
+    let (priority, critical_set_by): (String, Option<String>) = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT priority, critical_set_by FROM tasks WHERE id = ?1",
+            [&revision.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(priority, "critical");
+    assert_eq!(critical_set_by.as_deref(), Some("human"));
+
+    // With the switch off, today's blanket refusal is restored.
+    let (state, _dir, item) = fixture();
+    state.work_db.set_metadata(key, "false").unwrap();
+    let reply = request(
+        &state,
+        json!({"type": "create_chore", "input": {"product_id": item.product_id, "name": "High chore", "autostart": false, "priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    let reply = request(
+        &state,
+        json!({"type": "update_work_item", "id": item.id, "patch": {"priority": "high"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["reason"], "scope", "{reply}");
+    assert_eq!(priority_of(&state, &item.id), "medium");
 }
 
 #[tokio::test]

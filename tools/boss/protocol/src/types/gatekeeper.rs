@@ -962,6 +962,7 @@ pub enum GatekeeperActionKind {
     FileBossBug,
     SearchBossBugs,
     RepairMisfiledItem,
+    RequestCriticalPriority,
 }
 
 impl GatekeeperActionKind {
@@ -992,6 +993,7 @@ impl GatekeeperActionKind {
         Self::FileBossBug,
         Self::SearchBossBugs,
         Self::RepairMisfiledItem,
+        Self::RequestCriticalPriority,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1022,6 +1024,7 @@ impl GatekeeperActionKind {
             Self::FileBossBug => "file_boss_bug",
             Self::SearchBossBugs => "search_boss_bugs",
             Self::RepairMisfiledItem => "repair_misfiled_item",
+            Self::RequestCriticalPriority => "request_critical_priority",
         }
     }
 }
@@ -1063,6 +1066,7 @@ impl std::str::FromStr for GatekeeperActionKind {
             "file_boss_bug" => Ok(Self::FileBossBug),
             "search_boss_bugs" => Ok(Self::SearchBossBugs),
             "repair_misfiled_item" => Ok(Self::RepairMisfiledItem),
+            "request_critical_priority" => Ok(Self::RequestCriticalPriority),
             other => Err(format!("unknown gatekeeper action_kind `{other}`")),
         }
     }

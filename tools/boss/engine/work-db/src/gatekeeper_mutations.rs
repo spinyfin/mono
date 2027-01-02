@@ -27,14 +27,24 @@ fn creation_allowed(conn: &Connection, event: &boss_protocol::GatekeeperEvent) -
 
 /// Mirror the `UpdateWorkItem` allowlist on gatekeeper creation: refuse
 /// duplicate-guard bypasses, human-driven/deferred flags, unaudited
-/// create-time dependency edges, and repo/driver/model/reasoning/priority
-/// overrides. Dependencies must be routed through the audited `AddDependency`
+/// create-time dependency edges, and repo/driver/model/reasoning overrides,
+/// and any priority other than `high` (allowed behind the coordinator switch). Dependencies must be routed through the audited `AddDependency`
 /// verb so every edge is recorded in `gatekeeper_actions`.
 fn refuse_forbidden_create_fields(label: &str, checks: &[(&str, bool)]) -> Result<()> {
     if let Some((field, _)) = checks.iter().find(|(_, forbidden)| *forbidden) {
         return Err(refuse(Refusal::Scope, format!("{label} cannot set {field}.")));
     }
     Ok(())
+}
+
+/// Only the background coordinator's `high` priority is allowed (behind the
+/// `coordinator_critical_suggestions` kill switch); every other creation
+/// priority, including `critical`, stays refused.
+fn priority_forbidden(priority: Option<&str>, allow_high: bool) -> bool {
+    match priority {
+        None => false,
+        Some(value) => !(allow_high && value == "high"),
+    }
 }
 
 /// Where a background creation lands. A request that names another product, or
@@ -116,12 +126,14 @@ impl WorkDb {
                     "CI judgement events permit only the matching gatekeeper resolution.",
                 ));
             }
+            let high_priority_allowed =
+                crate::placement_switch::enabled(tx, crate::flags::COORDINATOR_CRITICAL_SUGGESTIONS_KEY)?;
             let mut detail = serde_json::to_value(&request)?;
             let mut release_execution_ids = Vec::new();
             let (response, kind, target) = match request {
                 FrontendRequest::UpdateWorkItem { id, patch } => {
                     let id = task_id(tx, &id)?;
-                    scoped_task(tx, event, &id)?;
+                    let task = scoped_task(tx, event, &id)?;
                     // Scope edits must not clear human-only holds, change PR
                     // ownership, or turn an unrelated follow-up into live work.
                     let fields = serde_json::to_value(&patch)?;
@@ -129,16 +141,35 @@ impl WorkDb {
                         if value.is_null() || (field == "force_shrink" && value == false) {
                             continue;
                         }
-                        if !matches!(
-                            field.as_str(),
-                            "name"
-                                | "description"
-                                | "effort_level"
-                                | "effort_matched_rule"
-                                | "effort_reasons"
-                                | "autostart"
-                                | "target_repo_remote_url"
-                        ) {
+                        if field == "priority" {
+                            if crate::critical_priority::is_critical(&task.priority) {
+                                return Err(refuse(
+                                    Refusal::Scope,
+                                    "Background updates cannot change the priority of a critical item.",
+                                ));
+                            }
+                            // A chain root's priority cascades onto its open revisions.
+                            if task.kind != TaskKind::Revision
+                                && crate::chain_helpers::has_open_critical_revision(tx, &id)?
+                            {
+                                return Err(refuse(
+                                    Refusal::Scope,
+                                    "Background updates cannot change the priority of an item with a critical open revision.",
+                                ));
+                            }
+                        }
+                        let allowed_field =
+                            matches!(
+                                field.as_str(),
+                                "name"
+                                    | "description"
+                                    | "effort_level"
+                                    | "effort_matched_rule"
+                                    | "effort_reasons"
+                                    | "autostart"
+                                    | "target_repo_remote_url"
+                            ) || (field == "priority" && value.as_str() == Some("high") && high_priority_allowed);
+                        if !allowed_field {
                             return Err(refuse(
                                 Refusal::Scope,
                                 format!("Background updates cannot change {field}."),
@@ -179,7 +210,10 @@ impl WorkDb {
                             ("driver", input.driver.is_some()),
                             ("model_override", input.model_override.is_some()),
                             ("reasoning", input.reasoning.is_some()),
-                            ("priority", input.priority.is_some()),
+                            (
+                                "priority",
+                                priority_forbidden(input.priority.as_deref(), high_priority_allowed),
+                            ),
                         ],
                     )?;
                     // Force autostart=false on creation; enabling autostart
@@ -231,7 +265,10 @@ impl WorkDb {
                             ("driver", input.driver.is_some()),
                             ("model_override", input.model_override.is_some()),
                             ("reasoning", input.reasoning.is_some()),
-                            ("priority", input.priority.is_some()),
+                            (
+                                "priority",
+                                priority_forbidden(input.priority.as_deref(), high_priority_allowed),
+                            ),
                         ],
                     )?;
                     input.autostart = false;
@@ -276,7 +313,10 @@ impl WorkDb {
                             ("driver", input.driver.is_some()),
                             ("model_override", input.model_override.is_some()),
                             ("reasoning", input.reasoning.is_some()),
-                            ("priority", input.priority.is_some()),
+                            (
+                                "priority",
+                                priority_forbidden(input.priority.as_deref(), high_priority_allowed),
+                            ),
                             (
                                 "ci_fix",
                                 input.ci_fix

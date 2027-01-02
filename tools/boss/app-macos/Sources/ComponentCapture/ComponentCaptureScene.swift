@@ -121,6 +121,8 @@ enum ComponentCaptureRegistry {
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
         EngineHealthBannerComponentScene.scene,
+        CriticalPriorityComponentScene.scene,
+        GatekeeperPriorityUpdateComponentScene.scene,
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         TokenUsageRoutingComponentScene.scene,

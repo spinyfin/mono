@@ -206,6 +206,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     case linkBossBug
     case fileBossBug
     case searchBossBugs
+    case requestCriticalPriority
     case unknown(String)
 
     init(rawValue: String) {
@@ -229,6 +230,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case "link_boss_bug": self = .linkBossBug
         case "file_boss_bug": self = .fileBossBug
         case "search_boss_bugs": self = .searchBossBugs
+        case "request_critical_priority": self = .requestCriticalPriority
         default: self = .unknown(rawValue)
         }
     }
@@ -254,6 +256,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "link_boss_bug"
         case .fileBossBug: return "file_boss_bug"
         case .searchBossBugs: return "search_boss_bugs"
+        case .requestCriticalPriority: return "request_critical_priority"
         case .unknown(let raw): return raw
         }
     }
@@ -274,6 +277,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "Existing bug"
         case .fileBossBug: return "Filed bug"
         case .searchBossBugs: return "Searched Boss bugs"
+        case .requestCriticalPriority: return "Requested critical priority"
         case .probeLiveWorker: return "Probed worker"
         case .stopWorker: return "Stopped worker"
         case .restartWorker: return "Restarted worker"
@@ -299,6 +303,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .linkBossBug: return "link"
         case .fileBossBug: return "ladybug"
         case .searchBossBugs: return "magnifyingglass"
+        case .requestCriticalPriority: return "exclamationmark.triangle"
         case .probeLiveWorker: return "bubble.left.and.text.bubble.right"
         case .stopWorker: return "stop.circle"
         case .restartWorker: return "arrow.clockwise"
@@ -423,16 +428,27 @@ struct GatekeeperEventDetail: Identifiable, Equatable, Hashable, Sendable {
     }
 
     /// Deduplicated substantive action chips in chronological order.
-    var headlineActionChips: [GatekeeperActionKind] {
-        var seen: Set<GatekeeperActionKind> = []
-        var result: [GatekeeperActionKind] = []
+    var headlineActionChips: [GatekeeperHeadlineChip] {
+        var seen: Set<GatekeeperHeadlineChip> = []
+        var result: [GatekeeperHeadlineChip] = []
         for action in actions where action.actionKind.isHeadlineChip {
-            if seen.insert(action.actionKind).inserted {
-                result.append(action.actionKind)
+            let chip = GatekeeperHeadlineChip(
+                kind: action.actionKind,
+                label: GatekeeperActionDetailPresentation.parse(action: action).chipLabel
+            )
+            if seen.insert(chip).inserted {
+                result.append(chip)
             }
         }
         return result
     }
+}
+
+/// One collapsed-row chip. The label can differ between actions of one kind
+/// (a priority-only update is not an effort update).
+struct GatekeeperHeadlineChip: Hashable, Sendable {
+    let kind: GatekeeperActionKind
+    let label: String
 }
 
 /// Full reply payload for `GetGatekeeperDigest`.
@@ -909,11 +925,16 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
         case .updateEffort:
             let patch = object["patch"] as? [String: Any]
             let level = nonEmpty(patch?["effort_level"] as? String)
-            let summary = level.map { "Set effort to \($0)" }
+            let priority = nonEmpty(patch?["priority"] as? String)
+            let summary = [
+                level.map { "Set effort to \($0)" },
+                priority.map { "Set priority to \($0)" },
+            ].compactMap { $0 }.joined(separator: "\n")
+            let label = level == nil && priority != nil ? "Updated priority" : chipLabel
             return GatekeeperActionDetailPresentation(
-                chipLabel: chipLabel,
+                chipLabel: label,
                 systemImage: systemImage,
-                summaryText: summary,
+                summaryText: summary.isEmpty ? nil : summary,
                 rewrittenQuestionText: nil,
                 rewrittenExplanation: nil
             )

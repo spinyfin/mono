@@ -578,3 +578,119 @@ async fn typed_reads_withheld_from_the_background_coordinator_are_denied() {
     let reply = &child_requests(state, &open).await[0];
     assert_ne!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
 }
+
+fn critical_request_fixture() -> (TestServer, tempfile::TempDir, String) {
+    use rusqlite::params;
+    let (state, dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
+    let item = boss_engine_runtime::test_support::create_test_chore_manual(&state.work_db, product.id, "Main broken");
+    let execution = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&item.id)
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state, coordinator_spawn_token, created_at, started_at)
+             VALUES ('gk_test', ?1, ?2, ?3, 'declared_blocked', '{}', ?4, ?5, 'evaluating', 'spawn-secret', strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![
+                item.id,
+                item.product_id,
+                execution.id,
+                item.updated_at,
+                boss_work_db::gatekeeper::task_description_sha256(&item.description)
+            ],
+        )
+        .unwrap();
+    }
+    state.set_bg_coordinator_pid(Some(pid()));
+    (state, dir, item.id)
+}
+
+fn bind_critical_event(state: &TestServer) {
+    state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+}
+
+#[tokio::test]
+async fn background_critical_request_needs_active_event_switch_reason_and_cannot_resolve() {
+    let (state, _dir, item_id) = critical_request_fixture();
+    bind_critical_event(&state);
+    let reason_request = json!({
+        "type": "request_critical_priority",
+        "ids": [item_id],
+        "reason": "main has been failing since 09:00"
+    });
+    let reply = child_requests(state.clone(), std::slice::from_ref(&reason_request)).await;
+    assert_eq!(
+        reply[0]["payload"]["type"], "critical_priority_requested",
+        "{:?}",
+        reply[0]
+    );
+    let priority: String = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row("SELECT priority FROM tasks WHERE id = ?1", [&item_id], |row| row.get(0))
+        .unwrap();
+    assert_eq!(priority, "medium", "requesting critical must not change priority");
+    let actions = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap();
+    let action = actions
+        .iter()
+        .find(|action| action.action_kind == boss_protocol::GatekeeperActionKind::RequestCriticalPriority)
+        .expect("background critical request must record a gatekeeper action");
+    let detail: serde_json::Value = serde_json::from_str(&action.detail_json).unwrap();
+    assert_eq!(detail["item_ids"], json!([item_id]));
+    assert_eq!(detail["reason"], "main has been failing since 09:00");
+    assert_eq!(action.target_id, item_id);
+
+    // No bound evaluating event: denied before creating anything.
+    state.bind_gatekeeper_event(None);
+    let reply = child_requests(state.clone(), std::slice::from_ref(&reason_request)).await;
+    assert_eq!(reply[0]["payload"]["type"], "worker_tier_denied", "{:?}", reply[0]);
+
+    // Kill switch off: the reason form is refused.
+    bind_critical_event(&state);
+    state
+        .feature_flags
+        .set("coordinator_critical_suggestions", false)
+        .unwrap();
+    let reply = child_requests(state.clone(), std::slice::from_ref(&reason_request)).await;
+    assert_eq!(reply[0]["payload"]["type"], "worker_tier_denied", "{:?}", reply[0]);
+    state
+        .feature_flags
+        .set("coordinator_critical_suggestions", true)
+        .unwrap();
+
+    // A background request carrying `ask` is refused.
+    let ask_request = json!({
+        "type": "request_critical_priority",
+        "ids": [item_id],
+        "ask": "please set it critical",
+        "reason": "main has been failing since 09:00"
+    });
+    let reply = child_requests(state.clone(), std::slice::from_ref(&ask_request)).await;
+    assert_eq!(reply[0]["payload"]["type"], "worker_tier_denied", "{:?}", reply[0]);
+
+    // The background coordinator cannot resolve a critical request.
+    let resolve = json!({
+        "type": "resolve_critical_priority_request",
+        "id": "critical_request_forged",
+        "confirm": true
+    });
+    let reply = child_requests(state.clone(), std::slice::from_ref(&resolve)).await;
+    assert_eq!(reply[0]["payload"]["type"], "worker_tier_denied", "{:?}", reply[0]);
+}

@@ -102,7 +102,7 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertEqual(presentation.summaryText, "Correct repair accounting")
         XCTAssertEqual(detail.targetProductID(action.targetID), "prod_boss")
         XCTAssertEqual(detail.targetProductID(base.event.workItemID), base.event.productID)
-        XCTAssertTrue(detail.headlineActionChips.contains(.fileBossBug))
+        XCTAssertTrue(detail.headlineActionChips.map(\.kind).contains(.fileBossBug))
         let capped = GatekeeperAction(
             id: "action_cap", gatekeeperEventID: base.id,
             actionKind: GatekeeperActionKind(rawValue: "boss_bug_limit"), createdAt: "1",
@@ -526,6 +526,23 @@ final class GatekeeperDigestTests: XCTestCase {
         )
         XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: effortAction).summaryText, "Set effort to high")
 
+        let priorityAction = GatekeeperAction(
+            id: "gka_pri",
+            gatekeeperEventID: "gk_1",
+            actionKind: .updateEffort,
+            createdAt: "1796399000",
+            detailJSON: #"{"patch":{"priority":"high"}}"#,
+            targetID: "task_1"
+        )
+        let parsedPriority = GatekeeperActionDetailPresentation.parse(action: priorityAction)
+        XCTAssertEqual(parsedPriority.summaryText, "Set priority to high")
+        XCTAssertEqual(parsedPriority.chipLabel, "Updated priority")
+        let priorityDetail = GatekeeperEventDetail(
+            event: makeDetail(id: "gk_pri", createdAt: 1_796_399_000, disposition: .pushedBack).event,
+            actions: [priorityAction]
+        )
+        XCTAssertEqual(priorityDetail.headlineActionChips.map(\.label), ["Updated priority"])
+
         let notesAction = GatekeeperAction(
             id: "gka_notes",
             gatekeeperEventID: "gk_1",
@@ -550,7 +567,7 @@ final class GatekeeperDigestTests: XCTestCase {
                 GatekeeperAction(id: "a5", gatekeeperEventID: "gk_chips", actionKind: .createPrerequisite, createdAt: "1796399004", detailJSON: "{}", targetID: "task_2"),
             ]
         )
-        XCTAssertEqual(detail.headlineActionChips, [.updateBrief, .createPrerequisite])
+        XCTAssertEqual(detail.headlineActionChips.map(\.kind), [.updateBrief, .createPrerequisite])
     }
 
     // MARK: - Wire parsing and EngineClient requests

@@ -62,9 +62,10 @@ def permitted(payload, root):
             return False
         verbs = {
             "task": {"show", "list", "by-pr", "by-exec", "executions", "create", "update",
-                     "create-revision", "depend", "move", "park", "unpark", "comment", "bind-pr"},
+                     "create-revision", "depend", "move", "park", "unpark", "comment", "bind-pr",
+                     "request-critical"},
             "chore": {"show", "list", "create", "update", "depend", "move", "park", "unpark", "comment",
-                      "bind-pr"},
+                      "bind-pr", "request-critical"},
             "project": {"show", "list", "deps", "plan-runs"},
             "product": {"show", "list"},
             "gatekeeper": {"show", "resolve", "digest", "notes", "followup", "bug", "pr-content", "repair", "human-gate"},

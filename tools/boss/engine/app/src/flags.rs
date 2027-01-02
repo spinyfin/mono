@@ -7,6 +7,14 @@ use boss_feature_flags::{
 };
 
 boss_feature_flags::declare_flags! {
+    pub const COORDINATOR_CRITICAL_SUGGESTIONS: KillSwitch = KillSwitch {
+        name: "coordinator_critical_suggestions",
+        category: "coordinator",
+        description: "Let a coordinator, including the background one, suggest critical priority with its own reason for the owner to confirm in the app, and let the background coordinator set `high` priority on create and update. DEFAULT ON. Turn off to accept only the owner's verbatim ask, from the interactive coordinator and refuse background `high` priority.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: FlagDate::new(2027, 1, 2),
+    };
     pub const DOCUMENT_ANSWER_PROPOSALS: KillSwitch = KillSwitch {
         name: "document_answer_proposals",
         category: "comments",

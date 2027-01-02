@@ -763,7 +763,9 @@ pub(crate) async fn run_project_command(command: ProjectCommand, ctx: &RunContex
 pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
     match command {
-        TaskCommand::RequestCritical { ids, ask } => request_critical(&mut client, ctx, ids, ask).await,
+        TaskCommand::RequestCritical { ids, justification } => {
+            request_critical(&mut client, ctx, ids, justification).await
+        }
         TaskCommand::Create(args) => {
             // `--automation`: the triage agent's create path. The produced
             // task is product-level (no project) and routed to the automations
@@ -950,7 +952,9 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
 pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -> Result<(), CliError> {
     let mut client = connect_for_work(ctx).await?;
     match command {
-        ChoreCommand::RequestCritical { ids, ask } => request_critical(&mut client, ctx, ids, ask).await,
+        ChoreCommand::RequestCritical { ids, justification } => {
+            request_critical(&mut client, ctx, ids, justification).await
+        }
         ChoreCommand::Create(args) => {
             let product = resolve_product(&mut client, args.product, ctx).await?;
             let name = required_text(args.name, "Chore name", ctx)?;
@@ -2469,11 +2473,12 @@ async fn request_critical(
     client: &mut BossClient,
     ctx: &RunContext,
     ids: Vec<String>,
-    ask: String,
+    justification: CriticalJustificationArgs,
 ) -> Result<(), CliError> {
+    let CriticalJustificationArgs { ask, reason } = justification;
     let id = rpc_call!(
         client,
-        FrontendRequest::RequestCriticalPriority { ids, ask },
+        FrontendRequest::RequestCriticalPriority { ids, ask, reason },
         "critical priority request",
         FrontendEvent::CriticalPriorityRequested { id } => id,
     )?;

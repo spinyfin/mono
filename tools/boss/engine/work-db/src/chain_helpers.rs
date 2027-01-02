@@ -961,6 +961,22 @@ pub(crate) fn cascade_project_id_to_revisions(
     Ok(())
 }
 
+/// Whether any revision that [`cascade_priority_to_open_revisions`] would
+/// overwrite is currently `critical`.
+pub(crate) fn has_open_critical_revision(conn: &Connection, root_id: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT priority FROM tasks
+         WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+    )?;
+    for rev_id in collect_chain_revision_ids(conn, root_id)? {
+        let priority: Option<String> = stmt.query_row([&rev_id], |row| row.get(0)).optional()?;
+        if priority.is_some_and(|p| crate::critical_priority::is_critical(&p)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Propagate a chain root's priority to every open (non-deleted, non-terminal)
 /// revision in its chain.
 ///

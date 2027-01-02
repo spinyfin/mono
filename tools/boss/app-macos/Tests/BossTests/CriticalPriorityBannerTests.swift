@@ -43,6 +43,18 @@ final class CriticalPriorityBannerTests: XCTestCase {
         XCTAssertTrue(model.criticalPriorityRequests.isEmpty)
     }
 
+    func testAReasonIsShownAsTheCoordinatorsSuggestionNotTheOwnersAsk() throws {
+        let raw: [String: Any] = [
+            "id": "request", "reason": "main is failing", "expires_at": 123.0,
+            "items": [["id": "fix", "name": "Fix main"]]
+        ]
+        XCTAssertEqual(
+            try XCTUnwrap(CriticalPriorityRequest(raw)).justification,
+            .coordinatorSuggestion("main is failing")
+        )
+        XCTAssertEqual(try request().justification, .ownerAsk("Please set the release fixes to critical."))
+    }
+
     func testMalformedItemsAreNotSilentlyOmittedFromConfirmation() {
         XCTAssertNil(CriticalPriorityRequest([
             "id": "request", "ask": "critical", "expires_at": 123.0,
