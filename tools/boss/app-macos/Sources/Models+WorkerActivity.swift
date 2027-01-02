@@ -110,6 +110,9 @@ struct WorkerLiveState {
     /// GitHub PR URL bound to the work item; updates when a PR is opened
     /// mid-run.
     let prURL: String?
+    /// Engine-reported driver slug for this run (`openrouter`, `bedrock`,
+    /// `claude`, …). `nil` only for payloads from an older engine.
+    let driver: String?
     /// Token-experiment arms recorded when the run launched.
     let experiments: WorkerExperiments
 
@@ -168,6 +171,7 @@ struct WorkerLiveState {
         productId: String? = nil,
         productName: String? = nil,
         prURL: String? = nil,
+        driver: String? = nil,
         experiments: WorkerExperiments = .notRecorded,
         conversationFeed: Bool = false
     ) {
@@ -206,6 +210,7 @@ struct WorkerLiveState {
         self.productId = productId
         self.productName = productName
         self.prURL = prURL
+        self.driver = driver
         self.experiments = experiments
     }
 
@@ -288,6 +293,7 @@ extension WorkerLiveState: Hashable {
             && lhs.productId == rhs.productId
             && lhs.productName == rhs.productName
             && lhs.prURL == rhs.prURL
+            && lhs.driver == rhs.driver
             && lhs.experiments == rhs.experiments
     }
 
@@ -325,6 +331,7 @@ extension WorkerLiveState: Hashable {
         hasher.combine(productId)
         hasher.combine(productName)
         hasher.combine(prURL)
+        hasher.combine(driver)
         hasher.combine(experiments)
     }
 }

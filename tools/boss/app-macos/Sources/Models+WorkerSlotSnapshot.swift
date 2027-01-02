@@ -99,12 +99,18 @@ struct WorkerHeaderWorkLinks: Equatable {
 }
 
 /// Slim live-state slice that the Agents slot header actually paints.
-/// `WorkerLiveState` carries extra fields (`model`, `shellPid`,
-/// `currentTool`, …) the slot view never reads; folding
+/// `WorkerLiveState` carries extra fields (`shellPid`, `currentTool`,
+/// `lastToolEndedAt`, …) the slot view never reads; folding
 /// the whole struct into the snapshot would re-evaluate every slot on
-/// those unused writes.
+/// those unused writes. `driver` and `model` are included because the
+/// header shows the running driver and model.
 struct WorkerSlotLiveSlice: Equatable {
     let name: String?
+    /// Authoritative driver slug from the engine (`openrouter`, `bedrock`, …).
+    let driver: String?
+    /// Authoritative model id from the engine; empty or `"unknown"` before the
+    /// running model is known.
+    let model: String
     let activity: WorkerActivity
     let liveStatus: String?
     let recoveryReason: String?
@@ -149,6 +155,8 @@ struct WorkerSlotLiveSlice: Equatable {
 
     init(_ live: WorkerLiveState) {
         self.name = live.name
+        self.driver = live.driver
+        self.model = live.model
         self.activity = live.activity
         self.liveStatus = live.liveStatus
         self.recoveryReason = live.recoveryReason
@@ -174,6 +182,10 @@ struct WorkerSlotLiveSlice: Equatable {
         self.productName = live.productName
         self.prURL = live.prURL
         self.experiments = live.experiments
+    }
+
+    var workerIdentity: WorkerModelIdentity {
+        WorkerModelIdentity(driver: driver, model: model)
     }
 
     var badgeType: AgentType { AgentType.resolve(wire: agentType, reviewStage: reviewStage, executionKind: executionKind) }
@@ -250,6 +262,16 @@ struct WorkerSlotSnapshot: @MainActor Equatable {
     }
 
     var badgeType: AgentType { live?.badgeType ?? .unknown }
+    /// Driver + model identity shown in the pane header. `nil` for finished
+    /// panes with no live state or when the engine has sent neither value.
+    var workerIdentity: WorkerModelIdentity? {
+        guard let identity = live?.workerIdentity, !identity.isEmpty else { return nil }
+        return identity
+    }
+    /// The header's third row is drawn when it has work links or a driver/model.
+    var hasHeaderMetadataLine: Bool {
+        headerWorkLinks != nil || workerIdentity != nil
+    }
     var isExited: Bool { live?.isExited == true }
     var isViewerMissing: Bool { runId != nil && session == nil && !isPlaceholder && !isConversation }
 

@@ -279,6 +279,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
     /// `testRenderedLiveStateFieldsFlipEquality` or the dedicated hung-warning test.
     private static let renderedLiveStateFieldNames: Set<String> = [
         "name",
+        "driver",
+        "model",
         "activity",
         "liveStatus",
         "recoveryReason",
@@ -311,7 +313,6 @@ final class WorkerSlotSnapshotTests: XCTestCase {
     private static let nonRenderedLiveStateFieldNames: Set<String> = [
         "slotId",
         "runId",
-        "model",
         "shellPid",
         "currentTool",
         "lastToolEndedAt",
@@ -377,7 +378,6 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         let variants: [WorkerLiveState] = [
             Self.makeLiveState(slotId: 9),
             Self.makeLiveState(runId: "exec-other"),
-            Self.makeLiveState(model: "other-model"),
             Self.makeLiveState(shellPid: 99),
             Self.makeLiveState(currentTool: "Bash"),
             Self.makeLiveState(lastToolEndedAt: "2026-09-01T00:00:00Z"),
@@ -486,6 +486,8 @@ final class WorkerSlotSnapshotTests: XCTestCase {
 
         let flips: [(String, WorkerLiveState)] = [
             ("name", Self.makeLiveState(name: "Worf")),
+            ("driver", Self.makeLiveState(driver: "openrouter")),
+            ("model", Self.makeLiveState(model: "amazon/ergo-1.0")),
             ("activity", Self.makeLiveState(activity: .idle)),
             ("liveStatus", Self.makeLiveState(liveStatus: "something else")),
             ("recoveryReason", Self.makeLiveState(recoveryStatus: "recovering from API error")),
@@ -998,6 +1000,65 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         XCTAssertEqual(live.activity.agentsPaneLabel, "Starting")
     }
 
+    // MARK: - Header driver and model identity
+
+    func testWorkerModelDisplayUsesPlainNamesAndKeepsUnknownIDs() {
+        XCTAssertEqual(WorkerModelDisplay.driverName("openrouter"), "OpenRouter")
+        XCTAssertEqual(WorkerModelDisplay.driverName("bedrock"), "Bedrock")
+        XCTAssertEqual(WorkerModelDisplay.driverName(nil), nil)
+        XCTAssertEqual(WorkerModelDisplay.modelName("amazon/ergo-1.0"), "Ergo 1.0")
+        XCTAssertEqual(WorkerModelDisplay.modelName("global.amazon.ergo-1.0"), "Ergo 1.0")
+        XCTAssertEqual(WorkerModelDisplay.modelName("amazon-bedrock/global.amazon.ergo-1.0"), "Ergo 1.0")
+        XCTAssertEqual(WorkerModelDisplay.modelName("deepseek/deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash")
+        XCTAssertEqual(WorkerModelDisplay.modelName("openrouter/deepseek/deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-opus-4-7"), "Opus 4.7")
+        XCTAssertEqual(WorkerModelDisplay.modelName("gpt-6.1-sol"), "GPT-6.1 Sol")
+        XCTAssertEqual(WorkerModelDisplay.modelName("some-vendor/new-model-9"), "some-vendor/new-model-9")
+        XCTAssertNil(WorkerModelDisplay.modelName(""))
+        XCTAssertNil(WorkerModelDisplay.modelName("   "))
+        XCTAssertNil(WorkerModelDisplay.modelName("unknown"))
+    }
+
+    func testHeaderIdentityShowsDriverAndModelAndDriverOnlyBeforeKnown() {
+        let openRouter = Self.makeLiveState(model: "amazon/ergo-1.0", driver: "openrouter")
+        let openRouterSnap = WorkerSlotSnapshot.build(
+            slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: openRouter
+        )
+        XCTAssertEqual(openRouterSnap.workerIdentity?.displayText, "OpenRouter · Ergo 1.0")
+        XCTAssertEqual(openRouterSnap.workerIdentity?.tooltip, "OpenRouter · amazon/ergo-1.0")
+        XCTAssertEqual(openRouterSnap.workerIdentity?.accessibilityLabel, "Driver OpenRouter, model Ergo 1.0")
+        XCTAssertTrue(openRouterSnap.hasHeaderMetadataLine)
+
+        let bedrock = Self.makeLiveState(model: "global.amazon.ergo-1.0", driver: "bedrock")
+        let bedrockSnap = WorkerSlotSnapshot.build(
+            slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: bedrock
+        )
+        XCTAssertEqual(bedrockSnap.workerIdentity?.displayText, "Bedrock · Ergo 1.0")
+
+        let pending = Self.makeLiveState(model: "", driver: "openrouter")
+        let pendingSnap = WorkerSlotSnapshot.build(
+            slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: pending
+        )
+        XCTAssertEqual(pendingSnap.workerIdentity?.displayText, "OpenRouter")
+        XCTAssertEqual(pendingSnap.workerIdentity?.accessibilityLabel, "Driver OpenRouter")
+        XCTAssertTrue(pendingSnap.hasHeaderMetadataLine)
+    }
+
+    func testParseWorkerLiveStateReadsDriverAndAllowsMissingModel() throws {
+        let client = EngineClient(socketPath: "/tmp/driver-parse-\(UUID().uuidString).sock")
+        let live = try XCTUnwrap(client.parseWorkerLiveState([
+            "slot_id": 1, "run_id": "run-driver", "model": "amazon/ergo-1.0",
+            "driver": "openrouter", "activity": "working",
+        ]))
+        XCTAssertEqual(live.driver, "openrouter")
+        XCTAssertEqual(WorkerSlotLiveSlice(live).workerIdentity.displayText, "OpenRouter · Ergo 1.0")
+        let pending = try XCTUnwrap(client.parseWorkerLiveState([
+            "slot_id": 2, "run_id": "run-pending", "driver": "bedrock", "activity": "spawning",
+        ]))
+        XCTAssertEqual(pending.driver, "bedrock")
+        XCTAssertEqual(WorkerSlotLiveSlice(pending).workerIdentity.displayText, "Bedrock")
+    }
+
     // MARK: - Header work-item / PR links
 
     func testHeaderWorkLinksShowsTaskAndPR() {
@@ -1262,6 +1323,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         productId: String? = nil,
         productName: String? = nil,
         prURL: String? = nil,
+        driver: String? = nil,
         experiments: WorkerExperiments = .notRecorded,
         conversationFeed: Bool = false
     ) -> WorkerLiveState {
@@ -1299,6 +1361,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             productId: productId,
             productName: productName,
             prURL: prURL,
+            driver: driver,
             experiments: experiments,
             conversationFeed: conversationFeed
         )

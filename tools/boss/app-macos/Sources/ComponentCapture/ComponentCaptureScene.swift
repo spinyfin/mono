@@ -169,6 +169,8 @@ enum ComponentCaptureRegistry {
         CoordinatorIntSettingsComponentScene.scene,
         WorkerConversationComponentScene.scene,
         WorkerActivityComponentScene.scene,
+        WorkerPaneHeaderComponentScene.scene,
+        WorkerPaneHeaderComponentScene.scene,
         ToolRunComponentScene.scene,
         TaskChecklistComponentScene.scene,
     ]

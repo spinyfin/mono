@@ -22,6 +22,7 @@ fn live(slot: u8, run: &str) -> LiveWorkerState {
         name: format!("Persona for {run}"),
         run_id: run.into(),
         model: "opus".into(),
+        driver: None,
         shell_pid: 0,
         last_event_at: None,
         current_tool: None,

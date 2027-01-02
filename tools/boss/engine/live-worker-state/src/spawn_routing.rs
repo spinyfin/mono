@@ -29,12 +29,15 @@ pub fn attributed_pool_label(kind: ExecutionKind, has_source_automation: bool) -
 /// dispatch can populate [`boss_protocol::LiveWorkerState::pool`] / [`boss_protocol::LiveWorkerState::kind`]
 /// without growing the register-spawn arity further. Both fields are `None`
 /// for tests and any spawn path that does not know them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(bon::Builder, Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveSpawnRouting {
     /// Attributed pool (`"main"` / `"automation"` / `"review"`).
     pub pool: Option<String>,
     /// Execution kind snake_case string (see [`ExecutionKind::as_str`]).
     pub kind: Option<String>,
+    /// Driver slug the run actually launched on (e.g. `"bedrock"`,
+    /// `"openrouter"`, `"claude"`). `None` for tests that do not name one.
+    pub driver: Option<String>,
     /// `Some(true)` for a local worker hosted in a tmux session, stamped
     /// at spawn (or read from the durable run row on re-adoption).
     /// `Some(false)` marks a local run whose durable tmux stamp is missing —
@@ -44,9 +47,11 @@ pub struct LiveSpawnRouting {
     pub tmux_hosted: Option<bool>,
     /// Badge type, project, host, and start-time stamps. Empty for tests and
     /// spawn paths without a work item.
+    #[builder(default)]
     pub metadata: LiveWorkerMetadata,
     /// The run's driver can move a call to the background according to its
     /// transcript, so a restored `Yielded` checkpoint may be such a call.
+    #[builder(default)]
     pub restores_backgrounded_yields: bool,
 }
 
@@ -63,6 +68,7 @@ impl LiveSpawnRouting {
         Self {
             pool: Some(pool.into()),
             kind: Some(kind.into()),
+            driver: None,
             tmux_hosted: None,
             metadata: LiveWorkerMetadata::default(),
             restores_backgrounded_yields: false,
@@ -75,6 +81,7 @@ impl LiveSpawnRouting {
         Self {
             pool,
             kind: Some(kind.into()),
+            driver: None,
             tmux_hosted: Some(tmux_hosted),
             metadata: LiveWorkerMetadata::default(),
             restores_backgrounded_yields: false,
@@ -92,6 +99,12 @@ impl LiveSpawnRouting {
     /// Attach the engine-resolved metadata (see `live_worker_metadata`).
     pub fn with_metadata(mut self, metadata: LiveWorkerMetadata) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Stamp the driver slug the run actually launched on.
+    pub fn with_driver(mut self, driver: Option<impl Into<String>>) -> Self {
+        self.driver = driver.map(Into::into);
         self
     }
 }

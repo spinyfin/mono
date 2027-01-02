@@ -1422,14 +1422,20 @@ async fn register_remote_worker_slot(server_state: &Arc<ServerState>, run_id: &s
             0,
             binding,
             ClaudeDriver.capabilities().provides(Capability::AwaitingInputSignal),
-            boss_engine_live_worker_state::LiveSpawnRouting::new(pool, execution.kind.as_str()).with_metadata(
-                boss_engine_runtime::live_worker_metadata::resolve_with_automation(
+            boss_engine_live_worker_state::LiveSpawnRouting::new(pool, execution.kind.as_str())
+                .with_driver(Some(
+                    execution
+                        .driver
+                        .clone()
+                        .filter(|slug| !slug.trim().is_empty())
+                        .unwrap_or_else(|| "claude".to_owned()),
+                ))
+                .with_metadata(boss_engine_runtime::live_worker_metadata::resolve_with_automation(
                     &server_state.work_db,
                     &execution,
                     &host,
                     has_source_automation,
-                ),
-            ),
+                )),
         );
         tracing::info!(
             run_id,

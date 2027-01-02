@@ -1159,6 +1159,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
             // placeholder still surface it on the wire. Pool may be
             // `None` for tests that never set `StartWorkerInput.pool`.
             crate::live_worker_state::LiveSpawnRouting::new_with_hosting(input.pool, input.execution_kind, true)
+                .with_driver(Some(input.driver.descriptor().name))
                 .with_metadata(boss_protocol::LiveWorkerMetadata {
                     // The driver being launched is known here; the durable
                     // record the metadata resolver reads may not be yet.

@@ -49,6 +49,12 @@ pub(crate) async fn register_adopted_live_state<S>(
         binding,
         awaiting_input_capable,
         LiveSpawnRouting::new_with_hosting(Some(pool.to_owned()), execution.kind.as_str(), true)
+            .with_driver(
+                driver
+                    .as_ref()
+                    .map(|driver| driver.descriptor().name.to_owned())
+                    .or_else(|| execution.driver.clone().filter(|slug| !slug.trim().is_empty())),
+            )
             .with_metadata(crate::live_worker_metadata::resolve_with_automation(
                 work_db,
                 execution,

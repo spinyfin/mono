@@ -201,6 +201,12 @@ pub struct LiveWorkerState {
     /// this with that authoritative value. Absent model on the hook
     /// (Codex stdout `thread.started`) leaves the launch default in place.
     pub model: String,
+    /// Driver slug the worker actually runs on (e.g. `"claude"`, `"codex"`,
+    /// `"bedrock"`, `"openrouter"`). Surfaced so the app can name the driver
+    /// without inferring it from the model id. `None` for payloads from an
+    /// older engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
     /// Tmux pane pid (`#{pane_pid}`). `0` for remote workers or before
     /// the local pane pid has been registered.
     pub shell_pid: i32,
@@ -570,6 +576,7 @@ impl LiveWorkerState {
             experiments: Default::default(),
             run_id,
             model: model.into(),
+            driver: None,
             shell_pid,
             last_event_at: None,
             current_tool: None,
@@ -769,6 +776,7 @@ mod tests {
             name: "Riker".into(),
             run_id: "run-7".into(),
             model: "claude-sonnet-4-6".into(),
+            driver: Some("claude".into()),
             shell_pid: 12345,
             last_event_at: Some("2026-05-06T12:00:00Z".into()),
             current_tool: Some("Bash".into()),
@@ -845,6 +853,7 @@ mod tests {
             name: "Worf".into(),
             run_id: "run-9".into(),
             model: "claude-opus-4-7".into(),
+            driver: None,
             shell_pid: 0,
             last_event_at: Some("2026-05-06T12:00:00Z".into()),
             current_tool: None,
