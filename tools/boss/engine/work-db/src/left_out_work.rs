@@ -761,12 +761,32 @@ pub(crate) fn apply_answers_in_tx(
 const BULK_FILE_ALL: &str = "File all";
 const BULK_DROP_ALL: &str = "Drop all";
 const EXPLANATION: &str = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+const SINGLE_ITEM_EXPLANATION: &str = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
 /// The `detail` of an item for work the worker proposed to leave out. Items for
 /// rejected findings carry their own.
 pub(crate) const SCOPE_ITEM_DETAIL: &str = "Proposed as deferred scope.";
 
 fn choices() -> Vec<String> {
     [LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX].map(str::to_owned).to_vec()
+}
+
+/// Bulk actions only make sense with more than one item; a single item's own
+/// choices are enough.
+fn bulk_labels_for(item_count: usize) -> Vec<String> {
+    if item_count <= 1 {
+        return Vec::new();
+    }
+    [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+fn explanation_for(item_count: usize) -> String {
+    if item_count == 1 {
+        SINGLE_ITEM_EXPLANATION.to_owned()
+    } else {
+        EXPLANATION.to_owned()
+    }
 }
 
 pub(crate) fn is_left_out_choices(offered: &[String]) -> bool {
@@ -802,13 +822,12 @@ pub(crate) fn offer_outcomes(conn: &Connection, mut question: OperatorQuestion) 
     } = &mut question.answer_type
     {
         *offered = choices();
-        *bulk_labels = [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
-            .map(str::to_owned)
-            .to_vec();
+        let item_count = items.len();
+        *bulk_labels = bulk_labels_for(item_count);
         for item in items {
             item.recommended_choice = None;
         }
-        question.explanation = EXPLANATION.to_owned();
+        question.explanation = explanation_for(item_count);
     }
     Ok(question)
 }
@@ -1194,17 +1213,16 @@ pub(crate) fn raise_leftover_in_tx(
         Some(number) => format!("What happens to the work left out of #{number}?"),
         None => "What happens to the work left out of this PR?".to_owned(),
     };
+    let item_count = items.len();
     let question = OperatorQuestion {
         text,
         answer_type: OperatorAnswerType::PerItemChoice {
+            bulk_labels: bulk_labels_for(item_count),
             items,
             choices: choices(),
-            bulk_labels: [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
-                .map(str::to_owned)
-                .to_vec(),
             subject: resolve_question_subject(conn, &root)?,
         },
-        explanation: EXPLANATION.to_owned(),
+        explanation: explanation_for(item_count),
     };
     conn.execute(
         "INSERT INTO operator_questions

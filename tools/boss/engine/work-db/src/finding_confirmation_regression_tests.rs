@@ -2276,7 +2276,11 @@ fn scope_disposition_requires_owner_confirmation() {
             panic!("scope confirmation must be a structured PerItemChoice");
         };
         assert_eq!(choices, &[LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX]);
-        assert_eq!(bulk_labels, &["File all", "Drop all", SCOPE_BULK_FIX_ALL]);
+        assert!(bulk_labels.is_empty(), "one item needs no bulk actions");
+        assert_eq!(
+            question.explanation,
+            "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+        );
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "C1");
         assert_eq!(items[0].severity.as_deref(), Some("medium"));
@@ -2488,6 +2492,10 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         };
         assert_eq!(choices, &[LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX]);
         assert_eq!(bulk_labels, &["File all", "Drop all", SCOPE_BULK_FIX_ALL]);
+        assert_eq!(
+            stored.explanation,
+            "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+        );
         assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(4315));
         assert_eq!(items.len(), 2);
 
