@@ -58,12 +58,7 @@ pub fn evaluate_merge_gates(
             "Address the requested review changes before merging.".to_owned(),
         ));
     }
-    if task.status == TaskStatus::Blocked
-        && matches!(
-            task.blocked_reason.as_deref(),
-            Some("awaiting_operator_answer" | "question_dismissed")
-        )
-    {
+    if task.status == TaskStatus::Blocked && task.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
         return Err((
             MergeRefusalReason::OpenQuestion,
             "Answer the open question on this item before merging.".to_owned(),
@@ -78,6 +73,10 @@ pub fn evaluate_merge_gates(
         );
     if task.status != TaskStatus::InReview && !is_conflict_blocked && !is_ci_blocked {
         let (reason, message) = match (task.status == TaskStatus::Blocked, task.blocked_reason.as_deref()) {
+            (true, Some("question_dismissed")) => (
+                MergeRefusalReason::NotInReview,
+                "This item’s question was dismissed; start it again or move it back to Review before merging.",
+            ),
             (true, Some("review_feedback")) => (
                 MergeRefusalReason::ReviewFindings,
                 "Address the open review findings before merging.",

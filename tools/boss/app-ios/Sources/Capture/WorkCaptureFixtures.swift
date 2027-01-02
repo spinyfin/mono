@@ -213,7 +213,8 @@ struct FixtureBoardTransport: BoardTransport {
         case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
-            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
+            .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
+            .workDetailQuestionOpen:
             cards = Self.questionCards(productID: productID) + cards
         case .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded,
             .questionStuckPlanFindings:
@@ -905,6 +906,15 @@ struct FixtureBoardTransport: BoardTransport {
                 )
             ),
             makeCard(
+                id: Self.questionDismissedRootID, shortID: 1600,
+                title: "Reconcile conflicted pull requests after queue eviction",
+                section: .ready, sortKey: "0-0004a", reason: "Blocked", prNumber: 3717,
+                ciStatus: "fail", mergeReadiness: "Merge: waiting to resolve conflicts", mergeTone: "neutral",
+                merge: makeReadyMerge(
+                    sha: "1dbb486ba5b9", canMerge: false, state: .droppedOut, dropReason: .checksFailed,
+                    refusalReason: .notInReview,
+                    refusalDetail: "This item’s question was dismissed; start it again or move it back to Review before merging.")),
+            makeCard(
                 id: Self.mergeInProgressRootID,
                 shortID: 1597,
                 title: "Show elapsed timer on active cards",
@@ -1043,6 +1053,8 @@ struct FixtureBoardTransport: BoardTransport {
     static let mergeInProgressRootID = "task-ready-running"
     static let mergeBlockedRootID = "task-ready-failing-ci"
     static let mergeDroppedOutRootID = "task-ready-conflict"
+    static let questionDismissedRootID = "task-question-dismissed"
+    static let questionOpenMergeRootID = "task-q-open-merge"
     static let questionYesNoRootID = "task-q-yes-no"
     static let questionYesNoWaitRootID = "task-q-yes-no-wait"
     static let questionMultipleChoiceRootID = "task-q-multiple-choice"
@@ -1088,6 +1100,7 @@ struct FixtureBoardTransport: BoardTransport {
             (questionMultipleChoiceRootID, 1631, "Choose retry policy for board stream reconnects", 1492, "0|0006|f", false),
             (questionLinkPrereqRootID, 1632, "Wait for shared table layout helper", 1493, "0|0007|g", false),
             (questionResolvedRootID, 1633, "Confirm banner wording for unpaired devices", 1494, "0|0008|h", false),
+            (questionOpenMergeRootID, 1635, "Keep existing pairing link expiry window", 1495, "0|0009|i", false),
         ]
         return specs.map { spec in
             var card = Boss_Client_V1_NavigatorCard()
@@ -1105,6 +1118,10 @@ struct FixtureBoardTransport: BoardTransport {
                 card.mergeReadinessTone = "progress"
                 card.merge.state = .inQueue
                 card.merge.detail = "Queued behind PR #1480; paused on open question."
+            } else if spec.rootID == questionOpenMergeRootID {
+                (card.mergeReadiness, card.mergeReadinessTone) = ("Merge: paused", "attention")
+                (card.merge.state, card.merge.dropReason, card.merge.prHeadSha) = (.droppedOut, .blocked, "9f8e7d6c5b4a")
+                (card.merge.refusalReason, card.merge.refusalDetail) = (.openQuestion, "Answer the open question on this item before merging.")
             }
             card.ownerQuestions = fullQuestions(for: spec.rootID).map(summaryFromQuestion)
             return card
@@ -1126,7 +1143,7 @@ struct FixtureBoardTransport: BoardTransport {
             return choice
         }
         switch rootID {
-        case questionYesNoRootID:
+        case questionYesNoRootID, questionOpenMergeRootID:
             var q = Boss_Client_V1_OwnerQuestion()
             q.questionID = "oq-yes-no"
             q.workItemID = rootID
@@ -1146,6 +1163,9 @@ struct FixtureBoardTransport: BoardTransport {
                 Details:
                 Checked `pairing_invite.rs`: `INVITE_TTL_SECS = 900`. All existing unit tests expect 900s.
                 """
+            if rootID == questionOpenMergeRootID {
+                q.explanation = "Context:\nShortening the window to 5 minutes adds a copy-link timeout.\nRecommendation:\nKeep 15 minutes."
+            }
             q.answerChoices = [answerChoice("Yes"), answerChoice("No")]
             return [q]
         case questionYesNoWaitRootID:
@@ -1400,7 +1420,8 @@ struct FixtureBoardTransport: BoardTransport {
 
     static func summary(for workItemID: String) -> Boss_Client_V1_ReviewGuideSummary? {
         switch workItemID {
-        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
+        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID,
+            mergeDroppedOutRootID, questionDismissedRootID:
             var summary = Boss_Client_V1_ReviewGuideSummary()
             summary.state = .ready
             summary.readableVersionID = "ver-ready"
@@ -1419,7 +1440,8 @@ struct FixtureBoardTransport: BoardTransport {
 
     static func guide(for workItemID: String) -> Boss_Client_V1_ReviewGuide? {
         switch workItemID {
-        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID, mergeDroppedOutRootID:
+        case detailsGuideRootID, readyGuideRootID, mergeInProgressRootID, mergeBlockedRootID,
+            mergeDroppedOutRootID, questionDismissedRootID:
             var guide = Boss_Client_V1_ReviewGuide()
             guide.versionID = "ver-ready"
             guide.markdown = longGuideMarkdown

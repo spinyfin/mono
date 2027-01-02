@@ -157,7 +157,7 @@ pub fn work_item_merge_from_task(task: &Task, facts: &BoardMergeFacts) -> WorkIt
 
     if has_dropped_out_merge(task) {
         let drop_reason = classify_drop_reason(task);
-        let detail = clean_popover_text(task, "The previous merge request ended before merging.");
+        let detail = dropped_out_detail(task, can_merge);
         return WorkItemMerge {
             attempt_id,
             state: MergeState::DroppedOut.into(),
@@ -404,6 +404,22 @@ pub fn evaluate_eligibility(
     .map(|_| ())
 }
 
+fn dropped_out_detail(task: &Task, can_merge: bool) -> String {
+    let fallback = if can_merge || task.blocked_reason.as_deref() != Some("question_dismissed") {
+        "The previous merge request ended before merging."
+    } else {
+        ""
+    };
+    match task.merge_popover_status.as_ref() {
+        Some(popover)
+            if task.blocked_reason.as_deref() == Some("question_dismissed") && popover.stage != Stage::Ended =>
+        {
+            fallback.to_owned()
+        }
+        _ => clean_popover_text(task, fallback),
+    }
+}
+
 fn clean_popover_text(task: &Task, fallback: &str) -> String {
     let Some(popover) = task.merge_popover_status.as_ref() else {
         return fallback.to_owned();
@@ -556,6 +572,34 @@ mod tests {
     }
 
     #[test]
+    fn dropped_out_keeps_non_ended_detail_for_other_blockers() {
+        let mut task = base_ready_task();
+        task.status = TaskStatus::Blocked;
+        task.blocked_reason = Some("merge_blocked".into());
+        task.merge_blocking_state = Some(Box::new(
+            boss_protocol::MergeBlockingState::builder()
+                .kind("queue_rejected_ci")
+                .badge_label("Queue rejected: CI")
+                .status_line("Rejected")
+                .tooltip("Evicted.")
+                .build(),
+        ));
+        task.merge_popover_status = Some(
+            MergePopoverStatus::builder()
+                .stage(Stage::Requested)
+                .request_merge(false)
+                .summary("Merge: working")
+                .detail("Boss is working on the requirements for merging.")
+                .tone("progress")
+                .build(),
+        );
+        let merge = work_item_merge_from_task(&task, &facts_with_head("sha-123"));
+        assert_eq!(merge.state(), MergeState::DroppedOut);
+        assert!(!merge.can_merge);
+        assert_eq!(merge.detail, "Boss is working on the requirements for merging.");
+    }
+
+    #[test]
     fn active_waiting_queued_merged_and_dropped_out_states_map_cleanly() {
         let facts = facts_with_head("sha-123");
 
@@ -675,10 +719,43 @@ mod tests {
         let mut question = base_ready_task();
         question.status = TaskStatus::Blocked;
         question.blocked_reason = Some("awaiting_operator_answer".into());
+        let qm = work_item_merge_from_task(&question, &facts);
+        assert_eq!(qm.refusal_reason(), MergeRefusalReason::OpenQuestion);
         assert_eq!(
-            work_item_merge_from_task(&question, &facts).refusal_reason,
-            i32::from(MergeRefusalReason::OpenQuestion)
+            qm.refusal_detail,
+            "Answer the open question on this item before merging."
         );
+        let mut dismissed = question.clone();
+        dismissed.blocked_reason = Some("question_dismissed".into());
+        dismissed.merge_blocking_state = Some(Box::new(
+            boss_protocol::MergeBlockingState::builder()
+                .kind("queue_rejected_ci")
+                .badge_label("Queue rejected: CI")
+                .status_line("Rejected")
+                .tooltip("Evicted.")
+                .build(),
+        ));
+        dismissed.merge_popover_status = Some(
+            MergePopoverStatus::builder()
+                .stage(Stage::ConflictResolution)
+                .request_merge(false)
+                .summary("Merge: waiting to resolve conflicts")
+                .detail("The merge can be requested once this item is in review.")
+                .tone("neutral")
+                .build(),
+        );
+        let dm = work_item_merge_from_task(&dismissed, &facts);
+        assert!(!dm.can_merge && dm.detail.is_empty() && dm.state() == MergeState::DroppedOut);
+        assert!(
+            (dm.drop_reason(), dm.refusal_reason()) == (MergeDropReason::ChecksFailed, MergeRefusalReason::NotInReview)
+        );
+        assert_eq!(
+            dm.refusal_detail,
+            "This item’s question was dismissed; start it again or move it back to Review before merging."
+        );
+        (question.status, question.blocked_reason) = (TaskStatus::Active, None);
+        let am = work_item_merge_from_task(&question, &facts);
+        assert!(am.refusal_reason() == MergeRefusalReason::NotInReview && am.refusal_detail != qm.refusal_detail);
 
         let mut deletion = base_ready_task();
         deletion.status = TaskStatus::Blocked;

@@ -94,6 +94,8 @@ final class SimulatorCapture {
         case workDetailMergeInProgress = "work-detail-merge-in-progress"
         case workDetailMergeBlocked = "work-detail-merge-blocked"
         case workDetailMergeDroppedOut = "work-detail-merge-dropped-out"
+        case workDetailQuestionDismissed = "work-detail-question-dismissed"
+        case workDetailQuestionOpen = "work-detail-question-open"
         case workDetailNoScreenshots = "work-detail-no-screenshots"
         case workDetailOneScreenshot = "work-detail-one-screenshot"
         case workDetailManyScreenshots = "work-detail-many-screenshots"
@@ -131,6 +133,7 @@ final class SimulatorCapture {
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
             .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailQuestionDismissed, .workDetailQuestionOpen,
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
@@ -159,6 +162,8 @@ final class SimulatorCapture {
         case .workDetailMergeInProgress: presentedRoot = FixtureBoardTransport.mergeInProgressRootID
         case .workDetailMergeBlocked: presentedRoot = FixtureBoardTransport.mergeBlockedRootID
         case .workDetailMergeDroppedOut: presentedRoot = FixtureBoardTransport.mergeDroppedOutRootID
+        case .workDetailQuestionDismissed: presentedRoot = FixtureBoardTransport.questionDismissedRootID
+        case .workDetailQuestionOpen: presentedRoot = FixtureBoardTransport.questionOpenMergeRootID
         case .questionYesNo, .questionSending, .questionFailed, .questionConnectionLost,
             .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff:
             presentedRoot = FixtureBoardTransport.questionYesNoRootID
@@ -450,6 +455,7 @@ final class SimulatorCapture {
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
             .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailQuestionDismissed, .workDetailQuestionOpen,
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
@@ -487,6 +493,7 @@ final class SimulatorCapture {
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
             .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailQuestionDismissed, .workDetailQuestionOpen,
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
@@ -519,6 +526,7 @@ final class SimulatorCapture {
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
             .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailQuestionDismissed, .workDetailQuestionOpen,
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
@@ -589,6 +597,7 @@ final class SimulatorCapture {
             .workDetailMergeConfirmation, .workDetailMergeSending, .workDetailMergeRefused,
             .workDetailMergeConnectionLost, .workDetailMergeInProgress,
             .workDetailMergeBlocked, .workDetailMergeDroppedOut,
+            .workDetailQuestionDismissed, .workDetailQuestionOpen,
             .workDetailNoScreenshots, .workDetailOneScreenshot,
             .workDetailManyScreenshots, .workDetailScreenshotPair,
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
