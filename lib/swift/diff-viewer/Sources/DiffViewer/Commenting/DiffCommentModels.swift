@@ -94,7 +94,7 @@ package final class DiffCommentComposer: ObservableObject, Identifiable {
 
     package var draft: DiffCommentDraft {
         DiffCommentDraft(target: target, action: actionID, message: message,
-                         editedLines: collectsEditedLines ? editedLines : nil)
+                         editedLines: editedLines)
     }
 
     package func submit() {
@@ -155,8 +155,10 @@ package final class DiffConversationModel: ObservableObject, Identifiable {
     }
 }
 
-/// The conversations of one file whose lines are no longer in the diff.
+/// The conversations of one file whose lines are no longer in the diff, and
+/// unsent drafts whose lines went the same way.
 @MainActor
 package final class DiffMissingCommentsModel: ObservableObject {
     @Published package internal(set) var conversations: [DiffConversationModel] = []
+    @Published package internal(set) var drafts: [DiffCommentComposer] = []
 }

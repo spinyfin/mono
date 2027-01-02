@@ -13,6 +13,8 @@ public struct DiffInlineContent: Identifiable {
     public let address: DiffLineAddress
     /// The range the content belongs to, when it has one.
     public let range: DiffLineRange?
+    /// True when the content follows the file rather than a numbered line.
+    let followsFile: Bool
 
     let source: DiffInlineContentSource
     /// Set when the content reads everything it shows from the object this
@@ -26,6 +28,7 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = address
         self.range = nil
+        self.followsFile = false
         self.source = .swiftUI { AnyView(content()) }
     }
 
@@ -34,6 +37,18 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = range.last
         self.range = range
+        self.followsFile = false
+        self.source = .swiftUI { AnyView(content()) }
+    }
+
+    /// Content shown below the last drawable row of `file`, or below its
+    /// notice when it has no source lines.
+    public init<Content: View>(id: String, afterFile file: DiffFileID,
+                               @ViewBuilder content: @escaping @MainActor () -> Content) {
+        self.id = id
+        self.address = DiffLineAddress(file: file, side: .new, lineNumber: 0)
+        self.range = nil
+        self.followsFile = true
         self.source = .swiftUI { AnyView(content()) }
     }
 
@@ -43,6 +58,7 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = address
         self.range = nil
+        self.followsFile = false
         self.source = .appKit(appKitView)
     }
 
@@ -50,11 +66,21 @@ public struct DiffInlineContent: Identifiable {
         self.id = id
         self.address = range.last
         self.range = range
+        self.followsFile = false
+        self.source = .appKit(appKitView)
+    }
+
+    public init(id: String, afterFile file: DiffFileID, appKitView: NSView) {
+        self.id = id
+        self.address = DiffLineAddress(file: file, side: .new, lineNumber: 0)
+        self.range = nil
+        self.followsFile = true
         self.source = .appKit(appKitView)
     }
 
     var item: DiffInlineItem {
-        range.map { DiffInlineItem(id: id, range: $0) } ?? DiffInlineItem(id: id, address: address)
+        if followsFile { return DiffInlineItem(id: id, afterFile: address.file) }
+        return range.map { DiffInlineItem(id: id, range: $0) } ?? DiffInlineItem(id: id, address: address)
     }
 }
 

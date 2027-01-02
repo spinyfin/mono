@@ -175,7 +175,7 @@ package struct DiffFileRows: Sendable {
         var unknownInlineIDs: Set<String> = []
         var byRow: [Int: [DiffInlineItem]] = [:]
         if !inlineItems.isEmpty {
-            for item in inlineItems {
+            for item in inlineItems where !item.followsFile {
                 if let row = Self.row(side: item.address.side, lineNumber: item.address.lineNumber,
                                       hunks: built.hunks, extraOld: built.old, extraNew: built.new) {
                     validInlineIDs.insert(item.id)
@@ -190,6 +190,13 @@ package struct DiffFileRows: Sendable {
                     case .unknown:
                         unknownInlineIDs.insert(item.id)
                     }
+                }
+            }
+            let fileItems = inlineItems.filter(\.followsFile)
+            if !fileItems.isEmpty {
+                for item in fileItems { validInlineIDs.insert(item.id) }
+                if !isCollapsed, let last = rows.indices.last {
+                    byRow[last, default: []].append(contentsOf: fileItems)
                 }
             }
         }

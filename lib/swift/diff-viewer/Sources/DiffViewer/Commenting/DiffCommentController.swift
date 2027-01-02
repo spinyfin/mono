@@ -59,6 +59,9 @@ package final class DiffCommentController {
     private var absent: [String: DiffLineRange] = [:]
     private var structure: [StructureEntry] = []
     private var subscription: Task<Void, Never>?
+    /// False after `stop()`, so an in-flight send cannot touch the view or a
+    /// newer draft stored at the same target.
+    private var isActive = true
 
     private struct StructureEntry: Equatable {
         let id: String
@@ -92,6 +95,8 @@ package final class DiffCommentController {
     func stop() {
         subscription?.cancel()
         subscription = nil
+        isActive = false
+        view = nil
     }
 
     // MARK: Conversations
@@ -221,13 +226,24 @@ package final class DiffCommentController {
         }
 
         let activePlace = activeComposer?.place
+        var missingDraftsByFile: [DiffFileID: [DiffCommentComposer]] = [:]
         for draft in drafts.drafts() {
             guard case let .place(place) = draft.target, place != activePlace, !draft.isEmpty,
-                  view.hasCommentFile(place.range.file),
-                  DiffCommentPlacement.resolve(place, line: { view.commentLine(at: $0) }) == .placed
-            else { continue }
-            marks.append(DiffLineMark(id: DiffCommentID.draft(place), address: place.range.last,
-                                      symbol: "✎", accessibilityLabel: "Unsent draft"))
+                  view.hasCommentFile(place.range.file) else { continue }
+            switch DiffCommentPlacement.resolve(place, line: { view.commentLine(at: $0) }) {
+            case .placed:
+                marks.append(DiffLineMark(id: DiffCommentID.draft(place), address: place.range.last,
+                                          symbol: "✎", accessibilityLabel: "Unsent draft"))
+            case .unknown:
+                break
+            case .missing:
+                if missingByFile[place.range.file] == nil, missingDraftsByFile[place.range.file] == nil {
+                    missingOrder.append(place.range.file)
+                }
+                let composer = composers[draft.target]
+                    ?? makeComposer(target: draft.target, actions: backend.actions(for: place), draft: draft)
+                missingDraftsByFile[place.range.file, default: []].append(composer)
+            }
         }
 
         if let composer = activeComposer, let place = composer.place {
@@ -240,13 +256,14 @@ package final class DiffCommentController {
 
         var missingModels: [DiffFileID: DiffMissingCommentsModel] = [:]
         for file in missingOrder {
-            guard let models = missingByFile[file], let anchor = view.commentMissingAnchor(in: file) else {
-                continue
-            }
+            let conversations = missingByFile[file] ?? []
+            let draftComposers = missingDraftsByFile[file] ?? []
+            guard !conversations.isEmpty || !draftComposers.isEmpty else { continue }
             let list = missing[file] ?? DiffMissingCommentsModel()
-            if list.conversations.map(\.id) != models.map(\.id) { list.conversations = models }
+            if list.conversations.map(\.id) != conversations.map(\.id) { list.conversations = conversations }
+            if list.drafts.map(\.target) != draftComposers.map(\.target) { list.drafts = draftComposers }
             missingModels[file] = list
-            var item = DiffInlineContent(id: DiffCommentID.missing(file), address: anchor) {
+            var item = DiffInlineContent(id: DiffCommentID.missing(file), afterFile: file) {
                 DiffMissingCommentsList(model: list, style: style)
             }
             item.rootToken = ObjectIdentifier(list)
@@ -302,7 +319,8 @@ package final class DiffCommentController {
                 }
             }
         }
-        if let previous, previous !== next, !previous.isSubmitting, previous.error == nil {
+        if let previous, previous !== next, !previous.isSubmitting, previous.error == nil,
+           previous.draft.isEmpty {
             composers[previous.target] = nil
         }
         activeComposer = next
@@ -336,7 +354,22 @@ package final class DiffCommentController {
     }
 
     private func draftStoreChanged() {
-        for composer in composers.values { save(composer) }
+        for composer in composers.values {
+            if composer.draft.isEmpty {
+                if let stored = drafts.draft(for: composer.target) {
+                    let onChange = composer.onChange
+                    composer.onChange = nil
+                    if let action = stored.action, composer.actions.contains(where: { $0.id == action }) {
+                        composer.actionID = action
+                    }
+                    composer.message = stored.message
+                    composer.editedLines = stored.editedLines
+                    composer.onChange = onChange
+                }
+            } else {
+                save(composer)
+            }
+        }
         refresh()
     }
 
@@ -383,9 +416,10 @@ package final class DiffCommentController {
     }
 
     private func sent(_ composer: DiffCommentComposer) {
-        drafts.removeDraft(for: composer.target)
+        removeDraftIfCurrent(composer)
+        guard isActive else { return }
         announce("Sent")
-        let hadFocus = view?.inlineContentHasFocus ?? false
+        let returnFocus = composerHoldsFocus(composer)
         switch composer.target {
         case .place:
             composers[composer.target] = nil
@@ -397,20 +431,20 @@ package final class DiffCommentController {
                     activeComposer = nil
                     refresh()
                 }
-                if hadFocus, let view { view.window?.makeFirstResponder(view) }
             } else {
                 refresh()
             }
         case .reply, .edit:
             close(composer)
-            if hadFocus, let view { view.window?.makeFirstResponder(view) }
         }
+        if returnFocus, let view { view.window?.makeFirstResponder(view) }
     }
 
     private func cancel(_ composer: DiffCommentComposer) {
         guard !composer.isSubmitting else { return }
         drafts.removeDraft(for: composer.target)
-        let hadFocus = view?.inlineContentHasFocus ?? false
+        guard isActive else { return }
+        let returnFocus = composerHoldsFocus(composer)
         switch composer.target {
         case .place:
             composers[composer.target] = nil
@@ -427,7 +461,34 @@ package final class DiffCommentController {
         case .reply, .edit:
             close(composer)
         }
-        if hadFocus, let view { view.window?.makeFirstResponder(view) }
+        if returnFocus, let view { view.window?.makeFirstResponder(view) }
+    }
+
+    /// Leaves a newer draft at the same target, written after this controller
+    /// was replaced, in the store.
+    private func removeDraftIfCurrent(_ composer: DiffCommentComposer) {
+        if let stored = drafts.draft(for: composer.target),
+           stored.message != composer.message
+            || stored.editedLines != composer.editedLines
+            || stored.action != composer.actionID {
+            return
+        }
+        drafts.removeDraft(for: composer.target)
+    }
+
+    private func composerHoldsFocus(_ composer: DiffCommentComposer) -> Bool {
+        guard let view, let responder = view.window?.firstResponder as? NSView else { return false }
+        if let text = responder as? DiffCommentNSTextView,
+           let coordinator = text.delegate as? DiffCommentTextField.Coordinator {
+            return coordinator.composer === composer
+        }
+        let hostID: String
+        switch composer.target {
+        case .place: hostID = DiffCommentID.composer
+        case let .reply(id), let .edit(id, _): hostID = DiffCommentID.conversation(id)
+        }
+        guard let host = view.canvas.inlineContentHost(hostID) else { return false }
+        return responder === host || responder.isDescendant(of: host)
     }
 
     /// Removes a reply or edit box from its conversation.
@@ -547,33 +608,80 @@ package final class DiffCommentController {
 
     /// Scrolls to the next or previous conversation from where the view is.
     func showConversation(forward: Bool) {
-        guard let view, let mark = view.showMark(forward: forward, among: conversationMarks) else { return }
-        setCurrent(conversationID(of: mark))
+        let ordered = orderedConversationIDs()
+        guard !ordered.isEmpty else { return }
+        if let currentConversation, ordered.contains(currentConversation) {
+            showConversation(from: currentConversation, forward: forward)
+            return
+        }
+        if let view, let mark = view.firstVisibleMark(among: conversationMarks),
+           let id = conversationID(of: mark) {
+            revealConversation(id)
+            return
+        }
+        revealConversation(forward ? ordered[0] : ordered[ordered.count - 1])
     }
 
     /// Scrolls to the conversation after or before `id`, in reading order.
     func showConversation(from id: String, forward: Bool) {
-        guard let view else { return }
-        let ordered = view.orderedMarks(conversationMarks)
+        let ordered = orderedConversationIDs()
         guard !ordered.isEmpty else { return }
-        let index = ordered.firstIndex { $0.id == DiffCommentID.conversation(id) }
+        let index = ordered.firstIndex { $0 == id }
         let next: Int
         if let index {
             next = (index + (forward ? 1 : ordered.count - 1)) % ordered.count
         } else {
             next = forward ? 0 : ordered.count - 1
         }
-        view.show(mark: ordered[next])
-        setCurrent(conversationID(of: ordered[next]))
+        revealConversation(ordered[next])
     }
 
     /// The conversation keyboard commands act on: the one last shown or
     /// used, otherwise the first one on screen.
     func conversationForKeyboard() -> String? {
-        if let currentConversation, models[currentConversation]?.isPlaced == true { return currentConversation }
-        guard let view, let mark = view.firstVisibleMark(among: conversationMarks) else { return nil }
-        let id = conversationID(of: mark)
+        if let currentConversation, models[currentConversation] != nil { return currentConversation }
+        if let view, let mark = view.firstVisibleMark(among: conversationMarks),
+           let id = conversationID(of: mark) {
+            setCurrent(id)
+            return id
+        }
+        if let first = orderedConversationIDs().first {
+            setCurrent(first)
+            return first
+        }
+        return nil
+    }
+
+    /// Placed conversations in reading order, then each file's missing list,
+    /// so `t`/`T` visit every conversation including those that share a line.
+    private func orderedConversationIDs() -> [String] {
+        guard let view else { return conversations.map(\.id) }
+        var placedByFile: [DiffFileID: [String]] = [:]
+        for mark in view.orderedMarks(conversationMarks) {
+            guard let id = conversationID(of: mark) else { continue }
+            placedByFile[mark.address.file, default: []].append(id)
+        }
+        var result: [String] = []
+        var seen: Set<DiffFileID> = []
+        let files = view.document?.files.map(\.id) ?? []
+        for file in files {
+            seen.insert(file)
+            result += placedByFile[file] ?? []
+            result += missing[file]?.conversations.map(\.id) ?? []
+        }
+        for (file, ids) in placedByFile where !seen.contains(file) {
+            result += ids
+        }
+        return result
+    }
+
+    private func revealConversation(_ id: String) {
         setCurrent(id)
-        return id
+        guard let view, let model = models[id] else { return }
+        if model.isPlaced, let mark = conversationMarks.first(where: { conversationID(of: $0) == id }) {
+            view.show(mark: mark)
+        } else {
+            view.showCommentContent(DiffCommentID.missing(model.conversation.place.range.file))
+        }
     }
 }

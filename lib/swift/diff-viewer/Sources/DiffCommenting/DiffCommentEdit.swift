@@ -51,8 +51,13 @@ public enum DiffCommentEdit {
     }
 
     /// An empty string is no lines, so deleting every line shows only removals.
+    /// A trailing CR is stripped so a CRLF original and an LF edited copy are
+    /// not shown as a change of every line.
     private static func split(_ text: String) -> [String] {
-        text.isEmpty ? [] : text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !text.isEmpty else { return [] }
+        return text.splitOnLF().map { line in
+            line.last == "\r" ? String(line.dropLast()) : line
+        }
     }
 }
 
@@ -66,7 +71,7 @@ package enum DiffCommentTextBlock: Hashable, Sendable {
     /// closed, as in text that is still arriving, runs to the end.
     package static func blocks(of markdown: String) -> [DiffCommentTextBlock] {
         var blocks: [DiffCommentTextBlock] = []
-        var current: [Substring] = []
+        var current: [String] = []
         var inCode = false
         func flush() {
             let text = current.joined(separator: "\n")
@@ -77,7 +82,7 @@ package enum DiffCommentTextBlock: Hashable, Sendable {
                 blocks.append(.prose(text.trimmingCharacters(in: .newlines)))
             }
         }
-        for line in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in markdown.splitOnAnyNewline(omittingEmptySubsequences: false) {
             if line.drop(while: { $0 == " " }).hasPrefix("```") {
                 flush()
                 inCode.toggle()

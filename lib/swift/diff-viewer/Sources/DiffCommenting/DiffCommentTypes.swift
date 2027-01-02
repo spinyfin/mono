@@ -44,7 +44,24 @@ public struct DiffCommentPlace: Hashable, Sendable {
     }
 
     public var lines: [String] {
-        text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        text.splitOnLF()
+    }
+}
+
+extension String {
+    /// Split on U+000A, keeping a CR that precedes it as line content, matching
+    /// DiffModel's treatment of CRLF files. A CRLF pair is one Swift Character,
+    /// so splitting on Character newline would not keep the CR.
+    package func splitOnLF() -> [String] {
+        utf8.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Split on CR, LF, or CRLF so a message that uses any of them keeps its
+    /// line breaks, including the fences of a code block.
+    package func splitOnAnyNewline(omittingEmptySubsequences: Bool = false) -> [String] {
+        split(omittingEmptySubsequences: omittingEmptySubsequences, whereSeparator: \.isNewline)
+            .map(String.init)
     }
 }
 

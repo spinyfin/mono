@@ -829,6 +829,258 @@ final class DiffCommentingViewTests: XCTestCase {
         XCTAssertEqual(view.pickedRange, range(4), "the pick is the host's to clear")
     }
 
+    // MARK: Review fixes
+
+    func testAConversationOnAFileWithNoDrawableLinesIsStillListed() async throws {
+        let backend = FakeCommentBackend()
+        backend.publish([conversation("c1", place(2, "2"), backend, text: "Keep this")])
+        let view = try await makeView(backend: backend)
+        try await wait(view, for: "the conversation") {
+            view.canvas.inlineContentHost(DiffCommentID.conversation("c1")) != nil
+        }
+
+        view.document = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.swift", newPath: "f.swift", status: .modified,
+                          source: .unavailable(message: "Binary file not shown", canCompute: false)),
+        ])
+        let controller = try controller(view)
+        try await wait(view, for: "the list") { controller.missing[self.file] != nil }
+        XCTAssertEqual(controller.missing[file]?.conversations.map(\.id), ["c1"])
+        XCTAssertEqual(controller.models["c1"]?.isPlaced, false)
+        XCTAssertEqual(controller.models["c1"]?.conversation.place.text, "2")
+        XCTAssertNotNil(view.canvas.inlineContentHost(DiffCommentID.missing(file)))
+        XCTAssertNil(view.canvas.inlineContentHost(DiffCommentID.conversation("c1")))
+    }
+
+    func testFinishingASendDoesNotStealFocusFromAnotherBox() async throws {
+        let backend = FakeCommentBackend()
+        let gate = AsyncGate()
+        backend.gate = gate
+        backend.publish([conversation("c1", place(2, "2"), backend)])
+        let view = try await makeView(backend: backend)
+        let model = try XCTUnwrap(try controller(view).models["c1"])
+        model.startReply()
+        let reply = try XCTUnwrap(model.reply)
+        reply.message = "First"
+        reply.submit()
+        try await wait(view, for: "the backend to be called") { await gate.hasWaiter }
+
+        view.pickedRange = range(4)
+        try await settle(view)
+        let composer = try XCTUnwrap(try controller(view).activeComposer)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.composer))
+        let field = try XCTUnwrap(textViews(in: host).first)
+        XCTAssertTrue(view.window?.makeFirstResponder(field) ?? false)
+        field.insertText("Second box", replacementRange: field.selectedRange())
+
+        await gate.open()
+        try await wait(view, for: "the reply") { model.reply == nil }
+        XCTAssertTrue(view.window?.firstResponder === field)
+        XCTAssertEqual(composer.message, "Second box")
+        XCTAssertEqual(view.pickedRange, range(4))
+    }
+
+    func testAFailedReopenIsShownOnACollapsedConversation() async throws {
+        let backend = FakeCommentBackend()
+        backend.supported = [.resolve]
+        backend.publish([conversation("c1", place(2, "2"), backend, resolved: true)])
+        let view = try await makeView(backend: backend)
+        let model = try XCTUnwrap(try controller(view).models["c1"])
+        XCTAssertTrue(model.isCollapsed)
+        let host = try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.conversation("c1")))
+        let collapsed = host.frame.height
+        backend.failure = FakeCommentError(text: "Not allowed")
+        model.setResolved(false)
+        try await wait(view, for: "the error row") {
+            model.error != nil && host.frame.height > collapsed
+        }
+        XCTAssertEqual(model.error, "Not allowed")
+        XCTAssertTrue(model.isCollapsed)
+        XCTAssertGreaterThan(host.frame.height, collapsed)
+    }
+
+    func testReplacingTheDocumentKeepsAnOpenMessageReachable() async throws {
+        let backend = FakeCommentBackend()
+        let view = try await makeView(backend: backend)
+        view.pickedRange = range(2)
+        try controller(view).activeComposer?.message = "Still writing"
+        view.document = DiffDocument(patch: Data(shorterPatch.utf8))
+        let controller = try controller(view)
+        try await settle(view)
+        let inComposer = controller.activeComposer?.message == "Still writing"
+        let inMissing = controller.missing[file]?.drafts.contains { $0.message == "Still writing" } == true
+        XCTAssertTrue(inComposer || inMissing, "the unsent message must stay reachable")
+        XCTAssertEqual(view.commentDrafts.drafts().map(\.message), ["Still writing"])
+
+        view.document = DiffDocument(files: [
+            DiffFileInput(oldPath: "f.swift", newPath: "f.swift", status: .modified,
+                          source: .unavailable(message: "Binary file not shown", canCompute: false)),
+        ])
+        try await wait(view, for: "the missing draft") {
+            controller.missing[self.file]?.drafts.contains { $0.message == "Still writing" } == true
+        }
+        XCTAssertNotNil(view.canvas.inlineContentHost(DiffCommentID.missing(file)))
+    }
+
+    func testReplacingTheDocumentKeepsEditedLinesReachable() async throws {
+        let backend = FakeCommentBackend()
+        let view = try await makeView(backend: backend)
+        view.pickedRange = range(2, 3)
+        let composer = try XCTUnwrap(try controller(view).activeComposer)
+        composer.actionID = "suggest"
+        composer.linesText = "2\ndrei"
+        composer.message = "German"
+        view.document = DiffDocument(patch: Data(shorterPatch.utf8))
+        let controller = try controller(view)
+        try await wait(view, for: "the missing draft") {
+            controller.missing[self.file]?.drafts.contains { $0.editedLines == "2\ndrei" } == true
+        }
+        let kept = try XCTUnwrap(controller.missing[file]?.drafts.first)
+        XCTAssertEqual(kept.message, "German")
+        XCTAssertEqual(kept.editedLines, "2\ndrei")
+    }
+
+    func testReplacingTheBackendDuringASendKeepsANewerDraft() async throws {
+        let first = FakeCommentBackend()
+        let gate = AsyncGate()
+        first.gate = gate
+        let store = DiffCommentMemoryDrafts()
+        let view = try await makeView(backend: first, drafts: store)
+        view.pickedRange = range(2)
+        let old = try XCTUnwrap(try controller(view).activeComposer)
+        old.message = "Old send"
+        old.submit()
+        try await wait(view, for: "the backend to be called") { await gate.hasWaiter }
+
+        let second = FakeCommentBackend()
+        view.commenting = second
+        try await settle(view)
+        view.pickedRange = range(2)
+        try await settle(view)
+        let newer = try XCTUnwrap(try controller(view).activeComposer)
+        newer.message = "Newer text"
+        XCTAssertEqual(store.draft(for: .place(place(2, "2")))?.message, "Newer text")
+        let host = try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.composer))
+        let field = try XCTUnwrap(textViews(in: host).first)
+        XCTAssertTrue(view.window?.makeFirstResponder(field) ?? false)
+
+        await gate.open()
+        try await wait(view, for: "the old send to finish") { !old.isSubmitting }
+        XCTAssertEqual(newer.message, "Newer text")
+        XCTAssertEqual(view.pickedRange, range(2))
+        XCTAssertNotNil(view.canvas.inlineContentHost(DiffCommentID.composer))
+        XCTAssertTrue(view.window?.firstResponder === field)
+        XCTAssertEqual(store.draft(for: .place(place(2, "2")))?.message, "Newer text")
+    }
+
+    func testKeysVisitEveryConversationOnTheSameLine() async throws {
+        let backend = FakeCommentBackend()
+        backend.publish([
+            conversation("a", place(2, "2"), backend, text: "A"),
+            conversation("b", place(2, "2"), backend, text: "B"),
+            conversation("c", place(2, "2"), backend, text: "C"),
+        ])
+        let view = try await makeView(backend: backend)
+        let controller = try controller(view)
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "a")
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "b")
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "c")
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "a")
+        try press(view, "T")
+        XCTAssertEqual(controller.currentConversation, "c")
+        try press(view, "T")
+        XCTAssertEqual(controller.currentConversation, "b")
+        try press(view, "T")
+        XCTAssertEqual(controller.currentConversation, "a")
+    }
+
+    func testSwitchingToAMessageOnlyActionKeepsTheEditedCopy() async throws {
+        let backend = FakeCommentBackend()
+        let view = try await makeView(backend: backend)
+        view.pickedRange = range(2)
+        let composer = try XCTUnwrap(try controller(view).activeComposer)
+        composer.actionID = "suggest"
+        composer.linesText = "zwei"
+        composer.actionID = "note"
+        XCTAssertEqual(composer.editedLines, "zwei")
+        XCTAssertEqual(composer.draft.editedLines, "zwei")
+        view.pickedRange = range(4)
+        try await settle(view)
+        view.pickedRange = range(2)
+        try await settle(view)
+        XCTAssertEqual(try controller(view).activeComposer?.editedLines, "zwei")
+    }
+
+    func testChangingTheDraftStoreDoesNotDeleteASavedDraft() async throws {
+        let backend = FakeCommentBackend()
+        let first = DiffCommentMemoryDrafts()
+        let view = try await makeView(backend: backend, drafts: first)
+        view.pickedRange = range(2)
+        XCTAssertEqual(try controller(view).activeComposer?.message, "")
+        let second = DiffCommentMemoryDrafts()
+        second.save(DiffCommentDraft(target: .place(place(2, "2")), message: "Keep me"))
+        view.commentDrafts = second
+        XCTAssertEqual(try controller(view).activeComposer?.message, "Keep me")
+        XCTAssertEqual(second.drafts().map(\.message), ["Keep me"])
+    }
+
+    func testReusingTheBoxClearsUndoHistory() async throws {
+        let backend = FakeCommentBackend()
+        let view = try await makeView(backend: backend)
+        view.pickedRange = range(2)
+        try await settle(view)
+        let firstHost = try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.composer))
+        let firstField = try XCTUnwrap(textViews(in: firstHost).first)
+        firstField.insertText("one", replacementRange: firstField.selectedRange())
+        XCTAssertEqual(try controller(view).activeComposer?.message, "one")
+        XCTAssertTrue(firstField.undoManager?.canUndo == true)
+
+        view.pickedRange = range(4)
+        try await settle(view)
+        let secondHost = try XCTUnwrap(view.canvas.inlineContentHost(DiffCommentID.composer))
+        let secondField = try XCTUnwrap(textViews(in: secondHost).first)
+        XCTAssertEqual(secondField.string, "")
+        let before = secondField.string
+        secondField.undoManager?.undo()
+        XCTAssertEqual(secondField.string, before, "undo must not restore the previous box")
+    }
+
+    func testKeysReachMissingConversations() async throws {
+        let backend = FakeCommentBackend()
+        backend.publish([
+            conversation("here", place(4, "4"), backend),
+            conversation("gone", place(2, "an older line"), backend),
+        ])
+        let view = try await makeView(backend: backend)
+        let controller = try controller(view)
+        try await wait(view, for: "the list") { controller.missing[self.file] != nil }
+        let gone = try XCTUnwrap(controller.models["gone"])
+        XCTAssertEqual(gone.isPlaced, false)
+
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "here")
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "gone")
+        XCTAssertFalse(gone.isCollapsed)
+        try press(view, "o")
+        XCTAssertTrue(gone.isCollapsed)
+        try press(view, "r")
+        XCTAssertNotNil(gone.reply)
+        XCTAssertEqual(controller.currentConversation, "gone")
+        try press(view, "t")
+        XCTAssertEqual(controller.currentConversation, "here")
+    }
+
+    func testTheCollapseControlDoesNotSayReopen() {
+        XCTAssertEqual(DiffCommentText.collapseControl(true), "Expand conversation")
+        XCTAssertEqual(DiffCommentText.collapseControl(false), "Collapse conversation")
+        XCTAssertNotEqual(DiffCommentText.collapseControl(true), "Reopen conversation")
+    }
+
     // MARK: SwiftUI
 
     func testDiffViewTurnsCommentingOnWithoutAPickedRangeBinding() async throws {

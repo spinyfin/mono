@@ -116,6 +116,19 @@ final class InlineProjectionTests: XCTestCase {
         XCTAssertTrue(projection.validInlineIDs.isEmpty)
     }
 
+    func testContentAfterAFileSitsBelowTheNoticeWhenThereAreNoSourceLines() {
+        let binary = DiffDocument(files: [
+            DiffFileInput(oldPath: "b.bin", newPath: "b.bin", status: .modified,
+                          source: .unavailable(message: "Binary", canCompute: false)),
+        ])
+        let fileID = binary.files[0].id
+        let item = DiffInlineItem(id: "missing", afterFile: fileID)
+        let projection = DiffRowProjection(document: binary, mode: .unified, inlineItems: [item])
+        XCTAssertEqual(describe(projection), ["file", "notice", "inline missing"])
+        XCTAssertEqual(projection.validInlineIDs, ["missing"])
+        XCTAssertEqual(projection.inlinePosition(of: "missing"), DiffRowPosition(file: 0, row: 2))
+    }
+
     func testItemInNonComputableUnavailableFileIsAbsent() {
         let binary = DiffDocument(files: [
             DiffFileInput(oldPath: "b.bin", newPath: "b.bin", status: .modified,

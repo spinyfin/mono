@@ -181,8 +181,10 @@ struct DiffCommentTextField: NSViewRepresentable {
     }
 
     func updateNSView(_ view: DiffCommentNSTextView, context: Context) {
+        let composerChanged = context.coordinator.composer !== composer
         context.coordinator.composer = composer
-        if view.string != context.coordinator.text {
+        if composerChanged || view.string != context.coordinator.text {
+            view.undoManager?.removeAllActions(withTarget: view)
             let selection = view.selectedRange()
             view.string = context.coordinator.text
             let length = (view.string as NSString).length

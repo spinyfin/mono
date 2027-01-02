@@ -99,23 +99,15 @@ extension DiffNSView {
         return DiffCommentPlace(range: range, text: lines.joined(separator: "\n"))
     }
 
-    /// The last line of the file's patch, which the list of conversations
-    /// whose lines are gone is shown under.
-    func commentMissingAnchor(in file: DiffFileID) -> DiffLineAddress? {
-        guard let model, let index = model.document.files.firstIndex(where: { $0.id == file }) else {
-            return nil
+    /// Scrolls to hosted commenting content, expanding its file if needed.
+    func showCommentContent(_ id: String) {
+        guard let current = model else { return }
+        if let index = current.document.files.firstIndex(where: { DiffCommentID.missing($0.id) == id }),
+           current.collapsed.contains(index) {
+            setCollapsed(false, file: current.document.files[index].id)
         }
-        for hunk in model.diffFile(at: index).hunks.reversed() {
-            for line in hunk.lines.reversed() {
-                if let number = line.newLineNumber {
-                    return DiffLineAddress(file: file, side: .new, lineNumber: number)
-                }
-                if let number = line.oldLineNumber {
-                    return DiffLineAddress(file: file, side: .old, lineNumber: number)
-                }
-            }
-        }
-        return nil
+        guard let model, let position = model.inlinePosition(of: id) else { return }
+        scrollClip(toY: clamped(model.offset(of: position) - model.metrics.fileHeaderHeight))
     }
 
     /// The first of `marks` whose line is on screen.

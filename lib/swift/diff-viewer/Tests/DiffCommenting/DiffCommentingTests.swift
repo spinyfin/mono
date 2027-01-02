@@ -89,6 +89,31 @@ final class DiffCommentingTests: XCTestCase {
         XCTAssertEqual(DiffCommentPlacement.resolve(place(1, 2, "other\nbeta"), line: line), .missing)
     }
 
+    func testACRLFPlaceSplitsOnLFAndKeepsCRAsLineContent() {
+        let current = [3: "alpha\r", 4: "beta\r"]
+        func line(_ address: DiffLineAddress) -> DiffCommentLine {
+            current[address.lineNumber].map { .text($0) } ?? .absent
+        }
+        XCTAssertEqual(place(3, 4, "alpha\r\nbeta\r").lines, ["alpha\r", "beta\r"])
+        XCTAssertEqual(DiffCommentPlacement.resolve(place(3, 4, "alpha\r\nbeta\r"), line: line), .placed)
+        XCTAssertEqual(DiffCommentPlacement.resolve(place(3, 4, "alpha\nbeta"), line: line), .missing)
+    }
+
+    func testAnEditedCopyTreatsACROnlyDifferenceAsUnchangedDistinctLines() {
+        let lines = DiffCommentEdit.lines(from: "a\r\nb\r", to: "a\nb")
+        XCTAssertEqual(lines.map(\.kind), [.unchanged, .unchanged])
+        XCTAssertEqual(lines.map(\.text), ["a", "b"])
+        let changed = DiffCommentEdit.lines(from: "a\r\nb\r", to: "a\r\nc\r")
+        XCTAssertEqual(kinds(changed), " a|-b|+c")
+    }
+
+    func testACRLFMessageKeepsItsFencedCode() {
+        let markdown = "Try this:\r\n```swift\r\nlet a = 1\r\n```\r\nDone"
+        XCTAssertEqual(
+            DiffCommentTextBlock.blocks(of: markdown),
+            [.prose("Try this:"), .code("let a = 1"), .prose("Done")])
+    }
+
     func testAPlaceAsksForTheSideItWasWrittenOn() {
         var asked: [DiffLineAddress] = []
         _ = DiffCommentPlacement.resolve(place(7, 8, "a\nb", side: .old)) { address in

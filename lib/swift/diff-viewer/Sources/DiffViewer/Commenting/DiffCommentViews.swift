@@ -5,7 +5,7 @@ import SwiftUI
 
 // MARK: Shared pieces
 
-enum DiffCommentText {
+package enum DiffCommentText {
     /// "Line 3", "Lines 3–5", or the same with "Old" for the old side.
     static func lines(_ range: DiffLineRange) -> String {
         let numbers = range.firstLine == range.lastLine
@@ -16,6 +16,11 @@ enum DiffCommentText {
 
     static func messages(_ count: Int) -> String {
         count == 1 ? "1 message" : "\(count) messages"
+    }
+
+    /// VoiceOver name of the header control that hides or shows the messages.
+    package static func collapseControl(_ isCollapsed: Bool) -> String {
+        isCollapsed ? "Expand conversation" : "Collapse conversation"
     }
 }
 
@@ -296,6 +301,7 @@ struct DiffCommentComposerBox: View {
 
     var body: some View {
         DiffCommentComposerForm(composer: composer, theme: style.theme)
+            .id(ObjectIdentifier(composer))
             .modifier(DiffCommentChrome(theme: style.theme, highlighted: true))
             .accessibilityElement(children: .contain)
             .accessibilityLabel(composer.place.map { "Write on \(DiffCommentText.lines($0.range))" } ?? "Write")
@@ -316,13 +322,13 @@ struct DiffConversationCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if let error = model.error { separator; errorRow(error) }
             if !model.isCollapsed {
                 if !model.isPlaced { originalText }
                 ForEach(conversation.messages) { message in
                     separator
                     DiffCommentMessageRow(model: model, style: style, message: message)
                 }
-                if let error = model.error { separator; errorRow(error) }
                 separator
                 footer
             }
@@ -378,7 +384,7 @@ struct DiffConversationCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(model.isCollapsed ? "Reopen conversation" : "Collapse conversation")
+            .accessibilityLabel(DiffCommentText.collapseControl(model.isCollapsed))
             if model.isBusy { ProgressView().controlSize(.small) }
             if model.canResolve {
                 Button(conversation.isResolved ? "Reopen" : "Resolve") {
@@ -414,7 +420,7 @@ struct DiffConversationCard: View {
     }
 
     private func preview(of message: DiffCommentMessage) -> String {
-        let line = message.markdown.split(separator: "\n", omittingEmptySubsequences: true).first ?? ""
+        let line = message.markdown.splitOnAnyNewline(omittingEmptySubsequences: true).first ?? ""
         return "\(message.author): \(line)"
     }
 
@@ -451,11 +457,14 @@ struct DiffConversationCard: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(error)
     }
 
     @ViewBuilder private var footer: some View {
         if let reply = model.reply {
             DiffCommentComposerForm(composer: reply, theme: theme)
+                .id(ObjectIdentifier(reply))
         } else {
             HStack {
                 Button("Reply") { model.startReply() }
@@ -512,6 +521,7 @@ struct DiffCommentMessageRow: View {
             }
             if let editing {
                 DiffCommentComposerForm(composer: editing, theme: theme)
+                    .id(ObjectIdentifier(editing))
                     .padding(-10)
                     .padding(.top, 10)
             } else if let custom = style.messageContent {
@@ -551,20 +561,36 @@ struct DiffMissingCommentsList: View {
     var body: some View {
         let theme = style.theme
         let count = model.conversations.count
+        let draftCount = model.drafts.count
         VStack(alignment: .leading, spacing: 0) {
-            Label(count == 1 ? "1 conversation on lines no longer in this diff"
-                    : "\(count) conversations on lines no longer in this diff",
-                  systemImage: "questionmark.bubble")
-                .font(theme.small.weight(.semibold))
-                .foregroundStyle(theme.color(\.secondaryText))
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-            ForEach(model.conversations) { conversation in
-                DiffConversationCard(model: conversation, style: style)
+            if count > 0 {
+                Label(count == 1 ? "1 conversation on lines no longer in this diff"
+                        : "\(count) conversations on lines no longer in this diff",
+                      systemImage: "questionmark.bubble")
+                    .font(theme.small.weight(.semibold))
+                    .foregroundStyle(theme.color(\.secondaryText))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                ForEach(model.conversations) { conversation in
+                    DiffConversationCard(model: conversation, style: style)
+                }
+            }
+            if draftCount > 0 {
+                Label(draftCount == 1 ? "1 unsent comment on lines no longer in this diff"
+                        : "\(draftCount) unsent comments on lines no longer in this diff",
+                      systemImage: "square.and.pencil")
+                    .font(theme.small.weight(.semibold))
+                    .foregroundStyle(theme.color(\.secondaryText))
+                    .padding(.horizontal, 12)
+                    .padding(.top, count > 0 ? 4 : 8)
+                    .padding(.bottom, 2)
+                ForEach(model.drafts, id: \.target) { composer in
+                    DiffCommentComposerBox(composer: composer, style: style)
+                }
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Conversations on lines no longer in this diff")
+        .accessibilityLabel("Comments on lines no longer in this diff")
     }
 }
