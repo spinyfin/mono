@@ -361,10 +361,9 @@ struct BedrockConcurrencyLimit: Equatable, Sendable {
         return maxLimit == limit ? nil : "Configured maximum: \(maxLimit)"
     }
 
-    /// Whether the last signal still describes the present: the limit is
-    /// still lowered, or the signal is recent.
+    /// Only recent signals describe current throttling; a below-maximum
+    /// limit can also mean a quiet install or a newly raised maximum.
     func isThrottleCurrent(now: Date) -> Bool {
-        if adaptiveEnabled && limit < maxLimit { return true }
         guard let lastSignalEpochS else { return false }
         return now.timeIntervalSince1970 - TimeInterval(lastSignalEpochS) <= Self.recentSignalSecs
     }

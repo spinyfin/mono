@@ -557,9 +557,10 @@ independent of `bedrock_concurrency_cap`:
   (`work_runs.provider_never_reached`), with no transcript and no tokens,
   counts as `$0`. A run without that record is treated as possibly launched,
   including unmeasured runs from before the record existed.
-- **Live conditions and visibility.** Settings → Engine → Driver Traffic,
+- **Live conditions and visibility.** Settings → Engine → Driver Quota,
   `bossctl dispatch traffic-split`, and `bossctl dispatch bedrock-budget` show
-  month-to-date spend, the limit, and held state. Live conditions emit
+  month-to-date spend, the limit, and held state. Edit the monthly dollar
+  limit in Settings → Engine → Driver Traffic. Live conditions emit
   `bedrock_budget_near_limit` at **90%** of the limit and `bedrock_budget_held`
   when held (at the limit or failing closed). Updating the limit re-evaluates
   waiters and refreshes live conditions immediately; a timer fires at the
