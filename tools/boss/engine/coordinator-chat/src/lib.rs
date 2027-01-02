@@ -100,6 +100,5 @@ pub use snapshot::{
 pub use turns::{
     ActiveThreadFilter, AttributionSnapshot, BackgroundLaunch, RootExecution, SIBLING_HANDOFF_DELTA_FOOTER,
     SIBLING_HANDOFF_DELTA_PREFIX, STRUCTURED_DELTA_BEGIN_MARKER, STRUCTURED_DELTA_END_MARKER,
-    STRUCTURED_HANDOFF_DELTA_PREFIX, SubagentSnapshot, ThreadBindings, ThreadFilterGate, TurnKind, TurnSpan,
-    strip_wire_header,
+    STRUCTURED_HANDOFF_DELTA_PREFIX, SubagentSnapshot, ThreadBindings, TurnKind, TurnSpan, strip_wire_header,
 };

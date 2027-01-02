@@ -159,7 +159,7 @@ A Codex coordinator runs under a read-only sandbox with `approval_policy = "on-r
 
 So the engine names a different write command to a Codex session: `boss handoff write --authorization <credential> --text '<handoff>'`, with every `'` in the handoff written as `'"'"'`. It appears in the session-start brief, the credential redelivery message and the reset request, built by `coordinator_tmux::handoff_write_recipe`. Codex's parser treats it as plain words, so the approved prefix runs it unattended, and the CLI passes the text to the engine unchanged. The engine still checks the credential and coordinator ancestry, trims the body and enforces the 16 KiB cap exactly as for stdin. A rejected write's audit argv drops everything after `--text`, so a refused write does not copy the handoff into the audit log. Claude sessions keep the stdin form.
 
-Kill switch: `codex_coordinator_inline_handoff_write` (default on). Turning it off makes the engine name the stdin `-` form to Codex sessions again, as before; `--text` stays available in the CLI. The live check is `inline_handoff_write_runs_unattended_against_qualified_codex_cli` in `coordinator_tmux/codex_policy.rs`: it drives the qualified Codex CLI with the real coordinator config, rules and guard, and no bypass flag.
+The engine always names the inline `--text` form to Codex sessions; `--text` is the canonical write form in the CLI. The live check is `inline_handoff_write_runs_unattended_against_qualified_codex_cli` in `coordinator_tmux/codex_policy.rs`: it drives the qualified Codex CLI with the real coordinator config, rules and guard, and no bypass flag.
 
 ## CLI
 

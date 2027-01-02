@@ -91,7 +91,6 @@ pub(super) async fn handle_coordinator_threads(ctx: Dispatch, req: rpc::Coordina
             operation,
             selected_product.as_deref(),
             live_turn,
-            true,
             now_ms,
         )
     })

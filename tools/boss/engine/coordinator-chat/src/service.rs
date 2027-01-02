@@ -53,7 +53,7 @@ use crate::retention::Generation;
 use crate::snapshot::{
     DEFAULT_SNAPSHOT_INTERVAL_RECORDS, SnapshotLoadStatus, UnsentDispatchPolicy, recover_from_files,
 };
-use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings, ThreadFilterGate};
+use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 pub use boss_engine_agent_host_client::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 
 /// Lightweight lifecycle snapshot of one native agent item, used to compute
@@ -108,9 +108,6 @@ pub struct ServiceTuning {
     /// Optional test hook invoked when shutdown starts waiting for the host's
     /// takeover boundary; `None` in production.
     pub takeover_drain_hook: Option<TakeoverDrainHook>,
-    /// Whether queued thread filters are shown to the agent at dispatch.
-    #[builder(default)]
-    pub thread_filter_gate: ThreadFilterGate,
     /// Refuse a reused `client_message_id` when the retry payload differs.
     /// Default on; disable to restore accept-duplicate behaviour.
     #[builder(default)]

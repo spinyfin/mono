@@ -1,6 +1,6 @@
 # Codex coordinator launch policy
 
-`coordinator_codex_routine_access` defaults on and
+Routine access is the permanent Codex coordinator launch policy, and
 `coordinator_codex_auto_review` defaults off. Each new Codex coordinator
 generation selects `permission-profile:boss-coordinator` in both the adapter's
 `INITIAL_AGENT_MODE` and ACP session setup (`codex-agent-acp` `2.14.1-boss.2+`
@@ -112,8 +112,7 @@ subcommands and HTTP GETs) while keeping tooling config needed for routine
 coordinator work (such as `~/.config/gh` and inherited `GH_TOKEN`/`GITHUB_TOKEN`
 or `BOSS_*` environment variables) accessible. Command-prefix prompt rules
 cannot detect arbitrary GET-based exfiltration of readable workspace or
-tool-accessible files. Operators who require strict no-network isolation can
-disable `coordinator_codex_routine_access`.
+tool-accessible files. The read-only mode can no longer be selected by a flag.
 
 ### Runtime kill switches and when running sessions pick up changes
 
@@ -125,13 +124,10 @@ disable `coordinator_codex_routine_access`.
   `bossctl workspace lease` requests immediately. The refusal tells the research
   subagent to use `cube workspace lease` directly, as before this command
   existed. `bossctl workspace release` of a recorded lease remains permitted.
-- Disable `coordinator_codex_routine_access` to restore the previous `read-only`
-  adapter mode, sandbox, execpolicy rules, and PreToolUse guard behaviour for
-  subsequent coordinator generations.
 
 Launch policy (`CODEX_HOME/config.toml`, `INITIAL_AGENT_MODE`, and ACP session
 mode) is captured once when provisioning a generation and reused during session
-setup. Changing either launch-policy flag does not alter a running coordinator session or its
+setup. Changing `coordinator_codex_auto_review` does not alter a running coordinator session or its
 already-running children; reset or replace the coordinator to apply the new
 launch policy. Reattaching after an engine restart keeps the existing
 generation's policy, while fresh starts and confirmed or recovery replacements

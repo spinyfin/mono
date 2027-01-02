@@ -12,8 +12,7 @@
 //!   brief; only its `write_id` is stamped onto `coordinator_history_sessions`.
 //! - Startup background import backfills surviving `coordinator-chat/<gen>/`
 //!   directories plus existing Claude (`~/.claude/projects/<encoded-cwd>/*.jsonl`)
-//!   and Codex (`rollout-*.jsonl`) transcripts idempotently behind
-//!   on startup.
+//!   and Codex (`rollout-*.jsonl`) transcripts idempotently on startup.
 
 mod markers;
 
@@ -756,8 +755,7 @@ pub(super) async fn spawn_startup_history_import(
     boss_task_scope::spawn(async move {
         let _history = history;
         let outcome = match captured {
-            Ok(Some(captured)) => import_captured_history(&server_state, captured).await,
-            Ok(None) => Ok(HistoryImportReport::default()),
+            Ok(captured) => import_captured_history(&server_state, captured).await,
             Err(err) => Err(err),
         };
         match outcome {
@@ -775,10 +773,8 @@ pub(super) async fn run_startup_history_import(
     server_state: &ServerState,
     is_test_fixture: bool,
 ) -> Result<HistoryImportReport> {
-    match capture_startup_history(server_state, is_test_fixture).await? {
-        Some(captured) => import_captured_history(server_state, captured).await,
-        None => Ok(HistoryImportReport::default()),
-    }
+    let captured = capture_startup_history(server_state, is_test_fixture).await?;
+    import_captured_history(server_state, captured).await
 }
 
 /// The sources one startup import covers, as they were when it was requested.
@@ -787,9 +783,8 @@ struct CapturedHistory {
     live_generation_id: Option<String>,
 }
 
-/// List the history sources without reading them. `None` when persistent
-/// history is off.
-async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bool) -> Result<Option<CapturedHistory>> {
+/// List the history sources without reading them.
+async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bool) -> Result<CapturedHistory> {
     let generation_store_root = server_state.coordinator_chat_store_root();
     let live_generation_id = server_state
         .live_coordinator_chat_service()
@@ -819,10 +814,10 @@ async fn capture_startup_history(server_state: &ServerState, is_test_fixture: bo
     })
     .await
     .context("joining coordinator history source listing task")?;
-    Ok(Some(CapturedHistory {
+    Ok(CapturedHistory {
         inventory,
         live_generation_id,
-    }))
+    })
 }
 
 async fn import_captured_history(server_state: &ServerState, captured: CapturedHistory) -> Result<HistoryImportReport> {
@@ -880,25 +875,23 @@ async fn import_captured_history(server_state: &ServerState, captured: CapturedH
         // restart: rows with no exchanges settle immediately to their fallback
         // name regardless of whether they were already added to `changes.threads`,
         // and rows with exchanges are published so `push` queues naming.
-        {
-            let now = super::coordinator_threads::now_ms();
-            for seed_id in work_db.coordinator_seed_thread_ids()? {
-                let Some(thread) = work_db.get_coordinator_thread(&seed_id)? else {
-                    continue;
-                };
-                if work_db.coordinator_thread_turn_excerpts(&seed_id, false, 1)?.is_empty() {
-                    if let Some(settled) =
-                        work_db.settle_coordinator_thread_seed_title(&seed_id, &thread.title, "work_item", now)?
-                    {
-                        if let Some(existing) = changes.threads.iter_mut().find(|t| t.id == seed_id) {
-                            *existing = settled;
-                        } else {
-                            changes.threads.push(settled);
-                        }
+        let now = super::coordinator_threads::now_ms();
+        for seed_id in work_db.coordinator_seed_thread_ids()? {
+            let Some(thread) = work_db.get_coordinator_thread(&seed_id)? else {
+                continue;
+            };
+            if work_db.coordinator_thread_turn_excerpts(&seed_id, false, 1)?.is_empty() {
+                if let Some(settled) =
+                    work_db.settle_coordinator_thread_seed_title(&seed_id, &thread.title, "work_item", now)?
+                {
+                    if let Some(existing) = changes.threads.iter_mut().find(|t| t.id == seed_id) {
+                        *existing = settled;
+                    } else {
+                        changes.threads.push(settled);
                     }
-                } else if !changes.threads.iter().any(|t| t.id == seed_id) {
-                    changes.threads.push(thread);
                 }
+            } else if !changes.threads.iter().any(|t| t.id == seed_id) {
+                changes.threads.push(thread);
             }
         }
         Ok::<_, anyhow::Error>((report, changes))

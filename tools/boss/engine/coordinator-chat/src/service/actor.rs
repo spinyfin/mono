@@ -1691,10 +1691,8 @@ impl Actor {
             };
             self.convo.reducer.apply_intent_record(&record);
             let mut wire_text = match &next.thread_filter {
-                Some(filter) if self.wiring.tuning.thread_filter_gate.enabled() => {
-                    format!("{}\n{}", filter.wire_header(), next.text())
-                }
-                _ => next.text().to_owned(),
+                Some(filter) => format!("{}\n{}", filter.wire_header(), next.text()),
+                None => next.text().to_owned(),
             };
             if next.origin == PromptOrigin::Operator
                 && !next.text().trim_start().starts_with('/')

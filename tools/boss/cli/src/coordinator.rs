@@ -363,9 +363,7 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
                 "threads": threads,
                 "threads_enabled": threads_enabled,
             });
-            print_entity(ctx, &payload, || {
-                print_thread_list(&threads, threads_enabled, scope_label.as_deref())
-            })
+            print_entity(ctx, &payload, || print_thread_list(&threads, scope_label.as_deref()))
         }
         CoordinatorThreadCommand::Show(args) => {
             let operation = args.to_operation()?;
@@ -393,14 +391,7 @@ async fn run_thread_command(command: CoordinatorThreadCommand, ctx: &RunContext)
                 "threads_enabled": threads_enabled,
             });
             print_entity(ctx, &payload, || {
-                print_thread_show(
-                    &thread,
-                    &excerpts,
-                    &fenced_text,
-                    total_items,
-                    truncated,
-                    threads_enabled,
-                )
+                print_thread_show(&thread, &excerpts, &fenced_text, total_items, truncated)
             })
         }
         CoordinatorThreadCommand::Tag(args) => {
@@ -497,14 +488,7 @@ fn print_updated_outcome(ctx: &RunContext, outcome: CoordinatorThreadsOutcome, v
     })
 }
 
-fn format_thread_list(
-    threads: &[CoordinatorThreadSummary],
-    threads_enabled: bool,
-    scope_label: Option<&str>,
-) -> String {
-    if !threads_enabled {
-        return "Coordinator threads are disabled (`coordinator_threads` feature flag is off).".to_owned();
-    }
+fn format_thread_list(threads: &[CoordinatorThreadSummary], scope_label: Option<&str>) -> String {
     if threads.is_empty() {
         return match scope_label {
             Some(scope) => format!("No coordinator threads ({scope})."),
@@ -545,8 +529,8 @@ fn format_thread_list(
     lines.join("\n")
 }
 
-fn print_thread_list(threads: &[CoordinatorThreadSummary], threads_enabled: bool, scope_label: Option<&str>) {
-    println!("{}", format_thread_list(threads, threads_enabled, scope_label));
+fn print_thread_list(threads: &[CoordinatorThreadSummary], scope_label: Option<&str>) {
+    println!("{}", format_thread_list(threads, scope_label));
 }
 
 fn format_thread_show(
@@ -555,7 +539,6 @@ fn format_thread_show(
     fenced_text: &str,
     total_items: usize,
     truncated: bool,
-    threads_enabled: bool,
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -565,9 +548,6 @@ fn format_thread_show(
         thread.status.as_str(),
         thread.creation_trigger.as_str()
     ));
-    if !threads_enabled {
-        lines.push("Note: `coordinator_threads` feature flag is currently off (showing durable history).".to_owned());
-    }
     if !thread.status_line.trim().is_empty() {
         lines.push(format!("Status: {}", thread.status_line.trim()));
     }
@@ -612,11 +592,10 @@ fn print_thread_show(
     fenced_text: &str,
     total_items: usize,
     truncated: bool,
-    threads_enabled: bool,
 ) {
     println!(
         "{}",
-        format_thread_show(thread, excerpts, fenced_text, total_items, truncated, threads_enabled)
+        format_thread_show(thread, excerpts, fenced_text, total_items, truncated)
     );
 }
 
@@ -1010,7 +989,7 @@ mod tests {
                 product_id: Some("prod_boss".into()),
             }])
             .build();
-        let list = format_thread_list(std::slice::from_ref(&thread), true, Some("boss"));
+        let list = format_thread_list(std::slice::from_ref(&thread), Some("boss"));
         assert!(list.contains("thr_cas"), "{list}");
         assert!(list.contains("CAS migration"), "{list}");
         assert!(list.contains("project:proj_cas"), "{list}");
@@ -1035,7 +1014,7 @@ mod tests {
                 .role("coordinator")
                 .build(),
         ];
-        let shown = format_thread_show(&thread, &excerpts, "<fenced transcript>\n", 5, true, true);
+        let shown = format_thread_show(&thread, &excerpts, "<fenced transcript>\n", 5, true);
         assert!(shown.contains("<fenced transcript>"), "{shown}");
         assert!(shown.contains("--limit"), "{shown}");
     }
