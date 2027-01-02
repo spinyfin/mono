@@ -492,12 +492,9 @@ fn live_check_and_hook_dispatch_do_not_deadlock() {
     let (live_done_tx, live_done_rx) = std::sync::mpsc::channel();
     let (dispatch_done_tx, dispatch_done_rx) = std::sync::mpsc::channel();
     let (persist_boundary_tx, persist_boundary_rx) = std::sync::mpsc::channel();
-    *server_state
+    server_state
         .live_worker_states
-        .test_hooks
-        .persist_boundary
-        .lock()
-        .unwrap() = Some(persist_boundary_tx);
+        .set_persist_boundary(persist_boundary_tx);
 
     let live_state = server_state.clone();
     let live_check = std::thread::spawn(move || {

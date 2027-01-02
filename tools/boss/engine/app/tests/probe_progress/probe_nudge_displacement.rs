@@ -630,7 +630,7 @@ struct ResettingCubeClient {
     reset_releases: StdMutex<Vec<String>>,
 }
 
-boss_execution_contracts::stub_cube_client! { ResettingCubeClient {
+boss_engine_runtime::stub_cube_client! { [boss_execution_contracts] ResettingCubeClient {
     async fn ensure_repo(&self, _origin: &str) -> Result<CubeRepoHandle> {
         Ok(CubeRepoHandle { repo_id: "mono".to_owned() })
     }

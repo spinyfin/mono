@@ -19,6 +19,7 @@ rust_library(
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/bossctl-offline:__pkg__",
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-fixtures:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/completion-service-fixtures:__pkg__",
         "//tools/boss/engine/core:__pkg__",

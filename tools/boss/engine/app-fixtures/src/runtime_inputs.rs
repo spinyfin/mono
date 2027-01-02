@@ -10,7 +10,7 @@ use boss_protocol::WorkerEvent;
 /// A hook event as the engine's default hook-callback driver resolves it,
 /// with no peer pid.
 pub fn hook_event(event: WorkerEvent, run_id: Option<String>, transcript_path: Option<String>) -> IncomingHookEvent {
-    IncomingHookEvent::for_test(event, run_id, transcript_path)
+    boss_engine_runtime::hook_event(event, run_id, transcript_path)
 }
 
 /// Backdate (or postdate) the spawn time of the worker in `slot_id`.

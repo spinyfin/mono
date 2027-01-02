@@ -151,10 +151,8 @@ def engine_fixture_aliases(deps):
             aliases[dep] = ENGINE_FIXTURE_ALIASES[canonical]
     return aliases
 
-# App fixture graph: engine swaps plus the RPC/spoke/utility crates app
-# compiles against, and the app fixture rlib itself. Independent app suites
-# and `app-test-support` share this so WorkDb / session-queue / runtime types
-# unify with `:app_test_support`.
+# The in-crate app unit test still uses fixture variants. Independent app
+# suites below use the production libraries through testonly facades.
 APP_TEST_ALIASES = TEST_ALIASES | {
     "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
     "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
@@ -180,19 +178,6 @@ APP_TEST_ALIASES = TEST_ALIASES | {
     "//tools/boss/engine/utility-usage:utility_usage_test_support": "boss_engine_utility_usage",
 }
 
-APP_TEST_SWAPS = TEST_SWAPS + [
-    "//tools/boss/engine/rpc-handler-context",
-    "//tools/boss/engine/rpc-read-admission",
-    "//tools/boss/engine/rpc-reporting",
-    "//tools/boss/engine/rpc-session-queue",
-    "//tools/boss/engine/rpc-work-catalog",
-    "//tools/boss/engine/spoke-adapter",
-    "//tools/boss/engine/research-workspace",
-    "//tools/boss/engine/coordinator-thread-reconciler",
-    "//tools/boss/engine/coordinator-threads-cli",
-    "//tools/boss/engine/utility-usage",
-]
-
 APP_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
     "//tools/boss/engine/rpc-read-admission:test_support",
@@ -207,43 +192,28 @@ APP_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/core:runtime_test_support",
 ]
 
-APP_FIXTURE_FORBIDDEN_PRODUCTION_DEPS = ENGINE_FIXTURE_FORBIDDEN_PRODUCTION_DEPS + _expanded_production_labels(APP_TEST_SWAPS) + [
-    "//tools/boss/engine/app",
-    "//tools/boss/engine/app:app",
-]
-
+# Independent app suites link production service types. Only small testonly
+# facades replace the source-level runtime/completion names.
 APP_FIXTURE_ALIASES = {
-    k: v
-    for k, v in APP_TEST_ALIASES.items()
-    if not v.endswith("_production")
-} | {
+    "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
     "//tools/boss/engine/app:app_test_support": "boss_engine_app",
+    "//tools/boss/engine/service-fixture-adapters": "boss_engine_runtime",
+    "//tools/boss/engine/completion-service-fixtures": "boss_engine_completion",
 }
 
 def app_fixture_aliases(deps):
-    """Validate direct deps against the app fixture graph and return their aliases.
-
-    Fails at load time if `deps` names any swapped production crate instead of
-    its `*_test_support` counterpart, or the production app library.
+    """Keep whole-library fixture variants out of the shared app graph.
 
     Args:
-      deps: List of direct Bazel dependency labels for a fixture library or
-        independent test suite.
+        deps: Direct dependency labels for an app fixture or behavior suite.
 
     Returns:
-      An alias dict keyed by the exact label strings present in `deps`.
+        Crate aliases for the small fixture facades present in deps.
     """
-    aliases = {}
     for dep in deps:
-        canonical = _normalize_core_label(dep)
-        if canonical in APP_FIXTURE_FORBIDDEN_PRODUCTION_DEPS:
-            fail(
-                "Production target '{}' cannot be mixed into the app fixture graph; " +
-                "use its `*_test_support` counterpart so Rust type identities unify.".format(dep),
-            )
-        if canonical in APP_FIXTURE_ALIASES:
-            aliases[dep] = APP_FIXTURE_ALIASES[canonical]
-    return aliases
+        if _normalize_core_label(dep) in APP_TEST_DEPS and dep not in APP_FIXTURE_ALIASES:
+            fail("App fixtures must use production service identities, not '{}'".format(dep))
+    return {dep: APP_FIXTURE_ALIASES[dep] for dep in deps if dep in APP_FIXTURE_ALIASES}
 
 def runtime_libraries():
     """Declare production runtime and its test-only fixture variant in core."""

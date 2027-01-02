@@ -149,9 +149,14 @@ impl ExecutionCoordinator {
         &self.work_db
     }
 
+    #[doc(hidden)]
+    pub fn __fixture_inflight_dispatches(&self) -> &InflightDispatches {
+        &self.inflight_dispatches
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn inflight_dispatches(&self) -> &InflightDispatches {
-        &self.inflight_dispatches
+        self.__fixture_inflight_dispatches()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -362,8 +367,8 @@ impl ExecutionCoordinator {
             .await
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn recover_execution_bookmark_for_test(
+    #[doc(hidden)]
+    pub async fn __fixture_recover_execution_bookmark_for_test(
         &self,
         execution: &WorkExecution,
         lease: &CubeWorkspaceLease,
@@ -374,6 +379,27 @@ impl ExecutionCoordinator {
     ) -> Result<Option<blocked_workspace::Recovered>> {
         self.recover_execution_bookmark(execution, lease, adapter, repo_id, pr_for_goto, pr_for_reconcile)
             .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn recover_execution_bookmark_for_test(
+        &self,
+        execution: &WorkExecution,
+        lease: &CubeWorkspaceLease,
+        adapter: &Arc<dyn HostAdapter>,
+        repo_id: &str,
+        pr_for_goto: Option<u64>,
+        pr_for_reconcile: Option<u64>,
+    ) -> Result<Option<blocked_workspace::Recovered>> {
+        self.__fixture_recover_execution_bookmark_for_test(
+            execution,
+            lease,
+            adapter,
+            repo_id,
+            pr_for_goto,
+            pr_for_reconcile,
+        )
+        .await
     }
 
     /// The local-host adapter. `app.rs` reads this to seed the production

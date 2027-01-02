@@ -167,6 +167,9 @@ pub struct LiveWorkerStateRegistry {
 /// and tools that have no use for it.
 #[derive(Default)]
 struct Collaborators {
+    /// Signalled once `with_semantic_progress` has taken the persistence lock
+    /// and captured its checkpoint, immediately before `consume` runs.
+    persist_boundary: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     parked_activity: Mutex<Option<std::sync::Arc<dyn ParkedActivitySource>>>,
     persona_store: Option<std::sync::Arc<boss_work_db::WorkDb>>,
     /// Where a parked worker's own declared wait is read from; unset reads as
@@ -191,9 +194,6 @@ struct SerialLocks {
 pub struct TestHooks {
     pub persona_boundary: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub lifecycle_waiter: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    /// Signalled once `with_semantic_progress` has taken the persistence lock
-    /// and captured its checkpoint, immediately before `consume` runs.
-    pub persist_boundary: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// Hook evidence buffered for a run before its slot entry exists.
@@ -597,11 +597,17 @@ impl LiveWorkerStateRegistry {
     ) -> R {
         let _persist = self.serial.persist.lock().unwrap_or_else(|e| e.into_inner());
         let checkpoint = self.capture_semantic_progress(slot_id, Some(run_id));
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(boundary) = self.test_hooks.persist_boundary.lock().unwrap().take() {
+        let boundary = self.collaborators.persist_boundary.lock().unwrap().take();
+        if let Some(boundary) = boundary {
             let _ = boundary.send(());
         }
         consume(checkpoint)
+    }
+
+    /// Arm the once-only notification after checkpoint capture, before persistence.
+    #[doc(hidden)]
+    pub fn __fixture_set_persist_boundary(&self, sender: std::sync::mpsc::Sender<()>) {
+        *self.collaborators.persist_boundary.lock().unwrap() = Some(sender);
     }
 
     /// Declare the [`ProgressFidelity`] tier for `slot_id`'s driver. The
@@ -698,8 +704,8 @@ impl LiveWorkerStateRegistry {
     /// tests that seed or mutate a pid without the full spawn flow.
     /// Returns the slot id if the entry was found and updated, or `None`
     /// if no live slot matches.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn update_shell_pid(&self, run_id: &str, shell_pid: i32) -> Option<u8> {
+    #[doc(hidden)]
+    pub fn __fixture_update_shell_pid(&self, run_id: &str, shell_pid: i32) -> Option<u8> {
         let mut guard = self.inner.lock().expect("registry mutex poisoned");
         for entry in guard.values_mut() {
             if entry.state.run_id == run_id {
@@ -709,6 +715,11 @@ impl LiveWorkerStateRegistry {
             }
         }
         None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn update_shell_pid(&self, run_id: &str, shell_pid: i32) -> Option<u8> {
+        self.__fixture_update_shell_pid(run_id, shell_pid)
     }
 
     /// Stamp (or clear) the bound work item's PR URL on the live slot

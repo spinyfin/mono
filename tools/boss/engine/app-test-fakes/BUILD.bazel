@@ -1,6 +1,6 @@
 load("@mono_crates_rs//boss-engine-app-test-fakes:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load("//tools/boss/engine/core:runtime.bzl", "app_fixture_aliases")
+load("//tools/boss/engine/core:runtime.bzl", "APP_TEST_ALIASES")
 
 exports_files(["Cargo.toml"])
 
@@ -15,21 +15,44 @@ _FIXTURE_DEPS = [
     "//tools/boss/protocol",
 ]
 
-# Completion and session-queue fakes with no app type in their signatures.
-# Linked by both `app_test` and `app-fixtures` so one copy serves every suite.
+# The legacy specialization serves cfg(test) app unit tests only.
 rust_library(
-    name = "app-test-fakes",
+    name = "legacy_service_fakes",
     testonly = True,
     srcs = glob(["src/**/*.rs"]),
-    aliases = app_fixture_aliases(_FIXTURE_DEPS),
+    aliases = {dep: APP_TEST_ALIASES[dep] for dep in _FIXTURE_DEPS if dep in APP_TEST_ALIASES},
     crate_name = "boss_engine_app_test_fakes",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
-        "//tools/boss/engine/app-fixtures:__pkg__",
     ],
     deps = _FIXTURE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# External suites share production completion and queue types with app.
+rust_library(
+    name = "app-test-fakes",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {"//tools/boss/engine/work-db:work_db_test_support": "boss_work_db"},
+    crate_name = "boss_engine_app_test_fakes",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app-fixtures:__pkg__"],
+    deps = [
+        "//tools/boss/engine/app-test-support",
+        "//tools/boss/engine/completion",
+        "//tools/boss/engine/execution-fixture-recipes",
+        "//tools/boss/engine/metrics",
+        "//tools/boss/engine/rpc-session-queue",
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/github",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

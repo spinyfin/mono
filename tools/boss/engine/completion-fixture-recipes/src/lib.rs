@@ -12,3 +12,5 @@ mod probe_queuer;
 mod probes;
 mod services;
 mod transcript;
+
+mod source_capture;

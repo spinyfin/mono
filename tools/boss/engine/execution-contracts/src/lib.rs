@@ -1193,14 +1193,19 @@ impl WorkerPool {
         Some(worker_id)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn idle_count(&self) -> usize {
+    #[doc(hidden)]
+    pub async fn __fixture_idle_count(&self) -> usize {
         let inner = self.inner.lock().await;
         inner
             .workers
             .iter()
             .filter(|worker| worker.execution_id.is_none())
             .count()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn idle_count(&self) -> usize {
+        self.__fixture_idle_count().await
     }
 
     #[cfg(any(test, feature = "test-support"))]
