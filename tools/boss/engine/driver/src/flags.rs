@@ -47,9 +47,5 @@ pub fn store_for_path(path: std::path::PathBuf) -> boss_feature_flags::FeatureFl
         flags.push(entry.spec.clone());
         flags.extend(entry.companion.clone());
     }
-    boss_feature_flags::FeatureFlagsStore::with_registries(
-        path,
-        flags,
-        boss_feature_flags::EXPERIMENT_REGISTRY.clone(),
-    )
+    boss_feature_flags::FeatureFlagsStore::with_registries(path, flags, boss_feature_flags::EXPERIMENT_REGISTRY.clone())
 }
