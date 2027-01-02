@@ -217,8 +217,8 @@ impl TokenCounts {
 /// figure includes cache reads for this driver, so normalise before summing;
 /// the four classes then count every token once.
 fn add_token_usage(usage: &mut DriverTokenUsage, tokens: TokenCounts) {
-    let normalised = normalise_run_tokens(
-        Some(DRIVER_SLUG_BEDROCK),
+    let (total, cached) = crate::budget_tokens::display_tokens(
+        DRIVER_SLUG_BEDROCK,
         RunTokens {
             input: Some(tokens.input),
             output: Some(tokens.output),
@@ -226,13 +226,8 @@ fn add_token_usage(usage: &mut DriverTokenUsage, tokens: TokenCounts) {
             cache_read: Some(tokens.cache_read),
         },
     );
-    let as_u64 = |value: Option<i64>| u64::try_from(value.unwrap_or(0).max(0)).unwrap_or(u64::MAX);
-    let total = as_u64(normalised.input)
-        .saturating_add(as_u64(normalised.output))
-        .saturating_add(as_u64(normalised.cache_creation))
-        .saturating_add(as_u64(normalised.cache_read));
     usage.total_tokens = usage.total_tokens.saturating_add(total);
-    usage.cached_tokens = usage.cached_tokens.saturating_add(as_u64(normalised.cache_read));
+    usage.cached_tokens = usage.cached_tokens.saturating_add(cached);
 }
 
 #[derive(Debug)]

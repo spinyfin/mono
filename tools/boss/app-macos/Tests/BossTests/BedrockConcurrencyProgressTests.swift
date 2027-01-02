@@ -31,15 +31,23 @@ final class BedrockConcurrencyProgressTests: XCTestCase {
         XCTAssertFalse(row(off).accessibilityValue.contains(line))
     }
 
-    func testThrottleSignalIsCurrentWhileTheLimitIsLoweredOrTheSignalIsRecent() {
+    func testThrottleSignalIsCurrentOnlyWhenRecent() {
         let now = Date(timeIntervalSince1970: 100_000)
         var cap = fresh()
         cap.lastSignalEpochS = 1_000
-        XCTAssertTrue(cap.isThrottleCurrent(now: now), "limit is still below the maximum")
-        cap.limit = 2
+        XCTAssertFalse(cap.isThrottleCurrent(now: now), "an old signal below the maximum is historical")
+        cap.maxLimit = 8
+        XCTAssertFalse(cap.isThrottleCurrent(now: now), "raising the maximum does not revive a signal")
+        cap.limit = cap.maxLimit
         XCTAssertFalse(cap.isThrottleCurrent(now: now))
         cap.lastSignalEpochS = 99_000
         XCTAssertTrue(cap.isThrottleCurrent(now: now))
+        cap.lastSignalEpochS = 98_200
+        XCTAssertTrue(cap.isThrottleCurrent(now: now))
+        cap.lastSignalEpochS = 98_199
+        XCTAssertFalse(cap.isThrottleCurrent(now: now))
+        cap.lastSignalEpochS = nil
+        XCTAssertFalse(cap.isThrottleCurrent(now: now))
     }
 
     @MainActor

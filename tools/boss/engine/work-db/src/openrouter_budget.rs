@@ -5,7 +5,9 @@ use boss_protocol::{
     DEFAULT_OPENROUTER_WEEKLY_BUDGET_USD, DRIVER_SLUG_OPENROUTER, DriverTokenUsage, MICROUSD_PER_USD,
     OPENROUTER_BUDGET_NEAR_LIMIT_PERCENT, OpenRouterBudgetState, OpenRouterWeeklyBudgetStatus,
 };
-use boss_usage_report::{RunTokens, normalise_run_tokens};
+use boss_usage_report::RunTokens;
+
+use crate::budget_tokens::display_tokens;
 #[cfg(test)]
 use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -284,21 +286,15 @@ fn has_any_token_data(run: &RunRow) -> bool {
 /// gross input (including cache reads), so normalise before summing; the four
 /// net classes then count every token once.
 fn run_display_tokens(run: &RunRow) -> (u64, u64) {
-    let normalised = normalise_run_tokens(
-        Some(DRIVER_SLUG_OPENROUTER),
+    display_tokens(
+        DRIVER_SLUG_OPENROUTER,
         RunTokens {
             input: run.input_tokens,
             output: run.output_tokens,
             cache_creation: run.cache_creation_tokens,
             cache_read: run.cache_read_tokens,
         },
-    );
-    let as_u64 = |value: Option<i64>| u64::try_from(value.unwrap_or(0).max(0)).unwrap_or(u64::MAX);
-    let total = as_u64(normalised.input)
-        .saturating_add(as_u64(normalised.output))
-        .saturating_add(as_u64(normalised.cache_creation))
-        .saturating_add(as_u64(normalised.cache_read));
-    (total, as_u64(normalised.cache_read))
+    )
 }
 
 /// Display totals from OpenRouter's reported request row: its prompt count

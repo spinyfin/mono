@@ -20,6 +20,7 @@ enum BedrockConcurrencyComponentScene {
         "paused",
         "at-limit",
         "throttled",
+        "old-throttle",
         "adaptive-off",
         "cap-disabled",
         "older-engine",
@@ -103,11 +104,11 @@ enum BedrockConcurrencyComponentScene {
             limit["limit"] = 2
         case "at-limit":
             limit["occupancy"] = 1
-        case "throttled":
+        case "throttled", "old-throttle":
             limit["max_limit"] = 3
             maximum["max_workers"] = 3
             limit["occupancy"] = 2
-            limit["last_signal_epoch_s"] = now - 1800
+            limit["last_signal_epoch_s"] = now - (state == "old-throttle" ? 86_400 : 300)
             limit["last_signal"] = "DriverThrottlingStorm: 6 of 8 Bedrock requests returned HTTP 429"
         case "adaptive-off":
             limit["max_limit"] = 3
