@@ -588,13 +588,14 @@ struct WorkItemDetailSheet: View {
                     .padding(.vertical, 2)
             }
             if let findings = guideLoader.findings, !findings.statusText.isEmpty {
-                Text(findings.statusText)
+                Text(WorkPresentation.reviewGuideStatus(findings.statusText))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             ChatMarkdownText(
                 text: displayedGuideMarkdown(guide, findings: guideLoader.findings),
-                replaceUnservedImages: true)
+                replaceUnservedImages: true,
+                compactGuideHeadings: true)
                 .padding(.vertical, 4)
                 .id("work-detail-guide-text")
         }

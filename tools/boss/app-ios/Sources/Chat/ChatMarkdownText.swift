@@ -15,6 +15,8 @@ struct ChatMarkdownText: View, Equatable {
     /// Repository documents link to other files by relative path, which the
     /// phone cannot open. Those links render as plain text.
     var plainTextUnopenableLinks: Bool = false
+    /// Review-guide headings stay no larger than the page title.
+    var compactGuideHeadings: Bool = false
     /// Question text keeps a single newline as a line break rather than
     /// Markdown's joining space.
     var preservesLineBreaks: Bool = false
@@ -30,6 +32,7 @@ struct ChatMarkdownText: View, Equatable {
                 preservesLineBreaks: preservesLineBreaks)
         )
             .textual.textSelection(.enabled)
+            .textual.headingStyle(PhoneGuideHeadingStyle(compact: compactGuideHeadings))
             .textual.codeBlockStyle(PhoneCodeBlockStyle())
             .textual.tableStyle(PhoneTableStyle())
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -313,5 +316,22 @@ struct PhoneTableStyle: StructuredText.TableStyle {
         }
         .textual.tableCellSpacing(horizontal: Self.borderWidth, vertical: Self.borderWidth)
         .textual.blockSpacing(.init(top: 0, bottom: 12))
+    }
+}
+
+/// Review guides use the page title's semantic size, retaining Dynamic Type.
+struct PhoneGuideHeadingStyle: StructuredText.HeadingStyle {
+    let compact: Bool
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        if compact {
+            configuration.label
+                .font(configuration.headingLevel == 1 ? .title3 : .headline)
+                .fontWeight(.semibold)
+                .textual.blockSpacing(.fontScaled(top: 1, bottom: 0.5))
+        } else {
+            StructuredText.DefaultHeadingStyle.default.makeBody(configuration: configuration)
+        }
     }
 }

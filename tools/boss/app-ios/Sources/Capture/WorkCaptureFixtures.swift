@@ -337,7 +337,7 @@ struct FixtureBoardTransport: BoardTransport {
         response.guide = guide
         if workItemID == Self.readyGuideRootID {
             var findings = Boss_Client_V1_ReviewGuideFindings()
-            findings.statusText = "No open findings"
+            findings.statusText = "Updated for a revision at 1dbb486ba5b91ab70d3712f7061154341073018e — 1 finding: 0 fixed on PR, 0 in progress, 1 open"
             response.findings = findings
         }
         return response

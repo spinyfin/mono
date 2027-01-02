@@ -7,6 +7,14 @@ import SwiftUI
 
 /// Presentation helpers shared by the read-only work list rows and detail sheet.
 enum WorkPresentation {
+    /// Only abbreviate the commit in the revision-update status line.
+    static func reviewGuideStatus(_ status: String) -> String {
+        guard status.hasPrefix("Updated for "),
+              let range = status.range(of: #"(?<= at )[0-9a-fA-F]{40}(?=$| — )"#, options: .regularExpression)
+        else { return status }
+        return status.replacingCharacters(in: range, with: status[range].prefix(8))
+    }
+
     enum BadgeTone: Equatable, Sendable {
         case neutral
         case info
