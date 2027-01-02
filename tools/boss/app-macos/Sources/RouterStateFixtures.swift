@@ -6,6 +6,7 @@ enum RouterStateFixtures {
 
     static func window(
         id: String,
+        windowMinutes: UInt32? = nil,
         role: String = "pacing",
         status: String = "fresh",
         includedBudget: String = "available",
@@ -22,6 +23,7 @@ enum RouterStateFixtures {
     ) -> RouteWindowState {
         RouteWindowState(
             id: id,
+            windowMinutes: windowMinutes,
             role: role,
             status: status,
             includedBudget: includedBudget,
@@ -117,7 +119,8 @@ enum RouterStateFixtures {
                 band: "open",
                 sustainableWorkersMilli: 4_000,
                 windows: [
-                    window(id: "codex:weekly", role: "dispatch_limit", usedBps: 8_000,
+                    window(id: "codex:primary", windowMinutes: 300, usedBps: 2_000),
+                    window(id: "codex:secondary", windowMinutes: 10_080, role: "dispatch_limit", usedBps: 8_000,
                            resetsAtEpochS: now + 2 * 86_400,
                            burnBpsPerWorkerHour: 120, burnSource: "measured"),
                 ]

@@ -5,6 +5,38 @@ import XCTest
 
 @MainActor
 final class TokenUsageCapacityTests: XCTestCase {
+    func testCodexWindowLabelsUseDurationsInsteadOfSlotOrder() {
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:primary", windowMinutes: 300), "5-hour")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:secondary", windowMinutes: 10_080), "Weekly")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:primary", windowMinutes: 10_080), "Weekly")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:secondary", windowMinutes: 300), "5-hour")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:primary", windowMinutes: 90), "90-minute")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:secondary", windowMinutes: 1_440), "Daily")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:primary", windowMinutes: 2_880), "2-day")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:primary"), "Primary window")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:secondary", windowMinutes: 0), "Secondary window")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("codex:individual"), "Individual spending limit")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("review-model:primary", windowMinutes: 300), "review-model · 5-hour")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("review-model:secondary", windowMinutes: 10_080), "review-model · Weekly")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("review-model:individual"), "review-model · Individual spending limit")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("Current week"), "Current week")
+        XCTAssertEqual(RouteCapacityFormatter.windowLabel("3p-weekly"), "Third-party Weekly")
+    }
+
+    func testWindowDurationDecodesAndIsOptionalForOlderEngines() throws {
+        let window = RouterStateFixtures.window(id: "codex:secondary", windowMinutes: 10_080)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(window)) as? [String: Any])
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(RouteWindowState.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertEqual(decoded.windowMinutes, 10_080)
+        wire.removeValue(forKey: "window_minutes")
+        let older = try decoder.decode(RouteWindowState.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertNil(older.windowMinutes)
+    }
+
     func testRouterStateDecodesCreditCoverageWindowsAndClasses() throws {
         let wire: [String: Any] = [
             "type": "router_state",
