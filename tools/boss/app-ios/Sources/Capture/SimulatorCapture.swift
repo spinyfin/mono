@@ -16,6 +16,9 @@ import Synchronization
 /// do not show a live connection. Pass:
 ///
 /// `--capture-scene <name> [--capture-appearance light|dark]`
+///
+/// `work-detail-document` also takes `--capture-document <path>`, a Markdown
+/// file on the Mac to show in place of the fixture document.
 @MainActor
 @Observable
 final class SimulatorCapture {
@@ -114,6 +117,7 @@ final class SimulatorCapture {
 
     let scene: Scene
     var flags: SimulatorCaptureFlags
+    private var documentMarkdown = FixtureBoardTransport.documentMarkdown
 
     init(scene: Scene, appearance: ColorScheme? = nil, dynamicTypeSize: DynamicTypeSize? = nil) {
         self.scene = scene
@@ -251,6 +255,12 @@ final class SimulatorCapture {
         }
         let capture = SimulatorCapture(scene: scene, appearance: appearance, dynamicTypeSize: dynamicTypeSize)
         capture.flags.chatTaskReference = flagValue("--capture-chat-task", in: arguments)
+        if let path = flagValue("--capture-document", in: arguments) {
+            guard let markdown = try? String(contentsOfFile: path, encoding: .utf8) else {
+                fatalError("unreadable --capture-document \(path)")
+            }
+            capture.documentMarkdown = markdown
+        }
         return capture
     }
 
@@ -342,7 +352,8 @@ final class SimulatorCapture {
                 answerBehavior: answerBehavior,
                 screenshotMode: screenshotMode,
                 scene: scene,
-                changesHeadAfterLoad: scene == .workDetailHeadChanged
+                changesHeadAfterLoad: scene == .workDetailHeadChanged,
+                documentMarkdown: documentMarkdown
             ),
             productSelectionStore: MemoryProductSelectionStore()
         )
