@@ -344,8 +344,21 @@ struct AttachmentDetailView: View {
 /// and the selected screenshot on the right.
 struct AttachmentViewerView: View {
     let ref: AttachmentViewerRef
-
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: ref) {
+            AttachmentViewerWindowContent(ref: ref)
+        }
+        .equatable()
+    }
+}
+
+private struct AttachmentViewerWindowContent: View {
+    let ref: AttachmentViewerRef
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     private var selectedAttachmentId: Binding<String?> {
         Binding(
             get: { chatModel.selectedAttachmentIDByTaskID[ref.taskId] },

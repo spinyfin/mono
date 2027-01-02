@@ -8,6 +8,8 @@ import Combine
 final class TokenUsageWindowStore: ObservableObject {
     let model: ChatViewModel
     private var subscriptions: Set<AnyCancellable> = []
+    private var isVisible = true
+    private var pending = false
 
     init(model: ChatViewModel) {
         self.model = model
@@ -34,7 +36,24 @@ final class TokenUsageWindowStore: ObservableObject {
         publisher
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .sink { [weak self] _ in self?.changed() }
             .store(in: &subscriptions)
+    }
+
+    private func changed() {
+        if isVisible {
+            objectWillChange.send()
+        } else {
+            pending = true
+        }
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        guard visible != isVisible else { return }
+        isVisible = visible
+        guard visible else { return }
+        let deliver = pending
+        pending = false
+        if deliver { objectWillChange.send() }
     }
 }

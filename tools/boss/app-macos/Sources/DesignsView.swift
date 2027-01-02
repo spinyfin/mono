@@ -303,6 +303,7 @@ struct DesignsView: View {
             DesignDocReaderView(
                 ref: ref,
                 ownerRepo: loadedTree?.ownerRepo,
+                model: chat,
                 content: chat.designDocContent(for: ref),
                 onRetry: { chat.retryDesignDoc(ref) }
             )
@@ -459,6 +460,7 @@ private struct DesignsStatusView: View {
 private struct DesignDocReaderView: View {
     let ref: DesignDocRef
     let ownerRepo: String?
+    let model: ChatViewModel
     let content: DesignDocContent?
     var onRetry: () -> Void = {}
 
@@ -476,7 +478,7 @@ private struct DesignDocReaderView: View {
                     source: markdown,
                     commentsEnabled: false
                 )
-                .modifier(RepositoryMarkdownNavigation(ref: ref))
+                .modifier(RepositoryMarkdownNavigation(ref: ref, model: model))
             }
         default:
             statusScaffold
@@ -765,6 +767,19 @@ struct AsyncMarkdownViewerView: View {
     // measured buggy-vs-fixed mount-latency contrast.)
     @EnvironmentObject private var vm: AsyncMarkdownViewerViewModel
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, extra: vm) {
+            AsyncMarkdownViewerScoped(vm: vm)
+        }
+        .equatable()
+    }
+}
+
+private struct AsyncMarkdownViewerScoped: View {
+    let vm: AsyncMarkdownViewerViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     @Environment(\.dismiss) private var dismiss
     @State private var descriptionConsumerToken = UUID()
 
@@ -829,7 +844,7 @@ struct AsyncMarkdownViewerView: View {
                         collapsedByDefaultHeadings: vm.collapsedByDefaultHeadings,
                         onToggleTask: task.flatMap { chatModel.checklistToggle(for: $0) }
                     )
-                    .modifier(RepositoryMarkdownNavigation(ref: chatModel.pendingAsyncViewerRef))
+                    .modifier(RepositoryMarkdownNavigation(ref: chatModel.pendingAsyncViewerRef, model: chatModel))
                 }
                 // .id() forces SwiftUI to destroy and recreate MarkdownViewerView on each
                 // content load, so .onAppear fires even when the window is reused across

@@ -150,8 +150,21 @@ struct ExecutionRow: View {
 /// delivers the window skeleton, EngineClient wiring, and execution list.
 struct TranscriptViewerView: View {
     let ref: TranscriptViewerRef
-
     @EnvironmentObject private var chatModel: ChatViewModel
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: ref) {
+            TranscriptViewerWindowContent(ref: ref)
+        }
+        .equatable()
+    }
+}
+
+private struct TranscriptViewerWindowContent: View {
+    let ref: TranscriptViewerRef
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     @State private var selectedExecutionId: String?
     @State private var selectedRunId: String?
     @State private var selectedRunExecutionId: String?

@@ -148,25 +148,37 @@ final class ReviewTerminalViewModel: ObservableObject {
 
 struct TerminalPreparationStatus: View {
     let taskName: String
-    @EnvironmentObject private var vm: ReviewTerminalViewModel
+    let windowVisible: Bool
+    let vm: ReviewTerminalViewModel
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Preparing terminal").font(.headline)
-                ForEach(vm.steps) { step in
-                    HStack {
-                        Image(systemName: step.failed ? "exclamationmark.triangle" : step.elapsed == nil ? "clock" : "checkmark")
-                        Text(step.name)
-                        Spacer()
-                        Text("\(Int(step.elapsed ?? context.date.timeIntervalSince(step.started)))s").monospacedDigit()
-                    }
+        Group {
+            if windowVisible {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let _ = HiddenWindowTimelineDiagnostics.reviewTerminalTicks += 1
+                    preparationStack(now: context.date)
                 }
+            } else {
+                preparationStack(now: Date())
             }
-            .padding(24).frame(maxWidth: 650)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .foregroundStyle(.white).background(.black)
         }
         .navigationTitle("Terminal — \(taskName)")
+    }
+
+    private func preparationStack(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Preparing terminal").font(.headline)
+            ForEach(vm.steps) { step in
+                HStack {
+                    Image(systemName: step.failed ? "exclamationmark.triangle" : step.elapsed == nil ? "clock" : "checkmark")
+                    Text(step.name)
+                    Spacer()
+                    Text("\(Int(step.elapsed ?? now.timeIntervalSince(step.started)))s").monospacedDigit()
+                }
+            }
+        }
+        .padding(24).frame(maxWidth: 650)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(.white).background(.black)
     }
 }

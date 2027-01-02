@@ -14,7 +14,8 @@ import SwiftUI
 /// Fixed-width right-side panel for DesignRendererView showing open question
 /// groups that concern the displayed design doc.
 struct DesignQuestionsPanel: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     let groups: [AttentionGroup]
     @State private var isExpanded = true
 

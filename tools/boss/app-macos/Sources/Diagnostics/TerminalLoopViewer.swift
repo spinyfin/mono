@@ -19,6 +19,7 @@ struct TerminalLoopViewer: View {
     @State private var latest: LoopSample?
     @State private var tabSwitches: [TabSwitchSample] = []
     @State private var window: SinceWindow = .fiveMinutes
+    @State private var windowVisible = true
 
     private let pollTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -54,8 +55,22 @@ struct TerminalLoopViewer: View {
         .frame(minWidth: 640, minHeight: 460)
         .onAppear { isOpen = true; refresh() }
         .onDisappear { isOpen = false }
-        .onReceive(pollTimer) { _ in refresh() }
-        .onChange(of: window) { _, _ in refresh() }
+        .onReceive(pollTimer) { _ in
+            guard windowVisible else { return }
+            refresh()
+        }
+        .onChange(of: window) { _, _ in
+            guard windowVisible else { return }
+            refresh()
+        }
+        .onChange(of: windowVisible) { _, visible in
+            if visible { refresh() }
+        }
+        .background(
+            WindowVisibilityProbe { visible in windowVisible = visible }
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        )
     }
 
     private var header: some View {

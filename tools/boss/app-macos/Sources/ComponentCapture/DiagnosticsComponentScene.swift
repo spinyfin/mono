@@ -39,7 +39,7 @@ enum DiagnosticsComponentScene {
         case "logs":
             content = AnyView(LogViewer(fixtureEntries: logFixture))
         default:
-            content = AnyView(ActivityLogView().environmentObject(model))
+            content = AnyView(WindowScopedContent(model: model) { ActivityLogView() })
         }
         return content
             .frame(width: size.width, height: size.height)

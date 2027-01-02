@@ -4,6 +4,11 @@ import Foundation
 /// its current effective state. Kept free of SwiftUI so duration and local
 /// time-zone formatting can be unit-tested deterministically.
 enum FeatureFlagDuration {
+    /// Incremented whenever ``tooltip(enabled:sinceEpochS:exact:timeZone:)``
+    /// runs. Hosted tests assert row evaluation does not format tooltips.
+    nonisolated(unsafe) static var tooltipCallCount = 0
+    static func resetTooltipCallCount() { tooltipCallCount = 0 }
+
     /// Short status phrase rendered next to a flag in Feature Flags settings:
     /// - Exact transition observed: `"On for 12 days"`, `"Off for 3 hours"`,
     ///   `"On for 15 minutes"`, `"Off for <1 minute"`.
@@ -49,6 +54,7 @@ enum FeatureFlagDuration {
         exact: Bool,
         timeZone: TimeZone = .current
     ) -> String? {
+        tooltipCallCount += 1
         guard let sinceEpochS else { return nil }
         let sinceDate = Date(timeIntervalSince1970: TimeInterval(sinceEpochS))
         let state = enabled ? "ON" : "OFF"

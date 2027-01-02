@@ -7,6 +7,25 @@ import Foundation
 /// `.help(...)` tooltip so the exact local instant (seconds + UTC offset) is
 /// always one hover away. See `tools/boss/app-macos/AGENTS.md`.
 public enum FriendlyDate {
+    private struct FormatterKey: Hashable {
+        let format: String
+        let calendarIdentifier: Calendar.Identifier
+        let timeZone: TimeZone
+        let isLenient: Bool
+    }
+
+    private static let formatterLock = NSLock()
+    private nonisolated(unsafe) static var formatterCache: [FormatterKey: DateFormatter] = [:]
+    private nonisolated(unsafe) static var formatterCreations = 0
+
+    /// Number of `DateFormatter` instances created so far. Reuse means this
+    /// stays bounded by the distinct format/calendar combinations in use.
+    public static var formatterCreationCount: Int {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatterCreations
+    }
+
     // MARK: - Parsing
 
     public static func parse(epochSeconds: Int) -> Date? {
@@ -78,26 +97,25 @@ public enum FriendlyDate {
             to: calendar.startOfDay(for: date)
         ).day ?? 0
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        let formatter = makeFormatter(calendar: calendar)
-
         if dayDelta == 0 {
-            formatter.dateFormat = includeTodayLabel ? "'Today' h:mm a" : "h:mm a"
-            return formatter.string(from: date)
+            let format = includeTodayLabel ? "'Today' h:mm a" : "h:mm a"
+            return formatter(format: format, calendar: calendar).string(from: date)
         }
 
         let time = calendar.component(.minute, from: date) == 0 ? "h a" : "h:mm a"
+        let format: String
         if !sameYear {
-            formatter.dateFormat = "MMM d, yyyy, " + time
+            format = "MMM d, yyyy, " + time
         } else if dayDelta == -1 {
-            formatter.dateFormat = "'Yesterday' " + time
+            format = "'Yesterday' " + time
         } else if dayDelta == 1 {
-            formatter.dateFormat = "'Tomorrow' " + time
+            format = "'Tomorrow' " + time
         } else if (-6 ... -2).contains(dayDelta) || (2 ... 6).contains(dayDelta) {
-            formatter.dateFormat = "EEEE " + time
+            format = "EEEE " + time
         } else {
-            formatter.dateFormat = "MMM d, " + time
+            format = "MMM d, " + time
         }
-        return formatter.string(from: date)
+        return formatter(format: format, calendar: calendar).string(from: date)
     }
 
     public static func format(
@@ -151,9 +169,8 @@ public enum FriendlyDate {
         calendar: Calendar = .current
     ) -> String {
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
-        return formatter.string(from: date)
+        let format = sameYear ? "MMM d" : "MMM d, yyyy"
+        return formatter(format: format, calendar: calendar).string(from: date)
     }
 
     /// Day-section header omitting the current year: `"Today"`, `"Yesterday"`,
@@ -173,9 +190,8 @@ public enum FriendlyDate {
         if dayDelta == -1 { return "Yesterday" }
         if dayDelta == 1 { return "Tomorrow" }
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = sameYear ? "MMMM d" : "MMMM d, yyyy"
-        return formatter.string(from: date)
+        let format = sameYear ? "MMMM d" : "MMMM d, yyyy"
+        return formatter(format: format, calendar: calendar).string(from: date)
     }
 
     /// Local clock time without a date prefix (`"7:16 PM"`). Pair with
@@ -184,9 +200,7 @@ public enum FriendlyDate {
         _ date: Date,
         calendar: Calendar = .current
     ) -> String {
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = "h:mm a"
-        return formatter.string(from: date)
+        formatter(format: "h:mm a", calendar: calendar).string(from: date)
     }
 
     /// Millisecond-precision clock time for diagnostic timelines (engine log,
@@ -197,18 +211,14 @@ public enum FriendlyDate {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = "h:mm:ss.SSS a"
-        let time = formatter.string(from: date)
+        let time = formatter(format: "h:mm:ss.SSS a", calendar: calendar).string(from: date)
         if calendar.isDate(date, inSameDayAs: now) { return time }
         return "\(dateOnly(date, now: now, calendar: calendar)), \(time)"
     }
 
     /// Full weekday name (`"Thursday"`) for day-section headers.
     public static func weekdayName(_ date: Date, calendar: Calendar = .current) -> String {
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = "EEEE"
-        return formatter.string(from: date)
+        formatter(format: "EEEE", calendar: calendar).string(from: date)
     }
 
     public static func dateOnly(
@@ -249,20 +259,16 @@ public enum FriendlyDate {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count == 10 else { return nil }
-        let parser = makeFormatter(calendar: calendar)
-        parser.dateFormat = "yyyy-MM-dd"
+        let parser = formatter(format: "yyyy-MM-dd", calendar: calendar)
         guard let date = parser.date(from: trimmed) else { return nil }
         return dateOnly(date, now: now, calendar: calendar)
     }
 
     /// Exact calendar date for prose hover detail, without inventing an instant.
     public static func calendarDateDetail(_ raw: String, calendar: Calendar = .current) -> String? {
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        guard let date = formatter.date(from: raw), formatter.string(from: date) == raw else { return nil }
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter.string(from: date)
+        let parser = formatter(format: "yyyy-MM-dd", calendar: calendar, isLenient: false)
+        guard let date = parser.date(from: raw), parser.string(from: date) == raw else { return nil }
+        return formatter(format: "MMM d, yyyy", calendar: calendar).string(from: date)
     }
 
     /// Formats a local month label, omitting the current year (`"November"` or
@@ -275,13 +281,13 @@ public enum FriendlyDate {
         abbreviated: Bool = false
     ) -> String {
         let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
-        let formatter = makeFormatter(calendar: calendar)
+        let format: String
         if abbreviated {
-            formatter.dateFormat = sameYear ? "MMM" : "MMM yyyy"
+            format = sameYear ? "MMM" : "MMM yyyy"
         } else {
-            formatter.dateFormat = sameYear ? "MMMM" : "MMMM yyyy"
+            format = sameYear ? "MMMM" : "MMMM yyyy"
         }
-        return formatter.string(from: date)
+        return formatter(format: format, calendar: calendar).string(from: date)
     }
 
     // MARK: - Relative (past and future)
@@ -361,9 +367,7 @@ public enum FriendlyDate {
     /// Exact local timestamp for `.help(...)` tooltips, including year, seconds,
     /// and UTC offset: `"Dec 17, 2026 at 2:05:37 PM GMT-06:00"`.
     public static func absolute(_ date: Date, calendar: Calendar = .current) -> String {
-        let formatter = makeFormatter(calendar: calendar)
-        formatter.dateFormat = "MMM d, yyyy 'at' h:mm:ss a OOOO"
-        return formatter.string(from: date)
+        formatter(format: "MMM d, yyyy 'at' h:mm:ss a OOOO", calendar: calendar).string(from: date)
     }
 
     public static func absolute(epochSeconds: Int?, calendar: Calendar = .current) -> String? {
@@ -398,11 +402,28 @@ public enum FriendlyDate {
         return parser
     }()
 
-    private static func makeFormatter(calendar: Calendar) -> DateFormatter {
+    private static func formatter(
+        format: String,
+        calendar: Calendar,
+        isLenient: Bool = false
+    ) -> DateFormatter {
+        let key = FormatterKey(
+            format: format,
+            calendarIdentifier: calendar.identifier,
+            timeZone: calendar.timeZone,
+            isLenient: isLenient
+        )
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let cached = formatterCache[key] { return cached }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = format
+        formatter.isLenient = isLenient
+        formatterCache[key] = formatter
+        formatterCreations += 1
         return formatter
     }
 
@@ -438,10 +459,9 @@ public enum FriendlyDate {
 
     private static func parseSQLiteUTC(_ raw: String) -> Date? {
         guard raw.count == 19 || raw.count == 23 else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = raw.count == 23 ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
-        return formatter.date(from: raw)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let format = raw.count == 23 ? "yyyy-MM-dd HH:mm:ss.SSS" : "yyyy-MM-dd HH:mm:ss"
+        return formatter(format: format, calendar: calendar).date(from: raw)
     }
 }

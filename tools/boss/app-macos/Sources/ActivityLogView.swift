@@ -187,7 +187,8 @@ final class ActivityLogModel: ObservableObject {
 // MARK: - ActivityLogView
 
 struct ActivityLogView: View {
-    @EnvironmentObject private var chat: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chat: ChatViewModel { windowModel.model }
     @StateObject private var model = ActivityLogModel()
 
     @AppStorage("boss.activityLog.sourceFilter", store: BossDefaults.store) private var sourceFilterRaw =
@@ -659,7 +660,8 @@ private struct ActivityDispatchTimelineRow: View {
 // MARK: - Engine attempt detail pane
 
 private struct ActivityEngineDetailPane: View {
-    @EnvironmentObject private var chat: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chat: ChatViewModel { windowModel.model }
 
     let row: EngineAttemptListEntry
     let onClose: () -> Void

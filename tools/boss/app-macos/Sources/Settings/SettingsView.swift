@@ -8,14 +8,29 @@ import UpdateCore
 /// than `UserDefaults`. Different machines each carry their own
 /// `state.db` and therefore their own independent settings.
 struct SettingsView: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    let chatModel: ChatViewModel
+    var tab: SettingsTab = .workers
+    var driverQuotaTickPeriod: TimeInterval = 60
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: tab) {
+            SettingsPane(tab: tab, driverQuotaTickPeriod: driverQuotaTickPeriod)
+        }
+        .equatable()
+    }
+}
+
+private struct SettingsPane: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
     @EnvironmentObject private var updateModel: UpdateModel
+    @EnvironmentObject private var flagStore: FeatureFlagsStore
 
     var tab: SettingsTab = .workers
+    var driverQuotaTickPeriod: TimeInterval = 60
+    private var chatModel: ChatViewModel { windowModel.model }
 
     var body: some View {
         pane
-            .environmentObject(chatModel)
             .onAppear {
                 chatModel.refreshSettings()
                 chatModel.refreshOffsiteBackup()
@@ -43,10 +58,17 @@ struct SettingsView: View {
     @ViewBuilder private var pane: some View {
         switch tab {
         case .workers: WorkerSettingsPane()
-        case .engine: EngineConfigPane()
+        case .engine: EngineConfigPane(driverQuotaTickPeriod: driverQuotaTickPeriod)
         case .backups: BackupSettingsPane()
         case .hosts: HostRegistryPane()
-        case .flags: FeatureFlagsViewer()
+        case .flags:
+            FeatureFlagsPageBoundary(
+                store: flagStore,
+                initialQuery: FeatureFlagFilter.Query(),
+                refreshOnAppear: true,
+                referenceDate: nil
+            )
+            .equatable()
         case .trunk: TrunkSettingsPane()
         case .updates: UpdateSettingsView(model: updateModel)
         }
@@ -61,7 +83,12 @@ struct SettingsView: View {
 /// Finder/Spotlight no longer requires a launchd plist or shell-
 /// inherited env.
 private struct EngineConfigPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    @EnvironmentObject private var windowModel: WindowScopedModel
+
+    /// Test seam for the Driver Quota "Checked … ago" clock.
+    var driverQuotaTickPeriod: TimeInterval = 60
+
+    private var chatModel: ChatViewModel { windowModel.model }
 
     /// SecureField draft — never persisted, never inspected by other
     /// state. Cleared on save so a typed-then-cancelled value doesn't
@@ -190,7 +217,7 @@ private struct EngineConfigPane: View {
 
             CodeReviewDriversSection()
 
-            DriverQuotaSection()
+            DriverQuotaSection(tickPeriod: driverQuotaTickPeriod)
 
             CurrentConditionsSection(conditions: chatModel.engineConditions)
 
@@ -322,7 +349,16 @@ struct AmazonBedrockSettingsSection: View {
 /// persisted `state.db` value (fetched on Settings appear via
 /// `refreshDriverTrafficSplit`).
 struct DriverTrafficSplitRow: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            DriverTrafficSplitRowBody()
+        }
+    }
+}
+
+private struct DriverTrafficSplitRowBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -415,7 +451,16 @@ struct BedrockConcurrencyNote: View {
 /// Monthly Bedrock dollar limit editor and live list-price spend summary,
 /// rendered beside the Bedrock concurrency status in Driver Traffic settings.
 struct BedrockMonthlyBudgetControl: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            BedrockMonthlyBudgetControlBody()
+        }
+    }
+}
+
+private struct BedrockMonthlyBudgetControlBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
     @State private var error: String?
 
     private var budget: BedrockMonthlyBudgetStatus? {
@@ -528,7 +573,16 @@ extension DriverSlug {
 /// selected. Changing the pair affects newly dispatched pre-merge batches;
 /// batches already collecting keep their persisted members.
 struct CodeReviewDriversSection: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            CodeReviewDriversSectionBody()
+        }
+    }
+}
+
+private struct CodeReviewDriversSectionBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
 
     private var canEdit: Bool {
         ReviewDrivers.canEdit(eligible: chatModel.eligibleReviewDrivers)
@@ -595,7 +649,16 @@ struct CodeReviewDriversSection: View {
 
 /// "Workers" pane — worker defaults grouped by concern.
 struct WorkerSettingsPane: View {
-    @EnvironmentObject private var chatModel: ChatViewModel
+    var body: some View {
+        WindowScopedOrLegacyModel {
+            WorkerSettingsPaneBody()
+        }
+    }
+}
+
+private struct WorkerSettingsPaneBody: View {
+    @EnvironmentObject private var source: SettingsModelSource
+    private var chatModel: ChatViewModel { source.model }
     @State private var showCoordinatorResetConfirm = false
     @State private var pendingInteractiveApplyConfirmation: CoordinatorModelRecreateConfirmation?
     @State private var pendingHistoryRetentionDays: Int64?
@@ -662,6 +725,7 @@ struct WorkerSettingsPane: View {
     }
 
     var body: some View {
+        let _ = SettingsPaneDiagnostics.recordWorkerPaneEvaluation()
         Form {
             if chatModel.engineSettings.isEmpty {
                 Section {
@@ -1118,5 +1182,31 @@ struct CurrentConditionsSection: View {
         let seen = FriendlyDate.absolute(
             Date(timeIntervalSince1970: TimeInterval(condition.lastSeenEpochS)))
         return "Since \(since)\nLast seen \(seen)"
+    }
+}
+
+
+/// Evaluation counter for hosted tests that assert non-Flags Settings panes
+/// stop redrawing while their window is hidden or closed.
+@MainActor
+enum SettingsPaneDiagnostics {
+    private(set) static var workerPaneEvaluations = 0
+    private(set) static var driverQuotaPaneEvaluations = 0
+    private(set) static var driverQuotaRenderedAt: Date?
+    private(set) static var driverQuotaWindowIsVisible: Bool?
+
+    static func reset() {
+        workerPaneEvaluations = 0
+        driverQuotaPaneEvaluations = 0
+        driverQuotaRenderedAt = nil
+        driverQuotaWindowIsVisible = nil
+    }
+
+    static func recordWorkerPaneEvaluation() { workerPaneEvaluations += 1 }
+
+    static func recordDriverQuotaPaneEvaluation(now: Date, windowIsVisible: Bool) {
+        driverQuotaPaneEvaluations += 1
+        driverQuotaRenderedAt = now
+        driverQuotaWindowIsVisible = windowIsVisible
     }
 }

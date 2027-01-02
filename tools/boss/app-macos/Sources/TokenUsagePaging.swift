@@ -476,46 +476,6 @@ struct TokenUsageRefreshGate: Equatable {
     }
 }
 
-/// Reports whether the window holding this view can be seen: not hidden,
-/// minimised, or entirely covered.
-struct TokenUsageWindowVisibility: NSViewRepresentable {
-    let onChange: @MainActor (Bool) -> Void
-
-    func makeNSView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.onChange = onChange
-        return probe
-    }
-
-    func updateNSView(_ probe: Probe, context: Context) {
-        probe.onChange = onChange
-    }
-
-    final class Probe: NSView {
-        var onChange: (@MainActor (Bool) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            NotificationCenter.default.removeObserver(self)
-            guard let window else { return }
-            for name in [
-                NSWindow.didChangeOcclusionStateNotification,
-                NSWindow.didMiniaturizeNotification,
-                NSWindow.didDeminiaturizeNotification,
-            ] {
-                NotificationCenter.default.addObserver(self, selector: #selector(report), name: name, object: window)
-            }
-            // Not during the view update that moved this view.
-            DispatchQueue.main.async { [weak self] in self?.report() }
-        }
-
-        @objc private func report() {
-            guard let window else { return }
-            onChange?(window.occlusionState.contains(.visible) && !window.isMiniaturized)
-        }
-    }
-}
-
 // MARK: - Placeholder
 
 /// The name cell of a row standing for rows not fetched yet: showing it

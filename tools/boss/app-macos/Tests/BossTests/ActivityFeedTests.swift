@@ -1641,6 +1641,78 @@ final class ActivityFeedTests: XCTestCase {
         XCTAssertEqual(reads, afterOpening + 2)
     }
 
+    func testReconnectWhileHiddenCatchesUpWhenShown() {
+        let (model, sent) = connectedModel()
+        let host = NSHostingView(rootView: ActivityFeedWindow(loadsOnAppear: true)
+            .environmentObject(model)
+            .frame(width: 640, height: 420))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.alphaValue = 0
+        defer { window.close() }
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertGreaterThanOrEqual(sent().count, 1)
+        reply(model, ActivityFeedFixtures.busyDay())
+        let loaded = sent().count
+
+        window.orderOut(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        model.isConnected = false
+        model.isConnected = true
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(sent().count, loaded,
+                       "a reconnect while covered must not catch up until the window returns")
+
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertGreaterThan(sent().count, loaded,
+                             "becoming visible must replay the missed reconnect catch-up")
+    }
+
+    func testWakeWhileHiddenCatchesUpWhenShown() {
+        let (model, sent) = connectedModel()
+        let host = NSHostingView(rootView: ActivityFeedWindow(loadsOnAppear: true)
+            .environmentObject(model)
+            .frame(width: 640, height: 420))
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 640, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.alphaValue = 0
+        defer { window.close() }
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        reply(model, ActivityFeedFixtures.busyDay())
+        let loaded = sent().count
+
+        window.orderOut(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        NSWorkspace.shared.notificationCenter.post(
+            name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared
+        )
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(sent().count, loaded,
+                       "a wake while covered must not catch up until the window returns")
+
+        _ = window.perform(NSSelectorFromString("makeKeyAndOrderFront:"), with: nil)
+        WindowVisibility.ping(window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertGreaterThan(sent().count, loaded,
+                             "becoming visible must catch up after a wake that happened while hidden")
+    }
+
     func testFixtureLogViewerReadsNoLogs() {
         let fixture = DiagnosticsComponentScene.logFixture
         let logs = LogViewerModel(fixtureEntries: fixture)

@@ -153,8 +153,21 @@ struct DesignRendererContent: Codable, Hashable {
 /// questions panel) lives in the chrome.
 struct DesignRendererView: View {
     let content: DesignRendererContent
+    @EnvironmentObject private var chatModel: ChatViewModel
 
-    @EnvironmentObject private var model: ChatViewModel
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: content) {
+            DesignRendererWindowContent(content: content)
+        }
+        .equatable()
+    }
+}
+
+private struct DesignRendererWindowContent: View {
+    let content: DesignRendererContent
+
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     @State private var source: String = ""
     @State private var loadError: String?
 

@@ -5,18 +5,18 @@ import Textual
 /// Reachable from the toolbar popover's `"Open full digest…"` link and the
 /// `Window ▸ Gatekeeper Digest` menu item (`BossMacApp.swift`).
 struct GatekeeperDigestWindow: View {
-    @EnvironmentObject private var model: ChatViewModel
-    @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
+    @EnvironmentObject private var chatModel: ChatViewModel
+    private let config: Config
 
-    @State private var selectedWindow: GatekeeperTimeWindow
-    @State private var selectedProductID: String?
-    @State private var selectedFilter: GatekeeperDigestFilter
-    @State private var expandedEventIDs: Set<String>
-    @State private var notesExpanded: Bool = false
-
-    /// Optional overrides for quiet capture fixtures and tests.
-    var now: Date? = nil
-    var skipLifecycleFetch: Bool = false
+    fileprivate struct Config: Equatable {
+        var initialWindow: GatekeeperTimeWindow = .hours24
+        var initialProductID: String?
+        var initialFilter: GatekeeperDigestFilter = .all
+        var initialExpandedEventIDs: Set<String> = []
+        var initialNotesExpanded = false
+        var now: Date?
+        var skipLifecycleFetch = false
+    }
 
     init(
         initialWindow: GatekeeperTimeWindow = .hours24,
@@ -27,13 +27,49 @@ struct GatekeeperDigestWindow: View {
         now: Date? = nil,
         skipLifecycleFetch: Bool = false
     ) {
-        _selectedWindow = State(initialValue: initialWindow)
-        _selectedProductID = State(initialValue: initialProductID)
-        _selectedFilter = State(initialValue: initialFilter)
-        _expandedEventIDs = State(initialValue: initialExpandedEventIDs)
-        _notesExpanded = State(initialValue: initialNotesExpanded)
-        self.now = now
-        self.skipLifecycleFetch = skipLifecycleFetch
+        config = Config(
+            initialWindow: initialWindow,
+            initialProductID: initialProductID,
+            initialFilter: initialFilter,
+            initialExpandedEventIDs: initialExpandedEventIDs,
+            initialNotesExpanded: initialNotesExpanded,
+            now: now,
+            skipLifecycleFetch: skipLifecycleFetch
+        )
+    }
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: config) {
+            GatekeeperDigestWindowContent(config: config)
+        }
+        .equatable()
+    }
+}
+
+private struct GatekeeperDigestWindowContent: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
+    @AppStorage("boss.gatekeeperDigest.visible", store: BossDefaults.store) private var isOpen = false
+
+    let config: GatekeeperDigestWindow.Config
+
+    @State private var selectedWindow: GatekeeperTimeWindow
+    @State private var selectedProductID: String?
+    @State private var selectedFilter: GatekeeperDigestFilter
+    @State private var expandedEventIDs: Set<String>
+    @State private var notesExpanded: Bool = false
+
+    /// Optional overrides for quiet capture fixtures and tests.
+    private var now: Date? { config.now }
+    private var skipLifecycleFetch: Bool { config.skipLifecycleFetch }
+
+    init(config: GatekeeperDigestWindow.Config) {
+        self.config = config
+        _selectedWindow = State(initialValue: config.initialWindow)
+        _selectedProductID = State(initialValue: config.initialProductID)
+        _selectedFilter = State(initialValue: config.initialFilter)
+        _expandedEventIDs = State(initialValue: config.initialExpandedEventIDs)
+        _notesExpanded = State(initialValue: config.initialNotesExpanded)
     }
 
     private var currentDate: Date { now ?? Date() }

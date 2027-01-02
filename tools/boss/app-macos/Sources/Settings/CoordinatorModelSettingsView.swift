@@ -554,6 +554,7 @@ struct CoordinatorIntSettingRow: View {
                 }
                 TextField("", text: $draftText)
                     .labelsHidden()
+                    .accessibilityIdentifier("settings-int-draft")
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospacedDigit())
                     .multilineTextAlignment(.trailing)

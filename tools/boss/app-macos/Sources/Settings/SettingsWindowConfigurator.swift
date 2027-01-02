@@ -30,10 +30,17 @@ enum SettingsTab: String, CaseIterable {
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let tabs = NSTabViewController()
+    let flagStore: FeatureFlagsStore
     private let defaults: UserDefaults
 
-    init(chatModel: ChatViewModel, updateModel: UpdateModel, defaults: UserDefaults = BossDefaults.store) {
+    init(
+        chatModel: ChatViewModel,
+        updateModel: UpdateModel,
+        defaults: UserDefaults = BossDefaults.store,
+        driverQuotaTickPeriod: TimeInterval = 60
+    ) {
         self.defaults = defaults
+        self.flagStore = FeatureFlagsStore(model: chatModel, initiallyVisible: false)
         let minimum = SettingsWindowConfigurator.minContentSize
         let saved = defaults.string(forKey: SettingsWindowConfigurator.sizeKey).map(NSSizeFromString)
         let size = saved.map { NSSize(width: max(minimum.width, $0.width), height: max(minimum.height, $0.height)) }
@@ -51,8 +58,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // AppKit must preserve the user's size when selecting a different tab.
         tabs.tabView.translatesAutoresizingMaskIntoConstraints = true
         for tab in SettingsTab.allCases {
-            let host = NSHostingController(rootView: SettingsView(tab: tab)
-                .environmentObject(chatModel).environmentObject(updateModel))
+            let host = NSHostingController(rootView: SettingsView(
+                chatModel: chatModel,
+                tab: tab,
+                driverQuotaTickPeriod: driverQuotaTickPeriod
+            )
+            .environmentObject(updateModel)
+            .environmentObject(flagStore))
             host.sizingOptions = []
             let item = NSTabViewItem(viewController: host)
             item.label = tab.rawValue
@@ -68,11 +80,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    /// AppDelegate keeps this controller, and `isReleasedWhenClosed` is false, so
+    /// `close()` / `orderOut` take the window off screen while the tab hosts stay
+    /// mounted. Activate and order that same window front so Settings can be found
+    /// again; `NSWindowController.showWindow` already re-shows an offscreen window,
+    /// and the explicit `makeKeyAndOrderFront` also recovers a miniaturized one.
     override func showWindow(_ sender: Any?) {
-        if let window {
-            SecondaryWindowConfiguration.apply(to: window)
+        guard let window else {
+            super.showWindow(sender)
+            return
         }
-        super.showWindow(sender)
+        SecondaryWindowConfiguration.apply(to: window)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(sender)
     }
 
     func windowDidResize(_ notification: Notification) {

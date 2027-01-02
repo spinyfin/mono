@@ -146,6 +146,7 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2026-11-27", now: now, calendar: calendar), "Nov 27")
         XCTAssertEqual(FriendlyDate.dateOnly(calendarDate: "2025-11-27", now: now, calendar: calendar), "Nov 27, 2025")
         XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "not-a-date", now: now, calendar: calendar))
+        XCTAssertNil(FriendlyDate.dateOnly(calendarDate: "2026-02-30", now: now, calendar: calendar))
 
         XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar), "November")
         XCTAssertEqual(FriendlyDate.monthYear(dateFrom("2026-11-02T12:00:00-06:00"), now: now, calendar: calendar, abbreviated: true), "Nov")
@@ -243,4 +244,21 @@ final class FriendlyDateTests: XCTestCase {
         XCTAssertNil(FriendlyDate.parse("abc"))
         XCTAssertEqual(FriendlyDate.display("not-a-date", now: now, calendar: calendar), "not-a-date")
     }
+
+    func testDateFormattersAreCachedAcrossRepeatedFormatting() {
+        let calendar = chicagoCalendar()
+        let now = dateFrom("2026-12-14T09:00:00-06:00")
+        _ = FriendlyDate.dateOnly(now, now: now, calendar: calendar)
+        _ = FriendlyDate.format(now, now: now, calendar: calendar)
+        _ = FriendlyDate.absolute(now, calendar: calendar)
+        let before = FriendlyDate.formatterCreationCount
+        for offset in 0..<100 {
+            let date = now.addingTimeInterval(TimeInterval(offset))
+            _ = FriendlyDate.dateOnly(date, now: now, calendar: calendar)
+            _ = FriendlyDate.format(date, now: now, calendar: calendar)
+            _ = FriendlyDate.absolute(date, calendar: calendar)
+        }
+        XCTAssertEqual(FriendlyDate.formatterCreationCount, before)
+    }
 }
+

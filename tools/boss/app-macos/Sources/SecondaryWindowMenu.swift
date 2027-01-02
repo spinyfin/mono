@@ -64,16 +64,20 @@ struct SecondaryWindowCommand: View {
 
 /// Dispatch events, engine attempts and raw logs, for debugging Boss itself.
 struct DiagnosticsView: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
     @AppStorage(SecondaryWindowMenu.diagnostics.defaultsKey, store: BossDefaults.store) private var isOpen = false
 
     var body: some View {
-        TabView {
-            ActivityLogView()
-                .tabItem { Label("Events", systemImage: "list.bullet") }
-            LogViewer()
-                .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
+        WindowScopedContent(model: chatModel) {
+            TabView {
+                ActivityLogView()
+                    .tabItem { Label("Events", systemImage: "list.bullet") }
+                LogViewer()
+                    .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
+            }
+            .onAppear { isOpen = true }
+            .onDisappear { isOpen = false }
         }
-        .onAppear { isOpen = true }
-        .onDisappear { isOpen = false }
+        .equatable()
     }
 }

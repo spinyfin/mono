@@ -5,7 +5,42 @@ import SwiftUI
 /// The engine decides what appears, how it is grouped and worded; this view
 /// passes the filters through and displays the answer.
 struct ActivityFeedWindow: View {
-    @EnvironmentObject private var model: ChatViewModel
+    @EnvironmentObject private var chatModel: ChatViewModel
+    /// Off for static captures, which preset the state and must not read.
+    var loadsOnAppear = true
+    /// Capture-only: expand this row so the Agents field is visible.
+    var initiallyExpandedEventID: String? = nil
+    /// Reports each row's top edge in the list's visible area, for hosted tests.
+    var rowPositionProbe: ((String, CGFloat) -> Void)?
+
+    var body: some View {
+        WindowScopedContent(
+            model: chatModel,
+            identity: ActivityFeedWindowIdentity(
+                loadsOnAppear: loadsOnAppear,
+                initiallyExpandedEventID: initiallyExpandedEventID,
+                hasRowProbe: rowPositionProbe != nil
+            )
+        ) {
+            ActivityFeedWindowContent(
+                loadsOnAppear: loadsOnAppear,
+                initiallyExpandedEventID: initiallyExpandedEventID,
+                rowPositionProbe: rowPositionProbe
+            )
+        }
+        .equatable()
+    }
+}
+
+private struct ActivityFeedWindowIdentity: Equatable {
+    let loadsOnAppear: Bool
+    let initiallyExpandedEventID: String?
+    let hasRowProbe: Bool
+}
+
+private struct ActivityFeedWindowContent: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var model: ChatViewModel { windowModel.model }
     @Environment(\.openURL) private var openURL
     @Environment(\.openWindow) private var openWindow
     /// Off for static captures, which preset the state and must not read.
@@ -19,6 +54,7 @@ struct ActivityFeedWindow: View {
     /// first row, so the day header stays in view and the offset stays at 0.
     @State private var scrollPosition = ScrollPosition(idType: String.self)
     @AppStorage(SecondaryWindowMenu.activity.defaultsKey, store: BossDefaults.store) private var isOpen = false
+
 
     private static let topEdgePrefix = "activity-feed-top-"
 
@@ -54,17 +90,29 @@ struct ActivityFeedWindow: View {
             model.activityFeedDisappeared()
         }
         .onChange(of: model.selectedWorkProductID) { _, _ in
-            if loadsOnAppear { model.activityFeedSelectionChanged() }
+            if loadsOnAppear, windowModel.windowIsVisible { model.activityFeedSelectionChanged() }
         }
         .onChange(of: model.isConnected) { _, connected in
-            if loadsOnAppear, connected { model.activityFeedAppeared() }
+            guard loadsOnAppear, connected, windowModel.windowIsVisible else { return }
+            model.activityFeedAppeared()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+            noteWakeCatchUp()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
-            if loadsOnAppear { model.catchUpActivityFeedFromWake() }
+            noteWakeCatchUp()
         }
+        .onChange(of: windowModel.windowIsVisible) { _, visible in
+            // Hidden content does not re-evaluate, so a reconnect while covered
+            // never hits onChange(isConnected). Catch up on every return.
+            guard visible, loadsOnAppear else { return }
+            model.activityFeedAppeared()
+        }
+    }
+
+    private func noteWakeCatchUp() {
+        guard loadsOnAppear, windowModel.windowIsVisible else { return }
+        model.catchUpActivityFeedFromWake()
     }
 
     @ViewBuilder private func topOverlays(_ state: ActivityFeedState) -> some View {

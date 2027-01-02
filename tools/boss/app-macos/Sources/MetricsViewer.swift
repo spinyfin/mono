@@ -10,6 +10,23 @@ import SwiftUI
 /// only the engine increments them.
 struct MetricsViewer: View {
     @EnvironmentObject private var chatModel: ChatViewModel
+    private let filter: String
+
+    init(filter: String = "") {
+        self.filter = filter
+    }
+
+    var body: some View {
+        WindowScopedContent(model: chatModel, identity: filter) {
+            MetricsViewerContent(filter: filter)
+        }
+        .equatable()
+    }
+}
+
+private struct MetricsViewerContent: View {
+    @EnvironmentObject private var windowModel: WindowScopedModel
+    private var chatModel: ChatViewModel { windowModel.model }
     @AppStorage("boss.metricsViewer.visible", store: BossDefaults.store) private var isOpen = false
     @State private var searchText: String = ""
     /// Rolling sample buffer per metric name: (sample time, value).
@@ -35,6 +52,7 @@ struct MetricsViewer: View {
         }
         .onDisappear { isOpen = false }
         .onReceive(pollTimer) { _ in
+            guard windowModel.windowIsVisible else { return }
             chatModel.refreshMetrics()
         }
         .onChange(of: chatModel.engineMetrics) { _, newMetrics in
