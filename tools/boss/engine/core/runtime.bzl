@@ -373,6 +373,7 @@ def runtime_libraries():
             "//tools/boss/engine/pr-review-sources",
             "//tools/boss/engine/pr-template",
             "//tools/boss/engine/progression-network-gate",
+            "//tools/boss/engine/provider-stall",
             "//tools/boss/engine/pr-publication",
             "//tools/boss/engine/recovery",
             "//tools/boss/engine/settings",

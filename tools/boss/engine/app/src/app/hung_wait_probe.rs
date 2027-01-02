@@ -244,12 +244,35 @@ impl ServerState {
         }
     }
 
+    /// Whether the run's last news from its provider was a rate-limit refusal.
+    /// A hang prompt would only start another turn for the provider to refuse.
+    fn waiting_on_provider_limit(&self, run: &str) -> bool {
+        if !self
+            .feature_flags
+            .is_enabled(&boss_provider_stall::flags::PROVIDER_STALL_MOVE)
+        {
+            return false;
+        }
+        let Ok(Some(stall)) = self.work_db.provider_stall(run) else {
+            return false;
+        };
+        self.live_worker_states_snapshot()
+            .iter()
+            .filter(|state| state.run_id == run)
+            .any(|state| stall.holds_hang_prompt(state.current_tool.is_some(), state.last_tool_ended_at.as_deref()))
+    }
+
     pub(super) fn plan_hung_wait_probes(
         &self,
         snapshot: &broadcasts::HungWorkerSnapshot,
         now_epoch_secs: i64,
     ) -> HungProbePlan {
         let retry_escalate_enabled = self.feature_flags.is_enabled("hung_wait_probe_retry_escalate");
+        let held_for_provider: std::collections::HashSet<&String> = snapshot
+            .iter()
+            .filter(|(run, (_, since))| since.is_some() && self.waiting_on_provider_limit(run))
+            .map(|(run, _)| run)
+            .collect();
         let mut states = self.lock_hung_probe_states();
         states.retain(|run, _| snapshot.get(run).is_some_and(|(_, since)| since.is_some()));
 
@@ -267,6 +290,19 @@ impl ServerState {
                 *entry = self.reconstruct_hung_probe_episode_state(run, since, now_epoch_secs, retry_escalate_enabled);
             }
             if entry.escalation != EscalationState::None {
+                continue;
+            }
+            if held_for_provider.contains(run) {
+                const MARKER: &str = "provider-limit";
+                if entry.logged_suppression_for_probe.as_deref() != Some(MARKER) {
+                    entry.logged_suppression_for_probe = Some(MARKER.to_owned());
+                    self.emit_hung_probe_skipped_sync(
+                        run,
+                        item,
+                        None,
+                        "suppressed: the run is waiting on a provider rate limit",
+                    );
+                }
                 continue;
             }
 
@@ -1754,6 +1790,26 @@ mod tests {
             !state.work_db.get_execution(&run_id).unwrap().status.is_terminal(),
             "execution must remain non-terminal after aborted escalation"
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_waiting_on_a_provider_limit_gets_no_hang_prompt_until_the_provider_answers() {
+        let (state, _dir) = test_server_state();
+        let (run_id, _item) = seed_hung_worker(&state, "grok");
+        let refusal = boss_provider_stall::Refusal {
+            driver: "grok",
+            tool_ended_at: None,
+            retry_after_secs: None,
+            now: 1_000,
+        };
+        state.work_db.observe_provider_refusal(&run_id, refusal).unwrap();
+
+        state.refresh_worker_liveness_at(1_000).await.unwrap();
+        assert_eq!(state.pending_probe_count(&run_id), 0);
+
+        state.work_db.settle_provider_stall(&run_id, None, true).unwrap();
+        state.refresh_worker_liveness_at(1_010).await.unwrap();
+        assert_eq!(state.pending_probe_count(&run_id), 1);
     }
 
     #[tokio::test]

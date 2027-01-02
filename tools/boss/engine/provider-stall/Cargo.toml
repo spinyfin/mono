@@ -1,0 +1,10 @@
+[package]
+name = "boss-provider-stall"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-feature-flags = { path = "../feature-flags" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

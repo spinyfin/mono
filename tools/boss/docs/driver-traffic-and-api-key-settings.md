@@ -189,6 +189,18 @@ with a timed quota hold. Its card shows the driver and quota reset time,
 including for capability-pinned work at 0%; it becomes dispatchable again
 when the hold clears.
 
+## Moving a run stuck on a provider rate limit
+
+A run that a provider keeps refusing for a rate limit does not stay on that provider indefinitely. Once it has gone 10 minutes without a completed tool call, counted from the first refusal since its last one, the engine ends the run and starts the same work again on a different eligible provider. A resume or a prompt that is refused again is not progress and does not restart the 10 minutes. A provider retry hint longer than 10 minutes moves the run at once. The first refusal time is persisted, so an engine restart does not reset it.
+
+Before the run ends, its committed and uncommitted work is saved to the execution's recovery bookmarks, and the next run continues from it. If the work cannot be saved the run is kept and the execution gets a recovery-failed attention. A move does not count against the work's retry budget and does not end an active merge request on the PR. The work does not go back to the refusing provider for an hour, or for as long as the provider's retry hint says if that is longer.
+
+A run stays with its provider and uses the ordinary recovery (a Kiro run backs off and resumes in place) when its work is pinned to the provider, by a task driver or a product default driver, or when no other eligible provider can take it. If the alternative disappears after a move and before dispatch, the successor is held until the exclusion expires or an alternative returns rather than going back to the refusing provider. Quota exhaustion is handled as described above and is not affected.
+
+The suspected-hang prompt is not sent to a run that the engine knows is waiting on a provider rate limit.
+
+The `provider_stall_move` flag (on by default) turns all of this off.
+
 ## Enabling, observing, and rolling back `agy-3p`
 
 The routing label is **Antigravity (Claude)**: the driver selects only Claude

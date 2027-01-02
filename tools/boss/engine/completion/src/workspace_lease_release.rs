@@ -125,7 +125,7 @@ impl<'a> DbPreservation<'a> {
 #[async_trait::async_trait]
 impl Preservation for DbPreservation<'_> {
     async fn preserve(&self, execution: &WorkExecution, cause: TerminalCause) -> Result<()> {
-        self.preserve_workspace(execution, cause, None, None).await
+        self.preserve_workspace(execution, cause, None, None).await.map(drop)
     }
 }
 
@@ -135,6 +135,7 @@ impl Preservation for CubePreservation<'_> {
         self.inner
             .preserve_workspace(execution, cause, Some(self.cube), None)
             .await
+            .map(drop)
     }
 }
 
@@ -236,15 +237,15 @@ impl DbPreservation<'_> {
         cause: TerminalCause,
         cube: Option<&dyn CubeClient>,
         workspaces: Option<&[CubeWorkspaceStatus]>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Read-only reviews never preserve or inherit implementation work.
         if execution.kind.never_writes_pr_branch() {
-            return Ok(());
+            return Ok(true);
         }
         // An execution that never started and was never positioned holds only
         // what cube placed in the workspace: there is no worker work to lose.
         if never_positioned(self.db, execution) {
-            return Ok(());
+            return Ok(true);
         }
         // The row's source is what teardown needs.
         let record = self
@@ -309,10 +310,19 @@ impl DbPreservation<'_> {
             Some(tip) => self.db.record_preserved_tip(&execution.id, tip)?,
             None => self.db.clear_preserved_tip(&execution.id)?,
         }
+        let saved = outcome.inspect.is_none();
         if let Some(inspect) = outcome.inspect {
             raise_inspect_attention(self.db, execution, inspect);
         }
-        Ok(())
+        Ok(saved)
+    }
+
+    /// Save a run's work while its worker is still alive, before a caller
+    /// decides to end it. `false` means part of the work needs a person to
+    /// look at it, so the run must not be ended.
+    pub async fn preserve_live_confirmed(&self, execution: &WorkExecution) -> Result<bool> {
+        self.preserve_workspace(execution, TerminalCause::ProvenStopped, None, None)
+            .await
     }
 }
 

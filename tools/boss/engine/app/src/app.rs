@@ -1484,6 +1484,7 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_runbook_surface(feature_flags.is_enabled(&boss_work_db::flags::RUNBOOK_SURFACE))?;
+        work_db.set_provider_stall_move(feature_flags.is_enabled(&boss_provider_stall::flags::PROVIDER_STALL_MOVE))?;
         work_db.set_metadata(
             boss_work_db::human_setup::REQUIRED_HUMAN_SETUP_TASKS.name,
             &feature_flags

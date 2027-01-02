@@ -73,6 +73,11 @@ struct Recovery {
     #[serde(default)]
     #[builder(default)]
     throttle_resumes: u32,
+    /// Latest non-`turn_start` progress line seen when the refusal was recorded.
+    /// A bare `turn_start` does not prove the provider answered.
+    #[serde(default)]
+    #[builder(default)]
+    answer_progress: String,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -83,6 +88,17 @@ fn progress(lines: &[Value]) -> String {
             line["isApiErrorMessage"] != true
                 && (matches!(line["type"].as_str(), Some("assistant" | "tool_result"))
                     || line["subtype"] == "turn_start")
+        })
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
+fn answered_progress(lines: &[Value]) -> String {
+    lines
+        .iter()
+        .rev()
+        .find(|line| {
+            line["isApiErrorMessage"] != true && matches!(line["type"].as_str(), Some("assistant" | "tool_result"))
         })
         .map(Value::to_string)
         .unwrap_or_default()
@@ -111,6 +127,7 @@ pub(super) async fn recover(
         },
     };
     let watermark = progress(&inspection.lines);
+    let answer_watermark = answered_progress(&inspection.lines);
     let key = format!("kiro_credit_recovery.{}", execution.id);
     let mut recovery: Option<Recovery> = match cx.work_db.get_metadata(&key)? {
         Some(raw) => match serde_json::from_str(&raw) {
@@ -335,6 +352,13 @@ pub(super) async fn recover(
             now,
             true,
         )?;
+        // Every refusal on this path is waited out in place, including the reason
+        // codes the driver otherwise classifies as quota.
+        let refused = ProviderLimitSignal {
+            kind: ProviderLimitKind::RateLimit,
+            ..signal.clone()
+        };
+        provider_stall_move::observe(cx, state, "kiro", &refused, now);
         tracing::info!(
             execution_id = execution.id,
             retry_at,
@@ -355,6 +379,7 @@ pub(super) async fn recover(
                 .identity(identity)
                 .retry_at(retry_at)
                 .progress(watermark.clone())
+                .answer_progress(answer_watermark.clone())
                 .recovered(false)
                 .evidence_disappeared(false)
                 .maybe_latest_failure_at((!latest_failure_at.is_empty()).then_some(latest_failure_at))
@@ -366,6 +391,27 @@ pub(super) async fn recover(
         return Ok(RecoveryResult::Unhandled);
     };
     if recovery.recovered {
+        let answered = !answer_watermark.is_empty() && answer_watermark != recovery.answer_progress;
+        provider_stall_move::settle(cx, state, answered);
+        // A bare turn_start marks the recovery record recovered without proving
+        // the provider answered. Keep evaluating the persisted stall deadline.
+        if !answered && provider_stall_move::waiting_stall(cx, &execution.id) {
+            let signal = ProviderLimitSignal {
+                kind: ProviderLimitKind::RateLimit,
+                provider_message: recovery.evidence.clone(),
+                reset_epoch_s: (recovery.retry_at > now).then_some(recovery.retry_at),
+                retry_after_secs: None,
+            };
+            let stall =
+                provider_stall_move::move_if_due(cx, execution, state, "kiro", &signal, true, now, outcome, occupancy)
+                    .await;
+            if stall == provider_stall_move::Stall::Moved {
+                if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
+                    cx.work_db.delete_metadata(&key)?;
+                }
+                return Ok(RecoveryResult::Handled);
+            }
+        }
         // Keep the observation while this execution is live so stale pane
         // history cannot arm it again; settlement/teardown deletes the key.
         return Ok(
@@ -379,6 +425,31 @@ pub(super) async fn recover(
     let in_flight = recovery
         .resume_at
         .is_some_and(|started| now < started + RESUME_GRACE_SECS);
+    // A run stalled past the limit leaves Kiro instead of being resumed again.
+    let mut save_failed = false;
+    if !in_flight {
+        let signal = ProviderLimitSignal {
+            kind: ProviderLimitKind::RateLimit,
+            provider_message: recovery.evidence.clone(),
+            reset_epoch_s: (recovery.retry_at > now).then_some(recovery.retry_at),
+            retry_after_secs: None,
+        };
+        let stall =
+            provider_stall_move::move_if_due(cx, execution, state, "kiro", &signal, true, now, outcome, occupancy)
+                .await;
+        match stall {
+            provider_stall_move::Stall::Moved => {
+                if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
+                    cx.work_db.delete_metadata(&key)?;
+                }
+                return Ok(RecoveryResult::Handled);
+            }
+            provider_stall_move::Stall::SaveFailed => {
+                save_failed = true;
+            }
+            provider_stall_move::Stall::Stay => {}
+        }
+    }
     if !in_flight && let Err(error) = cx.nudger.settle_failed_turn_worker(&execution.id).await {
         tracing::warn!(
             execution_id = execution.id,
@@ -426,12 +497,17 @@ pub(super) async fn recover(
             return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &last, outcome).await;
         }
         if throttle::is_identity(&recovery.identity) {
+            if save_failed && recovery.throttle_resumes >= throttle::MAX_IN_PLACE_RESUMES {
+                return Ok(RecoveryResult::Handled);
+            }
             match throttle::resume(cx, execution, state, &mut recovery, now, outcome).await? {
                 throttle::Resume::Sent => return Ok(RecoveryResult::Handled),
                 throttle::Resume::Held(error) => {
                     return hold_resumable_credit_failure(cx, execution, &key, recovery, now, &error, outcome).await;
                 }
+                throttle::Resume::Escalate(_) if save_failed => return Ok(RecoveryResult::Handled),
                 throttle::Resume::Escalate(evidence) => return Ok(RecoveryResult::RetryableFailure(evidence)),
+                throttle::Resume::Failed if save_failed => return Ok(RecoveryResult::Handled),
                 throttle::Resume::Failed => {}
             }
         } else {
@@ -462,10 +538,21 @@ pub(super) async fn recover(
                     return hold_resumable_credit_failure(cx, execution, &key, recovery, now, error.message(), outcome)
                         .await;
                 }
+                if save_failed {
+                    tracing::warn!(
+                        execution_id = execution.id,
+                        %error,
+                        "Kiro in-place resume failed, but work could not be saved; keeping the run"
+                    );
+                    return Ok(RecoveryResult::Handled);
+                }
                 tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit");
             }
         }
         }
+    }
+    if save_failed {
+        return Ok(RecoveryResult::Handled);
     }
     if recovery.requeue_at.is_none() {
         recovery.requeue_at = Some(now);

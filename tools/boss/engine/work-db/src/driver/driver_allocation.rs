@@ -1518,6 +1518,9 @@ fn allocate_from_task_kind(
     if !openrouter_allowed {
         eligible.retain(|driver| *driver != DRIVER_SLUG_OPENROUTER);
     }
+    // A provider that stalled this work item on a rate limit stays off it.
+    // Pins never reach here, so pinned work keeps its provider.
+    crate::driver::provider_move::drop_excluded_drivers(conn, work_item_id, bedrock_traffic, &mut eligible)?;
     let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()

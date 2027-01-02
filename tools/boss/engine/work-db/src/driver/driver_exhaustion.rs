@@ -309,6 +309,10 @@ pub struct DriverAllocationWait {
     /// spend cannot be established). Never bypassed by a probe execution.
     pub bedrock_budget: Option<String>,
     pub openrouter_budget: Option<String>,
+    /// Every eligible funded driver is excluded for this work item after a
+    /// provider rate-limit stall move. Bounded by `until_epoch_s`.
+    #[builder(default)]
+    pub provider_rate_limit_exclusion: bool,
 }
 
 /// Drivers held because their CLI refused admission, and why.
@@ -381,6 +385,8 @@ impl DriverAllocationWait {
             DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY
         } else if self.bedrock_concurrency {
             DISPATCH_WAIT_REASON_BEDROCK_CONCURRENCY
+        } else if self.provider_rate_limit_exclusion {
+            DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
         } else if self.admission.is_some() {
             DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
         } else {
@@ -415,6 +421,13 @@ impl std::fmt::Display for DriverAllocationWait {
         }
         if self.bedrock_concurrency {
             return write!(f, "Waiting for Bedrock concurrency headroom");
+        }
+        if self.provider_rate_limit_exclusion {
+            return write!(
+                f,
+                "Waiting for another eligible provider while {} is excluded after a rate-limit stall",
+                self.drivers.join(", ")
+            );
         }
         if self.credentials
             && self
