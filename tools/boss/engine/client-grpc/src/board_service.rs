@@ -753,7 +753,10 @@ impl board_service_server::BoardService for Boards {
         &self,
         mut request: Request<ListPendingWorkRequest>,
     ) -> Result<Response<ListPendingWorkResponse>, Status> {
-        self.pending_clients.authorize(&self.auth, &mut request).await?;
+        self.pending_clients
+            .authorize(&self.auth, &mut request)
+            .await
+            .map_err(|e| *e)?;
         request
             .get_ref()
             .validate()
@@ -777,7 +780,11 @@ impl board_service_server::BoardService for Boards {
         &self,
         mut request: Request<StartWorkItemRequest>,
     ) -> Result<Response<StartWorkItemResponse>, Status> {
-        let caller = self.pending_clients.authorize(&self.auth, &mut request).await?;
+        let caller = self
+            .pending_clients
+            .authorize(&self.auth, &mut request)
+            .await
+            .map_err(|e| *e)?;
         request
             .get_ref()
             .validate()

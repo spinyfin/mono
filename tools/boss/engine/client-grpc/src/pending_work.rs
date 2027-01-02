@@ -34,13 +34,13 @@ impl PendingWorkClients {
         &self,
         auth: &ClientAuthInterceptor,
         request: &mut Request<T>,
-    ) -> Result<BoardWriteCaller, Status> {
-        let caller = auth.authorize_operator(request).map_err(|error| *error)?;
+    ) -> Result<BoardWriteCaller, Box<Status>> {
+        let caller = auth.authorize_operator(request)?;
         let CallerIdentity::RemotePairedDevice(device) = &caller else {
-            return Err(Status::permission_denied("A paired device is required."));
+            return Err(Status::permission_denied("A paired device is required.").into());
         };
         if !auth.flags.is_enabled(&CLIENT_PENDING_WORK) {
-            return Err(Status::unimplemented("pending-work/1 is not available"));
+            return Err(Status::unimplemented("pending-work/1 is not available").into());
         }
         if !self
             .0
@@ -48,13 +48,9 @@ impl PendingWorkClients {
             .unwrap_or_else(|error| error.into_inner())
             .contains(&device.device_id)
         {
-            return Err(Status::failed_precondition(
-                "Negotiate pending-work/1 before using pending work.",
-            ));
+            return Err(Status::failed_precondition("Negotiate pending-work/1 before using pending work.").into());
         }
-        crate::session_service::touch_caller(&auth.store, &caller, None)
-            .await
-            .map_err(|error| *error)?;
+        crate::session_service::touch_caller(&auth.store, &caller, None).await?;
         Ok(BoardWriteCaller::PairedDevice {
             device_id: device.device_id.clone(),
         })
