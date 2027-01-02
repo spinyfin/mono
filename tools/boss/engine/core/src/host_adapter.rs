@@ -733,12 +733,11 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 /// spawns leave [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol
 /// in experiments.
 fn remote_spawn_opts(
-    flags: &boss_feature_flags::FeatureFlagsStore,
+    _flags: &boss_feature_flags::FeatureFlagsStore,
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
 ) -> WorkerSpawnOpts {
-    let terminal_policy = flags.worker_terminal_policy();
     WorkerSpawnOpts::builder()
         .worker_terminal_protocol(crate::worker_setup::WorkerTerminalProtocol::Normal)
         .remote_workspace(true)

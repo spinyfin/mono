@@ -38,10 +38,6 @@ impl SpawnComposer for Composer {
             .hosts
             .get(&input.assignment.host_id)
             .with_context(|| format!("host {} spawn paths are not configured", input.assignment.host_id))?;
-        let terminal_policy = self.feature_flags.as_deref().map_or_else(
-            || boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
-            boss_feature_flags::FeatureFlagsStore::worker_terminal_policy,
-        );
         let composed = boss_engine_runtime::hub_spawn::compose_remote_spawn_with_config(
             boss_engine_runtime::hub_spawn::ComposeRemoteSpawn::builder()
                 .db(&self.db)
