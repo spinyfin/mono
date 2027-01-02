@@ -33,7 +33,9 @@ pub mod human_setup;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
-pub use boss_engine_planner_validation::validate_project_plan;
+pub use boss_engine_planner_validation::{
+    DEFAULT_MAX_TASKS, ProjectPlanValidationOptions, validate_project_plan, validate_project_plan_with_options,
+};
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeBlockerKind, DeferredScopeCategory,

@@ -35,7 +35,7 @@ pub fn validate_project_plan_with_max_tasks(
 }
 
 /// Opt-in semantics for re-validating an already-stored plan.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectPlanValidationOptions {
     /// `--force` semantics: a plan entry whose title matches a non-design
     /// existing task will be deduplicated onto that row by the Materializer.
@@ -56,7 +56,6 @@ impl Default for ProjectPlanValidationOptions {
             human_steps_enabled: true,
         }
     }
-}
 }
 
 /// Validate with explicit options for a stored-plan force re-populate.
@@ -547,6 +546,7 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
+                ..Default::default()
             },
         );
         assert!(forced.is_empty(), "unexpected force-validation errors: {forced:?}");
@@ -568,6 +568,7 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
+                ..Default::default()
             },
         );
         assert!(message(&errors, "entries[0].title").contains("duplicates existing task"));
@@ -593,6 +594,7 @@ mod tests {
             DEFAULT_MAX_TASKS,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: true,
+                ..Default::default()
             },
         );
         assert!(message(&errors, "edges").contains("dependency cycle detected"));
