@@ -503,6 +503,7 @@ mod stop_boundary {
         let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
         let handler = handler
             .with_branch_verifier(verifier)
+            .with_staged_revision_pushes(staged_revision_push(&execution_id))
             .with_feature_flags(flags_on(workspace.path()));
 
         let outcome = handler.on_stop(&execution_id).await;

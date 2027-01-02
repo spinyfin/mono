@@ -730,6 +730,7 @@ async fn pr_created_proposal_for_revision_matching_bound_pr_finalizes_on_stop() 
         .with_feature_flags(flags)
         .with_metrics(metrics.clone())
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&execution_id))
         .on_stop(&execution_id)
         .await;
     assert!(

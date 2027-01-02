@@ -156,6 +156,49 @@ async fn a_url_less_push_after_a_first_stop_is_credited_to_the_run() {
 }
 
 #[tokio::test]
+async fn an_outside_push_before_the_first_stop_is_absorbed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_feature_flags(legacy_inference_flags(workspace.path()));
+    assert_eq!(handler.on_stop(&run).await, StopOutcome::AwaitingInput);
+    assert_eq!(db.get_execution(&run).unwrap().pr_head_before.as_deref(), Some(START));
+    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_outside_push_seen_through_staged_url_is_absorbed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+    staged.record_if_unset(&run, PR);
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_staged_pr_urls(staged)
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_feature_flags(legacy_inference_flags(workspace.path()));
+    assert_eq!(handler.on_stop(&run).await, StopOutcome::AwaitingInput);
+    assert_eq!(db.get_execution(&run).unwrap().pr_head_before.as_deref(), Some(START));
+    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+    assert_eq!(db.get_revision_stop_contributed_head(&run).unwrap(), None);
+}
+
+#[tokio::test]
 async fn ordinary_revision_delivery_refuses_when_nudge_baseline_read_fails() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);

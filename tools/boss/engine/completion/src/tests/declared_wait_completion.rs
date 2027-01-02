@@ -14,6 +14,14 @@ fn staged_harness(db: Arc<WorkDb>, execution_id: &str) -> TestHarness {
     harness
 }
 
+fn staged_harness_with_own_push(db: Arc<WorkDb>, execution_id: &str) -> TestHarness {
+    let mut harness = staged_harness(db, execution_id);
+    harness.handler = harness
+        .handler
+        .with_staged_revision_pushes(staged_revision_push(execution_id));
+    harness
+}
+
 fn declare_wait(handler: &WorkerCompletionHandler, execution_id: &str, duration: u64, now: i64) {
     handler
         .wait_registry
@@ -25,7 +33,7 @@ fn declare_wait(handler: &WorkerCompletionHandler, execution_id: &str, duration:
 async fn staged_revision_wait_survives_stop_and_periodic_recheck_until_expiry() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, revision, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
-    let harness = staged_harness(db.clone(), &execution_id);
+    let harness = staged_harness_with_own_push(db.clone(), &execution_id);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     declare_wait(&harness.handler, &execution_id, 1800, now);
 
@@ -71,7 +79,7 @@ async fn staged_revision_wait_survives_stop_and_periodic_recheck_until_expiry() 
 async fn staged_revision_without_wait_still_finalizes_at_stop() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
-    let harness = staged_harness(db.clone(), &execution_id);
+    let harness = staged_harness_with_own_push(db.clone(), &execution_id);
     let outcome = harness.handler.on_stop(&execution_id).await;
     assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
     assert_eq!(
@@ -334,7 +342,7 @@ async fn restart_does_not_restore_cancelled_or_released_waits() {
     for release in [false, true] {
         let workspace = tempdir().unwrap();
         let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
-        let mut harness = staged_harness(db.clone(), &execution_id);
+        let mut harness = staged_harness_with_own_push(db.clone(), &execution_id);
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let wait = harness
             .handler

@@ -183,6 +183,7 @@ async fn revision_child_hitting_cycle_cap_records_per_head_verdict_on_chain_root
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&execution_id))
         .with_pr_state_checker(open_pr_checker())
         .with_max_review_cycles(1)
         .with_enable_revision_triggered_reviews(true);
@@ -325,6 +326,7 @@ async fn revision_push_with_revision_triggered_reviews_off_projects_review_not_r
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
         .with_branch_verifier(verifier)
+        .with_staged_revision_pushes(staged_revision_push(&execution_id))
         .with_pr_state_checker(open_pr_checker())
         .with_enable_revision_triggered_reviews(false);
 

@@ -1738,20 +1738,6 @@ pub(super) async fn dispatch_editorial_on_pretooluse(
         .await;
 }
 
-/// Resolve the driver's PR-URL capture feed for a completed tool observation.
-///
-/// Looks up the execution's driver slug and asks
-/// [`boss_engine_driver::AgentDriver::pr_url_capture_feed`]. When the slug is
-/// unknown, unregistered, or the DB lookup fails, falls back to
-/// [`boss_engine_driver::default_pr_url_capture_feed`] so Claude's historical
-/// object shape (and the Codex bare-string shape the default also
-/// understands) still capture — never poll GitHub for the branch's PR as
-/// a substitute.
-///
-/// Non-`Bash` tools never feed PR-URL capture under any current driver
-/// (the default feed and every override map command execution onto the
-/// Bash tool name). Return `None` before the DB/registry work so ordinary
-/// Read/Edit/etc. PostToolUse events do not pay a SQLite round-trip.
 /// Whether stdout/stderr from a URL-less direct push (`jj git push` /
 /// `git push`) positively shows a published ref update.
 ///
@@ -1812,6 +1798,20 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
     })
 }
 
+/// Resolve the driver's PR-URL capture feed for a completed tool observation.
+///
+/// Looks up the execution's driver slug and asks
+/// [`boss_engine_driver::AgentDriver::pr_url_capture_feed`]. When the slug is
+/// unknown, unregistered, or the DB lookup fails, falls back to
+/// [`boss_engine_driver::default_pr_url_capture_feed`] so Claude's historical
+/// object shape (and the Codex bare-string shape the default also
+/// understands) still capture — never poll GitHub for the branch's PR as
+/// a substitute.
+///
+/// Non-`Bash` tools never feed PR-URL capture under any current driver
+/// (the default feed and every override map command execution onto the
+/// Bash tool name). Return `None` before the DB/registry work so ordinary
+/// Read/Edit/etc. PostToolUse events do not pay a SQLite round-trip.
 fn pr_url_capture_feed_for_execution(
     server_state: &ServerState,
     execution_id: &str,

@@ -169,6 +169,9 @@ impl Scene {
             .with_merge_probe(Arc::new(HeadProbe(self.head.clone())))
             .with_review_pool_size(review_pool_size)
             .with_review_batch_enqueuer(self.enqueuer())
+            .with_staged_revision_pushes(boss_engine_completion::test_support::staged_revision_push(
+                &self.execution_id,
+            ))
     }
 
     /// The worker declares its run delivered, the way a run normally ends.

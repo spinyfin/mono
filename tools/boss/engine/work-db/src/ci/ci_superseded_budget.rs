@@ -25,7 +25,7 @@ pub(crate) fn refund_in_tx(conn: &Connection, attempt_id: &str) -> Result<()> {
             SELECT 1 FROM work_executions e
              WHERE e.work_item_id = ?1
                AND NULLIF(e.pr_head_after, '') IS NOT NULL
-               AND e.pr_head_after != COALESCE(e.pr_head_before, ?3)
+               AND e.pr_head_after != COALESCE(e.pr_head_nudge_baseline, e.pr_head_before, ?3)
             UNION ALL
             SELECT 1 FROM ci_repair_outcomes o
              WHERE o.attempt_id = ?2 AND NULLIF(o.repair_head, '') IS NOT NULL
@@ -58,7 +58,7 @@ pub(crate) fn restore_push_in_tx(conn: &Connection, revision: &str, head: &str) 
            AND ?2 != COALESCE(o.original_head, c.head_sha_at_trigger)
            AND EXISTS (SELECT 1 FROM work_executions e
                         WHERE e.work_item_id = c.revision_task_id AND e.pr_head_after = ?2
-                          AND ?2 != COALESCE(e.pr_head_before, o.original_head, c.head_sha_at_trigger))",
+                          AND ?2 != COALESCE(e.pr_head_nudge_baseline, e.pr_head_before, o.original_head, c.head_sha_at_trigger))",
     )?;
     let rows = stmt.query_map(params![revision, head], |row| row.get::<_, String>(0))?;
     let attempts = collect_rows(rows)?;
@@ -306,6 +306,44 @@ mod tests {
         let ended = db.get_ci_remediation(&a.id).unwrap().unwrap();
         assert_eq!(ended.consumes_budget, 0);
         assert_eq!(db.get_ci_attempts_used(&root.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn absorbed_outside_head_is_not_recorded_as_the_repair_push() {
+        let (_dir, db) = open_db();
+        let product = create_test_product_with_repo(&db, "product", Some("git@github.com:foo/bar.git"));
+        let root = create_test_chore_manual(&db, product.id, "repair");
+        let a = insert_attempt(&db, &root, "trigger-a");
+        let (revision, execution) = ci_fix_revision(&db, &root, &a, "launch-s0");
+
+        db.absorb_execution_pr_nudge_baseline(&execution.id, "outside-h")
+            .unwrap();
+        db.record_worker_pr_completion(
+            &execution.id,
+            PR,
+            Some("outside-h"),
+            None,
+            WorkerPrCompletionTarget::Done,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let outcome = db.ci_repair_outcome(&a.id).unwrap().unwrap();
+        assert_eq!(outcome.exclusion, Some(CiRepairExclusion::NoPush));
+        assert_eq!(outcome.original_head.as_deref(), Some("trigger-a"));
+        assert_eq!(outcome.repair_head.as_deref(), Some("outside-h"));
+        assert_eq!(db.get_ci_attempts_used(&root.id).unwrap(), 1);
+
+        db.mark_ci_remediation_abandoned(&a.id, "new_head_sha_inflight")
+            .unwrap();
+        assert_eq!(db.get_ci_attempts_used(&root.id).unwrap(), 0);
+
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        restore_push_in_tx(&tx, &revision.id, "outside-h").unwrap();
+        assert_eq!(crate::blocking::ci_attempts_used_in(&tx, &root.id).unwrap(), 0);
+        tx.commit().unwrap();
     }
 
     #[test]

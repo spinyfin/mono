@@ -159,6 +159,14 @@ impl StagedRevisionPushCache {
             .expect("StagedRevisionPushCache mutex poisoned")
             .remove(execution_id)
     }
+
+    /// Whether a push is currently staged for `execution_id`, without consuming it.
+    pub fn contains(&self, execution_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("StagedRevisionPushCache mutex poisoned")
+            .contains(execution_id)
+    }
 }
 
 /// Check whether a shell command string is a push invocation that would

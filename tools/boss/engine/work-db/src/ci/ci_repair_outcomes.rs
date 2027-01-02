@@ -457,10 +457,20 @@ fn record_push_from_execution(
         return Ok(());
     }
     let original_head = resolve_original_head(&attempt, Some(execution));
+    // Compare against the moving Stop/nudge baseline, not the immutable
+    // launch snapshot. An absorbed outside head lives on the nudge
+    // baseline; treating it as this run's push would charge the attempt.
+    let comparison_head: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(pr_head_nudge_baseline, pr_head_before) FROM work_executions WHERE id = ?1",
+            [&execution.id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
     let no_push = repair_head.is_none()
         || original_head.as_deref() == repair_head
-        || execution
-            .pr_head_before
+        || comparison_head
             .as_deref()
             .map(str::trim)
             .filter(|head| !head.is_empty())
