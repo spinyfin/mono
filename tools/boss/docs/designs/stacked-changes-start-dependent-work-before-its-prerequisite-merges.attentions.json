@@ -28,7 +28,7 @@
     "prompt": "The breakdown has twenty PRs, above the usual ten. Which version should be built?",
     "choices": [
       "All twenty (recommended)",
-      "Eighteen: leave out review carry-over and the report, so stacked PRs are re-reviewed after every landing and the time saved is not measured"
+      "Nineteen: leave out review carry-over, so stacked PRs are re-reviewed after every landing"
     ],
     "anchor": "open-questions-for-the-owner"
   }
