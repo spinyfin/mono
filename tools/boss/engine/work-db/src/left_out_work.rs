@@ -813,6 +813,26 @@ pub(crate) fn canonicalize_answer(answer_type: &OperatorAnswerType, answer: Oper
     answer
 }
 
+/// Bring an open left-out card stored before the one-item wording change up to
+/// the current bulk-label and intro rule when it is read or answered.
+pub(crate) fn normalize_card(answer_type: &mut OperatorAnswerType, explanation: &mut String) {
+    let OperatorAnswerType::PerItemChoice {
+        items,
+        choices,
+        bulk_labels,
+        ..
+    } = answer_type
+    else {
+        return;
+    };
+    if !is_left_out_choices(choices) {
+        return;
+    }
+    let item_count = items.len();
+    *bulk_labels = bulk_labels_for(item_count);
+    *explanation = explanation_for(item_count);
+}
+
 /// What a card item says about the work, for the brief of whatever is filed.
 pub(crate) fn item_context(item: &OperatorChoiceItem) -> String {
     [item.summary.as_deref(), item.evidence.as_deref()]

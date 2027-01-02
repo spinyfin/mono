@@ -2089,3 +2089,41 @@ fn one_item_left_out_card_accepts_a_bare_choice_answer() {
     let candidate = db.get_candidate(&ids[0]).unwrap().unwrap();
     assert_eq!(candidate.accepted_task_id.as_deref(), Some(filed[0].id.as_str()));
 }
+
+#[test]
+fn open_one_item_left_out_cards_are_normalized_on_read() {
+    let (_dir, db, origin, _ids) = saved_leftovers(1);
+    assert_eq!(
+        db.check_left_out_work_before_merge(&origin).unwrap(),
+        LeftOutMergeState::NeedsDecision
+    );
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    let mut old = question.clone();
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &mut old.answer_type else {
+        panic!("expected a per-item card, got {:?}", old.answer_type);
+    };
+    *bulk_labels = vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()];
+    old.explanation = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.".into();
+    let stored = OperatorQuestion {
+        text: old.text,
+        answer_type: old.answer_type,
+        explanation: old.explanation,
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            rusqlite::params![question.id, serde_json::to_string(&stored).unwrap()],
+        )
+        .unwrap();
+
+    let updated = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &updated.answer_type else {
+        panic!("expected a per-item card, got {:?}", updated.answer_type);
+    };
+    assert!(bulk_labels.is_empty());
+    assert_eq!(
+        updated.explanation,
+        "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+    );
+}

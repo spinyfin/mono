@@ -2643,7 +2643,7 @@ fn attach_run_followups(
 }
 
 fn refresh_scope_question_view(conn: &Connection, work_item_id: &str, view: &mut OperatorQuestionView) -> Result<()> {
-    let resolved = resolve_scope_decision_question(
+    let mut resolved = resolve_scope_decision_question(
         conn,
         work_item_id,
         &view.execution_id,
@@ -2653,6 +2653,7 @@ fn refresh_scope_question_view(conn: &Connection, work_item_id: &str, view: &mut
             explanation: view.explanation.clone(),
         },
     )?;
+    crate::left_out_work::normalize_card(&mut resolved.answer_type, &mut resolved.explanation);
     view.answer_type = resolved.answer_type;
     if view.provenance.as_ref().is_some_and(|p| p.forwarded_rewrite) {
         let required_by_brief = match &view.answer_type {
