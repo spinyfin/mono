@@ -1111,10 +1111,9 @@ Task kind: project_task
 
 Major deliverables:
 
-1. GitHub client calls for stacks, asynchronous merge and base changes, with typed refusals
+1. GitHub client calls for stacks, asynchronous merge and base changes, with typed refusals; the worker-session GitHub guard refuses the same writes from workers
 2. Register on binding; a second dependent of the same ancestor, or a refusal, leaves the link open and unregistered
 3. Bounded retry on the poller's pass, and registration of a deeper pair after a landing
-4. Worker-session GitHub guard refuses stack and asynchronous-merge writes
 
 Likely changed files:
 
