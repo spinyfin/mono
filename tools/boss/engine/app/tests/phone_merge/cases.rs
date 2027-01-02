@@ -421,7 +421,8 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
         .unwrap();
     expect_refused(changes_req, "sha-206", ClientMergeRefusalReason::ChangesRequested).await;
 
-    // 7-10. Blocked reasons: ReviewFindings, OpenQuestion, DeletionSignoff, PrerequisitePending
+    // 7-10. Blocked reasons: ReviewFindings, OpenQuestion, DeletionSignoff, PrerequisitePending,
+    // plus open -> answered -> dismissed question lifecycle on both GetWorkItem and MergeWhenReady.
     for (idx, (blocked_reason, expected)) in [
         ("review_feedback", ClientMergeRefusalReason::ReviewFindings),
         ("awaiting_operator_answer", ClientMergeRefusalReason::OpenQuestion),
@@ -442,6 +443,59 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
             )
             .unwrap();
         expect_refused(id, "sha-blk", expected).await;
+    }
+    let q_id = seed_ready_chore(&state.work_db, &product.id, 3717, Some("1dbb486ba5b9"));
+    let q_json = r#"{"text":"Proceed?","answer_type":{"kind":"yes_no"},"explanation":"Context:\nC.\nYes:\nY.\nNo:\nN.\nRecommendation:\nYes."}"#;
+    for (qid, dismiss) in [("oq_ans", false), ("oq_dis", true)] {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+            [&q_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at) VALUES (?1, ?2, ?3, 'open', '1700000100')",
+            rusqlite::params![qid, q_id, q_json],
+        )
+        .unwrap();
+        drop(conn);
+        let open = runtime.get_work_item(&q_id).await.unwrap().card.unwrap().merge.unwrap();
+        assert_eq!(open.refusal_reason, i32::from(ClientMergeRefusalReason::OpenQuestion));
+        assert_eq!(
+            open.refusal_detail,
+            "Answer the open question on this item before merging."
+        );
+        if dismiss {
+            state
+                .work_db
+                .dismiss_operator_question_from(&q_id, Some(qid), None, "human", None)
+                .unwrap();
+            let expected =
+                "This item’s question was dismissed; start it again or move it back to Review before merging.";
+            let item = runtime.get_work_item(&q_id).await.unwrap();
+            assert!(item.owner_questions.is_empty());
+            let merge = item.card.unwrap().merge.unwrap();
+            assert_eq!(merge.refusal_reason, i32::from(ClientMergeRefusalReason::NotInReview));
+            assert_eq!(merge.refusal_detail, expected);
+            let req = ClientMergeWhenReadyRequest {
+                work_item_id: q_id.clone(),
+                client_request_id: "q-dis".into(),
+                expected_head_sha: "1dbb486ba5b9".into(),
+            };
+            let rpc = runtime.merge_when_ready(caller.clone(), req).await.unwrap();
+            assert_eq!(rpc.outcome, i32::from(ClientMergeOutcome::Refused));
+            assert_eq!(rpc.refusal_reason, i32::from(ClientMergeRefusalReason::NotInReview));
+            assert_eq!(rpc.detail, expected);
+        } else {
+            let ans = boss_protocol::OperatorAnswer::YesNo { value: true };
+            state.work_db.answer_operator_question(&q_id, ans).unwrap();
+            let merge = runtime.get_work_item(&q_id).await.unwrap().card.unwrap().merge.unwrap();
+            assert_ne!(merge.refusal_reason, i32::from(ClientMergeRefusalReason::OpenQuestion));
+            assert_ne!(
+                merge.refusal_detail,
+                "Answer the open question on this item before merging."
+            );
+        }
     }
 
     // 11. ChecksFailing

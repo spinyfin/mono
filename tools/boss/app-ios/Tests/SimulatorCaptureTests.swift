@@ -83,6 +83,13 @@ final class SimulatorCaptureTests: XCTestCase {
         ])
         XCTAssertEqual(dropped?.flags.presentWorkItemRootID, FixtureBoardTransport.mergeDroppedOutRootID)
 
+        XCTAssertEqual(
+            SimulatorCapture.parse(["Boss", "--capture-scene", "work-detail-question-dismissed"])?.flags.presentWorkItemRootID,
+            FixtureBoardTransport.questionDismissedRootID)
+        XCTAssertEqual(
+            SimulatorCapture.parse(["Boss", "--capture-scene", "work-detail-question-open"])?.flags.presentWorkItemRootID,
+            FixtureBoardTransport.questionOpenMergeRootID)
+
         let middle = SimulatorCapture.parse([
             "Boss", "--capture-scene", "work-detail-ready-guide-middle",
         ])

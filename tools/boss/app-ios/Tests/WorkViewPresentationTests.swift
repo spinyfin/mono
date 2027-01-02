@@ -1940,12 +1940,25 @@ final class MergeWhenReadyControllerTests: XCTestCase {
             "The refusal row already says this"
         )
 
-        let shortReason = "Unpark this item before merging."
-        blocked.merge.refusalDetail = shortReason
-        controller.applyLoaded(workItem: makeWorkItem(for: blocked), hasCapability: true)
-        guard case let .visible(parkedState) = controller.presentation else { return XCTFail("Expected disabled button") }
-        XCTAssertEqual(MergeWhenReadyBottomBarView.disabledSummary(for: parkedState), shortReason)
-        XCTAssertTrue(MergeWhenReadyDetailSectionView.explanations(for: parkedState).contains(shortReason))
+        let board = WorkBoardViewModel(selectionStore: MemoryProductSelectionStore(), transport: transport)
+        let plainController = MergeWhenReadyController(card: initial, board: board)
+        for (state, drop, refusal, reason) in [
+            (Boss_Client_V1_MergeState.none, Boss_Client_V1_MergeDropReason.unspecified, Boss_Client_V1_MergeRefusalReason.parked, "Unpark this item before merging."),
+            (.droppedOut, .checksFailed, .notInReview, "This item’s question was dismissed; start it again or move it back to Review before merging."),
+            (.droppedOut, .blocked, .openQuestion, "Answer the open question on this item before merging."),
+        ] {
+            var card = initial
+            (card.merge.state, card.merge.dropReason, card.merge.detail, card.merge.canMerge) = (state, drop, "", false)
+            (card.merge.refusalReason, card.merge.refusalDetail) = (refusal, reason)
+            plainController.applyLoaded(workItem: makeWorkItem(for: card), hasCapability: true)
+            guard case let .visible(viewState) = plainController.presentation else { return XCTFail("Expected bar") }
+            XCTAssertEqual(MergeWhenReadyBottomBarView.disabledSummary(for: viewState), reason)
+            XCTAssertTrue(MergeWhenReadyDetailSectionView.explanations(for: viewState).isEmpty)
+        }
+        plainController.applyLoaded(workItem: makeWorkItem(for: blocked), hasCapability: true)
+        guard case let .visible(longDisabled) = plainController.presentation else { return XCTFail("Expected bar") }
+        XCTAssertEqual(MergeWhenReadyBottomBarView.disabledSummary(for: longDisabled), "See details above.")
+        XCTAssertEqual(MergeWhenReadyDetailSectionView.explanations(for: longDisabled), [longReason])
     }
 
     func testDetailsFirstGuideCaptureOffersRetryAfterEndedMerge() async throws {
