@@ -108,6 +108,14 @@ pub(crate) enum InspectionClient {
 }
 
 impl InspectionClient {
+    pub(crate) fn operator_api(&self) -> Option<&ApiClient> {
+        match self {
+            Self::Api(state) => Some(&state.api),
+            #[cfg(test)]
+            Self::LegacyOnly(_) => None,
+        }
+    }
+
     pub(crate) async fn connect(socket_path: &Option<String>) -> Result<Self> {
         let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
         let client = api.runs_client();

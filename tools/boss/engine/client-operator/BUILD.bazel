@@ -54,6 +54,7 @@ rust_test(
     name = "work_catalog_test",
     size = "small",
     srcs = [
+        "tests/admission_parity.rs",
         "tests/app_update.rs",
         "tests/hosts.rs",
         "tests/metrics.rs",

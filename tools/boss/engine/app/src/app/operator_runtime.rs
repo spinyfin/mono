@@ -157,7 +157,17 @@ impl OperatorRuntime for AppOperatorRuntime {
             .recv_instant(std::time::Instant::now())
             .decode_ms(0.0)
             .build();
-        boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, false)).await;
+        // The caller's future is dropped when its client disconnects. Run the
+        // handler on an engine task so that stops only the wait: a mutation
+        // that has started runs to completion, as it does on the socket.
+        boss_task_scope::spawn(async move {
+            boss_engine_utils::heap_future::on_heap(|| super::dispatch::dispatch_request(ctx, request, false)).await;
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "engine handler task failed");
+            Box::new(Status::internal("engine handler failed"))
+        })?;
         sink.close();
         sink.next_laned()
             .await
@@ -169,7 +179,7 @@ impl OperatorRuntime for AppOperatorRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::test_server_state;
+    use crate::app::tests::{make_session_sink, test_server_state};
 
     #[tokio::test]
     async fn dispatch_local_request_tails_stored_transcript_and_errors_on_unknown_run() {
@@ -242,5 +252,92 @@ mod tests {
             matches!(missing, FrontendEvent::WorkError { .. } | FrontendEvent::Error { .. }),
             "expected error event for unknown run, got {missing:?}"
         );
+    }
+
+    const APP_SESSION: &str = "session-app";
+
+    /// The id of the next request the engine sends to the app.
+    async fn next_app_request(app: &SessionSink) -> String {
+        loop {
+            let (_, envelope) = tokio::time::timeout(Duration::from_secs(5), app.next_laned())
+                .await
+                .expect("the engine sent no app request")
+                .expect("app sink closed");
+            if let FrontendEvent::EngineRequest { request_id, .. } = envelope.payload {
+                return request_id;
+            }
+        }
+    }
+
+    async fn answer_reveal(state: &ServerState, request_id: &str) {
+        state
+            .deliver_app_response(
+                APP_SESSION,
+                request_id,
+                EngineToAppResponse::RevealWorkItem {
+                    result: Ok(Default::default()),
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reveal_replies_reach_the_api_caller() {
+        let (state, _dir) = test_server_state();
+        let first = boss_work_db::test_support::create_test_product_named(&state.work_db, "Boss");
+        let second = boss_work_db::test_support::create_test_product_named(&state.work_db, "flunge");
+        let task = boss_work_db::test_support::create_test_chore(&state.work_db, &first.id, "first row");
+        let tied = boss_work_db::test_support::create_test_chore(&state.work_db, &second.id, "second row");
+        assert_eq!(task.short_id, tied.short_id);
+        let app = make_session_sink();
+        state.register_app_session(APP_SESSION.into(), app.clone()).await;
+        let runtime = AppOperatorRuntime { state: state.clone() };
+
+        let (event, ()) = tokio::join!(
+            runtime.dispatch_local_request(None, FrontendRequest::RevealWorkItem { id: task.id.clone() }),
+            async {
+                let request_id = next_app_request(&app).await;
+                answer_reveal(&state, &request_id).await;
+            },
+        );
+        match event.unwrap() {
+            FrontendEvent::WorkItemRevealed { id } => assert_eq!(id, task.id),
+            other => panic!("expected WorkItemRevealed, got {other:?}"),
+        }
+
+        let selector = boss_protocol::short_id_wire_form(task.short_id.unwrap());
+        let event = runtime
+            .dispatch_local_request(None, FrontendRequest::RevealWorkItem { id: selector })
+            .await
+            .unwrap();
+        match event {
+            FrontendEvent::WorkItemRevealAmbiguous { candidates, .. } => assert_eq!(candidates.len(), 2),
+            other => panic!("expected WorkItemRevealAmbiguous, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_api_request_does_not_cancel_its_handler() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let task = boss_work_db::test_support::create_test_chore(&state.work_db, &product, "row");
+        let app = make_session_sink();
+        state.register_app_session(APP_SESSION.into(), app.clone()).await;
+        let runtime = AppOperatorRuntime { state: state.clone() };
+
+        // Hold the lock the handler takes first, so the request is dropped
+        // while the handler is suspended with its work still ahead of it.
+        let held = state.app_session.lock().await;
+        let mut call = runtime.dispatch_local_request(None, FrontendRequest::RevealWorkItem { id: task.id });
+        tokio::select! {
+            biased;
+            reply = &mut call => panic!("answered while the handler was blocked: {reply:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(call);
+        drop(held);
+
+        let request_id = next_app_request(&app).await;
+        answer_reveal(&state, &request_id).await;
     }
 }

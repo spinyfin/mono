@@ -14,6 +14,13 @@ async fn wait(reference: &str, response: Option<FrontendEvent>, extra: &[&str]) 
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let grpc_socket = socket.with_extension("grpc.sock");
+    let grpc_listener = tokio::net::UnixListener::bind(&grpc_socket).unwrap();
+    let grpc = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(DisabledRuns)
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(grpc_listener)),
+    );
     let reference = reference.to_owned();
     let expected = reference.clone();
     let server = tokio::spawn(async move {
@@ -70,8 +77,13 @@ async fn wait(reference: &str, response: Option<FrontendEvent>, extra: &[&str]) 
     if extra.contains(&"invalid") {
         server.abort();
     } else {
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("work wait never reached the expected frontend request")
+            .unwrap();
     }
+    grpc.abort();
+    std::fs::remove_file(grpc_socket).unwrap();
     std::fs::remove_file(socket).unwrap();
     output
 }
@@ -155,4 +167,26 @@ async fn stalled_rpc_times_out_and_excluded_pre_run_does_not_start() {
         5,
         "not_started",
     );
+}
+
+#[derive(Clone)]
+struct DisabledRuns;
+impl tonic::server::NamedService for DisabledRuns {
+    const NAME: &'static str = "boss.client.v1.RunsService";
+}
+impl tower::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for DisabledRuns {
+    type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+    fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+        let mut status = tonic::Status::failed_precondition("disabled");
+        status.metadata_mut().insert(
+            boss_protocol_client::DISABLED_FLAG_TRAILER,
+            "client_operator_api".parse().unwrap(),
+        );
+        std::future::ready(Ok(status.into_http()))
+    }
 }

@@ -122,8 +122,8 @@ fn spawn_isolated_frontend(
 }
 
 /// Frontend socket plus the client API beside it (`<stem>.grpc.sock`), matching
-/// a real isolated engine so `bossctl conditions` can use GetConditions.
-async fn spawn_isolated_engine(
+/// a real isolated engine for CLI integration tests.
+pub(in crate::app) async fn spawn_isolated_engine(
     socket: &std::path::Path,
     server_state: Arc<ServerState>,
 ) -> (tokio::task::JoinHandle<()>, boss_client_grpc::RunningServer) {

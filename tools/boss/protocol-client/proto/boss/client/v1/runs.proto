@@ -3,10 +3,35 @@ package boss.client.v1;
 
 import "boss/client/v1/work_catalog.proto";
 
-// Operator execution, proposal, and transcript read operations (local Unix
+// Operator execution, worker control, proposal, and transcript operations (local Unix
 // socket only; excluded from the iOS Swift proto bundle until a mobile client
 // needs them).
 service RunsService {
+  // Dispatch polling preserves the frontend list's resolution and ordering.
+  // Unlike history pages, this is a single current snapshot for work wait.
+  rpc ListWorkExecutions(ListWorkExecutionsRequest) returns (ListWorkExecutionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc RequestExecution(RequestExecutionRequest) returns (WorkExecutionResponse) {}
+  rpc CancelExecution(CancelExecutionRequest) returns (WorkExecutionResponse) {}
+  rpc ClearPredecessor(ClearPredecessorRequest) returns (ClearPredecessorResponse) {}
+  rpc StopRun(StopRunRequest) returns (RunControlResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc HoldRun(HoldRunRequest) returns (HoldRunResponse) {}
+  rpc ReleaseHoldRun(ReleaseHoldRunRequest) returns (RunControlResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc ReapRun(ReapRunRequest) returns (ReapRunResponse) {}
+  rpc ProbeRun(ProbeRunRequest) returns (ProbeRunResponse) {}
+  rpc FocusWorkerPane(FocusWorkerPaneRequest) returns (WorkerPaneControlResponse) {}
+  rpc SendWorkerInput(SendWorkerInputRequest) returns (SendWorkerInputResponse) {}
+  rpc InterruptWorker(InterruptWorkerRequest) returns (WorkerPaneControlResponse) {}
+  rpc RetirePane(RetirePaneRequest) returns (RetirePaneResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
   // Full execution history for a work item, oldest first, with fallback runs
   // for failed executions lacking `last_error` and the item's reconciliation
   // audit entries. Accepts canonical or friendly work-item references; returns
@@ -812,3 +837,137 @@ message GetLiveStatusDiagnosticsRequest {}
 message GetLiveStatusDiagnosticsResponse {
   LiveStatusDebugReport report = 1;
 }
+
+// Audit actor and basis are stamped by the engine from the socket peer.
+// Internal review-restoration state is never accepted from a client.
+message RequestExecutionRequest {
+  string work_item_id = 1;
+  bool allow_dirty = 2;
+  bool force = 3;
+  bool allow_overflow = 4;
+  bool bypass_dispatch_pause = 5;
+  optional DispatchAdmissionEntryPoint entry_point = 6;
+  optional uint64 observed_pause_since_epoch_s = 7;
+  bool explicit_start = 8;
+  optional string preferred_workspace_id = 9;
+  optional int64 priority = 10;
+  optional string requested_host_id = 11;
+}
+
+message CancelExecutionRequest {
+  string execution_id = 1;
+  optional string reason = 2;
+  bool queued_only = 3;
+}
+
+message ClearPredecessorRequest {
+  string work_item_id = 1;
+  bool discard_predecessor_work = 2;
+}
+
+message StopRunRequest {
+  string run_id = 1;
+}
+
+message HoldRunRequest {
+  string run_id = 1;
+  optional string reason = 2;
+}
+
+message ReleaseHoldRunRequest {
+  string run_id = 1;
+}
+
+message ReapRunRequest {
+  string run_id = 1;
+}
+
+message ProbeRunRequest {
+  string run_id = 1;
+  string text = 2;
+  bool urgent = 3;
+  // Omitted keeps the frontend socket default: interrupt before delivery.
+  optional bool interrupt = 4;
+}
+
+message FocusWorkerPaneRequest {
+  string run_id = 1;
+}
+
+message SendWorkerInputRequest {
+  string run_id = 1;
+  string text = 2;
+}
+
+message InterruptWorkerRequest {
+  string run_id = 1;
+}
+
+message RetirePaneRequest {
+  uint32 slot_id = 1;
+}
+
+message WorkExecutionResponse { WorkExecution execution = 1; }
+message ClearPredecessorResponse { string message = 1; }
+message RunControlResponse { string run_id = 1; }
+message HoldRunResponse { string run_id = 1; optional string reason = 2; }
+message ReapRunResponse { string run_id = 1; WorkExecution execution = 2; }
+message WorkerPaneControlResponse { string run_id = 1; uint32 slot_id = 2; }
+message SendWorkerInputResponse { string run_id = 1; uint32 slot_id = 2; optional string probe_id = 3; }
+message RetirePaneResponse { uint32 slot_id = 1; }
+message ProbeQueuedResult {
+  string run_id = 1;
+  string probe_id = 2;
+  bool urgent = 3;
+  optional ProbeDeliveryExpectation expected_delivery = 4;
+}
+message ProbeDeliveredResult {
+  string run_id = 1;
+  string probe_id = 2;
+  bool urgent = 3;
+  ProbeDeliveryState state = 4;
+  ProbeInterruptOutcome interrupt = 5;
+  uint32 interrupt_attempts = 6;
+  optional string detail = 7;
+}
+message ProbeRefusedResult {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message ProbeRunResponse {
+  oneof result {
+    ProbeQueuedResult queued = 1;
+    ProbeDeliveredResult delivered = 2;
+    ProbeRefusedResult refused = 3;
+  }
+}
+
+enum DispatchAdmissionEntryPoint {
+  DISPATCH_ADMISSION_ENTRY_POINT_UNSPECIFIED = 0;
+  DISPATCH_ADMISSION_ENTRY_POINT_CLI = 1;
+  DISPATCH_ADMISSION_ENTRY_POINT_APP_DRAG = 2;
+  DISPATCH_ADMISSION_ENTRY_POINT_OPERATOR_ANSWER = 3;
+}
+
+enum ProbeInterruptOutcome {
+  PROBE_INTERRUPT_OUTCOME_UNSPECIFIED = 0;
+  PROBE_INTERRUPT_OUTCOME_INTERRUPTED = 1;
+  PROBE_INTERRUPT_OUTCOME_NOT_NEEDED = 2;
+  PROBE_INTERRUPT_OUTCOME_ENDED_NATURALLY = 3;
+  PROBE_INTERRUPT_OUTCOME_DRIVER_CANNOT_INTERRUPT = 4;
+  PROBE_INTERRUPT_OUTCOME_FAILED = 5;
+  PROBE_INTERRUPT_OUTCOME_WORKER_GONE = 6;
+  PROBE_INTERRUPT_OUTCOME_NOT_ATTEMPTED = 7;
+  PROBE_INTERRUPT_OUTCOME_DEADLINE_EXCEEDED = 8;
+}
+
+enum ProbeDeliveryExpectation {
+  PROBE_DELIVERY_EXPECTATION_UNSPECIFIED = 0;
+  PROBE_DELIVERY_EXPECTATION_IMMEDIATE = 1;
+  PROBE_DELIVERY_EXPECTATION_NEXT_TOOL_BOUNDARY = 2;
+  PROBE_DELIVERY_EXPECTATION_NEXT_TURN_BOUNDARY = 3;
+}
+
+message ListWorkExecutionsRequest { optional string work_item_id = 1; bool include_revision_chain = 2; }
+message ListWorkExecutionsResponse { optional string work_item_id = 1; repeated WorkExecution executions = 2; }

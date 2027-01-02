@@ -35,6 +35,7 @@ use tokio::sync::watch;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Request, Status};
 
+mod admission_parity;
 mod app_update;
 mod hosts;
 mod metrics;
@@ -94,6 +95,9 @@ impl OperatorRuntime for TestRuntime {
         request: FrontendRequest,
     ) -> Result<boss_protocol::FrontendEvent, Box<Status>> {
         self.admit_local_request(peer_pid, &request)?;
+        if let Some(event) = boss_client_operator_test_support::control::reply(&request) {
+            return Ok(event);
+        }
         Ok(match request {
             FrontendRequest::GetDispatchConcurrency => boss_protocol::FrontendEvent::DispatchConcurrencyResult {
                 limit: 4,
@@ -211,6 +215,8 @@ struct TestHooks {
 
 #[derive(bon::Builder)]
 struct TestClients {
+    runs: boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient<Channel>,
+    runs_remote: boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient<Channel>,
     ci_remote: boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient<Channel>,
     ci: boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient<Channel>,
     local: WorkCatalogServiceClient<Channel>,
@@ -309,6 +315,10 @@ impl Fixture {
                 retention_report,
             },
             TestClients {
+                runs: boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient::new(local.clone()),
+                runs_remote: boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient::new(
+                    remote.clone(),
+                ),
                 ci_remote:
                     boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient::new(
                         remote.clone(),

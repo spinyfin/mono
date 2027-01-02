@@ -217,6 +217,15 @@ async fn worker_inspection_commands_never_fall_back_on_missing_api_unimplemented
         &["probe-status", "probe-1"],
         &["live-status", "debug"],
         &["workspace", "summary"],
+        &["work", "start", "task_control"],
+        &["work", "cancel", "exec_control"],
+        &["work", "clear-predecessor", "task_control"],
+        &["agents", "launch", "task_control"],
+        &["agents", "retire-pane", "1"],
+        &["executions", "cancel", "exec_control"],
+        &["reveal", "task_control"],
+        &["open", "notes.md"],
+        &["work", "wait", "exec_control"],
     ];
 
     // 1. Missing API socket.
@@ -230,11 +239,15 @@ async fn worker_inspection_commands_never_fall_back_on_missing_api_unimplemented
 
     // 2. UNIMPLEMENTED from an older API server.
     #[derive(Clone)]
-    struct RunsStub(Option<String>);
-    impl tonic::server::NamedService for RunsStub {
-        const NAME: &'static str = "boss.client.v1.RunsService";
+    struct RunsStub<const CATALOG: bool>(Option<String>);
+    impl<const CATALOG: bool> tonic::server::NamedService for RunsStub<CATALOG> {
+        const NAME: &'static str = if CATALOG {
+            "boss.client.v1.WorkCatalogService"
+        } else {
+            "boss.client.v1.RunsService"
+        };
     }
-    impl tower::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for RunsStub {
+    impl<const CATALOG: bool> tower::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for RunsStub<CATALOG> {
         type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
         type Error = std::convert::Infallible;
         type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
@@ -257,7 +270,8 @@ async fn worker_inspection_commands_never_fall_back_on_missing_api_unimplemented
         let listener = tokio::net::UnixListener::bind(&grpc).unwrap();
         let server = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(RunsStub(flag.map(str::to_owned)))
+                .add_service(RunsStub::<false>(flag.map(str::to_owned)))
+                .add_service(RunsStub::<true>(flag.map(str::to_owned)))
                 .serve_with_incoming(UnixListenerStream::new(listener)),
         );
         for command in representative {

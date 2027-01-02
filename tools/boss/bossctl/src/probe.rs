@@ -35,8 +35,8 @@ use anyhow::{Context, Result, bail};
 use boss_client::RpcCallError;
 use boss_protocol::{FrontendEvent, ProbeDeliveryState, rpc};
 
+use crate::agents;
 use crate::runs_api::InspectionClient;
-use crate::{agents, connect};
 
 /// How the interrupting `ProbeRun` answer should be described.
 ///
@@ -102,8 +102,8 @@ pub async fn probe_run(
     urgent: bool,
     interrupt: bool,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = agents::fetch_live_states(&mut client).await?;
+    let mut client = crate::runs_api::InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = agents::resolve_agent_ref(&agent, &states)?.run_id.clone();
     let response = match client
         .call(rpc::ProbeRun {

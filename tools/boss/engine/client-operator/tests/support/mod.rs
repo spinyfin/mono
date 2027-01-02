@@ -12,6 +12,7 @@ use boss_protocol::{
 use boss_work_db::WorkDb;
 use tonic::Status;
 
+pub mod control;
 pub mod review_fixture;
 
 /// The metrics and retention operations of an [`OperatorRuntime`], for a
