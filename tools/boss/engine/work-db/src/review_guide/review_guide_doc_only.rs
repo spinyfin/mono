@@ -1,24 +1,84 @@
 //! File-based eligibility shared by automatic scheduling and card projections.
 use super::*;
 
-fn packet_is_doc_only(packet: &SourcePacket) -> bool {
+fn packet_is_doc_only_with_pairing(packet: &SourcePacket, pairing: bool) -> bool {
     let paths: Vec<&str> = packet
         .files
         .iter()
         .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
         .collect();
-    crate::is_doc_only_change_set(&paths)
+    if pairing {
+        crate::is_doc_only_change_set(&paths)
+    } else {
+        !paths.is_empty() && paths.iter().all(|path| crate::is_doc_only_path(path))
+    }
 }
 
 pub(super) fn record(conn: &Connection, comparison: &str, packet: &SourcePacket) -> Result<()> {
     conn.execute(
         "UPDATE pr_review_guide_source_comparisons SET doc_only = ?2 WHERE id = ?1",
-        params![comparison, packet_is_doc_only(packet)],
+        params![
+            comparison,
+            packet_is_doc_only_with_pairing(
+                packet,
+                crate::placement_switch::enabled(conn, crate::flags::DOC_ONLY_MANIFEST_PAIRING.name)?
+            )
+        ],
     )?;
     Ok(())
 }
 
+#[cfg(test)]
+fn packet_is_doc_only(packet: &SourcePacket) -> bool {
+    packet_is_doc_only_with_pairing(packet, true)
+}
+
+/// SQL predicate shared by card and phone summary reads; aliases are selected
+/// comparison `c` and readable version `v`. Explicit clicks can adopt an
+/// automatic attempt, so both request tokens and its original token matter.
+pub(crate) fn obsolete_automatic_guide_sql() -> String {
+    format!("(COALESCE(c.doc_only, 0) = 1
+        AND COALESCE((SELECT value != 'false' FROM metadata WHERE key = '{}'), 1)
+        AND EXISTS (SELECT 1 FROM pr_review_guide_automatic_attempts m WHERE m.attempt_id = v.attempt_id)
+        AND NOT EXISTS (SELECT 1 FROM pr_review_guide_request_tokens t WHERE t.attempt_id = v.attempt_id)
+        AND EXISTS (SELECT 1 FROM pr_review_guide_attempts a WHERE a.id = v.attempt_id AND a.idempotency_token IS NULL))", crate::flags::DOC_ONLY_MANIFEST_PAIRING.name)
+}
+
 impl WorkDb {
+    pub fn doc_only_manifest_pairing_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        crate::placement_switch::enabled(&conn, crate::flags::DOC_ONLY_MANIFEST_PAIRING.name)
+    }
+
+    /// Mirror runtime changes and reclassify local captures before invalidating board projections.
+    pub fn set_doc_only_manifest_pairing(&self, enabled: bool) -> Result<()> {
+        if self.doc_only_manifest_pairing_enabled()? == enabled {
+            return Ok(());
+        }
+        let ids = {
+            let conn = self.connect()?;
+            let mut stmt = conn.prepare("SELECT id FROM pr_review_guide_source_comparisons")?;
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let captures = ids
+            .iter()
+            .map(|id| self.get_pr_review_guide_comparison_by_id(id))
+            .collect::<Result<Vec<_>>>()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![crate::flags::DOC_ONLY_MANIFEST_PAIRING.name, enabled.to_string()],
+        )?;
+        for capture in captures.into_iter().flatten() {
+            record(&tx, &capture.comparison_id, &capture.packet)?;
+        }
+        tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Check the exact comparison the ready trigger is about to enqueue.
     /// Legacy captures are classified from their local packet once, without
     /// another GitHub request or full-packet reads on the board path.
@@ -38,7 +98,10 @@ impl WorkDb {
             .context("review-guide comparison disappeared")?;
         let conn = self.connect()?;
         record(&conn, comparison, &capture.packet)?;
-        Ok(packet_is_doc_only(&capture.packet))
+        Ok(packet_is_doc_only_with_pairing(
+            &capture.packet,
+            self.doc_only_manifest_pairing_enabled()?,
+        ))
     }
 }
 
@@ -153,8 +216,53 @@ mod tests {
                 [&capture.comparison_id],
             )
             .unwrap();
+        let attempt = db
+            .create_automatic_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id)
+            .unwrap();
+        let PublishReviewGuideOutcome::Published(version) = db
+            .publish_pr_review_guide_version(&attempt.id, "# Old automatic guide", "raw")
+            .unwrap()
+        else {
+            panic!("version expected")
+        };
         db.persist_pr_review_guide_source_capture(&root, 2, PrSourceCaptureTrigger::Poller, &packet)
             .unwrap();
+        assert!(
+            db.get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .readable_version_id
+                .is_none()
+        );
+        // Switching off restores the old classification and guide immediately.
+        db.set_doc_only_manifest_pairing(false).unwrap();
+        assert!(!db.review_guide_comparison_is_doc_only(&capture.comparison_id).unwrap());
+        assert_eq!(
+            db.get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .readable_version_id
+                .as_deref(),
+            Some(version.id.as_str())
+        );
+        db.set_doc_only_manifest_pairing(true).unwrap();
+        assert!(db.review_guide_comparison_is_doc_only(&capture.comparison_id).unwrap());
+        assert!(
+            db.get_pr_review_guide_version(&version.id).unwrap().is_some(),
+            "stored version is preserved"
+        );
+        let manual = db
+            .create_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id, "test")
+            .unwrap();
+        db.publish_pr_review_guide_version(&manual.id, "# Requested guide", "raw")
+            .unwrap();
+        assert!(
+            db.get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .readable_version_id
+                .is_some()
+        );
         let stored: bool = db
             .connect()
             .unwrap()
@@ -165,6 +273,37 @@ mod tests {
             )
             .unwrap();
         assert!(stored, "a stale old-rule classification corrects on re-check");
+    }
+
+    #[test]
+    fn an_explicit_request_can_keep_a_running_automatic_doc_only_guide() {
+        let (_dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "explicit guide");
+        let mut packet = review_guide_source_packet("base", "head");
+        packet.files = vec![file("docs/design.md")];
+        let PrSourceCapturePersistOutcome::Stored(capture) = db
+            .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
+            .unwrap()
+        else {
+            panic!("capture expected")
+        };
+        let automatic = db
+            .create_automatic_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id)
+            .unwrap();
+        // A user request coalesces with the live automatic attempt.
+        let requested = db
+            .create_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id, "test")
+            .unwrap();
+        assert_eq!(requested.id, automatic.id);
+        db.publish_pr_review_guide_version(&automatic.id, "# Requested guide", "raw")
+            .unwrap();
+        assert!(
+            db.get_pr_review_guide_summary_for_root(&root)
+                .unwrap()
+                .unwrap()
+                .readable_version_id
+                .is_some()
+        );
     }
 
     #[test]

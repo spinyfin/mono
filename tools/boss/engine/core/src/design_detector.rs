@@ -94,7 +94,13 @@ fn doc_only_link_enabled(work_db: &WorkDb) -> bool {
 /// initial (pointer-is-NULL) case; it is a no-op when the path is already
 /// set, at which point only `design_doc_branch` is updated.
 pub async fn on_design_pr_detected(work_db: &WorkDb, task_id: &str, product_id: &str, project_id: &str, pr_url: &str) {
-    let scan = match scan_pr(task_id, pr_url).await {
+    let scan = match scan_pr(
+        task_id,
+        pr_url,
+        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+    )
+    .await
+    {
         Some(s) => s,
         None => return,
     };
@@ -341,7 +347,13 @@ pub async fn on_design_pr_merged(
     }
 
     // Path not set — scan the PR files and write the full pointer.
-    let scan = match scan_pr(task_id, pr_url).await {
+    let scan = match scan_pr(
+        task_id,
+        pr_url,
+        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+    )
+    .await
+    {
         Some(s) => s,
         None => return,
     };
@@ -391,7 +403,13 @@ pub async fn on_design_pr_merged(
 /// and no such conventional doc is found, the PR's primary changed document
 /// is attached instead (see [`PrScanResult::doc_only_path`]).
 pub async fn on_task_doc_pr_detected(work_db: &WorkDb, task_id: &str, product_id: &str, pr_url: &str) {
-    let scan = match scan_pr_for_task_doc(task_id, pr_url).await {
+    let scan = match scan_pr_for_task_doc(
+        task_id,
+        pr_url,
+        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+    )
+    .await
+    {
         Some(s) => s,
         None => return,
     };
@@ -554,7 +572,13 @@ pub async fn on_task_doc_pr_merged(
         return;
     }
 
-    let scan = match scan_pr_for_task_doc(task_id, pr_url).await {
+    let scan = match scan_pr_for_task_doc(
+        task_id,
+        pr_url,
+        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+    )
+    .await
+    {
         Some(s) => s,
         None => return,
     };
@@ -612,8 +636,8 @@ fn resolve_product_repo(work_db: &WorkDb, task_id: &str, product_id: &str) -> Op
 /// parse the result. `head_ref_name` carries the PR branch for open PRs;
 /// `base_ref_name` carries the target branch used on merge. Returns `None`
 /// on tool failures; warnings are logged internally.
-pub(crate) async fn scan_pr(task_id: &str, pr_url: &str) -> Option<PrScanResult> {
-    match do_scan_pr(pr_url).await {
+pub(crate) async fn scan_pr(task_id: &str, pr_url: &str, pairing: bool) -> Option<PrScanResult> {
+    match do_scan_pr(pr_url, pairing).await {
         Ok(result) => Some(result),
         Err(err) => {
             tracing::warn!(task_id, pr_url, ?err, "design detector: failed to scan PR files");
@@ -626,12 +650,13 @@ pub(crate) async fn scan_pr(task_id: &str, pr_url: &str) -> Option<PrScanResult>
 /// the per-task matcher (`docs/designs/*.md`, `docs/investigations/*.md`,
 /// OR `docs/postmortems/*.md`). Used by the per-task detector, which
 /// runs for every work-item kind.
-pub(crate) async fn scan_pr_for_task_doc(task_id: &str, pr_url: &str) -> Option<PrScanResult> {
+pub(crate) async fn scan_pr_for_task_doc(task_id: &str, pr_url: &str, pairing: bool) -> Option<PrScanResult> {
     match fetch_pr_view_json(pr_url).await {
-        Ok(root) => Some(parse_pr_scan_matching(
+        Ok(root) => Some(parse_pr_scan_matching_with_pairing(
             &root,
             is_per_task_doc_path,
             "docs/designs/*.md, docs/design-docs/*.md, docs/investigations/*.md, or docs/postmortems/*.md",
+            pairing,
         )),
         Err(err) => {
             tracing::warn!(task_id, pr_url, ?err, "doc detector: failed to scan PR files");
@@ -640,8 +665,13 @@ pub(crate) async fn scan_pr_for_task_doc(task_id: &str, pr_url: &str) -> Option<
     }
 }
 
-async fn do_scan_pr(pr_url: &str) -> Result<PrScanResult> {
-    Ok(parse_pr_scan(&fetch_pr_view_json(pr_url).await?))
+async fn do_scan_pr(pr_url: &str, pairing: bool) -> Result<PrScanResult> {
+    let root = fetch_pr_view_json(pr_url).await?;
+    Ok(if pairing {
+        parse_pr_scan(&root)
+    } else {
+        parse_pr_scan_matching_with_pairing(&root, is_design_doc_path, "design document", false)
+    })
 }
 
 /// Run `gh pr view <pr_url> --json files,headRefName,baseRefName` and
@@ -688,6 +718,15 @@ pub(crate) fn parse_pr_scan_matching(
     root: &serde_json::Value,
     matcher: impl Fn(&str) -> bool,
     doc_label: &str,
+) -> PrScanResult {
+    parse_pr_scan_matching_with_pairing(root, matcher, doc_label, true)
+}
+
+fn parse_pr_scan_matching_with_pairing(
+    root: &serde_json::Value,
+    matcher: impl Fn(&str) -> bool,
+    doc_label: &str,
+    pairing: bool,
 ) -> PrScanResult {
     let head_ref_name = root
         .get("headRefName")
@@ -744,7 +783,7 @@ pub(crate) fn parse_pr_scan_matching(
         n => {
             let mut paired: Vec<String> = matches
                 .iter()
-                .filter(|(p, _)| boss_work_db::has_sibling_attentions_manifest(p, &all_paths))
+                .filter(|(p, _)| pairing && boss_work_db::has_sibling_attentions_manifest(p, &all_paths))
                 .map(|(p, _)| p.clone())
                 .collect();
             if paired.len() == 1 {
@@ -794,7 +833,7 @@ pub(crate) fn parse_pr_scan_matching(
 
     PrScanResult {
         doc_path,
-        doc_only_path: doc_only_primary_path(root, &matcher),
+        doc_only_path: doc_only_primary_path(root, &matcher, pairing),
         head_ref_name,
         base_ref_name,
     }
@@ -822,7 +861,7 @@ const GH_PR_FILES_LIMIT: usize = 100;
 /// 3. among the candidates, a newly added document wins over a modified one;
 /// 4. then the document with the most changed lines (additions + deletions);
 /// 5. then the lexicographically first path, so the choice is deterministic.
-fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> bool) -> Option<String> {
+fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> bool, pairing: bool) -> Option<String> {
     struct Changed<'a> {
         path: &'a str,
         paired: bool,
@@ -838,7 +877,11 @@ fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> boo
         .iter()
         .map(|file| file.get("path").and_then(serde_json::Value::as_str))
         .collect::<Option<Vec<_>>>()?;
-    if !boss_work_db::is_doc_only_change_set(&paths) {
+    if !(if pairing {
+        boss_work_db::is_doc_only_change_set(&paths)
+    } else {
+        paths.iter().all(|path| boss_work_db::is_doc_only_path(path))
+    }) {
         return None;
     }
     let mut changed = Vec::with_capacity(files.len());
@@ -849,7 +892,7 @@ fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> boo
         let lines = |key: &str| file.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
         changed.push(Changed {
             path,
-            paired: boss_work_db::has_sibling_attentions_manifest(path, &paths),
+            paired: pairing && boss_work_db::has_sibling_attentions_manifest(path, &paths),
             conventional: matcher(path),
             added: file.get("changeType").and_then(|ct| ct.as_str()) == Some("ADDED"),
             churn: lines("additions") + lines("deletions"),
@@ -1423,6 +1466,27 @@ mod tests {
         assert_eq!(
             scan.task_doc_path(true).as_deref(),
             Some("tools/boss/docs/designs/feature.md")
+        );
+    }
+
+    #[test]
+    fn doc_only_manifest_switch_restores_previous_document_selection() {
+        let root = changed_files_json(&[
+            ("docs/designs/plan.md", "MODIFIED", 5, 1),
+            ("docs/designs/index.md", "ADDED", 500, 0),
+            ("docs/designs/plan.attentions.json", "ADDED", 40, 0),
+        ]);
+        let on = parse_pr_scan_matching_with_pairing(&root, is_per_task_doc_path, "document", true);
+        let off = parse_pr_scan_matching_with_pairing(&root, is_per_task_doc_path, "document", false);
+        assert_eq!(on.doc_path.as_deref(), Some("docs/designs/plan.md"));
+        assert_eq!(off.doc_path.as_deref(), Some("docs/designs/index.md"));
+        assert!(off.doc_only_path.is_none());
+        let plain = changed_files_json(&[("docs/guide.md", "MODIFIED", 1, 0)]);
+        assert_eq!(
+            parse_pr_scan_matching_with_pairing(&plain, is_per_task_doc_path, "document", false)
+                .doc_only_path
+                .as_deref(),
+            Some("docs/guide.md")
         );
     }
 

@@ -113,6 +113,75 @@ mod tests {
     }
 
     #[test]
+    fn rechecking_an_open_design_pr_hides_its_automatic_guide_on_the_phone() {
+        use boss_work_db::test_support::{create_active_chore, create_product, open_db, review_guide_source_packet};
+        use boss_work_db::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkItem as StoredItem};
+        let (_dir, db) = open_db();
+        let root = create_active_chore(&db, &create_product(&db), "design with questions");
+        let mut packet = review_guide_source_packet("base", "head");
+        packet.files = serde_json::from_value(serde_json::json!([
+            {"path": "docs/designs/plan.md", "change_kind": "modified", "additions": 1, "deletions": 0},
+            {"path": "docs/designs/plan.attentions.json", "change_kind": "modified", "additions": 1, "deletions": 0}
+        ]))
+        .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+                (&root, &packet.canonical_pr_url),
+            )
+            .unwrap();
+        db.set_task_doc_pointer(
+            &root,
+            Some("https://github.com/acme/widget.git"),
+            Some("design"),
+            Some("docs/designs/plan.md"),
+        )
+        .unwrap();
+        // Capture and generate under the earlier rule, as an already-open PR did.
+        let PrSourceCapturePersistOutcome::Stored(capture) = db
+            .persist_pr_review_guide_source_capture(&root, 1, PrSourceCaptureTrigger::Creation, &packet)
+            .unwrap()
+        else {
+            panic!("capture expected")
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE pr_review_guide_source_comparisons SET doc_only = 0 WHERE id = ?1",
+                [&capture.comparison_id],
+            )
+            .unwrap();
+        let attempt = db
+            .create_automatic_pr_review_guide_attempt(&capture.series_id, &capture.comparison_id)
+            .unwrap();
+        db.publish_pr_review_guide_version(&attempt.id, "# Old automatic guide", "raw")
+            .unwrap();
+        let StoredItem::Chore(before) = db.get_work_item(&root).unwrap() else {
+            panic!("chore expected")
+        };
+        assert!(before.review_guide_readable_version_id.is_some());
+        db.persist_pr_review_guide_source_capture(&root, 2, PrSourceCaptureTrigger::Poller, &packet)
+            .unwrap();
+        let StoredItem::Chore(after) = db.get_work_item(&root).unwrap() else {
+            panic!("chore expected")
+        };
+        assert!(after.review_guide_readable_version_id.is_none());
+        assert_eq!(
+            after.review_guide_skip_reason.as_deref(),
+            Some(DOC_ONLY_GUIDE_SKIP_REASON)
+        );
+        let source = db.work_item_document_source(&root).unwrap();
+        let mut phone = WorkItem::default();
+        attach_work_item_document(&mut phone, source.as_ref(), &after);
+        assert_eq!(phone.document.unwrap().path, "docs/designs/plan.md");
+        assert_eq!(
+            phone.review_guide_absence_reason.as_deref(),
+            Some("No review guide was written because this pull request only changes documents.")
+        );
+    }
+
+    #[test]
     fn a_document_larger_than_the_unary_limit_arrives_whole_in_small_chunks() {
         let markdown = "é".repeat(TONIC_DEFAULT_MAX_RECV_MESSAGE_SIZE);
         let chunks = chunks_from_markdown(markdown.clone());

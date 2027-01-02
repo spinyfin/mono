@@ -336,7 +336,7 @@ fn split_parent_and_name(path: &str) -> (&str, &str) {
 
 fn stem_before_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
     let stem_len = name.len().checked_sub(suffix.len())?;
-    if stem_len == 0 || !name[stem_len..].eq_ignore_ascii_case(suffix) {
+    if stem_len == 0 || !name.get(stem_len..)?.eq_ignore_ascii_case(suffix) {
         return None;
     }
     Some(&name[..stem_len])
@@ -400,7 +400,7 @@ pub fn is_doc_only_change_set(changed_paths: &[&str]) -> bool {
 ///
 /// Returns [`ReviewScope::DocsOnly`] if every path in `files` is a
 /// documentation file (`.md`, `.mdx`, `.rst`, `.txt`, or any path that
-/// lives under a `docs/` directory at any depth), or is a
+/// lives under a `docs/` directory at any depth except `.json` files), or is a
 /// `<stem>.attentions.json` questions manifest paired with a changed
 /// Markdown document of the same base name in the same directory. Returns
 /// [`ReviewScope::Code`] if any path is a source, build, or config file,
@@ -422,8 +422,20 @@ pub fn is_doc_only_change_set(changed_paths: &[&str]) -> bool {
 /// assert_eq!(classify_changed_files(&[]), ReviewScope::Code);
 /// ```
 pub fn classify_changed_files(files: &[&str]) -> ReviewScope {
+    classify_changed_files_with_manifest_pairing(files, true)
+}
+
+/// Classify with the runtime questions-manifest rule enabled or disabled.
+pub fn classify_changed_files_with_manifest_pairing(files: &[&str], pairing: bool) -> ReviewScope {
     if files.is_empty() {
         return ReviewScope::Code;
+    }
+    if !pairing {
+        return if files.iter().all(|path| is_docs_file(path)) {
+            ReviewScope::DocsOnly
+        } else {
+            ReviewScope::Code
+        };
     }
     if files
         .iter()
@@ -652,6 +664,43 @@ mod tests {
             changed_files: Some(files.iter().map(|file| (*file).to_owned()).collect()),
             deletions,
         }
+    }
+
+    #[test]
+    fn unicode_document_paths_are_safe() {
+        let image = ["docs/café-diagram-v2.png"];
+        assert!(!is_doc_only_change_set(&image));
+        assert_eq!(classify_changed_files(&image), ReviewScope::DocsOnly);
+        assert!(!has_sibling_attentions_manifest("docs/design.md", &image));
+        let markdown = ["docs/éééééééé.md"];
+        assert!(is_doc_only_change_set(&markdown));
+        assert_eq!(classify_changed_files(&markdown), ReviewScope::DocsOnly);
+        assert!(!has_sibling_attentions_manifest(markdown[0], &markdown));
+        let pair = ["docs/café.md", "docs/café.attentions.json"];
+        assert!(is_doc_only_change_set(&pair));
+        assert_eq!(classify_changed_files(&pair), ReviewScope::DocsOnly);
+        assert!(has_sibling_attentions_manifest(pair[0], &pair));
+    }
+
+    #[test]
+    fn manifest_pairing_switch_restores_the_previous_reviewer_rubric() {
+        let pair = ["notes/design.md", "notes/design.attentions.json"];
+        assert_eq!(
+            classify_changed_files_with_manifest_pairing(&pair, true),
+            ReviewScope::DocsOnly
+        );
+        assert_eq!(
+            classify_changed_files_with_manifest_pairing(&pair, false),
+            ReviewScope::Code
+        );
+        assert_eq!(
+            classify_changed_files_with_manifest_pairing(&["docs/example.json"], false),
+            ReviewScope::DocsOnly
+        );
+        assert_eq!(
+            classify_changed_files_with_manifest_pairing(&["docs/example.json"], true),
+            ReviewScope::Code
+        );
     }
 
     #[test]

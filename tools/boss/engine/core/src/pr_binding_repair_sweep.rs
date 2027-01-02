@@ -96,12 +96,17 @@ pub(crate) trait DocPointerRefresher: Send + Sync {
 
 /// Production [`DocPointerRefresher`]: the same detector the completion
 /// path runs when a PR is first bound.
-struct DesignDetectorDocPointerRefresher;
+struct DesignDetectorDocPointerRefresher(Arc<WorkDb>);
 
 #[async_trait]
 impl DocPointerRefresher for DesignDetectorDocPointerRefresher {
     async fn scan(&self, task_id: &str, pr_url: &str) -> Option<crate::design_detector::PrScanResult> {
-        crate::design_detector::scan_pr_for_task_doc(task_id, pr_url).await
+        crate::design_detector::scan_pr_for_task_doc(
+            task_id,
+            pr_url,
+            self.0.doc_only_manifest_pairing_enabled().unwrap_or(true),
+        )
+        .await
     }
 }
 
@@ -160,7 +165,7 @@ pub fn spawn_loop(
 ) -> tokio::task::JoinHandle<()> {
     let detector: Arc<dyn PrDetector> = Arc::new(CommandPrDetector::new());
     let verifier: Arc<dyn BranchVerifier> = Arc::new(CommandBranchVerifier::new());
-    let doc_refresher: Arc<dyn DocPointerRefresher> = Arc::new(DesignDetectorDocPointerRefresher);
+    let doc_refresher: Arc<dyn DocPointerRefresher> = Arc::new(DesignDetectorDocPointerRefresher(Arc::clone(&work_db)));
     let pr_checker: Arc<dyn PrStateChecker> = Arc::new(GhPrStateChecker);
     let attempts: Arc<AsyncMutex<HashMap<String, u32>>> = Arc::new(AsyncMutex::new(HashMap::new()));
     spawn_sweep_loop(interval, move || {

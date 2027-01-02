@@ -1865,7 +1865,10 @@ pub async fn compose_worker_spawn(
             let scope = match &pr_review_context {
                 Some(ctx) => {
                     let files: Vec<&str> = ctx.changed_files.iter().map(String::as_str).collect();
-                    crate::pr_review::classify_changed_files(&files)
+                    boss_pr_review::classify_changed_files_with_manifest_pairing(
+                        &files,
+                        work_db.doc_only_manifest_pairing_enabled()?,
+                    )
                 }
                 None => crate::pr_review::ReviewScope::Code,
             };

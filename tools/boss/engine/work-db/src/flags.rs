@@ -1,5 +1,14 @@
 //! Typed flags owned by work-db.
 boss_feature_flags::declare_flags! {
+    pub const DOC_ONLY_MANIFEST_PAIRING: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "doc_only_manifest_pairing",
+        category: "review",
+        description: "Count paired questions manifests as documentation, prefer their documents, and hide obsolete automatic guides for doc-only PRs. DEFAULT ON. Off restores Markdown-only guide admission, the previous reviewer rubric and document selection, and existing guide visibility.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+    };
+
     /// Treat runs that end with an owner question as neutral instead of failed.
     pub const OWNER_QUESTION_NEUTRAL_RUN: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "owner_question_neutral_run",
