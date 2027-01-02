@@ -46,6 +46,12 @@ std::thread_local! {
 /// Enable (`true`) or pause (`false`) engine-originated GitHub API traffic
 /// process-wide.
 pub fn set_github_traffic_enabled(enabled: bool) {
+    // Task- and thread-local overrides are test isolation. Do not mutate the
+    // process-wide gate from a scoped test; sibling cases in the same binary
+    // still read the atomic.
+    if TASK_GITHUB_TRAFFIC_OVERRIDE.try_with(|_| ()).is_ok() {
+        return;
+    }
     GITHUB_TRAFFIC_ENABLED.store(enabled, Ordering::Release);
 }
 
@@ -652,5 +658,16 @@ mod tests {
             assert!(is_github_traffic_enabled());
             assert_eq!(check_github_traffic_allowed(), Ok(()));
         });
+    }
+
+    #[tokio::test]
+    async fn scoped_test_override_does_not_mutate_the_process_wide_gate() {
+        with_github_traffic_enabled_for_test(true, async {
+            set_github_traffic_paused(true);
+            assert!(is_github_traffic_enabled());
+        })
+        .await;
+        assert!(is_github_traffic_enabled());
+        assert_eq!(check_github_traffic_allowed(), Ok(()));
     }
 }

@@ -154,4 +154,5 @@ server_state_fields! {
     timer_wheel,
     driver_availability,
     condition_since_tracker,
+    github_traffic_paused_since_epoch_s,
 }

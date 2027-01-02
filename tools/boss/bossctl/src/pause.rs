@@ -7,7 +7,8 @@ use anyhow::{Result, anyhow, bail};
 use boss_client::RpcCallError;
 use boss_protocol::{
     CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchFocusState,
-    DispatchPauseScope, EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
+    DispatchPauseScope, EngineHealthIssue, EngineHealthReport, FailureStreakPhase, GITHUB_API_TRAFFIC_FLAG_NAME,
+    SpawnFailureStreak, rpc,
 };
 use boss_protocol_client_convert::{
     DispatchSnapshot, automation_state_from_proto, dispatch_snapshot_from_proto, dispatch_state_from_proto,
@@ -17,6 +18,16 @@ use boss_protocol_client_operator::v1 as proto;
 
 use super::api_client::{ApiClient, PermissionHint, operator_rpc_error, request, take_operator_outcome};
 use super::{PauseArg, PauseSystem, connect, typed_rpc_reply};
+
+#[derive(clap::Subcommand, Debug)]
+pub(super) enum GithubAction {
+    /// Pause all engine-originated GitHub API and `gh` CLI calls (`github_api_traffic = off`).
+    Pause,
+    /// Resume engine-originated GitHub API and `gh` CLI calls (`github_api_traffic = on`).
+    Resume,
+    /// Show whether engine-originated GitHub API traffic is currently paused or running.
+    State,
+}
 
 const GET_DISPATCH_STATE_PATH: &str = "/boss.client.v1.SettingsService/GetDispatchState";
 const SET_DISPATCH_PAUSED_PATH: &str = "/boss.client.v1.SettingsService/SetDispatchPaused";
@@ -902,11 +913,102 @@ pub(super) fn format_throttling_storm_lines(
     lines
 }
 
+pub(super) async fn run_github(socket_path: &Option<String>, json: bool, action: GithubAction) -> Result<()> {
+    let mut client = connect(socket_path).await?;
+    match action {
+        GithubAction::Pause => {
+            let reply = typed_rpc_reply(
+                client
+                    .call(rpc::SetFeatureFlag {
+                        name: GITHUB_API_TRAFFIC_FLAG_NAME.to_owned(),
+                        enabled: false,
+                        source: Some("bossctl".to_owned()),
+                    })
+                    .await,
+                "sending SetFeatureFlag for github_api_traffic",
+                "GitHub traffic pause",
+            )?;
+            print_github_set(json, reply.enabled, true);
+        }
+        GithubAction::Resume => {
+            let reply = typed_rpc_reply(
+                client
+                    .call(rpc::UnsetFeatureFlag {
+                        name: GITHUB_API_TRAFFIC_FLAG_NAME.to_owned(),
+                        source: Some("bossctl".to_owned()),
+                    })
+                    .await,
+                "sending UnsetFeatureFlag for github_api_traffic",
+                "GitHub traffic resume",
+            )?;
+            print_github_set(json, reply.enabled, false);
+        }
+        GithubAction::State => {
+            let reply = typed_rpc_reply(
+                client.call(rpc::ListFeatureFlags).await,
+                "sending ListFeatureFlags",
+                "ListFeatureFlags",
+            )?;
+            let Some(flag) = reply.flags.into_iter().find(|f| f.name == GITHUB_API_TRAFFIC_FLAG_NAME) else {
+                bail!("engine does not advertise feature flag `{GITHUB_API_TRAFFIC_FLAG_NAME}`");
+            };
+            let paused = !flag.enabled;
+            if json {
+                println!("{}", github_pause_json(paused, flag.enabled, Some(flag.overridden)));
+            } else if paused {
+                println!("state: paused (feature flag `{GITHUB_API_TRAFFIC_FLAG_NAME}` = off)");
+            } else {
+                println!("state: running (feature flag `{GITHUB_API_TRAFFIC_FLAG_NAME}` = on)");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_github_set(json: bool, enabled: bool, overridden: bool) {
+    let paused = !enabled;
+    if json {
+        println!("{}", github_pause_json(paused, enabled, Some(overridden)));
+    } else {
+        println!("{}", format_github_set_line(paused));
+    }
+}
+
+pub(super) fn github_pause_json(paused: bool, enabled: bool, overridden: Option<bool>) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "paused": paused,
+        "flag": GITHUB_API_TRAFFIC_FLAG_NAME,
+        "enabled": enabled,
+    });
+    if let Some(overridden) = overridden {
+        obj["overridden"] = serde_json::Value::Bool(overridden);
+    }
+    obj
+}
+
+pub(super) fn format_github_set_line(paused: bool) -> String {
+    if paused {
+        format!(
+            "github traffic paused (feature flag `{GITHUB_API_TRAFFIC_FLAG_NAME}` = off) — all engine GitHub API calls are stopped"
+        )
+    } else {
+        format!("github traffic resumed (feature flag `{GITHUB_API_TRAFFIC_FLAG_NAME}` = on)")
+    }
+}
+
+pub(super) fn format_github_state_line(paused: bool) -> String {
+    if paused {
+        "github:     paused — all engine GitHub API calls stopped (`bossctl github resume` to restore)".to_owned()
+    } else {
+        "github:     running".to_owned()
+    }
+}
+
 /// Show pause status for every system in the registry in one view, plus
 /// coordinator desired/running config and any active pre-start spawn-failure
 /// streak alert. Backs both `bossctl state` and `bossctl pause state`.
 pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let (dispatch, automation, spawn_failure_streaks, quota_issues, focus, coordinators) =
+    let (dispatch, automation, spawn_failure_streaks, quota_issues, focus, coordinators, github_paused) =
         if let Some(snapshot) = try_dispatch_snapshot(socket_path).await? {
             let health = EngineHealthReport::builder()
                 .anthropic_api_key_present(true)
@@ -922,6 +1024,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
                 quota_health_issues(&health),
                 focus_from_snapshot(&snapshot),
                 coordinators_from_snapshot(&snapshot),
+                health.is_github_traffic_paused(),
             )
         } else {
             let dispatch = get_dispatch_state_raw(socket_path).await?;
@@ -934,6 +1037,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
                 quota_health_issues(&health),
                 focus_report(socket_path).await,
                 coordinators_report(socket_path).await,
+                health.is_github_traffic_paused(),
             )
         };
     // Best effort: an older engine or a failed lookup must not break `state`.
@@ -943,18 +1047,17 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
     };
 
     if json {
-        println!(
-            "{}",
-            unified_state_json(
-                dispatch.to_json(),
-                focus_report_json(&focus),
-                &automation,
-                coordinators_report_json(&coordinators),
-                &spawn_failure_streaks,
-                &quota_issues,
-                &throttling_storms,
-            )
+        let mut value = unified_state_json(
+            dispatch.to_json(),
+            focus_report_json(&focus),
+            &automation,
+            coordinators_report_json(&coordinators),
+            &spawn_failure_streaks,
+            &quota_issues,
+            &throttling_storms,
         );
+        value["github"] = github_pause_json(github_paused, !github_paused, None);
+        println!("{value}");
     } else {
         println!(
             "dispatch:   {}",
@@ -987,6 +1090,7 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
         {
             println!("            reason: {reason}");
         }
+        println!("{}", format_github_state_line(github_paused));
         for line in format_coordinators_lines(&coordinators) {
             println!("{line}");
         }
@@ -1220,5 +1324,30 @@ mod conditions_tests {
         );
         assert_eq!(json["driver_throttling_storms"][0]["kind"], "driver_throttling_storm");
         assert_eq!(json["driver_throttling_storms"][0]["scope"]["target"], "bedrock");
+    }
+
+    #[test]
+    fn github_pause_cli_and_conditions_format_paused_and_running_states() {
+        assert_eq!(format_github_state_line(false), "github:     running");
+        assert!(format_github_state_line(true).contains("paused"));
+        assert!(format_github_set_line(true).contains("github traffic paused"));
+        assert!(format_github_set_line(false).contains("github traffic resumed"));
+
+        let paused_json = github_pause_json(true, false, Some(true));
+        assert_eq!(paused_json["paused"], true);
+        assert_eq!(paused_json["flag"], "github_api_traffic");
+        assert_eq!(paused_json["enabled"], false);
+        assert_eq!(paused_json["overridden"], true);
+
+        let gh_cond = EngineCondition::builder()
+            .kind(ConditionKind::GithubTrafficPaused)
+            .scope(ConditionScope::Queue("github".into()))
+            .since_epoch_s(2_000)
+            .last_seen_epoch_s(2_030)
+            .evidence("Feature flag `github_api_traffic` is disabled")
+            .recommended_handling("Do not retry GitHub-dependent engine actions while paused.")
+            .build();
+        let text = format_conditions_lines(std::slice::from_ref(&gh_cond), 2_060);
+        assert!(text[1].contains("[github_traffic_paused] scope=queue:github"));
     }
 }
