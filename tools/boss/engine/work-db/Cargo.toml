@@ -9,6 +9,7 @@ workspace = "../../../.."
 test-support = []
 
 [dependencies]
+boss-runbook-format = { path = "../../runbook-format" }
 boss-plan-review = { path = "../plan-review" }
 boss-engine-worker-bin = { path = "../worker-bin" }
 boss-write-batch = { path = "../write-batch" }

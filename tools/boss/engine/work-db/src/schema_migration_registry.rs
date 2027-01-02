@@ -495,6 +495,10 @@ pub(super) fn all() -> Vec<Migration> {
             apply: run_report_limit::migrate,
         },
         Migration {
+            id: crate::runbook_schema::MIGRATION_ID.into(),
+            apply: crate::runbook_schema::migrate,
+        },
+        Migration {
             id: "20261223_1700_scope_decision_board_invalidation".into(),
             apply: crate::review_waiting::migrate_scope_decision_invalidation,
         },
