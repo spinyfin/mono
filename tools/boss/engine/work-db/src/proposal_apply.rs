@@ -98,7 +98,7 @@ pub enum ProposalApplyPolicy {
 /// compile error here until this function says what its default disposition
 /// is, mirroring the exhaustive-match discipline `ProposalKind` itself
 /// documents (design §"Data model": "adding a kind is an engine change").
-pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
+pub(crate) fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
     match kind {
         ProposalKind::Attention
         | ProposalKind::EffortEscalation
@@ -1422,7 +1422,7 @@ fn apply_deferred_scope(
 /// Returns the member plus its group; the caller's `worker_proposals` row
 /// stays `state = 'proposed'` with `applied_ref = None` regardless — nothing
 /// is "applied" yet, since the member is not a task.
-pub fn stage_followup_task_in_transaction(
+pub(crate) fn stage_followup_task_in_transaction(
     tx: &Transaction<'_>,
     work_item_id: &str,
     proposal_id: &str,

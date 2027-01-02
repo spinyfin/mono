@@ -80,7 +80,7 @@ impl PendingEvents {
     }
 
     /// Stage an engine-audit record to write once the transaction commits.
-    pub fn push_audit(&mut self, event: &str, payload: serde_json::Value) {
+    pub(crate) fn push_audit(&mut self, event: &str, payload: serde_json::Value) {
         self.audits.push((event.to_owned(), payload));
     }
 
@@ -103,7 +103,7 @@ impl PendingEvents {
     ///
     /// Staged audit records are written here too: the caller's write has
     /// already committed, so there is nothing left to wait for.
-    pub fn into_events(self) -> Vec<Event> {
+    pub(crate) fn into_events(self) -> Vec<Event> {
         let mut pending = self;
         pending.flush_audits(&boss_dispatch_events::NoopDispatchEventSink);
         pending.events

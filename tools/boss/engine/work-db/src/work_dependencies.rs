@@ -101,7 +101,12 @@ fn insert_validated_edge(
 /// Remove the named edge, if present. Returns `true` when a row was
 /// actually deleted, `false` for a no-op delete (Q6: `rm` on a
 /// missing edge is a success).
-pub fn delete_edge(conn: &Connection, dependent_id: &str, prerequisite_id: &str, relation: &str) -> Result<bool> {
+pub(crate) fn delete_edge(
+    conn: &Connection,
+    dependent_id: &str,
+    prerequisite_id: &str,
+    relation: &str,
+) -> Result<bool> {
     let rows = conn.execute(
         "DELETE FROM work_item_dependencies
          WHERE dependent_id = ?1 AND prerequisite_id = ?2 AND relation = ?3",
@@ -138,7 +143,7 @@ pub(crate) fn edge_is_stale(conn: &Connection, dependent_id: &str, prerequisite_
 /// Drop `blocks` edges touching `work_item_id` that are finished waits or a
 /// same-chain owner↔revision cycle. Rebuilds cycle membership once when a
 /// dropped edge was a stored member. Returns how many rows were deleted.
-pub fn drop_stale_blocks_edges(conn: &Connection, work_item_id: &str) -> Result<usize> {
+pub(crate) fn drop_stale_blocks_edges(conn: &Connection, work_item_id: &str) -> Result<usize> {
     let mut drop = Vec::new();
     for edge in list_edges_touching(conn, work_item_id)? {
         if edge.relation != RELATION_BLOCKS {
@@ -215,7 +220,7 @@ fn followup_of_root(conn: &Connection, id: &str, root_id: &str) -> Result<bool> 
 /// All edges that name `work_item_id` as either endpoint. Useful
 /// when a row is being deleted and the engine needs to cascade
 /// edge cleanup (Q10: deleted prerequisite drops edges).
-pub fn list_edges_touching(conn: &Connection, work_item_id: &str) -> Result<Vec<WorkItemDependency>> {
+pub(crate) fn list_edges_touching(conn: &Connection, work_item_id: &str) -> Result<Vec<WorkItemDependency>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {WORK_ITEM_DEPENDENCY_COLUMNS}
          FROM work_item_dependencies
@@ -316,7 +321,7 @@ pub fn query_edge(
 /// Whether a new blocking edge closes a dependency or revision-PR cycle.
 /// Non-blocking relations never participate. Same-PR revision sequencing
 /// remains valid; an external prerequisite must not wait for that PR to merge.
-pub fn would_create_cycle(conn: &Connection, dependent_id: &str, prerequisite_id: &str) -> Result<bool> {
+pub(crate) fn would_create_cycle(conn: &Connection, dependent_id: &str, prerequisite_id: &str) -> Result<bool> {
     Ok(cycle::path(conn, dependent_id, prerequisite_id)?.is_some())
 }
 
@@ -334,7 +339,7 @@ sql_table_mapper! {
 /// This is the default (non-revision-aware) form. For a
 /// revision-specific gate check, use
 /// [`status_satisfies_for_dependent`] instead.
-pub fn status_satisfies(status: &str) -> bool {
+pub(crate) fn status_satisfies(status: &str) -> bool {
     matches!(status, "done" | "archived")
 }
 
@@ -356,7 +361,7 @@ pub fn status_satisfies(status: &str) -> bool {
 /// apply.
 /// Display counterpart: `ChatViewModel+Dependencies.swift`
 /// `prerequisiteStatusSatisfies`; keep its display rule and tests in sync.
-pub fn status_satisfies_for_dependent(prereq_status: &str, dependent_kind: Option<&str>) -> bool {
+pub(crate) fn status_satisfies_for_dependent(prereq_status: &str, dependent_kind: Option<&str>) -> bool {
     if dependent_kind == Some("revision") && prereq_status == "in_review" {
         return true;
     }
@@ -365,7 +370,7 @@ pub fn status_satisfies_for_dependent(prereq_status: &str, dependent_kind: Optio
 
 /// Look up the `kind` column for a task row. Returns `None` for
 /// project ids, unknown ids, and soft-deleted rows.
-pub fn lookup_work_item_kind(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+pub(crate) fn lookup_work_item_kind(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
     if !work_item_id.starts_with("task_") {
         return Ok(None);
     }
@@ -383,7 +388,7 @@ pub fn lookup_work_item_kind(conn: &Connection, work_item_id: &str) -> Result<Op
 /// caller decides whether that's an error or a "treat as satisfied"
 /// signal (a soft-deleted prereq has its edge dropped immediately,
 /// so this code path should rarely see one).
-pub fn lookup_work_item_status(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+pub(crate) fn lookup_work_item_status(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
     if work_item_id.starts_with("proj_") {
         return conn
             .query_row(
@@ -415,7 +420,7 @@ pub fn lookup_work_item_status(conn: &Connection, work_item_id: &str) -> Result<
 /// This is deliberately narrower than [`lookup_work_item_status`]: ordinary
 /// work-item reads retain their live-row contract, while dependency code can
 /// still distinguish an archived prerequisite from a genuinely unknown id.
-pub fn lookup_work_item_status_for_gating(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
+pub(crate) fn lookup_work_item_status_for_gating(conn: &Connection, work_item_id: &str) -> Result<Option<String>> {
     if work_item_id.starts_with("proj_") {
         return conn
             .query_row(
@@ -682,7 +687,7 @@ pub struct MergeOrderSibling {
 /// Never consulted by dispatch gating — that path is `blocks`-only. Used by
 /// the merge-sequencing paths (forward-port brief stamping, dispatch
 /// stagger).
-pub fn merge_order_siblings(conn: &Connection, work_item_id: &str) -> Result<Vec<MergeOrderSibling>> {
+pub(crate) fn merge_order_siblings(conn: &Connection, work_item_id: &str) -> Result<Vec<MergeOrderSibling>> {
     let mut out = Vec::new();
     // Edges where this item is the dependent (canonical "later") side.
     for edge in prerequisites_of(conn, work_item_id, Some(RELATION_MERGE_ORDER))? {

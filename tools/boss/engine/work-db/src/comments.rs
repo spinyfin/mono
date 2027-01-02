@@ -101,7 +101,7 @@ const COMMENT_COLUMNS: &str = "id, artifact_kind, artifact_id, doc_version, anch
 /// document — [`super::revise_doc::push_comment_directive_block`] passes along
 /// the comment and originally selected text with an explicit note that the
 /// exact place could not be found.
-pub fn revisable_comment_predicate() -> String {
+pub(crate) fn revisable_comment_predicate() -> String {
     format!(
         "status IN ('{COMMENT_STATUS_ACTIVE}', '{COMMENT_STATUS_ORPHANED}') \
          AND intent = '{INTENT_REVISION}'"
@@ -225,7 +225,7 @@ impl WorkDb {
     /// List comments across every artifact. This is intentionally separate
     /// from artifact resolution so operators can diagnose unanswered
     /// questions without knowing which document contains them.
-    pub fn list_all_comments(&self, include_resolved: bool) -> Result<Vec<WorkComment>> {
+    pub(crate) fn list_all_comments(&self, include_resolved: bool) -> Result<Vec<WorkComment>> {
         let conn = self.connect()?;
         query_all_comments(&conn, include_resolved)
     }
@@ -476,7 +476,7 @@ impl WorkDb {
     /// `[Revise]` candidate pool regardless of whether the abandoned
     /// question ever got an answer — there's no question left to mark
     /// failed.
-    pub fn transition_comment_to_answer_failed(&self, comment_id: &str) -> Result<WorkComment> {
+    pub(crate) fn transition_comment_to_answer_failed(&self, comment_id: &str) -> Result<WorkComment> {
         let conn = self.connect()?;
         let now = now_string();
         let n = conn.execute(
@@ -1144,7 +1144,7 @@ pub(crate) fn query_all_comments(conn: &Connection, include_resolved: bool) -> R
 /// status, classified `revision`. `comment_ids` narrows to
 /// that id set when supplied — v1 always passes `None` (reserved for a
 /// future subset-selection UI, design §"Batch scope").
-pub fn query_revisable_comments(
+pub(crate) fn query_revisable_comments(
     conn: &Connection,
     artifact_kind: &str,
     artifact_id: &str,

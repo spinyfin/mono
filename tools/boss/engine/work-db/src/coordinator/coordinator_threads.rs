@@ -466,7 +466,8 @@ impl WorkDb {
     }
 
     /// Permanently remove the overlay only; durable history remains untouched.
-    pub fn delete_coordinator_thread(&self, id: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn delete_coordinator_thread(&self, id: &str) -> Result<bool> {
         Ok(self
             .connect()?
             .execute("DELETE FROM coordinator_threads WHERE id=?1", [id])?
@@ -490,7 +491,8 @@ impl WorkDb {
     }
 
     /// Derive turn membership from the item so callers cannot tag the wrong turn.
-    pub fn tag_coordinator_thread_item(
+    #[cfg(test)]
+    pub(crate) fn tag_coordinator_thread_item(
         &self,
         thread_id: &str,
         item_uid: &str,
@@ -514,7 +516,8 @@ impl WorkDb {
         Ok(changed > 0)
     }
 
-    pub fn untag_coordinator_thread_item(&self, thread_id: &str, item_uid: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn untag_coordinator_thread_item(&self, thread_id: &str, item_uid: &str) -> Result<bool> {
         let conn = self.connect()?;
         Ok(conn.execute(
             "DELETE FROM coordinator_thread_items WHERE thread_id=?1 AND item_uid=?2",

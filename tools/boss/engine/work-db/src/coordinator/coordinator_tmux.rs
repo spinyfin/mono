@@ -524,7 +524,7 @@ impl WorkDb {
         self.coordinator_handoff_authorization_delivered_to_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
     }
 
-    pub fn coordinator_handoff_authorization_delivered_to_for_instance(
+    pub(crate) fn coordinator_handoff_authorization_delivered_to_for_instance(
         &self,
         instance_id: &str,
         spawn_token: &str,
@@ -533,14 +533,6 @@ impl WorkDb {
         Ok(self
             .get_metadata(&key)?
             .is_some_and(|delivered_to| !delivered_to.is_empty() && delivered_to == spawn_token))
-    }
-
-    /// Record that the credential reached the session identified by
-    /// `spawn_token`. Refused (returns `false`) when that token is no longer
-    /// the live record, so a confirmation that lands after a replacement
-    /// cannot mark the new session as briefed.
-    pub fn record_coordinator_handoff_authorization_delivered(&self, spawn_token: &str) -> Result<bool> {
-        self.record_coordinator_handoff_authorization_delivered_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token)
     }
 
     pub fn record_coordinator_handoff_authorization_delivered_for_instance(
@@ -923,7 +915,8 @@ impl WorkDb {
     /// Persist a successful liveness observation only if it still belongs to
     /// the current coordinator. The caller supplies the pane id it just
     /// observed, so a later session-loss record retains the real old pane.
-    pub fn record_coordinator_tmux_liveness_pass(&self, spawn_token: &str, pane_id: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn record_coordinator_tmux_liveness_pass(&self, spawn_token: &str, pane_id: &str) -> Result<bool> {
         self.record_coordinator_tmux_liveness_pass_for_instance(MAIN_COORDINATOR_INSTANCE_ID, spawn_token, pane_id)
     }
 
@@ -990,14 +983,6 @@ impl WorkDb {
             row.get::<_, bool>(0)
         })?;
         Ok(!exists)
-    }
-
-    /// Record an adopted session's current Claude version only if no prior
-    /// engine ever persisted a baseline. The launch version is unknowable for
-    /// an adopted pre-feature session, so callers seed from a current probe
-    /// rather than fabricating historical evidence.
-    pub fn seed_coordinator_tmux_claude_version_if_absent(&self, claude_version: Option<&str>) -> Result<bool> {
-        self.seed_coordinator_tmux_claude_version_if_absent_for_instance(MAIN_COORDINATOR_INSTANCE_ID, claude_version)
     }
 
     pub fn seed_coordinator_tmux_claude_version_if_absent_for_instance(

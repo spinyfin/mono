@@ -497,6 +497,7 @@ impl WorkDb {
 
     /// [`Self::fail_pr_review_guide_attempt`] with the failing build named by
     /// the caller instead of the injected identity.
+    #[cfg(test)]
     pub(crate) fn fail_pr_review_guide_attempt_at(
         &self,
         attempt_id: &str,
@@ -526,7 +527,7 @@ impl WorkDb {
     /// execution cancel/orphan hooks. Admission supersedes attempts separately.
     /// Same selected-comparison fence as [`Self::fail_pr_review_guide_attempt`]:
     /// a stale cancel leaves card lifecycle untouched.
-    pub fn cancel_pr_review_guide_attempt(&self, attempt_id: &str, reason: &str) -> Result<()> {
+    pub(crate) fn cancel_pr_review_guide_attempt(&self, attempt_id: &str, reason: &str) -> Result<()> {
         self.terminate_pr_review_guide_attempt(attempt_id, PrReviewGuideAttemptStatus::Cancelled, Some(reason), None)
     }
 
@@ -539,7 +540,7 @@ impl WorkDb {
     /// are logged and skipped so later attempts still cancel and the
     /// caller still receives every execution id that did cancel (to
     /// force-release those panes).
-    pub fn cancel_live_pr_review_guides_for_root(
+    pub(crate) fn cancel_live_pr_review_guides_for_root(
         &self,
         work_item_id: &str,
         pr_url: &str,

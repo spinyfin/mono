@@ -366,7 +366,7 @@ impl DriverAllocationWait {
     }
 
     /// Drivers of this wait that are held by quota (not by CLI admission).
-    pub fn quota_drivers(&self) -> Vec<&str> {
+    pub(crate) fn quota_drivers(&self) -> Vec<&str> {
         self.drivers
             .iter()
             .map(String::as_str)
@@ -397,7 +397,7 @@ impl DriverAllocationWait {
 
     /// An admission-only deadline is a recheck time recomputed on every
     /// evaluation, so persisting it must not follow the clock.
-    pub fn deadline_rolls(&self) -> bool {
+    pub(crate) fn deadline_rolls(&self) -> bool {
         self.kiro_concurrency
             || self.bedrock_concurrency
             || self.openrouter_concurrency

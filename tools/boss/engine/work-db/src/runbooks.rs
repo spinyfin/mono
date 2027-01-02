@@ -181,7 +181,7 @@ impl WorkDb {
         .transpose()
     }
 
-    pub fn runbook_step_events(&self, run: &str) -> Result<Vec<RunbookStepEvent>> {
+    pub(crate) fn runbook_step_events(&self, run: &str) -> Result<Vec<RunbookStepEvent>> {
         let conn = self.connect()?;
         require_run(&conn, run)?;
         let mut stmt = conn.prepare(

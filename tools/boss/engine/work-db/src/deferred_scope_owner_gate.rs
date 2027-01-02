@@ -46,7 +46,7 @@ impl DeferredCounts {
     }
 
     /// Strictly more than 50% deferred (`deferred / target > 0.5`).
-    pub const fn is_major(self) -> bool {
+    pub(crate) const fn is_major(self) -> bool {
         self.target > 0 && self.deferred <= self.target && self.deferred.saturating_mul(2) > self.target
     }
 }
@@ -179,7 +179,7 @@ pub(crate) struct MajorDeferralAnswerEffect {
 /// Returns `None` for minor deferrals (`<= 50%`) and declarations without
 /// parseable counts (when not revising/reducing the requirement), preserving
 /// the existing automatic follow-up path.
-pub fn detect_major_deferral(summary: &str, reason: &str) -> Option<MajorDeferralDetection> {
+pub(crate) fn detect_major_deferral(summary: &str, reason: &str) -> Option<MajorDeferralDetection> {
     let mut candidates = collect_count_candidates(summary);
     candidates.extend(collect_count_candidates(reason));
     let counts = select_deferred_counts(&candidates);
@@ -193,13 +193,6 @@ pub fn detect_major_deferral(summary: &str, reason: &str) -> Option<MajorDeferra
     } else {
         None
     }
-}
-
-/// Parse a countable deferral ratio (`N of M`, `N/M`, `N remaining of M`,
-/// `N out of M`, etc.) from `text`. Returns `None` when no valid count pair
-/// (`target > 0`, `deferred <= target`) is present.
-pub fn parse_deferred_counts(text: &str) -> Option<DeferredCounts> {
-    select_deferred_counts(&collect_count_candidates(text))
 }
 
 fn collect_count_candidates(text: &str) -> Vec<CountCandidate> {
@@ -560,7 +553,7 @@ fn collect_slash_counts(text: &str, out: &mut Vec<CountCandidate>) {
 /// Detect whether `text` states that the requirement or target itself was
 /// revised or reduced (for example, `"requirement revised"` or
 /// `"revises the two-per-skill coverage requirement"`).
-pub fn detect_requirement_revised(text: &str) -> bool {
+pub(crate) fn detect_requirement_revised(text: &str) -> bool {
     const MAX_WORD_DISTANCE: usize = 6;
     for clause in text.split(['.', ';', '\n', '!', '?']) {
         let words: Vec<String> = clause
@@ -696,7 +689,11 @@ pub(crate) fn looks_like_internal_id(token: &str) -> bool {
 }
 
 /// Build the plain-language multiple-choice owner question for a major deferral.
-pub fn build_owner_question(summary: &str, reason: &str, detection: &MajorDeferralDetection) -> OperatorQuestion {
+pub(crate) fn build_owner_question(
+    summary: &str,
+    reason: &str,
+    detection: &MajorDeferralDetection,
+) -> OperatorQuestion {
     let clean_summary = sanitize_owner_prose(summary);
     let clean_reason = sanitize_owner_prose(reason);
 

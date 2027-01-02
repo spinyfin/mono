@@ -45,13 +45,8 @@ impl ProposalApplyFlags {
     }
 
     #[must_use]
-    pub fn with_file_count_small_overage_allowance(mut self, enabled: bool) -> Self {
-        self.file_count_small_overage_allowance = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
         self.major_deferred_scope_owner_gate = enabled;
         self
     }

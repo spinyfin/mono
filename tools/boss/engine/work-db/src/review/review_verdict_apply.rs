@@ -125,7 +125,7 @@ pub struct ActiveRemediationFindingFilter<'a> {
     pub contains_finding: &'a (dyn Fn(&str, Option<&str>) -> bool + Send + Sync),
 }
 
-/// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy`].
+/// Policy options evaluated above storage for [`WorkDb::apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles`].
 #[derive(Default)]
 pub struct ReviewVerdictApplyPolicy<'a> {
     pub remediation_finding_filter: Option<ActiveRemediationFindingFilter<'a>>,
@@ -217,7 +217,7 @@ impl WorkDb {
     /// Like [`Self::apply_observed_review_verdict_proposal_reporting_with_options`],
     /// passing the configured `max_review_cycles` so post-cap findings churn
     /// under a held merge request is bounded to at most one findings round.
-    pub fn apply_observed_review_verdict_proposal_reporting_with_max_cycles(
+    pub(crate) fn apply_observed_review_verdict_proposal_reporting_with_max_cycles(
         &self,
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
@@ -231,25 +231,6 @@ impl WorkDb {
             ReviewVerdictApplyPolicy::default(),
             max_review_cycles,
             || {},
-        )
-    }
-
-    /// Apply a staged review verdict under `policy` (including optional
-    /// remediation-diff finding scoping when a standing merge request is active
-    /// on an automatic remediation head).
-    pub fn apply_observed_review_verdict_proposal_reporting_with_policy(
-        &self,
-        proposal_id: &str,
-        pr_checker: &dyn PrStateChecker,
-        observation: ReviewVerdictObservation,
-        policy: ReviewVerdictApplyPolicy<'_>,
-    ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_reporting_with_policy_and_max_cycles(
-            proposal_id,
-            pr_checker,
-            observation,
-            policy,
-            boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
         )
     }
 
@@ -1717,7 +1698,7 @@ fn advance_cycle_root_to_in_review_in_tx(
 /// revision exists: most
 /// batches review a chain root's own push, with no revision involved at
 /// all.
-pub fn advance_held_revision_after_verdict_in_tx(
+pub(crate) fn advance_held_revision_after_verdict_in_tx(
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
     cycle_root_id: &str,

@@ -48,7 +48,7 @@ impl<'a> ArchiveProvenance<'a> {
 /// cannot merge while CI is failing — so by the time the parent PR merges,
 /// those issues were already resolved.  Archiving the revision silently
 /// avoids a dangling attention item or a spurious follow-up chore.
-pub fn is_moot_revision_kind(created_via: &str) -> bool {
+pub(crate) fn is_moot_revision_kind(created_via: &str) -> bool {
     created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) || created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX)
 }
 
@@ -837,7 +837,7 @@ pub fn resolve_revision_on_parent_close(
 /// function returns — callers that must still locate a just-archived
 /// revision (e.g. the merge poller stopping its in-flight execution) use
 /// [`collect_chain_revision_ids_including_deleted`] instead.
-pub fn block_pending_revisions_on_parent_close(
+pub(crate) fn block_pending_revisions_on_parent_close(
     pending: &mut PendingEvents,
     conn: &Connection,
     chain_root_id: &str,
@@ -897,7 +897,7 @@ pub fn block_pending_revisions_on_parent_close(
 /// kind string, so the registry and the producer cannot drift apart.
 ///
 /// [`REVISION_ARCHIVED_ATTENTION_KIND`]: boss_engine_storage_values::attention_kinds::REVISION_ARCHIVED_ATTENTION_KIND
-pub fn record_revision_archived_attention(
+pub(crate) fn record_revision_archived_attention(
     conn: &Connection,
     revision_id: &str,
     title_suffix: &str,

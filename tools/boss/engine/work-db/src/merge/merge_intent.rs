@@ -1548,7 +1548,8 @@ impl WorkDb {
     /// the engine's own repair hops did not introduce authored change from
     /// the approved head, which is enough to keep merge intent, and not
     /// enough to claim a reviewer saw the head.
-    pub fn merge_intent_review_clearance(
+    #[cfg(test)]
+    pub(crate) fn merge_intent_review_clearance(
         &self,
         work_item_id: &str,
         chain: Option<&[String]>,
@@ -1592,7 +1593,8 @@ impl WorkDb {
     /// that failed or pushed nothing, a push the engine did not make, two
     /// fixes from the same head to different heads), so a head that moved for
     /// any other reason is never put down to a fix.
-    pub fn merge_intent_head_chain(
+    #[cfg(test)]
+    pub(crate) fn merge_intent_head_chain(
         &self,
         intent: &MergeIntent,
         current_head: Option<&str>,

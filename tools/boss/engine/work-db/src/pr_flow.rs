@@ -303,7 +303,8 @@ impl WorkDb {
 
     /// Record a successful non-merged completion for an execution that closed
     /// its bound PR as superseded by `superseded_by_pr`.
-    pub fn record_worker_superseded_pr_completion(
+    #[cfg(test)]
+    pub(crate) fn record_worker_superseded_pr_completion(
         &self,
         execution_id: &str,
         pr_url: &str,
@@ -2100,14 +2101,14 @@ impl WorkDb {
     /// [`Self::observe_chore_pr_merged_with_plan_gate`] so a merged design
     /// whose stored plan still requires editorial approval gets a route
     /// forward instead of being silently stranded.
-    pub fn observe_chore_pr_merged(&self, work_item_id: &str, pr_url: &str) -> Result<MergeObservation> {
+    pub(crate) fn observe_chore_pr_merged(&self, work_item_id: &str, pr_url: &str) -> Result<MergeObservation> {
         self.observe_chore_pr_merged_with_plan_gate(work_item_id, pr_url, false)
     }
 
     /// Merge-driven completion with the shared editorial-review rollout
     /// policy applied. `background_coordinator_enabled` is the current
     /// feature-flag value from the engine.
-    pub fn observe_chore_pr_merged_with_plan_gate(
+    pub(crate) fn observe_chore_pr_merged_with_plan_gate(
         &self,
         work_item_id: &str,
         pr_url: &str,
@@ -2529,7 +2530,7 @@ impl WorkDb {
     /// `merge_queue_rebounce` forcing `"fail"` on the task row while the
     /// PR-head rollup itself is `"success"` or `"in_progress"`). `None` means
     /// `input.ci_required_state` already reflects the raw PR-head rollup.
-    pub fn update_task_pr_poll_state_with_raw_ci(
+    pub(crate) fn update_task_pr_poll_state_with_raw_ci(
         &self,
         work_item_id: &str,
         input: PrPollStateInput,

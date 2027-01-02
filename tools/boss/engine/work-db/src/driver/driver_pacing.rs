@@ -775,11 +775,6 @@ impl WorkDb {
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(statuses)
     }
-
-    pub fn park_driver_pacing_slot_wait(&self, execution_id: &str, wait: &DriverPacingSlotWait) -> Result<()> {
-        let conn = self.connect()?;
-        park_slot_wait(&conn, execution_id, wait)
-    }
 }
 
 #[cfg(test)]

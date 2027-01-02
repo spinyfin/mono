@@ -1283,8 +1283,11 @@ mod submission_tests {
                 )
                 .unwrap()
         );
-        let outcomes = state.work_db.submit_resolved_question_groups(checker.as_ref()).unwrap();
-        assert_eq!(outcomes.len(), 1);
+        assert_eq!(state.work_db.resolved_question_group_ids().unwrap().len(), 1);
+        let mut retries = Default::default();
+        let mut startup = true;
+        state.recover_attention_submissions(&mut retries, &mut startup).await;
+        assert!(state.work_db.resolved_question_group_ids().unwrap().is_empty());
         assert_eq!(
             state
                 .work_db

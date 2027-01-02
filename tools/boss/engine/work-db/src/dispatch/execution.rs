@@ -937,7 +937,7 @@ impl WorkDb {
     }
 
     /// True when `work_item_id` is a non-revision task/chore with a bound PR.
-    pub fn primary_pr_awaits_review(&self, work_item_id: &str) -> Result<bool> {
+    pub(crate) fn primary_pr_awaits_review(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         primary_pr_awaits_review(&conn, work_item_id)
     }
@@ -1973,7 +1973,8 @@ impl WorkDb {
 
     /// Kind of the newest non-progression execution on `work_item_id`, including
     /// review-guide executions whose series root is that item.
-    pub fn latest_non_progression_execution_kind(&self, work_item_id: &str) -> Result<Option<ExecutionKind>> {
+    #[cfg(test)]
+    pub(crate) fn latest_non_progression_execution_kind(&self, work_item_id: &str) -> Result<Option<ExecutionKind>> {
         let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let kind: Option<String> = self.query_opt(
             &format!(
@@ -2031,7 +2032,8 @@ impl WorkDb {
     ///
     /// The `current_execution_id` is excluded so the caller doesn't
     /// accidentally match the execution that's currently being dispatched.
-    pub fn get_prior_orphaned_execution(
+    #[cfg(test)]
+    pub(crate) fn get_prior_orphaned_execution(
         &self,
         work_item_id: &str,
         current_execution_id: &str,
@@ -2307,7 +2309,8 @@ impl WorkDb {
     /// Like [`Self::mark_execution_redundant`], and stamps cancellation source,
     /// actor, and reason on the same `UPDATE`. Existing callers keep writing
     /// unattributed rows until they migrate.
-    pub fn mark_execution_redundant_with_provenance(
+    #[cfg(test)]
+    pub(crate) fn mark_execution_redundant_with_provenance(
         &self,
         execution_id: &str,
         provenance: boss_protocol::CancelProvenance,
@@ -2396,7 +2399,8 @@ impl WorkDb {
 
     /// Restore a refused board launch only while it is still queued. A
     /// concurrent drain's claimed row must retain its spawn window.
-    pub fn restore_ready_to_waiting_dependency(&self, execution_id: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn restore_ready_to_waiting_dependency(&self, execution_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         Ok(conn.execute(
             "UPDATE work_executions SET status = 'waiting_dependency' WHERE id = ?1 AND status = 'ready'",

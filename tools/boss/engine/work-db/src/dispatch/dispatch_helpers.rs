@@ -180,7 +180,7 @@ pub(crate) fn attention_target_from_input(
 /// un-lowerable signal [`boss_engine_storage_values::attention_lifecycle`] exists to prevent.
 ///
 /// [`REPO_UNRESOLVED_ATTENTION_KIND`]: boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND
-pub fn record_repo_unresolved_attention(conn: &Connection, work_item_id: &str, kind_label: &str) -> Result<()> {
+pub(crate) fn record_repo_unresolved_attention(conn: &Connection, work_item_id: &str, kind_label: &str) -> Result<()> {
     let kind = boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND;
     require_registered_attention_kind(kind)?;
     if reraise_open_work_item_attention(conn, work_item_id, kind)?.is_some() {
@@ -293,7 +293,7 @@ pub(crate) fn clear_positioning_hold_in_tx(conn: &Connection, work_item_id: &str
 /// transaction, so it can't call back through a `WorkDb` method that
 /// opens a second connection). Returns the number of rows resolved; a
 /// no-op (`0`) when none were open is expected and not an error.
-pub fn resolve_attention_kind_in_tx(conn: &Connection, work_item_id: &str, kind: &str) -> Result<usize> {
+pub(crate) fn resolve_attention_kind_in_tx(conn: &Connection, work_item_id: &str, kind: &str) -> Result<usize> {
     resolve_work_attention_kind_in_tx(conn, Some(work_item_id), kind)
 }
 
@@ -301,7 +301,11 @@ pub fn resolve_attention_kind_in_tx(conn: &Connection, work_item_id: &str, kind:
 /// `Some`, only that work item's rows are resolved; when `None`, every
 /// work-item-scoped open row of `kind` is resolved (product-level engine-
 /// health notices).
-pub fn resolve_work_attention_kind_in_tx(conn: &Connection, work_item_id: Option<&str>, kind: &str) -> Result<usize> {
+pub(crate) fn resolve_work_attention_kind_in_tx(
+    conn: &Connection,
+    work_item_id: Option<&str>,
+    kind: &str,
+) -> Result<usize> {
     require_registered_attention_kind(kind)?;
     let now = now_string();
     let rows = match work_item_id {
@@ -546,7 +550,7 @@ fn occupancy_delta(from: &ExecutionStatus, to: &ExecutionStatus) -> isize {
     }
 }
 
-pub fn reconcile_work_item_execution(
+pub(crate) fn reconcile_work_item_execution(
     conn: &Connection,
     result: &mut ExecutionReconcileResult,
     work_item_id: &str,

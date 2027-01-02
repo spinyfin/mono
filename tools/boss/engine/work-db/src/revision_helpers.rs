@@ -1954,7 +1954,7 @@ fn ci_json_non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
+pub(crate) fn parse_stored_ci_checks(detail: Option<&str>) -> Vec<boss_protocol::TaskCiCheck> {
     parse_stored_ci_check_records(detail)
         .into_iter()
         .map(|record| record.check)
@@ -2338,7 +2338,7 @@ fn insert_revision_row(
 /// don't have to special-case empty strings. Non-empty strings pass
 /// through verbatim — claude is the source of truth on slug
 /// resolution (design §Q3).
-pub fn normalize_model_override(raw: Option<String>) -> Option<String> {
+pub(crate) fn normalize_model_override(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
@@ -2429,7 +2429,7 @@ pub(crate) fn canonicalize_created_via(raw: Option<&str>, id_for_log: &str, kind
 /// only validates the spelling: whether the caller may *write*
 /// `critical` is [`super::critical_priority::authorize_priority_write`]'s
 /// decision.
-pub fn normalize_priority(value: Option<&str>) -> Result<String> {
+pub(crate) fn normalize_priority(value: Option<&str>) -> Result<String> {
     let trimmed = value.unwrap_or("").trim();
     if trimmed.is_empty() {
         return Ok("medium".to_owned());
@@ -2441,7 +2441,7 @@ pub fn normalize_priority(value: Option<&str>) -> Result<String> {
     }
 }
 
-pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Result<WorkExecution> {
+pub(crate) fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Result<WorkExecution> {
     let repo_remote_url = resolve_execution_repo_remote_url(
         conn,
         &input.work_item_id,

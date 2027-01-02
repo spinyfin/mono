@@ -179,12 +179,14 @@ pub struct CiRepairOutcomeTotals {
 
 impl CiRepairOutcomeTotals {
     /// Green + red. Unobserved rows are not in this denominator.
-    pub fn next_ci_observed(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn next_ci_observed(&self) -> u64 {
         self.next_ci_green + self.next_ci_red
     }
 
     /// Detected + not-detected. Unavailable diffs are not in this denominator.
-    pub fn bandaid_classified(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn bandaid_classified(&self) -> u64 {
         self.bandaid_detected + self.bandaid_not_detected
     }
 }
@@ -876,7 +878,8 @@ impl WorkDb {
         read_outcome(&conn, &attempt.id)
     }
 
-    pub fn list_ci_repair_outcomes_for_work_item(&self, work_item_id: &str) -> Result<Vec<CiRepairOutcome>> {
+    #[cfg(test)]
+    pub(crate) fn list_ci_repair_outcomes_for_work_item(&self, work_item_id: &str) -> Result<Vec<CiRepairOutcome>> {
         let conn = self.connect()?;
         let root = chain_helpers::chain_root(&conn, work_item_id)?;
         let mut stmt = conn.prepare(&format!(

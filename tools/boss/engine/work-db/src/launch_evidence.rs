@@ -274,16 +274,6 @@ impl WorkDb {
         })
     }
 
-    /// The newest launch's outcomes for each of `ids`, in one read that never
-    /// touches prompt bodies. An execution with no recorded launch is absent.
-    pub fn latest_launch_applications(&self, ids: &[&str]) -> Result<BTreeMap<String, (i64, TreatmentApplications)>> {
-        if ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let conn = self.connect()?;
-        latest_launch_applications_on(&conn, ids)
-    }
-
     /// Read exactly one prompt, with an explicit byte bound (maximum 16 MiB).
     /// Oversized prompts are errors, never silently truncated history.
     pub fn launch_prompt(&self, execution_id: &str, launch_id: i64, max_bytes: u32) -> Result<LaunchPrompt> {

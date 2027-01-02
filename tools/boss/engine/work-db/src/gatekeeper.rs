@@ -1781,7 +1781,8 @@ impl WorkDb {
 
     /// Whether `work_item_id` (or its PR revision chain) has hit the
     /// consecutive autonomous-resolution loop cap.
-    pub fn is_gatekeeper_loop_capped(&self, work_item_id: &str) -> Result<bool> {
+    #[cfg(test)]
+    pub(crate) fn is_gatekeeper_loop_capped(&self, work_item_id: &str) -> Result<bool> {
         let conn = self.connect()?;
         Ok(consecutive_autonomous_resolutions_in_tx(&conn, work_item_id)? >= MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS)
     }
@@ -2390,22 +2391,9 @@ impl WorkDb {
     /// Startup crash recovery: promote any active `gatekeeper_events` rows that
     /// expired while the engine was down, and return the surviving `queued`
     /// and `evaluating` rows so the dispatcher can re-queue or adopt them.
-    pub fn reconcile_gatekeeper_events_on_startup(
-        &self,
-        now_epoch: i64,
-        queued_deadline_secs: i64,
-        evaluation_deadline_secs: i64,
-    ) -> Result<GatekeeperStartupReconciliation> {
-        self.reconcile_gatekeeper_events_on_startup_with_basis(
-            now_epoch,
-            GatekeeperDeadlineBasis::Enqueue,
-            queued_deadline_secs,
-            evaluation_deadline_secs,
-        )
-    }
-
-    /// [`Self::reconcile_gatekeeper_events_on_startup`] with an explicit
-    /// [`GatekeeperDeadlineBasis`].
+    ///
+    /// `basis` selects whether the deadlines are measured from enqueue time or
+    /// from coordinator pickup.
     pub fn reconcile_gatekeeper_events_on_startup_with_basis(
         &self,
         now_epoch: i64,

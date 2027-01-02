@@ -291,21 +291,6 @@ impl WorkDb {
         )
     }
 
-    /// Observe question-worker liveness before applying a validated submission.
-    pub fn submit_worker_proposal_with_guide_and_liveness(
-        &self,
-        input: SubmitWorkerProposalInput<'_>,
-        guide: Option<&Result<super::review_guide_submission::PreparedGuide>>,
-        pid_is_alive: &dyn Fn(Option<i64>) -> bool,
-    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_guide_liveness_and_flags(
-            input,
-            guide,
-            pid_is_alive,
-            ProposalApplyFlags::default(),
-        )
-    }
-
     /// Full submission entry point accepting review-guide validation,
     /// host-pid liveness observation, and [`ProposalApplyFlags`].
     pub fn submit_worker_proposal_with_guide_liveness_and_flags(

@@ -109,7 +109,8 @@ pub struct DeferredScopeItem {
 }
 
 impl DeferredScopeItem {
-    pub fn is_well_formed(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_well_formed(&self) -> bool {
         self.parse_warning.is_none()
     }
 }
@@ -147,7 +148,7 @@ pub struct ClassifiedDeferredScopeMarker {
 /// missing `blocker_kind="…"` or `unblock="…"`, `later` markers carrying
 /// `blocked`-only fields, or markers missing `summary="…"` / `reason="…"`.
 /// Never guesses a category from `reason`.
-pub fn parse_classified_marker(marker_line: &str) -> std::result::Result<ClassifiedDeferredScopeMarker, String> {
+pub(crate) fn parse_classified_marker(marker_line: &str) -> std::result::Result<ClassifiedDeferredScopeMarker, String> {
     let trimmed = marker_line.trim();
     let rest = trimmed
         .strip_prefix(DEFERRED_SCOPE_MARKER)
@@ -258,7 +259,7 @@ fn validate_deferred_scope_fields(rest: &str) -> Option<String> {
 /// [`validate_deferred_scope_fields`]'s leniency: a malformed marker still
 /// yields whatever DID parse instead of nothing. Accepts the line with or
 /// without its `[deferred-scope]` prefix.
-pub fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>) {
     let rest = marker_line.strip_prefix(DEFERRED_SCOPE_MARKER).unwrap_or(marker_line);
     (
         extract_quoted(rest, "summary").map(str::to_owned),
@@ -273,7 +274,7 @@ pub fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>)
 /// `[deferred-scope] epoch 1700000000: summary="…" reason="…"`), matching
 /// the grep-able `[engine-reconcile] epoch …: …` convention used by
 /// reconciliation ledger entries (and legacy description audit lines).
-pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
+pub(crate) fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
     let fields = item
         .marker_line
         .strip_prefix(DEFERRED_SCOPE_MARKER)

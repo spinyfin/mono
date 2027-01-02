@@ -69,7 +69,7 @@ pub struct InFlightCiFixRevision {
 ///
 /// `alias` is a compile-time table alias from callers (`t`, `next`);
 /// never user input.
-pub fn live_chain_writer_sql(alias: &str) -> String {
+pub(crate) fn live_chain_writer_sql(alias: &str) -> String {
     debug_assert!(
         alias.chars().all(|c| c.is_ascii_alphabetic()),
         "live_chain_writer_sql alias must be a SQL identifier, got {alias:?}"
@@ -1199,10 +1199,7 @@ pub use prerequisite_question::{OVER_LIMIT_AUTO_SPLIT_RETIREMENT_NOTE, OVER_LIMI
 pub use preserved_cleanup::{
     ARCHIVE_RETENTION_SECS, CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason,
 };
-pub use products_design::{
-    attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,
-    parse_pr_doc_artifact_id, project_for_work_item_updated,
-};
+pub use products_design::parse_pr_doc_artifact_id;
 pub use progression::*;
 pub use project_plan_recovery::ProjectPlanRecovery;
 pub use project_plans::ProjectPlanMissing;
@@ -1219,7 +1216,6 @@ pub use queued_display::QueuedDisplaySnapshot;
 pub use queued_wait::DispatchWaitSnapshot;
 pub use review::*;
 pub use review_guide::*;
-pub use revision_helpers::normalize_priority;
 pub use revision_helpers::*;
 pub use route_decisions::{
     DEFAULT_ROUTE_DECISION_LIST_LIMIT, MAX_ROUTE_DECISION_LIST_LIMIT, ROUTE_DECISION_SNAPSHOT_RETENTION_DAYS,
@@ -1266,7 +1262,12 @@ pub(crate) use decision_terminal::{DoomedExecution, stage_decision_terminal, sta
 use ideas::list_ideas_in_tx;
 // Private on purpose: only the list-read submodules in this crate build these queries.
 use list_filter::ListFilterQuery;
+pub(crate) use products_design::{
+    attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,
+    project_for_work_item_updated,
+};
 pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
+pub(crate) use revision_helpers::normalize_priority;
 pub(crate) use sql_helpers::{UpdateBuilder, sql_table_mapper};
 
 // ---- test support and unit tests ----
@@ -1283,7 +1284,7 @@ pub use pr_state::FakePrStateChecker;
 // Only the unit-test suite (and the resolver itself) call this directly; production
 // attach sites go through attach_task_doc_link_state.
 #[cfg(test)]
-pub use products_design::resolve_task_doc_pointer;
+pub(crate) use products_design::resolve_task_doc_pointer;
 #[cfg(test)]
 use schema_init::table_has_column;
 #[cfg(test)]

@@ -219,18 +219,6 @@ impl WorkDb {
         self.query_vec("SELECT provider_session_id FROM coordinator_history_sessions WHERE source_kind = 'chat_generation' AND provider_session_id IS NOT NULL", [], |row| row.get(0))
     }
 
-    /// Returns true if a session with `source_key` has already been recorded.
-    pub fn coordinator_history_session_exists_by_source_key(&self, source_key: &str) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_history_sessions WHERE source_key = ?1)",
-            [source_key],
-            |row| row.get(0),
-        )?;
-        Ok(exists)
-    }
-
     /// Atomically and idempotently persists a coordinator session, its turns,
     /// per-product turn memberships, redacted items, and FTS5 entries.
     ///
@@ -554,7 +542,7 @@ impl WorkDb {
     /// Fetch a chronological page of durable coordinator history items,
     /// optionally scoped to `product_id`, `thread_id`, and/or a set of
     /// `instance_id`s. `None` is unrestricted; `Some(&[])` matches nothing.
-    pub fn fetch_coordinator_instance_history_page(
+    pub(crate) fn fetch_coordinator_instance_history_page(
         &self,
         before: Option<&CoordinatorHistoryCursor>,
         product_id: Option<&str>,
