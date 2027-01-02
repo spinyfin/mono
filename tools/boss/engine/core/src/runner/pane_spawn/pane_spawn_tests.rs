@@ -2553,8 +2553,8 @@ async fn mismatched_guide_head_fails_attempt_without_spawning() {
         .run_execution("worker-1", &execution, &sample_chore(), &repo.worker, None)
         .await
         .expect_err("mismatched head must refuse launch");
-    assert!(error.to_string().contains("does not match pinned head"), "{error:#}");
-    assert!(error.to_string().contains(&packet.head_sha), "{error:#}");
+    assert!(format!("{error:#}").contains("does not match pinned head"), "{error:#}");
+    assert!(format!("{error:#}").contains(&packet.head_sha), "{error:#}");
     assert!(spawner.last.lock().unwrap().is_none());
     let failed = db
         .pr_review_guide_attempt_for_execution(&execution.id)
@@ -2864,7 +2864,7 @@ async fn missing_lease_before_start_worker_marks_the_unfinished_run() {
         .run_execution("worker-1", &execution, &chore_item, workspace.path(), Some("change-1"))
         .await
         .expect_err("a leased kind without a lease must fail before start_worker");
-    assert!(err.to_string().contains("missing cube_lease_id"), "got {err:#}");
+    assert!(format!("{err:#}").contains("missing cube_lease_id"), "got {err:#}");
     work_db
         .finish_execution_run(
             boss_protocol::FinishExecutionRunInput::builder()

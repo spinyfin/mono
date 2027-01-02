@@ -1548,17 +1548,20 @@ impl PaneSpawnRunner {
         // The initial-prompt launcher reads runtime kill switches (such as
         // composer_frame_readiness) through the resolved flags file. Local
         // workers do not receive it from host-execution the way remote
-        // workers do, so export it into the launcher's environment here.
-        let flags_env = crate::driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV;
-        if !spawn_plan
-            .env
-            .iter()
-            .any(|directive| matches!(directive, crate::driver::EnvDirective::Set(key, _) if key == flags_env))
-        {
-            spawn_plan.env.push(crate::driver::EnvDirective::Set(
-                flags_env.to_owned(),
-                self.feature_flags.path().display().to_string(),
-            ));
+        // workers do, so export it into the launcher's environment for the
+        // drivers whose launcher uses those switches.
+        if driver.launcher_composer_ready_marker().is_some() {
+            let flags_env = crate::driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV;
+            if !spawn_plan
+                .env
+                .iter()
+                .any(|directive| matches!(directive, crate::driver::EnvDirective::Set(key, _) if key == flags_env))
+            {
+                spawn_plan.env.push(crate::driver::EnvDirective::Set(
+                    flags_env.to_owned(),
+                    self.feature_flags.path().display().to_string(),
+                ));
+            }
         }
         // Cube commands the worker runs always coalesce fetches, whatever the
         // ambient environment says.
