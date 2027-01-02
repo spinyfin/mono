@@ -1707,6 +1707,8 @@ impl WorkDb {
             );
         }
 
+        crate::project_plans::correction::open_execution_correction_in_tx(&tx, &mut pending, execution_id)?;
+
         // Auto-advance the work item's kanban status to `active` so
         // the card moves into the Doing column when work begins.
         // Only applies to tasks/chores; products and projects use a

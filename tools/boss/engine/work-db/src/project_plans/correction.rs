@@ -12,9 +12,12 @@ pub(crate) mod decisions;
 pub use decisions::CorrectionAgentNote;
 pub(crate) use decisions::{answer_in_tx as answer_correction_in_tx, is_open_question as is_open_correction_question};
 mod lifecycle;
+mod resolution;
+use resolution::{clear_gate_target_in_tx, populated_designs, record_gate_target_in_tx};
+pub(crate) use resolution::{design_task_id_for_plan_submission, open_execution_correction_in_tx};
 
 pub(crate) use lifecycle::{
-    apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identity_in_tx,
+    apply_deferred_correction_in_tx, apply_merged_correction_in_tx, open_correction_in_tx, plan_identities_in_tx,
     plan_source_item_in_tx, reconcile_open_corrections_in_tx, refuse_second_correction_in_tx,
     reject_merged_correction_in_tx, restore_closed_correction_in_tx, restore_unsubmitted_corrections_for_in_tx,
 };
@@ -42,9 +45,7 @@ pub(crate) const PROJECT_PLAN_CORRECTION_METADATA_KEY: &str = "project_plan_corr
 use crate::chain_helpers::chain_root;
 use crate::event_publish::PendingEvents;
 use crate::schema_init::table_has_column;
-use boss_protocol::{
-    PlanEntryContinuation, ProjectPlan, ProjectPlanEntry, ProjectPlanProposalPayload, Task, TaskKind, TaskStatus,
-};
+use boss_protocol::{ProjectPlan, ProjectPlanProposalPayload, Task, TaskStatus};
 
 pub(crate) const CORRECTION_MIGRATION_ID: &str = "20261231_1800_project_plan_correction";
 
@@ -155,6 +156,14 @@ pub(crate) fn migrate_correction(conn: &Connection) -> Result<()> {
     backfill::ensure_applied_plans(conn)
 }
 
+pub(crate) const CORRECTION_OPENING_MIGRATION_ID: &str = "20270102_0434_project_plan_correction_rust_opening";
+
+/// Retire the shipped SQL trigger; execution claim/start uses the Rust hold rules.
+pub(crate) fn migrate_rust_correction_opening(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP TRIGGER IF EXISTS project_plan_correction_opens")?;
+    Ok(())
+}
+
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq)]
 #[builder(on(String, into))]
 pub(crate) struct AppliedPlanSnapshot {
@@ -225,366 +234,8 @@ pub(crate) fn load_applied_plan(conn: &Connection, design_task_id: &str) -> Resu
     }))
 }
 
-/// How one new entry relates to one old entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryFate {
-    Unchanged,
-    Changed,
-    Added,
-    Dropped,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-#[builder(on(String, into))]
-pub(crate) struct MatchedEntry {
-    pub key: String,
-    pub fate: EntryFate,
-    pub old_index: Option<usize>,
-    pub new_index: Option<usize>,
-    pub edges_changed: bool,
-    /// Mapping key of the new entry. It differs from `key` when a plan
-    /// without ids is corrected into one with ids.
-    pub new_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlanDiff {
-    pub matched: Vec<MatchedEntry>,
-}
-
-impl PlanDiff {
-    pub fn summary(&self) -> String {
-        let mut updates = 0usize;
-        let mut adds = 0usize;
-        let mut archives = 0usize;
-        for entry in &self.matched {
-            match entry.fate {
-                EntryFate::Changed => updates += 1,
-                EntryFate::Added => adds += 1,
-                EntryFate::Dropped => archives += 1,
-                EntryFate::Unchanged => {}
-            }
-        }
-        format_correction_summary(updates, adds, archives)
-    }
-}
-
-pub(crate) fn format_correction_summary(updates: usize, adds: usize, archives: usize) -> String {
-    let mut parts = Vec::new();
-    if updates > 0 {
-        parts.push(format!(
-            "updates {updates} {}",
-            if updates == 1 { "task" } else { "tasks" }
-        ));
-    }
-    if adds > 0 {
-        parts.push(format!("adds {adds}"));
-    }
-    if archives > 0 {
-        parts.push(format!("archives {archives}"));
-    }
-    if parts.is_empty() {
-        "does not change planned tasks".to_owned()
-    } else {
-        parts.join(", ")
-    }
-}
-
-fn trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn entry_id(entry: &ProjectPlanEntry) -> Option<&str> {
-    trimmed(entry.id.as_deref())
-}
-
-fn new_identity(entry: &ProjectPlanEntry) -> String {
-    if let Some(id) = entry_id(entry) {
-        return id.to_owned();
-    }
-    if let Some(handle) = trimmed(entry.handle.as_deref()) {
-        return handle.to_owned();
-    }
-    entry.title.trim().to_owned()
-}
-
-fn mapping_key(entry: &ProjectPlanEntry) -> String {
-    if let Some(id) = entry_id(entry) {
-        return format!("id:{id}");
-    }
-    if let Some(handle) = trimmed(entry.handle.as_deref()) {
-        return format!("handle:{handle}");
-    }
-    format!("title:{}", entry.title.trim())
-}
-
-fn old_lookup_keys(entry: &ProjectPlanEntry) -> Vec<String> {
-    let mut keys = Vec::new();
-    if let Some(handle) = trimmed(entry.handle.as_deref()) {
-        keys.push(handle.to_owned());
-    }
-    let title = entry.title.trim();
-    if !title.is_empty() && !keys.iter().any(|key| key == title) {
-        keys.push(title.to_owned());
-    }
-    keys
-}
-
-fn resolve_edge_key(endpoint: &str, entries: &[ProjectPlanEntry], keys: &[String]) -> String {
-    let endpoint = endpoint.trim();
-    for (index, entry) in entries.iter().enumerate() {
-        if entry.edge_aliases().any(|alias| alias == endpoint) || entry_id(entry) == Some(endpoint) {
-            return keys[index].clone();
-        }
-    }
-    format!("ext:{endpoint}")
-}
-
-/// Whether two matched entries describe the same work. `id` and `handle` are
-/// identity, not content: adding them to an old plan changes nothing.
-fn entry_content_eq(left: &ProjectPlanEntry, right: &ProjectPlanEntry) -> bool {
-    left.target_repo_remote_url == right.target_repo_remote_url
-        && left.title == right.title
-        && left.kind == right.kind
-        && left.deliverables == right.deliverables
-        && left.likely_changed_files == right.likely_changed_files
-        && left.estimated_changed_files == right.estimated_changed_files
-        && left.estimated_changed_lines == right.estimated_changed_lines
-        && left.generated_deletions == right.generated_deletions
-        && left.effort == right.effort
-        && left.reasoning == right.reasoning
-        && left.description == right.description
-        && left.ordinal == right.ordinal
-        && left.deferred == right.deferred
-}
-
-/// An old entry index, the new entry index it continues as, and the mapping key.
-pub(crate) type EntryPair = (Option<usize>, Option<usize>, String);
-
-/// Match new entries onto old ones by stable id, or by a worker-stated
-/// `continues` mapping when any old entry has no id. Never guesses titles.
-pub(crate) fn match_plan_entries(
-    old: &ProjectPlan,
-    new: &ProjectPlan,
-    continues: &[PlanEntryContinuation],
-) -> Result<Vec<EntryPair>, String> {
-    let all_old_have_ids = !old.entries.is_empty() && old.entries.iter().all(|entry| entry_id(entry).is_some());
-    if all_old_have_ids {
-        if !continues.is_empty() {
-            return Err(
-                "the stored plan already has entry ids; omit continues and keep those ids on the updated entries"
-                    .to_owned(),
-            );
-        }
-        let mut old_by_id: HashMap<&str, usize> = HashMap::new();
-        for (index, entry) in old.entries.iter().enumerate() {
-            let id = entry_id(entry).expect("checked");
-            if old_by_id.insert(id, index).is_some() {
-                return Err(format!("stored plan has duplicate entry id `{id}`"));
-            }
-        }
-        let mut matched_old = HashSet::new();
-        let mut pairs = Vec::new();
-        for (new_index, entry) in new.entries.iter().enumerate() {
-            match entry_id(entry) {
-                Some(id) => {
-                    if let Some(&old_index) = old_by_id.get(id) {
-                        matched_old.insert(old_index);
-                        pairs.push((Some(old_index), Some(new_index), mapping_key(entry)));
-                    } else {
-                        pairs.push((None, Some(new_index), mapping_key(entry)));
-                    }
-                }
-                None => {
-                    return Err(
-                        "the stored plan has entry ids; keep those ids on updated entries and assign a new id to each added entry"
-                            .to_owned(),
-                    );
-                }
-            }
-        }
-        for (old_index, entry) in old.entries.iter().enumerate() {
-            if !matched_old.contains(&old_index) {
-                pairs.push((Some(old_index), None, mapping_key(entry)));
-            }
-        }
-        return Ok(pairs);
-    }
-
-    if continues.is_empty() {
-        return Err(
-            "this plan updates entries that have no stable id; state which old entry each new one continues \
-             in `continues` (handle or exact title). The engine does not guess from similar titles."
-                .to_owned(),
-        );
-    }
-
-    let mut old_by_label: HashMap<String, usize> = HashMap::new();
-    for (index, entry) in old.entries.iter().enumerate() {
-        for label in old_lookup_keys(entry) {
-            if let Some(previous) = old_by_label.insert(label.clone(), index)
-                && previous != index
-            {
-                return Err(format!(
-                    "old plan entry `{label}` is not unique; give entries ids instead of matching by title"
-                ));
-            }
-        }
-    }
-    let mut used_old = HashSet::new();
-    let mut used_new: HashSet<String> = HashSet::new();
-    let mut new_to_old: HashMap<usize, usize> = HashMap::new();
-    let new_by_identity: HashMap<String, usize> = new
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (new_identity(entry), index))
-        .collect();
-
-    for (index, link) in continues.iter().enumerate() {
-        let previous = link.previous.trim();
-        let new_label = link.new.trim();
-        if previous.is_empty() || new_label.is_empty() {
-            return Err(format!("continues[{index}] needs both `new` and `previous`"));
-        }
-        let Some(&old_index) = old_by_label.get(previous) else {
-            return Err(format!(
-                "continues[{index}].previous `{previous}` does not match a stored entry handle or exact title"
-            ));
-        };
-        if !used_old.insert(old_index) {
-            return Err(format!(
-                "continues[{index}].previous `{previous}` continues more than one new entry"
-            ));
-        }
-        let Some(&new_index) = new_by_identity.get(new_label) else {
-            return Err(format!(
-                "continues[{index}].new `{new_label}` does not match a new entry id, handle, or exact title"
-            ));
-        };
-        if !used_new.insert(new_label.to_owned()) {
-            return Err(format!("continues[{index}].new `{new_label}` is listed more than once"));
-        }
-        new_to_old.insert(new_index, old_index);
-    }
-
-    for (old_index, old_entry) in old.entries.iter().enumerate() {
-        if used_old.contains(&old_index) {
-            continue;
-        }
-        for (new_index, new_entry) in new.entries.iter().enumerate() {
-            if new_to_old.contains_key(&new_index) {
-                continue;
-            }
-            let same_handle = match (
-                trimmed(old_entry.handle.as_deref()),
-                trimmed(new_entry.handle.as_deref()),
-            ) {
-                (Some(left), Some(right)) => left == right,
-                _ => false,
-            };
-            let same_title = old_entry.title.trim() == new_entry.title.trim() && !old_entry.title.trim().is_empty();
-            if same_handle || same_title {
-                let label = trimmed(old_entry.handle.as_deref()).unwrap_or(old_entry.title.trim());
-                return Err(format!(
-                    "old entry `{label}` and a new entry share a handle or exact title but neither is listed in `continues`; state the continuation explicitly"
-                ));
-            }
-        }
-    }
-
-    let mut pairs = Vec::new();
-    for (new_index, entry) in new.entries.iter().enumerate() {
-        if let Some(&old_index) = new_to_old.get(&new_index) {
-            let key = mapping_key(&old.entries[old_index]);
-            pairs.push((Some(old_index), Some(new_index), key));
-        } else {
-            pairs.push((None, Some(new_index), mapping_key(entry)));
-        }
-    }
-    for (old_index, entry) in old.entries.iter().enumerate() {
-        if !used_old.contains(&old_index) {
-            pairs.push((Some(old_index), None, mapping_key(entry)));
-        }
-    }
-    Ok(pairs)
-}
-
-pub(crate) fn diff_plan(
-    old: &ProjectPlan,
-    new: &ProjectPlan,
-    continues: &[PlanEntryContinuation],
-) -> Result<PlanDiff, String> {
-    let pairs = match_plan_entries(old, new, continues)?;
-    // Both edge sets are compared in one key space: a matched entry keeps its
-    // old key, and only an added entry uses its own.
-    let old_keys: Vec<String> = old.entries.iter().map(mapping_key).collect();
-    let mut new_keys: Vec<String> = new.entries.iter().map(mapping_key).collect();
-    for (old_index, new_index, _) in &pairs {
-        match (old_index, new_index) {
-            (Some(old_i), Some(new_i)) => new_keys[*new_i] = old_keys[*old_i].clone(),
-            (None, Some(new_i)) if old_keys.contains(&new_keys[*new_i]) => {
-                new_keys[*new_i] = format!("added:{}", new_keys[*new_i]);
-            }
-            _ => {}
-        }
-    }
-    let mut old_edges: HashSet<(String, String)> = HashSet::new();
-    for edge in &old.edges {
-        old_edges.insert((
-            resolve_edge_key(&edge.dependent, &old.entries, &old_keys),
-            resolve_edge_key(&edge.prerequisite, &old.entries, &old_keys),
-        ));
-    }
-    let mut new_edges: HashSet<(String, String)> = HashSet::new();
-    for edge in &new.edges {
-        new_edges.insert((
-            resolve_edge_key(&edge.dependent, &new.entries, &new_keys),
-            resolve_edge_key(&edge.prerequisite, &new.entries, &new_keys),
-        ));
-    }
-    let mut matched = Vec::new();
-    for (old_index, new_index, key) in pairs {
-        let fate = match (old_index, new_index) {
-            (Some(old_i), Some(new_i)) => {
-                if entry_content_eq(&old.entries[old_i], &new.entries[new_i]) {
-                    EntryFate::Unchanged
-                } else {
-                    EntryFate::Changed
-                }
-            }
-            (None, Some(_)) => EntryFate::Added,
-            (Some(_), None) => EntryFate::Dropped,
-            (None, None) => continue,
-        };
-        let key = match (old_index, new_index) {
-            (Some(old_i), _) => old_keys[old_i].clone(),
-            (None, Some(new_i)) => new_keys[new_i].clone(),
-            (None, None) => key,
-        };
-        // Incoming edges only: a successor being split or renamed does not
-        // hold an otherwise unchanged prerequisite.
-        let edges_changed = {
-            let incoming = |edges: &HashSet<(String, String)>| -> HashSet<(String, String)> {
-                edges
-                    .iter()
-                    .filter(|(dependent, _)| dependent == &key)
-                    .cloned()
-                    .collect()
-            };
-            incoming(&old_edges) != incoming(&new_edges)
-        };
-        matched.push(MatchedEntry {
-            key,
-            fate,
-            old_index,
-            new_index,
-            edges_changed,
-            new_key: new_index.map(|index| mapping_key(&new.entries[index])),
-        });
-    }
-    Ok(PlanDiff { matched })
-}
+pub(crate) use boss_engine_plan_diff::match_plan_entries;
+use boss_engine_plan_diff::{EntryFate, MatchedEntry, PlanDiff, diff_plan, entry_id, mapping_key};
 
 /// Drop tasks already created from this design's materialized plan so a
 /// correction can keep those titles without failing the duplicate-title rule.
@@ -1005,6 +656,7 @@ pub(crate) fn on_correction_submitted_in_tx(
     let work_item_id = chain_root(tx, &submitting_work_item_id(tx, execution_id)?)?;
     let summary = diff.summary();
     let continues_json = serde_json::to_string(&payload.continues)?;
+    clear_gate_target_in_tx(tx, &work_item_id)?;
     tx.execute(
         "UPDATE project_plan_proposals
          SET correction_work_item_id = ?2,
@@ -1034,31 +686,29 @@ pub(crate) fn on_correction_submitted_in_tx(
     Ok(Some(summary))
 }
 
-fn open_correction_design_id(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Option<String>> {
+fn open_correction_design_ids(conn: &Connection, work_item_id: &str, pr_url: &str) -> Result<Vec<String>> {
     let root = chain_root(conn, work_item_id)?;
-    let by_item: Option<String> = conn
-        .query_row(
-            "SELECT design_task_id FROM project_plan_proposals
-             WHERE correction_work_item_id = ?1",
-            [root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if by_item.is_some() {
-        return Ok(by_item);
+    let mut ids = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT design_task_id FROM project_plan_proposals
+         WHERE correction_work_item_id = ?1
+         ORDER BY design_task_id",
+    )?;
+    for row in stmt.query_map([&root], |row| row.get::<_, String>(0))? {
+        ids.push(row?);
     }
     let mut stmt = conn.prepare(
         "SELECT design_task_id, correction_pr_url FROM project_plan_proposals
-         WHERE correction_pr_url IS NOT NULL AND TRIM(correction_pr_url) != ''",
+         WHERE correction_pr_url IS NOT NULL AND TRIM(correction_pr_url) != ''
+         ORDER BY design_task_id",
     )?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-    for row in rows {
+    for row in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
         let (design_task_id, bound) = row?;
-        if crate::merge_evidence::same_binding(&bound, pr_url) {
-            return Ok(Some(design_task_id));
+        if crate::merge_evidence::same_binding(&bound, pr_url) && !ids.contains(&design_task_id) {
+            ids.push(design_task_id);
         }
     }
-    Ok(None)
+    Ok(ids)
 }
 
 fn archive_reason(pr_url: &str) -> String {
@@ -1088,138 +738,9 @@ fn record_correction_history(tx: &Transaction<'_>, task_id: &str, title: &str, p
 /// A design-document breakdown that a PR changed, as it read before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedBreakdown {
+    pub path: String,
     pub base: String,
     pub head: String,
-}
-
-struct PopulatedDesign {
-    id: String,
-    pr_url: Option<String>,
-    doc_path: Option<String>,
-    plan: Option<ProjectPlan>,
-    correction_work_item_id: Option<String>,
-}
-
-fn populated_designs(conn: &Connection, project_id: &str) -> Result<Vec<PopulatedDesign>> {
-    let mut stmt = conn.prepare(
-        "SELECT d.id, COALESCE(p.applied_pr_url, d.pr_url), pr.design_doc_path,
-                p.applied_plan_json, p.correction_work_item_id
-         FROM tasks d
-         JOIN project_plan_proposals p ON p.design_task_id = d.id
-         JOIN projects pr ON pr.id = d.project_id
-         WHERE d.project_id = ?1 AND d.kind = 'design' AND d.deleted_at IS NULL
-           AND p.applied_plan_json IS NOT NULL AND TRIM(p.applied_plan_json) != ''
-         ORDER BY d.created_at, d.id",
-    )?;
-    let rows = stmt.query_map([project_id], |row| {
-        Ok(PopulatedDesign {
-            id: row.get(0)?,
-            pr_url: row.get(1)?,
-            doc_path: row.get(2)?,
-            plan: serde_json::from_str(&row.get::<_, String>(3)?).ok(),
-            correction_work_item_id: row.get(4)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
-}
-
-/// The one design of a project a follow-up corrects: the only populated one,
-/// else the one it already has a correction open on, else the one it came from,
-/// else the one its text references. `None` when that does not single one out.
-fn resolve_design<'a>(
-    conn: &Connection,
-    designs: &'a [PopulatedDesign],
-    owner_task_id: &str,
-) -> Result<Option<&'a PopulatedDesign>> {
-    fn only(designs: &[PopulatedDesign], matches: impl Fn(&PopulatedDesign) -> bool) -> Option<&PopulatedDesign> {
-        let mut found = designs.iter().filter(|design| matches(design));
-        let first = found.next()?;
-        found.next().is_none().then_some(first)
-    }
-    if designs.len() <= 1 {
-        return Ok(designs.first());
-    }
-    let root = chain_root(conn, owner_task_id)?;
-    if let Some(design) = only(designs, |design| {
-        design.correction_work_item_id.as_deref() == Some(root.as_str())
-    }) {
-        return Ok(Some(design));
-    }
-    let origins: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT co.chain_root_id FROM candidate_tasks c
-             JOIN candidate_origins co ON co.candidate_id = c.id
-             WHERE c.accepted_task_id = ?1",
-        )?;
-        let rows = stmt.query_map([&root], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    if let Some(design) = only(designs, |design| origins.contains(&design.id)) {
-        return Ok(Some(design));
-    }
-    let Some(task) = query_task(conn, &root)? else {
-        return Ok(None);
-    };
-    let text = format!("{}\n{}", task.name, task.description);
-    let referenced = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.is_empty() && text.contains(v));
-    Ok(only(designs, |design| referenced(&design.pr_url))
-        .or_else(|| only(designs, |design| referenced(&design.doc_path))))
-}
-
-/// The design whose plan lists the most of a breakdown section's headings.
-fn design_for_breakdown<'a>(designs: &'a [PopulatedDesign], section: &str) -> Option<&'a PopulatedDesign> {
-    let headings: Vec<&str> = section
-        .lines()
-        .filter(|line| line.trim_start().starts_with("###"))
-        .collect();
-    let scores: Vec<usize> = designs
-        .iter()
-        .map(|design| {
-            design.plan.as_ref().map_or(0, |plan| {
-                plan.entries
-                    .iter()
-                    .filter(|entry| headings.iter().any(|heading| heading.contains(entry.title.trim())))
-                    .count()
-            })
-        })
-        .collect();
-    let best = scores.iter().copied().max().filter(|score| *score > 0)?;
-    let mut matching = designs.iter().zip(&scores).filter(|(_, score)| **score == best);
-    let (design, _) = matching.next()?;
-    matching.next().is_none().then_some(design)
-}
-
-/// Resolve the design whose stored plan a project-plan submission binds to.
-/// Design executions bind to themselves; follow-ups bind to the populated
-/// design they correct.
-pub(crate) fn design_task_id_for_plan_submission(
-    conn: &Connection,
-    owner_task_id: String,
-    kind: &str,
-    project_id: &str,
-) -> Result<String> {
-    if kind == TaskKind::Design.as_str() {
-        return Ok(owner_task_id);
-    }
-    if !correction_enabled(conn)? {
-        anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
-    }
-    backfill::ensure_applied_plans(conn)?;
-    let designs = populated_designs(conn, project_id)?;
-    if designs.is_empty() {
-        anyhow::bail!(
-            "project-plan proposals require a design task execution, or a follow-up in a project \
-             whose design already has a materialized plan; this execution owns `{kind}`"
-        );
-    }
-    match resolve_design(conn, &designs, &owner_task_id)? {
-        Some(design) => Ok(design.id.clone()),
-        None => anyhow::bail!(
-            "this project has {} designs with plans and this follow-up does not identify one; \
-             name the design document or design PR in the task description",
-            designs.len()
-        ),
-    }
 }
 
 /// The production breakdown gate: a PR that changes an approved design's
@@ -1241,13 +762,7 @@ fn gate_changed_breakdowns(
     let Some(task) = query_task(tx, &owner)? else {
         return Ok(None);
     };
-    let Some(project_id) = task.project_id.clone() else {
-        return Ok(None);
-    };
-    if task.kind == TaskKind::Design {
-        return Ok(None);
-    }
-    let designs = populated_designs(tx, &project_id)?;
+    let designs = populated_designs(tx)?;
     if designs.is_empty() {
         return Ok(None);
     }
@@ -1255,50 +770,64 @@ fn gate_changed_breakdowns(
         restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
         return Ok(None);
     }
+    let mut unmatched_section = false;
     for section in changed {
-        let base = if section.base.is_empty() {
-            &section.head
-        } else {
-            &section.base
-        };
-        let design = match design_for_breakdown(&designs, base) {
-            Some(design) => design,
-            None => match resolve_design(tx, &designs, &owner)? {
-                Some(design) => design,
-                None => {
-                    return Ok(Some(
-                        "This PR changes an implementation breakdown, but it does not identify which approved \
-                         design plan it belongs to. Name the design document or design PR in the task, then \
-                         submit the updated plan with `boss propose project-plan --file <plan.json>`."
-                            .to_owned(),
-                    ));
-                }
-            },
-        };
-        let submitted: bool = {
-            let mut stmt = tx.prepare(
-                "SELECT pr_url, pr_head_sha, submitted_execution_id FROM project_plan_proposals
+        let matching = designs.iter().filter(|design| {
+            design.doc_path.as_deref() == Some(section.path.as_str())
+                && design.in_repository(pr_url)
+                && design.id != task.id
+        });
+        let mut matched = false;
+        for design in matching {
+            matched = true;
+            let submitted: bool = {
+                let mut stmt = tx.prepare(
+                    "SELECT pr_url, pr_head_sha, submitted_execution_id FROM project_plan_proposals
                  WHERE design_task_id = ?1",
-            )?;
-            let (url, head, execution): (Option<String>, Option<String>, String) =
-                stmt.query_row([&design.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            url.is_some_and(|url| crate::merge_evidence::same_binding(&url, pr_url))
-                && match head {
-                    Some(head) => head == head_sha,
-                    None => execution == execution_id,
-                }
-        };
-        if submitted {
-            continue;
+                )?;
+                let (url, head, execution): (Option<String>, Option<String>, String) =
+                    stmt.query_row([&design.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                url.is_some_and(|url| crate::merge_evidence::same_binding(&url, pr_url))
+                    && match head {
+                        Some(head) => head == head_sha,
+                        None => execution == execution_id,
+                    }
+            };
+            if submitted {
+                continue;
+            }
+            record_gate_target_in_tx(tx, &owner, &design.id)?;
+            open_correction_in_tx(tx, pending, &design.id, &owner, Some(pr_url))?;
+            return Ok(Some(format!(
+                "This change updates the implementation breakdown of `{}` (design `{}`) whose plan is already approved. \
+                 Submit the updated plan for this PR and head with `boss propose project-plan --file <plan.json>` \
+                 (the same rules as the first plan). A breakdown change without an updated plan is refused.",
+                section.path, design.id
+            )));
         }
-        open_correction_in_tx(tx, pending, &design.id, &owner, Some(pr_url))?;
-        return Ok(Some(
-            "This change updates the implementation breakdown of a design whose plan is already approved. \
-             Submit the updated plan for this PR and head with `boss propose project-plan --file <plan.json>` \
-             (the same rules as the first plan). A breakdown change without an updated plan is refused."
-                .to_owned(),
-        ));
+        if !matched {
+            unmatched_section = true;
+        }
     }
+    // A missing path on an unrelated approved design must not refuse a PR
+    // whose changed sections already matched known documents.
+    if unmatched_section {
+        let unknown_paths: Vec<&str> = designs
+            .iter()
+            .filter(|design| design.id != task.id && design.in_repository(pr_url) && design.doc_path.is_none())
+            .map(|design| design.id.as_str())
+            .collect();
+        if !unknown_paths.is_empty() {
+            return Ok(Some(format!(
+                "This change updates an implementation breakdown ({}) in a repository with approved \
+                 design(s) whose document path is not recorded ({}). Record the design document path \
+                 before completing this PR.",
+                changed.iter().map(|s| s.path.as_str()).collect::<Vec<_>>().join(", "),
+                unknown_paths.join(", "),
+            )));
+        }
+    }
+    restore_unsubmitted_corrections_for_in_tx(tx, pending, &owner)?;
     Ok(None)
 }
 
@@ -1336,7 +865,7 @@ impl crate::WorkDb {
         backfill::map_materialized_entries(&tx, design_task_id, &created, plan)?;
         // Deduped rows keep their original task and are not tagged with this
         // planner run; bind them only by the name materialization just used.
-        for entry in &plan.entries {
+        for (index, entry) in plan.entries.iter().enumerate() {
             let key = mapping_key(entry);
             if mapped_task(&tx, design_task_id, &key)?.is_some() {
                 continue;
@@ -1354,10 +883,7 @@ impl crate::WorkDb {
             let Some(task_id) = task_id else {
                 continue;
             };
-            let Some(task) = query_task(&tx, &task_id)? else {
-                continue;
-            };
-            upsert_mapping(&tx, design_task_id, &key, &task)?;
+            backfill::insert_mapping(&tx, design_task_id, entry, index, &task_id)?;
         }
         crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(())
@@ -1373,26 +899,27 @@ impl crate::WorkDb {
         Ok(crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?)
     }
 
-    /// Whether `execution_id` works in a project with a materialized plan, so
-    /// its PR needs the breakdown gate.
-    pub fn project_plan_breakdown_gate_applies(&self, execution_id: &str) -> Result<bool> {
+    /// Whether an approved plan exists that this execution could change. The
+    /// gate resolves the actual design by the PR repository and changed path.
+    pub fn project_plan_breakdown_gate_applies(&self, execution_id: &str, pr_url: &str) -> Result<bool> {
         let conn = self.connect()?;
         if !correction_enabled(&conn)? {
             return Ok(false);
         }
         backfill::ensure_applied_plans(&conn)?;
-        conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM work_executions we
-                 JOIN tasks owner ON owner.id = we.work_item_id
-                 JOIN tasks d ON d.project_id = owner.project_id AND d.kind = 'design'
-                 JOIN project_plan_proposals p ON p.design_task_id = d.id
-                 WHERE we.id = ?1 AND owner.kind != 'design' AND p.applied_plan_json IS NOT NULL
-             )",
-            [execution_id],
-            |row| row.get(0),
-        )
-        .map_err(Into::into)
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT work_item_id FROM work_executions WHERE id = ?1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else {
+            return Ok(false);
+        };
+        Ok(populated_designs(&conn)?
+            .iter()
+            .any(|design| design.id != owner && design.in_repository(pr_url)))
     }
 
     /// Run the breakdown gate for a PR at `head_sha`; returns the refusal text.
@@ -1409,158 +936,5 @@ impl crate::WorkDb {
         let refusal = gate_changed_breakdowns(&tx, &mut pending, execution_id, pr_url, head_sha, changed)?;
         crate::event_publish::commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(refusal)
-    }
-}
-
-#[cfg(test)]
-mod match_tests {
-    use super::*;
-    use boss_protocol::{EffortLevel, ProposedEdge, TaskKind};
-
-    fn entry(id: Option<&str>, handle: Option<&str>, title: &str) -> ProjectPlanEntry {
-        ProjectPlanEntry {
-            target_repo_remote_url: None,
-            handle: handle.map(str::to_owned),
-            id: id.map(str::to_owned),
-            title: title.to_owned(),
-            kind: TaskKind::ProjectTask,
-            deliverables: vec!["Ship it".to_owned()],
-            likely_changed_files: vec!["src/lib.rs".to_owned()],
-            estimated_changed_files: 1,
-            estimated_changed_lines: 100,
-            generated_deletions: None,
-            effort: EffortLevel::Small,
-            reasoning: "One reviewable unit.".to_owned(),
-            description: format!("Implement {title}."),
-            ordinal: None,
-            deferred: false,
-        }
-    }
-
-    fn plan(entries: Vec<ProjectPlanEntry>) -> ProjectPlan {
-        ProjectPlan {
-            entries,
-            edges: vec![],
-            merge_order_hints: vec![],
-            confidence: Default::default(),
-            notes: "One bounded unit per entry.".to_owned(),
-        }
-    }
-
-    #[test]
-    fn matches_by_id_and_treats_unknown_ids_as_adds() {
-        let old = plan(vec![
-            entry(Some("storage"), Some("storage"), "Add storage"),
-            entry(Some("cli"), Some("cli"), "Wire the CLI"),
-        ]);
-        let mut new_entries = vec![
-            entry(Some("storage"), Some("storage"), "Add storage"),
-            entry(Some("cli"), Some("cli"), "Wire the CLI (fixed)"),
-            entry(Some("docs"), Some("docs"), "Document the plan"),
-        ];
-        new_entries[1].description = "Fixed CLI.".to_owned();
-        let new = plan(new_entries);
-        let diff = diff_plan(&old, &new, &[]).unwrap();
-        assert_eq!(diff.summary(), "updates 1 task, adds 1");
-        assert!(
-            diff.matched
-                .iter()
-                .any(|entry| entry.fate == EntryFate::Changed && entry.key == "id:cli")
-        );
-    }
-
-    #[test]
-    fn refuses_to_guess_titles_when_old_entries_lack_ids() {
-        let old = plan(vec![entry(None, Some("storage"), "Add storage")]);
-        let new = plan(vec![entry(None, Some("storage"), "Add storage layer")]);
-        let err = diff_plan(&old, &new, &[]).unwrap_err();
-        assert!(err.contains("does not guess"), "{err}");
-    }
-
-    #[test]
-    fn extra_continues_are_refused_when_every_old_entry_has_an_id() {
-        let old = plan(vec![entry(Some("storage"), Some("storage"), "Add storage")]);
-        let new = plan(vec![entry(Some("storage"), Some("storage"), "Add storage")]);
-        let err = match_plan_entries(
-            &old,
-            &new,
-            &[PlanEntryContinuation {
-                new: "storage".to_owned(),
-                previous: "storage".to_owned(),
-            }],
-        )
-        .unwrap_err();
-        assert!(err.contains("omit continues"), "{err}");
-    }
-
-    #[test]
-    fn refuses_a_new_entry_without_an_id_when_the_stored_plan_has_ids() {
-        let old = plan(vec![entry(Some("storage"), Some("storage"), "Add storage")]);
-        let new = plan(vec![entry(None, Some("storage"), "Add storage")]);
-        let err = match_plan_entries(&old, &new, &[]).unwrap_err();
-        assert!(err.contains("keep those ids"), "{err}");
-    }
-
-    #[test]
-    fn refuses_an_unlisted_same_handle_when_continues_is_partial() {
-        let old = plan(vec![
-            entry(None, Some("cleanup"), "Clean flags"),
-            entry(None, Some("docs"), "Tidy the docs"),
-        ]);
-        let new = plan(vec![
-            entry(Some("cleanup-core"), Some("cleanup-core"), "Clean core flags"),
-            entry(None, Some("docs"), "Rewrite the docs"),
-        ]);
-        let err = match_plan_entries(
-            &old,
-            &new,
-            &[PlanEntryContinuation {
-                new: "cleanup-core".to_owned(),
-                previous: "cleanup".to_owned(),
-            }],
-        )
-        .unwrap_err();
-        assert!(err.contains("state the continuation explicitly"), "{err}");
-    }
-
-    #[test]
-    fn continues_maps_handle_or_exact_title() {
-        let old = plan(vec![
-            entry(None, Some("cleanup-a"), "Clean flags A"),
-            entry(None, None, "Remove leftover files"),
-        ]);
-        let new = plan(vec![
-            entry(Some("cleanup-core"), Some("cleanup-core"), "Clean core flags"),
-            entry(Some("remove-files"), None, "Remove leftover generated files"),
-        ]);
-        let continues = vec![
-            PlanEntryContinuation {
-                new: "cleanup-core".to_owned(),
-                previous: "cleanup-a".to_owned(),
-            },
-            PlanEntryContinuation {
-                new: "remove-files".to_owned(),
-                previous: "Remove leftover files".to_owned(),
-            },
-        ];
-        let diff = diff_plan(&old, &new, &continues).unwrap();
-        assert_eq!(diff.matched.len(), 2);
-        assert!(diff.matched.iter().all(|entry| entry.fate == EntryFate::Changed));
-    }
-
-    #[test]
-    fn edge_change_marks_an_otherwise_identical_entry_touched() {
-        let mut old = plan(vec![entry(Some("a"), Some("a"), "A"), entry(Some("b"), Some("b"), "B")]);
-        old.edges = vec![ProposedEdge {
-            dependent: "b".to_owned(),
-            prerequisite: "a".to_owned(),
-        }];
-        let new = plan(vec![entry(Some("a"), Some("a"), "A"), entry(Some("b"), Some("b"), "B")]);
-        let diff = diff_plan(&old, &new, &[]).unwrap();
-        assert!(
-            diff.matched
-                .iter()
-                .any(|entry| entry.key == "id:b" && entry.edges_changed)
-        );
     }
 }

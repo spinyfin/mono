@@ -115,7 +115,11 @@ async fn changed_breakdowns(
         let head = head.as_deref().map(breakdown_section).unwrap_or_default();
         // A document that did not have a breakdown is not an approved design.
         if !base.is_empty() && base != head {
-            changed.push(ChangedBreakdown { base, head });
+            changed.push(ChangedBreakdown {
+                path: path.clone(),
+                base,
+                head,
+            });
         }
     }
     Ok((revisions.head_sha, changed))
@@ -130,7 +134,7 @@ impl WorkerCompletionHandler {
         execution: &WorkExecution,
         pr_url: &str,
     ) -> Option<StopOutcome> {
-        match self.work_db.project_plan_breakdown_gate_applies(&execution.id) {
+        match self.work_db.project_plan_breakdown_gate_applies(&execution.id, pr_url) {
             Ok(true) => {}
             Ok(false) => return None,
             Err(err) => {
@@ -310,5 +314,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, "docs/design.md");
     }
 }

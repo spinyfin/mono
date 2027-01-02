@@ -14,6 +14,7 @@ use super::review_conflict_merge::{
 use super::*;
 use boss_client_grpc::ClientMergeRefusalReason;
 use boss_engine_storage_values::merge_ledger::MergeLedgerEvent;
+use boss_work_db::project_plans::DesignPlanMergeApprovalOutcome;
 
 mod phone_answer;
 mod phone_merge;
@@ -793,8 +794,18 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
                     &reviewed_head_sha,
                     surface,
                 ) {
-                    Ok(true) => Some(reviewed_head_sha),
-                    Ok(false) => {
+                    Ok(DesignPlanMergeApprovalOutcome::Complete) => Some(reviewed_head_sha),
+                    Ok(DesignPlanMergeApprovalOutcome::FurtherSignoffRequired) => {
+                        refuse_merge_when_ready_typed(
+                            &sink,
+                            &request_id,
+                            &work_item_id,
+                            ClientMergeRefusalReason::PlanApprovalRequired,
+                            FURTHER_PLAN_SIGNOFF_MESSAGE.to_owned(),
+                        );
+                        return;
+                    }
+                    Ok(DesignPlanMergeApprovalOutcome::Stale) => {
                         refuse_merge_when_ready_typed(
                             &sink,
                             &request_id,
@@ -875,6 +886,10 @@ pub(super) async fn execute_merge_when_ready(input: MergeExecutionInput) {
         }
     }
 }
+
+/// Refusal shown once one of several plans on a card has been approved: the
+/// card now shows the next plan's disclosures.
+pub(super) const FURTHER_PLAN_SIGNOFF_MESSAGE: &str = "Your approval of this plan was recorded, but this PR also changes another design’s plan; review the disclosures now shown and choose Merge again.";
 
 /// Record the person's merge request so it stands through a failed merge
 /// attempt and the automatic fix that follows (`WorkDb::record_merge_intent`).

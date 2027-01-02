@@ -1318,7 +1318,7 @@ fn merge_signoff_advances_large_plan_with_scope_decisions_to_review_and_approves
     };
     assert_eq!(pinned_prop, proposal_r3.id);
     assert_eq!(pinned_head, reviewed_head);
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(
             &design,
             &pinned_prop,
@@ -1326,7 +1326,8 @@ fn merge_signoff_advances_large_plan_with_scope_decisions_to_review_and_approves
             reviewed_head,
             "review_merge",
         )
-        .unwrap()
+        .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     db.record_merge_intent(
         &design,
@@ -1577,9 +1578,10 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
 
     // Record human Merge approval and an active merge intent on head-1.
     let pr_url = "https://github.com/o/r/pull/7";
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     let intent = db.record_merge_intent(&design, pr_url, Some("head-1")).unwrap();
     assert!(
@@ -1611,9 +1613,10 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
 
     // Re-record human Merge approval, then cancel a Trunk intent: the
     // trunk_merge_intents trigger must clear merge_approval_json.
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     let trunk = db
         .insert_trunk_merge_intent(
@@ -1641,9 +1644,10 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
     // Re-record human Merge approval on head-1, then advance PR head to head-2:
     // SQLite trigger clears merge_approval_json, Task projection becomes StaleHead,
     // Merge preflight refuses, and enqueue_project_plan_reviews re-opens coordinator review.
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     db.connect()
         .unwrap()
@@ -1721,9 +1725,10 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
         .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design2])
         .unwrap();
     // Human approved head-1, but someone pushed and merged head-2 directly on GitHub!
-    assert!(
+    assert_eq!(
         db2.record_design_plan_merge_approval(&design2, &prop2.id, pr_url, "head-1", "review_merge")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
     db2.observe_chore_pr_merged_with_plan_gate_at_head(&design2, pr_url, Some("head-2"), true)
         .unwrap();
@@ -1800,9 +1805,10 @@ fn merge_observed_without_head_sha_clears_approval_and_falls_back_to_owner_card(
         .unwrap()
         .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&design])
         .unwrap();
-    assert!(
+    assert_eq!(
         db.record_design_plan_merge_approval(&design, &prop.id, pr_url, "head-1", "board_card")
-            .unwrap()
+            .unwrap(),
+        crate::project_plans::DesignPlanMergeApprovalOutcome::Complete
     );
 
     // Merge probe reported no head SHA: must NOT fall back to the stored task head.

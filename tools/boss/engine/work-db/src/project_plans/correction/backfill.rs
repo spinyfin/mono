@@ -69,7 +69,7 @@ pub(super) fn map_materialized_entries(
     let mut used: HashSet<String> = mapped_task_ids(conn, design_task_id)?;
     if created.len() == plan.entries.len() && created.iter().all(|task| !used.contains(&task.id)) {
         for (index, (entry, task)) in plan.entries.iter().zip(created).enumerate() {
-            insert_mapping(conn, design_task_id, entry, index, task)?;
+            insert_mapping(conn, design_task_id, entry, index, &task.id)?;
         }
         return Ok(());
     }
@@ -84,7 +84,7 @@ pub(super) fn map_materialized_entries(
             continue;
         };
         used.insert(task.id.clone());
-        insert_mapping(conn, design_task_id, entry, index, task)?;
+        insert_mapping(conn, design_task_id, entry, index, &task.id)?;
     }
     Ok(())
 }
@@ -176,12 +176,12 @@ fn projected_description(entry: &ProjectPlanEntry, index: usize) -> String {
     stored.trim().to_owned()
 }
 
-fn insert_mapping(
+pub(super) fn insert_mapping(
     conn: &Connection,
     design_task_id: &str,
     entry: &ProjectPlanEntry,
     index: usize,
-    task: &Created,
+    task_id: &str,
 ) -> Result<()> {
     let mut projected = project_entry(entry, index);
     let (stored, _, _) = boss_engine_effort::resolve_effort_provenance_for_create(projected.description, None, None);
@@ -194,7 +194,7 @@ fn insert_mapping(
         params![
             design_task_id,
             mapping_key(entry),
-            task.id,
+            task_id,
             projected.name.trim(),
             projected.description,
             projected.effort.as_str(),

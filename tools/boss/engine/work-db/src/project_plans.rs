@@ -30,7 +30,7 @@ pub(crate) use self::correction::{
     restore_closed_correction_in_tx,
 };
 pub use self::correction::{ChangedBreakdown, CorrectionAgentNote};
-pub use self::merge_signoff::DesignPlanMergePreflight;
+pub use self::merge_signoff::{DesignPlanMergeApprovalOutcome, DesignPlanMergePreflight};
 pub(crate) use self::merge_signoff::{
     MERGE_SIGNOFF_MIGRATION_ID, attach_signoff, finalize_merge_approved_design_plan_in_tx, migrate_merge_signoff,
     project_plan_merge_approval_enabled,
@@ -185,8 +185,8 @@ pub(super) fn refuse_completion_without_plan(
     }))
 }
 
-/// Resolve a design execution, a revision of a design task, or a follow-up
-/// in a project whose design already has a materialized plan.
+/// Resolve a design execution, its revision, or a correction of an approved
+/// document, independently of the correcting task's project.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
     execution_id: &str,
@@ -210,17 +210,19 @@ pub(super) fn validation_context_for_execution(
             },
         )
         .optional()?;
-    let Some((owner_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
+    let Some((owner_task_id, kind, _project_id, pr_url, pr_head_sha)) = row else {
         anyhow::bail!("execution `{execution_id}` is not attached to a work item");
     };
-    let Some(project_id) = project_id else {
-        if kind != boss_protocol::TaskKind::Design.as_str() {
-            anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
-        }
-        anyhow::bail!("design task `{owner_task_id}` is not attached to a project");
+    let design_task_id = correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind)?;
+    let project_id: Option<String> = conn
+        .query_row("SELECT project_id FROM tasks WHERE id = ?1", [&design_task_id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .flatten();
+    let Some(project_id) = non_blank(project_id) else {
+        anyhow::bail!("design task `{design_task_id}` is not attached to a project");
     };
-    let design_task_id =
-        correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind, &project_id)?;
     // A correcting work item's PR may not be bound to its row yet; the
     // breakdown gate recorded it when it opened the correction.
     let pr_url = match non_blank(pr_url) {
@@ -1892,14 +1894,14 @@ fn execution_receives_plan_decision_in_tx(
     Ok(work_item_id == submitting_work_item_id_in_tx(tx, stored)?)
 }
 
-/// Load the stored project plan for `execution_id`'s design task (or design
-/// revision parent) when editorial approval is required under
-/// `background_coordinator_enabled`.
-fn load_design_plan_requiring_review_in_tx(
+/// Load every stored project plan for `execution_id`'s design task or for
+/// designs that work item has submitted a correction for, when editorial
+/// approval is required under `background_coordinator_enabled`.
+fn load_design_plans_requiring_review_in_tx(
     tx: &Connection,
     execution_id: &str,
     background_coordinator_enabled: bool,
-) -> Result<Option<ProjectPlanRecord>> {
+) -> Result<Vec<ProjectPlanRecord>> {
     let owner: Option<String> = tx
         .query_row(
             "SELECT work_item_id FROM work_executions WHERE id = ?1",
@@ -1908,30 +1910,18 @@ fn load_design_plan_requiring_review_in_tx(
         )
         .optional()?;
     let Some(owner) = owner else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let root = crate::chain_helpers::chain_root(tx, &owner)?;
-    let design_task_id: Option<String> = tx
-        .query_row(
-            "SELECT COALESCE(p.design_task_id, t.id)
-             FROM tasks t
-             LEFT JOIN project_plan_proposals p
-               ON p.correction_work_item_id = t.id AND p.correction_summary IS NOT NULL
-             WHERE t.id = ?1 AND (t.kind = 'design' OR p.design_task_id IS NOT NULL)",
-            [&root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(design_task_id) = design_task_id else {
-        return Ok(None);
-    };
-    let Some(stored) = load_project_plan_in_tx(tx, &design_task_id)? else {
-        return Ok(None);
-    };
-    if !project_plan_requires_editorial_approval_in_tx(tx, &stored, background_coordinator_enabled)? {
-        return Ok(None);
+    let mut plans = Vec::new();
+    for design_task_id in correction::plan_identities_in_tx(tx, &owner)? {
+        let Some(stored) = load_project_plan_in_tx(tx, &design_task_id)? else {
+            continue;
+        };
+        if project_plan_requires_editorial_approval_in_tx(tx, &stored, background_coordinator_enabled)? {
+            plans.push(stored);
+        }
     }
-    Ok(Some(stored))
+    Ok(plans)
 }
 
 /// True when the latest history round is a coordinator `Escalate` verdict
@@ -2000,28 +1990,29 @@ pub(super) fn refuse_unapproved_design_delivery_in_tx(
     execution_id: &str,
     background_coordinator_enabled: bool,
 ) -> Result<Option<String>> {
-    let Some(stored) = load_design_plan_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)?
-    else {
-        return Ok(None);
-    };
-    if stored.review.status == ProjectPlanReviewStatus::ChangesRequested {
-        let findings = if stored.review.findings.is_empty() {
-            stored
-                .review
-                .summary
-                .as_deref()
-                .unwrap_or("see editorial review feedback")
-                .to_owned()
-        } else {
-            stored.review.findings.join("; ")
-        };
-        return Ok(Some(format!(
-            "Submitted project plan has unresolved editorial review findings (round {}): {findings}. \
-             Revise the plan and resubmit with `boss propose project-plan` before declaring delivery.",
-            stored.review.round.max(1)
-        )));
+    for stored in load_design_plans_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)? {
+        if stored.review.status == ProjectPlanReviewStatus::ChangesRequested {
+            let findings = if stored.review.findings.is_empty() {
+                stored
+                    .review
+                    .summary
+                    .as_deref()
+                    .unwrap_or("see editorial review feedback")
+                    .to_owned()
+            } else {
+                stored.review.findings.join("; ")
+            };
+            return Ok(Some(format!(
+                "Submitted project plan has unresolved editorial review findings (round {}): {findings}. \
+                 Revise the plan and resubmit with `boss propose project-plan` before declaring delivery.",
+                stored.review.round.max(1)
+            )));
+        }
+        if let Some(reason) = format_plan_wait_reason(tx, &stored, execution_id)? {
+            return Ok(Some(reason));
+        }
     }
-    format_plan_wait_reason(tx, &stored, execution_id)
+    Ok(None)
 }
 
 /// Return a human-readable wait reason when `execution_id` is a run that will
@@ -2035,14 +2026,15 @@ pub(super) fn awaiting_project_plan_decision_in_tx(
     execution_id: &str,
     background_coordinator_enabled: bool,
 ) -> Result<Option<String>> {
-    let Some(stored) = load_design_plan_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)?
-    else {
-        return Ok(None);
-    };
-    if !execution_receives_plan_decision_in_tx(tx, execution_id, &stored)? {
-        return Ok(None);
+    for stored in load_design_plans_requiring_review_in_tx(tx, execution_id, background_coordinator_enabled)? {
+        if !execution_receives_plan_decision_in_tx(tx, execution_id, &stored)? {
+            continue;
+        }
+        if let Some(reason) = format_plan_wait_reason(tx, &stored, execution_id)? {
+            return Ok(Some(reason));
+        }
     }
-    format_plan_wait_reason(tx, &stored, execution_id)
+    Ok(None)
 }
 
 /// Apply the background coordinator's editorial review verdict inside the

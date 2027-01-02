@@ -6,8 +6,8 @@ use boss_protocol::{PlanEntryContinuation, TaskStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{
-    apply, clear_holds_for_design_with_events, correction_enabled, decisions, diff_plan, hold_reason,
-    load_applied_plan, open_correction_design_id, persist_applied_snapshot, place_holds, pr_label,
+    apply, clear_gate_target_in_tx, clear_holds_for_design_with_events, correction_enabled, decisions, diff_plan,
+    hold_reason, load_applied_plan, open_correction_design_ids, persist_applied_snapshot, place_holds, pr_label,
     submitting_work_item_id,
 };
 use crate::chain_helpers::chain_root;
@@ -88,6 +88,7 @@ pub(crate) fn restore_unsubmitted_corrections_for_in_tx(
     pending: &mut PendingEvents,
     work_item_id: &str,
 ) -> Result<()> {
+    clear_gate_target_in_tx(tx, work_item_id)?;
     let root = chain_root(tx, work_item_id)?;
     let designs: Vec<String> = {
         let mut stmt = tx.prepare(
@@ -143,7 +144,8 @@ pub(crate) fn restore_closed_correction_in_tx(
     work_item_id: &str,
     pr_url: &str,
 ) -> Result<()> {
-    if let Some(design_task_id) = open_correction_design_id(tx, work_item_id, pr_url)? {
+    clear_gate_target_in_tx(tx, work_item_id)?;
+    for design_task_id in open_correction_design_ids(tx, work_item_id, pr_url)? {
         restore(tx, pending, &design_task_id)?;
     }
     Ok(())
@@ -175,7 +177,13 @@ fn reconcile_one(
     };
     if merged && row.summary.is_some() {
         let pr = pr.unwrap_or_default().to_owned();
-        apply_merged_correction_in_tx(tx, pending, &root, &pr, None, background_coordinator_enabled, now)?;
+        tx.execute(
+            "UPDATE project_plan_proposals
+             SET correction_merged_pr_url = ?2, correction_merged_pr_sha = ?3
+             WHERE design_task_id = ?1",
+            params![design_task_id, pr, Option::<&str>::None],
+        )?;
+        apply_deferred_correction_in_tx(tx, pending, design_task_id, background_coordinator_enabled, now)?;
         return Ok(());
     }
     let ended = item.deleted_at.is_some() || matches!(item.status, TaskStatus::Done | TaskStatus::Archived);
@@ -199,16 +207,21 @@ pub(crate) fn reconcile_open_corrections_in_tx(
     }
     let designs: Vec<String> = {
         let mut stmt =
-            tx.prepare("SELECT design_task_id FROM project_plan_proposals WHERE correction_work_item_id IS NOT NULL")?;
+            tx.prepare("SELECT design_task_id FROM project_plan_proposals WHERE correction_work_item_id IS NOT NULL UNION SELECT design_task_id FROM project_plan_holds")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     for design_task_id in designs {
-        reconcile_one(tx, pending, &design_task_id, background_coordinator_enabled, now)?;
+        isolate_correction(tx, pending, &design_task_id, |events| {
+            reconcile_one(tx, events, &design_task_id, background_coordinator_enabled, now)?;
+            apply::settle_keep_gating_holds_in_tx(tx, events, now, Some(&design_task_id), None, None)
+        })?;
     }
-    apply::settle_keep_gating_holds_in_tx(tx, pending, now, None, None, None)?;
     for design_task_id in decisions::pending_designs(tx)? {
-        decisions::raise_next(tx, pending, &design_task_id, now)?;
+        isolate_correction(tx, pending, &design_task_id, |events| {
+            apply::settle_keep_gating_holds_in_tx(tx, events, now, Some(&design_task_id), None, None)?;
+            decisions::raise_next(tx, events, &design_task_id, now)
+        })?;
     }
     Ok(())
 }
@@ -259,6 +272,37 @@ fn raise_blocked(tx: &Transaction<'_>, design_task_id: &str, body: &str) -> Resu
     )
 }
 
+/// Keep both task writes and their staged events local to one correction.
+/// An apply failure must not undo a PR merge or another design's progress.
+fn isolate_correction<T>(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    design_task_id: &str,
+    operation: impl FnOnce(&mut PendingEvents) -> Result<T>,
+) -> Result<Option<T>> {
+    tx.execute_batch("SAVEPOINT plan_correction_apply")?;
+    let mut events = PendingEvents::new();
+    match operation(&mut events) {
+        Ok(value) => {
+            tx.execute_batch("RELEASE plan_correction_apply")?;
+            pending.append(events);
+            Ok(Some(value))
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO plan_correction_apply; RELEASE plan_correction_apply")?;
+            raise_blocked(
+                tx,
+                design_task_id,
+                &format!(
+                    "The plan correction could not be applied: {error:#}. No partial task changes were kept. \
+                 The correction remains pending and will be retried after the cause is resolved."
+                ),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
 /// Apply the open correction bound to a merged PR. A plan that has not cleared
 /// the same review as a first plan is kept pending and the owner is told.
 pub(crate) fn apply_merged_correction_in_tx(
@@ -273,23 +317,31 @@ pub(crate) fn apply_merged_correction_in_tx(
     if !correction_enabled(tx)? {
         return Ok(false);
     }
-    let Some(design_task_id) = open_correction_design_id(tx, work_item_id, pr_url)? else {
-        return Ok(false);
-    };
-    let Some(row) = open_row(tx, &design_task_id)? else {
-        return Ok(false);
-    };
-    if row.summary.is_none() {
-        restore(tx, pending, &design_task_id)?;
+    clear_gate_target_in_tx(tx, work_item_id)?;
+    let design_task_ids = open_correction_design_ids(tx, work_item_id, pr_url)?;
+    if design_task_ids.is_empty() {
         return Ok(false);
     }
-    tx.execute(
-        "UPDATE project_plan_proposals
-         SET correction_merged_pr_url = ?2, correction_merged_pr_sha = ?3
-         WHERE design_task_id = ?1",
-        params![design_task_id, pr_url, merged_head_sha],
-    )?;
-    apply_deferred_correction_in_tx(tx, pending, &design_task_id, background_coordinator_enabled, now)
+    let mut applied_any = false;
+    for design_task_id in design_task_ids {
+        let Some(row) = open_row(tx, &design_task_id)? else {
+            continue;
+        };
+        if row.summary.is_none() {
+            restore(tx, pending, &design_task_id)?;
+            continue;
+        }
+        tx.execute(
+            "UPDATE project_plan_proposals
+             SET correction_merged_pr_url = ?2, correction_merged_pr_sha = ?3
+             WHERE design_task_id = ?1",
+            params![design_task_id, pr_url, merged_head_sha],
+        )?;
+        if apply_deferred_correction_in_tx(tx, pending, &design_task_id, background_coordinator_enabled, now)? {
+            applied_any = true;
+        }
+    }
+    Ok(applied_any)
 }
 
 /// Apply a correction whose PR has merged, once its review allows it.
@@ -303,6 +355,19 @@ pub(crate) fn apply_deferred_correction_in_tx(
     if !correction_enabled(tx)? {
         return Ok(false);
     }
+    Ok(isolate_correction(tx, pending, design_task_id, |events| {
+        apply_deferred_correction(tx, events, design_task_id, background_coordinator_enabled, now)
+    })?
+    .unwrap_or(false))
+}
+
+fn apply_deferred_correction(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    design_task_id: &str,
+    background_coordinator_enabled: bool,
+    now: &str,
+) -> Result<bool> {
     let merged: Option<(String, Option<String>, String)> = tx
         .query_row(
             "SELECT correction_merged_pr_url, correction_merged_pr_sha, continues_json
@@ -433,17 +498,18 @@ pub(crate) fn reject_merged_correction_in_tx(
     Ok(())
 }
 
-/// The design task whose stored plan a card carries: a correcting work item
-/// with a submitted correction stands in for its design.
-pub(crate) fn plan_identity_in_tx(conn: &Connection, work_item_id: &str) -> Result<String> {
+/// Every design whose stored plan a card carries: a correcting work item with
+/// submitted corrections stands in for each of those designs. When none exist,
+/// the chain root itself is the identity (a design's own first plan).
+pub(crate) fn plan_identities_in_tx(conn: &Connection, work_item_id: &str) -> Result<Vec<String>> {
     let root = chain_root(conn, work_item_id)?;
-    let design = conn
-        .query_row(
-            "SELECT design_task_id FROM project_plan_proposals
-             WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL",
-            [&root],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(design.unwrap_or(root))
+    let mut stmt = conn.prepare(
+        "SELECT design_task_id FROM project_plan_proposals
+         WHERE correction_work_item_id = ?1 AND correction_summary IS NOT NULL
+         ORDER BY design_task_id",
+    )?;
+    let ids = stmt
+        .query_map([&root], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if ids.is_empty() { Ok(vec![root]) } else { Ok(ids) }
 }

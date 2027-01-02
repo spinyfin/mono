@@ -289,12 +289,15 @@ fn apply_matched(
         out.proposals.push(Proposal::changed(&prior.task, &projected));
         return Ok(task_id);
     }
-    if let Some(owner) = other_product(tx, ctx.design, projected.target_repo_remote_url.as_deref())?
-        && prior.task.product_id != owner
-    {
+    let owner = other_product(tx, ctx.design, projected.target_repo_remote_url.as_deref())?
+        .unwrap_or_else(|| ctx.design.product_id.clone());
+    if crate::project_plans::repositories::enabled(tx)? && prior.task.product_id != owner {
         let moved = create_from_entry(tx, pending, ctx, new_index)?;
         crate::parking::copy_effective_parking(tx, &task_id, &moved.id, ctx.now)?;
         archive_unstarted(tx, &task_id, ctx.pr_url, ctx.now)?;
+        // Retain the retired identity so returning entries are not rejected
+        // as duplicates of the archived task they replaced.
+        upsert_mapping(tx, &ctx.design.id, &format!("dropped:{task_id}"), &prior.task)?;
         tx.execute(
             "UPDATE project_plan_entry_tasks
              SET task_id = ?3, last_engine_name = ?4, last_engine_description = ?5,
@@ -335,8 +338,10 @@ fn apply_matched(
     if old_entry.kind != entry.kind {
         let kind = if projected.kind == TaskKind::Investigation {
             "investigation"
-        } else {
+        } else if prior.task.project_id.is_some() {
             "project_task"
+        } else {
+            "chore"
         };
         tx.execute("UPDATE tasks SET kind = ?2 WHERE id = ?1", params![task_id, kind])?;
     }
@@ -347,6 +352,9 @@ fn apply_matched(
         )?;
     }
     if old_entry.target_repo_remote_url != entry.target_repo_remote_url {
+        if projected.target_repo_remote_url.is_none() && crate::project_plans::repositories::enabled(tx)? {
+            tx.execute("DELETE FROM work_item_target_repo WHERE work_item_id = ?1", [&task_id])?;
+        }
         crate::project_plans::repositories::apply_plan_repository_in_tx(
             tx,
             pending,
