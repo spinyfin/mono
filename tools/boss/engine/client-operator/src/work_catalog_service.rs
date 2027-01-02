@@ -12,7 +12,7 @@ use boss_protocol_client_operator::v1::{
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{caller_peer_pid, operator_read, read, read_policy, resolve_work_item};
+use crate::read::{caller_peer_pid, map_frontend_error_event, operator_read, read, read_policy, resolve_work_item};
 
 /// Per-operation caller policies for `WorkCatalogService`.
 pub const POLICIES: &[MethodPolicy] = &[
@@ -66,14 +66,11 @@ impl WorkCatalogService for WorkCatalogServiceImpl {
             .dispatch_local_request(peer_pid, FrontendRequest::GetSelectedProduct)
             .await
             .map_err(|error| *error)?;
+        let event = map_frontend_error_event(event).map_err(|error| *error)?;
         match event {
             FrontendEvent::SelectedProductResult { state } => Ok(Response::new(GetSelectedProductResponse {
                 state: Some(selected_product_to_proto(&state)),
             })),
-            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                Err(Status::failed_precondition(message))
-            }
-            FrontendEvent::WorkerTierDenied { denial } => Err(Status::permission_denied(denial.message)),
             other => Err(Status::internal(format!(
                 "unexpected GetSelectedProduct response: {other:?}"
             ))),

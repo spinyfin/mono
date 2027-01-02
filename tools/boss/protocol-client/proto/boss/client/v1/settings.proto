@@ -36,7 +36,7 @@ service SettingsService {
   rpc RunRetentionPass(RunRetentionPassRequest) returns (RunRetentionPassResponse);
 
   // One composed read for `bossctl state`: pause, automation, health subset,
-  // focus, and coordinator config. Replaces the five older socket requests.
+  // focus, and coordinator config.
   rpc GetDispatchState(GetDispatchStateRequest) returns (GetDispatchStateResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
