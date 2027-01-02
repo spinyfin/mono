@@ -1820,8 +1820,8 @@ pub(super) fn url_less_push_output_confirms_update(output: &str) -> bool {
 /// publication evidence a finishing head is compared against; when the
 /// output names no commit the caller records only that a push was observed.
 fn pushed_ref_sha_from_push_output(output: &str) -> Option<String> {
-    if let Some(head) = pr_status::parse_published_head(output) {
-        return Some(head);
+    if let Some(published) = pr_status::parse_published_announcement(output) {
+        return Some(published.sha);
     }
     let as_sha = |value: &str| -> Option<String> {
         let sha = value.trim();

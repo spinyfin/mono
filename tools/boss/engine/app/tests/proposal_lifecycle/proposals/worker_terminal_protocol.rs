@@ -153,6 +153,9 @@ fn make_revision(fx: &mut WorkerFixture) {
     )
     .unwrap();
     db.set_execution_pr_head_before(&execution.id, "before").unwrap();
+    // The fake head verifier reports `oid` as the published head; record the
+    // Stop-confirmed contribution the delivering revision has in production.
+    db.set_revision_stop_contributed_head(&execution.id, "oid").unwrap();
     fx.execution_id = execution.id;
     fx.work_item_id = revision.id;
     fx.server_state
