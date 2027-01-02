@@ -90,7 +90,8 @@ impl WorkerCompletionHandler {
                     .staged_pr_urls
                     .get_entry(&execution.id)
                     .is_some_and(|entry| entry.finalization_armed)
-                || self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false);
+                || (self.verified_push_evidence_enabled()
+                    && self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false));
             let (probe_text, fingerprint, proceed_outcome) = match bound_pr_url {
                 Some(_) if published => (
                     crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
@@ -176,7 +177,7 @@ impl WorkerCompletionHandler {
         if self
             .background_children_tracker
             .intent(&execution.id)
-            .is_none_or(|intent| intent.fingerprint != declaration_fingerprint)
+            .is_none_or(|intent| self.verified_push_evidence_enabled() && intent.fingerprint != declaration_fingerprint)
         {
             // Binding a PR removes the produce-a-PR intent. Retain this question
             // even during the initial silence window: an idle prompt emits no

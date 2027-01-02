@@ -1,240 +1,108 @@
-//! Push-time verification and durable recording of worker-pushed commits.
-//!
-//! When a worker runs a publishing command (`cube pr create`, `cube pr update`,
-//! or `jj git push` on a revision), the engine independently checks GitHub for
-//! the current pull request head OID and checks the execution's leased local
-//! workspace (`::@`) for that commit before persisting an
-//! [`crate::work::ExecutionVerifiedPush`] row. Neither worker text claims,
-//! timing, nor branch names alone can manufacture push evidence.
-
+//! Attribute successful ref updates observed in publication tool results.
 use super::*;
 
-fn same_pr_url(left: &str, right: &str) -> bool {
-    let left_trimmed = left.trim();
-    let right_trimmed = right.trim();
-    let left_norm = boss_github::pr_url::canonical_pr_url(left_trimmed);
-    let right_norm = boss_github::pr_url::canonical_pr_url(right_trimmed);
-    left_norm.as_deref().unwrap_or(left_trimmed) == right_norm.as_deref().unwrap_or(right_trimmed)
-}
-
-fn announced_head_matches(announced: &str, live_head: &str) -> bool {
-    let announced = announced.trim();
-    let live_head = live_head.trim();
-    !announced.is_empty()
-        && !live_head.is_empty()
-        && (live_head.eq_ignore_ascii_case(announced)
-            || (announced.len() >= 7
-                && live_head.len() >= announced.len()
-                && live_head[..announced.len()].eq_ignore_ascii_case(announced)))
+/// A successful Cube push emits this receipt only after the transport reports
+/// an actual update. Read-only head announcements are deliberately insufficient.
+fn publication_ref_update(output: &str) -> Option<(&str, &str)> {
+    let mut receipts = output.lines().filter_map(|line| {
+        let mut words = line.strip_prefix("cube ref-update ")?.split_whitespace();
+        let before = words.next()?;
+        let after = words.next()?;
+        let full_sha = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        (words.next().is_none() && full_sha(before) && full_sha(after) && before != after).then_some((before, after))
+    });
+    let receipt = receipts.next()?;
+    receipts.next().is_none().then_some(receipt)
 }
 
 impl WorkerCompletionHandler {
-    /// Independently verify and durably record a commit just pushed by
-    /// `execution_id`, retiring any stale pre-push revision nudges on success.
-    pub async fn verify_and_record_push_after_capture(
+    pub(super) fn verified_push_evidence_enabled(&self) -> bool {
+        self.work_db
+            .merge_intent_failed_repair_push_evidence_enabled()
+            .unwrap_or(false)
+    }
+
+    /// The progress-event adapter supplies the observed command status and
+    /// transport receipt, rather than interpreting workspace ancestry as a push.
+    pub async fn verify_publication_after_capture(
+        &self,
+        execution_id: &str,
+        output: &str,
+        succeeded: bool,
+        pr_url: &str,
+    ) -> Option<crate::work::ExecutionVerifiedPush> {
+        if !succeeded || !self.verified_push_evidence_enabled() {
+            return None;
+        }
+        let (before, after) = publication_ref_update(output)?;
+        self.verify_and_record_push_after_capture(execution_id, Some(after), Some(pr_url), Some(before))
+            .await
+    }
+
+    pub(super) async fn verify_and_record_push_after_capture(
         &self,
         execution_id: &str,
         announced_head: Option<&str>,
         observed_pr_url: Option<&str>,
+        replaced_head: Option<&str>,
     ) -> Option<crate::work::ExecutionVerifiedPush> {
-        let execution = match self.work_db.get_execution(execution_id) {
-            Ok(execution) => execution,
-            Err(err) => {
-                tracing::debug!(
-                    execution_id,
-                    ?err,
-                    "verified_push: execution unknown; skipping push verification",
-                );
-                return None;
-            }
-        };
-
-        let pr_url = if matches!(
-            execution.kind,
-            ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation | ExecutionKind::ConflictResolution
-        ) {
-            let Some(bound) = self.resolve_bound_pr_url(&execution) else {
-                tracing::debug!(
-                    execution_id,
-                    "verified_push: revision execution has no bound PR URL; skipping",
-                );
-                return None;
-            };
-            if let Some(observed) = observed_pr_url.map(str::trim).filter(|s| !s.is_empty())
-                && !same_pr_url(observed, &bound)
-            {
-                tracing::warn!(
-                    execution_id,
-                    observed_pr_url = observed,
-                    bound_pr_url = %bound,
-                    "verified_push: observed PR URL does not match revision's bound PR; refusing push record",
-                );
-                return None;
-            }
-            bound
-        } else if let Some(verified) = self
-            .verified_staged_pr_url(execution_id, &execution, "push-time commit verification")
-            .await
-        {
-            verified
-        } else {
-            self.resolve_bound_pr_url(&execution)?
-        };
-
-        let repo_slug = match parse_repo_slug(&execution.repo_remote_url).or_else(|_| parse_repo_slug(&pr_url)) {
-            Ok(slug) => slug,
-            Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    ?err,
-                    "verified_push: could not parse repo slug; skipping push verification",
-                );
-                return None;
-            }
-        };
-        let Some(pr_number) = pr_number_from_url(&pr_url) else {
-            tracing::warn!(
-                execution_id,
-                pr_url = %pr_url,
-                "verified_push: could not parse PR number; skipping push verification",
-            );
-            return None;
-        };
-
-        let live_head = match self
-            .branch_verifier
-            .fetch_pr_head_oid_fresh(&repo_slug, pr_number)
-            .await
-        {
-            Ok(oid) => oid.trim().to_owned(),
-            Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    ?err,
-                    "verified_push: live PR head OID query failed; refusing unverified push record",
-                );
-                return None;
-            }
-        };
-        if live_head.is_empty() {
+        if !self.verified_push_evidence_enabled() {
             return None;
         }
-
-        if let Some(announced) = announced_head.map(str::trim).filter(|s| !s.is_empty())
-            && !announced_head_matches(announced, &live_head)
-        {
-            tracing::warn!(
-                execution_id,
-                pr_url = %pr_url,
-                announced_head = announced,
-                live_head = %live_head,
-                "verified_push: announced push SHA does not match live GitHub PR head; refusing push record",
-            );
+        let after = announced_head.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let before = replaced_head.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        if before == after {
             return None;
         }
-
-        let is_local = execution
+        let execution = self.work_db.get_execution(execution_id).ok()?;
+        // A remote host's free-text claim has no engine-controlled transport
+        // observation. Until that host provides one, fail closed even with a SHA.
+        if execution
             .host_id
             .as_deref()
             .map(str::trim)
-            .is_none_or(|host| host.is_empty() || host == "local");
-        if is_local {
-            let Some(workspace_path) = execution
-                .workspace_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                tracing::warn!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    "verified_push: local execution has no workspace_path; refusing push record",
-                );
-                return None;
-            };
-            match self
-                .workspace_diff_verifier
-                .workspace_holds_pushed_commit(Path::new(workspace_path), &live_head)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::warn!(
-                        execution_id,
-                        pr_url = %pr_url,
-                        live_head = %live_head,
-                        workspace_path,
-                        "verified_push: live PR head is not in this execution's workspace ancestry; refusing push record",
-                    );
-                    return None;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        execution_id,
-                        pr_url = %pr_url,
-                        live_head = %live_head,
-                        workspace_path,
-                        ?err,
-                        "verified_push: workspace ancestry verification failed; refusing push record",
-                    );
-                    return None;
-                }
-            }
-        } else {
-            // Remote host workspaces cannot be read locally: require the
-            // worker's publication command output to name the exact SHA GitHub
-            // now reports on the PR head.
-            let Some(announced) = announced_head.map(str::trim).filter(|s| !s.is_empty()) else {
-                tracing::debug!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    host_id = ?execution.host_id,
-                    "verified_push: remote push had no announced commit SHA; skipping",
-                );
-                return None;
-            };
-            if !announced_head_matches(announced, &live_head) {
-                return None;
-            }
-        }
-
-        match self
-            .work_db
-            .record_verified_execution_push(execution_id, &pr_url, &live_head)
+            .is_some_and(|h| !h.is_empty() && h != "local")
         {
-            Ok(Some(recorded)) => {
+            return None;
+        }
+        let pr_url = self.resolve_bound_pr_url(&execution)?;
+        if boss_github::pr_url::canonical_pr_url(observed_pr_url?) != boss_github::pr_url::canonical_pr_url(&pr_url) {
+            return None;
+        }
+        let repo_slug = parse_repo_slug(&execution.repo_remote_url).ok()?;
+        let pr_number = pr_number_from_url(&pr_url)?;
+        let workspace = Path::new(execution.workspace_path.as_deref()?);
+        if !self
+            .workspace_diff_verifier
+            .workspace_holds_pushed_commit(workspace, after)
+            .await
+            .ok()?
+        {
+            return None;
+        }
+        // GitHub can briefly serve the old head after a successful transport.
+        // Retry both errors and mismatches, without accepting a different head.
+        for attempt in 0..3 {
+            if !self.verified_push_evidence_enabled() {
+                return None;
+            }
+            if self
+                .branch_verifier
+                .fetch_pr_head_oid_fresh(&repo_slug, pr_number)
+                .await
+                .is_ok_and(|head| head.trim() == after)
+            {
+                let recorded = self
+                    .work_db
+                    .record_verified_execution_ref_update(execution_id, &pr_url, before, after)
+                    .ok()??;
                 self.retire_pre_push_unpublished_nudge(execution_id);
-                tracing::info!(
-                    execution_id,
-                    pr_url = %recorded.pr_url,
-                    head_before = ?recorded.head_before,
-                    head_after = %recorded.head_after,
-                    start_replaced = recorded.start_replaced,
-                    "verified_push: recorded durable engine-verified execution push",
-                );
-                Some(recorded)
+                return Some(recorded);
             }
-            Ok(None) => {
-                tracing::debug!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    live_head = %live_head,
-                    "verified_push: PR head did not advance from prior recorded head; nothing recorded",
-                );
-                None
-            }
-            Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    pr_url = %pr_url,
-                    live_head = %live_head,
-                    ?err,
-                    "verified_push: failed to persist verified execution push",
-                );
-                None
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
+        None
     }
 }

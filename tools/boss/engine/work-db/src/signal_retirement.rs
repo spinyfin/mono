@@ -297,8 +297,18 @@ pub(crate) fn clear_resolved_signal_in_tx(
     } else {
         CREATED_VIA_MERGE_CONFLICT_PREFIX
     };
-    let revisions = crate::conflict_res::open_revisions_of_ended_attempts(conn, table, prefix, "", item)?;
-    if !task_transitioned && !retire && !signal_cleared && !label_cleared && revisions.is_empty() {
+    let no_signal_change = !task_transitioned && !retire && !signal_cleared && !label_cleared;
+    let revisions = if no_signal_change && !crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)? {
+        Vec::new()
+    } else {
+        crate::conflict_res::open_revisions_of_ended_attempts(conn, table, prefix, "", item)?
+    };
+    if !task_transitioned
+        && !retire
+        && !signal_cleared
+        && !label_cleared
+        && (!crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)? || revisions.is_empty())
+    {
         tracing::info!(
             work_item_id = item,
             pr_url = pr,
@@ -921,3 +931,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod push_switch_tests;

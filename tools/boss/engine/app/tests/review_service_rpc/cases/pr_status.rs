@@ -26,6 +26,7 @@ use tokio::net::UnixStream;
 use super::super::{pr_status, review};
 
 mod first_ci;
+mod verified_push;
 use boss_engine_merge_poller::{
     MergeProbe, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
@@ -50,6 +51,10 @@ struct PrFixture {
 
 impl PrFixture {
     fn new_with_probe(probe: Option<Arc<dyn MergeProbe>>) -> Self {
+        Self::new_with_overrides(ServerStateOverrides::builder().maybe_merge_probe(probe).build())
+    }
+
+    fn new_with_overrides(overrides: ServerStateOverrides) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let cfg = Arc::new(RuntimeConfig::from_parts(
             boss_engine_runtime::config::WorkConfig::builder()
@@ -58,8 +63,7 @@ impl PrFixture {
                 .build(),
             None,
         ));
-        let server_state =
-            TestServer::from_config(cfg, ServerStateOverrides::builder().maybe_merge_probe(probe).build());
+        let server_state = TestServer::from_config(cfg, overrides);
         let db = &server_state.work_db;
 
         let product = boss_engine_runtime::test_support::create_test_product(db);

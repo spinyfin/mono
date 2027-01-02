@@ -1346,10 +1346,12 @@ impl WorkerCompletionHandler {
     }
 
     pub(super) fn execution_has_published_push_evidence(&self, execution: &crate::work::WorkExecution) -> bool {
-        self.staged_pr_urls
-            .get_entry(&execution.id)
-            .is_some_and(|entry| entry.finalization_armed)
-            || self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false)
+        self.verified_push_evidence_enabled()
+            && (self
+                .staged_pr_urls
+                .get_entry(&execution.id)
+                .is_some_and(|entry| entry.finalization_armed)
+                || self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false))
     }
 
     /// Retire any retained pre-push revision nudge ("you haven't pushed to the
@@ -1357,6 +1359,9 @@ impl WorkerCompletionHandler {
     /// so a later quiet sweep cannot trip `fail_for_unproductive_nudges` on a
     /// stale pre-push premise.
     pub(super) fn retire_pre_push_unpublished_nudge(&self, execution_id: &str) {
+        if !self.verified_push_evidence_enabled() {
+            return;
+        }
         let Some(fingerprint) = self
             .background_children_tracker
             .intent(execution_id)

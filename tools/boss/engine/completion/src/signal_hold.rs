@@ -199,11 +199,6 @@ impl WorkerCompletionHandler {
         let Ok(latest_blocker) = self.latest_blocker_epoch(execution) else {
             return false;
         };
-        if let Ok(Some(push)) = self.work_db.latest_verified_execution_push(&execution.id)
-            && latest_blocker.is_none_or(|blocked_at| push.recorded_at > blocked_at)
-        {
-            return true;
-        }
         if !Self::primary_delivery_kind(execution) {
             return false;
         }

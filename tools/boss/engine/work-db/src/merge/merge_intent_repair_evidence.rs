@@ -252,15 +252,16 @@ pub(crate) fn connected(
     head: &str,
     visiting: &mut std::collections::HashSet<String>,
 ) -> Result<bool> {
+    if !visiting.insert(head.to_owned()) {
+        return Ok(false);
+    }
     if intent.approved_head_sha.as_deref() == Some(head)
         || crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
         || (crate::merge_intent_continuation::review_fix_settlement_enabled_in(conn)?
-            && crate::merge_intent_continuation::merge_intent_review_fix_head_accounted_in(conn, intent, head)?)
+            && crate::merge_intent_continuation::review_fix_head_connected_in(conn, intent, head, visiting)?)
     {
+        visiting.remove(head);
         return Ok(true);
-    }
-    if !visiting.insert(head.to_owned()) {
-        return Ok(false);
     }
     for run in runs_naming(conn, intent, head)? {
         if run.missing().is_none() && connected(conn, intent, run.start.as_deref().unwrap(), visiting)? {

@@ -950,7 +950,7 @@ async fn verify_and_record_push_after_capture_requires_both_remote_and_workspace
         .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::without_pushed_commit());
     assert!(
         outside_handler
-            .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr))
+            .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
             .await
             .is_none()
     );
@@ -963,7 +963,7 @@ async fn verify_and_record_push_after_capture_requires_both_remote_and_workspace
         .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty());
     assert!(
         handler
-            .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr))
+            .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr), Some(head_1))
             .await
             .is_none()
     );
@@ -972,7 +972,7 @@ async fn verify_and_record_push_after_capture_requires_both_remote_and_workspace
     // When both GitHub and the leased workspace confirm the push, durable push
     // evidence is recorded and chains cleanly across multiple pushes.
     let first = handler
-        .verify_and_record_push_after_capture(&execution_id, Some(&head_1[..8]), Some(pr))
+        .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
         .await
         .expect("first verified push recorded");
     assert_eq!(first.head_before.as_deref(), Some(head_0));
@@ -980,7 +980,7 @@ async fn verify_and_record_push_after_capture_requires_both_remote_and_workspace
 
     verifier.set_fresh_head_oid(Ok(head_2.into())).await;
     let second = handler
-        .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr))
+        .verify_and_record_push_after_capture(&execution_id, Some(head_2), Some(pr), Some(head_1))
         .await
         .expect("second verified push recorded");
     assert_eq!(second.head_before.as_deref(), Some(head_1));
@@ -1054,7 +1054,7 @@ async fn pre_push_revision_nudge_retires_after_verified_push_instead_of_replayin
     );
 
     handler
-        .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr))
+        .verify_and_record_push_after_capture(&execution_id, Some(head_1), Some(pr), Some(head_0))
         .await
         .expect("verified push recorded");
     assert!(
@@ -1064,69 +1064,55 @@ async fn pre_push_revision_nudge_retires_after_verified_push_instead_of_replayin
 }
 
 #[tokio::test]
-async fn stale_propose_blocked_before_verified_push_yields_while_later_blocker_holds() {
-    let workspace = tempdir().unwrap();
-    let pr = "https://github.com/spinyfin/mono/pull/2070";
-    let head_0 = "1111111111111111111111111111111111111111";
-    let head_1 = "2222222222222222222222222222222222222222";
-    let (_dir, db, _, revision_id, execution_id) = revision_fixture(workspace.path(), pr, head_0);
+async fn repair_blocker_holds_even_after_verified_push() {
+    for (blocked_at, enabled) in [(100, false), (300, false), (100, true), (300, true)] {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/2070";
+        let head_0 = "1111111111111111111111111111111111111111";
+        let head_1 = "2222222222222222222222222222222222222222";
+        let (_dir, db, _, revision_id, execution_id) = revision_fixture(workspace.path(), pr, head_0);
 
-    let store = super::harness_feature_flags(workspace.path().join("signal-flags.toml"));
-    store
-        .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, true)
-        .unwrap();
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_feature_flags(Arc::new(store));
+        let store = super::harness_feature_flags(workspace.path().join("signal-flags.toml"));
+        store
+            .set(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG, true)
+            .unwrap();
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_feature_flags(Arc::new(store));
 
-    let blocked = db
-        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-            execution_id: &execution_id,
-            work_item_id: &revision_id,
-            kind: boss_protocol::ProposalKind::Blocked,
-            idempotency_key: "blk-1",
-            payload_json: r#"{"reason":"transient remote glitch"}"#,
-        })
-        .unwrap()
-        .unwrap()
-        .proposal;
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE worker_proposals SET created_at = '100' WHERE id = ?1",
-            [&blocked.id],
-        )
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_attention_items SET created_at = '100' WHERE execution_id = ?1",
-            [&execution_id],
-        )
-        .unwrap();
+        let blocked = db
+            .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: boss_protocol::ProposalKind::Blocked,
+                idempotency_key: "blk-1",
+                payload_json: r#"{"reason":"transient remote glitch"}"#,
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE worker_proposals SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![blocked.id, blocked_at.to_string()],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_attention_items SET created_at = ?2 WHERE execution_id = ?1",
+                rusqlite::params![execution_id, blocked_at.to_string()],
+            )
+            .unwrap();
 
-    // A verified push recorded *after* the blocker supersedes it at turn end.
-    db.record_verified_execution_push_at(&execution_id, pr, head_1, 200)
-        .unwrap()
-        .unwrap();
-    let execution = db.get_execution(&execution_id).unwrap();
-    assert!(
-        handler.settle_worker_signal(&execution, true).await.is_none(),
-        "older propose blocked must not fail a repair run that later pushed a verified fix"
-    );
-    assert!(
-        !db.get_execution(&execution_id).unwrap().status.is_terminal(),
-        "execution must remain live after an older blocker yields to a later verified push"
-    );
-
-    // A blocker raised *after* the push still settles the run as failed.
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE work_attention_items SET created_at = '300' WHERE execution_id = ?1",
-            [&execution_id],
-        )
-        .unwrap();
-    assert!(handler.settle_worker_signal(&execution, true).await.is_some());
-    assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+        // Publication is not evidence that the reported blocker was resolved.
+        db.record_verified_execution_push_at(&execution_id, pr, head_1, 200)
+            .unwrap()
+            .unwrap();
+        db.set_merge_intent_failed_repair_push_evidence(enabled).unwrap();
+        let execution = db.get_execution(&execution_id).unwrap();
+        assert!(handler.settle_worker_signal(&execution, true).await.is_some());
+        assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    }
 }

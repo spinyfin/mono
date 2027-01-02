@@ -1101,6 +1101,18 @@ async fn dispatch_live_worker_state_outcome_inner(
         if let Some(feed) =
             pr_url_capture_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
         {
+            let succeeded = !stale_event
+                && command_outcome_feed_for_execution(server_state, run_id, tool_name, tool_input, tool_response)
+                    .is_some_and(|outcome| outcome.command == feed.command && outcome.exit_code == 0);
+            if boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command)
+                && let Some(published) = pr_status::parse_published_announcement(&feed.output_text)
+                && let Some(pr_url) = published.pr_url.as_deref()
+            {
+                server_state
+                    .completion_handler
+                    .verify_publication_after_capture(run_id, &feed.output_text, succeeded, pr_url)
+                    .await;
+            }
             pr_status::forget_superseded_publication(&server_state.work_db, run_id, &feed.command, &feed.output_text);
             // Direct pushes need not print a URL or a verified SHA. Invalidate
             // conservatively so uncertain push forms do not leave an old CI
@@ -1233,7 +1245,6 @@ async fn dispatch_live_worker_state_outcome_inner(
                                 pr_url,
                             );
                         }
-                        let observed_push_url = published_url.or_else(|| candidates.first().cloned());
                         match outcome {
                             boss_engine_completion::pr_url_capture::RecordCommandObservationOutcome::Bound
                             | boss_engine_completion::pr_url_capture::RecordCommandObservationOutcome::Armed
@@ -1264,15 +1275,6 @@ async fn dispatch_live_worker_state_outcome_inner(
                                     handler
                                         .verify_staged_pr_url_after_capture(&execution_id, finalization_armed)
                                         .await;
-                                    if finalization_armed && !pushed_nothing {
-                                        handler
-                                            .verify_and_record_push_after_capture(
-                                                &execution_id,
-                                                published.as_deref(),
-                                                observed_push_url.as_deref(),
-                                            )
-                                            .await;
-                                    }
                                     server.broadcast_live_worker_states().await;
                                 });
                             }
@@ -1283,19 +1285,6 @@ async fn dispatch_live_worker_state_outcome_inner(
                                     finalization_armed,
                                     "pr_url_capture: re-observation left staged PR URL candidates unchanged",
                                 );
-                                if finalization_armed && !pushed_nothing {
-                                    let handler = Arc::clone(&server_state.completion_handler);
-                                    let execution_id = run_id.to_owned();
-                                    boss_task_scope::spawn(async move {
-                                        handler
-                                            .verify_and_record_push_after_capture(
-                                                &execution_id,
-                                                published.as_deref(),
-                                                observed_push_url.as_deref(),
-                                            )
-                                            .await;
-                                    });
-                                }
                             }
                         }
                     }
@@ -1318,22 +1307,6 @@ async fn dispatch_live_worker_state_outcome_inner(
                         }
                         _ => {}
                     }
-                }
-            } else if boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
-                && !pr_status::publication_pushed_nothing(&feed.output_text)
-            {
-                let execution_id = run_id;
-                if let Ok(execution) = server_state.work_db.get_execution(execution_id)
-                    && execution.kind == boss_work_db::ExecutionKind::RevisionImplementation
-                {
-                    server_state.background.staged_revision_pushes.record(execution_id);
-                    let handler = Arc::clone(&server_state.completion_handler);
-                    let execution_id = execution_id.to_owned();
-                    boss_task_scope::spawn(async move {
-                        handler
-                            .verify_and_record_push_after_capture(&execution_id, None, None)
-                            .await;
-                    });
                 }
             }
         }

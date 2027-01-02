@@ -774,3 +774,50 @@ fn broken_chain_identifies_the_failed_run_id_status_and_missing_record() {
     assert_eq!(chained.run_status.as_deref(), Some("failed"));
     assert_eq!(chained.broken_at_head, FIX_1);
 }
+
+#[test]
+fn cyclic_failed_findings_pushes_terminate_without_an_approved_start() {
+    let f = fixture();
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = NULL WHERE id = ?1", [&f.task])
+        .unwrap();
+    let revision = f.revision(format!("{CREATED_VIA_PR_REVIEW_PREFIX}cycle"));
+    let run =
+        f.db.create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    f.db.set_execution_pr_head_before(&run, FIX_1).unwrap();
+    let at = f.intent.requested_at.parse::<i64>().unwrap() + 5;
+    f.db.record_verified_execution_push_at(&run, PR, FIX_2, at)
+        .unwrap()
+        .unwrap();
+    f.db.record_verified_execution_push_at(&run, PR, FIX_1, at + 1)
+        .unwrap()
+        .unwrap();
+    f.db.record_worker_failure(&run, "failed after reverting push").unwrap();
+    assert!(!f.db.merge_intent_review_fix_head_accounted(&f.intent, FIX_1).unwrap());
+    assert!(!f.accounts_for(FIX_2));
+}
+
+#[test]
+fn review_scope_revision_fallback_is_valid_with_push_evidence_disabled() {
+    let f = fixture();
+    f.db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
+    assert!(
+        f.db.active_merge_remediation_review_scope(&f.task, PR, OUTSIDE, None)
+            .unwrap()
+            .is_none()
+    );
+    let revision = f.revision(format!("{CREATED_VIA_CI_FIX_PREFIX}scope"));
+    let scope =
+        f.db.active_merge_remediation_review_scope(&f.task, PR, OUTSIDE, Some(&revision))
+            .unwrap();
+    assert!(scope.is_some());
+}

@@ -2096,6 +2096,16 @@ pub(crate) fn merge_intent_review_fix_head_accounted_in(
     intent: &MergeIntent,
     head: &str,
 ) -> Result<bool> {
+    let mut visiting = std::collections::HashSet::from([head.trim().to_owned()]);
+    review_fix_head_connected_in(conn, intent, head, &mut visiting)
+}
+
+pub(crate) fn review_fix_head_connected_in(
+    conn: &Connection,
+    intent: &MergeIntent,
+    head: &str,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<bool> {
     let head = head.trim();
     if head.is_empty() {
         return Ok(false);
@@ -2146,14 +2156,7 @@ pub(crate) fn merge_intent_review_fix_head_accounted_in(
         )?
         .collect::<rusqlite::Result<_>>()?;
     for start in starts.into_iter().flatten() {
-        if start != head
-            && crate::merge_intent_repair_evidence::connected(
-                conn,
-                intent,
-                &start,
-                &mut std::collections::HashSet::new(),
-            )?
-        {
+        if start != head && crate::merge_intent_repair_evidence::connected(conn, intent, &start, visiting)? {
             return Ok(true);
         }
     }
@@ -2308,7 +2311,7 @@ pub(crate) fn active_merge_remediation_review_scope_in(
                      AND p.pr_url = ?6
                      AND TRIM(p.head_after) = ?4)"
     } else {
-        ""
+        "OR (?6 IS NULL AND 0)"
     };
     let revision_accounted: bool = !conflict_accounted
         && !ci_accounted

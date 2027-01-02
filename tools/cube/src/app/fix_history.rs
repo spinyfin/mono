@@ -43,7 +43,10 @@ pub(super) fn publish_protected(
     let ancestor = super::pr::jj_commit_id(runner, &ctx.cwd, &format!("present({before}) & ancestors({head})"))?;
     if !ancestor.trim().is_empty() {
         validate_outgoing_commits(runner, &ctx.cwd, before, &head)?;
-        push_append(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &head)?;
+        let output = push_append(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &head)?;
+        if transport_updated_ref(&output, &ctx.branch, before, &head) {
+            eprintln!("cube ref-update {before} {head}");
+        }
         return Ok(ProtectedPublish::Appended);
     }
     let fetched_body;
@@ -209,22 +212,56 @@ pub(super) fn push_append(
     remote: &str,
     branch: &str,
     head: &str,
-) -> Result<()> {
+) -> Result<String> {
     let git_dir = super::pr_head::store_git_dir(cwd)?;
     let git_dir_str = git_dir.display().to_string();
     let refspec = format!("{head}:refs/heads/{branch}");
-    super::stage::run_stage(&format!("pushing branch `{branch}`"), || {
+    let output = super::stage::run_stage(&format!("pushing branch `{branch}`"), || {
         super::jj::run_jj_push(
             runner,
             &RealCommandRunner::invocation(
                 cwd,
                 "git",
-                &["--git-dir", &git_dir_str, "push", "--no-force", remote, &refspec],
+                &[
+                    "--git-dir",
+                    &git_dir_str,
+                    "push",
+                    "--porcelain",
+                    "--no-force",
+                    remote,
+                    &refspec,
+                ],
             ),
         )
         .map_err(|e| CubeError::InvalidArgument(format!("failed to push branch `{branch}`: {e}")))
     })?;
-    super::jj::import_after_git_push(runner, cwd)
+    super::jj::import_after_git_push(runner, cwd)?;
+    Ok(output)
+}
+
+/// Porcelain reports the server's actual replaced ref, unlike a pre-push read.
+/// Ignore up-to-date, rejected, new-ref and unexpected-range reports.
+pub(super) fn transport_updated_ref(output: &str, branch: &str, before: &str, after: &str) -> bool {
+    output.lines().any(|line| {
+        let mut fields = line.split('\t');
+        if fields.next() != Some(" ") {
+            return false;
+        }
+        let Some(refs) = fields.next() else {
+            return false;
+        };
+        if refs.rsplit_once(':').map(|(_, target)| target) != Some(format!("refs/heads/{branch}").as_str()) {
+            return false;
+        }
+        let Some((old, new)) = fields
+            .next()
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.split_once(".."))
+        else {
+            return false;
+        };
+        old.len() >= 7 && new.len() >= 7 && before.starts_with(old) && after.starts_with(new) && before != after
+    })
 }
 
 pub(super) fn validate_rewrite_reason(reason: Option<&str>, body: &str) -> Result<()> {

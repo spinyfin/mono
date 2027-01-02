@@ -28,7 +28,16 @@ fn append_push_preserves_prior_commits_and_refuses_rewrites_and_concurrent_updat
     f.jj(&f.ws, &["new", original.trim(), "-m", "Fix CI"]);
     std::fs::write(f.ws.join("fix.txt"), "CI fix\n").unwrap();
     let first = f.jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
-    publish(&first).unwrap();
+    let output = publish(&first).unwrap();
+    assert!(
+        crate::app::fix_history::transport_updated_ref(&output, "fix", original.trim(), first.trim()),
+        "{output}"
+    );
+    let noop = publish(&first).unwrap();
+    assert!(
+        !crate::app::fix_history::transport_updated_ref(&noop, "fix", original.trim(), first.trim()),
+        "{noop}"
+    );
     f.jj(&f.ws, &["new", "-m", "Fix review finding"]);
     std::fs::write(f.ws.join("review.txt"), "review fix\n").unwrap();
     let second = f.jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
@@ -153,6 +162,7 @@ fn push_append_uses_bounded_timeout_and_retries_transient_transport_error() {
         "--git-dir",
         git_dir_str.as_str(),
         "push",
+        "--porcelain",
         "--no-force",
         "origin",
         "deadbeef:refs/heads/fix",
@@ -194,6 +204,7 @@ fn push_append_does_not_retry_non_fast_forward_rejection() {
         "--git-dir",
         git_dir_str.as_str(),
         "push",
+        "--porcelain",
         "--no-force",
         "origin",
         "deadbeef:refs/heads/fix",
@@ -413,4 +424,26 @@ fn publish_protected_refuses_conflicted_commit_at_tip_and_below_tip_without_push
         "no git push may be issued when an ancestor is conflicted: {:?}",
         runner.git_calls.borrow()
     );
+}
+
+#[test]
+fn transport_receipt_requires_an_actual_update_of_the_expected_ref() {
+    use crate::app::fix_history::transport_updated_ref;
+    let before = "1111111111111111111111111111111111111111";
+    let after = "2222222222222222222222222222222222222222";
+    assert!(transport_updated_ref(
+        " \tlocal:refs/heads/fix\t1111111..2222222\n",
+        "fix",
+        before,
+        after
+    ));
+    for output in [
+        "=\tlocal:refs/heads/fix\t[up to date]",
+        "!\tlocal:refs/heads/fix\t[rejected]",
+        " \tlocal:refs/heads/fix\t3333333..2222222",
+        " \tlocal:refs/heads/other\t1111111..2222222",
+        "Nothing changed.",
+    ] {
+        assert!(!transport_updated_ref(output, "fix", before, after), "{output}");
+    }
 }

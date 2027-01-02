@@ -1,8 +1,8 @@
 //! Durable engine-verified push records tied to an execution and commit.
 //!
-//! Recorded at push time only after the engine independently confirms both
-//! that the remote pull request head equals `head_after` and (for local runs)
-//! that `head_after` is present in the execution's leased workspace ancestry.
+//! Production records require an observed successful transport ref transition,
+//! an exact match against the run's preceding head, fresh GitHub confirmation,
+//! and presence in the local leased workspace ancestry.
 //! Separating push provenance from run completion allows merge-intent repair
 //! accounting to recognize a commit an automatic repair run proved it pushed
 //! even if that run was later marked failed.
@@ -89,6 +89,35 @@ impl WorkDb {
         head_after: &str,
         recorded_at: i64,
     ) -> Result<Option<ExecutionVerifiedPush>> {
+        self.record_verified_push_in(execution_id, pr_url, head_after, recorded_at, None)
+    }
+
+    /// Record the exact ref transition reported by a successful transport.
+    /// Refuse gaps even when the root task has not observed the outside push yet.
+    pub fn record_verified_execution_ref_update(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<Option<ExecutionVerifiedPush>> {
+        self.record_verified_push_in(
+            execution_id,
+            pr_url,
+            after,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+            Some(before),
+        )
+    }
+
+    fn record_verified_push_in(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        head_after: &str,
+        recorded_at: i64,
+        replaced_head: Option<&str>,
+    ) -> Result<Option<ExecutionVerifiedPush>> {
         let execution_id = execution_id.trim();
         let pr_url = pr_url.trim();
         let head_after = head_after.trim();
@@ -98,6 +127,9 @@ impl WorkDb {
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if replaced_head.is_some() && !crate::flags::merge_intent_failed_repair_push_evidence_enabled(&tx)? {
+            return Ok(None);
+        }
 
         let Some((pr_head_before, baseline_absorbed)): Option<(Option<String>, bool)> = tx
             .query_row(
@@ -136,6 +168,14 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
+
+        if let Some(replaced) = replaced_head {
+            if !crate::flags::merge_intent_failed_repair_push_evidence_enabled(&tx)?
+                || prior_verified_after.as_deref().or(pr_head_before.as_deref()) != Some(replaced)
+            {
+                return Ok(None);
+            }
+        }
 
         let (mut head_before, mut start_replaced) = match prior_verified_after {
             Some(prior) => (Some(prior), false),

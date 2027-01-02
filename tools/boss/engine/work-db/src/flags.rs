@@ -4,7 +4,7 @@ boss_feature_flags::declare_flags! {
     pub const MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "merge_intent_failed_repair_push_evidence",
         category: "merge",
-        description: "Accept durable engine-verified push records from automatic repair runs when deciding whether a merge request's PR head is accounted for, even if the repair run later failed. DEFAULT ON. Turn off to require repair runs to reach completed status.",
+        description: "Accept durable engine-verified push records from automatic repair runs when deciding whether a merge request's PR head is accounted for, even if the repair run later failed. DEFAULT ON. Turn off to stop push verification and its GitHub reads, ignore stored push evidence in completion and nudges, restore completed-only merge accounting, and restore the previous moot-revision retirement order. Repair blockers always remain binding.",
         default_enabled: true,
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
