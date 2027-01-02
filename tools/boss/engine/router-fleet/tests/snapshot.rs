@@ -20,6 +20,36 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
+/// UTC `YYYY-MM-DD` for `epoch_s`. Kiro plan fixtures use this so the reset
+/// date stays in the current period: `conservative_date_reset_epoch` is noon
+/// UTC the following day, and a hardcoded date becomes a past reset.
+fn utc_ymd(epoch_s: i64) -> String {
+    let z = epoch_s.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn kiro_reset_date(now: i64) -> String {
+    utc_ymd(now)
+}
+
+#[test]
+fn utc_ymd_matches_unix_epoch_calendar_dates() {
+    assert_eq!(utc_ymd(0), "1970-01-01");
+    assert_eq!(utc_ymd(1_700_000_000), "2023-11-14");
+    assert_eq!(utc_ymd(1_798_891_200), "2027-01-02");
+}
+
 fn all_on_split() -> DriverTrafficSplit {
     DriverTrafficSplit {
         claude: 15,
@@ -195,7 +225,8 @@ fn empty_store_lists_every_fleet_driver_without_windows_or_holds() {
 fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
     let db = open_db();
     let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
-    let entry = kiro_plan(now - 30, 20.07, 9326.0, 100.0, "2027-01-01");
+    let reset = kiro_reset_date(now);
+    let entry = kiro_plan(now - 30, 20.07, 9326.0, 100.0, &reset);
     insert(&db, entry.clone());
     snapshot_now(&db, now, vec![entry]);
 
@@ -212,7 +243,7 @@ fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
     assert_eq!(window.credits_total_milli, Some(9_326_000));
     assert_eq!(window.extra_credits_milli, 0);
     assert!(!window.extra_credits_measured);
-    assert_eq!(window.resets_at_date.as_deref(), Some("2027-01-01"));
+    assert_eq!(window.resets_at_date.as_deref(), Some(reset.as_str()));
     assert!(window.reset_is_bound);
     assert_eq!(window.resets_at_epoch_s, None);
     assert_eq!(window.status, SampleStatus::Fresh);
@@ -222,7 +253,7 @@ fn kiro_plan_retains_milli_amounts_and_date_reset_as_pacing_without_a_hold() {
 fn kiro_keeps_the_last_usable_plan_reading_after_a_later_failure() {
     let db = open_db();
     let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
-    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
+    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, &kiro_reset_date(now)));
     insert(&db, unavailable(DRIVER_SLUG_KIRO, now - 10));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
     let window = &fleet.drivers[DRIVER_SLUG_KIRO].windows[0];
@@ -493,8 +524,11 @@ fn shared_gemini_worker_hours_count_agy_3p_as_auxiliary() {
 fn kiro_billing_period_change_marks_the_burn_interval() {
     let db = open_db();
     let now = boss_engine_router::conservative_date_reset_epoch("2027-01-01").unwrap() - 86_400;
-    insert(&db, kiro_plan(now - 120, 20.07, 9326.0, 0.2, "2027-01-01"));
-    insert(&db, kiro_plan(now - 30, 2597.52, 9326.0, 27.9, "2027-02-01"));
+    insert(
+        &db,
+        kiro_plan(now - 120, 20.07, 9326.0, 0.2, &utc_ymd(now - 40 * 86_400)),
+    );
+    insert(&db, kiro_plan(now - 30, 2597.52, 9326.0, 27.9, &kiro_reset_date(now)));
     let fleet = load_fleet_snapshot(&db, now).unwrap();
     let interval = fleet
         .burn_intervals
