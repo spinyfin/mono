@@ -25,10 +25,10 @@
   },
   {
     "question_type": "multiple_choice",
-    "prompt": "The breakdown has twenty PRs, above the usual ten. Which version should be built?",
+    "prompt": "The breakdown has seventeen PRs, above the usual ten. Which version should be built?",
     "choices": [
-      "All twenty (recommended)",
-      "Nineteen: leave out review carry-over, so stacked PRs are re-reviewed after every landing"
+      "All seventeen (recommended)",
+      "Sixteen: leave out review carry-over, so stacked PRs are re-reviewed after every landing"
     ],
     "anchor": "open-questions-for-the-owner"
   }
