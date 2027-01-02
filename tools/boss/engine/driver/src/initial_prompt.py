@@ -202,13 +202,16 @@ def ready_for_prompt(view, raw, paste_enabled, markers, starting_markers):
 
 
 def readiness_unmet(view, raw, paste_enabled, markers, starting_markers,
-                    now, ready_since=None, settings_watch=None, pre_gate=None):
+                    now, ready_since=None, settings_watch=None, pre_gate=None,
+                    pending_empty=True):
     """Name every admission condition, without putting the private brief in logs."""
     unmet = []
     if not raw:
         unmet.append("terminal raw mode")
     if not paste_enabled:
         unmet.append("bracketed paste mode")
+    if not pending_empty:
+        unmet.append("unsent pending input")
     visible = view.tail()
     if not any(marker in visible for marker in markers):
         unmet.append("ready composer marker")
@@ -780,7 +783,12 @@ class PreBriefGateRunner:
         if self.phase == "setup_paste":
             if not pending_empty or not composer_ready:
                 if now >= self.deadline:
-                    raise TimeoutError(f"driver composer not ready for setup command within {self.stage_timeout}s")
+                    raise TimeoutError(
+                        f"driver composer not ready for setup command within {self.stage_timeout}s"
+                        + readiness_unmet(view, raw, paste_enabled, markers, starting_markers,
+                                          now, self.ready_since, pre_gate=self,
+                                          pending_empty=pending_empty)
+                    )
                 return b"", False
             cmd = self.setup_commands[self.setup_index]
             self.setup_baseline_len = len(self.stream_tail)
@@ -836,7 +844,12 @@ class PreBriefGateRunner:
         if self.phase == "handshake_paste":
             if not pending_empty or not composer_ready:
                 if now >= self.deadline:
-                    raise TimeoutError(f"driver composer not ready for check line within {self.stage_timeout}s")
+                    raise TimeoutError(
+                        f"driver composer not ready for check line within {self.stage_timeout}s"
+                        + readiness_unmet(view, raw, paste_enabled, markers, starting_markers,
+                                          now, self.ready_since, pre_gate=self,
+                                          pending_empty=pending_empty)
+                    )
                 return b"", False
             self.handshake_baseline_len = len(self.stream_tail)
             self.sent_at = now

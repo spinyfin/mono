@@ -1089,6 +1089,47 @@ impl ExecutionRunner for PaneSpawnRunner {
         workspace_path: &Path,
         cube_change_id: Option<&str>,
     ) -> Result<RunOutcome> {
+        // A failure before `start_worker` proves no launcher ran, so no brief
+        // bytes can have reached a composer. Mark it for the coordinator's
+        // bounded pre-brief launch retry. Errors after the spawn request stay
+        // unmarked unless launcher evidence proves no delivery.
+        let start_requested = std::sync::atomic::AtomicBool::new(false);
+        let result = self
+            .run_execution_inner(
+                worker_id,
+                execution,
+                work_item,
+                workspace_path,
+                cube_change_id,
+                &start_requested,
+            )
+            .await;
+        match result {
+            Err(error)
+                if !start_requested.load(std::sync::atomic::Ordering::Acquire)
+                    // Deliberate credential holds and provider waits have
+                    // their own re-entry paths; they are not launch failures
+                    // to retry.
+                    && !error.is::<crate::driver::DriverCredentialsUnavailable>()
+                    && !error.is::<crate::work::DriverAllocationWait>() =>
+            {
+                Err(error.context(boss_execution_contracts::BriefNotAttempted))
+            }
+            other => other,
+        }
+    }
+}
+
+impl PaneSpawnRunner {
+    async fn run_execution_inner(
+        &self,
+        worker_id: &str,
+        execution: &WorkExecution,
+        work_item: &WorkItem,
+        workspace_path: &Path,
+        cube_change_id: Option<&str>,
+        start_requested: &std::sync::atomic::AtomicBool,
+    ) -> Result<RunOutcome> {
         // How long each step before the pane exists took. Reported with
         // "pane spawned for execution", so a slow spawn names its step.
         let spawn_began = std::time::Instant::now();
@@ -1504,6 +1545,21 @@ impl ExecutionRunner for PaneSpawnRunner {
             &launch_options,
         );
         spawn_plan.env.push(checkleft_gate_env);
+        // The initial-prompt launcher reads runtime kill switches (such as
+        // composer_frame_readiness) through the resolved flags file. Local
+        // workers do not receive it from host-execution the way remote
+        // workers do, so export it into the launcher's environment here.
+        let flags_env = crate::driver::github_repo_admin_guard::FEATURE_FLAGS_PATH_ENV;
+        if !spawn_plan
+            .env
+            .iter()
+            .any(|directive| matches!(directive, crate::driver::EnvDirective::Set(key, _) if key == flags_env))
+        {
+            spawn_plan.env.push(crate::driver::EnvDirective::Set(
+                flags_env.to_owned(),
+                self.feature_flags.path().display().to_string(),
+            ));
+        }
         // Cube commands the worker runs always coalesce fetches, whatever the
         // ambient environment says.
         spawn_plan.env.push(crate::driver::EnvDirective::Unset(
@@ -1679,6 +1735,7 @@ impl ExecutionRunner for PaneSpawnRunner {
         self.work_db.begin_prompt_confirmation(&execution.id)?;
         let pane_start_began = std::time::Instant::now();
         never_reached.disarm();
+        start_requested.store(true, std::sync::atomic::Ordering::Release);
         let started = spawner
             .start_worker(
                 StartWorkerInput::builder()

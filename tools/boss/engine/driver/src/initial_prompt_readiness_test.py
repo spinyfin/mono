@@ -119,6 +119,27 @@ class ReadinessReplay(unittest.TestCase):
                               "settings log settle", "pre-brief gate (composer)", "readiness stability"):
                 self.assertIn(condition, reason)
 
+    def test_pre_brief_paste_timeouts_name_pending_input_and_composer_conditions(self):
+        for phase in ("setup_paste", "handshake_paste"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                gate_path = pathlib.Path(directory) / "pre-brief-gate.json"
+                gate_path.write_text(json.dumps({
+                    "setup_commands": [{"text": "/setup"}],
+                    "handshake_prompt": "check line",
+                }))
+                gate = launcher.PreBriefGateRunner(gate_path, 0, 1)
+                gate.phase = phase
+                gate.deadline = 0
+                view = launcher.TerminalTail()
+                view.feed(b"booting")
+                with self.assertRaises(TimeoutError) as caught:
+                    gate.step(1, view, True, True, MARKERS, [], False,
+                             lambda *args, **fields: None)
+                message = str(caught.exception)
+                self.assertIn("unsent pending input", message)
+                self.assertIn("ready composer marker", message)
+                self.assertIn(f"pre-brief gate ({phase})", message)
+
     def test_full_footer_still_times_out_without_paste_mode(self):
         result = self.relay(screen(FOOTERS[2]), MARKERS, paste=False)
         self.assertIn("bracketed paste mode", result["error"])

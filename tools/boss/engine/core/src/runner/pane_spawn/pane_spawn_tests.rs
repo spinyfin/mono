@@ -805,6 +805,95 @@ async fn retired_instruction_channel_absence_agy() {
     assert_driver_retired_instruction_channel_absence("agy", None, false).await;
 }
 
+/// The launcher reads runtime kill switches from `BOSS_FEATURE_FLAGS_PATH`.
+/// Local agy launches must receive the engine's resolved flags file, or the
+/// `composer_frame_readiness` rollback keeps the new marker active.
+#[tokio::test]
+async fn agy_launch_exports_resolved_flags_file_and_launcher_uses_footer_only_markers() {
+    use crate::feature_flags::FeatureFlagsStore;
+    use crate::work::CreateExecutionInput;
+
+    let env_dir = TempDir::new().unwrap();
+    let workspace = env_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (spawner, weak, cfg, work_db) = spawn_test_env_for_driver(&env_dir, "agy");
+    let flags_path = env_dir.path().join("feature-flags.toml");
+    std::fs::write(&flags_path, "composer_frame_readiness = false\n").unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(flags_path.clone()));
+    flags.load().unwrap();
+
+    let product = create_test_product(&work_db);
+    let chore = work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Agy composer kill switch")
+                .driver("agy")
+                .build(),
+        )
+        .unwrap();
+    let execution = work_db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .repo_remote_url("git@github.com:org/repo.git")
+                .cube_lease_id("lease-1")
+                .workspace_path(workspace.to_string_lossy())
+                .build(),
+        )
+        .unwrap();
+
+    let runner = PaneSpawnRunner::new(cfg, work_db.clone(), flags);
+    bind_runner(&runner, weak, &spawner);
+    runner.set_boss_event_path(
+        PathBuf::from(std::env::var_os("BOSS_TEST_EVENT_SHIM").expect("Bazel provides boss-event"))
+            .canonicalize()
+            .unwrap(),
+    );
+    runner
+        .run_execution(
+            "worker-1",
+            &execution,
+            &WorkItem::Chore(chore),
+            &workspace,
+            Some("change-1"),
+        )
+        .await
+        .unwrap();
+
+    let launch_script = std::fs::read_to_string(workspace.join(".boss/initial-input.sh")).unwrap();
+    assert!(
+        launch_script.contains(&format!("BOSS_FEATURE_FLAGS_PATH='{}'", flags_path.display())),
+        "{launch_script}"
+    );
+
+    let control = crate::driver::AgyDriver::default().delivery_home(&workspace, &execution.id);
+    let check = r#"
+import importlib.util
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("launcher", root / "initial-prompt.py")
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+config = json.loads((root / "initial-prompt.json").read_text())
+markers = launcher.readiness_markers(config)
+expected = [marker.encode() for marker in config["agent_markers"]]
+assert markers == expected, (markers, expected)
+"#;
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(check)
+        .arg(&control)
+        .env("BOSS_FEATURE_FLAGS_PATH", &flags_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// A GitHub that serves one fixed `BOSS.md` at one fixed sha.
 struct FixedBossMd {
     sha: &'static str,

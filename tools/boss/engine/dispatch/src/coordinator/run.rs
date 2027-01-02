@@ -1091,7 +1091,8 @@ impl ExecutionCoordinator {
                                 execution_id = %execution.id,
                                 work_item_id = %execution.work_item_id,
                                 is_slot_busy,
-                                "skipping demote for pr_review, slot-busy, or blocking-dialog spawn failure",
+                                retrying,
+                                "skipping demote for pr_review, slot-busy, blocking-dialog, or retried spawn failure",
                             );
                         }
                         self.publisher
@@ -1111,9 +1112,10 @@ impl ExecutionCoordinator {
                                 )
                                 .await;
                         }
-                        // A pane-spawn failure is terminal — the execution is
-                        // now `failed` and the workspace has been released. If
-                        // this was an automation triage run, the matching
+                        // A pane-spawn failure is terminal only when no launch
+                        // retry was scheduled: the execution is now `failed`
+                        // and the workspace has been released. If this was an
+                        // automation triage run, the matching
                         // `automation_runs` row is still sitting at the
                         // pessimistic `failed_will_retry` that the scheduler
                         // stamped when it dispatched the triage execution.
