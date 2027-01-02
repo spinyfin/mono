@@ -826,7 +826,7 @@ fn register_one_fixture_pass<C: CompletionRequests + 'static>(
     fixture_event: PollRequest,
     passes: Arc<PollCallbacks<C>>,
 ) {
-    let _ = boss_engine_callback_loops::spawn_custom(
+    drop(boss_engine_callback_loops::spawn_custom(
         boss_engine_callback_loops::TaskScope,
         boss_engine_callback_loops::RegistrationSpec::new(
             name,
@@ -843,7 +843,7 @@ fn register_one_fixture_pass<C: CompletionRequests + 'static>(
             )
         },
         |_| std::future::pending(),
-    );
+    ));
 }
 
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`.
