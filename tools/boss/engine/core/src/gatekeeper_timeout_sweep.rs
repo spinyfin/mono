@@ -199,10 +199,8 @@ pub fn spawn_loop_with_interval(
 impl GatekeeperTimeoutSweep {
     /// Whether the feature flag governing `trigger_kind` is enabled.
     ///
-    /// Ordinary follow-up candidate reviews are retired.
-    /// Use [`Self::is_feature_enabled_for_event`] for a specific event so
-    /// `deferred-scope:` origin reviews stay active on `background_coordinator`
-    /// alone.
+    /// `CandidateReview` is enabled per event, only for `deferred-scope:`
+    /// origins; use [`Self::is_feature_enabled_for_event`] for a specific event.
     pub fn is_feature_enabled(&self, trigger_kind: boss_protocol::GatekeeperTriggerKind) -> bool {
         match trigger_kind {
             GatekeeperTriggerKind::FleetEpisode => self

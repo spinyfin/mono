@@ -52,8 +52,8 @@ use boss_execution_contracts::ExecutionPublisher;
 
 use crate::merge_poller::{PrLifecycleProbe, stored_pr_number};
 use crate::work::{
-    ConflictDeferralEnd, ConflictDeferralRecord, ConflictResolution, ConflictResolutionInsertInput, PendingMergeCheck,
-    WorkDb,
+    CONFLICT_DEFERRAL_ARM_DEFERRED, ConflictDeferralEnd, ConflictDeferralRecord, ConflictResolution,
+    ConflictResolutionInsertInput, PendingMergeCheck, WorkDb,
 };
 
 /// What the detection path should do with a conflicting PR.
@@ -251,10 +251,11 @@ pub(crate) async fn gate(
     }
 }
 
-/// Label a freshly inserted resolution attempt with whether the conflict was
-/// deferred at detection time.
+/// Label a freshly inserted resolution attempt as
+/// [`CONFLICT_DEFERRAL_ARM_DEFERRED`]. Every resolution attempt receives this
+/// label when first stamped.
 pub(crate) fn label_attempt(work_db: &WorkDb, attempt: &ConflictResolution) {
-    if let Err(err) = work_db.stamp_conflict_resolution_deferral_arm(&attempt.id, "deferred") {
+    if let Err(err) = work_db.stamp_conflict_resolution_deferral_arm(&attempt.id, CONFLICT_DEFERRAL_ARM_DEFERRED) {
         tracing::warn!(
             attempt_id = %attempt.id,
             ?err,

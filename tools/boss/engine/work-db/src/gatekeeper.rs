@@ -2309,8 +2309,8 @@ impl WorkDb {
     }
 
     /// Atomically promote every active `candidate_review` event to
-    /// `passthrough_unavailable` (used when `candidate_tasks` is disabled at
-    /// runtime while `background_coordinator` stays on).
+    /// `passthrough_unavailable` (used when `background_coordinator` is
+    /// disabled at runtime).
     pub fn promote_active_candidate_review_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
         self.promote_active_gatekeeper_events_unavailable_for_trigger(
             GatekeeperTriggerKind::CandidateReview,
@@ -2318,8 +2318,8 @@ impl WorkDb {
         )
     }
 
-    /// Fail-open ordinary follow-up `candidate_review` events when
-    /// ordinary candidate intake is retired, leaving `deferred-scope:` origin reviews
+    /// Fail-open `candidate_review` events that do not review a
+    /// `deferred-scope:` origin candidate, leaving deferral-origin reviews
     /// queued for `background_coordinator`.
     pub fn fail_open_ordinary_candidate_review_events(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
         self.promote_active_gatekeeper_events_unavailable(
