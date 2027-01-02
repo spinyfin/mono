@@ -665,11 +665,6 @@ pub fn has_controlling_terminal(pid: libc::pid_t) -> bool {
     boss_host_execution::process::has_controlling_terminal(pid)
 }
 
-/// Read the OS snapshot (`ppid`, `start`, `command`) for `pid`.
-pub fn inspect_process(pid: libc::pid_t) -> io::Result<ProcessSnapshot> {
-    process_snapshot(pid)
-}
-
 /// Read `ppid` and `command` for an ancestry walk. On macOS this uses
 /// `PROC_PIDT_SHORTBSDINFO`, which is not same-user-restricted, so a
 /// non-root engine can see root-owned `login` and `launchd` ancestors.

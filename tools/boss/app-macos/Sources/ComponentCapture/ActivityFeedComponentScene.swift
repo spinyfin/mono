@@ -276,6 +276,7 @@ enum ActivityFeedComponentScene {
             "busy-day", "reported-titles", "single", "empty", "error", "filtered", "all-products", "new-events",
             "disabled", "question-decisions", "expanded", "expanded-plain", "started-worker-only",
             "started-coordinator", "created-origins-before", "created-origins-after",
+            "wording-before", "wording-after",
         ],
         makeView: { context in
             AnyView(makeView(state: context.state ?? "busy-day", size: context.size))
@@ -304,6 +305,26 @@ enum ActivityFeedComponentScene {
     static func feedState(_ state: String) -> ActivityFeedState {
         let busy = ActivityFeedFixtures.busyDay()
         switch state {
+        case "wording-before", "wording-after":
+            let after = state == "wording-after"
+            let titles = after
+                ? ["Someone archived an investigation", "Origin unavailable (legacy item)",
+                   "You created an investigation in the app", "Agent on Source item created an investigation",
+                   "Coordinator resumed work on an investigation"]
+                : ["You archived this work item", "Work item created",
+                   "You created a investigation in the app", "Agent on Source item created a investigation",
+                   "Coordinator resumed work on a investigation"]
+            let events = titles.enumerated().map { index, title in
+                ActivityFeedFixtures.event(
+                    ledger: Int64(300 + index),
+                    kind: index == 0 ? "work_item_archived"
+                        : (index == 4 ? "work_item_resumed" : "work_item_created"),
+                    title: title,
+                    item: .init(id: "wording_\(index)", shortID: Int64(6000 + index),
+                                name: "Investigate connection failures"),
+                    at: ActivityFeedFixtures.today(Int64(3600 * (12 + index))))
+            }
+            return ActivityFeedFixtures.loaded(events)
         case "reported-titles":
             return ActivityFeedFixtures.loaded(ActivityFeedFixtures.reportedTitles())
         case "single":

@@ -376,6 +376,13 @@ pub fn work_item_kind_noun(kind: &str) -> &'static str {
     }
 }
 
+/// A work item kind with its indefinite article for use in sentences.
+pub fn work_item_kind_with_article(kind: &str) -> String {
+    let noun = work_item_kind_noun(kind);
+    let article = if noun == "investigation" { "an" } else { "a" };
+    format!("{article} {noun}")
+}
+
 /// The single wording used for a work item's origin in the feed, the task
 /// details and the CLI. Assembled summaries keep their specific origin
 /// (plan, review, trigger); anything without one falls back to the recorded
@@ -395,19 +402,19 @@ pub fn direct_creation_sentence(
     kind: &str,
     source_task_label: Option<&str>,
 ) -> String {
-    let noun = work_item_kind_noun(kind);
+    let noun = work_item_kind_with_article(kind);
     match creator_kind {
         WorkProvenanceCreatorKind::HumanCli => {
-            format!("You created a {noun} from the command line")
+            format!("You created {noun} from the command line")
         }
-        WorkProvenanceCreatorKind::HumanApp => format!("You created a {noun} in the app"),
-        WorkProvenanceCreatorKind::CoordinatorChat => format!("Coordinator created a {noun}"),
+        WorkProvenanceCreatorKind::HumanApp => format!("You created {noun} in the app"),
+        WorkProvenanceCreatorKind::CoordinatorChat => format!("Coordinator created {noun}"),
         WorkProvenanceCreatorKind::Worker => match source_task_label {
-            Some(label) if !label.trim().is_empty() => format!("Agent on {label} created a {noun}"),
-            _ => format!("Agent created a {noun}"),
+            Some(label) if !label.trim().is_empty() => format!("Agent on {label} created {noun}"),
+            _ => format!("Agent created {noun}"),
         },
         WorkProvenanceCreatorKind::BackgroundCoordinator => {
-            format!("Background coordinator created a {noun}")
+            format!("Background coordinator created {noun}")
         }
         WorkProvenanceCreatorKind::LegacyUnknown => match created_via.map(str::trim) {
             Some("cli" | "bossctl") => "Created from the command line".to_owned(),

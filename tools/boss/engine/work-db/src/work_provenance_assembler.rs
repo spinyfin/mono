@@ -1779,11 +1779,11 @@ fn try_assemble_human_and_cli(ctx: &AssemblyContext<'_>) -> Option<WorkProvenanc
             .or(legacy_worker_exec_id);
         if let Some(src_id) = source_work_item_id {
             let (src, label) = work_item_source(src_id, pf);
-            let noun = boss_protocol::work_item_kind_noun(task.kind.as_str());
+            let noun = boss_protocol::work_item_kind_with_article(task.kind.as_str());
             draft.push_text("Agent on ");
             draft.push_source(src, label.clone());
-            draft.push_text(&format!(" created a {noun}"));
-            draft.summary = format!("Agent on {label} created a {noun}");
+            draft.push_text(&format!(" created {noun}"));
+            draft.summary = format!("Agent on {label} created {noun}");
             if let Some(exec_id) = source_execution_id {
                 draft.sources.push(WorkProvenanceSource::WorkerExecution {
                     execution_id: exec_id.to_owned(),
