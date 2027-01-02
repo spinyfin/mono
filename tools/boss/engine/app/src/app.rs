@@ -2139,6 +2139,9 @@ impl ServerState {
             completion_handler.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             sweep_host_for_state.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             repair_review_agent.bind(weak_self.clone());
+            sweep_host_for_state.set_live_worker_notifier(Arc::new(probe_dispatch::WeakServerStateWorkerNotifier(
+                weak_self.clone(),
+            )));
 
             ServerState::builder()
                 .work_db(work_db)
@@ -2652,84 +2655,6 @@ impl ServerState {
 
     fn bump_work_revision(&self) -> u64 {
         self.work_revision.fetch_add(1, Ordering::SeqCst) + 1
-    }
-}
-
-/// Enable the transient-recovery sweep to nudge a live idle worker via
-/// the same tmux pane-input path that `bossctl agents send` uses.
-/// `Arc<ServerState>` can then be coerced to `Arc<dyn WorkerNudger>`.
-#[async_trait]
-impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
-    async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String> {
-        self.send_input_to_worker(run_id, text)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    async fn resume_failed_turn_worker(
-        &self,
-        run_id: &str,
-        text: String,
-        skip_interrupt: bool,
-    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
-        self.resume_kiro_turn_verified(run_id, text, skip_interrupt).await
-    }
-
-    async fn settle_failed_turn_worker(&self, run_id: &str) -> Result<(), String> {
-        self.settle_pending_kiro_resume(run_id)
-            .await
-            .map_err(|error| format!("{error:#}"))
-    }
-
-    async fn resume_throttled_turn_worker(
-        &self,
-        run_id: &str,
-        text: String,
-    ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
-        use boss_engine_runtime::transient_recovery::ResumeTurnError;
-        let control = self
-            .boundary_control_for_run(run_id)
-            .ok_or_else(|| ResumeTurnError::WorkerLost("no native boundary control".into()))?;
-        // The throttled turn already ended; Escape cannot settle Kiro's
-        // un-started placeholder prompt, so release it instead of interrupting.
-        if !control
-            .input_ready()
-            .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?
-        {
-            control
-                .prepare_throttled_turn_retry()
-                .map_err(|error| ResumeTurnError::Resumable(error.to_string()))?;
-        }
-        self.resume_kiro_turn_verified(run_id, text, true).await
-    }
-
-    fn feature_enabled(&self, flag: &str) -> bool {
-        self.feature_flags.is_enabled(flag)
-    }
-
-    async fn interrupt_credit_worker(&self, run_id: &str) -> Result<(), String> {
-        self.interrupt_worker_pane(run_id)
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    async fn capture_worker(&self, run_id: &str) -> Result<String, String> {
-        let session = self
-            .worker_registry
-            .pane_for_run(run_id)
-            .and_then(|pane| pane.tmux_session_name)
-            .ok_or_else(|| "no local worker pane".to_owned())?;
-        self.tmux_for_pane_delivery(run_id)
-            .map_err(|error| error.to_string())?
-            .capture_pane(&session)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn broadcast_live_states(&self) {
-        ServerState::broadcast_live_worker_states(self).await;
     }
 }
 

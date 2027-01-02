@@ -305,18 +305,20 @@ async fn settle_parked_trunk_intent(
         product_id,
         pr_url: pr_url.to_owned(),
     };
-    let started = boss_engine_runtime::conflict_watch::resolve_conflict(
-        work_db,
-        server_state.publisher.as_ref(),
-        &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
-        &candidate,
-        &probe,
-        boss_engine_runtime::conflict_watch::ConflictSignal::Verdict {
-            source: boss_work_db::merge_conflict_handoff::ConflictSource::MergeClick,
-            colliding_pr: None,
-        },
-    )
-    .await;
+    let started = server_state
+        .sweep_host
+        .resolve_conflict(
+            work_db,
+            server_state.publisher.as_ref(),
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+            &candidate,
+            &probe,
+            boss_engine_runtime::conflict_watch::ConflictSignal::Verdict {
+                source: boss_work_db::merge_conflict_handoff::ConflictSource::MergeClick,
+                colliding_pr: None,
+            },
+        )
+        .await;
     tracing::info!(%work_item_id, %pr_url, ?started, "merge_when_ready: conflict resolution requested for a queue-parked PR");
     false
 }
