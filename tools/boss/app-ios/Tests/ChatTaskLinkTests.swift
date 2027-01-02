@@ -81,4 +81,46 @@ final class ChatTaskLinkTests: XCTestCase {
         if case .unavailable = ChatTaskDestination.resolve(id, products: [product], cards: []) {
         } else { XCTFail("Absent items must not open an empty sheet") }
     }
+
+    func testTaskReferenceRouting() {
+        let qualifiedTask = "boss/T" + "42"
+        let qualifiedTaskURL = URL(string: "boss-work-item://reveal/" + qualifiedTask)!
+        XCTAssertEqual(ChatTaskDestination.taskReference(from: qualifiedTaskURL), qualifiedTask)
+
+        let webURL = URL(string: "https://example.com/" + qualifiedTask)!
+        XCTAssertNil(ChatTaskDestination.taskReference(from: webURL))
+
+        for nonTask in ["T" + "42", "boss/P" + "42", "P" + "42"] {
+            let url = URL(string: "boss-work-item://reveal/" + nonTask)!
+            XCTAssertNil(ChatTaskDestination.taskReference(from: url), "Expected nil for \(nonTask)")
+        }
+    }
+
+    func testProductLookupAndMissingProductMessages() {
+        var withoutSlug = Boss_Client_V1_ProductSummary()
+        withoutSlug.productID = "prod-legacy"
+        var withSlug = Boss_Client_V1_ProductSummary()
+        withSlug.productID = "prod-boss"
+        withSlug.slug = "boss"
+        let id = "boss/T" + "42"
+
+        XCTAssertNil(ChatTaskDestination.product(for: id, in: []))
+        XCTAssertNil(ChatTaskDestination.product(for: id, in: [withoutSlug]))
+        XCTAssertNil(ChatTaskDestination.product(for: "T" + "42", in: [withSlug]))
+        XCTAssertEqual(
+            ChatTaskDestination.product(for: id, in: [withoutSlug, withSlug])?.productID,
+            "prod-boss"
+        )
+
+        let emptyMessage = ChatTaskDestination.missingProductMessage(in: [])
+        XCTAssertTrue(emptyMessage.contains("product list"), "Unexpected empty message: \(emptyMessage)")
+
+        let legacyMessage = ChatTaskDestination.missingProductMessage(in: [withoutSlug])
+        XCTAssertTrue(legacyMessage.contains("Update Boss"), "Unexpected legacy message: \(legacyMessage)")
+
+        XCTAssertEqual(
+            ChatTaskDestination.missingProductMessage(in: [withSlug]),
+            "Unknown product."
+        )
+    }
 }

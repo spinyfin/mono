@@ -1,6 +1,7 @@
 #if targetEnvironment(simulator)
 import BossClientProtocol
 import Foundation
+import SwiftUI
 import UIKit
 
 /// Opt-in, network-free Simulator exercise of the real chat scroll view.
@@ -262,6 +263,31 @@ enum ChatKeyboardSendProbe {
 
     private static func descendants(_ view: UIView) -> [UIView] {
         [view] + view.subviews.flatMap(descendants)
+    }
+}
+
+/// Opt-in Simulator probe that invokes the timeline's `@Environment(\.openURL)`
+/// inside `ChatStableScrollView`'s `UIHostingController` and records whether
+/// the detail sheet opens.
+/// Run with --capture-scene tabs-chat --capture-task-link-probe.
+@MainActor
+enum ChatTaskLinkProbe {
+    static func run(openURL: OpenURLAction, url: URL) async {
+        var resultName = "unknown"
+        openURL(url) { accepted in
+            resultName = accepted ? "handled" : "systemAction"
+        }
+        try? await Task.sleep(for: .seconds(2))
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        let sheetPresented = windows.contains { $0.rootViewController?.presentedViewController != nil }
+        let report: [String: Any] = [
+            "url": url.absoluteString,
+            "openURLCallbackResult": resultName,
+            "sheetPresented": sheetPresented,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL.documentsDirectory.appending(path: "chat-task-link-probe.json"))
+        }
     }
 }
 #endif
