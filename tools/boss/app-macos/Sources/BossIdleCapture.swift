@@ -137,7 +137,11 @@ final class BossIdleScenario {
     /// with replayed traffic: the batch is emitted on the main thread as the key
     /// is queued, and the key is inserted only after that batch has been
     /// delivered and laid out. `scheduleMs` is then the wait behind both.
-    func measureTyping(seconds: Double = 5, forceQueued: Bool = false) async throws -> AppIdleTypingSample {
+    ///
+    /// `extraKeyWork` runs on the main thread inside each key's measured insert,
+    /// so a test can show that added work or blocking is counted.
+    func measureTyping(seconds: Double = 5, forceQueued: Bool = false,
+                       extraKeyWork: (@MainActor (_ key: Int) -> Void)? = nil) async throws -> AppIdleTypingSample {
         guard let host = window.contentView,
               let input = CoordinatorChatPerformanceFixture.textView(in: host), input.isEditable,
               model.isConnected, model.coordinatorChat.isConnected else {
@@ -154,6 +158,7 @@ final class BossIdleScenario {
         var workCpuMs: [Double] = []
         var insertMs: [Double] = []
         var layoutMs: [Double] = []
+        var priorities: [Int] = []
         let watchdog = AppIdleTypingWatchdog()
         defer { _ = watchdog.finish() }
         let probe = try AppIdleMeasurement()
@@ -162,12 +167,14 @@ final class BossIdleScenario {
             let started = DispatchTime.now().uptimeNanoseconds
             let cpuBefore = try? mainThread.seconds()
             let timing = watchdog.measure(key: latencies.count) {
+                extraKeyWork?(latencies.count)
                 input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             } layout: {
                 host.layoutSubtreeIfNeeded()
             }
             let cpuAfter = try? mainThread.seconds()
             let ended = DispatchTime.now().uptimeNanoseconds
+            priorities.append(mainThread.priority())
             insertMs.append(timing.insertMs)
             layoutMs.append(timing.layoutMs)
             scheduleMs.append(Double(started - sent) / 1_000_000)
@@ -215,7 +222,8 @@ final class BossIdleScenario {
             replayedEvents: Int(measured["engine_events"] ?? 0),
             host: environment.host,
             processors: environment.processors,
-            loadAverage: environment.loadAverage
+            loadAverage: environment.loadAverage,
+            mainPriorityMin: priorities.min() ?? -1
         )
         print(sample.line)
         fflush(stdout)

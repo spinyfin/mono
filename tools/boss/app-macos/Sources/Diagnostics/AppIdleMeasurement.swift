@@ -43,6 +43,18 @@ struct AppIdleTypingSample: Sendable {
     let host: String
     let processors: Int
     let loadAverage: (Double, Double, Double)
+    /// Lowest main-thread scheduling priority seen after a key; 97 is real-time.
+    let mainPriorityMin: Int
+
+    /// Main-thread CPU time each key's latency contained, or -1 if unread.
+    var runMs: [Double] {
+        zip(scheduleCpuMs, workCpuMs).map { $0 >= 0 && $1 >= 0 ? $0 + $1 : -1 }
+    }
+    /// The rest of the latency: blocked, or ready and waiting for a processor.
+    /// macOS does not let an unprivileged process tell those apart per thread.
+    var offCpuMs: [Double] {
+        zip(latenciesMs, runMs).map { $1 >= 0 ? max(0, $0 - $1) : -1 }
+    }
 
     var failureDetails: String { ([line] + stalls).joined(separator: "\n") }
 
@@ -82,6 +94,9 @@ struct AppIdleTypingSample: Sendable {
             "work_max_ms": workMaxMs,
             "work_cpu_p95_ms": workCpuP95Ms,
             "work_cpu_max_ms": workCpuMaxMs,
+            "run_p95_ms": Self.percentile(runMs, 95),
+            "off_cpu_p95_ms": Self.percentile(offCpuMs, 95),
+            "main_priority_min": Double(mainPriorityMin),
         ]
     }
 
@@ -111,6 +126,13 @@ struct AppIdleTypingSample: Sendable {
             "work_max_ms=\(Self.field(workMaxMs))",
             "work_cpu_p95_ms=\(Self.field(workCpuP95Ms))",
             "work_cpu_max_ms=\(Self.field(workCpuMaxMs))",
+            "run_ms=\(runMs.map(Self.field).joined(separator: ","))",
+            "off_cpu_ms=\(offCpuMs.map(Self.field).joined(separator: ","))",
+            "run_p95_ms=\(Self.field(Self.percentile(runMs, 95)))",
+            "run_max_ms=\(Self.field(runMs.max() ?? -1))",
+            "off_cpu_p95_ms=\(Self.field(Self.percentile(offCpuMs, 95)))",
+            "off_cpu_max_ms=\(Self.field(offCpuMs.max() ?? -1))",
+            "main_priority_min=\(mainPriorityMin)",
         ].joined(separator: " ")
     }
 
@@ -246,6 +268,18 @@ final class AppIdleThreadCPU: @unchecked Sendable {
     }
 
     func seconds() throws -> Double { try snapshot().seconds }
+
+    /// Current scheduling priority, or -1 if unread.
+    func priority() -> Int {
+        var info = thread_extended_info()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_extended_info>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_info(thread, thread_flavor_t(THREAD_EXTENDED_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? Int(info.pth_curpri) : -1
+    }
 
     func snapshot() throws -> (seconds: Double, runState: Int32) {
         var info = thread_basic_info()
