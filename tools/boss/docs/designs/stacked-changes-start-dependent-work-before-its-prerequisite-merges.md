@@ -1,0 +1,1344 @@
+# Stacked changes: start dependent work before its prerequisite merges
+
+A task that depends on another waits today until the prerequisite's pull request has merged, even when that pull request is finished, reviewed and only waiting for its turn in the merge queue. This design lets the dependent start as soon as the prerequisite is ready to merge, as a native GitHub stacked pull request that Boss reviews and displays as its own change only, holds back from merging until the prerequisite has landed, and rebases afterwards without the owner.
+
+## Scope vs. the ask
+
+1. **What was asked** — The repo owner, 2027-01-01: "I want to add support for stacked changes in dependent work. What this would mean: once a change has completed, reviewed, and all review findings resolved, tasks that depend on it are unlocked from executing unless they need external input. They'd be marked such that GitHub recognizes them as stacked changes, and our internal boss ai review, review guide, and diff ui would look at them as a delta from their ancestor, would prevent merging until ancestor merged, and would automatically handle rebasing after ancestor merges." ("Unlocked from executing" is read as "unlocked to start executing".) Project description: "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge. The dependent PR is a native GitHub stacked PR; Boss's AI review, review guide and diff view show only its change relative to its ancestor; it cannot merge until the ancestor has merged; and Boss rebases it automatically afterwards." The brief names five requirements: early start, native GitHub stacks, delta everywhere in Boss, no merge before the ancestor, and automatic rebase.
+
+2. **What this design solves** — All five, for a dependent that has one unmerged prerequisite in the same repository, on a repository whose default branch uses GitHub's merge queue (mono does). The engine records each stack it creates, so a stack Boss did not plan is still refused exactly as it is since mono#3656. Twenty PR-sized tasks deliver it behind one switch that stays off until the last safety piece has landed.
+
+3. **Scope changes** —
+   1. **Decision S1 (twenty PRs, above the usual ten).** The change crosses five subsystems that each assume the default branch today: dependency gating, the PR base guard, Cube, the merge flow, and review. Each entry is one capability under the 1,500-line limit. Needs approval by the repo owner ([question 4](#open-questions-for-the-owner)).
+   2. **Decision S2 (one stacked dependent per prerequisite).** A GitHub stack is a straight line and a PR can be in only one stack (observed: a second child is refused with HTTP 422). When several tasks depend on one prerequisite, the first in dispatch order is stacked and the others wait for the merge as today.
+   3. **Decision S3 (at most one unmerged prerequisite, and at most three open PRs in a stack to begin with).** A PR has one base, so a dependent starts early only when all but one of its prerequisites have landed. The depth limit of three is a starting value, not a measured optimum; the measurements that should replace it are listed under [Depth and breadth](#several-prerequisites-depth-and-breadth).
+   4. **Decision S4 ("must be installed or deployed first" is a marker on the dependency).** Boss does not track deployments. A dependency can be marked "wait for the merge", which keeps today's behaviour for that one dependency.
+   5. **Decision S5 (GitHub merge queue only, same repository only).** A product that merges through Trunk or without a queue, and a dependency that crosses repositories or products, keeps today's wait-for-merge behaviour.
+   6. **Decision S6 (GitHub does the rebase when it can; Boss does it otherwise).** The requirement says Boss rebases. For a registered stack that applies cleanly, GitHub retargets and force-pushes the descendant about four seconds after the ancestor lands (observed), so Boss adopts that result instead of racing it. Boss does the rebase itself in the cases where GitHub was observed not to: a conflict, an ancestor whose content changed after a history rewrite, and a stack GitHub would not register.
+   7. **Decision S7 (GitHub sometimes will not register the stack).** GitHub refuses to create a stack once the ancestor is in the merge queue (observed: HTTP 422). The engine avoids starting a dependent in that window, but when the ancestor is queued between the early start and the dependent's PR opening, the PR is based on the ancestor's branch without being a GitHub stack. Boss still shows it as stacked, holds its merge and rebases it; GitHub shows two ordinary PRs until the ancestor lands.
+
+4. **Not delivered** — This change delivers the document and its task breakdown, with no code. Out of scope: stacking several dependents on one prerequisite; landing a whole stack as one merge-queue group; the `gh stack` extension; GitHub webhooks (Boss polls); tracking deployments; adopting stacks a person or worker created outside Boss; Trunk-queue products.
+
+Success is measured by things that are all false today: (a) a dependent's worker starts while its prerequisite's PR is still open; (b) that dependent's PR lands on the default branch with no manual rebase, retarget or merge-ordering by the owner; (c) `boss report stacks` shows the head start each stacked dependent gained next to the rework it cost; (d) the five end-to-end scenarios in [Tests](#tests) pass with the switch on.
+
+## Open questions for the owner
+
+Each has a recommendation, and the breakdown follows the recommendations. Questions 1 to 4 are also in the questions file beside this document.
+
+1. **If the owner presses Merge on a descendant before its ancestor has landed, should Boss remember it and merge after the ancestor lands?** Recommendation: **yes**. It is the existing merge-request model with one more thing to wait for: the card says "Will merge after #A lands", and the request is carried out only if the descendant's own change is still the one that was approved. The alternative is a disabled Merge button with the reason shown, which is a subset of the same work. Either way the descendant cannot merge early.
+2. **Should every dependency be eligible for an early start unless marked, or only the ones marked?** Recommendation: **eligible by default**. The engine already excludes the cases it can detect (see [What counts as external input](#what-counts-as-external-input)), and "wait for the merge" is set on the few dependencies that need a deployed or installed prerequisite. Opt-in per dependency would leave most of the benefit unused, because plans are written before anyone knows which PRs will sit in the queue.
+3. **When an ancestor's PR is closed without merging, what happens to the descendant?** Recommendation: **keep the descendant's PR open, take it out of the stack, hold it and ask the owner per case** (rework it without the ancestor, include the ancestor's change, or close it). Closing it automatically throws away finished work; including the ancestor's change automatically would land something the owner just rejected.
+4. **Is a breakdown of twenty PRs approved?** Recommendation: **yes**. A smaller first version is possible by deferring review carry-over and the report (eighteen PRs); restacked descendants would then be re-reviewed after every landing and the cost would not be measured.
+5. **Initial depth limit.** Recommendation: **three open PRs per stack**, configurable, revisited once `boss report stacks` has two weeks of data.
+6. **Dependents that share a prerequisite.** Recommendation: **one stacked, the rest wait** (Decision S2). Chaining siblings one on top of the other would invent a merge order that no dependency asked for.
+
+## Design context
+
+- **Date:** 2027-01-02
+- **Status:** Proposed design for review
+- **Scope:** `tools/boss/engine/stacked-changes` (new), `tools/boss/engine/work-db`, `tools/boss/engine/merge-poller`, `tools/boss/engine/completion`, `tools/boss/engine/dispatch`, `tools/boss/engine/worker-settings`, `tools/boss/engine/merge-intent-review`, `tools/boss/engine/pr-diff`, thin wiring in `tools/boss/engine/core` and `tools/boss/engine/app`, `tools/boss/github`, `tools/boss/protocol`, `tools/boss/cli`, `tools/cube`, `tools/boss/app-macos`, `tools/boss/app-ios`
+- **Source baseline:** `spinyfin/mono` `180fb6f45f19` on `main`; file and line references are to that commit
+- **Supersedes:** [Auto-Rebase Stacked PRs on Base Merge](auto-rebase-stacked-prs.md), which was never built. What is reused is listed under [Reused from the superseded design](#reused-from-the-superseded-design).
+- **Related:** [merge intent](../merge-intent.md), [auto-merge backend head contract](../investigations/auto-merge-backend-head-contract.md) (the sandbox and its runbook), [dispatch wait reasons](../dispatch-wait-reasons.md), mono#3656, mono#3807, mono#3828, mono#3837 (the default-branch guard), mono#5906 (removal of the earlier stack structuring)
+
+## Verdict
+
+**What changes.** When a prerequisite is at the point where the only step left is the merge, the engine releases one dependent, records a _stack link_ between the two tasks, and starts the dependent's worker on top of the prerequisite's head. Cube opens the dependent's PR against the prerequisite's branch and the engine registers the pair as a GitHub stack. The link is the only thing that makes a non-default base acceptable.
+
+**What GitHub already does, and where it stops.** All observed in a sandbox on 2027-01-02 UTC:
+
+| Need                                | GitHub does it                                                                                                                     | Boss must build                                                                                                 |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Show the PRs as a stack             | Yes, after one API call per stack; chained bases alone are not a stack                                                             | The call, and a retry when it is refused                                                                        |
+| Show only the descendant's change   | Yes, while the ancestor's branch only moves forward                                                                                | Detection of a rewritten ancestor, which pollutes the descendant's diff until it is restacked                   |
+| Refuse an early merge               | Partly: the older merge calls are refused on a stacked PR, but the new one merges the descendant together with everything below it | The hold itself                                                                                                 |
+| Rebase after the ancestor lands     | Yes, in about four seconds, dropping the ancestor's commits, when the result is clean                                              | The rebase for a conflict, for an ancestor whose content changed after a rewrite, and for an unregistered stack |
+| Merge a PR that is in a stack       | Only through the asynchronous merge API; Boss's current merge command is refused, even for the bottom PR                           | A second merge route                                                                                            |
+| Survive an ancestor closed unmerged | No: deleting the ancestor's branch closes the descendant for good                                                                  | Take the descendant out of the stack and retarget it first                                                      |
+
+**Turning it off.** The switch `stacked_dependent_work` (off by default until the last in-scope task) gates only the creation of new stacks. Everything needed to finish an existing stack is keyed on the recorded link, so a stack that is open when the switch goes off still merges and rebases normally.
+
+**Cost.** Twenty PRs. No new periodic GitHub polling; three to six extra REST calls over the life of each stacked PR. One extra CI run per descendant each time something below it lands.
+
+**Decisions needed.** Questions 1 to 4 above. Questions 5 and 6 are starting values that the report revisits.
+
+## What was checked
+
+Sandbox experiments ran in `spinyfin/merge-probe-gh`, the repository provisioned for the earlier merge probes, between 03:55 and 05:33 UTC on 2027-01-02. It has the same merge-queue rule as mono (squash, all-green, up to five entries, branch deleted on merge) and one required GitHub Actions check. Nothing was probed in mono. Calls were plain REST and GraphQL requests from the owner's account; the engine was not involved. "Observed" below means seen in those experiments; PR numbers are the sandbox's.
+
+One finding concerns Boss itself. Worker sessions run behind a guard that refuses writes to repository administration endpoints, and the stack endpoints are not on its list: a call with the repository path written out is inspected and allowed, while one that passes the path in a shell variable is refused as a write to the repository itself. In production the engine makes these calls, never a worker, and the breakdown adds the stack endpoints to the guard's refused list.
+
+### Observed
+
+| #   | Question                                                                         | Result                                                                                                                                                                                                                                                                                                                                                      |
+| --- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Do chained bases make a stack?                                                   | No. #22 ← #23 ← #24 with chained bases all reported `stack: null`.                                                                                                                                                                                                                                                                                          |
+| 2   | Can a stack be created and extended by API?                                      | Yes. `POST /repos/{o}/{r}/stacks` with `{"pull_requests":[22,23]}` → 201 (stack 25); `POST …/stacks/25/add` with `[24]` → 200. Three PRs in one call works. Draft PRs can be stacked. A stack needs at least two PRs (422 with one). The bottom PR need not target the default branch. Stack numbers come from the PR and issue sequence.                   |
+| 3   | Can two PRs share an ancestor in a stack?                                        | No. Adding a second child → 422 "Pull requests must form a stack, where each PR's base ref is the previous PR's head ref"; a second stack on the same ancestor → 422 "Pull request #32 is already part of a stack".                                                                                                                                         |
+| 4   | Does CI run on a PR whose base is not the default branch?                        | In the sandbox, yes: the required check ran on the `pull_request` event for #23 and #24, and GitHub reported it as required on mid-stack draft #46. In mono, history shows it did once: mono#3642's head received all three `buildkite/mono/*` statuses on 2026-11-16 while its base was another PR's branch.                                               |
+| 5   | The ancestor gets an ordinary new commit.                                        | Nothing happens to the descendant. Its head is unchanged and its file list still shows only its own file.                                                                                                                                                                                                                                                   |
+| 6   | The ancestor's history is rewritten while both are open.                         | GitHub does not restack. The descendant then lists the ancestor's old commit as its own (#37, #53, #55: two commits and two files instead of one) and can become conflicting. The descendant's timeline gets a `base_ref_force_pushed` event.                                                                                                               |
+| 7   | The ancestor is squash-merged by the queue.                                      | About four seconds later GitHub retargeted #23 to `main` and force-pushed #23 and #24 with the ancestor's commits dropped, not replayed. CI reran on both. The stack stayed registered. The events carry the name of the account that queued the merge, so they cannot be told apart from Boss's own pushes by actor.                                       |
+| 8   | A descendant is pushed while its ancestor is in the queue.                       | Allowed, and the landing restack kept the pushed commit (#46).                                                                                                                                                                                                                                                                                              |
+| 9   | The ancestor is rewritten onto a newer `main` with the same content, then lands. | GitHub restacked the descendant cleanly (#53: one commit, one file). This is what Boss's freshness update does just before queueing.                                                                                                                                                                                                                        |
+| 10  | The ancestor lands and the descendant does not apply cleanly.                    | GitHub retargets the descendant to `main` and stops: no force-push, no event, no comment. It stays conflicting and still carries the ancestor's commits (#24 after a conflicting edit; #55 after the ancestor's content changed in a rewrite).                                                                                                              |
+| 11  | The ancestor of an unregistered pair lands.                                      | GitHub retargets the descendant and never rebases it (#49, #51: still two commits, reported mergeable).                                                                                                                                                                                                                                                     |
+| 12  | Can a stack be created when the ancestor is already queued?                      | No: 422 "Pull request #48 is in the merge queue".                                                                                                                                                                                                                                                                                                           |
+| 13  | Do today's merge calls work on a stacked PR?                                     | No. REST `PUT …/pulls/27/merge` → 403 "Merging stacked PRs via this endpoint is not supported"; GraphQL `mergePullRequest` refused; `gh pr merge --squash --match-head-commit` on #24, the last open PR of its stack and already targeting `main`, → "Auto-merge is not supported for stacked pull requests". After unstacking, the same command merged it. |
+| 14  | What does the asynchronous merge do?                                             | On the bottom PR (`PUT …/pulls/45/merge-async` with `{sha, merge_action: "merge_queue"}` → 202) it queues only that PR. On the top PR (#29) it queued #28 and #29; both landed as separate squash commits. #29 then reports merged with its base name still the ancestor's branch, and a merge commit that is on `main`.                                    |
+| 15  | The ancestor is closed unmerged.                                                 | Nothing changes until its branch is deleted; then GitHub closes the descendant (#27), and it can be neither reopened nor retargeted, even after unstacking. While stacked, a base change is refused (422).                                                                                                                                                  |
+| 16  | What order avoids that?                                                          | Unstack → change the descendant's base to `main` (200) → the ancestor's branch can go (#33 survived; #35, left on the branch, was closed). Unstacking dissolves the whole stack, and a new stack can be created for the PRs above (#40, #41).                                                                                                               |
+| 17  | What does reading stack state cost?                                              | `stack { number size baseRefName }` and `stackEntry { position }` fit in the existing PR query for the same one point.                                                                                                                                                                                                                                      |
+
+### Documented by GitHub, not probed
+
+- A stack "enters and lands through the merge queue as a single merge group", and such a group may exceed the queue's maximum size by up to half.
+- `merge_action: direct_merge` on the asynchronous merge, for repositories without a queue.
+- The `stacked` action on the `pull_request` webhook, and `includeStack` on the auto-merge mutations (auto-merge for stacks was still rolling out on 2026-10-06).
+- `gh stack` needs `gh` 2.90 or later and a git working tree; a Cube workspace has no `.git` directory.
+
+The statement "only the asynchronous merge API can merge a stack" is confirmed: GitHub's documentation says so and row 13 shows it.
+
+### Not verified
+
+- Whether mono's three required Buildkite checks, which are classic branch-protection checks rather than a ruleset check, are reported as required on a mid-stack PR. Only the first real stack in mono can show this.
+- A worker's push arriving inside the four seconds between GitHub's retarget and its force-push.
+- A merge group of several stacked PRs failing CI.
+- Adding a PR to a stack whose bottom PR is already queued.
+- The maximum stack size.
+- How GitHub decides which commits to drop on landing. The results match an ordinary rebase that skips commits already applied upstream; that is an inference.
+
+## Goals
+
+- A dependent starts when its prerequisite is ready to merge, and not before.
+- GitHub shows the two PRs as a stack, through its own feature.
+- AI review, the review guide and the diff view show exactly the descendant's own commits.
+- A descendant cannot merge before its ancestor has landed on the default branch, and its card says what it is waiting for.
+- After the ancestor lands, the descendant sits on the default branch with only its own commits, without the owner, and a worker is used only for a real conflict.
+- The protection of mono#3656 stays for every stack the engine did not record, and a merge into an ancestor's branch never counts as landed.
+- One writer at a time for every branch in a stack.
+- The head start gained and the rework caused can be read from one report.
+
+## Non-goals
+
+- Stacking more than one dependent on a prerequisite, or a dependent on two unmerged prerequisites.
+- Landing a stack as one merge-queue group, or merging a descendant together with its ancestors.
+- Reacting to GitHub webhooks. The merge poller's existing pass is the trigger.
+- Deciding whether a prerequisite has been deployed or installed.
+- Re-blocking a dependent that has already started because its prerequisite stopped being ready.
+- Making Trunk-queue or queue-less products stackable.
+
+## Where today's code assumes the default branch
+
+Paths are relative to `tools/boss/engine` unless they start with `tools/`. "Change" says what this design does to each place; "none" means the place is not reached for a stacked PR or is already correct.
+
+### PR base guard (mono#3656 and its follow-ups)
+
+| Where                                                                                                                                                                                                          | Assumes                                                                                                                                            | Change                                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools/boss/github/src/pr_base.rs:9` `require_default_branch`                                                                                                                                                  | A managed PR's base is the default branch; the refusal text says "Stacked changes are not supported"                                               | Stays the policy for unrecorded stacks. A recorded stack is accepted one level up, where the link can be looked up.                                                       |
+| `work-db/src/pr_state.rs:47-255` `PrBaseVerdict { NotChecked, DefaultBranch, Refused }`, `base_verdict`, `bounded_base_verdict`                                                                                | The verdict needs only a PR URL                                                                                                                    | Gains an outcome for "base is the recorded ancestor's branch"; callers pass the work item so the link can be checked.                                                     |
+| `completion/src/pr_binding_guard.rs:82-253`, `pr_transition.rs:608-619`, `run_done_declaration.rs:125-648`, `pending_finalize.rs:51-97`                                                                        | Completion refuses a PR on any other base and a merge into any other base                                                                          | Accept the recorded ancestor's branch; keep refusing everything else.                                                                                                     |
+| Binding paths: `app/src/app/proposals.rs:804-845`, `app/src/app/work_items.rs:1175-1202`, `work-db/src/published_pr.rs:86`, `completion/src/recheck.rs:617-725`, `core/src/pr_binding_repair_sweep.rs:405-475` | Same guard before a PR is bound                                                                                                                    | Same rule as above, through the shared verdict.                                                                                                                           |
+| `core/src/abandoned_branch_pr_sweep.rs:269-283, 736-845`                                                                                                                                                       | A PR created for an abandoned branch targets the default branch                                                                                    | Uses the recorded ancestor's branch when the work item has an open link; must not delete a branch that an open link names as its base.                                    |
+| `merge-poller/src/probe.rs:2081` `base_branch_error`                                                                                                                                                           | Any open or merged PR on another base is an error                                                                                                  | Not set when the base is the recorded ancestor's branch.                                                                                                                  |
+| `merge-poller/src/sweep.rs:1416-1438`                                                                                                                                                                          | An open PR on another base skips the rest of the pass: conflict detection, CI failure detection, guide reconcile, merge resumption, queue handling | A linked PR takes the normal path.                                                                                                                                        |
+| `merge-poller/src/merged_transition.rs:10-86`, `sweep/terminal.rs:147-162`, `sweep.rs:2906` `refuse_unlanded_base`                                                                                             | "Merged" on another base is never "landed"                                                                                                         | Kept, with one refinement: landed means the merge commit is on the default branch, because a PR that lands as part of a stack keeps its old base name (observed, row 14). |
+
+### Merging and merge requests
+
+| Where                                                                                                                                                        | Assumes                                                                                                                         | Change                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core/src/merge_when_ready.rs:812` `run_merge_command` (`gh pr merge --squash --match-head-commit`)                                                          | The older merge call works                                                                                                      | Refused by GitHub for any PR in a stack, including the ancestor. A second executor behind the existing `DirectMergeExecutor` seam (`:181`) uses the asynchronous merge. |
+| `core/src/merge_orchestration.rs` (`orchestrate`, `validate_probe`, `ready`)                                                                                 | No check of what the PR is based on                                                                                             | The hold: not ready while an open link's ancestor has not landed.                                                                                                       |
+| `work-db/src/merge/merge_popover.rs:101` `can_request_merge`, `:142` `build`; `tools/boss/app-macos/Sources/Models.swift:722-747` `isMergeWhenReadyEligible` | Eligibility ignores the base                                                                                                    | Both learn the stack hold; the popover gains a stage and names the ancestor as the blocker.                                                                             |
+| `merge-poller/src/queue_capability.rs:12-169`                                                                                                                | Queue capability is looked up per base branch                                                                                   | Skipped for a stacked base; the stack's capability is the default branch's.                                                                                             |
+| `merge-freshness/src/github.rs`, `core/src/merge_freshness_wiring.rs:212`                                                                                    | Freshness compares against the PR's base and needs a queue on it                                                                | Never engages for a descendant before landing. It does engage for the ancestor, and its rebase is one source of rewritten ancestors (row 9).                            |
+| `merge-intent-review/src/source.rs:166-284`, `source/main_snapshot.rs:9-60`                                                                                  | Both heads of a merge request are compared against the PR's current base, and the approved merge base must still be an ancestor | For a linked PR the "before" side uses the sits-on commit recorded at approval.                                                                                         |
+| `storage-values/src/merge_mechanism.rs`, `merge-poller/src/trunk_queue_adopt.rs`, `trunk_queue_poller.rs:1955-2565`                                          | Trunk queue targets one branch                                                                                                  | None; Trunk products are not eligible (Decision S5).                                                                                                                    |
+
+### Conflicts, rebases and CI repair
+
+| Where                                                                                                                                                               | Assumes                                                                     | Change                                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `core/src/conflict_ladder.rs:511, 903`, `core/src/cube_client.rs:218` → `cube workspace rebase`                                                                     | The mechanical rebase goes onto the default branch and pushes               | The largest hazard: run on a descendant it would replay the ancestor. For a linked PR the ladder calls the stacked restack instead. |
+| `core/src/conflict_watch.rs:452, 2440`, `app/src/app/review_ci_rebase.rs:353-356`, `work-db/src/merge/merge_conflict_handoff.rs:198`, `work-db/src/blocking.rs:615` | `"main"` as a fallback base name                                            | Replaced by the PR's recorded base.                                                                                                 |
+| `conflict-diagnosis/src/current_base.rs:18`                                                                                                                         | Already uses the PR's base, but fails once the ancestor's branch is deleted | Falls back to the default branch when the link says the ancestor has landed.                                                        |
+| `work-db/src/engine_rebase_hold.rs:75` `try_hold_chain_for_engine_rebase`                                                                                           | A push hold covers one revision chain, in memory                            | A durable hold on the link covers the descendant while the stack is landing.                                                        |
+| `work-db/src/queue_ci_success.rs:86-163`, `merge-poller/src/queue_ci_contract.rs:28`, `core/src/ci_main_red.rs:26, 295`                                             | Queue CI evidence is about `main`                                           | None; a descendant is never queued before landing.                                                                                  |
+| `work-db/src/queue_ci_evidence.rs:17`, `execution-runner/src/runner/prompt.rs:1737-1743`, `worker-settings/src/turn_end_wording.rs:59`                              | Worker text says "rebase onto main"                                         | Uses the PR's base name.                                                                                                            |
+
+### Review, guide and diff
+
+| Where                                                                                                                               | Assumes                                                                | Change                                                                                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `execution-runner/src/runner/worker_spawn.rs:291-404` (`gh pr diff`, delta re-review)                                               | The PR's GitHub diff is the change                                     | GitHub's diff is right only while the ancestor moves forward by appending. For a linked PR the review compares the sits-on commit with the head instead, which stays right when the link is stale. |
+| `pr-review/src/render.rs:1020, 1094, 1181`                                                                                          | Review prompt text names `main`                                        | Names the PR's base.                                                                                                                                                                               |
+| `work-db/src/review/review_badge.rs:912-1090`, `pr_review_verdicts`                                                                 | A verdict is current when its head is the PR's head; no base is stored | The base used at review time and a digest of the PR's own change are stored, so a restack can carry the verdict.                                                                                   |
+| `completion/src/lib.rs:835-946` `fetch_diff_signature`, `finalize_passes.rs:2433`, `review_skip.rs:8`, `observed_head_review.rs:29` | "Patch unchanged" compares two heads against one base                  | For a linked PR, old base...old head is compared with new base...new head.                                                                                                                         |
+| `pr-review-sources/src/lib.rs:697`, `pr_review_guide_source_comparisons` `UNIQUE(series_id, observed_base_sha, head_sha)`           | A new base commit means a new guide                                    | A push to the ancestor would regenerate the descendant's guide. Guides carry over on the same digest.                                                                                              |
+| `pr-diff/src/`, `tools/boss/protocol/src/types/pr_diff.rs:55-104`                                                                   | The view has base and head commits but no base name                    | Adds the base branch and ancestor PR so the app can say "relative to #A".                                                                                                                          |
+| `completion/src/merge_parent_deletion.rs:92-166`, `core/src/design_detector.rs:279-564`                                             | The merged PR's base is where the document lives                       | None; design and investigation work is never stacked.                                                                                                                                              |
+
+### Cube
+
+| Where                                                                                                     | Assumes                                                                                  | Change                                                                                                                                                                                   |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools/cube/src/cli.rs:642-662`, `app/pr.rs:300-322` `pr create`                                          | Base is always the live default branch; there is no `--base`                             | Base comes from the stack parent recorded on the change, never from the worker.                                                                                                          |
+| `tools/cube/src/app/pr.rs:412`                                                                            | An existing open PR is returned without a base check                                     | Refuses when the existing PR's base differs from the recorded one.                                                                                                                       |
+| `tools/cube/src/app/workspace_local_rebase.rs:98-215`, `app/jj.rs:533-553` (`jj rebase -b @ -d <base>`)   | Everything between the base and `@` is the PR's; a mergeable PR keeps its published head | Would replay a rewritten or squash-merged ancestor. Stacked variant moves only the commits after the recorded parent head, and also runs when that head is no longer in the base branch. |
+| `tools/cube/src/app/workspace_ops.rs:830-1203` `workspace rebase` (`:971` destination)                    | Destination is the default branch                                                        | Takes the recorded parent as destination for a stacked change.                                                                                                                           |
+| `tools/cube/src/app/checkleft_gate.rs:141-171`                                                            | `checkleft run` compares with the default branch                                         | For a stacked change passes `--base-ref` with the recorded parent, so the 45-file limit counts the PR's own files.                                                                       |
+| `tools/cube/src/app/change.rs` `change create`                                                            | `parent_change_id` is always empty                                                       | Records the stack parent: branch and the parent head the work sits on.                                                                                                                   |
+| `tools/cube/src/app/reset.rs:529-568`, `reuse_guard.rs:85`, `salvage.rs:129-136`, `squash_bookmark_gc.rs` | Fresh work starts on the default branch; cleanup compares with it                        | Positioning is done by the engine through `workspace goto`. Cleanup forgets local bookmarks only and never deletes a branch on GitHub, so it needs no change.                            |
+
+### Dispatch, worker instructions and checks
+
+| Where                                                                                                                                                                                                                                                                                 | Assumes                                                                                     | Change                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `dispatch/src/coordinator/execution.rs:34, 1786-2085` `GotoTarget { Pr, Revision }`                                                                                                                                                                                                   | Fresh work has no starting point other than the default branch                              | A stacked run is positioned on the ancestor's head and that head is recorded as its base. |
+| `worker-settings/src/prompt_fragments.rs:72-174`, `worker_rules_sections.rs:143-221`, `operator_question.rs:140-182`, `execution-runner/src/runner/prompt.rs:349, 1424-1430`, `prompt/revision_rebase.rs:65`, `prompt/run_done.rs:342`, goldens under `core/src/conformance/goldens/` | Workers are told stacks are not supported and to rebase onto the default branch             | A stacked run gets its own wording. The prohibition stays for every other run.            |
+| `tools/boss/cli/src/propose.rs:873-2400`, `tools/boss/docs/change-file-count-protocol.md:21-23`                                                                                                                                                                                       | Help and protocol text forbid another base                                                  | Say that only the engine starts a stack.                                                  |
+| `tools/checkleft/src/change_detection/base.rs:248-362`                                                                                                                                                                                                                                | Locally compares with the default branch; in a PR build with the PR's base                  | None in checkleft or CI. Cube passes the base locally (above).                            |
+| `.buildkite/pipeline.yml`, `.buildkite/steps/mac_app_build_decision.py:799`                                                                                                                                                                                                           | Nothing skips a PR on another base; the Mac build decision compares with the default branch | None. The Mac decision may build more than needed for a descendant, which is safe.        |
+
+### Dependency gating
+
+| Where                                                                                                                                                                                                                                                                                                | Assumes                                                                               | Change                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `work-db/src/work_dependencies.rs:337-359, 602` (`status_satisfies`, `gating_prereqs_for`) and about fifty other production files in `work-db/src` that restate the predicate, plus `tools/boss/cli/src/project_deps.rs` and `tools/boss/app-macos/Sources/ChatViewModel+Dependencies.swift:335-366` | A `blocks` dependency is satisfied only when the prerequisite is `done` or `archived` | None of them change. The release converts the one dependency to a relation they do not read (see [Releasing the dependent](#releasing-the-dependent)). |
+| `work-db/src/work_dependencies/cycle.rs:62, 341`                                                                                                                                                                                                                                                     | Only `blocks` relations are checked for cycles                                        | The new relation is included.                                                                                                                          |
+| `work-db/src/pr_flow.rs:2304-2397` `mark_chore_pr_closed_unmerged`                                                                                                                                                                                                                                   | A PR closed unmerged marks its task `done` and releases dependents                    | A link never reads task status to decide "landed"; see [Ancestor closed without merging](#ancestor-closed-without-merging).                            |
+
+## Alternatives considered
+
+### Alternative 1: chained bases only, with no GitHub stack
+
+Open the dependent's PR against the prerequisite's branch and let Boss do everything else. Rejected on two observed facts. Chained bases are not a stack to GitHub (row 1), so requirement 2 is not met. And for an unregistered pair GitHub retargets but never rebases (row 11), so Boss would perform every rebase that GitHub performs by itself in four seconds for a registered stack (row 7). The unregistered path still has to exist for the case in Decision S7, but as the exception.
+
+### Alternative 2: drive stacks with the `gh stack` extension
+
+Rejected: it needs a git working tree and `gh` 2.90 or later installed as an extension. Cube workspaces are jj workspaces with no `.git` directory, and the extension is not installed on the owner's Mac. Every operation needed was done with five REST calls (rows 2, 14, 16).
+
+### Alternative 3: start early on a local branch and open the PR only after the prerequisite lands
+
+The worker would write the code early, but the PR, its CI and its review would still start after the merge. Rejected because it delivers only part of requirement 1, none of requirements 2 and 3, and keeps finished work invisible: the owner could not look at it, and CI would not have run on it, until the prerequisite merged.
+
+### Alternative 4: put the dependent's work on the prerequisite's PR
+
+Rejected: it reopens a PR that has just been reviewed clean, so the prerequisite's own merge moves later, and it breaks the one-capability-per-PR rule the plans are written to. A check: the prerequisite's review verdict is tied to its head (`review_badge.rs:1039`), so every dependent commit would invalidate it.
+
+### Alternative 5: unstack before every merge and keep the existing merge command
+
+Rejected on row 16: unstacking dissolves the whole stack, not one PR. Unstacking the ancestor to merge it would turn its descendants into unregistered pairs, which GitHub does not rebase (row 11), and GitHub would stop showing them as a stack at the moment it matters most. It is kept as the fallback when the asynchronous merge fails, because it was observed to work (row 13).
+
+### Alternative 6: re-block the dependent when the prerequisite stops being ready
+
+Rejected: the engine's release cascade deliberately does not re-block work that has started when a prerequisite regresses, and a running worker cannot be paused usefully. What must not happen is an early merge, and the merge hold already prevents that without touching the run.
+
+### Alternative 7: teach every dependency gate about readiness
+
+Change `gating_prereqs_for` and each restatement of it to treat a ready prerequisite as satisfied. Rejected on a count: the predicate is restated in about fifty production files of `work-db`, plus the CLI and the Mac app, and readiness needs CI, review and mergeability facts that most of those places do not load. A missed copy would hold a released dependent or release a held one. Recording the decision once and converting the dependency changes none of them.
+
+## Chosen approach
+
+### Vocabulary
+
+- **Ancestor**: the prerequisite task, and its PR, that a stacked dependent is built on. "Parent" is avoided because the engine uses it for revisions.
+- **Descendant**: the dependent task and its PR.
+- **Stack link**: the engine's record that one descendant is stacked on one ancestor. A three-deep stack is two links.
+- **Sits-on commit**: the commit of the ancestor's history that the descendant's own commits start from. The descendant's own change is everything between it and the descendant's head.
+- **Landed**: merged, with the merge commit on the default branch.
+- **Restack**: move the descendant's own commits, and nothing else, onto a new sits-on commit.
+- **Registered**: GitHub knows the link as part of a stack. **Stale**: the ancestor's branch no longer contains the sits-on commit, so GitHub's page for the descendant shows the ancestor's old commits as well.
+- **Open link**: a link that has not closed, that is, one in state `planned`, `open` or `landing`. Where the single state is meant, `open` is written as code.
+
+### Load-bearing rules
+
+These are the properties the tasks must preserve. Each says what breaks without it.
+
+1. **Only a recorded link makes a non-default base acceptable.** A PR is accepted on another branch only when that branch is the ancestor's in an open link for that work item. Everything else is refused as today, so mono#3656 keeps protecting against stacks nobody planned.
+2. **Landed means on the default branch.** Nothing reads an ancestor task's status, or a PR's "merged" flag alone, to decide that a link has landed. A PR closed unmerged marks its task `done` today (`pr_flow.rs:2304`), and a PR merged as part of a stack still names the ancestor's branch as its base (row 14).
+3. **A descendant's change is sits-on to head, everywhere in Boss.** Review, guide, diff view, file counts and "is the patch the same" all use the link's sits-on commit, not whatever GitHub currently reports as the base. GitHub's own figure is wrong while the link is stale, and also after a retarget that was not followed by a rebase (rows 6, 10, 11).
+4. **A restack moves only the commits after the sits-on commit.** Replaying everything between the new base and the head, which is what every rebase in Cube and the engine does today, resurrects a squash-merged or rewritten ancestor.
+5. **One writer per branch at a time.** A descendant's branch is pushed by its running worker, or by the engine, or by GitHub during a landing, never by two of them. Every push is compare-and-swap against the head the writer last saw.
+6. **A descendant is never merged by Boss before its link has landed.** The hold is in the engine's merge gate, so it applies to a remembered request, an automatic one and a retry alike.
+7. **The ancestor is never delayed by its descendant.** Registering a stack, restacking or a failed call on the descendant must not stop or slow the ancestor's merge. Where the two conflict, the link goes unregistered and Boss does the work GitHub would have done.
+8. **Creation is switched; completion is not.** The switch decides whether new links are made. Every step that finishes an existing link is keyed on the link.
+
+### The stack link
+
+A new focused crate, `tools/boss/engine/stacked-changes` (`boss-engine-stacked-changes`), holds the rules as pure functions over plain inputs: readiness, eligibility, which dependent is chosen, when a link is stale, what to do after a landing. It depends on value and contract crates only. `work-db` stores the link and gathers the inputs; `core` and `app` only wire it.
+
+The link is a new table, `stack_links`, added by its own migration registry entry. It is not a column on the dependency edge: an edge can be removed by the owner or by cycle cleanup while a stack is open, and the stack must still be finishable.
+
+| Field                             | Meaning                                                                                                                                                                                         |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| descendant work item              | The chain root of the dependent. At most one open link per descendant.                                                                                                                          |
+| ancestor work item, PR and branch | What it is stacked on. At most one open link per ancestor (Decision S2).                                                                                                                        |
+| sits-on commit                    | Rule 3. Set when the run is positioned; afterwards kept while it is still an ancestor of the descendant's head, and otherwise replaced by the merge base of that head and the PR's base branch. |
+| GitHub stack number               | Empty while unregistered.                                                                                                                                                                       |
+| state                             | `planned` (released, no PR yet), `open`, `landing` (ancestor landed, descendant not yet clean on the default branch), `landed`, `detached`                                                      |
+| stale since                       | Set when the ancestor's branch stops containing the sits-on commit.                                                                                                                             |
+| push hold                         | Who may push the descendant's branch during a landing, stored so it survives an engine restart.                                                                                                 |
+| times and counters                | Released, PR opened, ancestor landed, settled; restacks by GitHub, by the engine and by a worker; conflict runs; reviews carried and regenerated. These feed the report.                        |
+
+```mermaid
+stateDiagram-v2
+    [*] --> planned: dependent released early
+    planned --> open: descendant PR bound
+    planned --> landed: ancestor landed before the PR opened
+    open --> landing: ancestor landed
+    landing --> landed: descendant clean on the default branch
+    open --> detached: ancestor closed unmerged
+    planned --> detached: ancestor closed unmerged
+    landed --> [*]
+    detached --> [*]
+```
+
+### When a prerequisite is ready
+
+One property: **the only step left for the prerequisite is the merge itself.** A prerequisite is ready to be stacked on when all of these hold at its PR's current head:
+
+1. Its task is `in_review` with an open PR in the dependent's repository.
+2. It is not blocked, parked or waiting for an answer, and no revision is running or queued for it.
+3. Required CI is `success`.
+4. GitHub reports no conflict with its base.
+5. The AI review is finished and clean (`reviewed_all_clear` or `review_not_required`), with no finding waiting for a decision or held back.
+6. It is not in the merge queue. A stack cannot be registered once it is (row 12), and the remaining wait is then minutes.
+7. It is not a design, investigation or design postmortem, whose merge is their approval.
+8. Its PR targets the default branch, or it is itself a descendant and the depth limit leaves room.
+
+This is deliberately stricter than the board's "Ready" section, which does not require a finished AI review (`review_section.rs`). It is the same bar the merge flow uses before it settles a request (`review_section_allows_settle`, `core/src/merge_intent.rs:457`), plus conditions 6 to 8. The time an early start saves is therefore the time a finished PR waits for the owner to press Merge, plus its time in the queue.
+
+**When the prerequisite stops being ready after the dependent has started, nothing is taken back.** The dependent keeps running and keeps its PR. What the change costs is decided later by the restack: see [When the ancestor changes](#when-the-ancestor-changes). Its merge is held by the link in every case.
+
+### What counts as external input
+
+Most cases can be inferred from data the engine already has. One cannot.
+
+| Case                                                                                                 | How it is known                                | Effect                                                           |
+| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------- |
+| Prerequisite is done by a person                                                                     | `tasks.human_driven`; it has no PR             | Never ready                                                      |
+| Prerequisite is waiting for an answer                                                                | Open owner question; `blocked_reason`          | Not ready (condition 2)                                          |
+| Prerequisite is a design, investigation or postmortem                                                | Task kind                                      | Never ready (condition 7)                                        |
+| Dependent is waiting for an answer, a person or human setup                                          | The dependent's own hold                       | Held as today; the early release removes only the one dependency |
+| Dependent is a design, investigation, postmortem or revision                                         | Task kind                                      | Not eligible                                                     |
+| Dependent has already started                                                                        | It has a run or a PR                           | Not eligible; its work is based on the default branch            |
+| Different repository or product                                                                      | The dependency is external                     | Not eligible (Decision S5)                                       |
+| No GitHub merge queue on the default branch                                                          | Existing queue-capability lookup, cached 300 s | Not eligible (Decision S5)                                       |
+| **Prerequisite must be installed, deployed or released before the dependent can be built or tested** | **Nothing records this today**                 | **Needs a setting**                                              |
+
+The setting is one new column on the dependency, `requires_landing`, false by default. When true the dependency behaves exactly as today. It can be set in three places: by the planner, as an optional field on a plan's edge; by `boss task depend add --wait-for-merge` and its chore and project forms; and on a prerequisite created from a question. The planning instructions tell the planner when to set it: the dependent needs the prerequisite's binary installed, its migration applied to live data, or its release published. Boss does not check that the deployment happened; that remains the existing human-driven prerequisite.
+
+### Several prerequisites, depth and breadth
+
+- **Several prerequisites.** A dependent starts early when every gating prerequisite but one has landed and the remaining one is ready. Its PR is based on that one. Two unmerged prerequisites would need two bases.
+- **Breadth.** One dependent per ancestor. When several are waiting, the one dispatch would start first is chosen: lowest project order, then oldest. The others keep waiting for the merge.
+- **Depth.** At most three open PRs in a stack, as a configurable starting value. Three is what the end-to-end tests cover, and every landing re-runs CI on every PR above it (row 7), so cost grows with depth. It is not a measured optimum.
+
+The live engine's data could not be read for this design. These measurements should set the limit and tell whether Decision S2 costs much; the first task after the foundation adds them to `boss report stacks`, and they can be read before the switch is turned on:
+
+1. Longest chain of gating dependencies per project, and its distribution.
+2. Number of dependents per prerequisite, and how often it is more than one.
+3. Time from a prerequisite becoming ready to its landing, split into waiting for the Merge press and time in the queue (`pr_family_outcomes.first_green_at` and `merged_at` are the closest existing data).
+4. How many dependents were waiting on a ready prerequisite, and for how long.
+5. How often a ready prerequisite's head changed again before it landed, and whether by an appended commit or a rewrite.
+
+The project order chain is not a second obstacle: a predecessor in review already does not hold its successor (`work-db/src/queued_wait.rs:595`).
+
+### Releasing the dependent
+
+The decision is made in one place and recorded, so that no other code needs to know what "ready" means.
+
+It runs where dependents are already re-examined: `maybe_engine_unblock_dependent` (`work-db/src/dep_helpers.rs:1055`), which the existing cascade already calls when a prerequisite reaches `in_review` and on each review and CI result, with the 30-second `dep_unblock_sweep` behind it. No new trigger is needed.
+
+When the switch is on and a dependent has exactly one unsatisfied gating dependency that is eligible, whose prerequisite is ready and has no other open link, and the dependent is the one chosen, then in one transaction the engine:
+
+1. inserts the link in state `planned`;
+2. changes that dependency's relation from `blocks` to a new non-gating relation, `stacked`;
+3. runs the existing unblock.
+
+Every gate in the engine, the CLI and the app filters on the `blocks` relation, so they all see the dependency as gone without being changed. Only the places that already recognise the other non-gating relation, `merge_order`, need to know the new one; there are eight such files under `tools/boss`. Four companion changes keep this safe:
+
+- Cycle detection reads `stacked` relations together with `blocks`, so a cycle cannot be built through a link.
+- Adding a `blocks` dependency for a pair that has an open `stacked` one is a no-op, so a plan re-applied later does not re-block a running descendant.
+- When the link closes, as `landed` or `detached`, the relation returns to `blocks` in the same transaction. After a landing the prerequisite is `done`, so the dependency reads as satisfied and history looks like any other finished dependency. After a detach the owner's answer decides what the dependency means (see [Ancestor closed without merging](#ancestor-closed-without-merging)).
+- Displays that list dependencies show a stacked one from the link summary (see [What the app shows](#what-the-app-shows)).
+
+### Starting the run and opening the PR
+
+The worker never chooses a base.
+
+1. **Dispatch.** For a work item with a `planned` link, the coordinator positions the workspace on the ancestor's current head (`GotoTarget::Revision`), records that head as the sits-on commit, and creates the Cube change with a recorded stack parent: the ancestor's branch and the sits-on commit. If the ancestor has landed in the meantime, the link closes as `landed` and the run starts on the default branch as an ordinary one.
+2. **Instructions.** A stacked run's prompt replaces the "stacked changes are not supported" text with: this work starts on top of PR #A, which has not merged; build on it without changing or repeating it; open the PR with `cube pr create` as usual. Every other run keeps the prohibition, and starting a stack by hand stays forbidden.
+3. **`cube pr create`.** Takes the base from the recorded stack parent. It asks the engine, through the `boss pr status --json` call it already makes for the history policy (`tools/cube/src/app/fix_history.rs:105`), whether the ancestor has landed, and uses the default branch if so.
+4. **Pre-push rebase.** `cube workspace local-rebase` for a stacked change restacks (rule 4) onto the ancestor's branch, or onto the default branch once the ancestor has landed, and updates the recorded sits-on commit. Unlike the ordinary case it also runs when GitHub calls the PR mergeable, whenever the ancestor's branch no longer contains the sits-on commit, because GitHub's mergeable flag says nothing about staleness: a stale descendant only sometimes conflicts (row 6).
+5. **Push gate.** Passes `--base-ref` with the recorded parent to checkleft while the ancestor has not landed, so the file-count limit and changed-line checks see the PR's own files. CI needs no change: in a PR build checkleft already compares with the PR's base.
+6. **Binding.** `propose pr-created` and the other binding paths accept the PR because its base is the link's ancestor branch (rule 1). The link becomes `open`.
+
+Cube keeps the stack parent per workspace because it describes unpublished local commits, which only Cube sees. The engine's sits-on commit describes the published PR. They agree after every push, and the engine's value wins when a workspace is recreated.
+
+### Registering the GitHub stack
+
+When the descendant's PR is bound, the engine registers it: `POST …/stacks` with the ancestor and descendant when the ancestor is in no stack, or `POST …/stacks/{n}/add` when the ancestor is the top of one. Draft PRs can be registered (row 2), so this does not wait for the descendant to be marked ready.
+
+If GitHub refuses, the link stays open and unregistered. The engine retries on the merge poller's existing pass while the link is open and unregistered and the ancestor is not queued, at most once per pass and five times per link. After an ancestor lands, a deeper pair whose lower PR now targets the default branch can be registered in the same way (row 16).
+
+Workers must not call these endpoints. The worker-session GitHub guard (`driver/src/github_repo_admin_guard.py`) gains `stacks` and `merge-async` as refused writes.
+
+### Delta everywhere in Boss
+
+Rule 3 is implemented by giving a linked PR one definition of "base", the sits-on commit, in the three places that fetch a PR's change:
+
+| Surface      | Today                                                                               | For a linked PR                                                                                                                                                    |
+| ------------ | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| AI review    | `gh pr diff <url>` (`worker_spawn.rs:291`)                                          | Compare sits-on...head. Prompt text names the ancestor PR instead of `main`.                                                                                       |
+| Review guide | Source packet pinned to the PR's observed base (`pr-review-sources/src/lib.rs:697`) | Pinned to the sits-on commit. Because the guide's key includes the base commit, a push to the ancestor no longer produces a new guide for an unchanged descendant. |
+| Diff view    | `PrDiffService::get_pr_diff`, cached by PR and head, validated against the base     | Base is the sits-on commit. The view also carries the base branch and ancestor PR so the app can title it "Changes relative to #A".                                |
+
+The sits-on commit is always an ancestor of the descendant's head, so fetching the head brings it along even after the ancestor's branch was rewritten. For an ordinary PR nothing changes.
+
+GitHub's own page is outside Boss's control. It shows the descendant's change correctly while the ancestor's branch only moves forward (row 5) and incorrectly while the link is stale (row 6); the restack rules below bound how long that lasts.
+
+### When the ancestor changes
+
+An ancestor's ordinary fix commits are appended, not rewritten: Cube's history policy keeps the published head while the PR is mergeable. Appended commits do nothing to a descendant (row 5). The ancestor's history is rewritten only by a conflict rebase, a revision that requires a rebase, the engine's mechanical conflict repair, and the freshness update just before it is queued.
+
+The descendant is restacked at these moments and no others:
+
+| Moment                                                                                                                               | Who                                                | Why then                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The descendant's own worker pushes                                                                                                   | That worker, through `cube workspace local-rebase` | It is pushing anyway; no extra CI run                                                                                                                |
+| The ancestor is ready again after a change that left the descendant stale or conflicting, and no worker is running on the descendant | The engine                                         | Once per round of changes to the ancestor, not once per push. Conflict work then overlaps the ancestor's wait, which is the point of starting early. |
+| The ancestor lands                                                                                                                   | GitHub, or the engine where GitHub does not        | See [After the ancestor lands](#after-the-ancestor-lands)                                                                                            |
+
+Nothing is restacked because the ancestor was freshness-rebased on its way into the queue: that rewrite preserves content, and GitHub's landing restack handles it (row 9).
+
+Repeated reviews are avoided by rule 3 and by carry-over: a push to the ancestor changes neither the descendant's head nor its sits-on commit, so nothing is re-reviewed; a restack that leaves the descendant's own change the same carries its review and guide (see [Reviews after a restack](#reviews-after-a-restack)).
+
+"Substantially reworked" needs no definition of its own. If the restack applies, nobody has anything to do. If it conflicts, a worker resolves it with the conflict loaded and a diagnosis in its brief, and the descendant is reviewed again because its change is different. A rework that applies cleanly but changes meaning is caught by CI on the restacked head and by the merge queue, as it is for any rebase today.
+
+### Who rebases
+
+One owner per situation (rule 5):
+
+| Situation                                                                                            | Owner of the descendant's branch                                                                                                                |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| A worker run is live on the descendant                                                               | The worker. The engine does not push; this extends the existing live-writer rule (`engine_rebase_hold.rs`) from one revision chain to the link. |
+| The ancestor has just landed and the link is registered                                              | GitHub, for one poller pass. The link holds the branch in state `landing`; the engine neither pushes nor dispatches a run on it.                |
+| GitHub did not restack, the link is unregistered, or the link is stale or conflicting before landing | The engine, in a workspace it leases, under the same hold.                                                                                      |
+| The engine's restack conflicts                                                                       | A worker, handed the engine's workspace.                                                                                                        |
+
+Two guards make the hand-offs safe. Every push is compare-and-swap against the head the writer last fetched, and is verified on GitHub afterwards (`verify_push_reached_github`; `cube pr update` confirms the head). And Cube adopts a rewritten remote head: when the PR's branch was force-pushed by GitHub or the engine, `local-rebase` moves only the local commits that were never published onto the new head instead of pushing the old history back.
+
+Attempts are bounded, as in the superseded design. The engine makes one mechanical attempt per round of changes to the ancestor and one at landing. A push rejected because the branch moved is retried once against the new head and then left to the next pass. Red CI after a restack gets no special reaction; the PR's ordinary CI handling applies.
+
+GitHub's restack and Boss's pushes carry the same account name (row 7), so the engine recognises GitHub's restack by what happened (base retargeted, head moved, own change unchanged), not by who did it.
+
+### After the ancestor lands
+
+```mermaid
+sequenceDiagram
+    participant Q as Merge queue
+    participant G as GitHub
+    participant E as Engine
+    participant C as Cube workspace
+    Q->>G: ancestor squash-merged, branch deleted
+    G->>G: retarget descendant, force-push if clean
+    E->>G: poller pass sees ancestor landed
+    E->>E: link to landing, hold the branch
+    E->>G: probe descendant
+    alt head moved and only its own commits remain
+        E->>E: adopt, update sits-on, carry review if same
+    else head did not move
+        E->>C: restack own commits onto the default branch
+        C->>G: compare-and-swap push
+    else restack conflicts
+        E->>C: hand workspace to a conflict worker
+    end
+    E->>E: link to landed, dependency back to blocks
+```
+
+1. **Detect.** The poller's existing merged transition for the ancestor (rule 2) moves its open link to `landing`.
+2. **Wait one pass.** GitHub's restack took about four seconds in every observation. The next pass probes the descendant once.
+3. **Adopt.** If the head moved, the base is the default branch and the PR's commits are its own, the engine updates the sits-on commit, compares the own change with the one reviewed, and carries or re-queues the review. A descendant's own descendant is handled the same way in the same pass; GitHub force-pushed every PR above the landed one (row 7).
+4. **Restack.** If the head did not move, which is what happens on a conflict, a changed-content rewrite or an unregistered link (rows 10, 11), the engine restacks from the recorded sits-on commit onto the default branch in a leased workspace and pushes. The mechanical conflict path (`conflict_ladder.rs:903`) is taught the stacked form so that it never replays the ancestor.
+5. **Escalate.** A real conflict goes to a worker through the existing conflict path, with the workspace and the conflict loaded.
+6. **Close.** When the descendant sits on the default branch with only its own commits, the link is `landed`, the dependency returns to `blocks`, the hold is released, and a remembered merge request becomes eligible.
+
+Red CI on a restacked head is not auto-repaired by this path; the existing CI handling applies to it as to any head.
+
+### Holding the merge
+
+The hold is in the engine (rule 6): the merge flow's readiness check (`core/src/merge_orchestration.rs`) treats an open link that has not landed as not ready, with the reason "waiting for #A". The same fact feeds `can_request_merge`, the server-side admission of a merge request, and the popover.
+
+With question 1 answered yes, pressing Merge on a descendant records the request as today and the card says "Will merge after #A lands". It follows the precedent of "Will merge when checks pass": an approved head waiting for a condition. After the landing it is carried out only if the restacked change equals the approved one, using the existing comparison of an approved head with a repaired one, with the "before" side read against the sits-on commit recorded at approval. It ends, with the reason shown, if the ancestor is closed unmerged or the descendant needed a worker to restack. With question 1 answered no, the button is disabled with the same reason; the gate is identical.
+
+On github.com the owner can still merge a descendant. For a registered stack GitHub lands everything below it first (row 14), so the requirement holds, and rule 2 records both landings. For an unregistered link GitHub's button would merge the descendant into the ancestor's branch; Boss refuses to count that as landed, exactly as it does since mono#3656, and raises the existing attention.
+
+### Merging a PR that is in a stack
+
+Once a descendant is registered, **the ancestor is in a stack too**, and Boss's current merge command is refused for it (row 13). The merge executor is therefore chosen by what the probe reports, not by the switch: a PR with a `stack` is merged through `PUT …/pulls/{n}/merge-async` with the approved head and `merge_action: "merge_queue"`, and no merge method (the earlier probe found that naming one is refused on a queue-required branch). It is sent at the same moment and under the same conditions as today's command. On the lowest open PR of a stack it queues only that PR (row 14), and Boss only ever sends it for the lowest open PR.
+
+If the asynchronous merge is refused for a reason other than a moved head, the fallback is to unstack and use the existing command (row 13). Unstacking dissolves the whole stack (row 16); its links become unregistered and the engine does their restacks. This keeps rule 7: a registration can never leave the ancestor unmergeable.
+
+### Ancestor closed without merging
+
+Deleting a closed ancestor's branch closes the descendant for good (row 15), so order matters. When the poller sees the ancestor's PR closed unmerged, before its existing handling and for its open link, the engine:
+
+1. unstacks, if registered;
+2. changes the descendant's base to the default branch;
+3. registers a new stack for the descendant and its own descendant, if there is one (row 16);
+4. marks the link `detached` and returns the dependency to `blocks`;
+5. holds the descendant and asks the owner (question 3): rework it without the ancestor's change, keep the ancestor's change in this PR, or close it.
+
+Nothing in Boss or Cube deletes a branch on GitHub today: Cube's cleanup forgets local bookmarks only, and GitHub's delete-on-merge does not apply to a PR closed unmerged. Any branch deletion added later must refuse a branch that an open link names. A person can still delete the branch on github.com inside the poll interval. If that happens the descendant's PR is closed but its branch survives, and the engine opens a replacement PR for it against the default branch, reusing the sweep that already opens a PR for a published branch that has none (`abandoned_branch_pr_sweep.rs`).
+
+The ancestor's task becoming `done` through the closed-unmerged path does not land the link (rule 2). The same steps apply when the ancestor's task is archived or its PR is replaced. In those two cases the prerequisite may not be `done`, so the restored `blocks` relation would gate the descendant's next run. The owner's answer settles it: an answer that keeps the descendant's PR removes the dependency, because that PR no longer builds on the ancestor's, and closing it leaves the task waiting on its prerequisite like a dependent that never started.
+
+### Reviews after a restack
+
+A restack changes the descendant's head, and today a new head means a new review and a new guide. They carry over when the descendant's own change is the same.
+
+**Sameness** is defined on the lines the PR itself adds and removes, per file, ignoring context lines and generated lockfiles. That is the comparison the merge flow already uses to decide that a repaired head is the approved change (`contributions_match` over `authored_lines`, `merge-intent-review/src/rename.rs:15`, `patch.rs:21`), which is stricter about what matters and more tolerant of moved context than the diff signature used by the pure-rebase skip. The old side is old sits-on...old head and the new side is new sits-on...new head.
+
+A digest of those lines is stored with each review verdict and each guide, together with the sits-on commit used. After a restack the engine fetches the new diff, which the diff view needs anyway, computes the digest and compares. Equal: the verdict and the guide are re-keyed to the new head without a review run and without using one of the three review cycles. Different: the normal delta re-review runs.
+
+The accepted risk is the one the pure-rebase skip already takes: the PR's lines are unchanged but the code around them is not. CI runs on every restacked head (row 7) and the merge queue builds the final combination.
+
+### What the app shows
+
+The app displays engine state; it decides nothing. The protocol gains a small stack summary on a task (ancestor PR and title, position and size, state, registered or not, stale or not) and one merge popover stage. Swift parses unknown stages tolerantly, following the existing `unknown(String)` pattern, so an older app keeps working.
+
+| Place                     | Before                                                  | After                                                                                                                                                                 |
+| ------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Board card and detail     | Nothing says a PR is based on another                   | "Stacked on #A · 2 of 3", linking to the ancestor                                                                                                                     |
+| Merge control and popover | Merge offered as for any PR; no mention of the ancestor | "Waiting for #A to merge" with the ancestor as the blocker, and "Will merge after #A lands" once requested; the board card keeps the control visible with that reason |
+| Diff view                 | Header names the PR only                                | "Changes relative to #A"; a note while GitHub's own page is stale                                                                                                     |
+| Dependencies list         | The dependency disappears when released                 | Shown as "stacked on", from the link                                                                                                                                  |
+| Ancestor's card           | Nothing                                                 | "#D is stacked on this" in the popover, so the owner knows what a merge unblocks                                                                                      |
+
+The same summary is shown in the iOS detail sheet. The app task captures before and after images with the component-capture tool (`bazel run //tools/boss/app-macos:component_capture`), extending the `work-card-merge-status` and `wait-blocker-popover` scenes and the board card scene with a stacked variant, and attaches them to its run. Images are not committed.
+
+This is a small display change on existing surfaces, with no new screen, so it is specified here in words and the task supplies the pictures.
+
+### Kill switch
+
+`stacked_dependent_work` is a typed `KillSwitch`, category `work`, declared in the new crate's `flags.rs` and added to the engine's declarations. It ships **off** and stays off until the end-to-end scenarios pass and one real stack has landed in mono with the switch turned on by hand; the last in-scope task then makes it on by default, which starts the usual seven-day removal clock.
+
+| With the switch off            | Still works, because it is keyed on the link                         |
+| ------------------------------ | -------------------------------------------------------------------- |
+| No dependent is released early | An open link's PR is accepted on its ancestor's branch               |
+| No link is created             | The merge hold                                                       |
+|                                | The asynchronous merge for any PR GitHub reports as stacked          |
+|                                | Adoption, restack, conflict escalation and the closed-ancestor steps |
+|                                | Display of existing links                                            |
+
+Turning it off therefore stops new stacks and lets existing ones finish. The manual way out of any single stack is to unstack it on github.com; its links then finish as unregistered ones.
+
+### GitHub call rates
+
+No new periodic polling. The merge poller's cadence is unchanged (full pass every 60 s; hot PRs every 40 s, cold every 180 s), and its budget rule stands (stop above 3,500 of 5,000 GraphQL points used per hour).
+
+| Call                                       | When                                                               | Rate                                                                  |
+| ------------------------------------------ | ------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `stack` and `stackEntry` in the PR probe   | Every existing probe                                               | 0 extra points (row 17)                                               |
+| Queue-capability lookup for a stacked base | Skipped                                                            | One fewer call per stacked base                                       |
+| Register a stack or add to one             | Once when a descendant's PR is bound; retries only after a refusal | 1 REST call, at most 6 per link                                       |
+| Sits-on upkeep                             | When a linked PR's head changes                                    | 1 compare, 2 after a restack                                          |
+| Landed check by merge commit               | Only for a merged PR whose base name is not the default branch     | 1 compare per such PR, once                                           |
+| Probe after a landing                      | Once per descendant per landing                                    | Within the existing limit of 2 targeted probes per pass               |
+| Own-change digest                          | Once per restacked head                                            | 0 extra when the diff view fetches the same diff; otherwise 1 compare |
+| Asynchronous merge                         | Once per merge of a stacked PR                                     | 1 REST call, replacing today's merge call                             |
+| Closed ancestor                            | Once per link                                                      | 2 REST calls, 3 with a deeper descendant                              |
+
+A stacked PR therefore costs roughly three to six REST calls over its life on top of an ordinary PR, against an hourly allowance of 5,000. At ten stacked PRs a day that is at most sixty calls a day.
+
+### Cost, and how the time saved is measured
+
+What can be wasted when an ancestor changes after a dependent has started:
+
+- **A conflict run**, when the rework collides with the descendant.
+- **The descendant's whole run**, when the ancestor is closed unmerged and the owner closes the descendant too.
+- **One CI run per descendant per landing**, always, because the head changes. With three PRs in a stack that is three extra runs over the stack's life.
+- **A review and a guide**, when a restack changes the descendant's own change.
+
+What is gained is the head start: the time between the dependent's early release and the moment its prerequisite lands.
+
+`boss report stacks` (a new subcommand beside the existing `boss report` ones in `tools/boss/cli/src/report.rs`, read-only) prints both sides from the link's times and counters over a period: links created; head start per link, median and total; restacks by who did them; conflict runs and their duration; CI runs attributable to restacks; reviews carried and regenerated; links detached and what the owner chose; links that stayed unregistered. Before the switch is on it prints the baseline measurements listed under [Several prerequisites, depth and breadth](#several-prerequisites-depth-and-breadth), so the head start can be compared with the wait it replaced.
+
+The design is working if the median head start is well above the time of one CI run and fewer than about one link in five needs a conflict run. Those two thresholds are starting points for the owner to adjust after two weeks of data, not measured values.
+
+### Tests
+
+There is no harness today that combines a real repository, a bare origin, PRs with bases, squash merges and the poller. One task builds it as a test-only library: a stateful fake GitHub behind the existing `GhRunner` and probe seams that reproduces each observed behaviour in the table above (stack creation and its refusals, legacy merge refusal, asynchronous merge, retarget and force-push on landing, retarget without rebase, closing on base deletion, unstack), driving real jj repositories with a bare origin, as Cube's push-collapse tests already do. Each fake behaviour cites the row it models, so a future change in GitHub's behaviour has one place to update. The scenarios live in their own test crate.
+
+Required scenarios, all with the switch on unless stated:
+
+1. **Normal landing.** Prerequisite ready, dependent released and run on its head, PR based on the ancestor, stack registered, merge held, ancestor lands, GitHub restacks, review carried, descendant merges.
+2. **Ancestor revised.** Three variants: an appended commit (nothing happens to the descendant); a content-preserving rewrite (clean restack at landing); a changed-content rewrite (engine restack, review regenerated).
+3. **Ancestor closed.** Unstack, retarget, hold and question; the descendant's PR survives deletion of the ancestor's branch; an early branch deletion produces a replacement PR.
+4. **Conflict on rebase.** Landing with a colliding descendant: engine restack fails, a worker gets the workspace, the descendant is reviewed again, a remembered merge request ends.
+5. **Three-deep stack.** Two links; the bottom lands and both are restacked; the middle lands and the top is restacked; depth four is refused.
+
+Also: the ancestor queued before the descendant's PR is bound (unregistered link); the switch turned off with a link open; a stack nobody recorded still refused; a worker pushing during a landing adopts the rewritten head.
+
+**Tests that pin the rule being relaxed.** mono#3656 and its follow-ups are pinned by tests in `tools/boss/github/src/pr_base.rs`, `work-db/src/pr_state.rs`, `completion/src/tests/` (about two dozen), `merge-poller/src/tests/sweep_tests.rs`, `core/src/abandoned_branch_pr_sweep.rs`, `core/src/pr_binding_repair_sweep.rs`, the prompt and golden tests under `worker-settings` and `core/src/conformance/goldens/`, and `tools/cube/src/app/tests/pr_tests.rs`. Their premise, that no base other than the default branch is ever acceptable, becomes "unless the engine recorded the link". The task that relaxes each guard reviews the tests for that guard in the same PR: each keeps asserting the refusal for an unrecorded stack and gains a recorded-link case. None is deleted or weakened to make the change pass.
+
+### Reused from the superseded design
+
+[Auto-Rebase Stacked PRs on Base Merge](auto-rebase-stacked-prs.md) was written before GitHub had stacks, for any PR whose base was another PR's branch.
+
+| Kept                                                                                                                                        | Dropped, and why                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Trigger on the merge poller's "just merged" moment instead of a new watcher                                                                 | Discovery by listing PRs on a base branch: it adopts stacks nobody recorded, which mono#3656 forbids     |
+| Try mechanically in an engine-leased workspace; use a worker only on conflict, handing it the workspace with the conflict loaded            | Retargeting with `gh pr edit --base`: GitHub does it, and refuses a base change on a stacked PR (row 15) |
+| A bounded number of mechanical attempts: one per round of changes to the ancestor and one at landing, where the old design had one per pair | Rebasing the whole branch onto `main`: it replays the squash-merged ancestor (rule 4)                    |
+| A structured conflict diagnosis in the worker's brief, and its stop conditions                                                              | The `rebase_attempts` table, product columns, CLI and app tab it proposed: never created in production   |
+| Chains handled one landing at a time                                                                                                        | Per-PR label opt-out: replaced by the per-dependency setting                                             |
+| No automatic reaction to red CI after a rebase; retry a rejected push once, then stop                                                       | Its module layout, which predates the current crates                                                     |
+
+It did not cover early start, native stacks, delta review or the merge hold. A few guarded reads of the never-created table remain in the engine (`work-db/src/blocking.rs:1588-1668`, `work-db/src/conflict/conflict_res.rs:67-98`, `core/src/conflict_watch.rs:635-660`); removing them is a deferred entry in the breakdown.
+
+### Order of work
+
+Three tasks have no prerequisites and can start together: the link and its rules, the GitHub client calls, and Cube's stacked mechanics. Five more need only the link: the report, the base guard, the poller, the early release and the review sources. The rest build on those in the order the breakdown's dependencies give. The switch stays off throughout, so each task can merge when it is ready; nothing takes effect until a link exists, and no link is created while the switch is off. The one exception is the asynchronous merge route, which follows GitHub's stack field and so also applies to a PR that a person put in a stack.
+
+The task that registers stacks and the task that merges through the asynchronous API are independent in code but not in effect: with the switch turned on by hand before both have landed, a registered ancestor could not be merged by Boss. The last in-scope task, which turns the switch on, depends on the end-to-end scenarios, which depend on both.
+
+## Risks / open questions
+
+The owner's decisions are at the top under [Open questions for the owner](#open-questions-for-the-owner). The remaining risks:
+
+| Risk                                                                                 | Why it is open                                                                                              | What limits it                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| mono's Buildkite checks may not be reported as required on a mid-stack PR            | Only a ruleset check was probed; mono uses classic branch-protection checks                                 | Readiness reads the engine's own required-check state. The first stack in mono, with the switch on by hand, settles it before the default changes.                                                                                 |
+| A worker pushes inside GitHub's four-second restack window                           | Not observed                                                                                                | Compare-and-swap pushes, and `cube pr update` confirms the head GitHub holds after a push. At adoption the engine compares the own change with the one reviewed, so an unexpected difference is reviewed again instead of carried. |
+| GitHub changes stack behaviour                                                       | The feature has been generally available for three months                                                   | Every behaviour relied on is a numbered row and a fake-GitHub case; a deferred entry adds a script that replays the probes.                                                                                                        |
+| The asynchronous merge fails in a way not seen                                       | Only success, a moved head and a named merge method were observed (the last two in the earlier merge probe) | Unstack and the existing command (row 13).                                                                                                                                                                                         |
+| A planned move of mono to the Trunk queue                                            | `tools/boss/docs/runbooks/mono-trunk-cutover.md`                                                            | Trunk products are ineligible (Decision S5); the design would need revisiting, since GitHub's restack is tied to GitHub's merge.                                                                                                   |
+| A clean restack that changes meaning                                                 | Inherent in any rebase                                                                                      | CI on the restacked head; the merge queue.                                                                                                                                                                                         |
+| The owner merges an unregistered descendant on github.com into the ancestor's branch | GitHub allows it; there is no queue on that branch                                                          | Not counted as landed (rule 2); existing attention. The window is the unregistered case only.                                                                                                                                      |
+| A prerequisite link made by a running worker cannot use a stack                      | The dependent has already started on the default branch                                                     | Out of scope; restaging existing work onto an ancestor is the recovery machinery's job and could be a later project.                                                                                                               |
+| Wasted work outweighs the head start                                                 | Depends on how often ready PRs change                                                                       | The report; the switch.                                                                                                                                                                                                            |
+| The depth limit is a guess                                                           | Live data could not be read                                                                                 | Measurements 1 to 5, available before the switch is on.                                                                                                                                                                            |
+
+## Proposed implementation task breakdown
+
+Breakdown size: 22 entries (20 in-scope, 2 deferred) — Twenty in-scope entries because the change crosses five subsystems that each assume the default branch today (dependency gating, the PR base guard, Cube, the merge flow and review) and each entry is one capability sized for one PR; the two deferred entries are cleanup and a probe script that a first version does not need.
+
+### Stack link record with kill switch and eligibility rules
+
+Foundation for "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge." A new focused crate, `tools/boss/engine/stacked-changes`, holds the stack link (one record per ancestor and descendant pair: both work items, PRs and branches, the sits-on commit, the state `planned`, `open`, `landing`, `landed` or `detached`, whether GitHub registered it, stale-since, the push hold and counters), the `stacked_dependent_work` kill switch, and the readiness and eligibility rules as pure functions. It adds the `stack_links` table, the per-dependency `requires_landing` setting and the non-gating `stacked` relation value. Nothing calls it yet, so behaviour is unchanged.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `boss-engine-stacked-changes` crate: link type, state machine, and the readiness, eligibility, depth and breadth rules as pure functions with unit tests
+2. `stack_links` table, `requires_landing` dependency column and `stacked` relation value in one migration, with work-db accessors
+3. `stacked_dependent_work` KillSwitch, default off, declared in the new crate's `flags.rs`
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/BUILD.bazel`
+- `tools/boss/engine/stacked-changes/Cargo.toml`
+- `tools/boss/engine/stacked-changes/src/lib.rs`
+- `tools/boss/engine/stacked-changes/src/flags.rs`
+- `tools/boss/engine/stacked-changes/src/link.rs`
+- `tools/boss/engine/stacked-changes/src/readiness.rs`
+- `tools/boss/engine/stacked-changes/src/eligibility.rs`
+- `Cargo.toml`
+- `Cargo.lock`
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/work-db/src/work_dependencies.rs`
+- `tools/boss/engine/work-db/BUILD.bazel`
+- `tools/boss/engine/work-db/Cargo.toml`
+- `tools/boss/engine/storage-values/src/`
+
+Estimated size: ~18 files / ~1100 changed lines
+
+Reasoning: Every other entry reads or writes the link, so it comes first and alone. Keeping the rules pure and in their own crate means the definition of "ready" is tested without a database and is not added to `engine/core` or `engine/app`.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
+
+### GitHub client calls for stacks and asynchronous merge
+
+Client calls needed for "The dependent PR is a native GitHub stacked PR". In `tools/boss/github`, through the existing `gh` runner and retry seams: create a stack, add a PR to one, unstack and read one; request an asynchronous merge and read its status; change a PR's base branch. Refusals seen in the sandbox (PR already in a stack, ancestor in the merge queue, fewer than two PRs, base change while stacked) are typed errors. No caller yet.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Stack calls: create, add, unstack and read, with typed refusals
+2. Asynchronous merge: request and status read
+3. Change a PR's base branch, with the refusal while stacked as a typed error
+
+Likely changed files:
+
+- `tools/boss/github/src/stacks.rs`
+- `tools/boss/github/src/merge_async.rs`
+- `tools/boss/github/src/pr_base.rs`
+- `tools/boss/github/src/lib.rs`
+- `tools/boss/github/BUILD.bazel`
+- `tools/boss/github/src/gh_runner.rs`
+- `tools/boss/github/src/test_fixtures/`
+
+Estimated size: ~8 files / ~700 changed lines
+
+Reasoning: The existing GitHub client crate is the place for GitHub calls; reusing its runner keeps rate accounting and retries in one place. It has no prerequisite, so it can start at once.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: none
+
+### Cube: recorded stack parent for a change
+
+Branch mechanics for "The dependent PR is a native GitHub stacked PR" and "Boss rebases it automatically afterwards". Cube records a stack parent on a change: the parent branch and the sits-on commit. `cube pr create` opens the PR on that branch, or on the default branch once the engine reports the ancestor landed. `cube workspace local-rebase` and `cube workspace rebase` restack only the change's own commits (sits-on to head) onto the parent branch or the default branch, so a squash-merged ancestor's commits are dropped instead of replayed, and they adopt a head that GitHub rewrote. A change without a stack parent behaves exactly as today.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `cube change create` records a stack parent; `cube pr create` takes the PR base from it
+2. `local-rebase` and `workspace rebase` restack only the change's own commits and adopt a rewritten remote head
+3. Push gate passes the recorded parent to checkleft as the base, so file-count and changed-line checks see only the change's own files
+
+Likely changed files:
+
+- `tools/cube/src/cli.rs`
+- `tools/cube/src/app/change.rs`
+- `tools/cube/src/app/pr.rs`
+- `tools/cube/src/app/workspace_local_rebase.rs`
+- `tools/cube/src/app/workspace_ops.rs`
+- `tools/cube/src/app/jj.rs`
+- `tools/cube/src/app/checkleft_gate.rs`
+- `tools/cube/src/app/fix_history.rs`
+- `tools/cube/src/app/tests/pr_tests.rs`
+- `tools/cube/src/app/tests/`
+
+Estimated size: ~16 files / ~1400 changed lines
+
+Reasoning: Cube owns workspaces and branch mechanics, so the base of a PR and the shape of a rebase are decided there from recorded data and never by a worker. It has no engine prerequisite: the engine field it reads is optional and absent means "not stacked".
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: none
+
+### Report dependency waits and stack outcomes
+
+Measures the project goal's "instead of waiting for the merge". `boss report stacks` shows, from existing history, how deep dependency chains are, how many dependents share a prerequisite and how long dependents waited between a prerequisite becoming ready and merging; and for stacked dependents, the head start gained next to the restacks, conflict runs and repeated reviews it cost. The first half works before any stack exists and supplies the measurements the depth limit should be based on.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Engine read for dependency chains and waits: depth, fan-out, ready-to-merged time per dependency split into Merge wait and queue time, and how often a ready head changed before landing
+2. `boss report stacks` with text and JSON output, including head start and rework per stacked dependent
+
+Likely changed files:
+
+- `tools/boss/cli/src/report.rs`
+- `tools/boss/cli/src/report_stacks.rs`
+- `tools/boss/protocol/src/types/`
+- `tools/boss/protocol/src/`
+- `tools/boss/engine/stacked-changes/src/report.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/rpc-reporting/src/`
+- `tools/boss/docs/operational-docs.md`
+
+Estimated size: ~16 files / ~900 changed lines
+
+Reasoning: Live data could not be read for the design, so the depth and breadth limits are starting values. This is the entry that replaces them with measurements and later shows whether the time saved outweighs the rework.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Stack link record with kill switch and eligibility rules
+
+### Accept a recorded ancestor branch as a pull request base
+
+Needed for "The dependent PR is a native GitHub stacked PR": today a PR may be bound or completed only when its base is the default branch (mono#3656). One shared verdict replaces the scattered checks: the base is acceptable when it is the default branch, or when it is the ancestor branch of this work item's own open link. Binding moves the link from `planned` to `open`. A non-default base that no link records is refused exactly as before.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. One base verdict used by every binding and completion path
+2. Binding, done declaration, recheck, repair sweep and abandoned-branch sweep use it; binding opens the link
+3. The tests that pin the default-branch-only rule keep their refusal case and gain a recorded-link case
+
+Likely changed files:
+
+- `tools/boss/github/src/pr_base.rs`
+- `tools/boss/engine/work-db/src/pr_state.rs`
+- `tools/boss/engine/work-db/src/published_pr.rs`
+- `tools/boss/engine/completion/src/pr_binding_guard.rs`
+- `tools/boss/engine/completion/src/pr_transition.rs`
+- `tools/boss/engine/completion/src/run_done_declaration.rs`
+- `tools/boss/engine/completion/src/pending_finalize.rs`
+- `tools/boss/engine/completion/src/recheck.rs`
+- `tools/boss/engine/completion/src/tests/`
+- `tools/boss/engine/app/src/app/proposals.rs`
+- `tools/boss/engine/app/src/app/work_items.rs`
+- `tools/boss/engine/core/src/pr_binding_repair_sweep.rs`
+- `tools/boss/engine/core/src/abandoned_branch_pr_sweep.rs`
+
+Estimated size: ~22 files / ~1000 changed lines
+
+Reasoning: The protection for unplanned stacks must survive, so the exception is keyed on a link the engine itself recorded and on nothing a worker can supply. Doing all binding paths in one PR avoids a window where some accept the base and others refuse it.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Stack link record with kill switch and eligibility rules
+
+### Merge poller follows stacked pull requests and counts only landings on the default branch
+
+Needed for "it cannot merge until the ancestor has merged". Today the poller stops at a PR whose base is not the default branch. For a PR with an open link it keeps going, reads GitHub's stack fields in the probe it already sends (no extra cost observed), and keeps the link current: the sits-on commit and stale-since are updated when the head or base changes. A merge counts as landed only when the merge commit is on the default branch, so a merge into an ancestor's branch never completes a task or closes a link.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. The poller follows a linked PR past the base check and reads the stack fields in the existing probe
+2. Landed means on the default branch, for task completion and for the link
+3. Sits-on upkeep and stale detection on each observed head or base change, one compare call per change
+
+Likely changed files:
+
+- `tools/boss/engine/merge-poller/src/probe.rs`
+- `tools/boss/engine/merge-poller/src/sweep.rs`
+- `tools/boss/engine/merge-poller/src/sweep/terminal.rs`
+- `tools/boss/engine/merge-poller/src/merged_transition.rs`
+- `tools/boss/engine/merge-poller/src/tests/sweep_tests.rs`
+- `tools/boss/engine/merge-poller-fixture-recipes/src/`
+- `tools/boss/github-graphql-schema/`
+- `tools/boss/engine/stacked-changes/src/upkeep.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/core/src/merge_when_ready.rs`
+
+Estimated size: ~18 files / ~1200 changed lines
+
+Reasoning: The poller is the engine's only view of GitHub, so the hold, the restack and the review sources all depend on it seeing a stacked PR. Keeping "landed" tied to the default branch is what stops the failure that led to mono#3656 from returning.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Stack link record with kill switch and eligibility rules
+
+### Release a dependent when its prerequisite is ready
+
+Delivers "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge." Where dependents are already re-examined, the engine applies the readiness and eligibility rules and, with the switch on, in one transaction creates the link, changes the dependency's relation from `blocks` to the non-gating `stacked`, and runs the existing unblock. Because every gate filters on `blocks`, no other gate changes. A dependent that needs external input stays held: work driven by a person, an unanswered question, a design or investigation prerequisite, and any dependency marked as needing the merge.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. The link, the relation change and the unblock in one transaction, only with the switch on
+2. Safety around the new relation: cycle detection reads it, re-adding the same dependency is a no-op, and it reverts when the link closes
+3. `boss task depend add --wait-for-merge` and planner guidance for dependencies that need the prerequisite installed or deployed
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/dep_helpers.rs`
+- `tools/boss/engine/work-db/src/work_dependencies.rs`
+- `tools/boss/engine/work-db/src/work_dependencies/cycle.rs`
+- `tools/boss/engine/work-db/src/pr_flow.rs`
+- `tools/boss/engine/work-db/src/queued_wait.rs`
+- `tools/boss/engine/work-db/src/blocking.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/stacked-changes/src/release.rs`
+- `tools/boss/cli/src/work_cmds.rs`
+- `tools/boss/cli/src/dependency_filter_args.rs`
+- `tools/boss/protocol/src/types/`
+- `tools/boss/engine/coordinator-prompt/src/`
+
+Estimated size: ~24 files / ~1300 changed lines
+
+Reasoning: About fifty files restate the rule "a dependency gates until its prerequisite is done". Recording the decision as a relation change leaves all of them untouched and makes the release visible, reversible and auditable in one row.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Stack link record with kill switch and eligibility rules
+
+### Run stacked work on the ancestor's head with stacked-run worker instructions
+
+Completes "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge." for the run itself. For a work item with a planned link, dispatch positions the workspace on the ancestor's current head, records that head as the sits-on commit and creates the Cube change with its stack parent; if the ancestor has landed in the meantime the link closes and the run is an ordinary one. That run's prompt replaces the "stacked changes are not supported" text with instructions to build on the ancestor's PR; every other run keeps the prohibition. `boss pr status --json` reports the link so Cube can ask whether the ancestor has landed.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Dispatch positions a stacked run on the ancestor's head and records the sits-on commit and stack parent
+2. Stacked-run prompt text for that run only, with goldens and prompt tests updated in the same change
+3. `boss pr status --json` carries the link: ancestor branch and whether it has landed
+
+Likely changed files:
+
+- `tools/boss/engine/dispatch/src/coordinator/execution.rs`
+- `tools/boss/engine/worker-settings/src/prompt_fragments.rs`
+- `tools/boss/engine/core/src/conformance/goldens/`
+- `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/slim_worker_brief.rs`
+- `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/prepush_rebase.rs`
+- `tools/boss/engine/core/src/cube_client.rs`
+- `tools/boss/cli/src/pr.rs`
+- `tools/boss/protocol/src/types/`
+- `tools/boss/engine/stacked-changes/src/dispatch.rs`
+
+Estimated size: ~20 files / ~1000 changed lines
+
+Reasoning: The worker must never choose a base: the engine positions the workspace and Cube opens the PR from recorded data. It needs the release (a link to act on), the base guard (so the PR can bind) and Cube's stack parent.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Accept a recorded ancestor branch as a pull request base, Cube: recorded stack parent for a change, Release a dependent when its prerequisite is ready
+
+### Register the GitHub stack when the descendant's pull request binds
+
+Delivers "The dependent PR is a native GitHub stacked PR". When a descendant's PR is bound, the engine creates a GitHub stack from the ancestor and descendant, or adds the descendant to the ancestor's stack. If GitHub refuses (observed when the ancestor is already in the merge queue), the link stays open and unregistered and the engine retries on the poller's existing pass, at most once per pass and five times per link. Workers must not call these endpoints, so the worker-session GitHub guard refuses them.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Register on binding; a refusal leaves the link open and unregistered
+2. Bounded retry on the poller's pass, and registration of a deeper pair after a landing
+3. Worker-session GitHub guard refuses stack and asynchronous-merge writes
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/src/register.rs`
+- `tools/boss/engine/merge-poller/src/sweep.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/core/src/`
+- `tools/boss/engine/driver/src/github_repo_admin_guard.py`
+- `tools/boss/engine/driver/src/`
+- `tools/boss/engine/app-test-fakes/src/`
+
+Estimated size: ~12 files / ~700 changed lines
+
+Reasoning: Chained bases alone do not make a stack on GitHub (observed), so registration is its own step. It is separate from the run because it is an engine action after binding, with its own refusals and retry budget.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Accept a recorded ancestor branch as a pull request base, GitHub client calls for stacks and asynchronous merge, Merge poller follows stacked pull requests and counts only landings on the default branch
+
+### Hold a descendant's merge until its ancestor lands
+
+Delivers "it cannot merge until the ancestor has merged". A PR with an open link is never sent to merge by Boss, whatever its checks and reviews say, and the merge popover names the ancestor PR as what it is waiting for. A Merge request made early is remembered and carried out after the ancestor lands, provided the descendant's own change is still the approved one; if the owner prefers, the same gate shows Merge as unavailable with the reason instead. The protocol gains a stack summary on a task and one popover stage for the app to display.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Merge gate for linked PRs, with the ancestor as the named blocker
+2. An early Merge request is remembered and carried out after the ancestor lands if the descendant's own change is unchanged
+3. Protocol: stack summary on a task and a waiting-for-ancestor popover stage
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/merge_when_ready.rs`
+- `tools/boss/engine/core/src/merge_orchestration.rs`
+- `tools/boss/engine/core/src/merge_intent.rs`
+- `tools/boss/engine/work-db/src/merge/merge_popover.rs`
+- `tools/boss/engine/merge-request/src/`
+- `tools/boss/engine/stacked-changes/src/merge_hold.rs`
+- `tools/boss/protocol/src/types/`
+- `tools/boss/protocol-client-convert/src/`
+- `tools/boss/docs/merge-intent.md`
+
+Estimated size: ~22 files / ~1200 changed lines
+
+Reasoning: Asked to merge a registered descendant, GitHub lands everything below it as well, and an unregistered link has no protection at all, so the engine holds the merge itself in every case. It reuses the existing merge-request model with one more thing to wait for.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Merge poller follows stacked pull requests and counts only landings on the default branch
+
+### Merge pull requests in a stack through the asynchronous merge API
+
+Required by "The dependent PR is a native GitHub stacked PR": GitHub refuses the older merge calls for any PR in a stack (observed), including the ancestor. An executor behind the existing direct-merge seam uses the asynchronous merge call whenever the probe says the PR is in a stack and reads its result on the poller's pass. If that call fails in a way not seen in the probes, the engine unstacks and uses the existing command.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Asynchronous-merge executor chosen from the probe's stack field
+2. Fallback: unstack, then the existing merge command
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/merge_orchestration.rs`
+- `tools/boss/engine/core/src/merge_when_ready.rs`
+- `tools/boss/engine/stacked-changes/src/merge_executor.rs`
+- `tools/boss/engine/merge-poller/src/queue_capability.rs`
+- `tools/boss/engine/merge-poller/src/sweep.rs`
+- `tools/boss/engine/app-test-fakes/src/`
+
+Estimated size: ~12 files / ~800 changed lines
+
+Reasoning: Without this, registering a stack would leave Boss unable to merge the ancestor. Keying on what GitHub reports, not on the link, also covers a PR that a person put in a stack.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: GitHub client calls for stacks and asynchronous merge, Merge poller follows stacked pull requests and counts only landings on the default branch
+
+### Adopt GitHub's restack after an ancestor lands
+
+First half of "Boss rebases it automatically afterwards". When an ancestor lands, GitHub retargets a registered descendant to the default branch and force-pushes it without the ancestor's commits within seconds (observed). The engine puts the link in `landing`, holds other pushes to the descendant, looks for the new base and head with a targeted probe, then records the new sits-on commit, closes the link as landed and restores the dependency relation. The descendant's workspace is synced to the rewritten head so a later run does not push the old history back.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `landing` state with a push hold and a targeted probe after the ancestor lands
+2. Adopt the new head and base, close the link as landed and restore the dependency relation
+3. Sync the descendant's workspace to the rewritten head through Cube
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/src/landing.rs`
+- `tools/boss/engine/merge-poller/src/sweep.rs`
+- `tools/boss/engine/merge-poller/src/merged_transition.rs`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/work-db/src/engine_rebase_hold.rs`
+- `tools/boss/engine/core/src/cube_client.rs`
+- `tools/boss/engine/core/src/`
+
+Estimated size: ~16 files / ~1100 changed lines
+
+Reasoning: One owner per operation: where GitHub does the rebase, Boss waits for it and adopts the result instead of racing it with a push of its own.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Cube: recorded stack parent for a change, Merge poller follows stacked pull requests and counts only landings on the default branch
+
+### Restack a descendant when GitHub does not
+
+Second half of "Boss rebases it automatically afterwards". GitHub was observed to retarget without rebasing when the descendant does not apply cleanly and for an unregistered pair, and not to restack a descendant whose ancestor's history was rewritten while both were open. In those cases, at landing or as soon as the ancestor is ready again, the engine restacks through Cube in an engine-leased workspace, moving only the descendant's own commits. A worker is started only when that leaves a real conflict, with the conflict loaded, through the existing conflict ladder. No restack runs while a worker is live on the descendant.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Mechanical restack through Cube for the cases GitHub leaves alone, at landing and before it when the ancestor is ready again
+2. One writer per branch: compare-and-swap pushes, the engine hold, and no restack under a live run
+3. A conflict worker only for a real conflict, through the existing ladder with the link's base
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/src/restack.rs`
+- `tools/boss/engine/core/src/conflict_ladder.rs`
+- `tools/boss/engine/core/src/conflict_watch.rs`
+- `tools/boss/engine/core/src/cube_client.rs`
+- `tools/boss/engine/conflict-diagnosis/src/current_base.rs`
+- `tools/boss/engine/work-db/src/engine_rebase_hold.rs`
+- `tools/boss/engine/work-db/src/conflict/conflict_res.rs`
+- `tools/boss/engine/core/src/merge_freshness_wiring.rs`
+
+Estimated size: ~20 files / ~1400 changed lines
+
+Reasoning: The requirement is a rebase without the owner, and GitHub covers only the clean registered case. This entry is what makes the feature safe when GitHub's automation stops short; it builds on the adoption entry's landing state and head checks.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Adopt GitHub's restack after an ancestor lands
+
+### Show only a descendant's own change in Boss review surfaces
+
+Delivers "Boss's AI review, review guide and diff view show only its change relative to its ancestor". For a linked PR, "base" in Boss means the link's sits-on commit: the AI review compares sits-on with head instead of taking GitHub's PR diff, the review guide's source packet is pinned to it, and the diff view uses it and carries the base branch and ancestor PR. All three stay correct while GitHub's own page is stale, and a push to the ancestor no longer produces a new guide for an unchanged descendant. For an ordinary PR nothing changes.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. AI review of a linked PR compares the sits-on commit with the head and names the ancestor PR in its prompt
+2. Review guide source packet pinned to the sits-on commit
+3. Diff view based on the sits-on commit, carrying the base branch and ancestor PR
+
+Likely changed files:
+
+- `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs`
+- `tools/boss/engine/pr-review/src/render.rs`
+- `tools/boss/engine/pr-review-sources/src/lib.rs`
+- `tools/boss/engine/pr-diff/src/`
+- `tools/boss/protocol/src/types/pr_diff.rs`
+- `tools/boss/protocol-client-convert/src/`
+- `tools/boss/engine/stacked-changes/src/delta.rs`
+
+Estimated size: ~16 files / ~900 changed lines
+
+Reasoning: One definition of base, used in the three places that fetch a PR's change, is smaller and safer than teaching each surface about stacks separately. It needs only the link.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Stack link record with kill switch and eligibility rules
+
+### Carry reviews and guides across a restack
+
+Completes "Boss's AI review, review guide and diff view show only its change relative to its ancestor" and "Boss rebases it automatically afterwards" without repeated reviews. A restack changes the head, which today means a new review and guide. A digest of the PR's own added and removed lines, using the comparison the merge flow already applies to repaired heads, is stored with each review verdict and guide. After a restack with an equal digest both are re-keyed to the new head without a review run and without using a review cycle; a different digest runs the normal delta re-review.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Own-change digest stored with each review verdict and guide, with the sits-on commit used
+2. Verdict and guide carried to the new head when the digest is equal
+3. Normal delta re-review when it differs
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/review/review_badge.rs`
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/completion/src/lib.rs`
+- `tools/boss/engine/completion/src/finalize_passes.rs`
+- `tools/boss/engine/completion/src/review_skip.rs`
+- `tools/boss/engine/completion/src/observed_head_review.rs`
+- `tools/boss/engine/pr-review-sources/src/lib.rs`
+- `tools/boss/engine/merge-intent-review/src/rename.rs`
+- `tools/boss/engine/merge-intent-review/src/patch.rs`
+
+Estimated size: ~18 files / ~1100 changed lines
+
+Reasoning: Without it every landing re-reviews every descendant, which is the main avoidable cost of stacking. It can be deferred for a smaller first version at that price.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Show only a descendant's own change in Boss review surfaces
+
+### Handle an ancestor closed without merging
+
+Keeps "The dependent PR is a native GitHub stacked PR" safe when the ancestor will never merge. GitHub was observed to close a stacked descendant for good when its ancestor's branch is deleted, and to refuse a base change while stacked. So when an ancestor PR closes unmerged the engine unstacks, retargets the descendant to the default branch before any branch deletion, marks the link detached, holds the descendant and asks the owner per case: rework without the ancestor, include the ancestor's change, or close it. When the prerequisite is still live, an answer that keeps the descendant's PR removes the dependency.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Unstack, retarget and detach in the safe order when an ancestor closes unmerged
+2. Hold the descendant and ask the owner, with three outcomes
+3. A replacement PR on the default branch when the ancestor's branch was deleted and GitHub closed the descendant anyway
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/src/ancestor_closed.rs`
+- `tools/boss/engine/merge-poller/src/sweep/terminal.rs`
+- `tools/boss/engine/core/src/abandoned_branch_pr_sweep.rs`
+- `tools/boss/engine/storage-values/src/`
+- `tools/boss/engine/work-db/src/stack_links.rs`
+- `tools/boss/engine/core/src/`
+
+Estimated size: ~20 files / ~1200 changed lines
+
+Reasoning: Finished work on a descendant must not be lost to an automatic close, and a change the owner just rejected must not land by being folded in automatically, so this is a held question with a safe default state.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: GitHub client calls for stacks and asynchronous merge, Merge poller follows stacked pull requests and counts only landings on the default branch
+
+### Show the stack in the app
+
+Displays "Boss's AI review, review guide and diff view show only its change relative to its ancestor" and "it cannot merge until the ancestor has merged". The app shows engine state and decides nothing: a "Stacked on #A" line on the board card and detail, the ancestor as the blocker in the merge control and popover ("Waiting for #A to merge", and "Will merge after #A lands" once requested), "Changes relative to #A" in the diff view header, "stacked on" in the dependencies list, and the same summary in the iOS detail sheet. Before and after images come from the component-capture tool and are attached to the run, not committed.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. macOS: stack line on card and detail, ancestor as merge blocker, stacked entry in the dependencies list
+2. Diff view header relative to the ancestor, with the stale note; the summary in the iOS detail sheet
+3. Before and after component captures of the card, merge popover and diff header
+
+Likely changed files:
+
+- `tools/boss/app-macos/Sources/Models.swift`
+- `tools/boss/app-macos/Sources/`
+- `tools/boss/app-macos/Tests/`
+- `tools/boss/app-ios/`
+
+Estimated size: ~22 files / ~1100 changed lines
+
+Reasoning: The owner has to see what a descendant is waiting for and why Merge is not offered; the display is small and on existing surfaces, so it is one PR after the protocol fields exist.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Hold a descendant's merge until its ancestor lands, Show only a descendant's own change in Boss review surfaces
+
+### Stack test fixture: a stateful fake GitHub with real jj
+
+Test support for "The dependent PR is a native GitHub stacked PR" and "Boss rebases it automatically afterwards". A test-only library: a fake GitHub behind the existing runner and probe seams that reproduces each behaviour observed in the sandbox (stack creation and its refusals, legacy merge refusal, asynchronous merge, retarget and force-push on landing, retarget without rebase, closing on base deletion, unstack), driving real jj repositories with a bare origin. Each behaviour cites the observation it models.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Stateful fake GitHub that models stacks as observed
+2. Harness joining it to real jj repositories and an isolated engine state
+
+Likely changed files:
+
+- `tools/boss/engine/stack-test-fixtures/BUILD.bazel`
+- `tools/boss/engine/stack-test-fixtures/Cargo.toml`
+- `tools/boss/engine/stack-test-fixtures/src/lib.rs`
+- `tools/boss/engine/stack-test-fixtures/src/fake_github.rs`
+- `tools/boss/engine/stack-test-fixtures/src/repos.rs`
+- `Cargo.toml`
+- `Cargo.lock`
+
+Estimated size: ~14 files / ~1300 changed lines
+
+Reasoning: No harness today combines a real repository, PR bases, squash merges and the poller, and the scenarios are too large to carry their own. A shared `testonly` library keeps the fake in one place.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: GitHub client calls for stacks and asynchronous merge
+
+### End-to-end stack scenarios
+
+Proves the whole goal together: "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge." through "Boss rebases it automatically afterwards". In its own test crate, on the fixture: normal landing; ancestor revised (appended commit, content-preserving rewrite, changed-content rewrite); ancestor closed; conflict on rebase; and a three-deep stack including the refusal of a fourth. Also the switch turned off with a link open, an unregistered link, a stack nobody recorded still refused, and a worker pushing during a landing.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. The five required scenarios: normal landing, ancestor revised, ancestor closed, conflict on rebase, three-deep stack
+2. Switch-off with a stack in flight, unregistered link, unrecorded stack refused, push during a landing
+
+Likely changed files:
+
+- `tools/boss/engine/stack-scenarios/BUILD.bazel`
+- `tools/boss/engine/stack-scenarios/Cargo.toml`
+- `tools/boss/engine/stack-scenarios/tests/`
+- `Cargo.toml`
+- `Cargo.lock`
+
+Estimated size: ~14 files / ~1400 changed lines
+
+Reasoning: The safety of a stack comes from the parts working together, and the switch must not go on before that is shown. This is the gate for the last entry, and only for it.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Carry reviews and guides across a restack, Handle an ancestor closed without merging, Hold a descendant's merge until its ancestor lands, Merge pull requests in a stack through the asynchronous merge API, Register the GitHub stack when the descendant's pull request binds, Restack a descendant when GitHub does not, Run stacked work on the ancestor's head with stacked-run worker instructions, Stack test fixture: a stateful fake GitHub with real jj
+
+### Turn stacked dependent work on by default
+
+Makes "Let a dependent task start once its prerequisite's PR is complete, reviewed and has no unresolved findings, instead of waiting for the merge." the default behaviour. Flips `stacked_dependent_work` to on and adds the operational doc: how to read a stack's state, how to turn the switch off, and how stacks already in flight are finished when it is off. It waits for the end-to-end scenarios to pass, for one stack to have landed in mono with the switch turned on by hand, and for the report, so the depth and breadth limits can be set from measurements first.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. `stacked_dependent_work` default changed to on
+2. Operational doc for stacks, indexed in `operational-docs.md`
+
+Likely changed files:
+
+- `tools/boss/engine/stacked-changes/src/flags.rs`
+- `tools/boss/docs/stacked-changes.md`
+- `tools/boss/docs/operational-docs.md`
+- `tools/boss/docs/merge-intent.md`
+
+Estimated size: ~5 files / ~250 changed lines
+
+Reasoning: The switch stays off until every part needed for a safe stack has landed, the scenarios pass and one real stack has landed in mono with the switch turned on by hand, then becomes an ordinary emergency off switch.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: End-to-end stack scenarios, Report dependency waits and stack outcomes, Show the stack in the app
+
+### Remove the unused rebase-attempt reads of the superseded design
+
+Not needed for the project goal. The superseded auto-rebase design left a few guarded reads of a table that was never created (`work-db/src/blocking.rs`, `work-db/src/conflict/conflict_res.rs`, `core/src/conflict_watch.rs`). They are dead code; this removes them and their tests.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Guarded reads of the never-created rebase-attempts table removed, with their tests
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/blocking.rs`
+- `tools/boss/engine/work-db/src/conflict/conflict_res.rs`
+- `tools/boss/engine/core/src/conflict_watch.rs`
+
+Estimated size: ~5 files / ~200 changed lines
+
+Reasoning: Tidying that no part of stacked work depends on; deferred so it does not compete with the entries that deliver the goal.
+
+Scope: deferred (future / not a v1 blocker)
+
+Effort: small
+
+Dependencies: none
+
+### Scripted GitHub stack conformance probe
+
+Not needed for the project goal. Turns the manual sandbox probes into a script that replays them against a throwaway repository and reports any behaviour that differs from what this design relies on, and adds two of the cases not probed: `merge_action: direct_merge` and adding a PR to a stack whose bottom PR is queued.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Script that replays the observed stack behaviours in a sandbox repository and reports differences
+2. Two unprobed cases added
+
+Likely changed files:
+
+- `tools/boss/scripts/`
+- `tools/boss/docs/stacked-changes.md`
+
+Estimated size: ~4 files / ~500 changed lines
+
+Reasoning: GitHub's stack feature is three months old and may change. The fake GitHub encodes today's behaviour; this is how a change would be noticed. Useful, but not a blocker for a first version.
+
+Scope: deferred (future / not a v1 blocker)
+
+Effort: small
+
+Dependencies: none
+
+Non-blocking merge-order hints:
+
+- Hold a descendant's merge until its ancestor lands / Merge pull requests in a stack through the asynchronous merge API: Both change the merge orchestration files; landing the hold first keeps the second change small.
+- Register the GitHub stack when the descendant's pull request binds / Adopt GitHub's restack after an ancestor lands: Both extend the merge poller's pass for linked PRs.

@@ -1,0 +1,35 @@
+[
+  {
+    "question_type": "yes_no",
+    "prompt": "If Merge is pressed on a stacked PR before the PR it is stacked on has landed, should Boss remember the request and merge it automatically after that PR lands? Yes (recommended): the card says it will merge after the other PR lands, and it merges only if its own change is still the one approved. No: Merge is unavailable, with the reason shown, until the other PR has landed.",
+    "anchor": "open-questions-for-the-owner"
+  },
+  {
+    "question_type": "multiple_choice",
+    "prompt": "Which dependencies may start early, before the PR they depend on has merged?",
+    "choices": [
+      "All, unless marked \"wait for the merge\" (recommended)",
+      "Only the ones marked as allowed to start early"
+    ],
+    "anchor": "open-questions-for-the-owner"
+  },
+  {
+    "question_type": "multiple_choice",
+    "prompt": "When a PR that another PR is stacked on is closed without merging, what should happen to the PR stacked on it?",
+    "choices": [
+      "Keep it open, hold it and ask me each time (recommended)",
+      "Close it automatically",
+      "Automatically rework it to include the closed PR's change"
+    ],
+    "anchor": "open-questions-for-the-owner"
+  },
+  {
+    "question_type": "multiple_choice",
+    "prompt": "The breakdown has twenty PRs, above the usual ten. Which version should be built?",
+    "choices": [
+      "All twenty (recommended)",
+      "Eighteen: leave out review carry-over and the report, so stacked PRs are re-reviewed after every landing and the time saved is not measured"
+    ],
+    "anchor": "open-questions-for-the-owner"
+  }
+]
