@@ -27,7 +27,7 @@
 //!
 //! **Recording boundary.** [`WorkDb::record_utility_call_usage`] is passive
 //! storage. `boss_engine_utility_usage` calls it for every utility-model
-//! response while the `utility_call_usage_recording` flag is on.
+//! response.
 
 use anyhow::{Result, bail};
 use boss_engine_storage_values::CostRunRecord;

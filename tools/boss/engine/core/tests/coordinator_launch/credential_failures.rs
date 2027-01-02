@@ -93,38 +93,6 @@ async fn credential_failure_waits_for_driver(driver: &str, owner: &'static str) 
 }
 
 #[tokio::test]
-async fn disabled_credential_gate_retains_per_item_spawn_failure_handling() {
-    let dir = tempdir().unwrap();
-    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
-    seed_local_claude_driver(&db);
-    db.set_driver_credential_availability(false).unwrap();
-    let product = create_test_product(&db);
-    let chore = create_test_chore(&db, product.id.clone(), "Legacy failure");
-    db.reconcile_product_executions(&product.id).unwrap();
-    let cube = Arc::new(FakeCubeClient::default().with_real_workspace(dir.path()));
-    let coordinator = Arc::new(ExecutionCoordinator::new(
-        db.clone(),
-        WorkerPool::new(1),
-        cube,
-        Arc::new(FakeExecutionRunner {
-            fail_credentials: true,
-            ..Default::default()
-        }),
-    ));
-    let id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
-    coordinator.kick();
-    wait_for_execution_status(&db, &id, ExecutionStatus::Failed).await;
-    assert_eq!(db.get_execution(&id).unwrap().pre_start_failure_count, 1);
-    assert!(db.driver_credential_failures().unwrap().is_empty());
-    assert!(
-        db.list_attention_items(&id)
-            .unwrap()
-            .iter()
-            .any(|item| item.kind == "pane_spawn_failed")
-    );
-}
-
-#[tokio::test]
 async fn persist_failure_uses_per_item_handling_instead_of_requeueing() {
     let dir = tempdir().unwrap();
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());

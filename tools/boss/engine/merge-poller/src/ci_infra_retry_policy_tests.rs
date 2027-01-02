@@ -8,15 +8,7 @@ async fn worker_retry_failed_child_at_original_url_dispatches_a_fix() {
     let mock = install_mock(MockBuildkiteState::default());
     let (probe, failures) = failing_probe(pr, "head", bk_failure(32156, "job-1"));
     let checker = StaticPrStateChecker(PrOpenState::Open);
-    on_ci_failure_detected(
-        &db,
-        &FlagPublisher::infra(false),
-        &checker,
-        &candidate,
-        &probe,
-        &failures,
-    )
-    .await;
+    on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     let old = db
         .active_ci_remediation_for_work_item(&candidate.work_item_id)
         .unwrap()
@@ -64,15 +56,7 @@ async fn worker_retry_failed_child_at_original_url_dispatches_a_fix() {
         });
         state.logs.insert("job-2".into(), DISK_FULL_LOG.into());
     }
-    on_ci_failure_detected(
-        &db,
-        &FlagPublisher::infra(true),
-        &checker,
-        &candidate,
-        &probe,
-        &failures,
-    )
-    .await;
+    on_ci_failure_detected(&db, &TriagePublisher, &checker, &candidate, &probe, &failures).await;
     crate::ci_watch::ci_log_reader_hooks::reset();
     assert!(mock.lock().unwrap().retried_jobs.is_empty());
     let fix = db
@@ -90,15 +74,7 @@ async fn worker_retry_failed_child_at_original_url_dispatches_a_fix() {
     ).unwrap();
     let reads = mock.lock().unwrap().build_reads;
     for _ in 0..3 {
-        triage_infra_failures_before_dispatch(
-            &db,
-            &FlagPublisher::infra(true),
-            &candidate,
-            "head",
-            &failures,
-            mock_factory,
-        )
-        .await;
+        triage_infra_failures_before_dispatch(&db, &TriagePublisher, &candidate, "head", &failures, mock_factory).await;
     }
     assert_eq!(
         mock.lock().unwrap().build_reads,
@@ -133,7 +109,7 @@ async fn durable_flake_status_prevents_retry_even_when_build_log_is_infrastructu
     );
     on_ci_failure_detected(
         &db,
-        &FlagPublisher::infra(true),
+        &TriagePublisher,
         &StaticPrStateChecker(PrOpenState::Open),
         &candidate,
         &probe,
@@ -186,15 +162,7 @@ async fn worker_retry_does_not_spend_another_checks_infrastructure_retry() {
     });
     let failures = [bk_failure(32156, "job-1")];
     assert_eq!(
-        triage_infra_failures_before_dispatch(
-            &db,
-            &FlagPublisher::infra(true),
-            &candidate,
-            "head",
-            &failures,
-            mock_factory
-        )
-        .await,
+        triage_infra_failures_before_dispatch(&db, &TriagePublisher, &candidate, "head", &failures, mock_factory).await,
         InfraTriageOutcome::HandledByInfraRetry
     );
     crate::ci_watch::ci_log_reader_hooks::reset();

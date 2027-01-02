@@ -342,8 +342,7 @@ crate::register_counter!(
     RUN_DONE_BACKSTOP_ASKED_WITHOUT_STOP,
     "run_done.backstop_asked_without_stop",
     "An undeclared run's driver sent no hook for the stuck-run horizon without the engine observing \
-     a turn boundary, so the completion question was queued without waiting for a Stop \
-     (`run_done_stuck_run_backstop`). A climbing value names drivers whose boundary signal is lost.",
+     a turn boundary, so the completion question was queued without waiting for a Stop. A climbing value names drivers whose boundary signal is lost.",
 );
 
 pub use boss_engine_storage_values::attention_kinds::RUN_UNDECLARED_ATTENTION_KIND;

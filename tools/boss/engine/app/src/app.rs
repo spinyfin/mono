@@ -1523,9 +1523,6 @@ impl ServerState {
         boss_engine_merge_poller::set_error_backoff_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_ERROR_BACKOFF_FLAG),
         );
-        work_db.set_driver_credential_availability(
-            feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
-        )?;
         work_db.set_claude_credit_aware(feature_flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG))?;
         work_db.set_codex_credit_aware(feature_flags.is_enabled(boss_feature_flags::CODEX_CREDIT_AWARE_FLAG))?;
         work_db

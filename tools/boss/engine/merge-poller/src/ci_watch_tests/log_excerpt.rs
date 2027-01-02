@@ -243,6 +243,8 @@ async fn pre_populated_attempt_log_excerpt_is_not_overwritten() {
     ci_log_reader_hooks::reset();
 }
 
+/// Hangs on the log-tail read only. The full-log and host reads belong to
+/// the triage that runs before the attempt is created, so they answer.
 struct HangingLog;
 
 #[async_trait::async_trait]
@@ -256,7 +258,10 @@ impl CiLogReader for HangingLog {
         std::future::pending().await
     }
     async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
-        std::future::pending().await
+        anyhow::bail!("no full log")
+    }
+    async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+        Ok((None, None))
     }
     async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
         unreachable!()

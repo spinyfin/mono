@@ -372,7 +372,9 @@ fn reconcile_unparked_batch_in_tx(
                 }
                 Err(err) => match err.downcast::<DriverAllocationWait>() {
                     Ok(wait) => {
-                        if let Some(plan) = combine_driver_refusals(tx, std::slice::from_ref(&wait))? {
+                        if super::review_driver_recovery::enabled(tx)?
+                            && let Some(plan) = combine_driver_refusals(tx, std::slice::from_ref(&wait))?
+                        {
                             stamp_parked_member_in_tx(tx, exec_id, &plan, pending)?;
                         }
                         blocked_exec_ids.push(exec_id.to_owned());

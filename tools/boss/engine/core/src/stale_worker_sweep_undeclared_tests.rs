@@ -14,7 +14,9 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
         flags_dir.path().join("flags.toml"),
     ));
     flags.load().unwrap();
-    flags.set("run_done_stuck_run_backstop", true).unwrap();
+    for flag in ["worker_proposals", "run_done_proposals_seam"] {
+        flags.set(flag, true).unwrap();
+    }
     let states = Arc::new(LiveWorkerStateRegistry::new());
     register_slot(&states, 1, &execution, &chore);
     drive_to_working_idle(&states, 1);
@@ -66,58 +68,43 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
     let cube = RecordingCube::default();
     let holds = HoldRegistry::new();
     let sink = RecordingDispatchEventSink::new();
-    for enabled in [true, false] {
-        flags.set("run_done_stuck_run_backstop", enabled).unwrap();
-        let result = run_one_pass_with_policy(
-            &db,
-            &states,
-            None,
-            coordinator.clone(),
-            &sink,
-            StaleWorkerSweepControls {
-                reaper: &reaper,
-                hold_registry: &holds,
-                cube_client: &cube,
-            },
-            StaleWorkerSweepPolicy {
-                idle_clock: None,
-                timing: StaleWorkerSweepTiming {
-                    thresholds: StaleWorkerThresholds {
-                        stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
-                        auto_reap_threshold_secs: DEFAULT_AUTO_REAP_THRESHOLD_SECS,
-                    },
-                    startup_grace_secs: STALE_GRACE_SECS,
+    let result = run_one_pass_with_policy(
+        &db,
+        &states,
+        None,
+        coordinator.clone(),
+        &sink,
+        StaleWorkerSweepControls {
+            reaper: &reaper,
+            hold_registry: &holds,
+            cube_client: &cube,
+        },
+        StaleWorkerSweepPolicy {
+            idle_clock: None,
+            timing: StaleWorkerSweepTiming {
+                thresholds: StaleWorkerThresholds {
+                    stale_threshold_secs: DEFAULT_STALE_THRESHOLD_SECS,
+                    auto_reap_threshold_secs: DEFAULT_AUTO_REAP_THRESHOLD_SECS,
                 },
-                preserve_undeclared: flags.is_enabled("run_done_stuck_run_backstop"),
+                startup_grace_secs: STALE_GRACE_SECS,
             },
-        )
-        .await;
-        if enabled {
-            let parked = db.get_execution(&execution).unwrap();
-            assert_eq!(parked.status, ExecutionStatus::WaitingHuman);
-            assert_eq!(parked.cube_lease_id.as_deref(), Some("lease-1"));
-            assert!(parked.finished_at.is_none());
-            assert_eq!(result.reaped, 0);
-            assert!(reaper.reaped().is_empty());
-            assert!(cube.force_release_calls().is_empty());
-            assert!(
-                coordinator
-                    .worker_pool()
-                    .claimed_execution_ids()
-                    .await
-                    .contains(&execution)
-            );
-            assert_eq!(states.snapshot().len(), 1);
-            assert!(harness.pane.calls.lock().await.is_empty());
-        } else {
-            assert_eq!(
-                result.reaped,
-                1,
-                "disabling the switch restores the stale reap: {result:?}; states={:?}",
-                states.snapshot()
-            );
-            assert_eq!(db.get_execution(&execution).unwrap().status, ExecutionStatus::Orphaned);
-            assert_eq!(reaper.reaped().len(), 1);
-        }
-    }
+        },
+    )
+    .await;
+    let parked = db.get_execution(&execution).unwrap();
+    assert_eq!(parked.status, ExecutionStatus::WaitingHuman);
+    assert_eq!(parked.cube_lease_id.as_deref(), Some("lease-1"));
+    assert!(parked.finished_at.is_none());
+    assert_eq!(result.reaped, 0);
+    assert!(reaper.reaped().is_empty());
+    assert!(cube.force_release_calls().is_empty());
+    assert!(
+        coordinator
+            .worker_pool()
+            .claimed_execution_ids()
+            .await
+            .contains(&execution)
+    );
+    assert_eq!(states.snapshot().len(), 1);
+    assert!(harness.pane.calls.lock().await.is_empty());
 }

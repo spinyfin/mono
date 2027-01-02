@@ -116,7 +116,6 @@ impl ServerState {
         run: &str,
         episode_since: &str,
         now_epoch_secs: i64,
-        retry_escalate_enabled: bool,
     ) -> HungProbeEpisodeState {
         let mut state = HungProbeEpisodeState::new(episode_since.to_owned());
         let Ok(read) = boss_dispatch_reader::read_execution(&self.dispatch_event_root, run) else {
@@ -214,8 +213,6 @@ impl ServerState {
                 _ => {
                     if self.probe_record(&pid).is_some_and(|r| r.state.is_in_progress()) {
                         state.attempt = ProbeAttempt::Active(pid);
-                    } else if !retry_escalate_enabled {
-                        state.attempt = ProbeAttempt::Delivered(pid);
                     }
                 }
             }
@@ -267,7 +264,6 @@ impl ServerState {
         snapshot: &broadcasts::HungWorkerSnapshot,
         now_epoch_secs: i64,
     ) -> HungProbePlan {
-        let retry_escalate_enabled = self.feature_flags.is_enabled("hung_wait_probe_retry_escalate");
         let held_for_provider: std::collections::HashSet<&String> = snapshot
             .iter()
             .filter(|(run, (_, since))| since.is_some() && self.waiting_on_provider_limit(run))
@@ -283,11 +279,11 @@ impl ServerState {
             let Some(since) = since else {
                 continue;
             };
-            let entry = states.entry(run.clone()).or_insert_with(|| {
-                self.reconstruct_hung_probe_episode_state(run, since, now_epoch_secs, retry_escalate_enabled)
-            });
+            let entry = states
+                .entry(run.clone())
+                .or_insert_with(|| self.reconstruct_hung_probe_episode_state(run, since, now_epoch_secs));
             if entry.hung_since != *since {
-                *entry = self.reconstruct_hung_probe_episode_state(run, since, now_epoch_secs, retry_escalate_enabled);
+                *entry = self.reconstruct_hung_probe_episode_state(run, since, now_epoch_secs);
             }
             if entry.escalation != EscalationState::None {
                 continue;
@@ -355,9 +351,6 @@ impl ServerState {
                         entry.attempt = ProbeAttempt::Idle;
                         entry.logged_suppression_for_probe = None;
 
-                        if !retry_escalate_enabled {
-                            continue;
-                        }
                         if entry.failed_attempts >= MAX_HUNG_PROBE_FAILURES {
                             if !self.hold_registry.is_held(run) {
                                 entry.escalation = EscalationState::InFlight;
@@ -383,9 +376,6 @@ impl ServerState {
             }
 
             if entry.attempt != ProbeAttempt::Idle || entry.escalation != EscalationState::None {
-                continue;
-            }
-            if entry.failed_attempts > 0 && !retry_escalate_enabled {
                 continue;
             }
             if entry
@@ -450,8 +440,7 @@ impl ServerState {
         // boundary. Rejects drivers (Grok) drop mid-turn pane input, so the
         // only in-turn delivery path is the driver's interrupt plan.
         // An interrupt would kill an open call, which may be a real build.
-        let interrupt = self.feature_flags.is_enabled("hung_wait_probe_interrupt")
-            && self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects
+        let interrupt = self.run_mid_turn_pane_input(run) == boss_engine_driver::MidTurnPaneInput::Rejects
             && !self.has_open_tool_call(run);
         let probe_id = self.queue_probe_inner(
             run.to_owned(),
@@ -1371,7 +1360,7 @@ mod tests {
                 .find(|event| event.details["reason"] == "recovery withheld: a tool call is still open")
                 .expect("withheld recovery recorded");
             let episode = withheld.details["episode_since"].as_str().unwrap();
-            let reconstructed = state.reconstruct_hung_probe_episode_state(&run_id, episode, now, true);
+            let reconstructed = state.reconstruct_hung_probe_episode_state(&run_id, episode, now);
             assert_eq!(reconstructed.failed_attempts, 0);
             assert!(reconstructed.failure_reasons.is_empty());
             assert_eq!(
@@ -1604,22 +1593,7 @@ mod tests {
             "delivered probe must stay deduped across engine restart"
         );
 
-        // Same check with kill switch turned off.
-        state
-            .feature_flags
-            .set("hung_wait_probe_retry_escalate", false)
-            .unwrap();
-        state.hung_workers.lock().unwrap().clear();
-        state.hung_probe_states.lock().unwrap().clear();
-        state.refresh_worker_liveness_at(now + 120).await.unwrap();
-        assert_eq!(
-            state.pending_probe_count(&delivered_run),
-            0,
-            "delivered probe must stay deduped across restart with kill switch off"
-        );
-
-        // Re-enable kill switch and verify failed deliveries stay retryable and keep their count.
-        state.feature_flags.set("hung_wait_probe_retry_escalate", true).unwrap();
+        // Failed deliveries stay retryable and keep their count.
         let product = create_product(&state.work_db);
         let item2 = create_active_chore(&state.work_db, &product, "restarted failed probe");
         let failed_run = seed_hung_worker_for_item(&state, 2, &item2, "grok");
@@ -1758,37 +1732,6 @@ mod tests {
                 .iter()
                 .any(|a| a.work_item_id.as_deref() == Some(item.as_str())),
             "hung_worker attention must remain open while a sibling run is still hung"
-        );
-    }
-
-    #[tokio::test]
-    async fn kill_switch_off_disables_retry_and_escalation() {
-        let (state, _dir) = test_server_state();
-        state
-            .feature_flags
-            .set("hung_wait_probe_retry_escalate", false)
-            .unwrap();
-        let (run_id, _item) = seed_hung_worker(&state, "grok");
-
-        state.refresh_worker_liveness_at(1_000).await.unwrap();
-        let probe1 = state.pop_pending_probe(&run_id).expect("initial probe queued");
-        state.set_probe_lifecycle_detail(
-            &probe1.probe_id,
-            ProbeDeliveryState::InterruptFailed,
-            Some("delivery failed".into()),
-        );
-
-        for now in [1_010, 1_100, 1_500, 2_000] {
-            state.refresh_worker_liveness_at(now).await.unwrap();
-            assert_eq!(
-                state.pending_probe_count(&run_id),
-                0,
-                "kill switch off must suppress retries"
-            );
-        }
-        assert!(
-            !state.work_db.get_execution(&run_id).unwrap().status.is_terminal(),
-            "execution must remain non-terminal after aborted escalation"
         );
     }
 

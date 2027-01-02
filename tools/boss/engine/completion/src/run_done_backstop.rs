@@ -120,7 +120,7 @@ pub const REVISION_DECLARATION_HORIZON_SECS: i64 = 40 * 60;
 
 /// How long a driver may send no hook at all before an unobserved turn
 /// boundary, a tool recorded in flight, or live delegated children stop
-/// holding the completion question (`run_done_stuck_run_backstop`).
+/// holding the completion question.
 ///
 /// [`decide`] asks only at a driver-reported Stop with no tool in flight, and
 /// treats an in-flight tool as continuous activity. Both are right for a

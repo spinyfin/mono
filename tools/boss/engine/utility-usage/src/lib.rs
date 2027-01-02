@@ -5,9 +5,6 @@
 //! [`LedgerUsageSink`], which names the owning task and experiment arms and
 //! writes one `utility_call_usage` row. Cost reports read that ledger, so this
 //! crate only has to get each response into it once.
-//!
-//! The `utility_call_usage_recording` flag (default on) is read on every
-//! response, so turning it off stops recording without a restart.
 
 use std::sync::{Arc, Weak};
 
@@ -17,9 +14,7 @@ use boss_engine_utility_model::{
     HaikuSwitchUtilityModel, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityModel, UtilityTask,
     UtilityUsageSink,
 };
-use boss_feature_flags::{
-    FeatureFlagsStore, UTILITY_CALL_USAGE_RECORDING_FLAG, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG,
-};
+use boss_feature_flags::{FeatureFlagsStore, UTILITY_HAIKU_5_5_FLAG, UTILITY_SONNET_5_6_FLAG};
 use boss_work_db::StoredExperimentArms;
 use boss_work_db::WorkDb;
 use boss_work_db::utility_call_usage::UtilityCallUsageInput;
@@ -50,7 +45,6 @@ pub fn metered(
         inner,
         Arc::new(LedgerUsageSink {
             work_db: Arc::downgrade(&work_db),
-            flags,
         }),
     ))
 }
@@ -58,18 +52,12 @@ pub fn metered(
 /// The [`UtilityUsageSink`] backed by the ledger.
 pub struct LedgerUsageSink {
     work_db: Weak<WorkDb>,
-    flags: Arc<FeatureFlagsStore>,
 }
 
 impl std::fmt::Debug for LedgerUsageSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LedgerUsageSink")
     }
-}
-
-/// Whether usage is being recorded. The one gate for every write to the ledger.
-fn recording_enabled(flags: &FeatureFlagsStore) -> bool {
-    flags.is_enabled(UTILITY_CALL_USAGE_RECORDING_FLAG)
 }
 
 /// Whose spend a call is. Recorded on the row, so later retries and retention
@@ -178,17 +166,13 @@ fn write_usage_row(work_db: &WorkDb, task: UtilityTask, usage: &ReportedUsage, r
 }
 
 /// Record observed model calls from a short propose-agent run in `work_db`'s
-/// utility-call usage ledger, honoring `utility_call_usage_recording`.
+/// utility-call usage ledger.
 pub fn record_propose_agent_usage(
     work_db: &WorkDb,
-    flags: &FeatureFlagsStore,
     task: UtilityTask,
     owner_task_id: Option<&str>,
     calls: &[ReportedUsage],
 ) {
-    if !recording_enabled(flags) {
-        return;
-    }
     let attribution = RowAttribution {
         owner_task_id: owner_task_id.filter(|id| !id.is_empty()).map(str::to_owned),
         ..RowAttribution::default()
@@ -224,9 +208,6 @@ pub fn record_propose_agent_usage(
 
 impl UtilityUsageSink for LedgerUsageSink {
     fn record(&self, call: MeteredCall<'_>, usage: &ReportedUsage) {
-        if !recording_enabled(&self.flags) {
-            return;
-        }
         if let Err(error) = self.try_record(call, usage) {
             tracing::warn!(
                 utility_task = call.task.slug(),

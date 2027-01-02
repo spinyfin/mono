@@ -9,7 +9,7 @@
 //! task, its `PreToolUse` stays unbalanced until it exits, and the parent's
 //! `Stop{fullyIdle:false}` is (correctly) not a boundary.
 //!
-//! With `run_done_stuck_run_backstop` on, once the driver has sent no hook for
+//! Once the driver has sent no hook for
 //! [`crate::run_done_backstop::STUCK_RUN_HORIZON_SECS`] the engine stops
 //! waiting and asks anyway, through a non-interrupting write the pane posture
 //! guard admits. The ask is a normal breaker strike on the declaration
@@ -25,9 +25,6 @@ use std::time::Instant;
 
 use super::*;
 use crate::nudge_breaker::NUDGE_DELIVERY_DEADLINE;
-
-/// Runtime kill switch; off restores the unbounded wait for a Stop.
-pub(crate) const STUCK_RUN_BACKSTOP_FLAG: &str = "run_done_stuck_run_backstop";
 
 /// A completion question asked without a turn boundary, keyed to the
 /// silent stretch it was asked in.
@@ -75,16 +72,13 @@ impl StuckAskLedger {
 
 impl WorkerCompletionHandler {
     /// How long the driver has been silent, once that reaches the stuck-run
-    /// bound and the kill switch is on.
+    /// bound.
     pub(super) fn stuck_run_silence_secs(
         &self,
         last_activity_epoch: Option<i64>,
         now_epoch_secs: i64,
         tool_in_flight: bool,
     ) -> Option<i64> {
-        if !self.feature_flags.is_enabled(STUCK_RUN_BACKSTOP_FLAG) {
-            return None;
-        }
         if !tool_in_flight {
             let silent = now_epoch_secs.saturating_sub(last_activity_epoch?);
             // Ask and settle delivery before the stale sweep's 30-minute reap.

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 pub use boss_engine_driver::DriverCredentialsUnavailable;
 pub use boss_engine_storage_values::attention_kinds::DRIVER_CREDENTIAL_ATTENTION_KIND;
 
-pub const DRIVER_CREDENTIAL_AVAILABILITY_FLAG: &str = "driver_credential_availability";
 const KEY: &str = "driver_credential_failures";
 
 fn missing_credential_title(driver: &str) -> String {
@@ -31,31 +30,12 @@ pub(crate) fn credential_owner(driver: &str) -> &str {
     }
 }
 
-pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key=?1",
-            [DRIVER_CREDENTIAL_AVAILABILITY_FLAG],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
-fn load(conn: &Connection) -> Result<BTreeMap<String, DriverCredentialFailure>> {
+pub(crate) fn load(conn: &Connection) -> Result<BTreeMap<String, DriverCredentialFailure>> {
     let raw: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
         .optional()?;
     raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
         .unwrap_or_else(|| Ok(BTreeMap::new()))
-}
-
-pub(crate) fn active(conn: &Connection) -> Result<BTreeMap<String, DriverCredentialFailure>> {
-    if enabled(conn)? {
-        load(conn)
-    } else {
-        Ok(BTreeMap::new())
-    }
 }
 
 fn store(conn: &Connection, entries: &BTreeMap<String, DriverCredentialFailure>) -> Result<()> {
@@ -89,72 +69,8 @@ fn record(conn: &Connection, failure: &DriverCredentialsUnavailable, execution_i
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the live kill switch into allocation's transactional read model.
-    /// Retain failures while disabled, so re-enabling cannot forget a bad login.
-    /// Open sign-in attentions follow the switch: they close while it is off
-    /// and are re-filed for still-held launches when it comes back on.
-    pub fn set_driver_credential_availability(&self, enabled: bool) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let was_enabled = self::enabled(&tx)?;
-        tx.execute(
-            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![DRIVER_CREDENTIAL_AVAILABILITY_FLAG, enabled.to_string()],
-        )?;
-        if enabled && !was_enabled {
-            for (driver, failure) in load(&tx)? {
-                for execution_id in &failure.executions {
-                    let Some(execution) = query_execution(&tx, execution_id)? else {
-                        continue;
-                    };
-                    if execution.status != ExecutionStatus::Ready {
-                        continue;
-                    }
-                    let decision = crate::driver_allocation::decide_execution_driver_for_probe(
-                        &tx,
-                        &execution.work_item_id,
-                        execution.kind,
-                        Some(execution_id),
-                    );
-                    let waiting = decision
-                        .as_ref()
-                        .err()
-                        .and_then(|err| err.downcast_ref::<DriverAllocationWait>());
-                    if !waiting.is_some_and(|wait| {
-                        wait.credentials && wait.drivers.iter().any(|slug| credential_owner(slug) == driver)
-                    }) {
-                        continue;
-                    }
-                    crate::attention_filing::upsert_execution_attention_in_tx(
-                        &tx,
-                        execution_id,
-                        DRIVER_CREDENTIAL_ATTENTION_KIND,
-                        &missing_credential_title(&driver),
-                        &format!(
-                            "{}\n\nNew work avoids this driver until an authentication probe succeeds. Item retries are unchanged.",
-                            failure.reason
-                        ),
-                    )?;
-                }
-            }
-        } else if !enabled {
-            tx.execute(
-                "UPDATE work_attention_items SET status='resolved', resolved_at=?1 WHERE kind=?2 AND status='open'",
-                params![now_string(), DRIVER_CREDENTIAL_ATTENTION_KIND],
-            )?;
-        }
-        let mut pending = PendingEvents::new();
-        crate::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(())
-    }
-
-    pub fn driver_credential_availability_enabled(&self) -> Result<bool> {
-        enabled(&*self.connect()?)
-    }
-
     pub fn driver_credential_failures(&self) -> Result<BTreeMap<String, DriverCredentialFailure>> {
-        active(&*self.connect()?)
+        load(&*self.connect()?)
     }
 
     /// Mark the driver unavailable before releasing the failed launch's lease.

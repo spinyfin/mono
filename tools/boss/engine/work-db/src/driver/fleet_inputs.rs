@@ -169,7 +169,7 @@ fn load_router_fleet_state_conn(conn: &Connection, now_epoch_s: i64) -> Result<R
             && !entry.covered_by_credits()
             && !crate::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
     });
-    let stored_credentials = super::driver_credentials::active(conn)?;
+    let stored_credentials = super::driver_credentials::load(conn)?;
     let mut credential_failures = BTreeMap::new();
     for driver in &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if let Some(failure) = stored_credentials.get(super::driver_credentials::credential_owner(driver)) {

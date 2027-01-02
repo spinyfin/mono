@@ -24,7 +24,7 @@ struct StuckRun {
     _dirs: [TempDir; 4],
 }
 
-fn stuck_agy_run(stuck_run_backstop: bool) -> StuckRun {
+fn stuck_agy_run() -> StuckRun {
     let workspace = tempdir().unwrap();
     let (db_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
     let out_dir = tempdir().unwrap();
@@ -56,7 +56,8 @@ fn stuck_agy_run(stuck_run_backstop: bool) -> StuckRun {
     // prompt taught the artifact channel. Proposal-based liveness is covered
     // by run_done_backstop and run_done_close under the normal protocol.
     flags.set("proposal_only_pr_reports", false).unwrap();
-    flags.set("run_done_stuck_run_backstop", stuck_run_backstop).unwrap();
+    flags.set("worker_proposals", true).unwrap();
+    flags.set("run_done_proposals_seam", true).unwrap();
     let clock = HandClock::new();
     let mut harness = TestHarness::new(db, StubPrDetector::ok(None));
     harness.handler = harness
@@ -131,26 +132,8 @@ impl StuckRun {
 /// The behaviour the kill switch restores: the question waits for a Stop that
 /// never comes, so the run is held with no question, no strike and no signal.
 #[tokio::test]
-async fn with_the_switch_off_a_run_that_never_reports_a_boundary_is_held_silently() {
-    let run = stuck_agy_run(false);
-    run.silent_for(STUCK_RUN_HORIZON_SECS * 2);
-    for _ in 0..5 {
-        assert!(matches!(
-            run.sweep().await,
-            StopOutcome::AwaitingRunDoneDeclaration { .. }
-        ));
-        run.clock.advance(NUDGE_DELIVERY_DEADLINE);
-    }
-    assert!(run.harness.probes.snapshot().is_empty());
-    assert_eq!(run.harness.probes.without_turn_boundary_asks(), 0);
-    assert_eq!(run.harness.handler.nudge_breaker.counts(&run.execution_id), None);
-    assert!(run.undeclared_attention().is_empty());
-    assert_eq!(run.status(), ExecutionStatus::Running);
-}
-
-#[tokio::test]
 async fn pr_artifact_then_silence_without_a_stop_is_asked_then_parked_visibly() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     // Inside the bound an in-flight tool still holds the question.
     run.silent_for(STUCK_RUN_HORIZON_SECS - 60);
     assert!(matches!(
@@ -212,7 +195,7 @@ async fn pr_artifact_then_silence_without_a_stop_is_asked_then_parked_visibly() 
 /// A worker that reacts to the question is working again, not stuck.
 #[tokio::test]
 async fn driver_activity_after_the_ask_holds_the_run_instead_of_parking_it() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.sweep().await;
     assert_eq!(run.harness.probes.snapshot().len(), 1);
@@ -240,7 +223,7 @@ async fn driver_activity_after_the_ask_holds_the_run_instead_of_parking_it() {
 /// No silent pass when the question cannot even be queued.
 #[tokio::test]
 async fn an_ask_that_cannot_be_delivered_still_ends_in_a_visible_park() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.harness.probes.refuse_without_turn_boundary(true);
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     assert!(matches!(
@@ -260,7 +243,7 @@ async fn an_ask_that_cannot_be_delivered_still_ends_in_a_visible_park() {
 /// A declared wait answers the question, with or without a boundary.
 #[tokio::test]
 async fn a_declared_wait_still_suppresses_the_ask_without_a_boundary() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     run.harness
@@ -275,7 +258,7 @@ async fn a_declared_wait_still_suppresses_the_ask_without_a_boundary() {
 
 #[tokio::test]
 async fn a_transient_queue_refusal_is_retried_without_spending_a_strike() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.harness.probes.refuse_without_turn_boundary(true);
     run.sweep().await;
@@ -296,7 +279,7 @@ async fn a_transient_queue_refusal_is_retried_without_spending_a_strike() {
 
 #[tokio::test]
 async fn a_hold_forgets_an_old_ask_and_starts_a_fresh_deadline_when_lifted() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.sweep().await;
     run.harness
@@ -316,7 +299,7 @@ async fn a_hold_forgets_an_old_ask_and_starts_a_fresh_deadline_when_lifted() {
 
 #[tokio::test]
 async fn accepted_but_unconfirmed_ask_parks_as_undelivered_and_refunds_the_strike() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.sweep().await;
     run.harness.probes.set_delivery(NudgeDelivery::Pending {
@@ -335,7 +318,7 @@ async fn accepted_but_unconfirmed_ask_parks_as_undelivered_and_refunds_the_strik
 
 #[tokio::test]
 async fn an_escalation_forgets_the_old_stuck_ask() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.sweep().await;
     // An effort-escalation hold still suppresses the stuck ask. A leftover
@@ -366,7 +349,7 @@ async fn an_escalation_forgets_the_old_stuck_ask() {
 
 #[tokio::test]
 async fn a_queued_ask_survives_the_next_pass_and_is_delivered_without_another_strike() {
-    let run = stuck_agy_run(true);
+    let run = stuck_agy_run();
     run.silent_for(STUCK_RUN_HORIZON_SECS + 1);
     run.harness.probes.set_delivery(NudgeDelivery::Pending {
         nudge_id: run.execution_id.clone(),
