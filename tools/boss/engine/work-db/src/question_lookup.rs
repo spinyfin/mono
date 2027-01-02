@@ -218,7 +218,6 @@ fn answer_mutates_item_beyond_resume(
     proposal_id: &str,
     answer: &OperatorAnswer,
     disposition: Option<boss_protocol::ChoiceDisposition>,
-    owner_approved_ci_rerun: bool,
 ) -> Result<bool> {
     use boss_protocol::{ChoiceDisposition, OperatorAnswerType};
     if disposition.is_some_and(|disposition| disposition != ChoiceDisposition::Resume) {
@@ -270,12 +269,10 @@ fn answer_mutates_item_beyond_resume(
                 _ => true,
             }
         }
-        OperatorAnswerType::YesNo
-            if question.complete_item_on_yes || (owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some()) =>
-        {
+        OperatorAnswerType::YesNo if question.complete_item_on_yes || question.ci_rerun_on_yes.is_some() => {
             matches!(answer, OperatorAnswer::YesNo { value: true })
         }
-        OperatorAnswerType::YesNoWait { .. } if owner_approved_ci_rerun && question.ci_rerun_on_yes.is_some() => {
+        OperatorAnswerType::YesNoWait { .. } if question.ci_rerun_on_yes.is_some() => {
             matches!(answer, OperatorAnswer::YesNo { value: true })
         }
         OperatorAnswerType::PerItemChoice { .. } => true,
@@ -674,16 +671,7 @@ impl WorkDb {
         provenance: Option<&str>,
         suppress_start: bool,
     ) -> Result<OperatorAnswerOutcome> {
-        self.answer_operator_question_with_candidate_flags(
-            id,
-            answer,
-            pr_checker,
-            actor,
-            provenance,
-            suppress_start,
-            true,
-            true,
-        )
+        self.answer_operator_question_with_candidate_flags(id, answer, pr_checker, actor, provenance, suppress_start)
     }
 
     /// Look up the open operator question that `answer_operator_question*` would
@@ -824,7 +812,6 @@ impl WorkDb {
     /// [`Self::answer_operator_question_from`] with runtime feature flags for
     /// candidate Raise-Yes task creation, deferred-scope classified routing,
     /// and owner-approved CI re-run execution.
-    #[allow(clippy::too_many_arguments)]
     pub fn answer_operator_question_with_candidate_flags(
         &self,
         id: &str,
@@ -833,8 +820,6 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
         suppress_start: bool,
-        candidate_decisions: bool,
-        classified_routing: bool,
     ) -> Result<OperatorAnswerOutcome> {
         self.answer_operator_question_with_flags(
             id,
@@ -844,9 +829,6 @@ impl WorkDb {
             provenance,
             AnswerFlags {
                 suppress_start,
-                candidate_decisions,
-                classified_routing,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -863,9 +845,6 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let AnswerFlags {
             suppress_start,
-            candidate_decisions,
-            classified_routing,
-            owner_approved_ci_rerun,
             post_merge_pr_metadata_followup_completion,
         } = flags;
         let mut conn = self.connect()?;
@@ -906,11 +885,17 @@ impl WorkDb {
             .into());
         }
         let origin_gap = crate::origin_gaps::is_open_gap_question(&tx, &question.question.id)?;
+        // A card about saved left-out work sits on an item that is in review or
+        // done, and leaves that item where it is.
+        let leftover = crate::left_out_work::is_leftover_question(&tx, &question.question.id)?;
+        let beside_the_item = origin_gap || leftover;
         let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
+        let plan_correction = crate::project_plans::is_open_correction_question(&tx, &question.question.id)?;
         if !task_accepts_open_question_resolution(&task)
             && !candidate_raise
-            && !origin_gap
+            && !beside_the_item
             && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
+            && !plan_correction
         {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
@@ -930,11 +915,12 @@ impl WorkDb {
                 |row| row.get::<_, Option<String>>(0),
             )?
             .unwrap_or_default();
-        // Origin-gap, plan-escalation and candidate Raise cards do not belong to
-        // the item's worker, so their effects still apply while a live execution
-        // owns the item.
-        let checks_live_execution = !origin_gap
+        // Origin-gap, leftover, plan-escalation, plan-correction, and candidate
+        // Raise cards do not belong to the item's worker, so their effects still
+        // apply while a live execution owns the item.
+        let checks_live_execution = !beside_the_item
             && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
+            && !plan_correction
             && !candidate_raise
             && matches!(task.status, TaskStatus::Active | TaskStatus::Todo);
         if checks_live_execution && let Some((execution_id, status)) = asking_non_terminal_execution(&tx, &question)? {
@@ -958,14 +944,7 @@ impl WorkDb {
             _ => None,
         };
         if let Some((execution_id, status)) = live_execution.as_ref()
-            && answer_mutates_item_beyond_resume(
-                &tx,
-                &question,
-                &canonical_proposal_id,
-                &answer,
-                disposition,
-                owner_approved_ci_rerun,
-            )?
+            && answer_mutates_item_beyond_resume(&tx, &question, &canonical_proposal_id, &answer, disposition)?
         {
             // The card belongs to an earlier run; a live execution already owns
             // the item. Refuse rather than mark the card answered and drop
@@ -1011,6 +990,32 @@ impl WorkDb {
                 &tx, &task.id,
             )?)
         };
+        // A plan-correction decision is about another task than its card's
+        // own flow, so it is applied on its own and nothing restarts.
+        if let OperatorAnswer::MultipleChoice { value } = &answer
+            && let Some(effect) =
+                crate::project_plans::answer_correction_in_tx(&tx, &mut pending, &question.question.id, value, &now)?
+        {
+            if let Some(queued_behind) = queued_behind.as_ref()
+                && !queued_behind.is_empty()
+            {
+                crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
+                    &tx,
+                    &mut pending,
+                    &task.id,
+                    queued_behind,
+                    &now,
+                )?;
+            }
+            let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
+            project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
+            commit_and_publish(tx, pending, &self.event_bus)?;
+            return Ok(OperatorAnswerOutcome::builder()
+                .item(task_to_item(updated))
+                .touched_work_item_ids(effect.touched)
+                .maybe_agent_note(effect.agent_note)
+                .build());
+        }
         let ctx = crate::question_dedup::ItemAnswerContext::builder()
             .pr_checker(pr_checker)
             .chosen(&answer)
@@ -1021,9 +1026,6 @@ impl WorkDb {
             .maybe_provenance(provenance)
             .suppress_start(suppress_start)
             .is_canonical(true)
-            .candidate_decisions(candidate_decisions)
-            .classified_routing(classified_routing)
-            .owner_approved_ci_rerun(owner_approved_ci_rerun)
             .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
             .build();
         let mut effect = if preserve_live_execution {
@@ -1045,7 +1047,7 @@ impl WorkDb {
                 &ctx,
             )?
         };
-        if !origin_gap {
+        if !beside_the_item {
             let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
                 .pr_checker(pr_checker)
                 .chosen(&answer)
@@ -1090,7 +1092,7 @@ impl WorkDb {
             }
         }
         if let Some(queued_behind) = queued_behind.as_ref()
-            && !origin_gap
+            && !beside_the_item
             && disposition != Some(boss_protocol::ChoiceDisposition::Archive)
             && !queued_behind.is_empty()
         {

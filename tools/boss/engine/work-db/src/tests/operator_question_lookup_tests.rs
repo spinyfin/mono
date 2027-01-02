@@ -1251,8 +1251,8 @@ fn stale_ci_rerun_on_yes_card_on_live_execution_refuses_yes_when_flag_enabled() 
     let running = start_chore_execution(&db, &chore.id);
     assert_eq!(load_task(&db, &chore.id).status, TaskStatus::Active);
 
-    // With owner_approved_ci_rerun enabled, Yes would trigger a CI rerun and
-    // return the item to in_review, so the live-execution guard must refuse.
+    // Yes would trigger a CI rerun and return the item to in_review, so the
+    // live-execution guard must refuse.
     let err = db
         .answer_operator_question_with_flags(
             question_id,
@@ -1262,9 +1262,6 @@ fn stale_ci_rerun_on_yes_card_on_live_execution_refuses_yes_when_flag_enabled() 
             None,
             crate::AnswerFlags {
                 suppress_start: false,
-                candidate_decisions: true,
-                classified_routing: true,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -1292,9 +1289,6 @@ fn stale_ci_rerun_on_yes_card_on_live_execution_refuses_yes_when_flag_enabled() 
             None,
             crate::AnswerFlags {
                 suppress_start: false,
-                candidate_decisions: true,
-                classified_routing: true,
-                owner_approved_ci_rerun: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
