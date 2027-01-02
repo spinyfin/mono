@@ -89,6 +89,12 @@ const COMMANDS: &[&[&str]] = &[
     &["dispatch", "pacing", "claude", "--cap", "4"],
     &["dispatch", "bedrock-concurrency"],
     &["dispatch", "bedrock-concurrency", "--set", "3"],
+    &["dispatch", "openrouter-budget"],
+    &["dispatch", "openrouter-budget", "--set", "40"],
+    &["dispatch", "bedrock-budget"],
+    &["dispatch", "bedrock-budget", "--set", "200"],
+    &["dispatch", "openrouter-concurrency"],
+    &["dispatch", "openrouter-concurrency", "--set", "5"],
     &["review", "start", "--pr", "42", "--repo", "example/repo"],
     &["review", "drivers"],
     &["review", "drivers", "set", "agy", "claude"],
@@ -125,6 +131,27 @@ async fn flags_traffic_review_and_merge_clicks_go_through_the_api() {
             ["dispatch", "bedrock-concurrency"] => {
                 assert!(
                     stdout(&output).contains("Bedrock maximum workers:"),
+                    "{}",
+                    stdout(&output)
+                );
+            }
+            ["dispatch", "openrouter-budget"] => {
+                assert!(
+                    stdout(&output).contains("OpenRouter weekly budget:"),
+                    "{}",
+                    stdout(&output)
+                );
+            }
+            ["dispatch", "bedrock-budget"] => {
+                assert!(
+                    stdout(&output).contains("Bedrock monthly budget:"),
+                    "{}",
+                    stdout(&output)
+                );
+            }
+            ["dispatch", "openrouter-concurrency"] => {
+                assert!(
+                    stdout(&output).contains("OpenRouter maximum workers:"),
                     "{}",
                     stdout(&output)
                 );
@@ -220,6 +247,9 @@ async fn flags_traffic_review_do_not_fall_back_when_api_is_missing_or_unimplemen
         &["dispatch", "traffic-split"],
         &["dispatch", "pacing", "claude", "--cap", "4"],
         &["dispatch", "bedrock-concurrency"],
+        &["dispatch", "openrouter-budget"],
+        &["dispatch", "bedrock-budget"],
+        &["dispatch", "openrouter-concurrency"],
         &["review", "start", "--pr", "42"],
         &["review", "drivers"],
         &["merge-clicks"],

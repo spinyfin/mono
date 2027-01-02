@@ -20,6 +20,9 @@ pub const POLICIES: &[MethodPolicy] = &[
     operator_write("/boss.client.v1.SettingsService/SetDriverTrafficSplit"),
     operator_write("/boss.client.v1.SettingsService/SetDriverPacingOverride"),
     operator_write("/boss.client.v1.SettingsService/SetBedrockMaxWorkers"),
+    operator_write("/boss.client.v1.SettingsService/SetOpenRouterWeeklyBudget"),
+    operator_write("/boss.client.v1.SettingsService/SetBedrockMonthlyBudget"),
+    operator_write("/boss.client.v1.SettingsService/SetOpenRouterMaxWorkers"),
 ];
 
 const REFUSED: &str = "driver traffic split request refused";
@@ -109,6 +112,60 @@ pub(crate) async fn set_bedrock_max_workers(
             .dispatch_local_request(
                 peer_pid,
                 FrontendRequest::SetBedrockMaxWorkers {
+                    max_workers: body.max_workers,
+                },
+            )
+            .await?,
+    )
+}
+
+pub(crate) async fn set_open_router_weekly_budget(
+    runtime: &Arc<dyn OperatorRuntime>,
+    request: Request<proto::SetOpenRouterWeeklyBudgetRequest>,
+) -> Result<Response<proto::DriverTrafficResponse>, Box<Status>> {
+    let peer_pid = caller_peer_pid(&request);
+    let body = request.into_inner();
+    traffic_response(
+        runtime
+            .dispatch_local_request(
+                peer_pid,
+                FrontendRequest::SetOpenRouterWeeklyBudget {
+                    limit_usd: body.limit_usd,
+                },
+            )
+            .await?,
+    )
+}
+
+pub(crate) async fn set_bedrock_monthly_budget(
+    runtime: &Arc<dyn OperatorRuntime>,
+    request: Request<proto::SetBedrockMonthlyBudgetRequest>,
+) -> Result<Response<proto::DriverTrafficResponse>, Box<Status>> {
+    let peer_pid = caller_peer_pid(&request);
+    let body = request.into_inner();
+    traffic_response(
+        runtime
+            .dispatch_local_request(
+                peer_pid,
+                FrontendRequest::SetBedrockMonthlyBudget {
+                    limit_usd: body.limit_usd,
+                },
+            )
+            .await?,
+    )
+}
+
+pub(crate) async fn set_open_router_max_workers(
+    runtime: &Arc<dyn OperatorRuntime>,
+    request: Request<proto::SetOpenRouterMaxWorkersRequest>,
+) -> Result<Response<proto::DriverTrafficResponse>, Box<Status>> {
+    let peer_pid = caller_peer_pid(&request);
+    let body = request.into_inner();
+    traffic_response(
+        runtime
+            .dispatch_local_request(
+                peer_pid,
+                FrontendRequest::SetOpenRouterMaxWorkers {
                     max_workers: body.max_workers,
                 },
             )

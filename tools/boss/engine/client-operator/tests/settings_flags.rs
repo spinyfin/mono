@@ -6,18 +6,26 @@ use boss_client_operator::settings_hosts::SettingsServiceImpl;
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
 use boss_feature_flags::{CLIENT_OPERATOR_API_FLAG, FeatureFlagsStore};
 use boss_protocol::{
-    BedrockMaxWorkersSetting, DriverEffectiveRouting, DriverTrafficLevelsStatus, DriverTrafficSplit,
-    FeatureFlagSnapshot, FrontendEvent, FrontendRequest,
+    BedrockBudgetState, BedrockMaxWorkersSetting, BedrockMonthlyBudgetStatus, DriverEffectiveRouting,
+    DriverTrafficLevelsStatus, DriverTrafficSplit, FeatureFlagSnapshot, FrontendEvent, FrontendRequest,
+    OpenRouterBudgetState, OpenRouterMaxWorkersSetting, OpenRouterWeeklyBudgetStatus,
 };
 use boss_protocol_client_operator::v1 as proto;
 use boss_protocol_client_operator::v1::settings_service_server::SettingsService;
 use boss_work_db::WorkDb;
 use tonic::{Code, Request, Status};
 
+struct TrafficState {
+    split: DriverTrafficSplit,
+    max_workers: u32,
+    openrouter_max_workers: u32,
+    openrouter_budget_usd: u32,
+    bedrock_budget_usd: u32,
+}
+
 struct FlagsTrafficExt {
     flags: Arc<FeatureFlagsStore>,
-    split: Mutex<DriverTrafficSplit>,
-    max_workers: Mutex<u32>,
+    traffic: Mutex<TrafficState>,
 }
 
 fn wire_flag(snap: boss_feature_flags::FeatureFlagSnapshot) -> FeatureFlagSnapshot {
@@ -34,15 +42,37 @@ fn wire_flag(snap: boss_feature_flags::FeatureFlagSnapshot) -> FeatureFlagSnapsh
     }
 }
 
-fn traffic_result(split: DriverTrafficSplit, max_workers: u32) -> FrontendEvent {
+fn traffic_result(traffic: &TrafficState) -> FrontendEvent {
     FrontendEvent::DriverTrafficSplitResult {
-        split,
+        split: traffic.split,
         routing: DriverEffectiveRouting {
             bedrock_max_workers: Some(BedrockMaxWorkersSetting {
-                max_workers,
+                max_workers: traffic.max_workers,
                 upper_bound: 8,
                 cap_enabled: true,
             }),
+            openrouter_max_workers: Some(OpenRouterMaxWorkersSetting {
+                max_workers: traffic.openrouter_max_workers,
+                upper_bound: 8,
+            }),
+            openrouter_budget: Some(
+                OpenRouterWeeklyBudgetStatus::builder()
+                    .week_key("2026-W52")
+                    .limit_usd(traffic.openrouter_budget_usd)
+                    .state(OpenRouterBudgetState::Ok)
+                    .held(false)
+                    .resets_at_epoch_s(1_800_000_000)
+                    .build(),
+            ),
+            bedrock_budget: Some(
+                BedrockMonthlyBudgetStatus::builder()
+                    .month_key("2026-12")
+                    .limit_usd(traffic.bedrock_budget_usd)
+                    .state(BedrockBudgetState::Ok)
+                    .held(false)
+                    .resets_at_epoch_s(1_800_000_000)
+                    .build(),
+            ),
             ..DriverEffectiveRouting::default()
         },
         levels: DriverTrafficLevelsStatus::default(),
@@ -104,22 +134,51 @@ impl RuntimeExtension for FlagsTrafficExt {
                     },
                 }
             }
-            FrontendRequest::GetDriverTrafficSplit => {
-                traffic_result(*self.split.lock().unwrap(), *self.max_workers.lock().unwrap())
-            }
-            FrontendRequest::SetDriverTrafficLevel { .. } => {
-                traffic_result(*self.split.lock().unwrap(), *self.max_workers.lock().unwrap())
-            }
+            FrontendRequest::GetDriverTrafficSplit => traffic_result(&self.traffic.lock().unwrap()),
+            FrontendRequest::SetDriverTrafficLevel { .. } => traffic_result(&self.traffic.lock().unwrap()),
             FrontendRequest::SetDriverTrafficSplit { split } => {
-                *self.split.lock().unwrap() = split;
-                traffic_result(split, *self.max_workers.lock().unwrap())
+                let mut traffic = self.traffic.lock().unwrap();
+                traffic.split = split;
+                traffic_result(&traffic)
             }
-            FrontendRequest::SetDriverPacingOverride { .. } => {
-                traffic_result(*self.split.lock().unwrap(), *self.max_workers.lock().unwrap())
-            }
+            FrontendRequest::SetDriverPacingOverride { .. } => traffic_result(&self.traffic.lock().unwrap()),
             FrontendRequest::SetBedrockMaxWorkers { max_workers } => {
-                *self.max_workers.lock().unwrap() = max_workers;
-                traffic_result(*self.split.lock().unwrap(), max_workers)
+                let mut traffic = self.traffic.lock().unwrap();
+                traffic.max_workers = max_workers;
+                traffic_result(&traffic)
+            }
+            FrontendRequest::SetOpenRouterWeeklyBudget { limit_usd } => {
+                if limit_usd > 10_000 {
+                    FrontendEvent::WorkError {
+                        message: format!("openrouter weekly budget {limit_usd} out of range"),
+                    }
+                } else {
+                    let mut traffic = self.traffic.lock().unwrap();
+                    traffic.openrouter_budget_usd = limit_usd;
+                    traffic_result(&traffic)
+                }
+            }
+            FrontendRequest::SetBedrockMonthlyBudget { limit_usd } => {
+                if limit_usd > 10_000 {
+                    FrontendEvent::WorkError {
+                        message: format!("bedrock monthly budget {limit_usd} out of range"),
+                    }
+                } else {
+                    let mut traffic = self.traffic.lock().unwrap();
+                    traffic.bedrock_budget_usd = limit_usd;
+                    traffic_result(&traffic)
+                }
+            }
+            FrontendRequest::SetOpenRouterMaxWorkers { max_workers } => {
+                if !(1..=8).contains(&max_workers) {
+                    FrontendEvent::WorkError {
+                        message: format!("openrouter max workers {max_workers} must be between 1 and 8"),
+                    }
+                } else {
+                    let mut traffic = self.traffic.lock().unwrap();
+                    traffic.openrouter_max_workers = max_workers;
+                    traffic_result(&traffic)
+                }
             }
             other => FrontendEvent::Error {
                 message: format!("unexpected {other:?}"),
@@ -140,11 +199,16 @@ fn setup() -> Setup {
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     let extension = Arc::new(FlagsTrafficExt {
         flags: flags.clone(),
-        split: Mutex::new(DriverTrafficSplit {
-            claude: 100,
-            ..DriverTrafficSplit::default()
+        traffic: Mutex::new(TrafficState {
+            split: DriverTrafficSplit {
+                claude: 100,
+                ..DriverTrafficSplit::default()
+            },
+            max_workers: 2,
+            openrouter_max_workers: 3,
+            openrouter_budget_usd: 25,
+            bedrock_budget_usd: 100,
         }),
-        max_workers: Mutex::new(2),
     });
     let service = SettingsServiceImpl::new(Arc::new(
         TestRuntime::new(db)
@@ -274,6 +338,76 @@ async fn driver_traffic_get_set_split_level_pacing_and_bedrock_round_trip() {
         .unwrap()
         .into_inner();
     assert_eq!(bedrock.routing.unwrap().bedrock_max_workers.unwrap().max_workers, 4);
+
+    let or_budget = setup
+        .service
+        .set_open_router_weekly_budget(Request::new(proto::SetOpenRouterWeeklyBudgetRequest { limit_usd: 40 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        or_budget.routing.unwrap().openrouter_budget.unwrap().limit_usd,
+        Some(40)
+    );
+
+    let br_budget = setup
+        .service
+        .set_bedrock_monthly_budget(Request::new(proto::SetBedrockMonthlyBudgetRequest { limit_usd: 250 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(br_budget.routing.unwrap().bedrock_budget.unwrap().limit_usd, Some(250));
+
+    let or_workers = setup
+        .service
+        .set_open_router_max_workers(Request::new(proto::SetOpenRouterMaxWorkersRequest { max_workers: 5 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        or_workers.routing.unwrap().openrouter_max_workers.unwrap().max_workers,
+        5
+    );
+}
+
+#[tokio::test]
+async fn budget_and_openrouter_worker_refusals_return_failed_precondition() {
+    let setup = setup();
+    let or_err = setup
+        .service
+        .set_open_router_max_workers(Request::new(proto::SetOpenRouterMaxWorkersRequest { max_workers: 99 }))
+        .await
+        .unwrap_err();
+    assert_eq!(or_err.code(), Code::FailedPrecondition);
+    assert!(or_err.message().contains("between 1 and 8"), "{}", or_err.message());
+
+    let or_budget_err = setup
+        .service
+        .set_open_router_weekly_budget(Request::new(proto::SetOpenRouterWeeklyBudgetRequest {
+            limit_usd: 99_999,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(or_budget_err.code(), Code::FailedPrecondition);
+    assert!(
+        or_budget_err.message().contains("out of range"),
+        "{}",
+        or_budget_err.message()
+    );
+
+    let br_budget_err = setup
+        .service
+        .set_bedrock_monthly_budget(Request::new(proto::SetBedrockMonthlyBudgetRequest {
+            limit_usd: 99_999,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(br_budget_err.code(), Code::FailedPrecondition);
+    assert!(
+        br_budget_err.message().contains("out of range"),
+        "{}",
+        br_budget_err.message()
+    );
 }
 
 #[tokio::test]

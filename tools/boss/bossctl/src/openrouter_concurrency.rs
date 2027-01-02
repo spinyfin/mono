@@ -3,8 +3,15 @@
 
 use anyhow::{Context, Result};
 use boss_protocol::{OpenRouterMaxWorkersSetting, rpc};
+use boss_protocol_client_convert::driver_traffic_response_from_proto;
+use boss_protocol_client_operator::v1 as proto;
+use boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient;
 
 use super::traffic_split;
+use crate::api_client::{ApiClient, PermissionHint, request};
+
+const GET_PATH: &str = "/boss.client.v1.SettingsService/GetDriverTraffic";
+const SET_PATH: &str = "/boss.client.v1.SettingsService/SetOpenRouterMaxWorkers";
 
 pub(crate) fn maximum_line(setting: &OpenRouterMaxWorkersSetting) -> String {
     format!(
@@ -24,6 +31,52 @@ fn render(setting: &OpenRouterMaxWorkersSetting, json: bool) -> Result<String> {
 }
 
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
+    match try_api(socket_path, json, set).await? {
+        Some(()) => Ok(()),
+        None => run_legacy(socket_path, json, set).await,
+    }
+}
+
+async fn try_api(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<Option<()>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = SettingsServiceClient::new(api.channel());
+    // The engine owns the bounds, so an out-of-range value is sent and refused there.
+    let reply = match set {
+        Some(max_workers) => {
+            api.try_operator_call(SET_PATH, || {
+                let mut client = client.clone();
+                async move {
+                    client
+                        .set_open_router_max_workers(request(proto::SetOpenRouterMaxWorkersRequest { max_workers }))
+                        .await
+                }
+            })
+            .await?
+        }
+        None => {
+            api.try_operator_call(GET_PATH, || {
+                let mut client = client.clone();
+                async move {
+                    client
+                        .get_driver_traffic(request(proto::GetDriverTrafficRequest {}))
+                        .await
+                }
+            })
+            .await?
+        }
+    };
+    let Some(reply) = reply else {
+        return Ok(None);
+    };
+    let (_split, routing, _levels) = driver_traffic_response_from_proto(reply.into_inner())?;
+    let setting = routing
+        .openrouter_max_workers
+        .context("the running engine does not report an OpenRouter maximum; update the engine")?;
+    println!("{}", render(&setting, json)?);
+    Ok(Some(()))
+}
+
+async fn run_legacy(socket_path: &Option<String>, json: bool, set: Option<u32>) -> Result<()> {
     // The engine owns the bounds, so an out-of-range value is sent and refused there.
     let view = match set {
         Some(max_workers) => traffic_split::request(socket_path, rpc::SetOpenRouterMaxWorkers { max_workers }).await?,

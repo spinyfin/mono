@@ -9,10 +9,11 @@ use boss_protocol_client_operator::v1::{
     GetStuckReportResponse, ListFeatureFlagsRequest, ListFeatureFlagsResponse, ListHostsRequest, ListHostsResponse,
     ListMetricsRequest, ListMetricsResponse, ProbeHostRequest, ProbeHostResponse, RemoveHostRequest,
     RemoveHostResponse, ResetMetricsRequest, ResetMetricsResponse, RunRetentionPassRequest, RunRetentionPassResponse,
-    SetAutomationPausedRequest, SetBedrockMaxWorkersRequest, SetDispatchConcurrencyRequest,
-    SetDispatchConcurrencyResponse, SetDispatchPausedRequest, SetDriverPacingOverrideRequest,
-    SetDriverTrafficLevelRequest, SetDriverTrafficSplitRequest, SetFeatureFlagRequest, SetFeatureFlagResponse,
-    SetHostEnabledRequest, SetHostEnabledResponse, SetSettingRequest, SetSettingResponse, UnsetFeatureFlagRequest,
+    SetAutomationPausedRequest, SetBedrockMaxWorkersRequest, SetBedrockMonthlyBudgetRequest,
+    SetDispatchConcurrencyRequest, SetDispatchConcurrencyResponse, SetDispatchPausedRequest,
+    SetDriverPacingOverrideRequest, SetDriverTrafficLevelRequest, SetDriverTrafficSplitRequest, SetFeatureFlagRequest,
+    SetFeatureFlagResponse, SetHostEnabledRequest, SetHostEnabledResponse, SetOpenRouterMaxWorkersRequest,
+    SetOpenRouterWeeklyBudgetRequest, SetSettingRequest, SetSettingResponse, UnsetFeatureFlagRequest,
     UpdateDispatchFocusRequest, UpdateHostTagsRequest, UpdateHostTagsResponse,
 };
 use tokio::net::UnixListener;
@@ -239,6 +240,27 @@ impl SettingsService for FakeSettings {
     async fn set_bedrock_max_workers(
         &self,
         _: Request<SetBedrockMaxWorkersRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_open_router_weekly_budget(
+        &self,
+        _: Request<SetOpenRouterWeeklyBudgetRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_bedrock_monthly_budget(
+        &self,
+        _: Request<SetBedrockMonthlyBudgetRequest>,
+    ) -> Result<Response<DriverTrafficResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_open_router_max_workers(
+        &self,
+        _: Request<SetOpenRouterMaxWorkersRequest>,
     ) -> Result<Response<DriverTrafficResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
