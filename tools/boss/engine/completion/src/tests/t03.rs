@@ -2716,7 +2716,7 @@ async fn on_stop_staged_url_stamps_contributed_head_before_transient_finalize_fa
     .with_branch_verifier(verifier.clone())
     .with_staged_pr_urls(staged_pr_urls.clone())
     .with_feature_flags(legacy_inference_flags(workspace.path()));
-    let handler = with_own_revision_push(handler, &execution_id, &head_pushed);
+    let handler = with_own_revision_push(handler, &execution_id, head_pushed);
 
     let outcome = handler.on_stop(&execution_id).await;
 
