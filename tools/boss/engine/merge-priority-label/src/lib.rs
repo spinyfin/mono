@@ -19,7 +19,7 @@
 //!   before the POST so a label can never exist without a tracking row.
 //! - **Kill switch:** [`MERGE_PRIORITY_LABELS`] gates adding the label at
 //!   runtime. Turning it off stops new adds but still removes labels already
-//!   tracked in `merge_priority_labels`.
+//!   tracked in `pr_priority_labels`.
 //! - **Bounded calls:** every GitHub label call runs under a short timeout so
 //!   a hung request records an error, releases the per-PR lock, and lets the
 //!   retry backoff apply.
@@ -39,7 +39,9 @@ use boss_work_db::{MERGE_PRIORITY_LABEL_PRESENT, MergePriorityLabelRecord, WorkD
 use tokio::sync::Mutex as AsyncMutex;
 
 mod flags;
-pub use flags::{FLAG_DECLARATION, MERGE_PRIORITY_LABELS};
+#[cfg(test)]
+mod work_priority_tests;
+pub use flags::{FLAG_DECLARATION, MERGE_PRIORITY_LABELS, WORK_PRIORITY_LABELS};
 
 /// GitHub PR label that signals CI to run the PR's builds at merge-queue
 /// priority. Must stay in step with `CI_REMOTE_MERGE_REQUESTED_LABEL` in
@@ -162,11 +164,11 @@ enum ObservedLabel {
     Unknown,
 }
 
-fn classify_observed(labels: Option<&[String]>) -> ObservedLabel {
+fn classify_observed(labels: Option<&[String]>, label: &str) -> ObservedLabel {
     let Some(labels) = labels else {
         return ObservedLabel::Unknown;
     };
-    if labels.iter().any(|l| l == MERGE_REQUESTED_LABEL) {
+    if labels.iter().any(|l| l == label) {
         ObservedLabel::Present
     } else if labels.len() < OBSERVED_LABELS_TRUNCATION_LIMIT {
         ObservedLabel::Absent
@@ -210,6 +212,26 @@ pub async fn reconcile_one(
     bypass_backoff: bool,
     features: Option<&FeatureFlagsStore>,
 ) -> ReconcileStats {
+    reconcile_one_for(
+        work_db,
+        api,
+        pr_url,
+        observed_labels,
+        (MERGE_REQUESTED_LABEL, now_epoch_s, bypass_backoff),
+        features,
+    )
+    .await
+}
+
+async fn reconcile_one_for(
+    work_db: &WorkDb,
+    api: &dyn MergePriorityLabelApi,
+    pr_url: &str,
+    observed_labels: Option<&[String]>,
+    request: (&str, i64, bool),
+    features: Option<&FeatureFlagsStore>,
+) -> ReconcileStats {
+    let (label, now_epoch_s, bypass_backoff) = request;
     let mut stats = ReconcileStats::default();
     if pr_url.trim().is_empty() || parse_pr_url_parts(pr_url).is_none() {
         stats.skipped += 1;
@@ -218,7 +240,7 @@ pub async fn reconcile_one(
     let lock = per_pr_lock(work_db, pr_url);
     let _guard = lock.lock().await;
 
-    let desired = match work_db.merge_priority_label_is_desired(pr_url) {
+    let desired = match desired_prs(work_db, label).map(|urls| urls.iter().any(|url| url == pr_url)) {
         Ok(desired) => desired,
         Err(err) => {
             tracing::warn!(%pr_url, ?err, "merge priority label: failed to read desired state");
@@ -226,7 +248,7 @@ pub async fn reconcile_one(
             return stats;
         }
     };
-    let record = match work_db.merge_priority_label_record(pr_url) {
+    let record = match work_db.scoped_merge_priority_label_record(label, pr_url) {
         Ok(record) => record,
         Err(err) => {
             tracing::warn!(%pr_url, ?err, "merge priority label: failed to read tracked state");
@@ -234,8 +256,14 @@ pub async fn reconcile_one(
             return stats;
         }
     };
-    let observed = classify_observed(observed_labels);
-    let adding_enabled = features.is_none_or(|flags| flags.is_enabled(&MERGE_PRIORITY_LABELS));
+    let observed = classify_observed(observed_labels, label);
+    let adding_enabled = features.is_none_or(|flags| {
+        flags.is_enabled(if label == MERGE_REQUESTED_LABEL {
+            &MERGE_PRIORITY_LABELS
+        } else {
+            &WORK_PRIORITY_LABELS
+        })
+    });
 
     if desired && adding_enabled {
         if observed == ObservedLabel::Present {
@@ -243,7 +271,7 @@ pub async fn reconcile_one(
                 .as_ref()
                 .is_none_or(|r| r.state != MERGE_PRIORITY_LABEL_PRESENT || r.last_error.is_some());
             if needs_db_sync {
-                if let Err(err) = work_db.mark_merge_priority_label_present(pr_url, now_epoch_s) {
+                if let Err(err) = work_db.scoped_mark_merge_priority_label_present(label, pr_url, now_epoch_s) {
                     tracing::warn!(%pr_url, ?err, "merge priority label: failed to persist present state");
                     stats.errors += 1;
                 } else {
@@ -276,31 +304,32 @@ pub async fn reconcile_one(
         // leaves the PR tracked for cleanup after restart. If the intent cannot
         // be persisted, do not send the POST: an untracked label would never be
         // reconciled away.
-        if let Err(err) = work_db.mark_merge_priority_label_adding(pr_url, now_epoch_s) {
+        if let Err(err) = work_db.scoped_mark_merge_priority_label_adding(label, pr_url, now_epoch_s) {
             tracing::warn!(%pr_url, ?err, "merge priority label: failed to persist adding state");
             stats.errors += 1;
             return stats;
         }
-        let add_result =
-            match tokio::time::timeout(LABEL_API_TIMEOUT, api.add_label(pr_url, MERGE_REQUESTED_LABEL)).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!(
-                    "timed out after {}s adding label `{MERGE_REQUESTED_LABEL}` to {pr_url}",
-                    LABEL_API_TIMEOUT.as_secs()
-                )),
-            };
+        let add_result = match tokio::time::timeout(LABEL_API_TIMEOUT, api.add_label(pr_url, label)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out after {}s adding label `{label}` to {pr_url}",
+                LABEL_API_TIMEOUT.as_secs()
+            )),
+        };
         match add_result {
             Ok(()) => {
-                tracing::info!(%pr_url, label = MERGE_REQUESTED_LABEL, "merge priority label added");
-                if let Err(err) = work_db.mark_merge_priority_label_present(pr_url, now_epoch_s) {
+                tracing::info!(%pr_url, label, "merge priority label added");
+                if let Err(err) = work_db.scoped_mark_merge_priority_label_present(label, pr_url, now_epoch_s) {
                     tracing::warn!(%pr_url, ?err, "merge priority label: failed to persist present state after add");
                 }
                 stats.added += 1;
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                tracing::warn!(%pr_url, label = MERGE_REQUESTED_LABEL, error = %message, "merge priority label: add failed (will retry)");
-                if let Err(db_err) = work_db.record_merge_priority_label_error(pr_url, now_epoch_s, &message) {
+                tracing::warn!(%pr_url, label, error = %message, "merge priority label: add failed (will retry)");
+                if let Err(db_err) =
+                    work_db.scoped_record_merge_priority_label_error(label, pr_url, now_epoch_s, &message)
+                {
                     tracing::warn!(%pr_url, ?db_err, "merge priority label: failed to record add error");
                 }
                 stats.errors += 1;
@@ -324,26 +353,26 @@ pub async fn reconcile_one(
         stats.skipped += 1;
         return stats;
     }
-    let remove_result =
-        match tokio::time::timeout(LABEL_API_TIMEOUT, api.remove_label(pr_url, MERGE_REQUESTED_LABEL)).await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "timed out after {}s removing label `{MERGE_REQUESTED_LABEL}` from {pr_url}",
-                LABEL_API_TIMEOUT.as_secs()
-            )),
-        };
+    let remove_result = match tokio::time::timeout(LABEL_API_TIMEOUT, api.remove_label(pr_url, label)).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out after {}s removing label `{label}` from {pr_url}",
+            LABEL_API_TIMEOUT.as_secs()
+        )),
+    };
     match remove_result {
         Ok(()) => {
-            tracing::info!(%pr_url, label = MERGE_REQUESTED_LABEL, "merge priority label removed");
-            if let Err(err) = work_db.clear_merge_priority_label(pr_url) {
+            tracing::info!(%pr_url, label, "merge priority label removed");
+            if let Err(err) = work_db.scoped_clear_merge_priority_label(label, pr_url) {
                 tracing::warn!(%pr_url, ?err, "merge priority label: failed to clear label record after remove");
             }
             stats.removed += 1;
         }
         Err(err) => {
             let message = format!("{err:#}");
-            tracing::warn!(%pr_url, label = MERGE_REQUESTED_LABEL, error = %message, "merge priority label: remove failed (will retry)");
-            if let Err(db_err) = work_db.record_merge_priority_label_error(pr_url, now_epoch_s, &message) {
+            tracing::warn!(%pr_url, label, error = %message, "merge priority label: remove failed (will retry)");
+            if let Err(db_err) = work_db.scoped_record_merge_priority_label_error(label, pr_url, now_epoch_s, &message)
+            {
                 tracing::warn!(%pr_url, ?db_err, "merge priority label: failed to record remove error");
             }
             stats.errors += 1;
@@ -361,30 +390,40 @@ pub async fn reconcile_all(
     now_epoch_s: i64,
     features: Option<&FeatureFlagsStore>,
 ) -> ReconcileStats {
-    let mut urls = BTreeSet::new();
-    match work_db.merge_priority_label_desired_prs() {
-        Ok(desired) => urls.extend(desired),
-        Err(err) => {
-            tracing::warn!(?err, "merge priority label: failed to list desired PRs");
-        }
-    }
-    match work_db.merge_priority_label_tracked() {
-        Ok(tracked) => urls.extend(tracked.into_iter().map(|r| r.pr_url)),
-        Err(err) => {
-            tracing::warn!(?err, "merge priority label: failed to list tracked PRs");
-        }
-    }
     let mut total = ReconcileStats::default();
-    for pr_url in urls {
-        let observed = observed_labels.get(&pr_url).map(Vec::as_slice);
-        let one = reconcile_one(work_db, api, &pr_url, observed, now_epoch_s, false, features).await;
-        total.added += one.added;
-        total.removed += one.removed;
-        total.synced_from_probe += one.synced_from_probe;
-        total.errors += one.errors;
-        total.skipped += one.skipped;
+    for label in [MERGE_REQUESTED_LABEL, "high-priority", "critical-priority"] {
+        let mut urls = BTreeSet::new();
+        match desired_prs(work_db, label) {
+            Ok(desired) => urls.extend(desired),
+            Err(err) => {
+                tracing::warn!(?err, "merge priority label: failed to list desired PRs");
+            }
+        }
+        match work_db.scoped_merge_priority_label_tracked(label) {
+            Ok(tracked) => urls.extend(tracked.into_iter().map(|r| r.pr_url)),
+            Err(err) => {
+                tracing::warn!(?err, "merge priority label: failed to list tracked PRs");
+            }
+        }
+        for pr_url in urls {
+            let observed = observed_labels.get(&pr_url).map(Vec::as_slice);
+            let one = reconcile_one_for(work_db, api, &pr_url, observed, (label, now_epoch_s, false), features).await;
+            total.added += one.added;
+            total.removed += one.removed;
+            total.synced_from_probe += one.synced_from_probe;
+            total.errors += one.errors;
+            total.skipped += one.skipped;
+        }
     }
     total
+}
+
+fn desired_prs(work_db: &WorkDb, label: &str) -> Result<Vec<String>> {
+    match label {
+        "high-priority" => work_db.work_priority_label_desired_prs("high"),
+        "critical-priority" => work_db.work_priority_label_desired_prs("critical"),
+        _ => work_db.merge_priority_label_desired_prs(),
+    }
 }
 
 /// Immediately reconcile `pr_url` after Merge is pressed, bypassing backoff.
@@ -433,7 +472,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
-    struct FakeLabelApi {
+    pub(super) struct FakeLabelApi {
         calls: Mutex<Vec<(String, String, String)>>,
         fail_next_add: Mutex<Option<String>>,
         fail_next_remove: Mutex<Option<String>>,
@@ -442,11 +481,11 @@ mod tests {
     }
 
     impl FakeLabelApi {
-        fn calls(&self) -> Vec<(String, String, String)> {
+        pub(super) fn calls(&self) -> Vec<(String, String, String)> {
             self.calls.lock().unwrap().clone()
         }
 
-        fn clear_calls(&self) {
+        pub(super) fn clear_calls(&self) {
             self.calls.lock().unwrap().clear();
         }
     }
@@ -482,20 +521,20 @@ mod tests {
         }
     }
 
-    fn open_db() -> (tempfile::TempDir, WorkDb) {
+    pub(super) fn open_db() -> (tempfile::TempDir, WorkDb) {
         let dir = tempfile::tempdir().unwrap();
         let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         (dir, db)
     }
 
-    fn flags_store(dir: &tempfile::TempDir) -> FeatureFlagsStore {
+    pub(super) fn flags_store(dir: &tempfile::TempDir) -> FeatureFlagsStore {
         let specs = crate::flags::FLAGS.iter().map(|entry| entry.spec.clone()).collect();
         let store = FeatureFlagsStore::with_registries(dir.path().join("feature-flags.toml"), specs, Vec::new());
         store.load().unwrap();
         store
     }
 
-    fn seed_review_chore(db: &WorkDb, title: &str, pr_url: &str) -> String {
+    pub(super) fn seed_review_chore(db: &WorkDb, title: &str, pr_url: &str) -> String {
         let product = boss_work_db::test_support::create_test_product(db);
         let task = boss_work_db::test_support::create_test_chore_manual(db, product.id, title);
         db.update_work_item(
@@ -771,7 +810,7 @@ mod tests {
         {
             let conn = db.connect().unwrap();
             conn.execute(
-                "CREATE TRIGGER reject_adding_insert BEFORE INSERT ON merge_priority_labels BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                "CREATE TRIGGER reject_adding_insert BEFORE INSERT ON pr_priority_labels BEGIN SELECT RAISE(ABORT, 'disk full'); END",
                 [],
             )
             .unwrap();

@@ -54,10 +54,24 @@ pub enum AgentBazelrcOutcome {
 /// remove a stale one. A failure to remove or write is returned so the caller
 /// can log it; it must never block a spawn.
 pub fn sync_agent_bazelrc(workspace: &Path, enabled: bool) -> io::Result<AgentBazelrcOutcome> {
+    sync_agent_bazelrc_with_priority(workspace, enabled, "medium")
+}
+
+/// Set priority only for newly launched high/critical workers; rewriting clears
+/// a previous lease owner's boost. Explicit command-line flags still win.
+pub fn sync_agent_bazelrc_with_priority(
+    workspace: &Path,
+    enabled: bool,
+    priority: &str,
+) -> io::Result<AgentBazelrcOutcome> {
+    let mut contents = AGENT_BAZELRC_CONTENTS.to_owned();
+    if matches!(priority, "high" | "critical") {
+        contents.push_str("build --remote_execution_priority=3\n");
+    }
     let path = workspace.join(AGENT_BAZELRC_NAME);
     if enabled && workspace_imports_agent_bazelrc(workspace) {
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(AGENT_BAZELRC_CONTENTS) {
-            std::fs::write(&path, AGENT_BAZELRC_CONTENTS)?;
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
+            std::fs::write(&path, contents)?;
         }
         return Ok(AgentBazelrcOutcome::Written(path));
     }
@@ -84,6 +98,19 @@ mod tests {
 
     fn agent_rc(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join(AGENT_BAZELRC_NAME)
+    }
+
+    #[test]
+    fn priority_boost_is_replaced_on_workspace_reuse() {
+        let dir = workspace(Some(OPTED_IN_RC));
+        for priority in ["high", "critical", "medium", "low"] {
+            sync_agent_bazelrc_with_priority(dir.path(), true, priority).unwrap();
+            let contents = std::fs::read_to_string(agent_rc(&dir)).unwrap();
+            assert_eq!(
+                contents.contains("build --remote_execution_priority=3"),
+                matches!(priority, "high" | "critical")
+            );
+        }
     }
 
     #[test]

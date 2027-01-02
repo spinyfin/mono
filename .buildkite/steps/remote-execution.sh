@@ -106,14 +106,13 @@ CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-1}"
 # a CI value: `--config=requested` in .bazelrc sends it. All the levels are in
 # .buildkite/README.md, "Remote execution priority".
 #
-# 30 is reserved for a build that fixes a broken main, for the merge manager to
-# use later. Nothing sends it yet.
+# Critical work uses 30, ahead of the merge queue.
 #
 # A pull request whose GitHub PR carries CI_REMOTE_MERGE_REQUESTED_LABEL (set
 # by the engine while a person's merge request is active) gets merge-queue
 # priority under its own build type name (pull-request-merge-requested).
-# shellcheck disable=SC2034
 CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX=30
+CI_REMOTE_PRIORITY_HIGH=15
 CI_REMOTE_PRIORITY_MERGE_QUEUE=20
 CI_REMOTE_PRIORITY_MERGE_REQUESTED=20
 CI_REMOTE_PRIORITY_MAIN_OR_RELEASE=10
@@ -521,6 +520,8 @@ ci_remote_build_priority() {
   case "$1" in
     merge-queue) echo "$CI_REMOTE_PRIORITY_MERGE_QUEUE" ;;
     pull-request-merge-requested) echo "$CI_REMOTE_PRIORITY_MERGE_REQUESTED" ;;
+    pull-request-critical) echo "$CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX" ;;
+    pull-request-high) echo "$CI_REMOTE_PRIORITY_HIGH" ;;
     main-or-release) echo "$CI_REMOTE_PRIORITY_MAIN_OR_RELEASE" ;;
     *) echo "$CI_REMOTE_PRIORITY_PULL_REQUEST" ;;
   esac
@@ -575,6 +576,7 @@ _ci_remote_run_with_timeout() {
 ci_remote_pr_has_label() {
   local pr_number="$1" label="$2" slug err_file labels rc=0 err_line
   CI_REMOTE_LABEL_CHECK_ERROR=""
+  CI_REMOTE_PR_LABELS=""
   if ! command -v gh > /dev/null 2>&1; then
     CI_REMOTE_LABEL_CHECK_ERROR="gh is not installed"
     return 1
@@ -602,6 +604,7 @@ ci_remote_pr_has_label() {
     return 1
   fi
   rm -f "$err_file"
+  CI_REMOTE_PR_LABELS="$labels"
   if [[ -n "$labels" ]] && printf '%s\n' "$labels" | grep -qxF -- "$label"; then
     return 0
   fi
@@ -705,6 +708,13 @@ ci_remote_execution_decide() {
         build_type="pull-request-merge-requested"
       elif [[ -n "${CI_REMOTE_LABEL_CHECK_ERROR:-}" ]]; then
         echo "[ci-env] could not read labels for PR #${BUILDKITE_PULL_REQUEST} (${CI_REMOTE_LABEL_CHECK_ERROR}); using ordinary pull-request priority" >&2
+      fi
+      if [[ -z "${CI_REMOTE_LABEL_CHECK_ERROR:-}" ]]; then
+        if printf "%s\n" "$CI_REMOTE_PR_LABELS" | grep -qxF critical-priority; then
+          build_type="pull-request-critical"
+        elif [[ "$build_type" == pull-request ]] && printf "%s\n" "$CI_REMOTE_PR_LABELS" | grep -qxF high-priority; then
+          build_type="pull-request-high"
+        fi
       fi
     fi
     priority="$(ci_remote_build_priority "$build_type")"

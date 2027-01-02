@@ -608,6 +608,14 @@ pr_label_vars=(
 )
 
 for os in darwin linux; do
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="high-priority" \
+    decide_label_build "$os" 15 pull-request-high "" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="critical-priority" \
+    decide_label_build "$os" 30 pull-request-critical "" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS=$'high-priority\nmerge-requested' \
+    decide_label_build "$os" 20 pull-request-merge-requested "" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS=$'critical-priority\nmerge-requested\nhigh-priority' \
+    decide_label_build "$os" 30 pull-request-critical "" "${pr_label_vars[@]}"
   # Marked PR -> priority 20, own build type name.
   GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS=$'bug\nmerge-requested\nenhancement' \
     decide_label_build "$os" 20 pull-request-merge-requested "" "${pr_label_vars[@]}"

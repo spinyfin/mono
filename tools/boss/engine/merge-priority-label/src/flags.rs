@@ -1,6 +1,16 @@
 //! Runtime kill switches owned by the merge-priority label reconciler.
 
 boss_feature_flags::declare_flags! {
+    pub const WORK_PRIORITY_LABELS: boss_feature_flags::KillSwitch =
+        boss_feature_flags::KillSwitch {
+            name: "work_priority_labels",
+            category: "ci",
+            description: "Maintain high-priority and critical-priority PR labels from work priority. DEFAULT ON. Turning off removes tracked labels on the next reconciliation pass.",
+            default_enabled: true,
+            capability_id: None,
+            added_on: boss_feature_flags::FlagDate::new(2027, 1, 2),
+        };
+
     /// Run the GitHub label sync that raises a PR's CI priority at merge time.
     pub const MERGE_PRIORITY_LABELS: boss_feature_flags::KillSwitch =
         boss_feature_flags::KillSwitch {

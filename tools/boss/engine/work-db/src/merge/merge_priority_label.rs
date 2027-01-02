@@ -104,11 +104,15 @@ impl WorkDb {
 
     /// All PRs currently tracked in `merge_priority_labels`.
     pub fn merge_priority_label_tracked(&self) -> Result<Vec<MergePriorityLabelRecord>> {
+        self.scoped_merge_priority_label_tracked("merge-requested")
+    }
+
+    pub fn scoped_merge_priority_label_tracked(&self, label: &str) -> Result<Vec<MergePriorityLabelRecord>> {
         self.query_vec(
             "SELECT pr_url, state, last_attempt_at, last_error
-             FROM merge_priority_labels
+             FROM pr_priority_labels WHERE label = ?1
              ORDER BY pr_url ASC",
-            [],
+            [label],
             |row| {
                 Ok(MergePriorityLabelRecord {
                     pr_url: row.get(0)?,
@@ -122,11 +126,19 @@ impl WorkDb {
 
     /// Look up one tracked PR record.
     pub fn merge_priority_label_record(&self, pr_url: &str) -> Result<Option<MergePriorityLabelRecord>> {
+        self.scoped_merge_priority_label_record("merge-requested", pr_url)
+    }
+
+    pub fn scoped_merge_priority_label_record(
+        &self,
+        label: &str,
+        pr_url: &str,
+    ) -> Result<Option<MergePriorityLabelRecord>> {
         self.query_opt(
             "SELECT pr_url, state, last_attempt_at, last_error
-             FROM merge_priority_labels
-             WHERE pr_url = ?1",
-            [pr_url],
+             FROM pr_priority_labels
+             WHERE pr_url = ?1 AND label = ?2",
+            params![pr_url, label],
             |row| {
                 Ok(MergePriorityLabelRecord {
                     pr_url: row.get(0)?,
@@ -140,27 +152,35 @@ impl WorkDb {
 
     /// Record that we are about to send `POST .../labels` for `pr_url`.
     pub fn mark_merge_priority_label_adding(&self, pr_url: &str, now_epoch_s: i64) -> Result<()> {
+        self.scoped_mark_merge_priority_label_adding("merge-requested", pr_url, now_epoch_s)
+    }
+
+    pub fn scoped_mark_merge_priority_label_adding(&self, label: &str, pr_url: &str, now_epoch_s: i64) -> Result<()> {
         self.connect()?.execute(
-            "INSERT INTO merge_priority_labels (pr_url, state, last_attempt_at, last_error)
-             VALUES (?1, ?2, ?3, NULL)
-             ON CONFLICT(pr_url) DO UPDATE SET
+            "INSERT INTO pr_priority_labels (pr_url, state, last_attempt_at, last_error, label)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(pr_url, label) DO UPDATE SET
                  state = excluded.state,
                  last_attempt_at = excluded.last_attempt_at",
-            params![pr_url, MERGE_PRIORITY_LABEL_ADDING, now_epoch_s],
+            params![pr_url, MERGE_PRIORITY_LABEL_ADDING, now_epoch_s, label],
         )?;
         Ok(())
     }
 
     /// Confirm that GitHub has the label on `pr_url`.
     pub fn mark_merge_priority_label_present(&self, pr_url: &str, now_epoch_s: i64) -> Result<()> {
+        self.scoped_mark_merge_priority_label_present("merge-requested", pr_url, now_epoch_s)
+    }
+
+    pub fn scoped_mark_merge_priority_label_present(&self, label: &str, pr_url: &str, now_epoch_s: i64) -> Result<()> {
         self.connect()?.execute(
-            "INSERT INTO merge_priority_labels (pr_url, state, last_attempt_at, last_error)
-             VALUES (?1, ?2, ?3, NULL)
-             ON CONFLICT(pr_url) DO UPDATE SET
+            "INSERT INTO pr_priority_labels (pr_url, state, last_attempt_at, last_error, label)
+             VALUES (?1, ?2, ?3, NULL, ?4)
+             ON CONFLICT(pr_url, label) DO UPDATE SET
                  state = excluded.state,
                  last_attempt_at = excluded.last_attempt_at,
                  last_error = NULL",
-            params![pr_url, MERGE_PRIORITY_LABEL_PRESENT, now_epoch_s],
+            params![pr_url, MERGE_PRIORITY_LABEL_PRESENT, now_epoch_s, label],
         )?;
         Ok(())
     }
@@ -168,21 +188,37 @@ impl WorkDb {
     /// Record a failed add or remove attempt without dropping the tracked row
     /// or downgrading a `present` row.
     pub fn record_merge_priority_label_error(&self, pr_url: &str, now_epoch_s: i64, error: &str) -> Result<()> {
+        self.scoped_record_merge_priority_label_error("merge-requested", pr_url, now_epoch_s, error)
+    }
+
+    pub fn scoped_record_merge_priority_label_error(
+        &self,
+        label: &str,
+        pr_url: &str,
+        now_epoch_s: i64,
+        error: &str,
+    ) -> Result<()> {
         self.connect()?.execute(
-            "INSERT INTO merge_priority_labels (pr_url, state, last_attempt_at, last_error)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(pr_url) DO UPDATE SET
+            "INSERT INTO pr_priority_labels (pr_url, state, last_attempt_at, last_error, label)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(pr_url, label) DO UPDATE SET
                  last_attempt_at = excluded.last_attempt_at,
                  last_error = excluded.last_error",
-            params![pr_url, MERGE_PRIORITY_LABEL_ADDING, now_epoch_s, error],
+            params![pr_url, MERGE_PRIORITY_LABEL_ADDING, now_epoch_s, error, label],
         )?;
         Ok(())
     }
 
     /// Stop tracking `pr_url` once GitHub confirms the label is absent.
     pub fn clear_merge_priority_label(&self, pr_url: &str) -> Result<()> {
-        self.connect()?
-            .execute("DELETE FROM merge_priority_labels WHERE pr_url = ?1", [pr_url])?;
+        self.scoped_clear_merge_priority_label("merge-requested", pr_url)
+    }
+
+    pub fn scoped_clear_merge_priority_label(&self, label: &str, pr_url: &str) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM pr_priority_labels WHERE pr_url = ?1 AND label = ?2",
+            params![pr_url, label],
+        )?;
         Ok(())
     }
 }
