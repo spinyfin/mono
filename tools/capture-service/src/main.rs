@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use capture_protocol::v1::{HealthRequest, capture_service_client::CaptureServiceClient};
+use capture_runner::driver::WindowHelper;
 use capture_runner::job::Tools;
 use capture_service::jobs::{self, Jobs, Limits, ProcessExecutor};
 use capture_service::tls::{Security, Trust};
@@ -73,6 +74,21 @@ struct RunnerConfig {
     jj: PathBuf,
     /// A node-exporter textfile directory.
     metrics_dir: Option<PathBuf>,
+    /// Repositories this host accepts capture jobs for.
+    #[serde(default)]
+    allowed_repositories: Option<BTreeSet<String>>,
+    /// Fixed single slot validation; must be 1 when present.
+    #[serde(default)]
+    slots_per_host: Option<u32>,
+    /// Artifact retention in seconds.
+    #[serde(default)]
+    retention_seconds: Option<u64>,
+    /// Installed signed window-capture helper path.
+    #[serde(default)]
+    capture_helper: Option<PathBuf>,
+    /// Apple Developer ID team ID that must have signed `capture_helper`.
+    #[serde(default)]
+    capture_team_id: Option<String>,
 }
 
 fn parse(path: &Path) -> Result<Config> {
@@ -87,13 +103,49 @@ fn open_jobs(config: RunnerConfig) -> Result<Jobs> {
         &config.bazel,
         &config.jj,
     ];
-    if paths.into_iter().chain(&config.metrics_dir).any(|p| !p.is_absolute()) {
+    if paths
+        .into_iter()
+        .chain(&config.metrics_dir)
+        .chain(&config.capture_helper)
+        .any(|p| !p.is_absolute())
+    {
         bail!("runner paths must be absolute");
+    }
+    if let Some(slots) = config.slots_per_host
+        && slots != 1
+    {
+        bail!("slots_per_host must be 1 (got {slots})");
+    }
+    if let Some(allowed) = &config.allowed_repositories
+        && allowed.is_empty()
+    {
+        bail!("allowed_repositories must not be empty when set");
+    }
+    let window = match (config.capture_helper, config.capture_team_id) {
+        (Some(path), Some(team_id)) => {
+            let helper = WindowHelper {
+                path,
+                team_id,
+                codesign: "/usr/bin/codesign".into(),
+            };
+            helper.requirement()?;
+            Some(helper)
+        }
+        (None, None) => None,
+        _ => bail!("capture_helper and capture_team_id must be set together"),
+    };
+    let mut limits = Limits::default();
+    if let Some(retention_seconds) = config.retention_seconds {
+        if retention_seconds == 0 {
+            bail!("retention_seconds must be positive");
+        }
+        limits.artifact_retention_ms = retention_seconds.saturating_mul(1000);
     }
     std::fs::create_dir_all(&config.service_root)?;
     let executor = ProcessExecutor {
         runner: config.runner,
         service_root: std::fs::canonicalize(&config.service_root)?,
+        window: window.clone(),
     };
     Jobs::open(
         jobs::Config {
@@ -102,10 +154,11 @@ fn open_jobs(config: RunnerConfig) -> Result<Jobs> {
                 cube: config.cube,
                 bazel: config.bazel,
                 jj: config.jj,
-                window: None,
+                window,
             },
             metrics_dir: config.metrics_dir,
-            limits: Limits::default(),
+            limits,
+            allowed_repositories: config.allowed_repositories,
         },
         Box::new(executor),
     )

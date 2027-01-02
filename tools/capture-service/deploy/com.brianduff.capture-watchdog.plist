@@ -13,7 +13,7 @@
   <string>com.brianduff.capture-watchdog</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__USER_HOME__/capture-service/capture-runner</string>
+    <string>__USER_HOME__/capture-service/bin/capture-runner</string>
     <string>watch-host</string>
     <string>--service-root</string>
     <string>__USER_HOME__/capture-service</string>

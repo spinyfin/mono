@@ -15,7 +15,7 @@
   <string>com.brianduff.capture-service</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__USER_HOME__/capture-service/capture-service</string>
+    <string>__USER_HOME__/capture-service/bin/capture-service</string>
     <string>serve</string>
     <string>--listen</string>
     <string>0.0.0.0:__PORT__</string>

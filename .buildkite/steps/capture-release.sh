@@ -92,10 +92,17 @@ case "${1:-}" in
 
     bazel_pin="$(tr -d '[:space:]' < "${repo}/.bazelversion")"
     [[ -n "$bazel_pin" ]] || { echo 'Could not read .bazelversion' >&2; exit 1; }
-    jj_pin="$(jj --version 2>/dev/null | awk '{print $NF; exit}' || true)"
-    [[ -n "$jj_pin" ]] || { echo 'Could not pin host jj version' >&2; exit 1; }
+    jj_pin_file="${repo}/tools/capture-service/deploy/jj-version"
+    [[ -f "$jj_pin_file" ]] || { echo "Missing reviewed jj pin file: $jj_pin_file" >&2; exit 1; }
+    jj_pin="$(tr -d '[:space:]' < "$jj_pin_file")"
+    [[ -n "$jj_pin" ]] || { echo "Could not read required jj version from $jj_pin_file" >&2; exit 1; }
+    host_jj="$(jj --version 2>/dev/null | awk '{print $NF; exit}' || true)"
+    [[ "$host_jj" == "$jj_pin" ]] || {
+      echo "Build agent jj version (${host_jj:-missing}) does not match pinned version ${jj_pin} from ${jj_pin_file}" >&2
+      exit 1
+    }
     cube_pin="$("${binaries}/cube" --version 2>/dev/null | awk '{print $NF; exit}' || true)"
-    cube_pin="${cube_pin:-bundled}"
+    [[ -n "$cube_pin" ]] || { echo 'Could not determine bundled cube version' >&2; exit 1; }
     python3 -B -c '
 import json, sys
 from pathlib import Path

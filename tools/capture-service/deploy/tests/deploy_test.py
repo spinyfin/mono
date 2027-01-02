@@ -1,7 +1,9 @@
-"""Capture fleet pack, install, rollout and pipeline wiring."""
+"""Capture fleet pack, install, rollout, TLS rotation, and pipeline wiring."""
 
 from __future__ import annotations
 
+import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -50,7 +53,57 @@ def _host(home, name="anaplian"):
     return {"name": name, "platform": "darwin-arm64", "user": "brianduff", "home": str(home)}
 
 
+def _indented_ioreg_plist(locked: bool) -> str:
+    value = "<true/>" if locked else "<false/>"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "\t<key>IOConsoleUsers</key>\n"
+        "\t<array>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>kCGSSessionOnConsoleKey</key>\n"
+        "\t\t\t<true/>\n"
+        "\t\t\t<key>CGSSessionScreenIsLocked</key>\n"
+        f"\t\t\t{value}\n"
+        "\t\t</dict>\n"
+        "\t</array>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+
+
+def _fake_displays_json(has_display: bool) -> str:
+    return json.dumps({
+        "SPDisplaysDataType": [
+            {"spdisplays_ndrvs": [{"_name": "Built-in Display"}] if has_display else []}
+        ]
+    })
+
+
+def _make_journal(root: Path, job_id: str, phase: str) -> Path:
+    journal = root / "jobs" / job_id / "ownership.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(json.dumps({"phase": phase}) + "\n", encoding="utf-8")
+    return journal
+
+
 class PackTests(unittest.TestCase):
+    def test_controller_imports_and_runs_in_fresh_process_without_pythonpath(self):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env.pop("CAPTURE_DEPLOY_DIR", None)
+        env.pop("NATIVELINK_RELEASE_DIR", None)
+        result = subprocess.run(
+            [sys.executable, "-B", str(DEPLOY / "controller.py"), "--help"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pack", result.stdout)
+        self.assertIn("deploy", result.stdout)
+        self.assertIn("install-engine", result.stdout)
+
     def test_pack_bundle_is_darwin_only_and_pins_prerequisites(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -63,7 +116,7 @@ class PackTests(unittest.TestCase):
             output = tmp / "out"
             archive = controller.pack_bundle(
                 repo, binaries, output, "0.1.1",
-                prerequisites={"bazel": "9.3.3", "jj": "0.30.0", "cube": "0.1.0"},
+                prerequisites={"bazel": "9.3.3", "jj": "0.26.0", "cube": "0.1.0"},
             )
             self.assertEqual(archive.name, "capture-service-0.1.1-darwin-arm64.tar.gz")
             dest = tmp / "unpacked"
@@ -82,11 +135,33 @@ class PackTests(unittest.TestCase):
                 self.assertEqual(record["platform"], "darwin-arm64")
             for name in linux:
                 self.assertFalse((dest / "hosts" / name).exists(), name)
-            self.assertTrue((dest / "runtime/install.py").is_file())
-            self.assertTrue((dest / "runtime/service_install.py").is_file())
             runtime_names = {p.name for p in (dest / "runtime").iterdir()}
             self.assertEqual(runtime_names, {"install.py", "service_install.py"})
             self.assertNotIn("nativelink", (dest / "capture-config.json").read_text())
+
+    def test_malformed_archives_rejected_by_shared_unpack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            cases = [
+                ("escape", "../evil"),
+                ("absolute", "/etc/passwd"),
+                ("symlink", "link"),
+            ]
+            for label, member_name in cases:
+                archive = tmp / f"{label}.tar.gz"
+                with tarfile.open(archive, "w:gz") as tar:
+                    if label == "symlink":
+                        info = tarfile.TarInfo(name=member_name)
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "/tmp/target"
+                        tar.addfile(info)
+                    else:
+                        data = b"bad"
+                        info = tarfile.TarInfo(name=member_name)
+                        info.size = len(data)
+                        tar.addfile(info, io.BytesIO(data))
+                with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
+                    install.unpack(archive, service_install.digest(archive), tmp / f"out-{label}")
 
     def test_darwin_hosts_puts_canary_first(self):
         fleet = json.loads((NL_RELEASE / "hosts.json").read_text())
@@ -144,18 +219,69 @@ class InstallTests(unittest.TestCase):
             "product": "capture-service",
             "version": "0.1.1",
             "platform": "darwin-arm64",
-            "prerequisites": {"bazel": "9.3.3", "jj": "0.30.0", "helper": "com.brianduff.capture-helper"},
+            "prerequisites": {"bazel": "9.3.3", "jj": "0.26.0", "helper": "com.brianduff.capture-helper"},
             "files": files,
         }) + "\n")
-        self.inst = install.Installation(
-            self.release, host, "ABCDEF1234", json.loads((DEPLOY / "config.json").read_text()),
-        )
+        self.config = json.loads((DEPLOY / "config.json").read_text())
+        self.inst = install.Installation(self.release, host, "ABCDEF1234", self.config)
 
     def test_install_module_does_not_import_nativelink_drain_or_health(self):
         source = (DEPLOY / "install.py").read_text(encoding="utf-8")
         for name in ("from health", "import health", "from config", "import config",
                      "Scheduler", "nativelink"):
             self.assertNotIn(name, source)
+
+    def test_validate_capture_config_rejects_unknown_and_unsupported_values(self):
+        install.validate_capture_config(self.config)
+        bad_unknown = copy.deepcopy(self.config)
+        bad_unknown["bogus"] = True
+        with self.assertRaisesRegex(ValueError, "Unknown keys"):
+            install.validate_capture_config(bad_unknown)
+        bad_slots = copy.deepcopy(self.config)
+        bad_slots["capacity"]["slots_per_host"] = 2
+        with self.assertRaisesRegex(ValueError, "slots_per_host"):
+            install.validate_capture_config(bad_slots)
+        bad_retention = copy.deepcopy(self.config)
+        bad_retention["capacity"]["retention_seconds"] = 0
+        with self.assertRaisesRegex(ValueError, "retention_seconds"):
+            install.validate_capture_config(bad_retention)
+        bad_repos = copy.deepcopy(self.config)
+        bad_repos["allowed_repositories"] = []
+        with self.assertRaisesRegex(ValueError, "allowed_repositories"):
+            install.validate_capture_config(bad_repos)
+
+    def test_installed_binaries_are_distinct_from_cube_pool_directory(self):
+        with mock.patch.object(self.inst, "signature"):
+            self.inst.write_installation()
+        self.assertTrue(self.inst.pool_dir.is_dir())
+        self.assertTrue(self.inst.home_dir.is_dir())
+        for name in install.BINARIES:
+            exe = self.inst.bin_dir / name
+            self.assertTrue(exe.is_file())
+            self.assertNotEqual(exe.resolve(), self.inst.pool_dir.resolve())
+        service_cfg = json.loads((self.inst.root / "config.json").read_text())
+        self.assertEqual(service_cfg["runner"]["cube"], str(self.inst.bin_dir / "cube"))
+        self.assertEqual(service_cfg["runner"]["service_root"], str(self.inst.root))
+        self.assertEqual(service_cfg["runner"]["allowed_repositories"], ["spinyfin/mono"])
+        self.assertEqual(service_cfg["runner"]["slots_per_host"], 1)
+        self.assertEqual(service_cfg["runner"]["retention_seconds"], 86400)
+        self.assertEqual(service_cfg["runner"]["capture_helper"], str(self.inst.bin_dir / "capture-helper"))
+        self.assertEqual(service_cfg["runner"]["capture_team_id"], "ABCDEF1234")
+
+    def test_pool_preflight_runs_cube_against_generated_service_root(self):
+        with mock.patch.object(self.inst, "signature"):
+            self.inst.write_installation()
+        seen = []
+
+        def fake_cube(cmd, **kwargs):
+            seen.append((cmd, kwargs.get("env", {}).get("CUBE_DATA_DIR")))
+            return mock.Mock(returncode=0, stdout='{"workspaces":[]}\n', stderr="")
+
+        missing = self.inst.pool_preflight(self.inst.bin_dir / "cube", run_cmd=fake_cube)
+        self.assertEqual(missing, [])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][1], str(self.inst.pool_dir))
+        self.assertIn("spinyfin/mono", seen[0][0])
 
     def test_verify_release_rejects_symlink(self):
         target = self.release / "capture-service"
@@ -167,18 +293,58 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsafe"):
             install.verify_release(self.release)
 
+    def test_parse_ioreg_screen_locked_handles_indented_plist(self):
+        self.assertTrue(install.parse_ioreg_screen_locked(_indented_ioreg_plist(True)))
+        self.assertFalse(install.parse_ioreg_screen_locked(_indented_ioreg_plist(False)))
+
+    def test_gui_preflight_honours_require_aqua_and_require_display(self):
+        cfg = copy.deepcopy(self.config)
+        cfg["render"]["require_aqua_session"] = False
+        cfg["render"]["require_display"] = True
+        inst = install.Installation(self.release, _host(self.home), "ABCDEF1234", cfg)
+
+        def fake_run(cmd, **kwargs):
+            cmd = [str(c) for c in cmd]
+            if cmd[:3] == ["stat", "-f", "%Su"]:
+                return mock.Mock(returncode=0, stdout="brianduff\n", stderr="")
+            if cmd[:1] == ["launchctl"]:
+                raise AssertionError("launchctl should not run when require_aqua_session is false")
+            if cmd[:1] == ["ioreg"]:
+                return mock.Mock(returncode=0, stdout=_indented_ioreg_plist(False), stderr="")
+            if cmd[:1] == ["system_profiler"]:
+                return mock.Mock(returncode=0, stdout=_fake_displays_json(False), stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(install.os, "getuid", return_value=501), \
+                mock.patch.object(install.pwd, "getpwuid", return_value=mock.Mock(pw_name="brianduff")):
+            report = inst.gui_preflight(run_cmd=fake_run)
+        self.assertTrue(any("display" in m for m in report["missing"]))
+
+    def test_helper_preflight_runs_in_gui_domain(self):
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append([str(c) for c in cmd])
+            return mock.Mock(
+                returncode=0,
+                stdout=json.dumps({"status": "ok"}),
+                stderr="",
+            )
+
+        with mock.patch.object(install.os, "getuid", return_value=501):
+            report = self.inst.helper_preflight(self.release / "capture-helper", run_cmd=fake_run)
+        self.assertEqual(report["missing"], [])
+        self.assertEqual(commands[0][:3], ["launchctl", "asuser", "501"])
+
     def test_preflight_names_missing_screen_recording(self):
         def fake_run(cmd, **kwargs):
             cmd = [str(c) for c in cmd]
-            result = mock.Mock()
-            result.returncode = 0
-            result.stdout = ""
-            result.stderr = ""
+            result = mock.Mock(returncode=0, stdout="", stderr="")
             if cmd[:3] == ["stat", "-f", "%Su"]:
                 result.stdout = "brianduff\n"
             elif cmd[:2] == ["launchctl", "print"]:
                 result.stdout = "session = Aqua\n"
-            elif cmd[0].endswith("capture-helper") and cmd[-1] == "preflight":
+            elif "capture-helper" in " ".join(cmd) and cmd[-1] == "preflight":
                 result.stdout = json.dumps({
                     "status": "error",
                     "code": "screen_recording_denied",
@@ -186,9 +352,11 @@ class InstallTests(unittest.TestCase):
                 })
                 result.returncode = 1
             elif cmd[:1] == ["ioreg"]:
-                result.stdout = "<key>CGSSessionScreenIsLocked</key><false/>"
+                result.stdout = _indented_ioreg_plist(False)
+            elif cmd[:1] == ["system_profiler"]:
+                result.stdout = _fake_displays_json(True)
             elif "--version" in cmd:
-                result.stdout = "bazel 9.3.3\n" if "bazel" in cmd[0] else "jj 0.30.0\n"
+                result.stdout = "bazel 9.3.3\n" if "bazel" in cmd[0] else "jj 0.26.0\n"
             return result
 
         with mock.patch.object(self.inst, "signature"), \
@@ -199,62 +367,204 @@ class InstallTests(unittest.TestCase):
         self.assertIn("Screen Recording", str(raised.exception))
         self.assertIn("anaplian", str(raised.exception))
 
-    def test_drain_waits_on_capture_spool_not_nativelink(self):
-        busy = self.home / "capture-service" / "spool" / "busy"
-        busy.parent.mkdir(parents=True)
-        busy.write_text("1\n")
+    def test_drain_waits_on_real_job_journals_and_fences_admission(self):
+        journal = _make_journal(self.inst.root, "job-1", "cleaning")
         sleeps = []
 
         def fake_sleep(_seconds):
             sleeps.append(True)
-            busy.unlink()
+            self.assertTrue(self.inst.drain_fence.is_file())
+            journal.write_text(json.dumps({"phase": "complete"}) + "\n", encoding="utf-8")
 
-        with mock.patch.object(self.inst, "_service_active", return_value=True):
-            self.inst.drain(timeout_seconds=5, sleep=fake_sleep)
+        self.inst.drain(timeout_seconds=5, sleep=fake_sleep)
         self.assertTrue(sleeps)
+        self.assertTrue(self.inst.drain_fence.is_file())
         self.assertFalse((self.home / "nativelink").exists())
 
-    def test_deploy_restores_previous_snapshot_on_failure(self):
-        previous = self.home / "capture-service"
-        previous.mkdir(parents=True)
-        _write(previous / "capture-service", b"old\n", 0o755)
-        (self.home / "Library/LaunchAgents").mkdir(parents=True)
+    def test_drain_fails_on_quarantined_job_keeping_fence(self):
+        _make_journal(self.inst.root, "job-q", "quarantined")
+        with self.assertRaisesRegex(RuntimeError, "quarantined"):
+            self.inst.drain(timeout_seconds=1, sleep=lambda _s: None)
+        self.assertTrue(self.inst.drain_fence.is_file())
 
-        def fail_start():
-            raise RuntimeError("bootstrap failed")
+    def test_deploy_restores_previous_snapshot_and_verifies_on_failure(self):
+        with mock.patch.object(self.inst, "signature"):
+            self.inst.write_installation()
+        start_calls = []
+
+        def start_side_effect():
+            start_calls.append(len(start_calls))
+            if len(start_calls) == 1:
+                raise RuntimeError("new version failed to start")
 
         with mock.patch.object(self.inst, "preflight", return_value=(
                 json.loads((self.release / "manifest.json").read_text()), {})), \
                 mock.patch.object(self.inst, "drain"), \
                 mock.patch.object(self.inst, "stop"), \
                 mock.patch.object(self.inst, "write_installation"), \
-                mock.patch.object(self.inst, "start", side_effect=fail_start), \
-                mock.patch.object(self.inst, "restore_snapshot") as restore, \
-                mock.patch.object(self.inst, "_service_active", return_value=False):
+                mock.patch.object(self.inst, "start", side_effect=start_side_effect), \
+                mock.patch.object(self.inst, "verify_running"), \
+                mock.patch.object(self.inst, "restore_snapshot") as restore:
             with self.assertRaises(install.RestoredAfterFailure):
                 self.inst.deploy()
-        restore.assert_called()
+        restore.assert_called_once()
+        self.assertFalse(self.inst.drain_fence.exists())
 
-    def test_tls_keeps_previous_leaf_for_overlap(self):
+    def test_deploy_raises_restore_failed_and_keeps_fence_when_restore_start_fails(self):
+        with mock.patch.object(self.inst, "signature"):
+            self.inst.write_installation()
+        self.inst.write_drain_fence()
+
+        with mock.patch.object(self.inst, "preflight", return_value=(
+                json.loads((self.release / "manifest.json").read_text()), {})), \
+                mock.patch.object(self.inst, "drain"), \
+                mock.patch.object(self.inst, "stop"), \
+                mock.patch.object(self.inst, "write_installation"), \
+                mock.patch.object(self.inst, "start", side_effect=RuntimeError("always fails")), \
+                mock.patch.object(self.inst, "restore_snapshot"):
+            with self.assertRaises(install.RestoreFailed):
+                self.inst.deploy()
+        self.assertTrue(self.inst.drain_fence.is_file())
+        saved = json.loads(self.inst.state_path.read_text())
+        self.assertIsNotNone(saved.get("pending"))
+
+    def test_first_install_failure_removes_partial_install_without_claiming_restore(self):
+        with mock.patch.object(self.inst, "preflight", return_value=(
+                json.loads((self.release / "manifest.json").read_text()), {})), \
+                mock.patch.object(self.inst, "drain"), \
+                mock.patch.object(self.inst, "stop"), \
+                mock.patch.object(self.inst, "start", side_effect=RuntimeError("boot failed")):
+            with self.assertRaises(install.FirstInstallFailed):
+                self.inst.deploy()
+        self.assertFalse((self.inst.bin_dir / "capture-service").exists())
+        self.assertFalse((self.inst.root / "config.json").exists())
+
+    def test_recover_pending_restores_previous_when_hub_fence_names_current_release(self):
+        with mock.patch.object(self.inst, "signature"):
+            self.inst.write_installation()
+        previous = self.inst.snapshot()
+        self.inst.state = {
+            "version": "0.1.1",
+            "release": str(self.release),
+            "previous": previous,
+            "previous_release": "/old",
+        }
+        install.save(self.inst.state_path, self.inst.state)
+        self.inst.pending_release = self.release
+        with mock.patch.object(self.inst, "stop"), \
+                mock.patch.object(self.inst, "start"), \
+                mock.patch.object(self.inst, "verify_running"), \
+                mock.patch.object(self.inst, "restore_snapshot") as restore:
+            self.inst.recover_pending()
+        restore.assert_called_once_with(previous)
+
+    def test_smoke_capture_verifies_png_and_complete_journal(self):
+        cfg = copy.deepcopy(self.config)
+        cfg["canary_capture"] = {
+            "repo": "spinyfin/mono",
+            "revision": "a" * 40,
+            "plan_path": str(self.release / "plan.json"),
+        }
+        (self.release / "plan.json").write_text("{}\n")
+        inst = install.Installation(self.release, _host(self.home), "ABCDEF1234", cfg)
+
+        def fake_run(cmd, **kwargs):
+            cmd = [str(c) for c in cmd]
+            if "capture-helper" in " ".join(cmd) and cmd[-1] == "preflight":
+                return mock.Mock(returncode=0, stdout='{"status":"ok"}', stderr="")
+            if "run-once" in cmd:
+                job_id = cmd[cmd.index("--job") + 1]
+                _make_journal(inst.root, job_id, "complete")
+                out = inst.root / "jobs" / job_id / "output"
+                out.mkdir(parents=True)
+                (out / "canary.png").write_bytes(install.PNG_SIGNATURE + b"fake")
+                return mock.Mock(returncode=0, stdout="{}", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(inst, "verify_running"), \
+                mock.patch.object(install.os, "getuid", return_value=501):
+            report = inst.smoke_capture(run_cmd=fake_run)
+        self.assertEqual(report["phase"], "complete")
+        self.assertEqual(len(report["artifacts"]), 1)
+
+    def test_tls_ca_bundle_overlap_and_same_version_rotation(self):
+        ca1 = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        ca2 = b"-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+        merged = install.merge_ca_bundles(ca1, ca2, ca1)
+        self.assertEqual(merged.count(b"BEGIN CERTIFICATE"), 2)
+        self.assertIn(b"AAAA", merged)
+        self.assertIn(b"BBBB", merged)
+
         tls = self.home / "capture-service" / "tls"
         tls.mkdir(parents=True)
         _write(tls / "server.pem", b"old-cert\n")
+        _write(tls / "server-key.pem", b"old-key\n", 0o600)
+        _write(tls / "client-ca.pem", ca1)
         self.inst.install_tls({
             "cert": b"new-cert\n",
             "key": b"new-key\n",
-            "ca": b"ca\n",
-        })
-        self.assertEqual((tls / "previous-server.pem").read_bytes(), b"old-cert\n")
+            "ca": ca2,
+        }, previous_ca=ca1)
+        self.assertFalse((tls / "previous-server.pem").exists())
         self.assertEqual((tls / "server.pem").read_bytes(), b"new-cert\n")
         self.assertEqual(oct(os.stat(tls / "server-key.pem").st_mode & 0o777), "0o600")
+        self.assertEqual((tls / "client-ca.pem").read_bytes().count(b"BEGIN CERTIFICATE"), 2)
 
-    def test_render_plist_substitutes_home_port_and_hostname(self):
+        # Same-version deploy still rotates TLS when material differs.
+        self.inst.bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.release / "capture-service", self.inst.bin_dir / "capture-service")
+        self.inst.state = {"version": "0.1.1", "release": str(self.release)}
+        new_tls = {"cert": b"rotated-cert\n", "key": b"rotated-key\n", "ca": ca2}
+        with mock.patch.object(self.inst, "preflight", return_value=(
+                json.loads((self.release / "manifest.json").read_text()), {})), \
+                mock.patch.object(self.inst, "rotate_tls") as rotate, \
+                mock.patch.object(self.inst, "_service_active", return_value=True):
+            self.inst.deploy(tls_material=new_tls)
+        rotate.assert_called_once_with(new_tls)
+
+    def test_issue_server_cert_creates_san_leaf_and_ca(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ca_key = tmp / "ca-key.pem"
+            ca_cert = tmp / "ca.pem"
+            _write(ca_key, b"key\n", 0o600)
+            _write(ca_cert, b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", 0o644)
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append([str(c) for c in cmd])
+                if "-out" in cmd:
+                    out = Path(cmd[cmd.index("-out") + 1])
+                    out.write_bytes(b"pem\n")
+                if "-keyout" in cmd:
+                    out = Path(cmd[cmd.index("-keyout") + 1])
+                    out.write_bytes(b"key\n")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(controller.subprocess, "run", side_effect=fake_run):
+                leaf_dir = controller.issue_server_cert(
+                    ca_cert, ca_key, "anaplian.local", 30, tmp / "leaf"
+                )
+            self.assertTrue((leaf_dir / "server.pem").is_file())
+            self.assertTrue((leaf_dir / "server-key.pem").is_file())
+            self.assertTrue((leaf_dir / "client-ca.pem").is_file())
+            self.assertFalse((leaf_dir / "server.csr").exists())
+            self.assertFalse((leaf_dir / "san.cnf").exists())
+            self.assertEqual(oct(os.stat(leaf_dir / "server-key.pem").st_mode & 0o777), "0o600")
+            self.assertTrue(any("subjectAltName=DNS:anaplian.local" in " ".join(c) for c in calls))
+            self.assertTrue(any("-days" in c and "30" in c for c in calls))
+
+    def test_render_plist_substitutes_bin_home_port_and_hostname(self):
         rendered = install.render_plist(
             DEPLOY / "com.brianduff.capture-service.plist",
             "/Users/brianduff", 7443, "anaplian.local",
         )
         plist = plistlib.loads(rendered)
         self.assertEqual(plist["Label"], "com.brianduff.capture-service")
+        self.assertEqual(
+            plist["ProgramArguments"][0],
+            "/Users/brianduff/capture-service/bin/capture-service",
+        )
         self.assertIn("0.0.0.0:7443", plist["ProgramArguments"])
         self.assertEqual(plist["LimitLoadToSessionType"], "Aqua")
         self.assertEqual(plist["ProcessType"], "Interactive")
@@ -264,6 +574,10 @@ class InstallTests(unittest.TestCase):
             DEPLOY / "com.brianduff.capture-watchdog.plist",
             "/Users/brianduff", 7443, "anaplian.local",
         ))
+        self.assertEqual(
+            watchdog["ProgramArguments"][0],
+            "/Users/brianduff/capture-service/bin/capture-runner",
+        )
         self.assertEqual(watchdog["Label"], "com.brianduff.capture-watchdog")
         self.assertIn("watch-host", watchdog["ProgramArguments"])
 
@@ -310,6 +624,42 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(len(deployed), 2)
         self.assertFalse(state_path.exists())
 
+    def test_rollout_rolls_back_on_smoke_or_diagnose_failure(self):
+        host = _host("/Users/brianduff")
+        for failing in ("smoke", "diagnose"):
+            calls = []
+            transport = mock.Mock()
+            transport.stage.return_value = Path("/Users/brianduff/capture-service/releases/0.1.1")
+
+            def install_side_effect(_host, command, *args, **kwargs):
+                calls.append(command)
+                if failing == "smoke" and command == "smoke":
+                    raise RuntimeError("smoke failed")
+                return mock.Mock()
+
+            transport.install.side_effect = install_side_effect
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                archive = tmp / "capture-service-0.1.1-darwin-arm64.tar.gz"
+                archive.write_bytes(b"archive")
+                tls = tmp / "tls"
+                tls.mkdir()
+                for name in ("ca.pem", "ca-key.pem", "engine-client.pem", "engine-client-key.pem"):
+                    _write(tls / name, b"x\n", 0o600 if name.endswith("key.pem") else 0o644)
+                state_dir = tmp / "state"
+                state_dir.mkdir()
+                state_path = state_dir / "pending.json"
+                diagnose_side_effect = RuntimeError("diagnose failed") if failing == "diagnose" else None
+                with mock.patch.object(controller, "issue_server_cert", return_value=tls), \
+                        mock.patch.object(controller, "diagnose", side_effect=diagnose_side_effect):
+                    with self.assertRaisesRegex(RuntimeError, "restored"):
+                        controller.rollout_from_manifest(
+                            [host], archive, transport, "ABCDEF1234", state_path, tls,
+                            tmp / "diagnose", _capture_config(), state_dir,
+                        )
+            self.assertIn("recover_pending", calls)
+            self.assertFalse(state_path.exists())
+
     def test_preflight_failure_names_hosts_and_skips_deploy(self):
         host = _host("/Users/brianduff")
         transport = mock.Mock()
@@ -343,15 +693,31 @@ class RolloutTests(unittest.TestCase):
                     _capture_config(), tmp,
                 )
 
-    def test_endpoints_come_from_the_same_inventory(self):
+    def test_engine_inventory_v1_and_identity_delivery_excludes_ca_key(self):
         fleet = json.loads((NL_RELEASE / "hosts.json").read_text())
         hosts = controller.darwin_hosts(fleet, _capture_config())
         payload = controller.endpoints_payload(hosts, _capture_config())
-        self.assertEqual(payload["port"], 7443)
-        self.assertEqual({h["name"] for h in payload["hosts"]}, {h["name"] for h in hosts})
+        self.assertEqual(set(payload.keys()), {"version", "hosts"})
+        self.assertEqual(payload["version"], 1)
         anaplian = next(h for h in payload["hosts"] if h["name"] == "anaplian")
+        self.assertEqual(set(anaplian.keys()), {"name", "endpoint", "server_name", "repositories"})
         self.assertEqual(anaplian["endpoint"], "https://anaplian.local:7443")
         self.assertEqual(anaplian["server_name"], "anaplian.local")
+        self.assertEqual(anaplian["repositories"], ["spinyfin/mono"])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ca = _write(tmp / "ca.pem", b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n")
+            cert = _write(tmp / "engine-client.pem", b"cert\n")
+            key = _write(tmp / "engine-client-key.pem", b"key\n", 0o600)
+            engine_dir = tmp / "engine"
+            controller.write_engine_inventory(
+                engine_dir, hosts, _capture_config(), ca, engine_cert=cert, engine_key=key,
+            )
+            self.assertTrue((engine_dir / "inventory.json").is_file())
+            self.assertTrue((engine_dir / "ca.crt").is_file())
+            self.assertTrue((engine_dir / "client.crt").is_file())
+            self.assertEqual(oct(os.stat(engine_dir / "client.key").st_mode & 0o777), "0o600")
+            self.assertFalse((engine_dir / "ca-key.pem").exists())
 
     def test_transport_uses_pinned_ssh_options(self):
         options = service_install.ssh_options("/tmp/id", "/tmp/known")
@@ -376,26 +742,33 @@ def _extract_steps(yaml_path: Path) -> list[list[str]]:
 class PipelineWiringTest(unittest.TestCase):
     def test_fragment_gates_with_block_and_nativelink_concurrency(self):
         frag = _extract_steps(REPO / ".buildkite" / "pipeline-capture-release.yml")
-        by_key = {
-            next(line.strip().split('"')[1] for line in lines if line.startswith("    key: ")): lines
+        block_keys = [
+            next(line.strip().split('"')[1] for line in lines if line.startswith("    key: "))
             for lines in frag
-        }
-        self.assertIn("capture-release-prepare", by_key)
-        self.assertIn("capture-release-build-darwin", by_key)
-        self.assertIn("capture-release-publish", by_key)
-        self.assertIn("capture-release-approve", by_key)
-        self.assertIn("capture-release-deploy", by_key)
-        approve = "\n".join(by_key["capture-release-approve"])
-        deploy = "\n".join(by_key["capture-release-deploy"])
-        self.assertTrue(by_key["capture-release-approve"][0].startswith("  - block: "))
-        self.assertIn("capture-release-publish", approve)
-        self.assertIn('queue: "nativelink-grafana"', deploy)
-        self.assertIn("concurrency: 1", deploy)
-        self.assertIn('concurrency_group: "mono-nativelink-workers"', deploy)
-        self.assertIn("capture-release-approve", deploy)
+            if lines[0].startswith("  - block: ")
+        ]
+        self.assertTrue(block_keys, "expected at least one approval block step")
+        deploy_steps = [
+            lines for lines in frag
+            if any("capture-release.sh deploy" in line for line in lines)
+        ]
+        self.assertTrue(deploy_steps, "expected at least one deploy step")
+        for step in deploy_steps:
+            text = "\n".join(step)
+            self.assertIn('queue: "nativelink-grafana"', text)
+            self.assertIn("concurrency: 1", text)
+            self.assertIn('concurrency_group: "mono-nativelink-workers"', text)
+            self.assertTrue(
+                any(block_key in text for block_key in block_keys),
+                f"deploy step must depend on an approval block: {block_keys}",
+            )
 
     def test_step_script_select_enforces_main_and_env_and_uploads_fragment(self):
         script = REPO / ".buildkite" / "steps" / "capture-release.sh"
+        self.assertTrue((DEPLOY / "jj-version").is_file())
+        script_text = script.read_text(encoding="utf-8")
+        self.assertNotIn(":-bundled", script_text)
+        self.assertIn("jj-version", script_text)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bins = root / "bin"

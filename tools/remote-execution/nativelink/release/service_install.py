@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 
@@ -21,6 +23,62 @@ def digest(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(chunk)
         return value.hexdigest()
+
+
+def verify_files(root, manifest):
+    """Validate that root matches manifest['files'] with no symlinks or escapes."""
+    root = Path(root)
+    expected = manifest["files"]
+    if not isinstance(expected, dict):
+        raise ValueError("manifest files must be an object")
+    actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+    if actual != set(expected) | {"manifest.json"}:
+        raise ValueError("Unexpected or missing release files")
+    resolved_root = root.resolve()
+    for name, checksum in expected.items():
+        path = root / name
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_root):
+            raise ValueError(f"Unsafe release path: {name}")
+        if digest(path) != checksum:
+            raise ValueError(f"Checksum mismatch: {name}")
+    return manifest
+
+
+def strict_unpack(archive, checksum, destination, verify_root):
+    """Verify archive digest, strictly extract regular files only, then validate."""
+    archive = Path(archive)
+    destination = Path(destination)
+    if digest(archive) != checksum:
+        raise ValueError("Archive checksum mismatch")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        root = Path(temp)
+        resolved_root = root.resolve()
+        with tarfile.open(archive) as tar:
+            members = tar.getmembers()
+            names = set()
+            for member in members:
+                path = root / member.name
+                if (member.name in names or not member.isfile()
+                        or not path.resolve().is_relative_to(resolved_root)
+                        or Path(member.name).is_absolute()):
+                    raise ValueError(f"Unsafe archive member: {member.name}")
+                names.add(member.name)
+            # Only regular files with validated paths; no links or devices.
+            for member in members:
+                path = root / member.name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as src, path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                path.chmod(member.mode & 0o755)
+        verify_root(root)
+        if destination.exists():
+            verify_root(destination)
+            if destination.is_symlink() or (
+                    destination / "manifest.json").read_bytes() != (root / "manifest.json").read_bytes():
+                raise ValueError(f"Refusing to overwrite different release {destination}")
+            return
+        root.rename(destination)
 
 
 LAUNCHD_POLL_SECONDS = 0.1

@@ -130,6 +130,7 @@ pub trait Executor: Send + Sync + 'static {
 pub struct ProcessExecutor {
     pub runner: PathBuf,
     pub service_root: PathBuf,
+    pub window: Option<capture_runner::driver::WindowHelper>,
 }
 
 impl ProcessExecutor {
@@ -164,7 +165,16 @@ impl Executor for ProcessExecutor {
     }
 
     fn capture_modes(&self) -> Result<Vec<String>> {
-        let output = Command::new(&self.runner).arg("capabilities").output()?;
+        let mut command = Command::new(&self.runner);
+        command.arg("capabilities");
+        if let Some(window) = &self.window {
+            command
+                .arg("--capture-helper")
+                .arg(&window.path)
+                .arg("--capture-team-id")
+                .arg(&window.team_id);
+        }
+        let output = command.output()?;
         anyhow::ensure!(output.status.success(), "capabilities exited {}", output.status);
         Ok(serde_json::from_slice(&output.stdout)?)
     }
@@ -175,6 +185,7 @@ pub struct Config {
     pub tools: Tools,
     pub metrics_dir: Option<PathBuf>,
     pub limits: Limits,
+    pub allowed_repositories: Option<BTreeSet<String>>,
 }
 
 struct State {
@@ -202,6 +213,7 @@ pub struct Jobs {
     requests: PathBuf,
     tools: Tools,
     limits: Limits,
+    allowed_repositories: Option<BTreeSet<String>>,
     executor: Box<dyn Executor>,
     modes: Vec<String>,
     /// Why this host cannot accept work at all.
@@ -338,6 +350,7 @@ impl Jobs {
             uploads: upload_store,
             metrics: Metrics::new(config.metrics_dir),
             limits: config.limits,
+            allowed_repositories: config.allowed_repositories,
             tools,
             executor,
             modes,
@@ -411,6 +424,14 @@ impl Jobs {
         if let Some(reason) = &self.unavailable {
             return (SlotState::Unavailable, reason.clone());
         }
+        match admission::draining(&self.root) {
+            Ok(true) => return (SlotState::Draining, "host is draining for maintenance".into()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, "cannot read drain fence");
+                return (SlotState::Unavailable, "host state cannot be read".into());
+            }
+        }
         let (slot, reason) = match admission::slot(&self.root) {
             Ok(Slot::Free) => (SlotState::Idle, ""),
             Ok(Slot::Busy(root)) if interrupted(&root) => (SlotState::Recovering, "recovering an interrupted job"),
@@ -449,6 +470,10 @@ impl Jobs {
             self.reject("busy");
             return Err(exhausted("another admission is in progress"));
         };
+        if admission::draining(&self.root).map_err(internal)? {
+            self.reject("draining");
+            return Err(exhausted("host is draining for maintenance"));
+        }
         match admission::slot(&self.root).map_err(internal)? {
             Slot::Free => {}
             Slot::Busy(_) => {
@@ -550,6 +575,11 @@ impl Jobs {
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         {
             return Err(invalid("repository name is malformed"));
+        }
+        if let Some(allowed) = &self.allowed_repositories
+            && !allowed.contains(name)
+        {
+            return Err(Status::permission_denied(format!("repository {name} is not allowed on this host")).into());
         }
         if !is_hex(&source.commit_sha, 40) {
             return Err(invalid("a full lowercase commit SHA is required"));
@@ -1182,6 +1212,7 @@ mod tests {
                 },
                 metrics_dir: None,
                 limits,
+                allowed_repositories: None,
             },
             Box::new(TestExecutor {
                 modes,

@@ -14,12 +14,7 @@ host. The installer never prompts for consent.
 
 ## One-time owner setup
 
-1. Grant Screen Recording to the signed helper identity
-   `com.brianduff.capture-helper` on every darwin-arm64 host in `hosts.json`
-   (System Settings → Privacy & Security → Screen Recording). Confirm an Aqua
-   GUI session is logged in on the console. Do not use `tccutil` or
-   AppleScript; those are not a grant.
-2. Store capture-specific TLS material as Buildkite cluster secrets (owner-only
+1. Store capture-specific TLS material as Buildkite cluster secrets (owner-only
    files, never in the checkout or a release archive):
    - `CAPTURE_TLS_CA_CERT` / `CAPTURE_TLS_CA_KEY` — the capture CA. The key
      stays on the hub.
@@ -28,10 +23,27 @@ host. The installer never prompts for consent.
      capture host.
      Each host leaf is issued at deploy time from the CA, with DNS SAN
      `<host>.local`.
-3. Reuse the existing NativeLink deploy secrets
+2. Reuse the existing NativeLink deploy secrets
    (`NATIVELINK_DEPLOY_SSH_KEY`, `NATIVELINK_DEPLOY_KNOWN_HOSTS`) and
    `BOSS_DEVELOPER_TEAM_ID`.
-4. Approve the Buildkite block step on a `CAPTURE_RELEASE=1` main build.
+3. Provision the dedicated Cube pool and home on each darwin-arm64 host (never
+   reusing or touching the worker pool under `~/.local/share/cube`):
+   - `~/capture-service/cube` — dedicated Cube pool directory (`CUBE_DATA_DIR`).
+     Register every repository listed in `allowed_repositories` in
+     `tools/capture-service/deploy/config.json` inside this pool.
+   - `~/capture-service/home` — dedicated service home directory.
+   - Executables are installed under `~/capture-service/bin/` so they never
+     collide with `~/capture-service/cube`.
+4. Run a `CAPTURE_RELEASE=1` main build to stage the signed release (including
+   `capture-helper`) on each host. The initial preflight will report missing
+   Screen Recording grants and exit 77 until the owner grants them.
+5. On each darwin-arm64 host in `hosts.json`, grant Screen Recording to the
+   staged signed helper identity `com.brianduff.capture-helper`
+   (System Settings → Privacy & Security → Screen Recording). Confirm an Aqua
+   GUI session is logged in on the console. Do not use `tccutil` or
+   AppleScript; those are not a grant.
+6. Approve the Buildkite block step (or re-run the rollout after granting) on
+   a `CAPTURE_RELEASE=1` main build.
 
 ## Starting a release
 
@@ -59,15 +71,25 @@ verification and `boss-release-decide` do not run on that build.
 
 Canary is `anaplian`, then the remaining darwin-arm64 hosts one at a time:
 
-stage and verify → preflight (GUI session, helper Screen Recording, pinned
-bazel/jj) → drain capture jobs (not NativeLink) → stop both LaunchAgents →
-atomically install → write overlapping TLS leaves → start
-`com.brianduff.capture-watchdog` then `com.brianduff.capture-service` → host
-helper smoke → hub `capture-service diagnose` with the engine client cert.
+stage and verify → preflight (GUI session, helper Screen Recording checked in
+`gui/<uid>`, dedicated Cube pool and registered repositories, pinned
+bazel/jj) → write drain fence (`~/capture-service/draining`) and wait for
+`admission.lock` and all `~/capture-service/jobs/*/ownership.json` journals to
+reach `complete` (including cleanup; never touching NativeLink) → stop both
+LaunchAgents → atomically install into `~/capture-service/bin/` → install TLS
+material → start `com.brianduff.capture-watchdog` then
+`com.brianduff.capture-service` and verify active → host canary smoke capture
+(PNG + verified journal cleanup) → hub `capture-service diagnose` with the
+engine client cert.
 
-On failure the previous verified snapshot is restored and the rollout stops.
-An interrupted host is recorded in `~/capture-release/pending.json` on the hub.
-Recover it before staging another release:
+The hub transaction (`~/capture-release/pending.json`) stays open through
+`deploy`, `smoke`, and `diagnose`. On any failure after start, the controller
+runs `recover_pending` to stop the new agents, restore the previous verified
+snapshot, verify both agents are active, clear the drain fence, and stop the
+rollout. If restoring fails, the drain fence and `~/capture-release/pending.json`
+remain in place so the host stays unavailable and fenced. First installs are
+marked explicitly and removed on failure instead of reporting a restore.
+Recover an interrupted host before staging another release:
 
 ```sh
 python3 -B tools/capture-service/deploy/controller.py rollback \
@@ -75,24 +97,37 @@ python3 -B tools/capture-service/deploy/controller.py rollback \
   --host <name> --release <installed-release-dir>
 ```
 
-The engine reads `~/capture-release/endpoints.json` and
-`~/capture-release/trust/ca.pem`, generated from the same inventory.
+The engine reads `inventory.json` (version 1 with per-host `repositories`),
+`ca.crt`, `client.crt`, and `client.key` from its capture state directory. The
+controller writes these files via `--engine-dir` or the `install-engine`
+command and never copies `ca-key.pem` into the engine directory.
 
 ## Permission preflight
 
-`python3 runtime/install.py preflight <release> <host> <team>` reports each
-missing grant by host and exits 77. Missing Screen Recording, a locked screen,
-or a non-Aqua console session is an installation prerequisite, not a silently
-skipped Mac. Grant on the host, then rerun the rollout.
+`python3 runtime/install.py preflight <release> <host> <team>` checks
+`capture-helper preflight` inside the `gui/<uid>` launchd domain (via
+`launchctl asuser`), verifies the Aqua session, display, lock state (parsed
+with `plistlib`), and dedicated Cube pool/repositories, reports each missing
+item by host, and exits 77. Missing Screen Recording, a locked screen, a
+missing display, or a non-Aqua console session is an installation
+prerequisite, not a silently skipped Mac. Grant on the host, then rerun the
+rollout.
 
 ## Certificate rotation
 
-Issue a new leaf from the CA (90-day default). Deploy drains capture jobs,
-keeps `previous-server.pem` for overlap, then restarts both LaunchAgents.
-The running service also reloads trust on SIGHUP if an operator rotates
-leaves without a binary change. Rotate the engine client the same way:
-install the new client cert on the hub, reload the engine, then remove the
-old identity from `allowed_identities`. The CA key never leaves the hub.
+Issue a new leaf from the CA (90-day default). `deploy` applies new TLS
+material even when the binary version is unchanged, and `rotate-tls` rotates
+TLS in place: both install the new leaf/key and CA bundle (combining old and
+new CAs when `--previous-ca` is supplied), reload the running service with
+`SIGHUP`, and verify the served leaf certificate fingerprint. On verification
+failure the previous TLS material is restored and reloaded.
+
+For a CA rotation, supply `--previous-ca <old-ca.pem>` so both the hosts'
+`client-ca.pem` and the engine's `ca.crt` trust both old and new CAs during
+the overlap window. Rotate the engine client identity the same way: install the
+new `client.crt` and `client.key` via `install-engine`, reload the engine, then
+remove the old identity from `allowed_identities`. The CA key never leaves the
+hub.
 
 ## Labels and paths
 
@@ -102,6 +137,11 @@ old identity from `allowed_identities`. The CA key never leaves the hub.
 | Watchdog LaunchAgent | `com.brianduff.capture-watchdog` (`capture-runner watch-host`) |
 | Helper identity      | `com.brianduff.capture-helper`                                 |
 | Install root         | `~/capture-service`                                            |
+| Installed binaries   | `~/capture-service/bin/`                                       |
+| Dedicated Cube pool  | `~/capture-service/cube` (`CUBE_DATA_DIR`)                     |
+| Dedicated home       | `~/capture-service/home`                                       |
+| Drain fence          | `~/capture-service/draining`                                   |
 | Listen               | `0.0.0.0:7443`                                                 |
 | Hub fence            | `~/capture-release/pending.json`                               |
+| Engine files         | `inventory.json`, `ca.crt`, `client.crt`, `client.key`         |
 | Logs                 | `~/Library/Logs/capture-service/`                              |
