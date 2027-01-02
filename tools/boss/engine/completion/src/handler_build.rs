@@ -607,14 +607,6 @@ impl WorkerCompletionHandler {
         self
     }
 
-    /// Whether the stacked-PR auto-structuring sweep is enabled (Layer 4).
-    /// Read by the merge poller's periodic loop to decide whether to
-    /// run `stacked_pr_structuring::run_stacking_pass` alongside the
-    /// normal full sweep. Default OFF (see the flag registry).
-    pub fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        self.feature_flags.is_enabled("stacked_pr_auto_structuring")
-    }
-
     /// Wire the shared [`MergeProbe`] for the on-transition CI pre-fetch.
     /// `app.rs` passes the same [`CommandMergeProbe`] used by the merge
     /// poller so both paths share probe logic. Tests that do not need the
@@ -810,10 +802,9 @@ impl CompletionRequests for WorkerCompletionHandler {
         WorkerCompletionHandler::release_ci_continuation(self, row).await;
     }
 
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
-        WorkerCompletionHandler::stacked_pr_auto_structuring_enabled(self)
+    fn mechanical_rebase_enabled(&self) -> bool {
+        WorkerCompletionHandler::mechanical_rebase_enabled(self)
     }
-
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
         WorkerCompletionHandler::review_batch_enqueuer(self)
     }

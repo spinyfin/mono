@@ -209,8 +209,7 @@ async fn fetch_pr_review_context(pr_url: &str) -> Option<crate::pr_review::PrRev
     let pr_number = boss_github::pr_url::pr_number_from_url(pr_url)?;
 
     // Shellout + exit-code/parse boilerplate lives once in
-    // `boss_github::pr_files`, shared with `design_detector.rs` and
-    // `stacked_pr_structuring.rs`.
+    // `boss_github::pr_files`, shared with `design_detector.rs`.
     let root =
         boss_github::pr_files::fetch_pr_view_json(pr_url, "baseRefOid,headRefOid,files,title,body,commits,comments")
             .await

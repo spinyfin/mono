@@ -824,7 +824,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
         // lane: GitHub often still calls such a PR mergeable.
         let mut trunk_probe = crate::trunk_queue_poller::TrunkQueueProbe::new()
             .with_conflict_lane(Arc::clone(&host) as Arc<dyn crate::host::ConflictHandling>);
-        let mut passes = host.start_passes();
+        let _passes = host.start_passes();
         // Conflict remediation runs on the host's bounded background tasks, never
         // on this detection path; see `SweepHost::on_conflict_detected`.
         let budget = pass_budget(interval);
@@ -944,32 +944,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                     }
                 }
 
-                // Layer 4: stacked-PR auto-structuring. Also piggybacks on
-                // the full-sweep cadence and its own default-OFF feature flag —
-                // off, this block is skipped entirely (not even the local-DB
-                // read below runs). On, `stacking_pass_due` gates the
-                // local-DB read too, so throttled ticks (most of them —
-                // `run_stacking_pass` self-throttles to at most one
-                // `gh`-fetching pass per its own interval) do neither the DB
-                // read nor the sweep; co-scheduling it here is safe regardless
-                // of how often the loop ticks.
-                if completion_handler.stacked_pr_auto_structuring_enabled() && passes.stacking_pass_due(Instant::now())
-                {
-                    // Parked rows are not offered a stack: restructuring a PR is upkeep.
-                    match work_db.list_chores_pending_upkeep_check() {
-                        Ok(candidates) => {
-                            gh_scope(
-                                callers::STACKED_PR_STRUCTURING,
-                                passes.run_stacking_pass(work_db.as_ref(), publisher.as_ref(), &metrics, &candidates),
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(?err, "merge poller: failed to list candidates for stacking sweep");
-                        }
-                    }
-                }
-                last_run_at
+last_run_at
             };
 
             // Wait for the periodic full-sweep interval, an activation

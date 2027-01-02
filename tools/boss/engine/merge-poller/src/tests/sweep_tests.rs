@@ -86,7 +86,7 @@ impl CompletionRequests for RecordingCompletionHandler {
     fn review_guide_conflicting_ready_enabled(&self) -> bool {
         self.conflicting_ready_enabled
     }
-    fn stacked_pr_auto_structuring_enabled(&self) -> bool {
+    fn mechanical_rebase_enabled(&self) -> bool {
         false
     }
     fn review_batch_enqueuer(&self) -> &dyn ReviewBatchEnqueuer {
