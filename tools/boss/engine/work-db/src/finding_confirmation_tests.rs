@@ -7,7 +7,8 @@ use boss_pr_review::{
 };
 use boss_protocol::{
     FindingDisposition, FindingDispositionProposalPayload, FollowupPart, LEFT_OUT_DROP, LEFT_OUT_FILE, OperatorAnswer,
-    OperatorChoiceOption, ProposalKind, ProposalState, ProposedOutcome, RunDoneOutcome, RunDoneProposalPayload,
+    OperatorChoiceItem, OperatorChoiceOption, ProposalKind, ProposalState, ProposedOutcome, RunDoneOutcome,
+    RunDoneProposalPayload,
 };
 
 pub(super) fn medium_findings(count: usize) -> ReviewResult {
@@ -2139,6 +2140,28 @@ fn open_left_out_cards_are_normalized_on_read() {
 }
 
 #[test]
+fn normalize_card_keeps_brief_notice_when_replacing_intro() {
+    let plural = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let singular = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let mut answer_type = OperatorAnswerType::PerItemChoice {
+        items: vec![OperatorChoiceItem::plain("C1", "Byte-level stall timeout missing")],
+        choices: vec![LEFT_OUT_FILE.into(), LEFT_OUT_DROP.into(), SCOPE_FIX.into()],
+        bulk_labels: vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()],
+        subject: None,
+    };
+    let mut explanation = format!("The original brief required this: C1.\n\n{plural}");
+    crate::left_out_work::normalize_card(&mut answer_type, &mut explanation);
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &answer_type else {
+        panic!("expected a per-item card, got {answer_type:?}");
+    };
+    assert!(bulk_labels.is_empty());
+    assert_eq!(
+        explanation,
+        format!("The original brief required this: C1.\n\n{singular}")
+    );
+}
+
+#[test]
 fn open_left_out_finding_card_keeps_brief_notice_on_read_and_answer() {
     let review = ReviewResult {
         pr_url: "https://github.com/org/repo/pull/42".into(),
@@ -2193,6 +2216,30 @@ fn open_left_out_finding_card_keeps_brief_notice_on_read_and_answer() {
 
     let expected_intro = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
     let expected_explanation = format!("The original brief required this: C1.\n\n{expected_intro}");
+    let plural = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+
+    let open = db.list_operator_questions(&task).unwrap().remove(0).question;
+    let mut old = open.clone();
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &mut old.answer_type else {
+        panic!("expected a per-item card, got {:?}", old.answer_type);
+    };
+    *bulk_labels = vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()];
+    old.explanation = format!("The original brief required this: C1.\n\n{plural}");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            rusqlite::params![
+                open.id,
+                serde_json::to_string(&OperatorQuestion {
+                    text: old.text,
+                    answer_type: old.answer_type,
+                    explanation: old.explanation,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
 
     let open = db.list_operator_questions(&task).unwrap().remove(0).question;
     let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &open.answer_type else {

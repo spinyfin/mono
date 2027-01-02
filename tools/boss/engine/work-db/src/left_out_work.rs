@@ -815,6 +815,9 @@ pub(crate) fn canonicalize_answer(answer_type: &OperatorAnswerType, answer: Oper
 
 /// Bring an open left-out card stored before the one-item wording change up to
 /// the current bulk-label and intro rule when it is read or answered.
+///
+/// Replaces a known stock intro (singular or plural) and keeps any prefix, so
+/// a card-level `The original brief required this: …` notice survives.
 pub(crate) fn normalize_card(answer_type: &mut OperatorAnswerType, explanation: &mut String) {
     let OperatorAnswerType::PerItemChoice {
         items,
@@ -830,7 +833,17 @@ pub(crate) fn normalize_card(answer_type: &mut OperatorAnswerType, explanation: 
     }
     let item_count = items.len();
     *bulk_labels = bulk_labels_for(item_count);
-    *explanation = explanation_for(item_count);
+    *explanation = replace_stock_intro(explanation, item_count);
+}
+
+fn replace_stock_intro(explanation: &str, item_count: usize) -> String {
+    let intro = explanation_for(item_count);
+    for stock in [SINGLE_ITEM_EXPLANATION, EXPLANATION] {
+        if let Some(prefix) = explanation.strip_suffix(stock) {
+            return format!("{prefix}{intro}");
+        }
+    }
+    intro
 }
 
 /// What a card item says about the work, for the brief of whatever is filed.
