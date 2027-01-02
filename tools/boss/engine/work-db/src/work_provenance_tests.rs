@@ -671,49 +671,6 @@ fn provenance_writes_are_journaled_for_the_board() {
             assert_eq!(changed, item.id);
         }
     }
-    // 2. Kill switch OFF: omits provenance and skips side-table writes.
-    db.set_work_item_provenance_enabled(false).unwrap();
-    assert!(!db.work_item_provenance_enabled().unwrap());
-    let off_chore = db
-        .create_chore_with_creation_provenance(
-            CreateChoreInput::builder()
-                .product_id(&product.id)
-                .name("Created while flag off")
-                .created_via(CREATED_VIA_CLI)
-                .build(),
-            LAST_STATUS_ACTOR_HUMAN,
-            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1 human_evidence=tty"),
-            None,
-            crate::insert_helpers::RowTrigger::fixture(),
-        )
-        .unwrap();
-    assert!(off_chore.provenance.is_none());
-    assert!(
-        task_from_item(db.get_work_item(&off_chore.id).unwrap())
-            .provenance
-            .is_none()
-    );
-    let tree_off = db.get_work_tree(&product.id).unwrap();
-    assert!(find_tree_task(&tree_off, &off_chore.id).provenance.is_none());
-    {
-        let conn = db.connect().unwrap();
-        let row_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM work_item_creation_provenance WHERE work_item_id = ?1",
-                [&off_chore.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(row_count, 0);
-    }
-
-    // 3. Kill switch back ON: immediately projects provenance again.
-    db.set_work_item_provenance_enabled(true).unwrap();
-    let on_item = task_from_item(db.get_work_item(&off_chore.id).unwrap());
-    assert_eq!(
-        on_item.provenance.as_ref().unwrap().creator_kind,
-        WorkProvenanceCreatorKind::HumanCli
-    );
 }
 
 #[test]
@@ -1948,7 +1905,6 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
 
     // Legacy items with only `created_via` (no creation record or audit row)
     // keep their legacy wording and never say "You".
-    db.set_work_item_provenance_enabled(false).unwrap();
     let mut legacy_items = Vec::new();
     for (name, via, expected) in [
         ("Old CLI", CREATED_VIA_CLI, "Work item created from the command line"),
@@ -1981,13 +1937,16 @@ fn the_same_command_is_worded_from_who_ran_it_including_unidentified_and_old_ite
                 crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
-        db.connect()
-            .unwrap()
-            .execute("DELETE FROM task_status_audit WHERE work_item_id = ?1", [&item.id])
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM task_status_audit WHERE work_item_id = ?1", [&item.id])
             .unwrap();
         legacy_items.push((item.id, expected));
     }
-    db.set_work_item_provenance_enabled(true).unwrap();
     for (id, expected) in legacy_items {
         let read = task_from_item(db.get_work_item(&id).unwrap());
         let prov = read.provenance.as_deref().unwrap();
