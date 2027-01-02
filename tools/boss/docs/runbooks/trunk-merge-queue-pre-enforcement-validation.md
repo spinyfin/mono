@@ -90,4 +90,8 @@ intent are a documented no-op).
 This checklist is the gate for
 [design item 10](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#proposed-implementation-task-breakdown)'s
 enforcement flip. Do not proceed to branch-protection changes on
-`brianduff/flunge` until every step above is confirmed green. Resolve when queue-only enforcement should flip: immediately after pre-enforcement validation (one merge and one eviction cycle), after several organic queue-backed merges with enforcement off, or only on explicit repo-owner go-ahead. Record that decision alongside these results before running the flag-day sequence.
+`brianduff/flunge` until every step above is confirmed green. The enforcement
+flip itself was executed on 2026-07-22 (flunge `main` has been queue-only since
+then); the deliberate scratch-PR eviction in Step 2 is still outstanding. See
+[the design's flag-day section](../designs/trunk-merge-queue-integration-queue-backed-merges-merging-ui.md#misconfiguration-detection-and-enforcement-flag-day)
+for details.
