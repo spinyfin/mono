@@ -42,6 +42,7 @@ fn settle_window() -> Duration {
 #[cfg(test)]
 thread_local! {
     static SETTLE_WINDOW_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static LOOKUP_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static LOOKUP_DELAY_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static FIRST_POLL_DELAY_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static LAST_SETTLE_DIAG: std::cell::RefCell<Option<GrokSettleDiag>> = const { std::cell::RefCell::new(None) };
@@ -107,6 +108,22 @@ pub(crate) fn override_settle_window(window: Duration) -> SettleWindowGuard {
 }
 
 #[cfg(test)]
+pub(crate) struct LookupBudgetGuard;
+
+#[cfg(test)]
+impl Drop for LookupBudgetGuard {
+    fn drop(&mut self) {
+        LOOKUP_BUDGET_OVERRIDE.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_lookup_budget(budget: Duration) -> LookupBudgetGuard {
+    LOOKUP_BUDGET_OVERRIDE.with(|cell| cell.set(Some(budget)));
+    LookupBudgetGuard
+}
+
+#[cfg(test)]
 pub(crate) struct LookupDelayGuard;
 
 #[cfg(test)]
@@ -157,20 +174,17 @@ pub(crate) async fn settle_open_grok_turn(
     let window = settle_window();
     let started = Instant::now();
     let lookup_started = tokio::time::Instant::now();
-    // Tests that shrink the settle window still need lookup to finish; spawn_blocking
-    // queue delay under `--runs_per_test` is not part of the advertised wait.
-    let lookup_deadline = {
+    let separate_lookup_budget = {
         #[cfg(test)]
-        if SETTLE_WINDOW_OVERRIDE.with(std::cell::Cell::get).is_some() {
-            lookup_started + Duration::from_secs(5)
-        } else {
-            lookup_started + window
+        {
+            LOOKUP_BUDGET_OVERRIDE.with(std::cell::Cell::get)
         }
         #[cfg(not(test))]
         {
-            lookup_started + window
+            None::<Duration>
         }
     };
+    let lookup_deadline = lookup_started + separate_lookup_budget.unwrap_or(window);
     #[cfg(test)]
     if let Some(delay) = LOOKUP_DELAY_OVERRIDE.with(std::cell::Cell::get) {
         tokio::time::sleep(delay).await;
@@ -188,6 +202,7 @@ pub(crate) async fn settle_open_grok_turn(
                 execution_id,
                 session,
                 settle_window_secs = window.as_secs_f64(),
+                lookup_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 reason = GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON,
                 "grok teardown: resolving session files timed out; proceeding with kill",
             );
@@ -207,19 +222,11 @@ pub(crate) async fn settle_open_grok_turn(
             return GrokSettleOutcome::TimedOut;
         }
     };
-    #[cfg(test)]
     let lookup_elapsed = started.elapsed();
-    let deadline = {
-        #[cfg(test)]
-        if SETTLE_WINDOW_OVERRIDE.with(std::cell::Cell::get).is_some() {
-            tokio::time::Instant::now() + window
-        } else {
-            lookup_started + window
-        }
-        #[cfg(not(test))]
-        {
-            lookup_started + window
-        }
+    let deadline = if separate_lookup_budget.is_some() {
+        tokio::time::Instant::now() + window
+    } else {
+        lookup_started + window
     };
 
     struct HostSettleTransport<'a> {
@@ -315,7 +322,8 @@ pub(crate) async fn settle_open_grok_turn(
                 turn_ended = result.progress.events.ended,
                 turn_completed = result.progress.updates.completed,
                 settle_window_secs = window.as_secs_f64(),
-                lookup_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                lookup_elapsed_ms = lookup_elapsed.as_secs_f64() * 1000.0,
+                total_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                 first_poll_at_ms = transport.first_poll_at.map(|d| d.as_secs_f64() * 1000.0),
                 interrupt_at_ms = transport.interrupt_at.map(|d| d.as_secs_f64() * 1000.0),
                 keys = ?transport.keys,

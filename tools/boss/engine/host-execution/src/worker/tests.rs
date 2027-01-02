@@ -1158,28 +1158,19 @@ async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
     super::apply_replica_switches(&env_off);
     assert!(!boss_engine_driver::codex::batched_command_results_switch_enabled());
 
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let (before_lock_tx, before_lock_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let env_on_thread = env_on.clone();
     let thread = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        // Read the switch before releasing the apply lock so a sibling test's
-        // restore cannot flip the process-wide atomic after apply returns.
-        let enabled = super::apply_replica_switches_observing_batched(&env_on_thread);
-        done_tx.send(enabled).unwrap();
+        super::notify_before_replica_lock(before_lock_tx);
+        super::apply_replica_switches(&env_on_thread);
+        done_tx.send(()).unwrap();
     });
-    started_rx.recv().unwrap();
-    // The spawn-shaped apply is blocked on the lock; it must not have flipped
-    // the switch yet. Yield so the other thread reaches the lock without
-    // holding this test's runtime for a sleep.
-    for _ in 0..100 {
-        if done_rx.try_recv().is_ok() {
-            panic!("concurrent apply_replica_switches must wait for hold_replica_switch_lock");
-        }
-        std::thread::yield_now();
-    }
+    before_lock_rx
+        .recv()
+        .expect("apply_replica_switches must attempt to acquire the replica switch lock");
     assert!(
-        done_rx.try_recv().is_err(),
+        done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(),
         "concurrent apply_replica_switches must wait for hold_replica_switch_lock"
     );
     assert!(
@@ -1187,8 +1178,9 @@ async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
         "spawn apply must not run while the replica-switch test holds the lock"
     );
     drop(hold);
-    let applied_on = done_rx.recv().unwrap();
+    done_rx.recv().unwrap();
     thread.join().unwrap();
+    let applied_on = boss_engine_driver::codex::batched_command_results_switch_enabled();
     if !applied_on {
         let path = boss_engine_driver::github_repo_admin_guard::replica_path(&socket_on);
         eprintln!(
@@ -1203,7 +1195,7 @@ async fn replica_switch_lock_blocks_a_concurrent_spawn_apply() {
     }
     assert!(
         applied_on,
-        "blocked spawn apply must observe the default-on replica while it still holds the lock"
+        "blocked spawn apply must apply the default-on replica once the lock is released"
     );
 }
 

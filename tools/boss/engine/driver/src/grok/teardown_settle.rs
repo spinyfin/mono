@@ -278,8 +278,8 @@ pub async fn settle_open_turn<T: GrokSettleTransport + Send + ?Sized>(
     let mut progress = GrokTurnProgress::default();
     // Transcript tail I/O can exceed a shortened or nearly-elapsed window.
     // Give the first poll the same floor as interrupt send; if it still
-    // times out, interrupt anyway so an open turn we failed to observe can
-    // emit `turn_completed` before kill.
+    // times out, send a best-effort interrupt and return `TimedOut` without
+    // waiting for `turn_completed`.
     let first_poll_budget = remaining_budget(deadline).max(GROK_TEARDOWN_INTERRUPT_FLOOR);
     if tokio::time::timeout(first_poll_budget, transport.poll(&mut progress))
         .await

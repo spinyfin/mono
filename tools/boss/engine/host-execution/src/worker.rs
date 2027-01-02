@@ -106,23 +106,27 @@ pub(crate) fn hold_replica_switch_lock() -> replica_switch_lock::Guard {
     replica_switch_lock::acquire_if_needed()
 }
 
-/// Apply replica switches and read the batched-results switch before releasing
-/// the test lock, so a concurrent restore cannot flip the atomic in between.
+/// Install a one-shot sender fired right before this thread blocks on the
+/// replica-switch lock.
 #[cfg(test)]
-pub(crate) fn apply_replica_switches_observing_batched(environment: &BTreeMap<String, String>) -> bool {
-    let _switch_lock = replica_switch_lock::acquire_if_needed();
-    apply_replica_switches_unlocked(environment);
-    boss_engine_driver::codex::batched_command_results_switch_enabled()
+pub(crate) fn notify_before_replica_lock(tx: std::sync::mpsc::SyncSender<()>) {
+    replica_switch_lock::set_before_lock_hook(tx);
 }
 
 #[cfg(test)]
 mod replica_switch_lock {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::SyncSender;
     use std::sync::{Mutex, MutexGuard};
 
     static LOCK: Mutex<()> = Mutex::new(());
     thread_local! {
         static HOLDING: Cell<bool> = const { Cell::new(false) };
+        static BEFORE_LOCK: RefCell<Option<SyncSender<()>>> = const { RefCell::new(None) };
+    }
+
+    pub fn set_before_lock_hook(tx: SyncSender<()>) {
+        BEFORE_LOCK.with(|slot| *slot.borrow_mut() = Some(tx));
     }
 
     pub struct Guard(Option<MutexGuard<'static, ()>>);
@@ -139,6 +143,9 @@ mod replica_switch_lock {
         if HOLDING.get() {
             Guard(None)
         } else {
+            if let Some(tx) = BEFORE_LOCK.with(|slot| slot.borrow_mut().take()) {
+                let _ = tx.send(());
+            }
             let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             HOLDING.set(true);
             Guard(Some(guard))
