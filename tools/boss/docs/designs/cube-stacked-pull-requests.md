@@ -534,13 +534,13 @@ Breakdown size: 5 entries (5 in-scope, 0 deferred) — The entries follow cube's
 
 ### Cube stack link: record with `cube pr stack set`, report with `cube pr stack status`
 
-Delivers the "track" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "Where the link is stored", "1. Recording the link", "5. Reporting and leaving" (status only), "Boss workers" and "Code layout". Create the focused crate `tools/cube/stack` with the link type, the REST reads of a PR's stack membership, and the pure state classification, which returns the first state that applies in the design's fixed order (none, unrecorded, base_mismatch, left, lower_closed, rewritten, landed, stale, current) and reports `needs_restack` and `needs_adopt` separately. Add the additive link table to cube's store, keyed by GitHub `owner/name` and branch. Add `cube pr stack set --parent-pr <n> [--branch] [--sits-on]` with the refusals the design lists, including the refusal inside a Boss worker session, and `cube pr stack status [--branch] --json`, which makes at most two REST reads, does not fetch and changes nothing. No other command changes behaviour in this PR: a branch with or without a link still opens, pushes and rebases exactly as today. Tests: unit tests of the classification in the new crate, including the cases where several states are true at once (a `left` link above a closed lower PR; a landed lower PR with a rewritten head); command tests for set and status with cube's scripted runner.
+Delivers the "track" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "Where the link is stored", "1. Recording the link", "5. Reporting and leaving" (status only), "Boss workers" and "Code layout". Create the focused crate `tools/cube/stack` with the link type, the REST reads of a PR's stack membership, and the pure state classification, which returns the first state that applies in the design's fixed order (none, unrecorded, base_mismatch, left, lower_closed, rewritten, landed, stale, current) and reports `needs_restack` and `needs_adopt` separately, and the pure restack target decision (the seven ordered rules of section "3. Restacking own commits"), which the classification uses for `base_mismatch` and the restack PR calls. Add the additive link table to cube's store, keyed by GitHub `owner/name` and branch. Add `cube pr stack set --parent-pr <n> [--branch] [--sits-on]` with the refusals the design lists, including the refusal inside a Boss worker session, and `cube pr stack status [--branch] --json`, which makes at most two REST reads, does not fetch and changes nothing. No other command changes behaviour in this PR: a branch with or without a link still opens, pushes and rebases exactly as today. Tests: unit tests of the classification in the new crate, including the cases where several states are true at once (a `left` link above a closed lower PR; a landed lower PR with a rewritten head), and one test per target rule; command tests for set and status with cube's scripted runner.
 
 Task kind: project_task
 
 Major deliverables:
 
-1. Crate `tools/cube/stack`: link type, REST stack reads, state classification, with unit tests
+1. Crate `tools/cube/stack`: link type, REST stack reads, ordered state classification and target rules, with unit tests
 2. Link table in cube's store and `cube pr stack set`, refused in a Boss worker session
 3. `cube pr stack status --json`
 
@@ -552,6 +552,7 @@ Likely changed files:
 - `tools/cube/stack/src/link.rs`
 - `tools/cube/stack/src/github.rs`
 - `tools/cube/stack/src/state.rs`
+- `tools/cube/stack/src/target.rs`
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/cube/BUILD.bazel`
@@ -564,7 +565,7 @@ Likely changed files:
 - `tools/cube/src/app/tests/pr_stack_tests.rs`
 - `tools/cube/docs/stacked-pull-requests.md`
 
-Estimated size: ~18 files / ~1300 changed lines
+Estimated size: ~19 files / ~1420 changed lines
 
 Reasoning: Every other operation reads this record, so it lands first. It is useful alone: `status` already tells a person or the engine whether a PR on another PR's branch is stale, landed or rewritten, which nothing reports today. Goal quote: "track ... native GitHub stacked PRs from a jj workspace, usable with or without Boss".
 
@@ -651,7 +652,7 @@ Dependencies: Cube stack link: record with `cube pr stack set`, report with `cub
 
 ### Restack only a PR's own commits and adopt a head GitHub rewrote
 
-Delivers the "restack" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "3. Restacking own commits", "4. Adopting a rewritten head" and "jj versions". For a branch with a link, `cube workspace local-rebase` and `cube workspace rebase` go through one function that does three things. (a) It reads the lower and upper PRs from GitHub and chooses the target by the design's seven ordered rules: a link in state `left` is decided first and targets the default branch whatever the lower PR's state and whether or not the upper PR exists; otherwise the lower branch while the lower PR is open, the default branch once it is merged, and a stop with `lower_closed` or `base_mismatch`. (b) It adopts a rewritten remote head. It sorts the local commits that the remote head does not contain into never pushed (change id not published), published and unmodified (the published commit id, or the same change id and description with an empty `jj interdiff` against the published commit), and published and rewritten. Any rewritten commit stops with `diverged` before anything moves, even when there is no other local work. Otherwise only the never-pushed commits are moved onto the remote head with `jj rebase -r`, and an unmodified published commit is never replayed. (c) It moves only the own commits with `jj rebase -s ... -d ...` and updates the sits-on commit. The result keeps today's keys, conflict listing and `REBASED_CLEAN` / `REBASED_WITH_CONFLICTS` signals and adds a `stack` object. The link row is deleted once the PR sits on the default branch after a landing or a leave, whether cube pushed that head or adopted it. If the upper PR's base is still the lower branch after the lower PR merged, `cube pr update` changes it to the default branch after its push. The `jj rebase -b @` path must be unreachable for a linked branch; a branch with no link keeps it unchanged. All jj invocations stay in 0.26 vocabulary through `jj_compat`, and `tools/cube/docs/jj-compatibility.md` lists the new ones. Tests use the stack fixture with real jj: one per state in the design's own-commits table and one per target rule, including a `left` link above a closed lower PR and a `left` link with no PR, which both restack onto the default branch. Adoption tests: a squash-landed lower PR is never replayed; GitHub's force-push adopted with no local work; adopted with one unmodified published commit and one never-pushed commit, where the newer commit is carried and the published one is not replayed; the same after a fetch abandoned the published commit; a published commit moved without a content change counts as unmodified; a published commit amended in place with no new commit stops with `diverged` and leaves everything where it was; an amended published commit beside a never-pushed commit also stops; conflicts are reported in the existing form.
+Delivers the "restack" part of the goal "Cube can open, track, restack and leave native GitHub stacked PRs from a jj workspace, usable with or without Boss". Follow `tools/boss/docs/designs/cube-stacked-pull-requests.md`, sections "3. Restacking own commits", "4. Adopting a rewritten head" and "jj versions". For a branch with a link, `cube workspace local-rebase` and `cube workspace rebase` go through one function that does three things. (a) It reads the lower and upper PRs from GitHub and chooses the target with the stack crate's ordered target rules, built with the link PR: a link in state `left` is decided first and targets the default branch whatever the lower PR's state and whether or not the upper PR exists; otherwise the lower branch while the lower PR is open, the default branch once it is merged, and a stop with `lower_closed` or `base_mismatch`. (b) It adopts a rewritten remote head. It sorts the local commits that the remote head does not contain into never pushed (change id not published), published and unmodified (the published commit id, or the same change id and description with an empty `jj interdiff` against the published commit), and published and rewritten. Any rewritten commit stops with `diverged` before anything moves, even when there is no other local work. Otherwise only the never-pushed commits are moved onto the remote head with `jj rebase -r`, and an unmodified published commit is never replayed. (c) It moves only the own commits with `jj rebase -s ... -d ...` and updates the sits-on commit. The result keeps today's keys, conflict listing and `REBASED_CLEAN` / `REBASED_WITH_CONFLICTS` signals and adds a `stack` object. The link row is deleted once the PR sits on the default branch after a landing or a leave, whether cube pushed that head or adopted it. If the upper PR's base is still the lower branch after the lower PR merged, `cube pr update` changes it to the default branch after its push. The `jj rebase -b @` path must be unreachable for a linked branch; a branch with no link keeps it unchanged. All jj invocations stay in 0.26 vocabulary through `jj_compat`, and `tools/cube/docs/jj-compatibility.md` lists the new ones. Tests use the stack fixture with real jj: one per state in the design's own-commits table, and end to end for a `left` link above a closed lower PR and for a `left` link with no PR, which both restack onto the default branch. Adoption tests: a squash-landed lower PR is never replayed; GitHub's force-push adopted with no local work; adopted with one unmodified published commit and one never-pushed commit, where the newer commit is carried and the published one is not replayed; the same after a fetch abandoned the published commit; a published commit moved without a content change counts as unmodified; a published commit amended in place with no new commit stops with `diverged` and leaves everything where it was; an amended published commit beside a never-pushed commit also stops; conflicts are reported in the existing form.
 
 Task kind: project_task
 
@@ -665,7 +666,6 @@ Likely changed files:
 
 - `tools/cube/stack/src/lib.rs`
 - `tools/cube/stack/src/own_commits.rs`
-- `tools/cube/stack/src/target.rs`
 - `tools/cube/stack/src/adopt.rs`
 - `tools/cube/src/app/stack_restack.rs`
 - `tools/cube/src/app/workspace_local_rebase.rs`
@@ -679,7 +679,7 @@ Likely changed files:
 - `tools/cube/docs/jj-compatibility.md`
 - `tools/cube/docs/stacked-pull-requests.md`
 
-Estimated size: ~15 files / ~1550 changed lines
+Estimated size: ~14 files / ~1480 changed lines
 
 Reasoning: Restack and adoption share the fetch, the target decision and the own-commit set, and both edit the same two rebase commands, so one PR avoids two passes over the same code. The adoption rules are where local work could be lost, so each kind of local commit has a test of its own. It is useful alone: after it, an upper PR stays correct while the lower one changes or lands. Goal quote: "restack ... native GitHub stacked PRs from a jj workspace".
 
