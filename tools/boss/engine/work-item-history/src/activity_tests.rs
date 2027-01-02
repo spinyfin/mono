@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use boss_engine_storage_values::work_item_history::{
     ActivityFeedSnapshot, HistoryAuditRow, HistoryOperatorQuestionRecord, HistoryTaskRecord,
-    SCOPE_GATE_CHOICE_FOLLOW_UP, SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE,
+    SCOPE_GATE_CHOICE_FOLLOW_UP, SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, START_EXECUTION_RUN_BASIS,
 };
 use boss_protocol::{ActivityCategory, ActivityFeedQuery, ActivityImportance, WorkItemHistoryEventKind as Kind};
 use serde_json::json;
@@ -79,7 +79,10 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
     let root = task("root", "chore", None);
     let rows = vec![
         row(1, "root", "status", None, Some("todo")),
-        row(2, "root", "status", Some("todo"), Some("active")),
+        HistoryAuditRow {
+            basis: START_EXECUTION_RUN_BASIS.into(),
+            ..row(2, "root", "status", Some("todo"), Some("active"))
+        },
         HistoryAuditRow {
             basis: "demote_active_work_item_to_todo".into(),
             ..row(3, "root", "status", Some("active"), Some("todo"))
@@ -93,7 +96,10 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
         // Engine moves blocked -> todo -> active (two rows): still a real stop.
         row(7, "root", "status", Some("active"), Some("blocked")),
         row(8, "root", "status", Some("blocked"), Some("todo")),
-        row(9, "root", "status", Some("todo"), Some("active")),
+        HistoryAuditRow {
+            basis: START_EXECUTION_RUN_BASIS.into(),
+            ..row(9, "root", "status", Some("todo"), Some("active"))
+        },
     ];
     let feed = build(&snapshot(rows, vec![root]));
     assert_eq!(
@@ -106,9 +112,10 @@ fn retries_do_not_make_resumed_but_a_real_stop_does() {
         ]
     );
     assert_eq!(feed.events[0].ledger_id, 9);
-    assert_eq!(feed.events[0].event.title, "Boss engine resumed work on a task");
+    assert_eq!(feed.events[0].event.title, "Resumed work");
     assert_eq!(feed.events[1].ledger_id, 6);
-    assert_eq!(feed.events[2].event.title, "Boss engine started a task");
+    assert_eq!(feed.events[1].event.title, "Someone resumed work on a task");
+    assert_eq!(feed.events[2].event.title, "Started work");
     assert_eq!(feed.events[3].event.title, "Work item created from the command line");
 }
 

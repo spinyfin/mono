@@ -13,7 +13,7 @@ use boss_engine_storage_values::work_item_history::{
     HistoryTaskRecord, PR_REVIEW_DISPATCH_FAILED_BASIS, QUESTION_CARD_ARCHIVE_ANSWERED_CAUSE,
     QUESTION_CARD_ARCHIVE_RETIRED_CAUSE, QUESTION_CARD_ARCHIVE_SUPERSEDED_CAUSE, QUESTION_CARD_ARCHIVE_WITHDRAWN_CAUSE,
     QUESTION_CARD_MERGE_DECISION_PREFIX, QUESTION_CARD_SCOPE_GATE_PREFIX, SCOPE_GATE_CHOICE_FOLLOW_UP,
-    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, question_card_owner_id,
+    SCOPE_GATE_CHOICE_IN_SCOPE, SCOPE_GATE_CHOICE_OUT_OF_SCOPE, START_EXECUTION_RUN_BASIS, question_card_owner_id,
 };
 use boss_protocol::{
     ActivityCursor, ActivityEvent, ActivityFeed, ActivityFeedQuery, ActivityImportance, ActivityProduct,
@@ -320,12 +320,22 @@ fn append_started_resumed(
         if row.id < scan_lo || row.id > scan_hi {
             continue;
         }
-        let subject = boss_protocol::actor_subject_with_basis(&row.actor, Some(&row.basis));
         let noun = boss_protocol::work_item_kind_noun(&root.kind);
-        let title = if kind == WorkItemHistoryEventKind::WorkItemStarted {
-            format!("{subject} started a {noun}")
+        let title = if row.basis == START_EXECUTION_RUN_BASIS {
+            // The engine is the writer of a run-start row, not necessarily
+            // who asked for the run; the actor chips name the requester.
+            if kind == WorkItemHistoryEventKind::WorkItemStarted {
+                "Started work".to_owned()
+            } else {
+                "Resumed work".to_owned()
+            }
         } else {
-            format!("{subject} resumed work on a {noun}")
+            let subject = boss_protocol::actor_subject_with_basis(&row.actor, Some(&row.basis));
+            if kind == WorkItemHistoryEventKind::WorkItemStarted {
+                format!("{subject} started a {noun}")
+            } else {
+                format!("{subject} resumed work on a {noun}")
+            }
         };
         let (epoch, rfc, _) = row_time(row);
         let mut metadata = base_metadata(row);

@@ -123,7 +123,34 @@ impl ProcessAncestry for LiveProcessAncestry {
     }
 }
 
-const AGENT_CLIS: &[&str] = &["claude", "codex", "gemini", "agy", "cursor", "opencode", "aider"];
+/// Coding-agent CLIs that are not shipped as drivers in this repository.
+/// Driver CLIs are derived from [`boss_engine_driver::DriverRegistry`] so a
+/// new driver is excluded without editing this list.
+const EXTRA_AGENT_CLIS: &[&str] = &["gemini", "cursor", "aider"];
+
+/// Interpreters that can host a coding-agent CLI as a script. Their short
+/// process name does not reveal which script is running, so an ancestor that
+/// is one of these is treated as not established rather than as a person.
+const SCRIPT_RUNTIME_CLIS: &[&str] = &[
+    "node", "nodejs", "deno", "bun", "python", "python2", "python3", "ruby", "perl", "php",
+];
+
+fn agent_cli_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: std::collections::HashSet<String> =
+            EXTRA_AGENT_CLIS.iter().map(|name| name.to_ascii_lowercase()).collect();
+        let registry = boss_engine_driver::DriverRegistry::shared();
+        for slug in registry.slugs() {
+            if let Some(driver) = registry.get(slug) {
+                let descriptor = driver.descriptor();
+                names.insert(descriptor.name.to_ascii_lowercase());
+                names.insert(descriptor.binary.to_ascii_lowercase());
+            }
+        }
+        names
+    })
+}
 
 fn command_basename(command: &str) -> &str {
     command.rsplit('/').next().unwrap_or(command)
@@ -131,7 +158,14 @@ fn command_basename(command: &str) -> &str {
 
 fn is_agent_cli(command: &str) -> bool {
     let name = command_basename(command);
-    AGENT_CLIS.iter().any(|agent| name.eq_ignore_ascii_case(agent))
+    agent_cli_names().contains(&name.to_ascii_lowercase())
+}
+
+fn is_script_runtime(command: &str) -> bool {
+    let name = command_basename(command);
+    SCRIPT_RUNTIME_CLIS
+        .iter()
+        .any(|runtime| name.eq_ignore_ascii_case(runtime))
 }
 
 /// True after no agent was found and the walk reached a typical macOS
@@ -165,7 +199,7 @@ pub(super) fn has_positive_human_cli_evidence_in(peer_pid: Option<libc::pid_t>, 
         let Ok(snapshot) = table.inspect(current) else {
             return false;
         };
-        if is_agent_cli(&snapshot.command) {
+        if is_agent_cli(&snapshot.command) || is_script_runtime(&snapshot.command) {
             return false;
         }
         if is_human_terminal_root(current, &snapshot) {
@@ -176,7 +210,7 @@ pub(super) fn has_positive_human_cli_evidence_in(peer_pid: Option<libc::pid_t>, 
             None => return true,
         }
     }
-    true
+    false
 }
 
 fn live_or_test_ancestry() -> Box<dyn ProcessAncestry> {
@@ -419,6 +453,57 @@ mod tests {
             ],
         );
         assert!(!has_positive_human_cli_evidence_in(Some(200), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_grok_is_not_human() {
+        let ancestry = table(
+            &[210],
+            &[
+                (210, Some(211), "boss"),
+                (211, Some(212), "zsh"),
+                (212, Some(1), "grok"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(210), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_kiro_cli_is_not_human() {
+        let ancestry = table(
+            &[220],
+            &[
+                (220, Some(221), "boss"),
+                (221, Some(222), "zsh"),
+                (222, Some(1), "kiro-cli"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(220), &ancestry));
+    }
+
+    #[test]
+    fn terminal_chain_through_node_hosted_agent_is_not_human() {
+        let ancestry = table(
+            &[230],
+            &[
+                (230, Some(231), "boss"),
+                (231, Some(232), "zsh"),
+                (232, Some(1), "node"),
+                (1, None, "launchd"),
+            ],
+        );
+        assert!(!has_positive_human_cli_evidence_in(Some(230), &ancestry));
+    }
+
+    #[test]
+    fn exhausted_walk_depth_is_not_human() {
+        let mut procs: Vec<(libc::pid_t, Option<libc::pid_t>, &str)> =
+            (0..24).map(|i| (400 + i, Some(400 + i + 1), "wrapper")).collect();
+        procs.push((424, None, "launchd"));
+        let ancestry = table(&[400], &procs);
+        assert!(!has_positive_human_cli_evidence_in(Some(400), &ancestry));
     }
 
     #[test]
