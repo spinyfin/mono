@@ -155,6 +155,12 @@ final class ProseWrappingTests: XCTestCase {
             "Use\t`$BOSS_BIN_DIR` to find the bundled binary directory for this session.",
             "Use (`$BOSS_BIN_DIR`) to find the bundled binary directory for this session.",
             "Use **`$BOSS_BIN_DIR`** to find the bundled binary directory for this session.",
+            "Check `$?` after the command to learn whether the previous step succeeded.",
+            "The value `$!` names the most recent background process for this session.",
+            "Forward `$@` so every argument reaches the wrapped program without changes.",
+            "Write `$(...)` when the description needs the output of another command.",
+            "Run `$BOSS_BIN propose done` once the work for this session is finished.",
+            "Run `git add *` before `$BOSS_BIN` is used by the rest of the session.",
         ]
         for proseLine in proseLines {
             let source = #"""
@@ -178,6 +184,8 @@ final class ProseWrappingTests: XCTestCase {
             // Markdown code span, but the span itself starts with shell.
             "run `git rev-parse $REF`",
             "run `child=$!`",
+            "run `y=\"$(pwd)\"`",
+            "run `ls $DIR`",
             "run `echo $CMD`",
             "run `$CMD",
         ]
