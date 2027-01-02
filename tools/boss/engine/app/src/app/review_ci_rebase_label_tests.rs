@@ -81,7 +81,7 @@ async fn direct_merge_press_calls_add_label_and_still_succeeds_when_add_fails() 
                     ci_required_state: "success",
                     review_required_state: "approved",
                     pr_mergeable_state: "mergeable",
-                    pr_head_sha: Some("head".into()),
+                    pr_head_sha: Some("head"),
                     ..Default::default()
                 },
             )
