@@ -606,6 +606,58 @@ mod callback_registration_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    struct ListedCoordinatorTmux;
+
+    #[async_trait::async_trait]
+    impl boss_tmux::CommandRunner for ListedCoordinatorTmux {
+        async fn run(
+            &self,
+            _: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _: Option<&std::path::Path>,
+        ) -> std::io::Result<boss_tmux::CommandOutput> {
+            assert_eq!(args[2], "list-sessions");
+            Ok(boss_tmux::CommandOutput {
+                success: true,
+                code: Some(0),
+                stdout: "boss-coordinator\tfixture-token\n".to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_supervisor_fixture_attributes_database_reads_without_starting_a_session() {
+        let tmux = boss_tmux::Tmux::with_runner_and_socket(
+            "/fixture/tmux",
+            Arc::new(ListedCoordinatorTmux),
+            boss_tmux::TEST_SOCKET_PATH,
+        )
+        .unwrap();
+        let (state, _dir) = crate::app::tests::test_server_state_with_overrides(
+            crate::app::ServerStateOverrides::builder()
+                .coordinator_tmux(tmux)
+                .build(),
+        );
+        *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown {
+            program: "/fixture/tmux".into(),
+        };
+        let registry = CallbackRegistry::for_fixtures();
+        registry.sync_scope(|| super::super::spawn_coordinator_supervisor(state.clone()));
+        let registration = registry
+            .registrations()
+            .into_iter()
+            .next()
+            .expect("supervisor registration");
+        let driver = FixtureDriver::new(registry, Arc::new(StatementCoverage::new()));
+        let start = tokio::time::Instant::now();
+        let completion = driver.invoke(registration.id()).await.unwrap();
+        assert!(completion.outcome.is_success());
+        assert!(completion.statement_count > 0);
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(state.work_db.coordinator_tmux_record().unwrap().is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn parent_watchdog_fixture_checks_liveness_without_waiting_for_a_tick() {
         let registry = CallbackRegistry::for_fixtures();
