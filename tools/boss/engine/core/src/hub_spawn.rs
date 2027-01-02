@@ -1423,7 +1423,6 @@ mod tests {
     fn prepare_remote_launch_omits_autocompact_for_project_design_and_keeps_200k_otherwise() {
         let workspace = tempfile::tempdir().unwrap();
         let (db, mut execution, item) = chore_fixture(workspace.path());
-        let opts = opts(Some(true));
         let boss_event_path = Path::new("/remote/bin/boss-event");
         let events_socket = Path::new("/remote/run/events.sock");
         let request = crate::driver::SpawnRequest {
@@ -1456,7 +1455,7 @@ mod tests {
                 workspace_path: workspace.path(),
                 events_socket_path: events_socket,
                 boss_event_path,
-                opts: &opts,
+                opts: opts(Some(true)),
                 prompt_text: "design or implement".into(),
                 embedded_output_path: None,
                 driver_registry: None,
