@@ -9,7 +9,7 @@ use crate::credentials::AppStoreConnectCredentials;
 use crate::notes::truncate_whats_new;
 use crate::runner::{Command, CommandRunner};
 
-const APP_STORE_CONNECT_API: &str = "https://api.appstoreconnect.apple.com/v1";
+pub const APP_STORE_CONNECT_API: &str = "https://api.appstoreconnect.apple.com/v1";
 const CURL_TIMEOUT: Duration = Duration::from_secs(60);
 /// curl `-w` format: the HTTP status on its own line after the body.
 const CURL_WRITE_STATUS: &str = r"\n%{http_code}";

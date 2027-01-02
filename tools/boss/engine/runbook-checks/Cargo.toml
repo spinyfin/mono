@@ -1,0 +1,31 @@
+[package]
+name = "boss-runbook-checks"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
+boss-engine-live-status-redact = { path = "../live-status-redact" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-engine-utils = { path = "../utils" }
+boss-runbook-format = { path = "../../runbook-format" }
+boss-work-db = { path = "../work-db" }
+chrono = { workspace = true }
+http-retry = { package = "spinyfin-http-retry", path = "../../../../lib/rust/http_retry" }
+regex = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+testflight = { path = "../../../testflight" }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-work-db-test-support = { path = "../work-db-test-support" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+wiremock = { workspace = true }

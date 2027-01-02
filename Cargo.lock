@@ -3103,6 +3103,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-runbook-checks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-engine-live-status-redact",
+ "boss-engine-storage-values",
+ "boss-engine-utils",
+ "boss-runbook-format",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "chrono",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "spinyfin-http-retry",
+ "tempfile",
+ "testflight",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "boss-runbook-format"
 version = "0.1.0"
 dependencies = [

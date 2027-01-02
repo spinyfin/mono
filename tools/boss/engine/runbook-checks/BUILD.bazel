@@ -1,0 +1,64 @@
+load("@mono_crates_rs//boss-runbook-checks:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//lib/rust/http_retry",
+    "//tools/boss/engine/live-status-redact",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/runbook-format:runbook_format",
+    "//tools/testflight:testflight_lib",
+]
+
+TEST_ALIASES = {
+    "//tools/boss/engine/work-db:work-db": "boss_work_db_production",
+    "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+}
+
+TEST_DEPS = DEPS + [
+    "//tools/boss/engine/work-db:work_db_test_support",
+]
+
+rust_library(
+    name = "runbook-checks",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_runbook_checks",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/runbook-checks:__pkg__"],
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "runbook_checks_test",
+    size = "small",
+    aliases = TEST_ALIASES,
+    crate = ":runbook-checks",
+    edition = "2024",
+    deps = TEST_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "adapters_and_poller_test",
+    size = "small",
+    srcs = ["tests/adapters_and_poller_test.rs"],
+    aliases = TEST_ALIASES,
+    edition = "2024",
+    deps = [":runbook-checks"] + TEST_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
