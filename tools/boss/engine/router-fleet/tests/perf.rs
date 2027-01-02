@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use boss_engine_router_fleet::{PolicyShadowRouter, with_work_counts};
@@ -20,7 +19,7 @@ use boss_work_db::{
     DispatchClaimOutcome, HistoryLoadCounts, PreparedShadowFleet, RouterFleetInputs, ShadowRoute, ShadowRouteRequest,
     ShadowRouter, WorkDb, history_load_counts, reset_history_load_counts,
 };
-use perf_fixtures::{populate_db, realistic_inputs, sample_request, seed_claimable_execution};
+use perf_fixtures::{current_epoch_secs, populate_db, realistic_inputs, sample_request, seed_claimable_execution};
 
 #[derive(Default)]
 struct RouterCallCounts {
@@ -76,16 +75,6 @@ impl PreparedShadowFleet for CountingPreparedFleet {
         self.counts.prepared_route_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.route(request, now_epoch_s)
     }
-}
-
-fn current_epoch_secs() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is after the Unix epoch")
-            .as_secs(),
-    )
-    .expect("current epoch seconds fit in i64")
 }
 
 /// An unchanged claim/refresh/release retry must neither trigger shadow routing
@@ -172,9 +161,21 @@ fn prepared_decision_reuses_history_derived_state() {
     let req = sample_request("exec_live_0");
 
     let small_direct = router.route(&small_inputs, &req, route_now).unwrap();
-    let small_prepared = router
-        .prepare_fleet(&small_inputs)
-        .expect("PolicyShadowRouter prepares small fleet");
+    let (small_prepared, small_prepare_counts) = with_work_counts(|| {
+        router
+            .prepare_fleet(&small_inputs)
+            .expect("PolicyShadowRouter prepares small fleet")
+    });
+    assert!(
+        small_prepare_counts.finished_index.rows_indexed > 0,
+        "prepare must index finished runs (got {})",
+        small_prepare_counts.finished_index.rows_indexed
+    );
+    assert!(
+        small_prepare_counts.quota_samples.grouped > 0,
+        "prepare must group quota samples (got {})",
+        small_prepare_counts.quota_samples.grouped
+    );
     let (small_route, small_counts) = with_work_counts(|| small_prepared.route(&req, route_now).unwrap());
     assert_eq!(small_route.chosen_driver, small_direct.chosen_driver);
     assert_eq!(small_route.wait_reason, small_direct.wait_reason);
@@ -207,13 +208,29 @@ fn prepared_decision_reuses_history_derived_state() {
         "prepared decision must not rebuild burn intervals"
     );
     assert_eq!(
-        large_counts.quota_samples_visited, small_counts.quota_samples_visited,
+        small_counts.finished_index.rows_indexed, 0,
+        "prepared decision must not rebuild finished-run indices"
+    );
+    assert_eq!(
+        large_counts.finished_index.rows_indexed, 0,
+        "prepared decision must not rebuild finished-run indices"
+    );
+    assert_eq!(
+        small_counts.quota_samples.grouped, 0,
+        "prepared decision must not regroup quota samples"
+    );
+    assert_eq!(
+        large_counts.quota_samples.grouped, 0,
+        "prepared decision must not regroup quota samples"
+    );
+    assert_eq!(
+        large_counts.quota_samples.visited, small_counts.quota_samples.visited,
         "quota samples visited must not grow with history"
     );
     assert!(
-        large_counts.quota_samples_visited < small_inputs.quota_samples.len(),
+        large_counts.quota_samples.visited < small_inputs.quota_samples.len(),
         "prepared decision must not scan all quota samples ({} visited vs {} total)",
-        large_counts.quota_samples_visited,
+        large_counts.quota_samples.visited,
         small_inputs.quota_samples.len()
     );
     assert_eq!(
@@ -295,6 +312,8 @@ fn prepared_decision_reuses_history_derived_state() {
     assert_eq!(cold_route.chosen_driver, cold_direct_route.chosen_driver);
     assert_eq!(cold_route.wait_reason, cold_direct_route.wait_reason);
     assert_eq!(cold_counts.burn_intervals_built, 0);
+    assert_eq!(cold_counts.finished_index.rows_indexed, 0);
+    assert_eq!(cold_counts.quota_samples.grouped, 0);
 
     // Verify unchanged claim/refresh/release retries against both history sizes
     // with timestamps visible to the real wall clock read by the shadow worker.
