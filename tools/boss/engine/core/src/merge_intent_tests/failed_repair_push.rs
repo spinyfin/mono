@@ -222,10 +222,23 @@ async fn kill_switch_off_restores_completed_only_repair_accounting() {
     let _intent = f.request_accepted(APPROVED);
     f.attempt_ended();
     let setup = setup_failed_ci_repair(&f, true);
-    let _ = &setup.revision;
 
     f.db.set_merge_intent_failed_repair_push_evidence(false).unwrap();
     f.probe(FIXED, "success");
+    f.settle().await;
+
+    // Rollback also restores the old no-op retirement path: an open failed
+    // revision continues to hold merging, even when its PR head is clean.
+    assert!(f.standing().is_some());
+    assert!(f.github.merges().is_empty());
+    assert!(match f.db.get_work_item(&setup.revision.id).unwrap() {
+        WorkItem::Task(task) => task.deleted_at.is_none(),
+        other => panic!("expected repair revision, got {other:?}"),
+    });
+
+    // Once the failed revision is explicitly retired, reach head accounting
+    // without relying on the very retirement behaviour disabled above.
+    f.db.delete_work_item(&setup.revision.id).unwrap();
     f.settle().await;
 
     assert!(f.github.merges().is_empty());
