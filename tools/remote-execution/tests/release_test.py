@@ -2110,8 +2110,12 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         instance.stop.assert_not_called()
 
     def test_linux_memory_limits_derivation_override_and_inventory_ram_guard(self):
+        # Load the unmodified on-disk inventory to match what self.package renders
+        # (self.fleet overrides headcrash slots in setUp).
         linux_hosts = [
-            h for h in self.fleet["hosts"] if h["platform"].startswith("linux")
+            h
+            for h in config.inventory(SOURCE / "release/hosts.json")["hosts"]
+            if h["platform"].startswith("linux")
         ]
         _, linux_release = self.package(version="77-" + "b" * 40, platform="linux-x86_64")
         manifest = bundle.verify(linux_release)
