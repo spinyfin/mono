@@ -1,0 +1,5 @@
+[package]
+name = "boss-worker-slot-layout"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."

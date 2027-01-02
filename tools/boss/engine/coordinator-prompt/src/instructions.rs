@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use boss_worker_slot_layout::prose;
+
 const PROMPT_TEMPLATE: &str = include_str!("prompt_template.txt");
 const CLASSIFICATION_RULES_RAW: &str = include_str!(env!("COORDINATOR_CLASSIFICATION_RULES"));
 const VISUAL_PROTOTYPE_RULE_RAW: &str = include_str!(env!("VISUAL_PROTOTYPE_RULE"));
@@ -195,6 +197,9 @@ pub fn render_instructions(
         .replace("__CLASSIFICATION_RULES__", classification_rules())
         .replace("__VISUAL_PROTOTYPE_RULE__", visual_prototype_rule())
         .replace("__FILING_GUIDANCE__", filing)
+        .replace("__REVIEW_SLOTS__", &prose::review_slots())
+        .replace("__SLOT_RANGES__", &prose::slot_ranges())
+        .replace("__OVERFLOW_LAUNCH__", &prose::overflow_launch())
 }
 
 #[cfg(test)]

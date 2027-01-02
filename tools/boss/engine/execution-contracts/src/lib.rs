@@ -378,35 +378,25 @@ pub const WORKER_PAGE_SIZE: usize = 8;
 
 /// Number of interactive-worker pages. Page 0 is the home page the
 /// dispatcher fills first; later pages are strict spillover pages claimed
-/// only once every lower page is occupied. Bumping this is the single
-/// knob that adds another page of capacity — but a main index above 16 needs
-/// a legacy slot in the codec (`boss_protocol::worker_identity`), so growing
-/// past 4 pages also needs a new slot range there.
+/// only once every lower page is occupied. Follows from the pool ceiling.
 ///
 /// Every page after the first is also where automation may spill when the
 /// automation pool is full, and where a mainline item can reclaim a slot by
 /// preempting such a spill — page 0 is never touched by either mechanism.
 /// See `boss_engine::dispatch_spillover`.
-pub const WORKER_PAGE_COUNT: usize = 4;
+pub const WORKER_PAGE_COUNT: usize = MAX_WORKER_POOL_SIZE.div_ceil(WORKER_PAGE_SIZE);
 
 /// Hard cap on the interactive/main worker pool. The runtime config can
 /// request a smaller pool, but values above this are clamped (with a
-/// warning). Derived from the page geometry: `WORKER_PAGE_SIZE *
-/// WORKER_PAGE_COUNT` (currently 32 = four pages of 8). Pool-namespace
-/// derivations (`worker_id_for_slot`, `slot_id_from_worker_id`, and the app's
-/// mirrored `interactivePoolSize`) must agree with it so the interactive,
-/// automation, review and progression ranges stay disjoint and engine/app
-/// agree on the slot namespace. Main indexes 1..=16 use legacy slots 1..=16
-/// and 17..=32 use legacy slots 45..=60 (see `boss_protocol::worker_identity`),
-/// with explicit overflow indexes 33..=40 in slots 61..=68, so the other
-/// pools' slot numbers never moved.
-pub const MAX_WORKER_POOL_SIZE: usize = WORKER_PAGE_SIZE * WORKER_PAGE_COUNT;
+/// warning). The slot layout (`tools/boss/worker-slot-layout`, through
+/// `boss_protocol::worker_identity`) defines it.
+pub const MAX_WORKER_POOL_SIZE: usize = boss_protocol::worker_identity::MAIN_WORKER_CAPACITY;
 
 /// Hard cap on the automation worker pool. The runtime config can request a
 /// smaller pool via `BOSS_AUTOMATION_POOL_SIZE`, but values above this are
-/// clamped. Sized at 8 because automation demand regularly exceeds a smaller
-/// pool.
-pub const MAX_AUTOMATION_POOL_SIZE: usize = 8;
+/// clamped. The slot layout sizes it generously because automation demand
+/// regularly exceeds a smaller pool.
+pub const MAX_AUTOMATION_POOL_SIZE: usize = boss_protocol::worker_identity::AUTOMATION_WORKER_CAPACITY;
 
 pub use boss_engine_storage_values::pool_policy::{
     DEFAULT_REVIEW_POOL_SIZE, MAX_PROGRESSION_POOL_SIZE, MAX_REVIEW_POOL_SIZE,

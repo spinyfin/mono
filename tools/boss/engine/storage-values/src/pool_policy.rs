@@ -16,7 +16,7 @@ pub const REVIEW_GUIDE_DRIVER: &str = "codex";
 /// to four concurrent pre-merge PRs without leaf reviewers starving their
 /// own supervisors. Global review-pool slot ids now span 25–40 (was
 /// 25–32) — see `slot_id_from_worker_id` and `worker_id_for_slot`.
-pub const MAX_REVIEW_POOL_SIZE: usize = 16;
+pub const MAX_REVIEW_POOL_SIZE: usize = boss_protocol::worker_identity::REVIEW_WORKER_CAPACITY;
 
 /// Default review-pool slot count when `BOSS_REVIEW_POOL_SIZE` is unset.
 /// Raised to 16 to match [`MAX_REVIEW_POOL_SIZE`] so the pool's weighted
@@ -47,7 +47,7 @@ pub const PROGRESSION_WORKER_ID_PREFIX: &str = "progression-";
 /// ([`crate::progression::ProgressionSettings::pool_size`]), which the runtime
 /// clamps to this ceiling. Progression agents run on a laptop that is already
 /// constrained on concurrent work, so the ceiling is deliberately small.
-pub const MAX_PROGRESSION_POOL_SIZE: usize = 4;
+pub const MAX_PROGRESSION_POOL_SIZE: usize = boss_protocol::worker_identity::PROGRESSION_WORKER_CAPACITY;
 
 /// Driver slug the review pool dispatches on, independent of whatever
 /// `tasks.driver` the reviewed row itself carries. Named so the reason is

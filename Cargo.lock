@@ -1525,6 +1525,7 @@ dependencies = [
  "anyhow",
  "bon",
  "boss-engine-utils",
+ "boss-worker-slot-layout",
  "serde",
  "serde_json",
  "tempfile",
@@ -2893,6 +2894,7 @@ version = "0.1.0"
 dependencies = [
  "bon",
  "boss-protocol-macros",
+ "boss-worker-slot-layout",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -3710,6 +3712,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "boss-worker-slot-layout"
+version = "0.1.0"
 
 [[package]]
 name = "boss-write-batch"

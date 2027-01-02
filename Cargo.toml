@@ -177,6 +177,7 @@ members = [
   "tools/boss/protocol-client",
   "tools/boss/protocol-client-convert",
   "tools/boss/protocol-macros",
+  "tools/boss/worker-slot-layout",
   "tools/boss/protocol-spoke",
   "tools/boss/shell-quote",
   "tools/boss/spoke-credentials",

@@ -8,6 +8,12 @@ and deserialization. This identity is neither a session name nor a persona lease
 
 ## Legacy compatibility
 
+The local layout is defined once, in `tools/boss/worker-slot-layout`. The slot
+codec, the engine pool ceilings, the app's generated `WorkerSlotLayout.swift`
+and the slot wording in the coordinator instructions all derive from it. Change
+the table there, then regenerate the checked-in Swift copy (its up-to-date test
+prints the command) and the coordinator prompt fixtures.
+
 The codec freezes the existing numeric layout independently of future capacity:
 
 | Pool           | Legacy slots | Legacy worker IDs                   |

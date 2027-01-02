@@ -6,48 +6,30 @@ import PaneLayout
 
 @MainActor
 final class WorkersWorkspaceModel: ObservableObject {
-    /// Interactive/main pool capacity. Mirrors `MAX_WORKER_POOL_SIZE`.
-    /// Slot ids are engine capacity handles; they are not Agents-view pages.
-    static let workerSlotCount = 32
-    /// Main indexes 1...16 use slot ids 1...16, directly below the automation
-    /// range. Mirrors the lower main range of the engine's legacy slot codec
-    /// (`boss_protocol::worker_identity`).
-    static let lowerMainSlotRange = 1...16
-    /// Main indexes 17...32 use slot ids 45...60, above the progression range,
-    /// so the automation/review/progression slot ids never moved when the main
-    /// pool grew past 16.
-    static let upperMainSlotRange = 45...60
-    /// Eight slots reserved for explicit CLI launches at main-pool capacity.
-    static let overflowSlotRange = 61...68
-    /// Automation pool occupies slot IDs immediately above the lower main range.
-    /// Matches MAX_AUTOMATION_POOL_SIZE in coordinator.rs.
-    static let automationSlotCount = 8
-    static let automationSlotBase = lowerMainSlotRange.upperBound + 1   // 17
-    static let automationSlotRange = automationSlotBase...(automationSlotBase + automationSlotCount - 1)  // 17...24
-    /// Review pool occupies slot IDs immediately above the automation pool.
-    /// The count is set dynamically via configureSlots(workerCount:automationCount:reviewCount:)
-    /// when the engine pushes EnginePoolConfig on RegisterAppSession.
-    /// The initial value of 16 matches DEFAULT_REVIEW_POOL_SIZE in coordinator.rs.
-    static let reviewSlotBase = automationSlotBase + automationSlotCount   // 25
-    /// Maximum review pool width. Mirrors `MAX_REVIEW_POOL_SIZE` in
-    /// `engine/storage-values/src/pool_policy.rs`; the engine reserves this
-    /// many slot ids for review even when fewer are configured.
-    static let maxReviewSlotCount = 16
-    /// Progression pool width. Mirrors `MAX_PROGRESSION_POOL_SIZE` in
-    /// `engine/storage-values/src/pool_policy.rs`. If either engine constant
-    /// changes, change these with it, or the engine will request slots the
-    /// viewer rejects as unknown.
-    static let progressionSlotCount = 4
-    /// Progression follows the full review range, independent of the
-    /// configured review count.
-    static let progressionSlotBase = reviewSlotBase + maxReviewSlotCount   // 41
-    static let progressionSlotRange = progressionSlotBase...(progressionSlotBase + progressionSlotCount - 1)  // 41...44
+    // Slot membership and capacity come from the generated `WorkerSlotLayout`.
+    // Slot ids are engine capacity handles; they are not Agents-view pages.
+
+    /// Regular interactive/main pool capacity.
+    static let workerSlotCount = WorkerSlotLayout.mainSlotCount
+    /// Slots reserved for explicit CLI launches at main-pool capacity.
+    static let overflowSlotRange = WorkerSlotLayout.overflowSlotRange
+    static let automationSlotRange = WorkerSlotLayout.automationSlotRange
+    static let automationSlotBase = automationSlotRange.lowerBound
+    static let automationSlotCount = automationSlotRange.count
+    /// The review count is set dynamically via
+    /// configureSlots(workerCount:automationCount:reviewCount:); the layout
+    /// reserves the full range even when fewer are configured.
+    static let reviewSlotBase = WorkerSlotLayout.reviewSlotRange.lowerBound
+    static let maxReviewSlotCount = WorkerSlotLayout.reviewSlotRange.count
+    static let progressionSlotRange = WorkerSlotLayout.progressionSlotRange
+    static let progressionSlotBase = progressionSlotRange.lowerBound
+    static let progressionSlotCount = progressionSlotRange.count
 
     /// Engine-pushed pool sizes for the Agents pool strip. Existing
     /// viewers survive capacity changes until detached.
     @Published private(set) var interactivePoolSize: Int = WorkersWorkspaceModel.workerSlotCount
-    @Published private(set) var automationPoolSize: Int = 8
-    @Published private(set) var reviewSlotCount: Int = 16
+    @Published private(set) var automationPoolSize: Int = WorkersWorkspaceModel.automationSlotCount
+    @Published private(set) var reviewSlotCount: Int = WorkersWorkspaceModel.maxReviewSlotCount
 
     var reviewSlotRange: ClosedRange<Int> {
         WorkersWorkspaceModel.reviewSlotBase...(WorkersWorkspaceModel.reviewSlotBase + reviewSlotCount - 1)
@@ -240,10 +222,10 @@ final class WorkersWorkspaceModel: ObservableObject {
         }
     }
 
-    /// Whether `slotId` is one of the engine's main-pool slot ids: 1...16 or
-    /// 45...68, including overflow. The slots between belong to other pools.
+    /// Whether `slotId` is one of the engine's main-pool slot ids, including
+    /// overflow. The slots between belong to other pools.
     static func isMainSlot(_ slotId: Int) -> Bool {
-        lowerMainSlotRange.contains(slotId) || upperMainSlotRange.contains(slotId) || overflowSlotRange.contains(slotId)
+        WorkerSlotLayout.mainSlotRanges.contains { $0.contains(slotId) } || overflowSlotRange.contains(slotId)
     }
 
     func viewer(forRunId runId: String) -> WorkerSlot? {
@@ -271,7 +253,7 @@ final class WorkersWorkspaceModel: ObservableObject {
     /// this worker (`request.slotId`). An existing run keeps its surface and
     /// original slot metadata and succeeds before slot allocation checks.
     ///
-    /// Main-pool slots occupy `lowerMainSlotRange` and `upperMainSlotRange`;
+    /// Main-pool slots satisfy `isMainSlot`;
     /// automation-pool slots occupy \(automationSlotBase)...\(automationSlotBase + automationSlotCount - 1).
     ///
     /// Returns:

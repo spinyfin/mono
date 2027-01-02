@@ -1,0 +1,121 @@
+//! The authoritative layout of local worker slots.
+//!
+//! A slot is a persisted number: it appears in session names and stored worker
+//! identities. Grow the layout by appending a [`SlotBlock`] over unallocated
+//! slots; never move or renumber an existing one. Remote virtual slots are not
+//! part of this table.
+
+pub mod prose;
+pub mod swift;
+
+#[cfg(test)]
+mod tests;
+
+/// The local pool a block of slots belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotPool {
+    Main,
+    Automation,
+    Review,
+    Progression,
+}
+
+impl SlotPool {
+    pub const ALL: [Self; 4] = [Self::Main, Self::Automation, Self::Review, Self::Progression];
+}
+
+/// Consecutive slots holding consecutive indexes of one pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotBlock {
+    pub pool: SlotPool,
+    pub first_slot: u8,
+    /// Pool-local index (from 1) held by `first_slot`.
+    pub first_index: u32,
+    pub len: u8,
+    /// Overflow slots serve explicit launches only and are not regular capacity.
+    pub overflow: bool,
+}
+
+impl SlotBlock {
+    const fn regular(pool: SlotPool, first_slot: u8, first_index: u32, len: u8) -> Self {
+        Self {
+            pool,
+            first_slot,
+            first_index,
+            len,
+            overflow: false,
+        }
+    }
+
+    pub const fn last_slot(&self) -> u8 {
+        self.first_slot + (self.len - 1)
+    }
+
+    pub const fn last_index(&self) -> u32 {
+        self.first_index + (self.len - 1) as u32
+    }
+
+    pub const fn contains_slot(&self, slot: u8) -> bool {
+        slot >= self.first_slot && slot <= self.last_slot()
+    }
+}
+
+/// Every allocated local slot, in ascending slot order.
+pub const BLOCKS: &[SlotBlock] = &[
+    SlotBlock::regular(SlotPool::Main, 1, 1, 16),
+    SlotBlock::regular(SlotPool::Automation, 17, 1, 8),
+    SlotBlock::regular(SlotPool::Review, 25, 1, 16),
+    SlotBlock::regular(SlotPool::Progression, 41, 1, 4),
+    SlotBlock::regular(SlotPool::Main, 45, 17, 16),
+    SlotBlock {
+        pool: SlotPool::Main,
+        first_slot: 61,
+        first_index: 33,
+        len: 8,
+        overflow: true,
+    },
+];
+
+// Blocks are non-empty, ascending and disjoint; slot 0 is never allocated.
+const _: () = {
+    let mut i = 0;
+    let mut previous_last = 0;
+    while i < BLOCKS.len() {
+        assert!(BLOCKS[i].len > 0 && BLOCKS[i].first_slot > previous_last);
+        previous_last = BLOCKS[i].last_slot();
+        i += 1;
+    }
+};
+
+const fn count(pool: SlotPool, overflow: bool) -> usize {
+    let mut i = 0;
+    let mut total = 0;
+    while i < BLOCKS.len() {
+        if BLOCKS[i].pool as u8 == pool as u8 && BLOCKS[i].overflow == overflow {
+            total += BLOCKS[i].len as usize;
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Regular (non-overflow) slots allocated to `pool`.
+pub const fn regular_capacity(pool: SlotPool) -> usize {
+    count(pool, false)
+}
+
+/// Extra main-pool slots available to explicit launches.
+pub const OVERFLOW_CAPACITY: usize = count(SlotPool::Main, true);
+
+/// The block holding `slot`, or `None` for an unallocated slot.
+pub fn block_for_slot(slot: u8) -> Option<&'static SlotBlock> {
+    BLOCKS.iter().find(|block| block.contains_slot(slot))
+}
+
+/// The slot holding `pool`'s `index`, or `None` beyond the pool's allocation.
+pub fn slot_for_index(pool: SlotPool, index: u32) -> Option<u8> {
+    BLOCKS
+        .iter()
+        .find(|block| block.pool == pool && (block.first_index..=block.last_index()).contains(&index))
+        .map(|block| block.first_slot + (index - block.first_index) as u8)
+}
