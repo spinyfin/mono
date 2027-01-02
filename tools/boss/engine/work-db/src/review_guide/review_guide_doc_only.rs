@@ -100,7 +100,7 @@ impl WorkDb {
         record(&conn, comparison, &capture.packet)?;
         Ok(packet_is_doc_only_with_pairing(
             &capture.packet,
-            self.doc_only_manifest_pairing_enabled()?,
+            crate::placement_switch::enabled(&conn, crate::flags::DOC_ONLY_MANIFEST_PAIRING.name)?,
         ))
     }
 }
