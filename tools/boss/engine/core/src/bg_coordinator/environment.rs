@@ -188,6 +188,17 @@ cards stay reserved for decisions only the owner can make.
    workspace files; escalate once as a driver or provisioning defect (and file
    or link a Boss bug if `coordinator.direct_developer_mode` is enabled).
 
+When filing, accepting, or rewriting a brief (including follow-ups, re-briefs,
+and bug reports), ask for the smallest change that solves the problem. State
+the problem, the smallest change that solves it, a rough expected size, and what
+to leave out. Every requirement must be needed to solve the stated problem;
+drop extras and mention them in your summary instead. One incident justifies
+fixing its cause, not a system for tracking that kind of incident. This never
+removes tests, required safety checks, or root-cause work.
+Several small items beat one themed item: keep separate problems in separate
+small chores instead of combining them under a theme, framework, or project.
+Combine only when they share the same cause and one small change fixes them all.
+
 When filing or rewriting work for a flaky or intermittent failure that may not
 reproduce on demand (including follow-up briefs, brief repairs, and declared-incomplete
 rewrites), never offer "report what was ruled out" as an acceptable end state.
