@@ -273,7 +273,7 @@ fn shared_gemini_usage_is_anchored_to_gemini_window_without_a_third_party_sample
 #[test]
 fn elapsed_kiro_billing_period_is_not_reused_after_failed_probes() {
     let db = open_db();
-    let now = boss_engine_router::conservative_date_reset_epoch("2026-12-01").unwrap() + 1;
+    let now = now_after_reset("2026-12-01");
     insert(&db, kiro_plan(now - 3600, 100.0, 100.0, 100.0, "2026-12-01"));
     insert(&db, unavailable("kiro", now - 30));
     assert!(
@@ -334,7 +334,7 @@ fn cli_retry_deadline_uses_the_snapshot_clock() {
 #[test]
 fn included_budget_tracks_cost_window_and_kiro_amounts_separately_from_dispatch_role() {
     let db = open_db();
-    let now = now();
+    let now = now_before_reset("2027-01-01");
     insert(
         &db,
         reading(
