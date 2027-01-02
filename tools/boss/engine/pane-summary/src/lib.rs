@@ -27,13 +27,14 @@
 //!
 //! Failure modes are silent on purpose. If the API key is missing
 //! or the request fails after a single bounded retry of transient
-//! errors (timeout, transport, 429, 5xx), we fall back to a
-//! deterministic local trim of the work item name. That keeps the
-//! pane spawn flow on its happy path even when the network or
-//! Anthropic is down. The fallback is *not* cached so a later spawn
-//! can still call the API and store a real summary. Auth / other 4xx
-//! and decode errors are not retried — they will not heal on a second
-//! attempt and would only add spawn latency.
+//! errors (timeout, transport, 429, 5xx), we return the older stored
+//! summary when one exists (ignoring an empty or whitespace-only one),
+//! even if its basis is stale, so a renamed item keeps a readable
+//! label. The stale row is not rewritten or re-based, so a later spawn
+//! still tries to regenerate; when there is no older summary the
+//! caller receives `None` and the app shows the task title. Auth /
+//! other 4xx and decode errors are not retried — they will not heal on
+//! a second attempt and would only add spawn latency.
 
 use std::time::Duration;
 
@@ -123,24 +124,6 @@ pub fn item_id(item: &WorkItem) -> &str {
         WorkItem::Project(p) => &p.id,
         WorkItem::Task(t) | WorkItem::Chore(t) => &t.id,
     }
-}
-
-/// Truncate a work item name to at most 6 words. Used in tests and
-/// by the caller to produce a short display label when no API key is
-/// available. The result is intentionally NOT lowercased here — the
-/// caller decides formatting (e.g. `"<AgentName>: <result>"`).
-/// The fallback is *not* cached because a later spawn might be able
-/// to reach Claude and generate a proper gerund phrase.
-pub fn local_fallback(name: &str) -> Option<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().take(6).collect();
-    if words.is_empty() {
-        return None;
-    }
-    Some(words.join(" "))
 }
 
 /// Words that make a poor endpoint for a truncated name fragment:
@@ -483,17 +466,25 @@ pub async fn title_for_spawn(
 }
 
 /// Resolve a summary for a work item, hitting the cache first and
-/// falling through to Claude only on a miss or basis change. Errors
-/// are swallowed — this function never blocks worker spawn — and a
-/// `None` return tells the caller to display the run id as before.
+/// falling through to Claude only on a miss or basis change. A stale
+/// (basis-mismatched) non-empty stored summary is kept as a fallback:
+/// if credential resolution or the model call fails, that older
+/// summary is returned without rewriting its row or basis, so the next
+/// spawn tries to regenerate again. With no usable stored summary the
+/// failure returns `None` so the app displays the task title. Errors
+/// are swallowed — this function never blocks worker spawn.
 pub async fn get_or_generate(db: &WorkDb, utility: &dyn UtilityModel, work_item: &WorkItem) -> Option<String> {
     let (name, description) = name_and_description(work_item);
     let basis = compute_basis(name, description);
     let id = item_id(work_item);
 
+    let mut stale_summary: Option<String> = None;
     match db.get_pane_summary(id) {
         Ok(Some((summary, cached_basis))) if cached_basis == basis => {
             return Some(summary);
+        }
+        Ok(Some((summary, _))) if !summary.trim().is_empty() => {
+            stale_summary = Some(summary);
         }
         Ok(_) => {}
         Err(err) => {
@@ -518,23 +509,39 @@ pub async fn get_or_generate(db: &WorkDb, utility: &dyn UtilityModel, work_item:
                 return Some(summary);
             }
             Err(err) => {
-                tracing::warn!(
-                    work_item_id = id,
-                    ?err,
-                    "pane_summary: utility-model call failed; returning None so UI uses task_title",
-                );
+                if stale_summary.is_some() {
+                    tracing::warn!(
+                        work_item_id = id,
+                        ?err,
+                        "pane_summary: utility-model call failed; returning older cached summary",
+                    );
+                } else {
+                    tracing::warn!(
+                        work_item_id = id,
+                        ?err,
+                        "pane_summary: utility-model call failed; returning None so UI uses task_title",
+                    );
+                }
             }
         },
         Err(err) => {
-            tracing::debug!(
-                work_item_id = id,
-                %err,
-                "pane_summary: no utility-model credential; returning None so UI uses task_title",
-            );
+            if stale_summary.is_some() {
+                tracing::debug!(
+                    work_item_id = id,
+                    %err,
+                    "pane_summary: no utility-model credential; returning older cached summary",
+                );
+            } else {
+                tracing::debug!(
+                    work_item_id = id,
+                    %err,
+                    "pane_summary: no utility-model credential; returning None so UI uses task_title",
+                );
+            }
         }
     }
 
-    None
+    stale_summary
 }
 
 /// Build the prompt for Claude. Pulled out as a free function so
@@ -747,27 +754,6 @@ mod tests {
         let a = compute_basis("ab", "c");
         let b = compute_basis("a", "bc");
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn local_fallback_truncates_to_first_six_words() {
-        // The fallback trims to six words but preserves original case
-        // since the caller renders it as "<Name>: <phrase>" (no "is").
-        assert_eq!(
-            local_fallback("Show short task summary in agent pane titlebar").as_deref(),
-            Some("Show short task summary in agent"),
-        );
-    }
-
-    #[test]
-    fn local_fallback_returns_short_input_unchanged() {
-        assert_eq!(local_fallback("Fix Fencer").as_deref(), Some("Fix Fencer"));
-    }
-
-    #[test]
-    fn local_fallback_handles_empty() {
-        assert_eq!(local_fallback("").as_deref(), None);
-        assert_eq!(local_fallback("   ").as_deref(), None);
     }
 
     #[test]
@@ -1043,17 +1029,121 @@ mod tests {
 
     #[tokio::test]
     async fn cache_invalidates_when_basis_changes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "regenerated summary"}],
+            })))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+
         let dir = TempDir::new().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
         let stale_basis = compute_basis("old name", "old desc");
         db.set_pane_summary("task-1", "stale summary", &stale_basis).unwrap();
 
-        // Same id, different name → cache should miss. With no API
-        // key, get_or_generate now returns None (the engine passes
-        // the raw task name separately as task_title for the UI).
+        // Same id, different name → cache should miss and regenerate
+        // rather than serving the stale row as a cache hit.
+        let item = sample_task("task-1", "New Name Goes Here", "new desc");
+        let summary = get_or_generate(&db, &provider, &item).await;
+        assert_eq!(summary.as_deref(), Some("regenerated summary"));
+        let (stored_summary, stored_basis) = db.get_pane_summary("task-1").unwrap().unwrap();
+        assert_eq!(stored_summary, "regenerated summary");
+        assert_eq!(stored_basis, compute_basis("New Name Goes Here", "new desc"));
+    }
+
+    #[tokio::test]
+    async fn changed_basis_and_model_failure_returns_older_summary_without_rewriting_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("invalid x-api-key"))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+
+        let dir = TempDir::new().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let stale_basis = compute_basis("old name", "old desc");
+        db.set_pane_summary("task-1", "older cached summary", &stale_basis)
+            .unwrap();
+
+        let item = sample_task("task-1", "New Name Goes Here", "new desc");
+        let summary = get_or_generate(&db, &provider, &item).await;
+        assert_eq!(summary.as_deref(), Some("older cached summary"));
+        let (stored_summary, stored_basis) = db.get_pane_summary("task-1").unwrap().unwrap();
+        assert_eq!(stored_summary, "older cached summary");
+        assert_eq!(stored_basis, stale_basis);
+    }
+
+    #[tokio::test]
+    async fn changed_basis_and_no_credential_returns_older_summary() {
+        let dir = TempDir::new().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let stale_basis = compute_basis("old name", "old desc");
+        db.set_pane_summary("task-1", "older cached summary", &stale_basis)
+            .unwrap();
+
         let item = sample_task("task-1", "New Name Goes Here", "new desc");
         let summary = get_or_generate(&db, &keyless_utility(), &item).await;
+        assert_eq!(summary.as_deref(), Some("older cached summary"));
+        let (stored_summary, stored_basis) = db.get_pane_summary("task-1").unwrap().unwrap();
+        assert_eq!(stored_summary, "older cached summary");
+        assert_eq!(stored_basis, stale_basis);
+    }
+
+    #[tokio::test]
+    async fn changed_basis_and_successful_call_stores_new_summary_and_basis() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "fresh summary"}],
+            })))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+
+        let dir = TempDir::new().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let stale_basis = compute_basis("old name", "old desc");
+        db.set_pane_summary("task-1", "older cached summary", &stale_basis)
+            .unwrap();
+
+        let item = sample_task("task-1", "New Name Goes Here", "new desc");
+        let summary = get_or_generate(&db, &provider, &item).await;
+        assert_eq!(summary.as_deref(), Some("fresh summary"));
+        let (stored_summary, stored_basis) = db.get_pane_summary("task-1").unwrap().unwrap();
+        assert_eq!(stored_summary, "fresh summary");
+        assert_eq!(stored_basis, compute_basis("New Name Goes Here", "new desc"));
+    }
+
+    #[tokio::test]
+    async fn no_stored_summary_and_failure_returns_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("invalid x-api-key"))
+            .mount(&server)
+            .await;
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
+
+        let dir = TempDir::new().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let item = sample_task("task-1", "New Name Goes Here", "new desc");
+        let summary = get_or_generate(&db, &provider, &item).await;
         assert_eq!(summary.as_deref(), None);
+        assert!(db.get_pane_summary("task-1").unwrap().is_none());
     }
 
     #[tokio::test]
