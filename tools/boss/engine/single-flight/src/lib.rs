@@ -146,5 +146,9 @@ impl<K: Eq + Hash + Clone, S: Eq, T> SingleFlight<K, S, T> {
     }
 }
 
+pub mod async_flights;
+
+pub use async_flights::AsyncFlights;
+
 #[cfg(test)]
 mod tests;

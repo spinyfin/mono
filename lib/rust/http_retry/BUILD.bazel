@@ -13,6 +13,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//lib/rust/github_app_auth:__pkg__",
+        "//tools/boss/engine/runbook-checks:__pkg__",
         "//tools/boss/github:__pkg__",
         "//tools/boss/http_retry:__pkg__",
         "//tools/checkleft:__pkg__",

@@ -1,3 +1,4 @@
+load("@mono_crates_rs//boss-single-flight:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -11,7 +12,13 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/pr-diff:__pkg__",
+        "//tools/boss/engine/runbook-checks:__pkg__",
     ],
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -19,4 +26,9 @@ rust_test(
     size = "small",
     crate = ":single-flight",
     edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
 )

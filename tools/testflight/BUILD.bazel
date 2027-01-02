@@ -14,7 +14,10 @@ rust_library(
     crate_name = "testflight",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/testflight:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/runbook-checks:__pkg__",
+        "//tools/testflight:__pkg__",
+    ],
     deps = [
         "//lib/rust/git_utils",
         "//lib/rust/release_process",

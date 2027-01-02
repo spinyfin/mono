@@ -5,6 +5,7 @@ exports_files(["Cargo.toml"])
 
 _DEPS = [
     "//lib/rust/git_utils",
+    "//tools/boss/engine/single-flight",
     "//tools/boss/engine/unified-patch",
     "//tools/boss/engine/utils",
     "//tools/boss/github",

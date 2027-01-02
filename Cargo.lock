@@ -1949,6 +1949,7 @@ dependencies = [
  "boss-github",
  "boss-http-retry",
  "boss-protocol",
+ "boss-single-flight",
  "git-utils",
  "hashlink",
  "serde_json",
@@ -3130,6 +3131,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-runbook-checks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-engine-live-status-redact",
+ "boss-engine-storage-values",
+ "boss-engine-utils",
+ "boss-runbook-format",
+ "boss-single-flight",
+ "boss-work-db",
+ "boss-work-db-test-support",
+ "chrono",
+ "futures",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "spinyfin-http-retry",
+ "tempfile",
+ "testflight",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "boss-runbook-format"
 version = "0.1.0"
 dependencies = [
@@ -3180,6 +3210,9 @@ version = "0.1.0"
 [[package]]
 name = "boss-single-flight"
 version = "0.1.0"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "boss-spawn-setup-probe"

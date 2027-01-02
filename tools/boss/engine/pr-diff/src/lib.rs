@@ -39,7 +39,6 @@ mod binding;
 mod cache;
 mod file_contents;
 mod file_pages;
-mod single_flight;
 pub use file_contents::{PrContentsSource, PrFileContentsService};
 
 use std::sync::{Arc, Mutex};
@@ -56,7 +55,7 @@ use boss_github::pr_files::{
 use boss_github::pr_url::parse_pr_url_parts;
 use boss_http_retry::{RetryPolicy, backoff_delay, jitter};
 use boss_protocol::{PrDiffFile, PrDiffFileStatus, PrDiffPatchOmissionReason, PrDiffView};
-use single_flight::Flights;
+use boss_single_flight::AsyncFlights;
 
 pub use cache::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRIES};
 pub use file_pages::{GhPrFileSource, PrFileError, PrFileReadSession, PrFileReader, PrFileSource, ReadCoverage};
@@ -271,7 +270,7 @@ struct FlightKey {
 pub struct PrDiffService {
     source: Arc<dyn PrDiffSource>,
     cache: Mutex<cache::PrDiffCache>,
-    in_flight: Flights<FlightKey, Result<PrDiffView, PrDiffError>>,
+    in_flight: AsyncFlights<FlightKey, Result<PrDiffView, PrDiffError>>,
     retry: RetryPolicy,
     max_patch_bytes: usize,
 }
@@ -318,7 +317,7 @@ impl PrDiffService {
         Self {
             source,
             cache: Mutex::new(cache::PrDiffCache::new(max_entries, max_bytes)),
-            in_flight: Flights::default(),
+            in_flight: AsyncFlights::default(),
             retry,
             max_patch_bytes,
         }
