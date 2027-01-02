@@ -42,7 +42,16 @@ final class GhosttyTerminalAnchorView: NSView {
     }
 
     func reuseHost(of session: TerminalPaneSession) -> Bool {
-        guard let existing = session.hostView, !existing.isTornDown else { return false }
+        // A host whose libghostty surface creation failed is installed on
+        // this anchor but never attached to the session, so `session.hostView`
+        // stays nil. Reuse the live host the anchor already holds rather
+        // than stacking a second host (and later a second tmux client) on
+        // the same anchor each time the pane is re-shown.
+        let anchored = host.flatMap { candidate -> GhosttyTerminalHostView? in
+            guard !candidate.isTornDown, candidate.session === session else { return nil }
+            return candidate
+        }
+        guard let existing = anchored ?? session.hostView, !existing.isTornDown else { return false }
         if existing.superview == nil || existing.superview is GhosttyTerminalAnchorView {
             (existing.superview as? GhosttyTerminalAnchorView)?.forget()
             install(existing)

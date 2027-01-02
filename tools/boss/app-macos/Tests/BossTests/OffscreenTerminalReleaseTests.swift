@@ -436,6 +436,37 @@ final class OffscreenTerminalReleaseTests: XCTestCase {
         replacement?.tearDown()
     }
 
+    func testReShowingPaneWithUnattachedHostReusesAnchoredHost() async {
+        let session = makeSession(id: "run-failed-surface")
+        let view = NSHostingView(rootView: hostedSlot(session: session, cellVisible: true))
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        view.layoutSubtreeIfNeeded()
+        let anchor = session.homeAnchor as? GhosttyTerminalAnchorView
+        XCTAssertNotNil(anchor)
+        let original = anchor?.host
+        XCTAssertNotNil(original)
+        XCTAssertTrue(session.hostView === original)
+
+        // Stand in for a failed libghostty surface creation: the host is
+        // installed and alive on the anchor, but was never attached to the
+        // session.
+        session.hostView = nil
+
+        session.requestSurface()
+        session.setSurfaceVisibilityState(isDrawn: false, releaseOffscreenEnabled: true)
+        session.setSurfaceVisibilityState(isDrawn: true, releaseOffscreenEnabled: true)
+        view.rootView = hostedSlot(session: session, cellVisible: false)
+        view.layoutSubtreeIfNeeded()
+        view.rootView = hostedSlot(session: session, cellVisible: true)
+        view.layoutSubtreeIfNeeded()
+        await settleMainQueue()
+
+        XCTAssertTrue(anchor?.host === original)
+        XCTAssertEqual(anchor?.subviews.count, 1)
+        XCTAssertTrue(anchor?.subviews.first === original)
+        original?.tearDown()
+    }
+
     private func hostedSlot(session: TerminalPaneSession, cellVisible: Bool) -> some View {
         WorkerSlotView(
             runtime: GhosttyRuntime.shared,
