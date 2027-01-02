@@ -60,7 +60,7 @@ pub const CI_FOLLOW_BELOW: &str = "follow CI as described below";
 /// head-CI route. The engine verifies the jobs when delivery is declared.
 pub const QUEUE_HEAD_CI: &str = ". Every captured failed Buildkite job must pass on that exact head. Do not watch it inside your turn: run `\"$BOSS_BIN\" propose wait --reason \"CI on the pushed head\" --duration <expected>`, end your turn, and when you are next prompted run the delivery command below; the engine verifies the jobs itself. If it answers that a job has not passed, read that job: if it is still running, declare another wait and end your turn again; if it failed, fix it.";
 
-pub const QUEUE_MAIN_ADVANCES: &str = "If main advances, rebase, push, declare another wait and end your turn.";
+pub const QUEUE_MAIN_ADVANCES: &str = "`main` advancing afterwards does not invalidate this, so do not rebase or start CI again because it moved. Rebase again only if GitHub reports a conflict: then push, declare another wait and end your turn.";
 
 // Also appears as literal text in the driver's checkleft preamble sentence.
 const CHECKLEFT_PREAMBLE_CI: &str = "Check CI after pushing, behind `propose wait`,";

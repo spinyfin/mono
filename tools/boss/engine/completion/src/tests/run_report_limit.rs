@@ -190,6 +190,10 @@ impl boss_work_db::queue_ci_success::QueueCiJobVerifier for RecoveringQueueCi {
     async fn step_key(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
         Ok(Some("bazel-build-test".into()))
     }
+
+    async fn build_commit(&self, _: &str) -> anyhow::Result<String> {
+        panic!("the attempt records its queue base")
+    }
 }
 
 #[async_trait::async_trait]
@@ -203,7 +207,7 @@ impl boss_github::gh_runner::GhRunner for RecoveringQueueCi {
             return Err(boss_github::gh_runner::GhRunnerError::transient("provider unavailable"));
         }
         let body = if path.contains("/pulls/") {
-            serde_json::json!({"state": "open", "base": {"ref": "main"}, "head": {"sha": "b".repeat(40)}})
+            serde_json::json!({"state": "open", "mergeable": true, "base": {"ref": "main"}, "head": {"sha": "b".repeat(40)}})
         } else if path.contains("/git/ref/") {
             serde_json::json!({"object": {"sha": "a".repeat(40)}})
         } else if path.contains("/compare/") {

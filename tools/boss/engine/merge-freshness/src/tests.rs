@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use boss_work_db::test_support::{create_test_chore_manual, create_test_product_named, open_with_cached_schema};
-use boss_work_db::{MergeFreshnessResult, MergeFreshnessUpdate, PendingMergeCheck, WorkDb};
+use boss_work_db::{CiRemediationInsertInput, MergeFreshnessResult, MergeFreshnessUpdate, PendingMergeCheck, WorkDb};
 use tokio::sync::Notify;
 
 use super::*;
@@ -29,6 +29,7 @@ struct FakeEngine {
     lookup_fails: AtomicBool,
     disabled: AtomicBool,
     checks_pending: AtomicBool,
+    updates_repair_heads: AtomicBool,
     /// Times the gate asked for the whole PR.
     full_reads: AtomicUsize,
     /// When set, the rebase waits here until released.
@@ -105,6 +106,10 @@ impl FreshnessPolicy for FakeEngine {
 
     fn max_base_age_secs(&self) -> i64 {
         6 * 3600
+    }
+
+    fn keeps_accepted_repair_heads(&self) -> bool {
+        !self.updates_repair_heads.load(Ordering::SeqCst)
     }
 }
 
@@ -268,6 +273,64 @@ async fn an_old_base_is_updated_and_then_queued() {
     assert!(f.hold("old-head").await, "a probe older than the push is not submitted");
     assert!(!f.hold("new-head").await, "the updated head goes to the queue");
     assert_eq!(f.engine.updates.lock().unwrap().len(), 1);
+}
+
+/// Record `head` as a merge-queue repair that was accepted and requeued.
+fn accept_queue_repair(fixture: &Fixture, head: &str) {
+    let attempt = fixture
+        .db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&fixture.product_id)
+                .work_item_id(&fixture.candidate.work_item_id)
+                .pr_url(PR)
+                .pr_number(1)
+                .head_branch("fix")
+                .head_sha_at_trigger("failed-head")
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("merge_queue_rebounce")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    fixture
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET status = 'abandoned', failure_reason = 'verified_requeue', \
+             head_sha_after = ?2 WHERE id = ?1",
+            [attempt.id.as_str(), head],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_accepted_queue_repair_is_queued_however_old_its_base() {
+    let fixture = Fixture::new(ELEVEN_HOURS);
+    accept_queue_repair(&fixture, "old-head");
+
+    assert!(!fixture.hold("old-head").await);
+    assert!(fixture.record().is_none(), "no update and so no further CI round");
+}
+
+#[tokio::test]
+async fn a_head_pushed_after_the_accepted_repair_is_still_updated() {
+    let fixture = Fixture::new(ELEVEN_HOURS);
+    accept_queue_repair(&fixture, "some-earlier-head");
+
+    assert!(fixture.hold("old-head").await);
+}
+
+#[tokio::test]
+async fn the_switch_off_updates_an_accepted_repair_head_too() {
+    let fixture = Fixture::new(ELEVEN_HOURS);
+    accept_queue_repair(&fixture, "old-head");
+    fixture.engine.updates_repair_heads.store(true, Ordering::SeqCst);
+
+    assert!(fixture.hold("old-head").await);
 }
 
 #[tokio::test]

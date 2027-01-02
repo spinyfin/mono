@@ -199,6 +199,8 @@ impl WorkerCompletionHandler {
                         payload_json,
                         self.queue_ci_github.as_ref(),
                         jobs.as_ref(),
+                        self.feature_flags
+                            .is_enabled(&boss_work_db::flags::QUEUE_REPAIR_ACCEPTS_ADVANCED_MAIN),
                     )
                     .await
             }

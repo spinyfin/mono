@@ -1,12 +1,19 @@
 //! Fresh CI observations for queue repair delivery. No worker JSON can mint
 //! this proof; it travels separately into the proposal transaction.
 
-use anyhow::{Context, Result, ensure};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
 use boss_github::gh_runner::GhRunner;
 use boss_protocol::{QueueCiEvidence, RunDoneOutcome, RunDoneProposalPayload};
 use serde_json::Value;
 
 use crate::{CiRemediation, WorkDb, queue_ci_evidence};
+
+/// Extra reads of the PR while GitHub has not computed `mergeable` yet.
+const MERGEABILITY_RETRIES: u32 = 3;
+const MERGEABILITY_RETRY_DELAY: Duration = Duration::from_secs(2);
+const CONFLICTING: &str = "GitHub reports the PR as conflicting; rebase, resolve the conflicts and push again";
 
 /// Resolve the GitHub result URL back to the provider's stable job identity.
 #[async_trait::async_trait]
@@ -15,6 +22,8 @@ pub trait QueueCiJobVerifier: Send + Sync {
     /// Step key of `job_id` in the captured build, for captures whose
     /// identity lookup failed when the failure was recorded.
     async fn step_key(&self, build_url: &str, job_id: &str) -> Result<Option<String>>;
+    /// The commit a captured build tested.
+    async fn build_commit(&self, build_url: &str) -> Result<String>;
 }
 
 pub struct VerifiedQueueCi {
@@ -42,6 +51,7 @@ impl WorkDb {
         payload_json: &str,
         github: &dyn GhRunner,
         jobs: &dyn QueueCiJobVerifier,
+        accept_advanced_main: bool,
     ) -> Result<Option<VerifiedQueueCi>> {
         let payload: RunDoneProposalPayload = serde_json::from_str(payload_json)?;
         if payload.outcome != RunDoneOutcome::Delivered {
@@ -62,8 +72,8 @@ impl WorkDb {
             .as_ref()
             .context(queue_ci_evidence::REQUIRED)?;
         tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            verify(github, jobs, &attempt, evidence),
+            Duration::from_secs(30),
+            verify(github, jobs, &attempt, evidence, accept_advanced_main),
         )
         .await
         .context("timed out checking current head CI; retry after provider access recovers")?
@@ -84,49 +94,139 @@ async fn verify(
     jobs: &dyn QueueCiJobVerifier,
     attempt: &CiRemediation,
     evidence: &QueueCiEvidence,
+    accept_advanced_main: bool,
 ) -> Result<VerifiedQueueCi> {
     let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(&attempt.pr_url).context("invalid PR URL")?;
-    let prefix = format!("repos/{owner}/{repo}");
+    let repo_slug = format!("{owner}/{repo}");
+    let prefix = format!("repos/{repo_slug}");
     let pr_path = format!("{prefix}/pulls/{}", attempt.pr_number);
     let main_path = format!("{prefix}/git/ref/heads/main");
-    let pr = get(github, &pr_path).await?;
-    let main = get(github, &main_path).await?;
-    verify_refs(&pr, &main, evidence)?;
-    let comparison = get(
-        github,
-        &boss_github::compare::gh_compare_endpoint(
-            &format!("{owner}/{repo}"),
-            &evidence.main_sha,
-            &evidence.verified_head_sha,
-        ),
-    )
-    .await?;
-    ensure!(
-        matches!(comparison["status"].as_str(), Some("ahead" | "identical")),
-        "Current main is not an ancestor of the verified head; rebase and push again"
-    );
-    let commit_path = format!("{prefix}/commits/{}", evidence.verified_head_sha);
-    let statuses = pages(github, &format!("{commit_path}/status"), "statuses").await?;
-    let checks = pages(github, &format!("{commit_path}/check-runs?filter=latest"), "check_runs").await?;
     let captured: Vec<Value> = serde_json::from_str(&attempt.failed_checks)?;
     ensure!(
         !captured.is_empty(),
         "Resolve the failing queue jobs before using head CI evidence"
     );
+    let pr = get(github, &pr_path).await?;
+    verify_pr(&pr, evidence)?;
+    let main = get(github, &main_path).await?;
+    if accept_advanced_main {
+        verify_mergeable(github, &pr_path, pr).await?;
+        let tip = main["object"]["sha"].as_str().context("missing origin/main SHA")?;
+        verify_main_sha(github, jobs, &repo_slug, attempt, &captured, evidence, tip).await?;
+    } else {
+        verify_main_is_current(&main, evidence)?;
+    }
+    ensure!(
+        is_ancestor(github, &repo_slug, &evidence.main_sha, &evidence.verified_head_sha).await?,
+        "`main_sha` is not an ancestor of the verified head; rebase and push again"
+    );
+    let commit_path = format!("{prefix}/commits/{}", evidence.verified_head_sha);
+    let statuses = pages(github, &format!("{commit_path}/status"), "statuses").await?;
+    let checks = pages(github, &format!("{commit_path}/check-runs?filter=latest"), "check_runs").await?;
     for check in captured {
         let key = captured_job_key(jobs, &check).await?;
         for url in passing_job_urls(&check, &key, &statuses, &checks)? {
             jobs.verify_job(url, &key, &evidence.verified_head_sha).await?;
         }
     }
-    // A push or main advancement during the lookup invalidates the observation.
-    verify_refs(&get(github, &pr_path).await?, &get(github, &main_path).await?, evidence)?;
+    // A push during the lookup invalidates the observation, as does a
+    // conflict; without `accept_advanced_main`, so does any `main` advance.
+    let pr = get(github, &pr_path).await?;
+    verify_pr(&pr, evidence)?;
+    if accept_advanced_main {
+        ensure!(pr["mergeable"] != false, CONFLICTING);
+    } else {
+        verify_main_is_current(&get(github, &main_path).await?, evidence)?;
+    }
     Ok(VerifiedQueueCi {
         attempt_id: attempt.id.clone(),
         failed_checks: attempt.failed_checks.clone(),
         evidence_json: serde_json::to_string(evidence)?,
         observed_at: std::time::Instant::now(),
     })
+}
+
+/// GitHub computes `mergeable` after the fact, so a push or a `main` advance
+/// leaves it null for a moment.
+async fn verify_mergeable(github: &dyn GhRunner, pr_path: &str, mut pr: Value) -> Result<()> {
+    for _ in 0..MERGEABILITY_RETRIES {
+        if !pr["mergeable"].is_null() {
+            break;
+        }
+        tokio::time::sleep(MERGEABILITY_RETRY_DELAY).await;
+        pr = get(github, pr_path).await?;
+    }
+    match pr["mergeable"].as_bool() {
+        Some(true) => Ok(()),
+        Some(false) => bail!(CONFLICTING),
+        None => bail!("GitHub has not finished computing whether the PR is mergeable; declare delivery again shortly"),
+    }
+}
+
+/// `main_sha` must be a `main` commit holding the failed queue build's base.
+/// The current tip always is one; an older commit is checked with GitHub.
+async fn verify_main_sha(
+    github: &dyn GhRunner,
+    jobs: &dyn QueueCiJobVerifier,
+    repo_slug: &str,
+    attempt: &CiRemediation,
+    captured: &[Value],
+    evidence: &QueueCiEvidence,
+    tip: &str,
+) -> Result<()> {
+    if evidence.main_sha == tip {
+        return Ok(());
+    }
+    ensure!(
+        is_ancestor(github, repo_slug, &evidence.main_sha, tip).await?,
+        "`main_sha` is not a commit on origin/main; set it to the main commit the head is based on"
+    );
+    // The queue commit itself stands in where no base was recorded: it shares
+    // the same history with main.
+    let base = match attempt
+        .queue_base_sha
+        .as_deref()
+        .or(attempt.before_commit_sha.as_deref())
+    {
+        Some(sha) => sha.to_owned(),
+        None => failed_build_commit(jobs, captured).await?,
+    };
+    // A queue build stacked on other queued changes starts from a commit that
+    // may never reach main; a repair can only hold the part of it that has.
+    let comparison = compare(github, repo_slug, &base, tip).await?;
+    let landed = comparison["merge_base_commit"]["sha"]
+        .as_str()
+        .context("GitHub compare returned no merge base")?;
+    ensure!(
+        is_ancestor(github, repo_slug, landed, &evidence.main_sha).await?,
+        "The head does not include the failed queue build's base (`{landed}` on main); rebase onto current origin/main and push again"
+    );
+    Ok(())
+}
+
+async fn failed_build_commit(jobs: &dyn QueueCiJobVerifier, captured: &[Value]) -> Result<String> {
+    const UNKNOWN: &str =
+        "cannot identify the failed queue build's commit; rebase onto current origin/main and push again";
+    let url = captured
+        .iter()
+        .find_map(|check| check["target_url"].as_str())
+        .context(UNKNOWN)?;
+    jobs.build_commit(url.split('#').next().unwrap_or(url))
+        .await
+        .context(UNKNOWN)
+}
+
+async fn compare(github: &dyn GhRunner, repo_slug: &str, base: &str, head: &str) -> Result<Value> {
+    get(
+        github,
+        &boss_github::compare::gh_compare_endpoint(repo_slug, base, head),
+    )
+    .await
+}
+
+async fn is_ancestor(github: &dyn GhRunner, repo_slug: &str, ancestor: &str, head: &str) -> Result<bool> {
+    let comparison = compare(github, repo_slug, ancestor, head).await?;
+    Ok(matches!(comparison["status"].as_str(), Some("ahead" | "identical")))
 }
 
 async fn pages(github: &dyn GhRunner, path: &str, field: &str) -> Result<Vec<Value>> {
@@ -143,7 +243,7 @@ async fn pages(github: &dyn GhRunner, path: &str, field: &str) -> Result<Vec<Val
     unreachable!()
 }
 
-fn verify_refs(pr: &Value, main: &Value, evidence: &QueueCiEvidence) -> Result<()> {
+fn verify_pr(pr: &Value, evidence: &QueueCiEvidence) -> Result<()> {
     ensure!(
         pr["state"] == "open" && pr["base"]["ref"] == "main",
         "CI proof requires an open PR against main"
@@ -152,6 +252,10 @@ fn verify_refs(pr: &Value, main: &Value, evidence: &QueueCiEvidence) -> Result<(
         pr["head"]["sha"] == evidence.verified_head_sha,
         "Verified head is not the pushed PR head"
     );
+    Ok(())
+}
+
+fn verify_main_is_current(main: &Value, evidence: &QueueCiEvidence) -> Result<()> {
     ensure!(
         main["object"]["sha"] == evidence.main_sha,
         "main_sha is not current origin/main; rebase and push again"

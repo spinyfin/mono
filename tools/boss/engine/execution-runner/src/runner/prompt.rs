@@ -1745,18 +1745,18 @@ fn compose_queue_ci_fragment(attempt: &CiRemediation, bazel_workspace: Option<bo
 Shared preparation for both verification routes:
 
 1. Read the failing queue build's jobs and logs. Record its queue commit and queue base commit. Fetch the queue commit's parents with `gh api repos/<owner>/<repo>/commits/<queue-sha> --jq '.parents[].sha'` and use the build's checkout/merge metadata to identify the base (a batch can contain sibling PRs). This is the historical queue base, distinct from today's main. Fetch statuses at that queue SHA if the build was not captured: `gh api repos/<owner>/<repo>/commits/<queue-sha>/status`; also inspect `/check-runs`.
-2. Run `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number>` to fetch the actual GitHub remote and rebase onto the PR's actual base branch. Resolve conflicts by integrating both sides. Record the full destination SHA and the final tested head SHA. Preserve published PR bookmarks after rebasing. Do this even if the base is already an ancestor: verify and record that fact.
+2. Run `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number>` to fetch the actual GitHub remote and rebase onto the PR's actual base branch. Resolve conflicts by integrating both sides. Record the full destination SHA and the final tested head SHA. Preserve published PR bookmarks after rebasing. Do this even if the base is already an ancestor: verify and record that fact. Once that head is published, a later `main` advance does not call for another rebase.
 3. Push substantive changes or a changed rebase with a single `"$CUBE_BIN" pr update` to the existing PR; its push gate already runs `checkleft run`, so do not run it as a separate step first. The command prints GitHub's confirmed head and mergeable state. If the verified head is unchanged, do not make an empty or cosmetic commit: hand that same head to the engine as described below.
 
 Choose a verification route after the shared preparation:
 
-- Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main{QUEUE_HEAD_CI} The engine checks provider-reported build commits, real step identities and current main ancestry. Worker-written claims of green CI do not count. {QUEUE_MAIN_ADVANCES} When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
+- Engine-verified head CI (delivered outcome only): rebase and push onto current origin/main{QUEUE_HEAD_CI} The repair is complete when its head is based on a `main` commit that includes the failed queue build's base commit (for a build stacked on other queued changes, the part of that base that is on `main`), every captured failed job passed on exactly that head, and GitHub reports the PR as mergeable. The engine checks all three itself, from provider-reported build commits and real step identities. Worker-written claims of green CI do not count. {QUEUE_MAIN_ADVANCES} When a contract contains a `//...` Bazel or Clippy sweep, use this route: run targeted Bazel builds/tests of all failing targets plus touched packages locally, alongside that passing CI job, instead of a forbidden local sweep. The CI route may use an empty `runs` array because CI verifies the complete invocation.
 - Local-only (also required for classification and blocked outcomes): use this route only when its complete required commands are permitted locally; contracts containing forbidden `//...` sweeps must use head CI for delivery instead. {step3} After any fix, push with a single `"$CUBE_BIN" pr update` (its push gate runs `checkleft run`), and record that pushed SHA as `verified_head_sha`.
 
 For both routes, keep queue_sha and queue_base_sha from the original failure and write a JSON evidence file, for example `/tmp/queue-ci-evidence.json`:
 ```json
 {{
-  "main_sha": "<full current origin/main SHA used for rebase>",
+  "main_sha": "<full SHA of the origin/main commit the head is based on (the rebase destination)>",
   "verified_head_sha": "<full final tested PR head SHA>",
   "queue_sha": "<full failing queue commit SHA>",
   "queue_base_sha": "<full base SHA of that failing queue build>",

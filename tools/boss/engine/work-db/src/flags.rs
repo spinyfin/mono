@@ -9,6 +9,15 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
     };
+    /// Keep a tested merge-queue repair valid when `main` moves after its CI ran.
+    pub const QUEUE_REPAIR_ACCEPTS_ADVANCED_MAIN: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "queue_repair_accepts_advanced_main",
+        category: "merge",
+        description: "Accept a merge-queue repair whose head CI passed when main has since advanced, provided the head includes the failed queue build's base and GitHub reports the PR mergeable, and queue it without a base-freshness update. DEFAULT ON. Turn off to require the head to be based on current main again.",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
     pub const RUNBOOK_SURFACE: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
         name: "runbook_surface",
         description: "Enable runbook checks, active-build polling, RunbookService, navigator projections and automatic human-task completion. Off restores manual human tasks and stops runbook operations.",

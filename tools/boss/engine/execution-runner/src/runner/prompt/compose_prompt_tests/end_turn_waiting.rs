@@ -114,7 +114,10 @@ fn a_queue_ci_fix_uses_the_shared_ci_wait_for_head_ci() {
         native.contains("then run the delivery command below; the engine verifies the jobs itself."),
         "{native}"
     );
-    assert!(native.contains("If main advances, rebase and push again."), "{native}");
+    assert!(
+        native.contains("Rebase again only if GitHub reports a conflict: then push and follow CI again"),
+        "{native}"
+    );
     assert!(native.contains("\"$BOSS_BIN\" pr checks --wait"), "{native}");
     assert!(
         prompt.contains("propose wait --reason \"CI on the pushed head\""),
