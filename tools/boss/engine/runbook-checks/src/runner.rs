@@ -169,7 +169,7 @@ struct StepKey {
 
 #[derive(Debug, Clone)]
 enum SharedEvalOutcome {
-    Evaluated(CheckEvaluation),
+    Evaluated(Box<CheckEvaluation>),
     Unavailable(String),
     Disabled,
 }
@@ -800,7 +800,7 @@ impl CheckRunner {
             return Ok(SharedEvalOutcome::Disabled);
         }
 
-        Ok(SharedEvalOutcome::Evaluated(raw_eval))
+        Ok(SharedEvalOutcome::Evaluated(Box::new(raw_eval)))
     }
 
     async fn dispatch_check(
