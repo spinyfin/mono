@@ -276,9 +276,21 @@ class ConfigReleaseMixin:
         instance.rollback()
         self.assertFalse(extra.exists())
         extra.write_text("new memory limit")
+        # Legacy snapshot never recorded memory.conf in absent_files; restoring it leaves it intact.
         instance.recover(legacy)
-        self.assertFalse(extra.exists())
+        self.assertEqual(extra.read_text(), "new memory limit")
         self.assertEqual((instance.root / "nativelink").read_text(), "previous")
+
+    def test_check_snapshot_requires_mandatory_files_unless_marked_absent(self):
+        instance = self.linux_transaction()
+        snap, _ = instance.snapshot()
+        config_path = Path(snap["directory"]) / instance.config
+        config_path.unlink()
+        snap["files"].pop(instance.config)
+        with self.assertRaisesRegex(RuntimeError, "Incomplete or unexpected"):
+            instance.check_snapshot(snap)
+        snap["absent_files"] = [instance.config]
+        instance.check_snapshot(snap)
 
     def test_mac_service_is_published_last_on_install_and_restore(self):
         instance = self.transaction()
@@ -317,6 +329,7 @@ class ConfigReleaseMixin:
     def test_controller_main_stages_config_and_skips_unprepared_hosts(self):
         artifacts = self.controller_artifacts("config")
         transport = Mock()
+        transport.installed_binary_version.return_value = artifacts.name
         transport.stage.side_effect = lambda host, archive, version, bootstrap: (
             Path(host["home"]) / "nativelink/releases" / version)
         prepared = self.root / "prepared-config"
@@ -338,6 +351,82 @@ class ConfigReleaseMixin:
                          [("headcrash", "preflight", prepared), ("headcrash", "deploy", prepared)])
         transport.config_changed.assert_called_once()
         self.assertEqual(transport.config_changed.call_args.args[0]["name"], "headcrash")
+
+    def test_config_rollout_with_no_changed_hosts_exits_skipped(self):
+        hosts = copy.deepcopy(self.fleet["hosts"])
+        releases = {host["name"]: self.root / host["name"] for host in hosts}
+        transport = Mock()
+        transport.config_changed.return_value = False
+        marker = self.root / "skipped"
+        with patch.object(controller, "fleet_ready"), \
+                patch.dict(os.environ, {"NATIVELINK_WORKER_SKIP_FILE": str(marker)}):
+            with self.assertRaises(SystemExit) as raised:
+                controller.rollout(hosts, releases, transport, Mock(), "ABCDE12345",
+                                   self.root / "pending.json", mode="config")
+        self.assertEqual(raised.exception.code, worker_policy.SKIPPED)
+        self.assertIn("unchanged", marker.read_text())
+        transport.install.assert_not_called()
+
+    def test_config_release_refuses_unshipped_binary_change(self):
+        repo = self.root / "selection-repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        git("init")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        hosts_file = repo / selection.INVENTORY
+        hosts_file.parent.mkdir(parents=True)
+        hosts_file.write_text(json.dumps({"hosts": [{"name": "one", "slots": 1}]}))
+        binary_file = repo / selection.PREFIX / "build-worker.sh"
+        binary_file.write_text("v1\n")
+        git("add", ".")
+        git("commit", "-m", "baseline")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Binary commit followed by a config-only commit.
+        binary_file.write_text("v2\n")
+        git("add", ".")
+        git("commit", "-m", "binary change")
+        binary_sha = git("rev-parse", "HEAD")
+
+        hosts_file.write_text(json.dumps({"hosts": [{"name": "one", "slots": 2}]}))
+        git("add", ".")
+        git("commit", "-m", "config change")
+        config_sha = git("rev-parse", "HEAD")
+
+        # Host still on base_sha: binary change is unshipped -> refused.
+        with self.assertRaisesRegex(RuntimeError, r"unshipped binary change.*NATIVELINK_RELEASE=1"):
+            selection.require_no_unshipped_binary(
+                repo, f"102-{config_sha}", {"one": f"100-{base_sha}"})
+        # Host already on binary_sha: only config changed since -> allowed.
+        selection.require_no_unshipped_binary(
+            repo, f"102-{config_sha}", {"one": f"101-{binary_sha}"})
+
+        # controller.main checks installed_binary_version before staging any host.
+        artifacts = self.controller_artifacts("config")
+        transport = Mock()
+        transport.installed_binary_version.return_value = f"100-{base_sha}"
+        with patch.object(controller, "controller_state_dir", return_value=self.root), \
+                patch.object(controller, "Scheduler"), \
+                patch.object(controller, "Transport", return_value=transport), \
+                patch.object(controller, "fleet_ready"), \
+                patch.object(selection, "classify_range", return_value="binary"):
+            with self.assertRaisesRegex(RuntimeError, r"unshipped binary change.*NATIVELINK_RELEASE=1"):
+                controller.main(self.controller_args(artifacts, "config"))
+        transport.stage.assert_not_called()
+
+    def test_config_release_differing_files_detects_symlink_and_digest_mismatch(self):
+        instance = self.linux_transaction()
+        self.assertEqual(config_release.differing_files(instance), [])
+        target = instance.root / "elsewhere.json5"
+        config_path = instance.installed_path(instance.config)
+        target.write_bytes(config_path.read_bytes())
+        config_path.unlink()
+        config_path.symlink_to(target)
+        self.assertEqual(config_release.differing_files(instance), [instance.config])
+        self.assertFalse(config_release.matches(instance))
 
     def test_controller_main_rejects_wrong_artifact_mode_in_both_directions(self):
         for artifact_mode, selected_mode in (("binary", "config"), ("config", "binary")):

@@ -13,13 +13,19 @@ import tempfile
 from bundle import digest, verify
 
 
-def matches(installation):
-    files = installation.release / "hosts" / installation.host["name"]
-    return all(
-        (installed := installation.installed_path(candidate.name)).is_file()
-        and not installed.is_symlink() and digest(installed) == digest(candidate)
-        for candidate in files.iterdir()
-    )
+def differing_files(installation, release_dir=None):
+    files = (release_dir or installation.release) / "hosts" / installation.host["name"]
+    return [
+        candidate.name
+        for candidate in sorted(files.iterdir())
+        if not (installed := installation.installed_path(candidate.name)).is_file()
+        or installed.is_symlink()
+        or digest(installed) != digest(candidate)
+    ]
+
+
+def matches(installation, release_dir=None):
+    return not differing_files(installation, release_dir)
 
 
 def require_binary(installation, manifest):

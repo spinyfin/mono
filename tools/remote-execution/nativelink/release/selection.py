@@ -1,6 +1,7 @@
 """Conservative release classification: only known configuration inputs avoid a build."""
 
 import json
+import re
 import subprocess
 import sys
 
@@ -50,13 +51,59 @@ def select(paths, inventories=None):
     return "config"
 
 
+def version_commit(version):
+    if version == "imported":
+        return None
+    if not re.fullmatch(r"[0-9]+-[a-f0-9]{40}", version):
+        raise ValueError(f"Invalid worker release version: {version!r}")
+    return version.split("-", 1)[1]
+
+
+def read_inventories(repo, base_rev, target_rev):
+    return [
+        subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{INVENTORY}"],
+                       check=True, capture_output=True, text=True).stdout
+        for rev in (base_rev, target_rev)
+    ]
+
+
+def classify_range(repo, base_rev, target_rev):
+    changed = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--name-only", "--no-renames", base_rev, target_rev],
+        check=True, capture_output=True, text=True).stdout.splitlines()
+    inventories = read_inventories(repo, base_rev, target_rev) if INVENTORY in changed else None
+    return select(changed, inventories)
+
+
+def require_no_unshipped_binary(repo, target_version, installed_binary_versions):
+    target_commit = version_commit(target_version)
+    checked = {}
+    for host_name, binary_version in installed_binary_versions.items():
+        base_commit = version_commit(binary_version)
+        if base_commit is None:
+            raise RuntimeError(
+                f"Cannot verify config release against unmanaged host {host_name} "
+                f"({binary_version}); run NATIVELINK_RELEASE=1"
+            )
+        if base_commit == target_commit:
+            continue
+        if base_commit not in checked:
+            try:
+                checked[base_commit] = classify_range(repo, base_commit, target_commit)
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or error.stdout).strip()
+                raise RuntimeError(
+                    f"Cannot verify unshipped binary changes between {binary_version} and "
+                    f"{target_version} on {host_name}: {detail or error}; run NATIVELINK_RELEASE=1"
+                ) from error
+        if checked[base_commit] == "binary":
+            raise RuntimeError(
+                f"Refusing config release {target_version}: unshipped binary change since "
+                f"{host_name}'s installed binary {binary_version}; run NATIVELINK_RELEASE=1"
+            )
+
+
 if __name__ == "__main__":
     changed = sys.stdin.read().splitlines()
-    inventories = None
-    if INVENTORY in changed:
-        inventories = [
-            subprocess.run(["git", "-C", sys.argv[1], "show", f"{rev}:{INVENTORY}"],
-                           check=True, capture_output=True, text=True).stdout
-            for rev in ("HEAD^", "HEAD")
-        ]
+    inventories = read_inventories(sys.argv[1], "HEAD^", "HEAD") if INVENTORY in changed else None
     print(select(changed, inventories))
