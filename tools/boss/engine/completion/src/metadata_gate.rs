@@ -517,7 +517,7 @@ impl WorkerCompletionHandler {
     /// machinery) as the authoritative PR identifier — never
     /// branch-search — and verifies "this run contributed" by
     /// comparing the bound PR's current head SHA against the
-    /// snapshot in `execution.pr_head_before`. See [`Self::on_execution_started`]
+    /// separate nudge baseline (initially `execution.pr_head_before`). See [`Self::on_execution_started`]
     /// for the snapshot path.
     pub(super) async fn evaluate_sha_delta_gate(
         &self,
@@ -567,7 +567,14 @@ impl WorkerCompletionHandler {
             }
             _ => return ShaDeltaGateOutcome::Inapplicable,
         };
-        let pr_head_before = match execution.pr_head_before.as_deref() {
+        let baseline = match self.work_db.execution_pr_nudge_baseline(execution_id) {
+            Ok(head) => head,
+            Err(err) => {
+                tracing::warn!(execution_id, ?err, "sha-delta gate: cannot read nudge baseline");
+                return ShaDeltaGateOutcome::Inapplicable;
+            }
+        };
+        let pr_head_before = match baseline.as_deref() {
             Some(s) if !s.is_empty() => s.to_owned(),
             _ => {
                 tracing::debug!(

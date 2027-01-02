@@ -13,6 +13,9 @@ impl WorkerCompletionHandler {
         if let Err(err) = self.snapshot_bound_pr(execution_id, true).await {
             tracing::warn!(execution_id, ?err, "execution_started snapshot failed");
         }
+        if let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id) {
+            tracing::error!(execution_id, ?err, "execution_started could not pin starting commit");
+        }
     }
 
     /// Record the bound PR's current head before the recovery pointer is created.

@@ -2003,35 +2003,6 @@ impl WorkDb {
         Ok(seen.unwrap_or(0) != 0)
     }
 
-    /// Forget the recorded `pr_head_before`, so a stale snapshot from an
-    /// earlier attempt cannot become the floor of a later one.
-    pub fn clear_execution_pr_head_before(&self, execution_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        let affected = conn.execute(
-            "UPDATE work_executions SET pr_head_before = NULL WHERE id = ?1",
-            params![execution_id],
-        )?;
-        if affected == 0 {
-            bail!("unknown execution: {execution_id}");
-        }
-        Ok(())
-    }
-
-    pub fn set_execution_pr_head_before(&self, execution_id: &str, sha: &str) -> Result<()> {
-        if sha.is_empty() {
-            bail!("set_execution_pr_head_before: sha must be non-empty");
-        }
-        let conn = self.connect()?;
-        let affected = conn.execute(
-            "UPDATE work_executions SET pr_head_before = ?2 WHERE id = ?1",
-            params![execution_id, sha],
-        )?;
-        if affected == 0 {
-            bail!("unknown execution: {execution_id}");
-        }
-        Ok(())
-    }
-
     /// Stamp `revision_stop_contributed_head` to record that
     /// `on_stop_inner`'s SHA-delta `Contributed` arm observed `sha` as the
     /// current PR head for a `revision_implementation` execution. Used by
@@ -2082,13 +2053,9 @@ impl WorkDb {
         Ok(head)
     }
 
-    /// Stamp `pr_head_baseline_absorbed` for `execution_id`, recording that
-    /// `on_stop_inner`'s parent-push suppression path has rewritten
-    /// `pr_head_before` to a head movement it attributed to the
-    /// concurrently-active parent worker rather than to this revision's own
-    /// push. Never cleared for the life of the execution — once the
-    /// baseline has been absorbed once, every later SHA-delta comparison is
-    /// against that rewritten value, not the dispatch-time head, for good.
+    /// Preserve historical evidence that an outside/unknown movement was
+    /// observed during this run. New Stop handling stamps this atomically with
+    /// its separate nudge baseline; legacy absorbed starts remain untrusted.
     pub fn mark_execution_pr_head_baseline_absorbed(&self, execution_id: &str) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(
@@ -2098,11 +2065,8 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Whether `pr_head_before` has ever been rewritten by the parent-push
-    /// suppression path for `execution_id` — see
-    /// [`Self::mark_execution_pr_head_baseline_absorbed`]. `false` for any
-    /// execution that has never gone through that path (including
-    /// pre-migration rows, which default to 0).
+    /// Whether Stop observed unattributed movement during this run, including
+    /// old rows whose starting commit was overwritten before baselines split.
     pub fn execution_pr_head_baseline_absorbed(&self, execution_id: &str) -> Result<bool> {
         let absorbed: Option<i64> = self.query_opt(
             "SELECT pr_head_baseline_absorbed FROM work_executions WHERE id = ?1",

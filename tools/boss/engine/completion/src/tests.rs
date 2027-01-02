@@ -1451,6 +1451,8 @@ mod proposal_only_pr_reports;
 #[cfg(test)]
 mod recovery_authority;
 #[cfg(test)]
+mod repair_push_recovery;
+#[cfg(test)]
 mod review_skip_verdicts;
 #[cfg(test)]
 mod revision_delivery;

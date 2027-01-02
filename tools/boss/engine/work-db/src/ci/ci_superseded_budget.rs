@@ -496,6 +496,7 @@ mod tests {
         tx.commit().unwrap();
         drop(conn);
 
+        db.clear_execution_pr_head_before(&execution.id).unwrap();
         db.set_execution_pr_head_before(&execution.id, "original").unwrap();
         db.record_execution_pr_head_after(&execution.id, "fix").unwrap();
         let mut conn = db.connect().unwrap();

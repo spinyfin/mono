@@ -81,8 +81,8 @@ impl WorkDb {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MergeIntentRepairEvidenceGap {
     /// A completed repair run finished at the commit, but a push the engine
-    /// attributed to another worker arrived during the run and replaced the
-    /// commit it started from.
+    /// could not attribute to this run arrived while it was working. This
+    /// includes legacy rows whose starting commit was overwritten.
     RunStartReplaced,
     /// A completed repair run finished at the commit and recorded no commit
     /// it started from.
@@ -229,7 +229,12 @@ fn connected(
 
 /// What one run of a repair revision recorded about the commit it left the
 /// PR at.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct RunRecord {
+    execution_id: String,
+    record_id: String,
+    record_table: String,
     completed: bool,
     /// Finished since the merge was requested and since the PR last left the
     /// merge queue.
@@ -277,7 +282,7 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                           AND CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at),
                     NULLIF(TRIM(e.pr_head_before), ''),
                     e.pr_head_baseline_absorbed != 0,
-                    TRIM(e.pr_head_after)
+                    TRIM(e.pr_head_after), e.id, a.id
              FROM {table} a JOIN work_executions e ON e.work_item_id = a.revision_task_id
              WHERE {ATTEMPT_IN_REQUEST}
                AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted')
@@ -299,6 +304,9 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                     start: row.get(2)?,
                     start_replaced: row.get(3)?,
                     finish: row.get(4)?,
+                    execution_id: row.get(5)?,
+                    record_id: row.get(6)?,
+                    record_table: table.into(),
                 })
             },
         )?;
@@ -315,7 +323,7 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                       AND CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at),
                 NULLIF(TRIM(e.pr_head_before), ''),
                 e.pr_head_baseline_absorbed != 0,
-                TRIM(e.pr_head_after)
+                TRIM(e.pr_head_after), e.id, t.id
          FROM tasks t JOIN work_executions e ON e.work_item_id = t.id
          WHERE {findings}
            AND e.kind = 'revision_implementation'
@@ -332,6 +340,9 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                 start: row.get(2)?,
                 start_replaced: row.get(3)?,
                 finish: row.get(4)?,
+                execution_id: row.get(5)?,
+                record_id: row.get(6)?,
+                record_table: "tasks".into(),
             })
         },
     )?;
@@ -344,15 +355,30 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
 fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<MergeIntentRepairEvidenceGap>> {
     let mut missing = Vec::new();
     for run in runs_naming(conn, intent, head)? {
-        if let Some(reason) = run.missing() {
-            missing.push(reason);
-        } else if let Some(start) = run.start
-            && !connected(conn, intent, &start, &mut std::collections::HashSet::new())?
+        let reason = if let Some(reason) = run.missing() {
+            Some(reason)
+        } else if let Some(start) = run.start.as_ref()
+            && !connected(conn, intent, start, &mut std::collections::HashSet::new())?
         {
-            missing.push(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start });
+            Some(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start: start.clone() })
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            missing.push((reason, run));
         }
     }
-    if let Some(closest) = missing.into_iter().min() {
+    if let Some((closest, run)) = missing.into_iter().min_by(|(a, _), (b, _)| a.cmp(b)) {
+        tracing::warn!(
+            merge_intent_id = %intent.id,
+            execution_id = %run.execution_id,
+            record_table = %run.record_table,
+            record_id = %run.record_id,
+            start_head = ?run.start,
+            finish_head = %run.finish,
+            missing = closest.code(),
+            "merge intent: repair record breaks the approved commit chain",
+        );
         return Ok(Some(closest));
     }
     let scope = params![intent.work_item_id, intent.pr_url, intent.requested_at];

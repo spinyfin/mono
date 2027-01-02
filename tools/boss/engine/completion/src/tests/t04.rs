@@ -2850,12 +2850,12 @@ async fn on_stop_foreign_push_post_stop_does_not_finalize_revision() {
         cube.release_calls.lock().await.is_empty(),
         "no cube lease must be released when on_stop_inner suppresses Contributed",
     );
-    // The baseline must have been advanced to absorb the foreign push.
+    // Only the nudge baseline advances; the original start is retained.
     let execution = db.get_execution(&execution_id).unwrap();
     assert_eq!(
         execution.pr_head_before.as_deref(),
-        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
-        "on_stop_inner must absorb foreign push into pr_head_before baseline",
+        Some(head_before),
+        "on_stop_inner must preserve the starting commit",
     );
 }
 

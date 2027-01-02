@@ -421,12 +421,26 @@ fn a_run_whose_starting_commit_was_replaced_does_not_account_for_its_finish() {
     let fix = f.ci_fix(APPROVED);
     f.retire_on(&fix, FIX_1);
     let run = f.start(&fix, Some(FIX_1));
-    f.db.set_execution_pr_head_before(&run, OUTSIDE).unwrap();
-    f.db.mark_execution_pr_head_baseline_absorbed(&run).unwrap();
+    f.db.absorb_execution_pr_nudge_baseline(&run, OUTSIDE).unwrap();
+    assert_eq!(f.db.get_execution(&run).unwrap().pr_head_before.as_deref(), Some(FIX_1));
     f.complete(&run, FIX_2);
 
     assert!(!f.accounts_for(FIX_2));
-    assert_eq!(f.gap(FIX_2), Some(Gap::RunStartReplaced));
+    let log = crate::test_support::TraceLog::default();
+    {
+        let _capturing = log.install();
+        assert_eq!(f.gap(FIX_2), Some(Gap::RunStartReplaced));
+    }
+    assert_eq!(
+        log.count(&[
+            &f.intent.id,
+            &run,
+            &fix.attempt,
+            "ci_remediations",
+            "run_start_replaced"
+        ]),
+        1
+    );
 }
 
 #[test]

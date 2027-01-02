@@ -379,6 +379,10 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: execution::execution_pr_heads::MIGRATION_ID.into(),
+            apply: execution::execution_pr_heads::migrate,
+        },
+        Migration {
             id: churn_split_exemption::MIGRATION_ID.into(),
             apply: churn_split_exemption::migrate,
         },
