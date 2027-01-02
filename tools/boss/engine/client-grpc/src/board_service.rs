@@ -52,6 +52,7 @@ pub(crate) const POLICIES: &[MethodPolicy] = &[
         kill_switch: Some(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG),
     },
     MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/GetWorkItemDocumentStream"),
+    MethodPolicy::operator_device_rpc("/boss.client.v1.BoardService/SetDescriptionChecklistItem"),
     MethodPolicy {
         path: "/boss.client.v1.BoardService/ListAttachments",
         auth_mode: AuthMode::Standard,
@@ -181,6 +182,16 @@ pub trait BoardRuntime: Send + Sync {
     ) -> Result<AnswerOwnerQuestionResponse, Box<Status>> {
         let _ = (caller, request);
         Err(Status::unimplemented("answer-owner-questions/1 is not available").into())
+    }
+
+    /// Tick or untick one task-list item through the shared engine checklist path.
+    async fn set_description_checklist_item(
+        &self,
+        caller: BoardWriteCaller,
+        request: SetDescriptionChecklistItemRequest,
+    ) -> Result<WorkItem, Box<Status>> {
+        let _ = (caller, request);
+        Err(Status::unimplemented("set_description_checklist_item is not available").into())
     }
 
     /// List every screenshot for `work_item_id`'s revision family, newest
@@ -1112,6 +1123,38 @@ impl board_service_server::BoardService for Boards {
             .await
             .map_err(|error| *error)?;
         Ok(Response::new(response))
+    }
+
+    async fn set_description_checklist_item(
+        &self,
+        mut request: Request<SetDescriptionChecklistItemRequest>,
+    ) -> Result<Response<WorkItem>, Status> {
+        let caller = self.auth.authorize_operator(&mut request).map_err(|error| *error)?;
+        request
+            .get_ref()
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        crate::session_service::touch_caller(&self.auth.store, &caller, None)
+            .await
+            .map_err(|error| *error)?;
+        let write_caller = match caller {
+            CallerIdentity::RemotePairedDevice(device) => BoardWriteCaller::PairedDevice {
+                device_id: device.device_id,
+            },
+            CallerIdentity::LocalUnix {
+                credentials,
+                peer_class: LocalPeerClass::Operator,
+            } => BoardWriteCaller::LocalOperator { pid: credentials.pid },
+            _ => return Err(Status::permission_denied("operator access required")),
+        };
+        let item = self
+            .hub()
+            .map_err(|error| *error)?
+            .runtime()
+            .set_description_checklist_item(write_caller, request.into_inner())
+            .await
+            .map_err(|error| *error)?;
+        Ok(Response::new(item))
     }
 
     async fn list_attachments(

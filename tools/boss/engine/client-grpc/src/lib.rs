@@ -56,7 +56,8 @@ pub use boss_protocol_client::v1::{
     MergeWhenReadyRequest as ClientMergeWhenReadyRequest, MergeWhenReadyResponse as ClientMergeWhenReadyResponse,
     OwnerQuestion as ClientOwnerQuestion, OwnerQuestionAnswer as ClientOwnerQuestionAnswer,
     OwnerQuestionAnswerOutcome as ClientOwnerQuestionAnswerOutcome,
-    OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary, WorkItem as ClientWorkItem,
+    OwnerQuestionPerItemAnswer as ClientOwnerQuestionPerItemAnswer, ProductSummary,
+    SetDescriptionChecklistItemRequest as ClientSetDescriptionChecklistItemRequest, WorkItem as ClientWorkItem,
     owner_question_answer as client_owner_question_answer,
 };
 pub use coordinator_service::{CoordinatorRuntime, InstanceSnapshot};

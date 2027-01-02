@@ -214,3 +214,26 @@ fn stop_requires_a_generation_guard() {
     stop.generation_id.clear();
     assert_eq!(stop.validate(), Err(ValidationError::Missing("generation_id")));
 }
+
+#[test]
+fn set_description_checklist_item_requires_work_item_id_and_positive_line() {
+    let valid = v1::SetDescriptionChecklistItemRequest {
+        work_item_id: "task-1".into(),
+        line: 2,
+        checked: true,
+        seen_description: "# Heading\n- [ ] first\n- [ ] second\n".into(),
+    };
+    valid.validate().unwrap();
+
+    let mut missing_id = valid.clone();
+    missing_id.work_item_id.clear();
+    assert_eq!(missing_id.validate(), Err(ValidationError::Missing("work_item_id")));
+
+    let mut control_id = valid.clone();
+    control_id.work_item_id = "task\n1".into();
+    assert_eq!(control_id.validate(), Err(ValidationError::Invalid("work_item_id")));
+
+    let mut zero_line = valid;
+    zero_line.line = 0;
+    assert_eq!(zero_line.validate(), Err(ValidationError::Invalid("line")));
+}

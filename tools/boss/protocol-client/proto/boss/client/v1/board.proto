@@ -83,6 +83,11 @@ service BoardService {
   rpc ListAttachments(ListAttachmentsRequest) returns (ListAttachmentsResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Tick or untick one task-list item (`- [ ]`) in a task's description.
+  // Changes only the character between that item's brackets and never tells
+  // a running worker to re-read. Safe to repeat: setting the same state is a
+  // no-op returning the current WorkItem.
+  rpc SetDescriptionChecklistItem(SetDescriptionChecklistItemRequest) returns (WorkItem);
 }
 enum NavigatorSection {
   NAVIGATOR_SECTION_UNSPECIFIED = 0;
@@ -584,4 +589,13 @@ message Attachment {
 message ListAttachmentsResponse {
   repeated Attachment attachments = 1;
   optional uint64 next_offset = 2;
+}
+message SetDescriptionChecklistItemRequest {
+  string work_item_id = 1;
+  // 1-based line of the item's brackets within `seen_description`.
+  uint32 line = 2;
+  // The state wanted, not a toggle, so a repeat is harmless.
+  bool checked = 3;
+  // The whole description the caller was showing.
+  string seen_description = 4;
 }

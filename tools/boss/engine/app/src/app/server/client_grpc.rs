@@ -5,9 +5,9 @@ use crate::app::review_guide::{ReviewGuideOpenObservation, record_review_guide_o
 use boss_client_grpc::auth_interceptor::LocalPeerClass;
 use boss_client_grpc::{
     BoardChange, BoardRuntime, BoardWriteCaller, ClientAnswerOwnerQuestionRequest, ClientAnswerOwnerQuestionResponse,
-    ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse, ClientServer, ClientServerStart, EngineHealth,
-    EngineStatus, NavigatorProductSnapshot, ProductSummary, RunningServer, board_service, document as client_document,
-    review_guide as client_review_guide,
+    ClientMergeWhenReadyRequest, ClientMergeWhenReadyResponse, ClientServer, ClientServerStart,
+    ClientSetDescriptionChecklistItemRequest, EngineHealth, EngineStatus, NavigatorProductSnapshot, ProductSummary,
+    RunningServer, board_service, document as client_document, review_guide as client_review_guide,
 };
 use boss_feature_flags::{
     CLIENT_ANSWER_OWNER_QUESTIONS_FLAG, CLIENT_MERGE_WHEN_READY_FLAG, CLIENT_OWNER_QUESTIONS_FLAG,
@@ -417,6 +417,39 @@ impl BoardRuntime for AppBoardRuntime {
             )));
         }
         crate::app::review::execute_phone_answer_owner_question(&self.state, caller, request).await
+    }
+
+    async fn set_description_checklist_item(
+        &self,
+        caller: BoardWriteCaller,
+        request: ClientSetDescriptionChecklistItemRequest,
+    ) -> Result<boss_client_grpc::ClientWorkItem, Box<boss_client_grpc::Status>> {
+        let session_id = match &caller {
+            BoardWriteCaller::PairedDevice { device_id } => format!("device:{device_id}"),
+            BoardWriteCaller::LocalOperator { .. } => "local_operator".to_owned(),
+        };
+        let (_, item) = crate::app::description_checklist::set_item(
+            &self.state,
+            &self.state.work_db,
+            &session_id,
+            "client_grpc",
+            boss_protocol::rpc::SetDescriptionChecklistItem {
+                id: request.work_item_id,
+                line: request.line,
+                checked: request.checked,
+                seen_description: request.seen_description,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            crate::app::description_checklist::SetChecklistError::Disabled => Box::new(
+                boss_client_grpc::Status::unimplemented("Ticking checklist items is turned off."),
+            ),
+            crate::app::description_checklist::SetChecklistError::Failed(err) => {
+                Box::new(boss_client_grpc::Status::failed_precondition(format!("{err:#}")))
+            }
+        })?;
+        self.get_work_item(&crate::app::work_item_id(&item)).await
     }
 
     async fn list_attachments(
