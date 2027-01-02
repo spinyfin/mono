@@ -727,6 +727,9 @@ rust_test(
         "//tools/boss/engine/feature-flags:declaration_srcs",
     ],
     edition = "2024",
+    # RUST_TEST_NOCAPTURE puts the production scan's phase timings in every
+    # run's test log, including passing and timed-out runs, without --nocapture.
+    env = {"RUST_TEST_NOCAPTURE": "1"},
     deps = [
         ":app",
         "//tools/boss/engine/feature-flags",

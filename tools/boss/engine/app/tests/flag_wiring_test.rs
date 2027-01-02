@@ -110,7 +110,7 @@ fn every_production_declaration_is_joined_and_new_lookups_are_typed() {
         .join(std::env::var("TEST_WORKSPACE").unwrap_or_else(|_| "_main".into()))
         .join("tools/boss");
     let sources = flag_wiring_scan::sources(&root);
-    let scan = flag_wiring_scan::scan(&sources);
+    let scan = flag_wiring_scan::scan_production(&sources);
     assert!(!scan.declarations.is_empty(), "no declarations scanned");
     assert!(!scan.lookups.is_empty(), "no legacy consumers scanned");
     let errors = wiring_errors(&scan, ENGINE_DECLARATIONS, &ENGINE_FLAGS);
