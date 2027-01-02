@@ -486,7 +486,7 @@ async fn a_worker_whose_spawn_ack_was_lost_is_readopted_once_it_hooks() {
 /// which is the wrong-indicator class this whole path exists to end.
 #[tokio::test]
 async fn readoption_derives_the_awaiting_input_capability_from_the_runs_driver() {
-    assert_readoption_driver(None, "OpenAI Codex").await;
+    assert_readoption_driver(None, "").await;
 }
 
 #[tokio::test]
@@ -547,8 +547,9 @@ async fn assert_readoption_driver(launch_driver: Option<&str>, expected_label: &
         .expect("the re-adopted slot must carry a live-state entry");
     assert_eq!(
         state.model, expected_label,
-        "the label must name the run's resolved driver, not a hardcoded `claude`",
+        "adoption stamps the recorded launch model and leaves it empty when none is recorded",
     );
+    assert_eq!(state.observed_model, None);
     assert_eq!(
         state.shell_pid, 0,
         "a hook with no durable pid must still restore a provisional live-state entry",

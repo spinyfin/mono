@@ -143,13 +143,20 @@ async fn assert_fresh_launch_shows(slug: &str, model: &str) {
     start_worker(&spawner, input, Duration::from_secs(5)).await.unwrap();
 
     assert_eq!(spawner.db.get_execution(&execution.id).unwrap().model, None);
-    assert_eq!(spawner.live_states.get(SLOT).unwrap().model, model);
+    let live = spawner.live_states.get(SLOT).unwrap();
+    assert_eq!(live.model, model);
+    assert_eq!(live.driver.as_deref(), Some(slug));
+    assert_eq!(
+        live.observed_model, None,
+        "a non-empty launch model stays unconfirmed until the harness reports one"
+    );
 
     spawner
         .db
         .record_execution_launch_config(&execution.id, slug, model, None)
         .unwrap();
     assert_eq!(spawner.live_states.get(SLOT).unwrap().model, model);
+    assert_eq!(spawner.live_states.get(SLOT).unwrap().observed_model, None);
 }
 
 #[tokio::test]
@@ -230,14 +237,108 @@ async fn restart_during_spawn_confirmation_shows_the_model_from_launch_evidence(
     let live_states = adopt(&db, &execution.id).await;
 
     assert_eq!(live_states.get(SLOT).unwrap().model, OPENROUTER_MODEL);
+    assert_eq!(
+        live_states.get(SLOT).unwrap().observed_model,
+        None,
+        "adoption must not promote a launch fallback to confirmed"
+    );
 }
 
 #[tokio::test]
-async fn adoption_with_no_recorded_model_shows_unknown() {
+async fn adoption_with_no_recorded_model_leaves_model_empty() {
     let (_dir, db) = crate::test_support::open_db();
     let execution = running_execution(&db);
 
     let live_states = adopt(&db, &execution.id).await;
 
-    assert_eq!(live_states.get(SLOT).unwrap().model, "unknown");
+    let live = live_states.get(SLOT).unwrap();
+    assert_eq!(live.model, "");
+    assert_eq!(live.observed_model, None);
+}
+
+fn config_options(model: &str) -> Value {
+    json!([{"id": "model", "currentValue": model}])
+}
+
+#[tokio::test]
+async fn session_new_config_options_confirm_a_different_model() {
+    let live_states = LiveWorkerStateRegistry::default();
+    live_states.register_spawn_with_capabilities(
+        SLOT,
+        "run-confirm",
+        OPENROUTER_MODEL,
+        1,
+        None,
+        false,
+        crate::live_worker_state::LiveSpawnRouting::none().with_driver(Some("openrouter")),
+    );
+    let mut session = progress_session(driver("openrouter").as_ref(), "run-confirm");
+    let new = json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}});
+    feed(&mut *session, &live_states, 1, "to_agent", new);
+    let created = json!({
+        "id": 1,
+        "result": {"sessionId": "root", "configOptions": config_options("amazon/ergo-1.0")},
+    });
+    feed(&mut *session, &live_states, 2, "from_agent", created);
+    let live = live_states.get(SLOT).unwrap();
+    assert_eq!(live.model, OPENROUTER_MODEL);
+    assert_eq!(live.observed_model.as_deref(), Some("amazon/ergo-1.0"));
+}
+
+#[tokio::test]
+async fn usage_jsonl_updates_the_observed_model_mid_run() {
+    let live_states = LiveWorkerStateRegistry::default();
+    live_states.register_spawn(SLOT, "run-usage", OPENROUTER_MODEL, 1, None);
+    let mut session = progress_session(driver("openrouter").as_ref(), "run-usage");
+    handshake(&mut *session, &live_states);
+    assert_eq!(live_states.get(SLOT).unwrap().observed_model, None);
+
+    for event in session
+        .normalize_progress_events(&json!({
+            "session_id": "root",
+            "model": "amazon/ergo-1.0",
+            "is_subagent": false,
+            "is_compaction": false,
+        }))
+        .unwrap()
+    {
+        live_states.apply_event(SLOT, &event);
+    }
+    assert_eq!(
+        live_states.get(SLOT).unwrap().observed_model.as_deref(),
+        Some("amazon/ergo-1.0")
+    );
+
+    for event in session
+        .normalize_progress_events(&json!({
+            "session_id": "root",
+            "model": "global.amazon.ergo-1.0",
+            "is_subagent": false,
+            "is_compaction": false,
+        }))
+        .unwrap()
+    {
+        live_states.apply_event(SLOT, &event);
+    }
+    assert_eq!(
+        live_states.get(SLOT).unwrap().observed_model.as_deref(),
+        Some("global.amazon.ergo-1.0")
+    );
+
+    for event in session
+        .normalize_progress_events(&json!({
+            "session_id": "child",
+            "model": "ignored-subagent",
+            "is_subagent": true,
+            "is_compaction": false,
+        }))
+        .unwrap()
+    {
+        live_states.apply_event(SLOT, &event);
+    }
+    assert_eq!(
+        live_states.get(SLOT).unwrap().observed_model.as_deref(),
+        Some("global.amazon.ergo-1.0"),
+        "subagent usage must not replace the root-session model"
+    );
 }

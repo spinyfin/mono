@@ -1,5 +1,6 @@
 use super::*;
 use boss_acp_client::journal::{Direction, WireRecord};
+use boss_protocol::SessionStartSource;
 use serde_json::json;
 
 fn record(dir: Direction, line: Value) -> Value {
@@ -47,6 +48,234 @@ fn session_start_leaves_the_model_to_launch_data() {
         ))
         .unwrap();
     assert!(matches!(&events[0], WorkerEvent::SessionStart { model: None, .. }));
+}
+
+#[test]
+fn session_new_config_options_confirm_the_observed_model() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({
+                "id": 1,
+                "result": {
+                    "sessionId": "root",
+                    "configOptions": [{"id": "model", "currentValue": "amazon/ergo-1.0"}]
+                }
+            }),
+        ))
+        .unwrap();
+    match &events[0] {
+        WorkerEvent::SessionStart { model, source, .. } => {
+            assert_eq!(model.as_deref(), Some("amazon/ergo-1.0"));
+            assert_eq!(*source, SessionStartSource::Startup);
+        }
+        other => panic!("expected SessionStart, got {other:?}"),
+    }
+}
+
+#[test]
+fn set_config_option_and_usage_jsonl_update_the_observed_model() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    start(&mut session);
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 9, "method": "session/set_config_option", "params": {"sessionId": "root"}}),
+        ))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({
+                "id": 9,
+                "result": {"configOptions": [{"id": "model", "currentValue": "amazon/ergo-1.0"}]}
+            }),
+        ))
+        .unwrap();
+    match &events[0] {
+        WorkerEvent::SessionStart { model, source, .. } => {
+            assert_eq!(model.as_deref(), Some("amazon/ergo-1.0"));
+            assert_eq!(*source, SessionStartSource::Resume);
+        }
+        other => panic!("expected SessionStart, got {other:?}"),
+    }
+
+    let events = session
+        .normalize_progress_events(&json!({
+            "session_id": "root",
+            "model": "global.amazon.ergo-1.0",
+            "is_subagent": false,
+            "is_compaction": false,
+        }))
+        .unwrap();
+    match &events[0] {
+        WorkerEvent::SessionStart { model, source, .. } => {
+            assert_eq!(model.as_deref(), Some("global.amazon.ergo-1.0"));
+            assert_eq!(*source, SessionStartSource::Resume);
+        }
+        other => panic!("expected SessionStart, got {other:?}"),
+    }
+
+    let ignored = session
+        .normalize_progress_events(&json!({
+            "session_id": "root",
+            "model": "compaction-model",
+            "is_subagent": false,
+            "is_compaction": true,
+        }))
+        .unwrap();
+    assert!(ignored.is_empty());
+}
+
+#[test]
+fn restored_journal_reconfirms_the_stored_model_once() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({
+                "id": 1,
+                "result": {
+                    "sessionId": "root",
+                    "configOptions": [{"id": "model", "currentValue": "amazon/ergo-1.0"}]
+                }
+            }),
+        ))
+        .unwrap();
+    let snapshot = session.resume_state().unwrap();
+    let mut resumed = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    resumed.restore_resume_state(&snapshot).unwrap();
+    let events = resumed
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 2, "method": "session/prompt", "params": {"sessionId": "root", "prompt": []}}),
+        ))
+        .unwrap();
+    match events
+        .iter()
+        .find(|event| matches!(event, WorkerEvent::SessionStart { .. }))
+    {
+        Some(WorkerEvent::SessionStart { model, source, .. }) => {
+            assert_eq!(model.as_deref(), Some("amazon/ergo-1.0"));
+            assert_eq!(*source, SessionStartSource::Resume);
+        }
+        other => panic!("expected restored SessionStart, got {other:?}"),
+    }
+    let later = resumed
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({"method": "session/update", "params": {"sessionId": "root", "update": {"sessionUpdate": "agent_message_chunk"}}}),
+        ))
+        .unwrap();
+    assert!(
+        later
+            .iter()
+            .all(|event| !matches!(event, WorkerEvent::SessionStart { .. })),
+        "restored model must not re-emit on every later event"
+    );
+}
+
+#[test]
+fn set_config_option_request_value_confirms_when_result_omits_config_options() {
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig::default());
+    start(&mut session);
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({
+                "id": 9,
+                "method": "session/set_config_option",
+                "params": {"sessionId": "root", "configId": "model", "value": "amazon/ergo-1.0"}
+            }),
+        ))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(Direction::FromAgent, json!({"id": 9, "result": {}})))
+        .unwrap();
+    match &events[0] {
+        WorkerEvent::SessionStart { model, source, .. } => {
+            assert_eq!(model.as_deref(), Some("amazon/ergo-1.0"));
+            assert_eq!(*source, SessionStartSource::Resume);
+        }
+        other => panic!("expected SessionStart, got {other:?}"),
+    }
+}
+
+#[test]
+fn session_new_drains_sibling_usage_jsonl() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = dir.path().join("acp-journal.jsonl");
+    std::fs::write(&journal, "").unwrap();
+    std::fs::write(
+        dir.path().join("usage.jsonl"),
+        "{\"session_id\":\"root\",\"model\":\"amazon/ergo-1.0\",\"is_subagent\":false,\"is_compaction\":false}\n",
+    )
+    .unwrap();
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig {
+        transcript_path: Some(journal),
+        ..ProgressSessionConfig::default()
+    });
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    let events = session
+        .normalize_progress_events(&record(
+            Direction::FromAgent,
+            json!({"id": 1, "result": {"sessionId": "root"}}),
+        ))
+        .unwrap();
+    let confirmed = events.iter().find_map(|event| match event {
+        WorkerEvent::SessionStart { model: Some(model), .. } => Some(model.as_str()),
+        _ => None,
+    });
+    assert_eq!(confirmed, Some("amazon/ergo-1.0"));
+}
+
+#[test]
+fn usage_sidecar_is_not_consumed_before_the_root_session_exists() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let journal = dir.path().join("acp-journal.jsonl");
+    std::fs::write(&journal, "").unwrap();
+    std::fs::write(
+        dir.path().join("usage.jsonl"),
+        "{\"session_id\":\"root\",\"model\":\"amazon/ergo-1.0\",\"is_subagent\":false,\"is_compaction\":false}\n",
+    )
+    .unwrap();
+    let mut session = progress::OpencodeProgress::new(&ProgressSessionConfig {
+        transcript_path: Some(journal),
+        ..ProgressSessionConfig::default()
+    });
+    session
+        .normalize_progress_events(&record(
+            Direction::ToAgent,
+            json!({"id": 1, "method": "session/new", "params": {"cwd": "/workspace"}}),
+        ))
+        .unwrap();
+    let before_handshake = session.resume_state().unwrap();
+    assert_eq!(
+        before_handshake
+            .get("usage_bytes")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        0,
+        "usage.jsonl must wait for session/new before any byte is consumed"
+    );
 }
 
 #[test]

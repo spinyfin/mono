@@ -615,10 +615,10 @@ struct WorkerSlotView: View, @MainActor Equatable {
     }
 
     /// Compact third header line: product · project · `T<n>` · `repo#n`,
-    /// followed by the running driver and model (`OpenRouter · Ergo 1.0`).
-    /// Single line; the project truncates before the work id, PR, or driver
-    /// and model. Omitted entirely when the pane has neither work links nor
-    /// a worker identity.
+    /// followed by the running driver and confirmed model (`OpenRouter · Ergo 1.0`).
+    /// Single line; the project truncates first, then a long model id
+    /// (middle ellipsis), then the work id and PR. Omitted entirely when
+    /// the pane has neither work links nor a worker identity.
     @ViewBuilder
     private var slotMetadataLine: some View {
         let links = snapshot.headerWorkLinks
@@ -689,8 +689,8 @@ struct WorkerSlotView: View, @MainActor Equatable {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(4)
+                    .truncationMode(.middle)
+                    .layoutPriority(2)
                     .help(identity.tooltip ?? text)
                     .accessibilityLabel(identity.accessibilityLabel ?? text)
             }

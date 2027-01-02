@@ -638,6 +638,7 @@ extension EngineClient {
             slotId: slotId,
             runId: runId,
             model: model,
+            observedModel: payload["observed_model"] as? String,
             shellPid: shellPid,
             lastEventAt: payload["last_event_at"] as? String,
             currentTool: payload["current_tool"] as? String,

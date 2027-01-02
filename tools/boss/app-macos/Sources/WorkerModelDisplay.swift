@@ -50,11 +50,7 @@ enum WorkerModelDisplay {
         let candidate = stripProviderPrefixes(lower)
         if let name = exactNames[candidate] { return name }
         if candidate == "ergo-1.0" { return "Ergo 1.0" }
-        if candidate.hasPrefix("deepseek/deepseek-v4.1-flash")
-            || candidate.hasPrefix("deepseek-v4.1-flash")
-        {
-            return "DeepSeek V4.1 Flash"
-        }
+        if let name = deepseekFlashName(candidate) { return name }
         if let name = claudeName(candidate) { return name }
         if let name = gptName(candidate) { return name }
         if let name = namedVersionedFamily(candidate, family: "grok") { return name }
@@ -63,9 +59,11 @@ enum WorkerModelDisplay {
     }
 
     /// The exact model id reported by the engine, for the tooltip and details
-    /// popover. `nil` when the engine has not reported one yet.
+    /// popover. `nil` when the engine has not reported one yet, including
+    /// placeholder markers such as `unknown`.
     static func modelID(_ raw: String?) -> String? {
         guard let trimmed = trimmed(raw) else { return nil }
+        if unknownMarkers.contains(trimmed.lowercased()) { return nil }
         return trimmed
     }
 
@@ -90,6 +88,30 @@ enum WorkerModelDisplay {
         return result
     }
 
+    /// DeepSeek V4.1 Flash only by its exact id, or that id plus a numeric
+    /// date suffix. Variants such as `deepseek-v4.1-flash-lite` stay verbatim.
+    private static func deepseekFlashName(_ candidate: String) -> String? {
+        let ids = [
+            "deepseek/deepseek-v4.1-flash-1214",
+            "deepseek-v4.1-flash-1214",
+        ]
+        for id in ids {
+            if candidate == id { return "DeepSeek V4.1 Flash" }
+            let prefix = id + "-"
+            if candidate.hasPrefix(prefix) {
+                let rest = candidate.dropFirst(prefix.count)
+                if !rest.isEmpty, rest.allSatisfy(\.isNumber) {
+                    return "DeepSeek V4.1 Flash"
+                }
+            }
+        }
+        return nil
+    }
+
+    private static let effortSuffixes: Set<String> = [
+        "high", "low", "medium", "xhigh", "max",
+    ]
+
     private static func claudeName(_ value: String) -> String? {
         guard value.hasPrefix("claude-") else { return nil }
         let rest = value.dropFirst("claude-".count)
@@ -97,11 +119,43 @@ enum WorkerModelDisplay {
         guard let family = parts.first, ["opus", "sonnet", "haiku", "fable"].contains(family) else {
             return nil
         }
-        let version = parts.dropFirst().prefix(2).filter { token in
-            token.allSatisfy(\.isNumber)
+        var versions: [String] = []
+        for raw in parts.dropFirst() {
+            let token = stripBracketSuffix(raw)
+            if token.isEmpty { continue }
+            if isEightDigitDate(token) { continue }
+            if effortSuffixes.contains(token) { continue }
+            guard isNumericVersion(token) else { return nil }
+            versions.append(token)
         }
         let base = family.prefix(1).uppercased() + family.dropFirst()
-        return version.isEmpty ? base : "\(base) \(version.joined(separator: "."))"
+        return versions.isEmpty ? base : "\(base) \(versions.joined(separator: "."))"
+    }
+
+    /// Strip a trailing `[1m]` / `[200k]` context-window suffix from a token.
+    private static func stripBracketSuffix(_ token: String) -> String {
+        guard let bracket = token.firstIndex(of: "["), token.hasSuffix("]") else { return token }
+        let inner = token[token.index(after: bracket)..<token.index(before: token.endIndex)]
+        let allowed = inner.allSatisfy { $0.isNumber || $0 == "k" || $0 == "m" || $0 == "K" || $0 == "M" }
+        return allowed ? String(token[..<bracket]) : token
+    }
+
+    private static func isEightDigitDate(_ token: String) -> Bool {
+        token.count == 8 && token.allSatisfy(\.isNumber)
+    }
+
+    private static func isNumericVersion(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        var sawDigit = false
+        for character in token {
+            if character.isNumber {
+                sawDigit = true
+                continue
+            }
+            if character == "." { continue }
+            return false
+        }
+        return sawDigit
     }
 
     private static func gptName(_ value: String) -> String? {

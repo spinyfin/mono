@@ -25,7 +25,10 @@ struct WorkerLiveState {
 
     let slotId: Int
     let runId: String
+    /// Requested launch model. The pane header uses `observedModel`.
     let model: String
+    /// Model the driver or harness actually reported. `nil` until confirmed.
+    let observedModel: String?
     let shellPid: Int32
     /// ISO-8601 timestamp of the most recent hook event. Deliberately
     /// excluded from `==`/`hash(into:)` below — see the note there.
@@ -141,6 +144,7 @@ struct WorkerLiveState {
         slotId: Int,
         runId: String,
         model: String,
+        observedModel: String? = nil,
         shellPid: Int32,
         lastEventAt: String?,
         currentTool: String?,
@@ -181,6 +185,7 @@ struct WorkerLiveState {
         self.slotId = slotId
         self.runId = runId
         self.model = model
+        self.observedModel = observedModel
         self.shellPid = shellPid
         self.lastEventAt = lastEventAt
         self.currentTool = currentTool
@@ -264,6 +269,7 @@ extension WorkerLiveState: Hashable {
             && lhs.slotId == rhs.slotId
             && lhs.runId == rhs.runId
             && lhs.model == rhs.model
+            && lhs.observedModel == rhs.observedModel
             && lhs.shellPid == rhs.shellPid
             && lhs.currentTool == rhs.currentTool
             && lhs.activity == rhs.activity
@@ -302,6 +308,7 @@ extension WorkerLiveState: Hashable {
         hasher.combine(slotId)
         hasher.combine(runId)
         hasher.combine(model)
+        hasher.combine(observedModel)
         hasher.combine(shellPid)
         hasher.combine(currentTool)
         hasher.combine(activity)

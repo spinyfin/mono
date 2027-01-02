@@ -280,7 +280,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
     private static let renderedLiveStateFieldNames: Set<String> = [
         "name",
         "driver",
-        "model",
+        "observedModel",
         "activity",
         "liveStatus",
         "recoveryReason",
@@ -313,6 +313,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
     private static let nonRenderedLiveStateFieldNames: Set<String> = [
         "slotId",
         "runId",
+        "model",
         "shellPid",
         "currentTool",
         "lastToolEndedAt",
@@ -378,6 +379,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         let variants: [WorkerLiveState] = [
             Self.makeLiveState(slotId: 9),
             Self.makeLiveState(runId: "exec-other"),
+            Self.makeLiveState(model: "launch-only"),
             Self.makeLiveState(shellPid: 99),
             Self.makeLiveState(currentTool: "Bash"),
             Self.makeLiveState(lastToolEndedAt: "2026-09-01T00:00:00Z"),
@@ -487,7 +489,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         let flips: [(String, WorkerLiveState)] = [
             ("name", Self.makeLiveState(name: "Worf")),
             ("driver", Self.makeLiveState(driver: "openrouter")),
-            ("model", Self.makeLiveState(model: "amazon/ergo-1.0")),
+            ("observedModel", Self.makeLiveState(observedModel: "amazon/ergo-1.0")),
             ("activity", Self.makeLiveState(activity: .idle)),
             ("liveStatus", Self.makeLiveState(liveStatus: "something else")),
             ("recoveryReason", Self.makeLiveState(recoveryStatus: "recovering from API error")),
@@ -1011,7 +1013,21 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         XCTAssertEqual(WorkerModelDisplay.modelName("amazon-bedrock/global.amazon.ergo-1.0"), "Ergo 1.0")
         XCTAssertEqual(WorkerModelDisplay.modelName("deepseek/deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash")
         XCTAssertEqual(WorkerModelDisplay.modelName("openrouter/deepseek/deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash")
+        XCTAssertEqual(
+            WorkerModelDisplay.modelName("deepseek/deepseek-v4.1-flash-1214-20250101"),
+            "DeepSeek V4.1 Flash"
+        )
+        XCTAssertEqual(
+            WorkerModelDisplay.modelName("deepseek-v4.1-flash-lite"),
+            "deepseek-v4.1-flash-lite"
+        )
         XCTAssertEqual(WorkerModelDisplay.modelName("claude-opus-4-7"), "Opus 4.7")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-sonnet-5.5"), "Sonnet 5.5")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-opus-5.5"), "Opus 5.5")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-sonnet-4-6[1m]"), "Sonnet 4.6")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-sonnet-4-20250514"), "Sonnet 4")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-sonnet-5-5-high"), "Sonnet 5.5")
+        XCTAssertEqual(WorkerModelDisplay.modelName("claude-sonnet-4-6-experimental"), "claude-sonnet-4-6-experimental")
         XCTAssertEqual(WorkerModelDisplay.modelName("gpt-6.1-sol"), "GPT-6.1 Sol")
         XCTAssertEqual(WorkerModelDisplay.modelName("some-vendor/new-model-9"), "some-vendor/new-model-9")
         XCTAssertNil(WorkerModelDisplay.modelName(""))
@@ -1019,8 +1035,20 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         XCTAssertNil(WorkerModelDisplay.modelName("unknown"))
     }
 
+    func testModelIDOmitsUnknownMarkers() {
+        XCTAssertNil(WorkerModelDisplay.modelID("unknown"))
+        XCTAssertNil(WorkerModelDisplay.modelID("Unknown driver"))
+        XCTAssertEqual(WorkerModelDisplay.modelID("amazon/ergo-1.0"), "amazon/ergo-1.0")
+        let identity = WorkerModelIdentity(driver: "bedrock", model: "unknown")
+        XCTAssertNil(identity.exactModelID)
+        XCTAssertEqual(identity.displayText, "Bedrock")
+        XCTAssertEqual(identity.tooltip, "Bedrock")
+    }
+
     func testHeaderIdentityShowsDriverAndModelAndDriverOnlyBeforeKnown() {
-        let openRouter = Self.makeLiveState(model: "amazon/ergo-1.0", driver: "openrouter")
+        let openRouter = Self.makeLiveState(
+            model: "opus", observedModel: "amazon/ergo-1.0", driver: "openrouter"
+        )
         let openRouterSnap = WorkerSlotSnapshot.build(
             slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: openRouter
         )
@@ -1029,13 +1057,15 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         XCTAssertEqual(openRouterSnap.workerIdentity?.accessibilityLabel, "Driver OpenRouter, model Ergo 1.0")
         XCTAssertTrue(openRouterSnap.hasHeaderMetadataLine)
 
-        let bedrock = Self.makeLiveState(model: "global.amazon.ergo-1.0", driver: "bedrock")
+        let bedrock = Self.makeLiveState(
+            model: "opus", observedModel: "global.amazon.ergo-1.0", driver: "bedrock"
+        )
         let bedrockSnap = WorkerSlotSnapshot.build(
             slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: bedrock
         )
         XCTAssertEqual(bedrockSnap.workerIdentity?.displayText, "Bedrock · Ergo 1.0")
 
-        let pending = Self.makeLiveState(model: "", driver: "openrouter")
+        let pending = Self.makeLiveState(model: "amazon/ergo-1.0", observedModel: nil, driver: "openrouter")
         let pendingSnap = WorkerSlotSnapshot.build(
             slot: WorkerSlot(slotId: 1, runId: "exec-1"), liveState: pending
         )
@@ -1048,10 +1078,18 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         let client = EngineClient(socketPath: "/tmp/driver-parse-\(UUID().uuidString).sock")
         let live = try XCTUnwrap(client.parseWorkerLiveState([
             "slot_id": 1, "run_id": "run-driver", "model": "amazon/ergo-1.0",
+            "observed_model": "amazon/ergo-1.0",
             "driver": "openrouter", "activity": "working",
         ]))
         XCTAssertEqual(live.driver, "openrouter")
+        XCTAssertEqual(live.observedModel, "amazon/ergo-1.0")
         XCTAssertEqual(WorkerSlotLiveSlice(live).workerIdentity.displayText, "OpenRouter · Ergo 1.0")
+        let launchOnly = try XCTUnwrap(client.parseWorkerLiveState([
+            "slot_id": 3, "run_id": "run-launch", "model": "amazon/ergo-1.0",
+            "driver": "openrouter", "activity": "spawning",
+        ]))
+        XCTAssertNil(launchOnly.observedModel)
+        XCTAssertEqual(WorkerSlotLiveSlice(launchOnly).workerIdentity.displayText, "OpenRouter")
         let pending = try XCTUnwrap(client.parseWorkerLiveState([
             "slot_id": 2, "run_id": "run-pending", "driver": "bedrock", "activity": "spawning",
         ]))
@@ -1294,6 +1332,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
         slotId: Int = 1,
         runId: String = "exec-1",
         model: String = "m",
+        observedModel: String? = nil,
         shellPid: Int32 = 1,
         lastEventAt: String? = "t",
         currentTool: String? = nil,
@@ -1332,6 +1371,7 @@ final class WorkerSlotSnapshotTests: XCTestCase {
             slotId: slotId,
             runId: runId,
             model: model,
+            observedModel: observedModel,
             shellPid: shellPid,
             lastEventAt: lastEventAt,
             currentTool: currentTool,

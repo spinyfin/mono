@@ -194,13 +194,19 @@ pub struct LiveWorkerState {
     #[serde(default)]
     pub name: String,
     pub run_id: String,
-    /// Model identifier the worker is running on, e.g. `opus` (the
-    /// family alias the engine defaults to) or a full slug such as
-    /// `claude-opus-4-7`. Initially the engine-launched default; once a
-    /// `SessionStart` hook payload carries `model`, the reducer overwrites
-    /// this with that authoritative value. Absent model on the hook
-    /// (Codex stdout `thread.started`) leaves the launch default in place.
+    /// Requested launch model (what the engine asked the driver to run),
+    /// e.g. `opus` or `claude-opus-4-7`. Distinct from
+    /// [`Self::observed_model`]: spawn and adoption seed this from
+    /// configuration, and a later driver report does not overwrite it.
+    /// The worker pane header must not treat this as confirmed.
     pub model: String,
+    /// Model identifier actually reported by the driver or harness after
+    /// launch. `None` until a `SessionStart` hook, ACP `session/new` /
+    /// `session/set_config_option` result, or root-session `usage.jsonl`
+    /// record confirms it. Spawn and adoption leave this unset even when
+    /// a launch or configuration value is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<String>,
     /// Driver slug the worker actually runs on (e.g. `"claude"`, `"codex"`,
     /// `"bedrock"`, `"openrouter"`). Surfaced so the app can name the driver
     /// without inferring it from the model id. `None` for payloads from an
@@ -514,9 +520,9 @@ impl LiveWorkerState {
 
 impl LiveWorkerState {
     /// Initial state for a freshly-spawned slot. Activity is
-    /// `Spawning`; the model is whatever the engine launched the
-    /// worker with (later replaced by the `SessionStart`-reported
-    /// value once a hook arrives). `binding` is the work-item
+    /// `Spawning`; [`Self::model`] is whatever the engine launched the
+    /// worker with. [`Self::observed_model`] stays unset until a driver
+    /// or harness report confirms it. `binding` is the work-item
     /// linkage for the run — pass `None` from call sites that don't
     /// have one (tests; future direct-launch). `pool` and `kind` are
     /// the attributed worker pool (`"main"` / `"automation"` /
@@ -576,6 +582,7 @@ impl LiveWorkerState {
             experiments: Default::default(),
             run_id,
             model: model.into(),
+            observed_model: None,
             driver: None,
             shell_pid,
             last_event_at: None,
@@ -688,6 +695,7 @@ mod tests {
         assert_eq!(state.name, "Worker run-1");
         assert_eq!(state.run_id, "run-1");
         assert_eq!(state.model, "claude-opus-4-7");
+        assert_eq!(state.observed_model, None);
         assert_eq!(state.shell_pid, 42);
         assert_eq!(state.activity, WorkerActivity::Spawning);
         assert!(state.current_tool.is_none());
@@ -776,6 +784,7 @@ mod tests {
             name: "Riker".into(),
             run_id: "run-7".into(),
             model: "claude-sonnet-4-6".into(),
+            observed_model: Some("claude-sonnet-4-6".into()),
             driver: Some("claude".into()),
             shell_pid: 12345,
             last_event_at: Some("2026-05-06T12:00:00Z".into()),
@@ -829,6 +838,10 @@ mod tests {
         assert!(!json.contains("execution_id"), "json: {json}");
         assert!(!json.contains("\"pool\""), "json: {json}");
         assert!(!json.contains("\"kind\""), "json: {json}");
+        assert!(
+            !json.contains("observed_model"),
+            "unset observed_model must be omitted: {json}"
+        );
     }
 
     #[test]
@@ -853,6 +866,7 @@ mod tests {
             name: "Worf".into(),
             run_id: "run-9".into(),
             model: "claude-opus-4-7".into(),
+            observed_model: None,
             driver: None,
             shell_pid: 0,
             last_event_at: Some("2026-05-06T12:00:00Z".into()),
@@ -915,6 +929,7 @@ mod tests {
         assert!(parsed.live_status_at.is_none());
         assert!(parsed.pool.is_none());
         assert!(parsed.kind.is_none());
+        assert!(parsed.observed_model.is_none());
         assert!(parsed.tmux_hosted.is_none());
     }
 

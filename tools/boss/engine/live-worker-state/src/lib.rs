@@ -79,9 +79,9 @@ pub use never_started_reap::NeverStartedReapCommit;
 pub use prompt_acceptance::turn_evidence_kind;
 
 /// The model identifier the engine uses when no `SessionStart` hook
-/// has yet reported one — this is the model the launcher *asked* for,
-/// surfaced so the UI can render the real model name immediately
-/// instead of "Claude Unknown".
+/// has yet reported one — this is the model the launcher *asked* for.
+/// It seeds [`boss_protocol::LiveWorkerState::model`] only; the header
+/// waits for [`boss_protocol::LiveWorkerState::observed_model`].
 pub const DEFAULT_LAUNCH_MODEL: &str = "opus";
 
 /// How long a slot must be stuck in `Spawning` with no hook events before

@@ -369,13 +369,16 @@ impl LiveWorkerStateRegistry {
 
         match event {
             WorkerEvent::SessionStart { source, model, .. } => {
-                // Authoritative model from the hook when present. Launch
-                // defaults (`opus`, resolved effort slug, …) are a
-                // provisional stamp so the UI never shows "Claude Unknown"
-                // before the first hook; once SessionStart reports the
-                // real id we prefer it. Empty/None leaves the launch value.
+                // Observed model from the hook when present. Launch
+                // [`LiveWorkerState::model`] stays the requested value;
+                // only a driver/harness report fills `observed_model`.
+                // Empty/None leaves the observed value unset rather than
+                // promoting the launch fallback.
                 if let Some(model) = model {
-                    state.model = model.clone();
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        state.observed_model = Some(trimmed.to_owned());
+                    }
                 }
                 // SessionStart with source=resume keeps the existing
                 // activity when the slot has already left Spawning

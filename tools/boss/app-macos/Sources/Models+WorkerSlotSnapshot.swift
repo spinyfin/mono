@@ -108,8 +108,8 @@ struct WorkerSlotLiveSlice: Equatable {
     let name: String?
     /// Authoritative driver slug from the engine (`openrouter`, `bedrock`, …).
     let driver: String?
-    /// Authoritative model id from the engine; empty or `"unknown"` before the
-    /// running model is known.
+    /// Confirmed model id from the driver or harness. Empty until the running
+    /// model is known; the launch/requested value is not copied here.
     let model: String
     let activity: WorkerActivity
     let liveStatus: String?
@@ -156,7 +156,7 @@ struct WorkerSlotLiveSlice: Equatable {
     init(_ live: WorkerLiveState) {
         self.name = live.name
         self.driver = live.driver
-        self.model = live.model
+        self.model = live.observedModel ?? ""
         self.activity = live.activity
         self.liveStatus = live.liveStatus
         self.recoveryReason = live.recoveryReason

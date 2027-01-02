@@ -1139,8 +1139,9 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
     );
 
     // 4. Stamp the initial LiveWorkerState so bossctl/UI immediately
-    //    see "Spawning" with the launch-default model — no more
-    //    "Claude Unknown" while we wait for SessionStart to fire.
+    //    see "Spawning" with the launch-requested model and driver.
+    //    `observed_model` stays unset until the driver or harness
+    //    confirms one; the pane header shows only the driver until then.
     if let Some(live_states) = spawner.live_worker_state_registry() {
         // Ask the resolved driver, rather than assume: this derives the
         // capability from the actual driver's declared capabilities and

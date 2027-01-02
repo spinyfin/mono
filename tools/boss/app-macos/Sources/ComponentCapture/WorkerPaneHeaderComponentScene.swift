@@ -28,7 +28,8 @@ enum WorkerPaneHeaderComponentScene {
                 name: "Riker",
                 slotId: 1,
                 runId: runId,
-                model: fixture.model,
+                model: fixture.launchModel,
+                observedModel: fixture.observedModel,
                 shellPid: 0,
                 lastEventAt: nil,
                 currentTool: nil,
@@ -45,6 +46,7 @@ enum WorkerPaneHeaderComponentScene {
                 workItemShortId: 7165,
                 productId: "prod_boss",
                 productName: "Boss",
+                prURL: fixture.prURL,
                 driver: fixture.driver
             )
             let snapshot = WorkerSlotSnapshot.build(
@@ -69,22 +71,32 @@ enum WorkerPaneHeaderComponentScene {
 
     private struct Fixture {
         let driver: String
-        let model: String
+        let launchModel: String
+        let observedModel: String?
+        let prURL: String?
 
         init(state: String) {
             switch state {
             case "bedrock-ergo":
                 driver = "bedrock"
-                model = "global.amazon.ergo-1.0"
+                launchModel = "global.amazon.ergo-1.0"
+                observedModel = "global.amazon.ergo-1.0"
+                prURL = nil
             case "openrouter-long-model":
                 driver = "openrouter"
-                model = "deepseek/deepseek-v4.1-flash-1214"
+                launchModel = "vendor.unmapped-long-model-id-abcdefghijklmnopqrstuvwxyz"
+                observedModel = "vendor.unmapped-long-model-id-abcdefghijklmnopqrstuvwxyz"
+                prURL = "https://github.com/spinyfin/mono/pull/5999"
             case "model-unknown":
                 driver = "bedrock"
-                model = ""
+                launchModel = "amazon/ergo-1.0"
+                observedModel = nil
+                prURL = nil
             default:
                 driver = "openrouter"
-                model = "amazon/ergo-1.0"
+                launchModel = "amazon/ergo-1.0"
+                observedModel = "amazon/ergo-1.0"
+                prURL = nil
             }
         }
     }

@@ -170,7 +170,6 @@ enum ComponentCaptureRegistry {
         WorkerConversationComponentScene.scene,
         WorkerActivityComponentScene.scene,
         WorkerPaneHeaderComponentScene.scene,
-        WorkerPaneHeaderComponentScene.scene,
         ToolRunComponentScene.scene,
         TaskChecklistComponentScene.scene,
     ]
