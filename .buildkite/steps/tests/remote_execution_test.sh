@@ -448,7 +448,7 @@ curl_http=200
 decide_build() {
   local os="$1" setting flag
   shift
-  unset BUILDKITE_GITHUB_EVENT BUILDKITE_BRANCH BUILDKITE_TAG BUILDKITE_PULL_REQUEST BUILDKITE_PIPELINE_DEFAULT_BRANCH
+  unset BUILDKITE_GITHUB_EVENT BUILDKITE_BRANCH BUILDKITE_TAG BUILDKITE_PULL_REQUEST BUILDKITE_PIPELINE_DEFAULT_BRANCH BUILDKITE_REPO BUILDKITE_SOURCE
   for setting in "$@"; do
     printf -v "${setting%%=*}" '%s' "${setting#*=}"
   done
@@ -543,6 +543,157 @@ CI_REMOTE_EXECUTION_PRIORITY=1
 decide linux 0 "$endpoint" 0 || fail "priority on, not opted in: decide failed"
 expect_local "priority on, not opted in"
 CI_REMOTE_EXECUTION_PRIORITY=0
+
+# ---------------------------------------------------------------------------
+# Merge-requested PR priority: live `gh api` label check when step starts.
+# ---------------------------------------------------------------------------
+
+fake_gh_bin="${TEST_TMPDIR:?}/fake-gh-bin"
+gh_calls="${TEST_TMPDIR:?}/gh-calls"
+mkdir -p "$fake_gh_bin"
+printf '%s\n' \
+  '#!/bin/bash' \
+  'printf '\''%s\n'\'' "$*" >> "${GH_CALLS_FILE}"' \
+  'if [[ -n "${GH_STUB_STDERR:-}" ]]; then printf '\''%s\n'\'' "${GH_STUB_STDERR}" >&2; fi' \
+  'if [[ "${GH_STUB_EXIT:-0}" -ne 0 ]]; then exit "${GH_STUB_EXIT}"; fi' \
+  'if [[ -n "${GH_STUB_LABELS:-}" ]]; then printf '\''%s\n'\'' "${GH_STUB_LABELS}"; fi' \
+  > "${fake_gh_bin}/gh"
+chmod +x "${fake_gh_bin}/gh"
+
+# decide_label_build <os> <expected_priority> <expected_type> <stderr_substr_or_empty> <env_var=val...>
+decide_label_build() {
+  local os="$1" expected_priority="$2" expected_type="$3" expect_stderr="$4" stderr_file flag
+  shift 4
+  stderr_file="${TEST_TMPDIR:?}/label-stderr"
+  : > "$gh_calls"
+  : > "$stderr_file"
+  unset BUILDKITE_GITHUB_EVENT BUILDKITE_BRANCH BUILDKITE_TAG BUILDKITE_PULL_REQUEST BUILDKITE_PIPELINE_DEFAULT_BRANCH BUILDKITE_REPO BUILDKITE_SOURCE
+  local setting
+  for setting in "$@"; do
+    printf -v "${setting%%=*}" '%s' "${setting#*=}"
+  done
+  CI_REMOTE_EXECUTION_PRIORITY=1
+  CI_REMOTE_EXECUTION_ALLOWED=1
+  CI_BAZEL_REMOTE_EXECUTOR="$endpoint"
+  nc_status=0
+  curl_http=200
+  local arch=x86_64
+  [[ "$os" != darwin ]] || arch=arm64
+  GH_CALLS_FILE="$gh_calls" PATH="${fake_gh_bin}:${PATH}" \
+    ci_remote_execution_decide "$os" "$arch" 2> "$stderr_file" \
+    || fail "$os label test ($expected_type): decide failed"
+  priority_flags=""
+  for flag in $CI_REMOTE_BAZEL_FLAGS; do
+    [[ "$flag" != *priority* ]] || priority_flags="${priority_flags:+$priority_flags }$flag"
+  done
+  expect_equal "--remote_execution_priority=${expected_priority}" "$priority_flags" \
+    "$os label test ($expected_type): priority"
+  if [[ "$CI_REMOTE_EXECUTION_REASON" != *"priority ${expected_priority} (${expected_type} build)"* ]]; then
+    fail "$os label test: expected reason naming priority ${expected_priority} (${expected_type} build), got '${CI_REMOTE_EXECUTION_REASON}'"
+  fi
+  if [[ -n "$expect_stderr" ]]; then
+    if ! grep -q "$expect_stderr" "$stderr_file"; then
+      fail "$os label test: expected stderr containing '${expect_stderr}', got '$(cat "$stderr_file")'"
+    fi
+  elif [[ -s "$stderr_file" ]]; then
+    fail "$os label test ($expected_type): unexpected stderr '$(cat "$stderr_file")'"
+  fi
+}
+
+pr_label_vars=(
+  BUILDKITE_GITHUB_EVENT=pull_request
+  BUILDKITE_BRANCH=my-feature
+  BUILDKITE_PULL_REQUEST=42
+  BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+)
+
+for os in darwin linux; do
+  # Marked PR -> priority 20, own build type name.
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS=$'bug\nmerge-requested\nenhancement' \
+    decide_label_build "$os" 20 pull-request-merge-requested "" "${pr_label_vars[@]}"
+  expect_equal "api repos/spinyfin/mono/issues/42/labels?per_page=100 --jq .[].name" \
+    "$(cat "$gh_calls")" "$os marked PR: gh call"
+
+  # Marked PR with SSH remote URL.
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+    decide_label_build "$os" 20 pull-request-merge-requested "" \
+    BUILDKITE_GITHUB_EVENT=pull_request BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=99 \
+    BUILDKITE_REPO=git@github.com:spinyfin/mono.git
+
+  # Unmarked PR (empty labels, and lookalike labels) -> priority 5, no warning.
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="" \
+    decide_label_build "$os" 5 pull-request "" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS=$'merge-requested-old\nnot-merge-requested' \
+    decide_label_build "$os" 5 pull-request "" "${pr_label_vars[@]}"
+
+  # Unreadable PR: gh exits non-zero, times out (exit 124), bad repo -> priority 5 + log, never fails.
+  GH_STUB_EXIT=1 GH_STUB_STDERR="HTTP 502" GH_STUB_LABELS="" \
+    decide_label_build "$os" 5 pull-request "could not read labels for PR #42" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=124 GH_STUB_STDERR="" GH_STUB_LABELS="" \
+    decide_label_build "$os" 5 pull-request "timed out" "${pr_label_vars[@]}"
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+    decide_label_build "$os" 5 pull-request "could not determine GitHub repository" \
+    BUILDKITE_GITHUB_EVENT=pull_request BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=42 \
+    BUILDKITE_REPO=not-a-github-url
+
+  # Builds that must NOT consult GitHub labels and must keep their priority.
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+    decide_label_build "$os" 20 merge-queue "" \
+    BUILDKITE_GITHUB_EVENT=merge_group BUILDKITE_BRANCH=gh-readonly-queue/main/pr-42 BUILDKITE_PULL_REQUEST=42 \
+    BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+  expect_equal "" "$(cat "$gh_calls")" "$os merge-queue: must not call gh"
+
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+    decide_label_build "$os" 10 main-or-release "" \
+    BUILDKITE_BRANCH=main BUILDKITE_PULL_REQUEST=false \
+    BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+  expect_equal "" "$(cat "$gh_calls")" "$os main: must not call gh"
+
+  GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+    decide_label_build "$os" 5 pull-request "" \
+    BUILDKITE_BRANCH=my-feature BUILDKITE_PULL_REQUEST=false \
+    BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+  expect_equal "" "$(cat "$gh_calls")" "$os branch without PR: must not call gh"
+
+  for src in ui api schedule; do
+    GH_STUB_EXIT=0 GH_STUB_STDERR="" GH_STUB_LABELS="merge-requested" \
+      decide_label_build "$os" 5 pull-request "" \
+      "${pr_label_vars[@]}" BUILDKITE_SOURCE="$src"
+    expect_equal "" "$(cat "$gh_calls")" "$os source=${src}: must not call gh"
+  done
+done
+
+# Missing `gh` binary: falls back to priority 5 and logs without failing.
+CI_REMOTE_EXECUTION_PRIORITY=1
+CI_REMOTE_EXECUTION_ALLOWED=1
+CI_BAZEL_REMOTE_EXECUTOR="$endpoint"
+BUILDKITE_GITHUB_EVENT=pull_request
+BUILDKITE_BRANCH=my-feature
+BUILDKITE_PULL_REQUEST=42
+BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+unset BUILDKITE_SOURCE
+# Use bare ci_remote_pr_has_label with command() override to hide gh hermetically.
+command() {
+  if [[ "$1" == "-v" && "$2" == "gh" ]]; then
+    return 1
+  fi
+  builtin command "$@"
+}
+if ci_remote_pr_has_label 42 merge-requested; then
+  fail "missing gh: expected unreadable return 1"
+fi
+unset -f command
+expect_equal "gh is not installed" "$CI_REMOTE_LABEL_CHECK_ERROR" "missing gh error reason"
+CI_REMOTE_EXECUTION_PRIORITY=0
+
+# ci_remote_build_type stays pure (never calls gh even for a marked PR).
+: > "$gh_calls"
+BUILDKITE_PULL_REQUEST=42
+BUILDKITE_BRANCH=my-feature
+BUILDKITE_REPO=https://github.com/spinyfin/mono.git
+expect_equal "pull-request" "$(GH_CALLS_FILE="$gh_calls" PATH="${fake_gh_bin}:${PATH}" ci_remote_build_type)" \
+  "ci_remote_build_type stays pure"
+expect_equal "" "$(cat "$gh_calls")" "ci_remote_build_type must not call gh"
 
 # A requested build. The rc files alone decide what a developer's or agent's
 # command sends: nothing, unless it passes --config=requested.

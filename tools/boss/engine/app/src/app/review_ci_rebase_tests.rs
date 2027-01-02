@@ -13,7 +13,7 @@ use boss_engine_runtime::merge_when_ready::{DirectMergeExecutor, DirectMergeSucc
 use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use boss_execution_contracts::{CubeClient, CubeRepoHandle, CubeWorkspaceLease, RebaseOutcome};
 use boss_trunk_client::{CallConfig, StaticTokenProvider, TrunkClient};
-use boss_work_db::WorkItemPatch;
+use boss_work_db::{PrPollStateInput, WorkItemPatch};
 use tokio::sync::oneshot;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -404,6 +404,16 @@ fn test_server(
     cube_client: Arc<dyn CubeClient>,
     merge_probe: Arc<dyn MergeProbe>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
+    test_server_with_label_api(trunk_client, direct_merge_executor, cube_client, merge_probe, None)
+}
+
+fn test_server_with_label_api(
+    trunk_client: TrunkClient,
+    direct_merge_executor: Arc<dyn DirectMergeExecutor>,
+    cube_client: Arc<dyn CubeClient>,
+    merge_probe: Arc<dyn MergeProbe>,
+    merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
+) -> (Arc<ServerState>, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let cfg = Arc::new(RuntimeConfig::from_parts(
         boss_engine_runtime::config::WorkConfig::builder()
@@ -421,6 +431,7 @@ fn test_server(
             direct_merge_executor: Some(direct_merge_executor),
             cube_client: Some(cube_client),
             merge_probe: Some(merge_probe),
+            merge_priority_labels,
             ..Default::default()
         },
     )
@@ -2774,3 +2785,6 @@ async fn phone_merge_trunk_repair_continuation_refuses_an_external_push() {
     assert!(executor.calls().is_empty());
     queue.verify().await;
 }
+
+#[path = "review_ci_rebase_label_tests.rs"]
+mod label_tests;

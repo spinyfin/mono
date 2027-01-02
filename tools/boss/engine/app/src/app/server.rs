@@ -365,6 +365,9 @@ pub struct ServeOverrides {
     /// consume their responses or transition their records before a request.
     /// `None` uses `CommandMergeProbe`.
     pub merge_poll_probe: Option<Arc<dyn boss_engine_merge_poller::MergeProbe>>,
+    /// Optional merge-requested PR priority label API override for tests.
+    /// Production (when `merge_poll_probe` is `None`) uses `GhMergePriorityLabelApi`.
+    pub merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
     /// Shared worker pid map so a test can register its process as a
     /// worker shell before a subprocess `boss` call is attributed.
     pub worker_registry: Option<boss_engine_runtime::worker_registry::WorkerRegistry>,
@@ -654,6 +657,16 @@ async fn serve_scoped(
         ServerStateOverrides {
             cube_client: overrides.cube_client,
             merge_probe: overrides.merge_probe,
+            merge_priority_labels: if overrides.merge_poll_probe.is_some() {
+                overrides.merge_priority_labels.clone()
+            } else {
+                Some(
+                    overrides
+                        .merge_priority_labels
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(boss_engine_merge_priority_label::GhMergePriorityLabelApi::new())),
+                )
+            },
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,
             capture_runtime: overrides.capture_runtime,

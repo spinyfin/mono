@@ -242,6 +242,18 @@ pub trait SweepHost: ConflictHandling + DesignDetection + PopulationRequests + L
     /// Copy committed lifecycle observations into the host forensic log.
     fn emit_merge_intent_audit(&self, _work_db: &WorkDb) {}
 
+    /// Reconcile the GitHub PR label that runs PR CI at merge-queue priority
+    /// while a person's merge request (or in-flight merge preparation) is
+    /// active. `observed_labels` contains labels from *full* probes of open
+    /// PRs only (shallow/terminal probes must be omitted so their empty label
+    /// lists are not mistaken for drift).
+    async fn reconcile_merge_priority_labels(
+        &self,
+        _work_db: &WorkDb,
+        _observed_labels: &HashMap<String, Vec<String>>,
+    ) {
+    }
+
     /// Judge the deliveries waiting on CI against this pass's observations.
     /// Returns those that passed and are still owed a review.
     ///

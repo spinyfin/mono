@@ -841,6 +841,9 @@ pub async fn run_one_pass_tracked(
         drafts
             .publish(host, work_db, publisher, &HashMap::new(), &HashMap::new(), None)
             .await;
+        if let Some(host) = host {
+            host.reconcile_merge_priority_labels(work_db, &HashMap::new()).await;
+        }
         // No candidates at all: an empty observation set, which retires every
         // remaining adaptive slot rather than leaving orphans behind, and clears
         // any previously active CI stall condition.
@@ -1093,6 +1096,19 @@ pub async fn run_one_pass_tracked(
     drafts
         .publish(host, work_db, publisher, &snapshot.results, &shallow_draft_states, None)
         .await;
+    if let Some(host) = host {
+        let observed_labels: HashMap<String, Vec<String>> = snapshot
+            .results
+            .iter()
+            .filter_map(|(url, result)| match result {
+                Ok(probed) if matches!(probed.state, PrLifecycleState::Open(_)) => {
+                    Some((url.clone(), probed.labels.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        host.reconcile_merge_priority_labels(work_db, &observed_labels).await;
+    }
     if let Some(host) = host {
         let due = host
             .reconcile_ci_continuations(work_db, publisher, &snapshot.results, None)

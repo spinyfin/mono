@@ -684,3 +684,109 @@ mod callback_registration_tests {
         let _ = join.await;
     }
 }
+
+mod merge_priority_label_override_tests {
+    use super::super::{ServeDependencies, ServeOverrides, serve_with_overrides};
+    use boss_engine_runtime::config::{RuntimeConfig, WorkConfig};
+    use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product_with_repo};
+    use boss_work_db::{WorkDb, WorkItemPatch};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct RecordingLabelApi {
+        calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl boss_engine_merge_priority_label::MergePriorityLabelApi for RecordingLabelApi {
+        async fn add_label(&self, pr_url: &str, label: &str) -> anyhow::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("add".into(), pr_url.into(), label.into()));
+            Ok(())
+        }
+
+        async fn remove_label(&self, pr_url: &str, label: &str) -> anyhow::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("remove".into(), pr_url.into(), label.into()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_overrides_label_api_receives_poller_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let db_path = dir.path().join("state.db");
+        let work = WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(db_path.clone())
+            .tmux_socket_path(dir.path().join("tmux.sock"))
+            .build();
+        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let labels = Arc::new(RecordingLabelApi::default());
+        let labels_for_serve = labels.clone();
+        let join = tokio::spawn(serve_with_overrides(
+            cfg,
+            socket.clone(),
+            None,
+            None,
+            None,
+            None,
+            ServeDependencies {
+                overrides: ServeOverrides {
+                    merge_poll_probe: Some(Arc::new(boss_observation_contracts::NoopMergeProbe)),
+                    merge_priority_labels: Some(labels_for_serve),
+                    merge_poll_interval: Some(Duration::from_millis(50)),
+                    local_capabilities: Some(Vec::new()),
+                    skip_cli_admission_probes: true,
+                    ..Default::default()
+                },
+                credentials: crate::app::tests::test_credentials(),
+            },
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "engine socket was not created");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pr_url = "https://github.com/spinyfin/mono/pull/515";
+        let db = WorkDb::open(db_path).unwrap();
+        let product = create_test_product_with_repo(&db, "override-label", Some("git@github.com:spinyfin/mono.git"));
+        let chore = create_test_chore_manual(&db, product.id, "override-label".to_owned());
+        db.update_work_item(
+            &chore.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                pr_url: Some(pr_url.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.record_merge_intent(&chore.id, pr_url, Some("head")).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let added = labels.calls.lock().unwrap().iter().any(|(op, url, label)| {
+                op == "add" && url == pr_url && label == boss_engine_merge_priority_label::MERGE_REQUESTED_LABEL
+            });
+            if added {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ServeOverrides.merge_priority_labels never received the poller reconcile: {:?}",
+                labels.calls.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        join.abort();
+        let _ = join.await;
+    }
+}

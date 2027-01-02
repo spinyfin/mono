@@ -18,6 +18,8 @@ pub(crate) mod merge_intent_review_runs;
 pub(crate) mod merge_popover;
 pub(crate) mod merge_preparation;
 pub use merge_preparation::{MergePreparation, MergePreparationFailure};
+pub(crate) mod merge_priority_label;
+pub use merge_priority_label::{MERGE_PRIORITY_LABEL_ADDING, MERGE_PRIORITY_LABEL_PRESENT, MergePriorityLabelRecord};
 pub mod merge_request_ended;
 pub(crate) mod merge_retry;
 pub(crate) mod review_hold_withdrawal;

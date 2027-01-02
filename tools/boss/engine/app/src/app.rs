@@ -506,6 +506,9 @@ pub struct ServerStateOverrides {
     pub trunk_client: Option<boss_trunk_client::TrunkClient>,
     /// Fake Direct-merge executor. `None` uses `CommandDirectMergeExecutor`.
     pub direct_merge_executor: Option<Arc<dyn merge_when_ready::DirectMergeExecutor>>,
+    /// Optional merge-requested PR priority label API override for tests.
+    /// `None` leaves the sweep host without a label API.
+    pub merge_priority_labels: Option<Arc<dyn boss_engine_merge_priority_label::MergePriorityLabelApi>>,
     /// Fake cube client. `None` uses `CommandCubeClient`. Tests inject
     /// [`boss_engine_runtime::test_support::AlwaysSucceedsCube`] to claim without a real cube.
     pub cube_client: Option<Arc<dyn CubeClient>>,
@@ -1136,6 +1139,18 @@ impl ServerState {
         self.coordinator.resolved_session_directory()
     }
 
+    /// Fire-and-forget add of the merge-requested PR priority label so it is
+    /// present before any repair push without blocking or failing the merge.
+    pub(super) fn spawn_mark_merge_priority_label(&self, pr_url: String) {
+        let api = self.sweep_host.merge_priority_labels();
+        boss_engine_merge_priority_label::spawn_mark_pr_now(
+            self.work_db.clone(),
+            api,
+            pr_url,
+            Some(self.feature_flags.clone()),
+        );
+    }
+
     /// Resolve the tmux handle for a run recorded with `server_label`:
     /// `socket_tmux` itself, unless the label is the pre-move
     /// [`boss_tmux::SERVER_LABEL`], in which case a `-L boss` handle from the
@@ -1216,6 +1231,7 @@ impl ServerState {
             trunk_token_store: trunk_token_store_override,
             trunk_client: trunk_client_override,
             direct_merge_executor: direct_merge_executor_override,
+            merge_priority_labels: merge_priority_labels_override,
             cube_client: cube_client_override,
             execution_runner: execution_runner_override,
             host_adapter_provider: host_adapter_provider_override,
@@ -1959,6 +1975,9 @@ impl ServerState {
             .with_feature_flags(feature_flags.clone())
             .with_repair_review_agent(repair_review_agent.clone()),
         );
+        if let Some(api) = merge_priority_labels_override {
+            sweep_host_for_state.set_merge_priority_labels(api);
+        }
 
         // The evidence blob store lands under the same root, next to
         // `state.db`, so an install's data is one directory.

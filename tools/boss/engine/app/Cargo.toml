@@ -60,6 +60,7 @@ boss-engine-live-worker-state = { path = "../live-worker-state" }
 boss-engine-merge-click-history = { path = "../merge-click-history" }
 boss-engine-merge-intent-review = { path = "../merge-intent-review" }
 boss-engine-merge-poller = { path = "../merge-poller" }
+boss-engine-merge-priority-label = { path = "../merge-priority-label" }
 boss-observation-contracts = { path = "../observation-contracts" }
 boss-engine-driver-quota = { path = "../driver-quota" }
 boss-engine-quota-calibration = { path = "../quota-calibration" }

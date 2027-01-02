@@ -319,11 +319,16 @@ The remote workers serve every build, and when they are busy an action waits in 
 | 40       | One the repo owner explicitly asked for | `--config=requested`, passed by hand (see below)                                                           |
 | 30       | A fix for a broken `main`               | Nothing yet. Reserved for the merge manager; `CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX` in `remote-execution.sh` |
 | 20       | `merge-queue`                           | CI: `BUILDKITE_GITHUB_EVENT=merge_group`, or a branch under `gh-readonly-queue/` or `trunk-merge/`         |
+| 20       | `pull-request-merge-requested`          | CI: a pull request carrying the `merge-requested` GitHub label when the step starts (see below)            |
 | 10       | `main-or-release`                       | CI: a tag, the default branch or a `release*` branch, with no pull request                                 |
 | 5        | `pull-request`                          | CI: everything else, including a branch whose pull request does not exist yet                              |
 | 0        | Anything that sends nothing             | A worker's or developer's own build                                                                        |
 
 For the CI levels, `remote-execution.sh` sends `--remote_execution_priority=<n>` in `CI_BAZEL_FLAGS`, on Linux and macOS alike.
+
+**Pull requests with an active merge request (`merge-requested`).** When the repo owner presses Merge, the Boss engine adds the `merge-requested` label on GitHub (and removes it when the merge request ends for any reason, reconciling on merge-poller passes so failed calls, crashes, and task changes self-heal). When a CI step starts for a pull-request build (numeric `BUILDKITE_PULL_REQUEST`, not `ui`/`api`/`schedule`), `remote-execution.sh` reads the live labels with `gh api repos/<owner>/<repo>/issues/<pr>/labels?per_page=100` (using the agents' existing `gh` credential; bounded by `CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS`, default 10 s). It deliberately does **not** read `BUILDKITE_PULL_REQUEST_LABELS`, because Buildkite freezes that variable when the build is created; reading live also catches a Merge press shortly after a push. A build already running keeps its priority. If the labels cannot be read, the step logs the reason to stderr, uses ordinary `pull-request` priority (5), and does not fail. `clippy-manual-targets.sh` calls `ci_remote_build_type` directly without hitting GitHub, so marked PRs keep `--keep_going` like ordinary PR builds.
+
+On `flunge/mono`, Buildkite's GitHub provider setting `provider.settings.build_pull_request_labels_changed` is `false` (and `cancel_running_branch_builds` is `false`), so adding or removing `merge-requested` neither starts a new build nor cancels a running one. Keep `build_pull_request_labels_changed` set to `false`.
 
 **A higher number runs sooner.** The Remote Execution API text says the opposite; the hub's scheduler sorts the highest first. A pull request branch that predates the value 5 sends 0, so it ranks with workers' own builds until it is rebased. The priority is not part of an action's cache key, and nothing running is stopped for it.
 
@@ -365,7 +370,7 @@ Compare the same busy hours of the week before and after the switch, for each bu
 
 1. Download the `bazel-execlogs/*/*.bin.zst` artifacts of the builds in those hours and convert them ("Diffing Bazel execution logs" below has the parser).
 2. Keep the spawns with `runner: "remote"` and `cache_hit: false`. `metrics.queue_time` is the time the action waited in the hub's queue. Count a negative value as 0: the start time is from the worker's clock and the queue time from the hub's.
-3. Group by build type, using the table above on the build's GitHub event (`BUILDKITE_GITHUB_EVENT`), branch (`BUILDKITE_BRANCH`), tag (`BUILDKITE_TAG`) and pull request (`BUILDKITE_PULL_REQUEST`), and by `OSFamily` (none means macOS). Compare the median, p90 and p99.
+3. Group by build type, using the table above on the build's GitHub event (`BUILDKITE_GITHUB_EVENT`), branch (`BUILDKITE_BRANCH`), tag (`BUILDKITE_TAG`), pull request (`BUILDKITE_PULL_REQUEST`), and — to split repaired PR builds that ran after Merge was pressed from ordinary PR builds — the `[ci-env] remote execution on: ..., with priority <n> (<build-type> build)` line in the step log (`pull-request-merge-requested` with priority 20 vs `pull-request` with priority 5), and by `OSFamily` (none means macOS). Compare the median, p90 and p99.
 
 Merge queue waits should fall and pull request waits should rise by less. If many pull request actions wait close to 240 s, the queue is mostly overdue work and priority no longer decides its order: the pool is too small for the load, and a different limit will not fix that. Before any priorities, in the four busiest hours of 2026-12-21 and 2026-12-22 (execution logs of 51 builds), Linux actions of merge queue builds waited 48 s at the median and 134 s at p99, and those of pull request builds 44 s and 123 s: the merge queue had no advantage.
 

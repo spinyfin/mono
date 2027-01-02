@@ -108,17 +108,31 @@ CI_REMOTE_EXECUTION_PRIORITY="${CI_REMOTE_EXECUTION_PRIORITY:-1}"
 #
 # 30 is reserved for a build that fixes a broken main, for the merge manager to
 # use later. Nothing sends it yet.
+#
+# A pull request whose GitHub PR carries CI_REMOTE_MERGE_REQUESTED_LABEL (set
+# by the engine while a person's merge request is active) gets merge-queue
+# priority under its own build type name (pull-request-merge-requested).
 # shellcheck disable=SC2034
 CI_REMOTE_PRIORITY_BROKEN_MAIN_FIX=30
 CI_REMOTE_PRIORITY_MERGE_QUEUE=20
+CI_REMOTE_PRIORITY_MERGE_REQUESTED=20
 CI_REMOTE_PRIORITY_MAIN_OR_RELEASE=10
 CI_REMOTE_PRIORITY_PULL_REQUEST=5
+
+# Label the engine keeps on a PR while a person's merge request is active.
+# Read live from GitHub when the step starts (not BUILDKITE_PULL_REQUEST_LABELS,
+# which Buildkite freezes when the build is created), so a Merge press shortly
+# after a push is still picked up.
+CI_REMOTE_MERGE_REQUESTED_LABEL="merge-requested"
+CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS="${CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS:-10}"
+
+_CI_REMOTE_STEPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Parsing, TCP probe, /status, stuck classification: shared with the
 # developer watchdog. Relative to this file so both the checkout (CI) and
 # runfiles (tests) resolve it.
 # shellcheck source=../../tools/remote-execution/remote-status.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../tools/remote-execution/remote-status.sh"
+source "${_CI_REMOTE_STEPS_DIR}/../../tools/remote-execution/remote-status.sh"
 
 _ci_remote_os() {
   printf '%s\n' "${CI_REMOTE_WATCHDOG_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
@@ -500,13 +514,112 @@ ci_remote_build_type() {
 
 # ci_remote_build_priority <build type>
 #
-# Prints the --remote_execution_priority value for a ci_remote_build_type.
+# Prints the --remote_execution_priority value for a ci_remote_build_type (or
+# pull-request-merge-requested, promoted in ci_remote_execution_decide after
+# checking the live PR label).
 ci_remote_build_priority() {
   case "$1" in
     merge-queue) echo "$CI_REMOTE_PRIORITY_MERGE_QUEUE" ;;
+    pull-request-merge-requested) echo "$CI_REMOTE_PRIORITY_MERGE_REQUESTED" ;;
     main-or-release) echo "$CI_REMOTE_PRIORITY_MAIN_OR_RELEASE" ;;
     *) echo "$CI_REMOTE_PRIORITY_PULL_REQUEST" ;;
   esac
+}
+
+# _ci_remote_repo_slug
+#
+# Prints "owner/repo" parsed from BUILDKITE_REPO or `git remote get-url origin`.
+# Returns 1 if neither yields a GitHub owner/repo pair.
+_ci_remote_repo_slug() {
+  local url="${BUILDKITE_REPO:-}" slug_re owner name name_re
+  if [[ -z "$url" ]] && command -v git > /dev/null 2>&1; then
+    url="$(git remote get-url origin 2> /dev/null || true)"
+  fi
+  slug_re='github\.com[:/]([^/]+)/([^/]+)$'
+  name_re='^[A-Za-z0-9_.-]+$'
+  url="${url%.git}"
+  if [[ "$url" =~ $slug_re ]]; then
+    owner="${BASH_REMATCH[1]}"
+    name="${BASH_REMATCH[2]}"
+    if [[ "$owner" =~ $name_re && "$name" =~ $name_re ]]; then
+      printf '%s/%s\n' "$owner" "$name"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# _ci_remote_run_with_timeout <timeout_secs> <cmd...>
+#
+# Runs <cmd...> bounded by <timeout_secs> using exec_with_timeout.py so macOS
+# (which ships no GNU timeout) and Linux share the same timeout path. Falls
+# back to running directly if python3 or the helper is unavailable.
+_ci_remote_run_with_timeout() {
+  local secs="$1"
+  shift
+  local helper="${_CI_REMOTE_STEPS_DIR}/exec_with_timeout.py"
+  if [[ -f "$helper" ]] && command -v python3 > /dev/null 2>&1; then
+    python3 "$helper" "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# ci_remote_pr_has_label <pr_number> <label>
+#
+# Queries GitHub live for <pr_number>'s labels via `gh api` (no new
+# credential; agents already authenticate `gh`). Returns 0 if <label> is
+# present (exact line match). Returns 1 if absent OR unreadable; on
+# unreadable sets CI_REMOTE_LABEL_CHECK_ERROR to a concise single-line reason,
+# and on cleanly absent leaves it empty.
+ci_remote_pr_has_label() {
+  local pr_number="$1" label="$2" slug err_file labels rc=0 err_line
+  CI_REMOTE_LABEL_CHECK_ERROR=""
+  if ! command -v gh > /dev/null 2>&1; then
+    CI_REMOTE_LABEL_CHECK_ERROR="gh is not installed"
+    return 1
+  fi
+  if ! slug="$(_ci_remote_repo_slug)"; then
+    CI_REMOTE_LABEL_CHECK_ERROR="could not determine GitHub repository"
+    return 1
+  fi
+  err_file="$(mktemp "${TMPDIR:-/tmp}/ci-remote-labels-err.XXXXXX")" || {
+    CI_REMOTE_LABEL_CHECK_ERROR="could not create temporary file"
+    return 1
+  }
+  labels="$(_ci_remote_run_with_timeout "$CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS" \
+    gh api "repos/${slug}/issues/${pr_number}/labels?per_page=100" --jq '.[].name' 2> "$err_file")" || rc=$?
+  if ((rc != 0)); then
+    err_line="$(tr '\r\n' ' ' < "$err_file" | sed 's/[[:space:]]*$//')"
+    rm -f "$err_file"
+    if [[ "$rc" -eq 124 ]]; then
+      CI_REMOTE_LABEL_CHECK_ERROR="gh api timed out after ${CI_REMOTE_MERGE_REQUEST_LABEL_TIMEOUT_SECS}s"
+    elif [[ -n "$err_line" ]]; then
+      CI_REMOTE_LABEL_CHECK_ERROR="gh api exited ${rc}: ${err_line}"
+    else
+      CI_REMOTE_LABEL_CHECK_ERROR="gh api exited ${rc}"
+    fi
+    return 1
+  fi
+  rm -f "$err_file"
+  if [[ -n "$labels" ]] && printf '%s\n' "$labels" | grep -qxF -- "$label"; then
+    return 0
+  fi
+  return 1
+}
+
+# _ci_remote_should_check_merge_requested_label <build_type>
+#
+# True only for pull-request builds that carry a numeric PR number and were
+# not started by hand (ui/api) or by a schedule.
+_ci_remote_should_check_merge_requested_label() {
+  local build_type="$1" pr="${BUILDKITE_PULL_REQUEST:-false}" source="${BUILDKITE_SOURCE:-}"
+  [[ "$build_type" == "pull-request" ]] || return 1
+  [[ "$pr" =~ ^[0-9]+$ ]] || return 1
+  case "$source" in
+    ui|api|schedule) return 1 ;;
+  esac
+  return 0
 }
 
 # ci_remote_execution_decide <os_type> <arch>
@@ -587,6 +700,13 @@ ci_remote_execution_decide() {
   CI_REMOTE_BAZEL_FLAGS="--config=${config} --remote_executor=${endpoint} --remote_cache=${endpoint}"
   if [[ "${CI_REMOTE_EXECUTION_PRIORITY:-0}" == "1" ]]; then
     build_type="$(ci_remote_build_type)"
+    if _ci_remote_should_check_merge_requested_label "$build_type"; then
+      if ci_remote_pr_has_label "${BUILDKITE_PULL_REQUEST}" "$CI_REMOTE_MERGE_REQUESTED_LABEL"; then
+        build_type="pull-request-merge-requested"
+      elif [[ -n "${CI_REMOTE_LABEL_CHECK_ERROR:-}" ]]; then
+        echo "[ci-env] could not read labels for PR #${BUILDKITE_PULL_REQUEST} (${CI_REMOTE_LABEL_CHECK_ERROR}); using ordinary pull-request priority" >&2
+      fi
+    fi
     priority="$(ci_remote_build_priority "$build_type")"
     CI_REMOTE_EXECUTION_REASON="${scope}, with priority ${priority} (${build_type} build)"
     CI_REMOTE_BAZEL_FLAGS="${CI_REMOTE_BAZEL_FLAGS} --remote_execution_priority=${priority}"

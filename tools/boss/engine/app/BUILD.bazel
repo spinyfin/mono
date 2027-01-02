@@ -69,6 +69,7 @@ APP_DEPS = [
     "//tools/boss/engine/merge-click-history",
     "//tools/boss/engine/merge-intent-review",
     "//tools/boss/engine/merge-poller",
+    "//tools/boss/engine/merge-priority-label",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/offsite-backup",
