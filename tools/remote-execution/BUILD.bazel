@@ -372,3 +372,17 @@ exports_files(
     ],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
 )
+
+# Narrow inventory + shared install seam for capture-service fleet rollout.
+# Capture must not depend on NativeLink drain, scheduler, or health adapters.
+filegroup(
+    name = "nativelink_inventory",
+    srcs = [
+        "nativelink/release/config.py",
+        "nativelink/release/hosts.json",
+        "nativelink/release/log_service.py",
+        "nativelink/release/log_writer.py",
+        "nativelink/release/service_install.py",
+    ],
+    visibility = ["//tools/capture-service/deploy:__pkg__"],
+)

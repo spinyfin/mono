@@ -29,6 +29,13 @@ pub fn job_roots(service_root: &Path) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
+pub const DRAIN_FENCE_FILE: &str = "draining";
+
+/// True while the host is fenced for drain/maintenance and must not admit new jobs.
+pub fn draining(service_root: &Path) -> Result<bool> {
+    Ok(service_root.join(DRAIN_FENCE_FILE).try_exists()?)
+}
+
 /// `None` while another process is deciding admission.
 pub fn try_claim(service_root: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()

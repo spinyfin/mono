@@ -30,7 +30,12 @@ enum Action {
         job: PathBuf,
     },
     /// Print the capture modes this runner implements, as JSON.
-    Capabilities,
+    Capabilities {
+        #[arg(long, requires = "capture_team_id")]
+        capture_helper: Option<PathBuf>,
+        #[arg(long, requires = "capture_helper")]
+        capture_team_id: Option<String>,
+    },
     /// Observe one job, or reconcile every job after a watchdog restart.
     Watch {
         #[arg(long)]
@@ -150,6 +155,7 @@ fn run_once(args: RunOnce) -> Result<()> {
     fs::create_dir_all(&service_root)?;
     let service_root = fs::canonicalize(service_root)?;
     let _admission = admission::try_claim(&service_root)?.context("host busy")?;
+    ensure!(!admission::draining(&service_root)?, "host is draining");
     match admission::slot(&service_root)? {
         Slot::Free => {}
         Slot::Busy(root) => anyhow::bail!("host unavailable: incomplete job {}", root.display()),
@@ -206,8 +212,22 @@ fn main() -> Result<()> {
             let me = Identity::from(&table.snapshot(table.own_pid())?);
             run_published(host, &job, &me, std::time::Duration::from_secs(30))
         }
-        Action::Capabilities => {
-            println!("{}", serde_json::to_string(CAPTURE_MODES)?);
+        Action::Capabilities {
+            capture_helper,
+            capture_team_id,
+        } => {
+            let mut modes: Vec<&str> = CAPTURE_MODES.to_vec();
+            if let Some((path, team_id)) = capture_helper.zip(capture_team_id) {
+                let helper = WindowHelper {
+                    path,
+                    team_id,
+                    codesign: "/usr/bin/codesign".into(),
+                };
+                if helper.path.is_file() && helper.requirement().is_ok() {
+                    modes.push("window-capture/1");
+                }
+            }
+            println!("{}", serde_json::to_string(&modes)?);
             Ok(())
         }
         Action::Watch { job } => {

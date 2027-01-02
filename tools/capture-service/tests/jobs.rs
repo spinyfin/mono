@@ -225,6 +225,7 @@ fn a_restart_leaves_a_live_job_running() {
         Box::new(ProcessExecutor {
             runner: "/usr/bin/false".into(),
             service_root: root.path("service"),
+            window: None,
         }),
     );
     assert!(second_owner.is_err(), "one service owns a root");
@@ -401,6 +402,7 @@ fn real_runner_processes_fail_a_job_and_verify_its_cleanup() {
     let executor = ProcessExecutor {
         runner: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
         service_root: root.path("service"),
+        window: None,
     };
     let jobs = Jobs::open(config, Box::new(executor)).unwrap();
     assert_eq!(jobs.modes(), ["app-produced-capture/1"]);

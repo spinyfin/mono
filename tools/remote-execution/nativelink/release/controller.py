@@ -21,6 +21,7 @@ from health import Scheduler, partition_fleet_workers, registration_slots
 from hub_install import ALERTS_SYNC_EXIT_CODE
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
 from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
+from service_install import ssh_options
 
 
 class DeployRestoredError(RuntimeError):
@@ -37,9 +38,7 @@ class HubAlertsSyncFailed(RuntimeError):
 
 class Transport:
     def __init__(self, identity, known_hosts):
-        self.options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                        "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes",
-                        "-o", f"UserKnownHostsFile={known_hosts}", "-i", str(identity)]
+        self.options = ssh_options(identity, known_hosts)
 
     @staticmethod
     def address(host):

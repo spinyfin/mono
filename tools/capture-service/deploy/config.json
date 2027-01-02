@@ -1,0 +1,23 @@
+{
+  "port": 7443,
+  "canary": "anaplian",
+  "dns_suffix": "local",
+  "allowed_repositories": ["spinyfin/mono"],
+  "capacity": {
+    "slots_per_host": 1,
+    "retention_seconds": 86400
+  },
+  "render": {
+    "require_aqua_session": true,
+    "require_unlocked": true,
+    "require_display": true
+  },
+  "tls": {
+    "client_identity": "urn:capture:client:engine",
+    "leaf_days": 90
+  },
+  "tools": {
+    "bazel": "/opt/homebrew/bin/bazel",
+    "jj": "/opt/homebrew/bin/jj"
+  }
+}

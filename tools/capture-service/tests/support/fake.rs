@@ -264,6 +264,7 @@ impl Root {
             },
             metrics_dir: Some(self.path("metrics")),
             limits,
+            allowed_repositories: None,
         }
     }
 

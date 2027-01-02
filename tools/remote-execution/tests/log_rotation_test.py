@@ -21,6 +21,7 @@ import config
 import install
 import log_service
 import log_writer
+import service_install
 
 
 def fifo_writer(path):
@@ -413,7 +414,8 @@ class LogReleaseMixin:
             raise AssertionError(f"Unexpected launchctl command: {argv}")
 
         with patch.object(install.subprocess, "run", side_effect=fake_subprocess_run), \
-                patch.object(install, "LAUNCHD_POLL_SECONDS", 0):
+                patch.object(install, "LAUNCHD_POLL_SECONDS", 0), \
+                patch.object(service_install, "LAUNCHD_POLL_SECONDS", 0):
             log_service.start(instance)
         self.assertEqual(bootstrap_attempts["n"], 2)
         self.assertEqual(len(processes), 1)

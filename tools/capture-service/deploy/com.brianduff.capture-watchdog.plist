@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  GUI LaunchAgent for the capture watchdog. Install as
+  ~/Library/LaunchAgents/com.brianduff.capture-watchdog.plist. It observes
+  supervisor heartbeat and job deadlines in the service-owned spool and must
+  still act when the service runtime is wedged. Same Aqua session requirement
+  as the capture service. __USER_HOME__ is substituted at install time.
+-->
+<dict>
+  <key>Label</key>
+  <string>com.brianduff.capture-watchdog</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__USER_HOME__/capture-service/bin/capture-runner</string>
+    <string>watch-host</string>
+    <string>--service-root</string>
+    <string>__USER_HOME__/capture-service</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__USER_HOME__/capture-service</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__USER_HOME__/Library/Logs/capture-service/capture-watchdog.log</string>
+  <key>StandardErrorPath</key>
+  <string>__USER_HOME__/Library/Logs/capture-service/capture-watchdog.log</string>
+</dict>
+</plist>

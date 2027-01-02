@@ -2,7 +2,6 @@
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,62 +11,19 @@ import tarfile
 import tempfile
 import time
 
-
-def digest(path):
-    with Path(path).open("rb") as stream:
-        value = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(chunk)
-        return value.hexdigest()
+from service_install import digest, strict_unpack, verify_files
 
 
 def verify(root):
+    root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
     if not re.fullmatch(r"[0-9]+-[a-f0-9]{40}", manifest["version"]):
         raise ValueError("Invalid release version")
-    expected = manifest["files"]
-    actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
-    if actual != set(expected) | {"manifest.json"}:
-        raise ValueError("Unexpected or missing release files")
-    for name, checksum in expected.items():
-        path = root / name
-        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
-            raise ValueError(f"Unsafe release path: {name}")
-        if digest(path) != checksum:
-            raise ValueError(f"Checksum mismatch: {name}")
-    return manifest
+    return verify_files(root, manifest)
 
 
 def unpack(archive, checksum, destination):
-    if digest(archive) != checksum:
-        raise ValueError("Archive checksum mismatch")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
-        root = Path(temp)
-        with tarfile.open(archive) as tar:
-            members = tar.getmembers()
-            names = set()
-            for member in members:
-                path = root / member.name
-                if (member.name in names or not member.isfile()
-                        or not path.resolve().is_relative_to(root.resolve())
-                        or Path(member.name).is_absolute()):
-                    raise ValueError(f"Unsafe archive member: {member.name}")
-                names.add(member.name)
-            # Only regular files with validated paths; no links or devices.
-            for member in members:
-                path = root / member.name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with tar.extractfile(member) as src, path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                path.chmod(member.mode & 0o755)
-        verify(root)
-        if destination.exists():
-            verify(destination)
-            if destination.is_symlink() or (destination / "manifest.json").read_bytes() != (root / "manifest.json").read_bytes():
-                raise ValueError(f"Refusing to overwrite different release {destination}")
-            return
-        root.rename(destination)
+    return strict_unpack(archive, checksum, destination, verify)
 
 
 def pack(repo, binaries, output, version, platform, mode="binary"):
