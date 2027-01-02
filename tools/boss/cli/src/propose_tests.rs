@@ -719,6 +719,51 @@ fn attention_body_file_parses() {
 }
 
 #[test]
+fn design_question_parses_all_fields() {
+    let args = parse_propose(&[
+        "design-question",
+        "--type",
+        "yes-no",
+        "--question",
+        "Gate behind a flag?",
+        "--heading",
+        "rollout",
+        "--recommendation",
+        "Yes, so it can be turned off.",
+    ]);
+    match args.command {
+        Some(ProposeCommand::DesignQuestion(a)) => {
+            assert_eq!(a.question, "Gate behind a flag?");
+            assert_eq!(a.heading, "rollout");
+            assert_eq!(a.recommendation, "Yes, so it can be turned off.");
+            assert!(a.choices.is_empty());
+        }
+        other => panic!("expected DesignQuestion, got {other:?}"),
+    }
+    let mc = parse_propose(&[
+        "design-question",
+        "--type",
+        "multiple-choice",
+        "--question",
+        "One table or two?",
+        "--heading",
+        "data-model",
+        "--recommendation",
+        "One table.",
+        "--choices",
+        "one",
+        "--choices",
+        "two",
+    ]);
+    match mc.command {
+        Some(ProposeCommand::DesignQuestion(a)) => {
+            assert_eq!(a.choices, vec!["one".to_owned(), "two".to_owned()]);
+        }
+        other => panic!("expected DesignQuestion multiple-choice, got {other:?}"),
+    }
+}
+
+#[test]
 fn followup_task_parses_all_fields() {
     let args = parse_propose(&[
         "followup-task",

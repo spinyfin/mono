@@ -55,6 +55,12 @@ fn valid_payload_for(kind: ProposalKind) -> Value {
             "proposed_description": "Bounded retry with jitter.",
             "rationale": "Observed flakes.",
         }),
+        ProposalKind::DesignQuestion => json!({
+            "question_type": "yes_no",
+            "prompt": "Gate extraction behind a flag?",
+            "heading": "rollout",
+            "recommendation": "Yes, so the change can be turned off.",
+        }),
         ProposalKind::AutomationOutcome => json!({"outcome": "skip", "reason": "repo is clean"}),
         ProposalKind::PrCreated => json!({"pr_url": "https://github.com/o/r/pull/123"}),
         ProposalKind::ProjectPlan => json!({
@@ -409,6 +415,45 @@ fn unknown_work_kind_lists_the_accepted_values() {
     payload["proposed_work_kind"] = json!("epic");
     let message = message_for(&errs(ProposalKind::FollowupTask, payload), "proposed_work_kind");
     assert!(message.contains("task, chore, project"), "{message}");
+}
+
+#[test]
+fn design_question_rejects_unknown_type() {
+    let mut payload = valid_payload_for(ProposalKind::DesignQuestion);
+    payload["question_type"] = json!("maybe");
+    let message = message_for(&errs(ProposalKind::DesignQuestion, payload), "question_type");
+    assert!(message.contains("yes_no"), "{message}");
+}
+
+#[test]
+fn design_question_rejects_empty_prompt() {
+    let mut payload = valid_payload_for(ProposalKind::DesignQuestion);
+    payload["prompt"] = json!("");
+    assert_eq!(
+        message_for(&errs(ProposalKind::DesignQuestion, payload), "prompt"),
+        "must not be empty"
+    );
+}
+
+#[test]
+fn design_question_rejects_multiple_choice_without_choices() {
+    let payload = json!({
+        "question_type": "multiple_choice",
+        "prompt": "One table or two?",
+        "heading": "data-model",
+        "recommendation": "One table.",
+    });
+    let message = message_for(&errs(ProposalKind::DesignQuestion, payload), "choices");
+    assert!(message.contains("between 2 and 6 choices"), "{message}");
+}
+
+#[test]
+fn design_question_rejects_prompt_with_choices() {
+    let mut payload = valid_payload_for(ProposalKind::DesignQuestion);
+    payload["question_type"] = json!("prompt");
+    payload["choices"] = json!(["a", "b"]);
+    let message = message_for(&errs(ProposalKind::DesignQuestion, payload), "choices");
+    assert!(message.contains("only valid for multiple-choice"), "{message}");
 }
 
 // ── automation_outcome's tag-dependent field set ────────────────────────────

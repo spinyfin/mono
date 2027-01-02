@@ -114,7 +114,8 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         | ProposalKind::MergeIntentReview
         | ProposalKind::ReviewOutcomes
         | ProposalKind::RunDone
-        | ProposalKind::Wait => ProposalApplyPolicy::AutoApply,
+        | ProposalKind::Wait
+        | ProposalKind::DesignQuestion => ProposalApplyPolicy::AutoApply,
         // Staged at submission (member reported, batch → applying) but the
         // proposal stays `proposed` until the verdict reconciler records
         // the durable batch verdict and its clean/remediation result.
@@ -280,6 +281,9 @@ pub(super) fn apply_in_transaction(
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
         ProposalKind::ReviewVerdict => apply_review_verdict(tx, execution_id, payload_json, proposal_id),
+        ProposalKind::DesignQuestion => {
+            super::design_questions::apply_design_question(tx, execution_id, payload_json, proposal_id)
+        }
         ProposalKind::FollowupTask => anyhow::bail!(
             "no applier for `followup_task`; it stages via \
              stage_followup_task_in_transaction and remains Gated for human acceptance"

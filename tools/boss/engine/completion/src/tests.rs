@@ -1698,6 +1698,7 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
             _: &str,
             _: &str,
             _: &str,
+            _: &str,
             _: bool,
         ) -> boss_observation_contracts::AttentionsCreated {
             self.reconcile.fetch_add(1, Ordering::SeqCst);

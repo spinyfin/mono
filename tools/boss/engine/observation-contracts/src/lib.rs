@@ -1231,6 +1231,7 @@ pub trait AttentionsDetection: Send + Sync {
         &self,
         work_db: &WorkDb,
         task_id: &str,
+        execution_id: &str,
         project_id: &str,
         pr_url: &str,
         merged: bool,
@@ -1265,6 +1266,7 @@ impl AttentionsDetection for NoopDocDetection {
     async fn reconcile_design_doc_questions(
         &self,
         _: &WorkDb,
+        _: &str,
         _: &str,
         _: &str,
         _: &str,

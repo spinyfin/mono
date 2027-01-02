@@ -37,6 +37,8 @@ pub enum ProposalKind {
     Blocked,
     DeferredScope,
     FollowupTask,
+    /// Design worker's question for the repo owner; auto-applies into the design's attention group.
+    DesignQuestion,
     AutomationOutcome,
     PrCreated,
     /// Design worker's validated implementation plan for a project.
@@ -89,6 +91,7 @@ impl ProposalKind {
         ProposalKind::Blocked,
         ProposalKind::DeferredScope,
         ProposalKind::FollowupTask,
+        ProposalKind::DesignQuestion,
         ProposalKind::AutomationOutcome,
         ProposalKind::PrCreated,
         ProposalKind::ProjectPlan,
@@ -145,6 +148,7 @@ impl ProposalKind {
             | ProposalKind::Blocked
             | ProposalKind::DeferredScope
             | ProposalKind::FollowupTask
+            | ProposalKind::DesignQuestion
             | ProposalKind::AutomationOutcome
             | ProposalKind::PrCreated
             | ProposalKind::ProjectPlan
@@ -167,6 +171,7 @@ impl ProposalKind {
             ProposalKind::Blocked => "blocked",
             ProposalKind::DeferredScope => "deferred_scope",
             ProposalKind::FollowupTask => "followup_task",
+            ProposalKind::DesignQuestion => "design_question",
             ProposalKind::AutomationOutcome => "automation_outcome",
             ProposalKind::PrCreated => "pr_created",
             ProposalKind::ProjectPlan => "project_plan",
@@ -207,6 +212,7 @@ impl std::str::FromStr for ProposalKind {
             "blocked" => Ok(ProposalKind::Blocked),
             "deferred_scope" => Ok(ProposalKind::DeferredScope),
             "followup_task" => Ok(ProposalKind::FollowupTask),
+            "design_question" => Ok(ProposalKind::DesignQuestion),
             "automation_outcome" => Ok(ProposalKind::AutomationOutcome),
             "pr_created" => Ok(ProposalKind::PrCreated),
             "project_plan" => Ok(ProposalKind::ProjectPlan),
@@ -230,7 +236,7 @@ impl std::str::FromStr for ProposalKind {
             "unblock" => Ok(ProposalKind::Unblock),
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
-                 blocked, deferred_scope, followup_task, automation_outcome, pr_created, project_plan, review_guide, review_report, \
+                 blocked, deferred_scope, followup_task, design_question, automation_outcome, pr_created, project_plan, review_guide, review_report, \
                  review_verdict, finding_disposition, finding_decision, merge_intent_review, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),
@@ -631,6 +637,16 @@ pub struct FollowupTaskProposalPayload {
     /// project) becomes a chore. Use `"project"` only for multi-PR work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_work_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignQuestionProposalPayload {
+    pub question_type: String,
+    pub prompt: String,
+    pub heading: String,
+    pub recommendation: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
 }
 
 /// Payload for `ProposalKind::AutomationOutcome`. Internally tagged on

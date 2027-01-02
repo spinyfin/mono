@@ -104,6 +104,7 @@ pub(super) fn compose_design_directive(
     parent_project: Option<&Project>,
     design_guidance: Option<&str>,
     project_plan_unrequested_scope_review: bool,
+    design_question_cards: bool,
 ) -> String {
     let mut out = String::new();
     out.push_str(&design_guidance_block(design_guidance));
@@ -167,7 +168,11 @@ pub(super) fn compose_design_directive(
     out.push_str("  - when you mark tasks parallel, weigh **file** overlap, not just functional independence: two tasks can be independent in design yet edit the same shared integration surface. If two otherwise-parallel tasks are clearly and substantially likely to co-edit the same files, say so — give them a defined order and note that the later one must forward-port the earlier one's changes preservingly (integrate, never delete). Do not over-serialise: only flag clear, substantial overlap; incidental overlap stays parallel.\n");
     out.push_str("  - when analysis of the requested change surfaces work that is deliberately out of scope for v1, include those items as their own entries (tagged `Scope: deferred (future / not a v1 blocker)`, see above) rather than silently omitting a decision the design already made — silent omissions force a reviewer to guess what was considered and rejected. Do not invent deferred rows for topics the change never needed; do not drop a real deferred decision just because it is deferred — the scope tag is what lets a genuine deferral stay visible without being auto-started.\n");
     out.push_str("  - This section is what the design doc's auto-populate step will consume to materialise dependent tasks with edges, so completeness matters.\n");
-    out.push_str(&design_questions_manifest_block());
+    if design_question_cards {
+        out.push_str(&design_questions_proposal_block());
+    } else {
+        out.push_str(&legacy_design_questions_manifest_block());
+    }
     out.push_str("- when the doc is ready for review, push it and open a PR (see the publication context below). Do not start implementation tasks — those come from follow-up tasks the human files after the design is approved.\n");
     out
 }
@@ -216,14 +221,30 @@ pub(super) fn compose_design_postmortem_directive(
     out
 }
 
-/// Attentions question-manifest emission instruction (design:
+/// Open-question instruction for a design worker (design:
 /// `tools/boss/docs/designs/attentions.md`, "Creation pipeline"). Appended
-/// to the `project_design` directive: a design worker that has genuine open
-/// questions for the human emits a sibling `<slug>.attentions.json` manifest
-/// next to the doc. The engine's `DesignDetector` parses it off the PR
-/// branch and upserts an inline question group the human answers in the doc
-/// viewer, batched into a single revision.
-fn design_questions_manifest_block() -> String {
+/// to the `project_design` directive while `design_question_cards` is on:
+/// a design worker sends questions with `"$BOSS_BIN" propose design-question`.
+/// The engine stages them onto the design's card; answers collect into one
+/// revision while the design stays in review.
+fn design_questions_proposal_block() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    let mut out = String::new();
+    out.push_str(&format!("- OPTIONAL — open questions for the human: if, while writing the doc, you have specific decisions you want a human to make (yes/no calls, multiple-choice forks, or free-text prompts), send each one with `{boss} propose design-question`.\n"));
+    out.push_str("  - Required flags: `--type yes-no|multiple-choice|prompt`, `--question` (the question shown on the card), `--heading` (the document heading the question is about), `--recommendation` (your recommended answer).\n");
+    out.push_str("  - For `--type multiple-choice`, repeat `--choices` once per option (at least two).\n");
+    out.push_str("  - Examples:\n");
+    out.push_str(&format!("    `{boss} propose design-question --type yes-no --question \"Gate extraction behind a flag?\" --heading rollout --recommendation \"Yes, so the change can be turned off.\"`\n"));
+    out.push_str(&format!("    `{boss} propose design-question --type multiple-choice --question \"One table or two?\" --choices one --choices two --heading data-model --recommendation \"One table.\"`\n"));
+    out.push_str(&format!("    `{boss} propose design-question --type prompt --question \"What timeout should we use?\" --heading timeouts --recommendation \"30s.\"`\n"));
+    out.push_str("  - Also write each question in the document itself, with the same recommendation. The command is the machine-actionable copy; the document is what a reviewer reads.\n");
+    out.push_str("  - Only send these when you genuinely need the human to decide something. Do NOT restate the doc's \"Risks / open questions\" prose as commands. The engine keeps the design in review and batches answers into one revision. A later revision that drops a question withdraws it.\n");
+    out
+}
+
+/// Legacy attentions question-manifest instruction emitted while
+/// `design_question_cards` is off.
+fn legacy_design_questions_manifest_block() -> String {
     let mut out = String::new();
     out.push_str("- OPTIONAL — open questions for the human: if, while writing the doc, you have specific decisions you want a human to make (yes/no calls, multiple-choice forks, or free-text prompts), emit a **questions manifest** as a sibling file next to the design doc — the same path with the `.md` extension replaced by `.attentions.json` (e.g. `…/designs/<slug>.attentions.json`).\n");
     out.push_str("  - The file is a JSON array. Each entry is an object:\n");
@@ -234,6 +255,16 @@ fn design_questions_manifest_block() -> String {
     out.push_str("  - Example: `[{\"question_type\":\"yes_no\",\"prompt\":\"Gate extraction behind a flag?\",\"anchor\":\"rollout\"},{\"question_type\":\"multiple_choice\",\"prompt\":\"One table or two?\",\"choices\":[\"one\",\"two\"],\"anchor\":\"data-model\"}]`\n");
     out.push_str("  - Only emit this when you genuinely need the human to decide something; omit the file entirely otherwise. Do NOT restate the doc's \"Risks / open questions\" prose here — the manifest is just the machine-actionable subset you want answered. The engine batches all entries into one group, so answering them yields a single doc revision.\n");
     out
+}
+
+/// Reminder emitted on design revisions while `design_question_cards` is on:
+/// any execution that submits `propose design-question` is treated as the
+/// full snapshot of open questions for the design.
+pub(super) fn design_revision_questions_block() -> String {
+    let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
+    format!(
+        "- **Open design questions — send the full open set if you send any.** If this revision sends any `{boss} propose design-question`, resend every question that is still open as well as any new one. Any open proposal-backed question omitted from this run's proposals is withdrawn when the run finishes. If you have no changes to the open questions, do not send any `propose design-question`.\n"
+    )
 }
 
 /// If the parent project has an explicit `design_doc_path` pointer
@@ -350,8 +381,23 @@ mod plan_prompt_tests {
     use super::*;
 
     #[test]
+    fn design_questions_use_the_command_when_enabled_and_manifest_when_disabled() {
+        let directive = compose_design_directive(None, None, true, true);
+        assert!(directive.contains("propose design-question"));
+        assert!(!directive.contains(".attentions.json"));
+
+        let legacy = compose_design_directive(None, None, true, false);
+        assert!(legacy.contains(".attentions.json"));
+        assert!(!legacy.contains("propose design-question"));
+
+        let revision_reminder = design_revision_questions_block();
+        assert!(revision_reminder.contains("propose design-question"));
+        assert!(revision_reminder.contains("resend every question that is still open"));
+    }
+
+    #[test]
     fn design_requires_submission_and_rendering_but_postmortem_does_not() {
-        let directive = compose_design_directive(None, None, true);
+        let directive = compose_design_directive(None, None, true, true);
         let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
         assert!(directive.contains(&format!("{boss} propose project-plan --file <plan.json>")));
         assert!(directive.contains("--render-markdown <breakdown.md>"));
@@ -368,7 +414,7 @@ mod plan_prompt_tests {
         assert!(directive.contains("That later ask is not itself approval"));
         assert!(!directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
 
-        let legacy_directive = compose_design_directive(None, None, false);
+        let legacy_directive = compose_design_directive(None, None, false, true);
         assert!(legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT));
         assert!(!legacy_directive.contains(SCOPE_VS_ASK_SECTION_REQUIREMENT_WITH_UNREQUESTED_CHECK));
         assert!(!legacy_directive.contains("Do not ask the user whether to add it"));

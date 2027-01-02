@@ -1749,11 +1749,56 @@ impl WorkerCompletionHandler {
                 let questions_result = self
                     .collaborators
                     .attentions_detection
-                    .reconcile_design_doc_questions(&self.work_db, &task.id, project_id, &pr_url, merged)
+                    .reconcile_design_doc_questions(&self.work_db, &task.id, execution_id, project_id, &pr_url, merged)
                     .await;
                 if let Some((ref group, ref created)) = questions_result {
                     self.publish_attentions_created(group, created).await;
                 }
+                if task.kind == TaskKind::Design
+                    && let Err(err) = self
+                        .work_db
+                        .complete_design_question_collection(&task.id, execution_id, &pr_url)
+                {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        ?err,
+                        "failed to mark design-question collection complete"
+                    );
+                }
+            }
+        }
+
+        // Revision-time design-question intake: only revisions in a design
+        // chain, and only while the card flag is on. The execution id makes
+        // withdrawal a positive per-run snapshot, not a guess.
+        if let WorkItem::Task(ref task) | WorkItem::Chore(ref task) = completion.work_item
+            && task.kind == TaskKind::Revision
+            && let Some(ref project_id) = task.project_id
+            && !merged
+        {
+            let scan_allowed = self
+                .work_db
+                .design_question_revision_scan_allowed(&task.id)
+                .unwrap_or(false);
+            if scan_allowed {
+                let questions_result = self
+                    .collaborators
+                    .attentions_detection
+                    .reconcile_design_doc_questions(&self.work_db, &task.id, execution_id, project_id, &pr_url, merged)
+                    .await;
+                if let Some((ref group, ref created)) = questions_result {
+                    self.publish_attentions_created(group, created).await;
+                }
+            }
+            if let Err(err) = self
+                .work_db
+                .complete_design_question_collection(&task.id, execution_id, &pr_url)
+            {
+                tracing::warn!(
+                    task_id = %task.id,
+                    ?err,
+                    "failed to mark design-question collection complete"
+                );
             }
         }
 

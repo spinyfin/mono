@@ -550,6 +550,7 @@ fn apply_verb(
         | ProposalKind::Blocked
         | ProposalKind::DeferredScope
         | ProposalKind::FollowupTask
+        | ProposalKind::DesignQuestion
         | ProposalKind::AutomationOutcome
         | ProposalKind::PrCreated
         | ProposalKind::ProjectPlan
