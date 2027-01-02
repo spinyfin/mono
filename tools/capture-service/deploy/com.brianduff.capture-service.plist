@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  GUI LaunchAgent for the capture service. Install as
+  ~/Library/LaunchAgents/com.brianduff.capture-service.plist. launchd runs the
+  signed capture-service binary directly so Screen Recording and related
+  grants attach to that identity. LimitLoadToSessionType Aqua: a LaunchDaemon
+  or SSH login is not a GUI session. Placeholders are __USER_HOME__,
+  __PORT__, and __HOSTNAME__ so they cannot collide with keys such as
+  CAPTURE_HOSTNAME.
+-->
+<dict>
+  <key>Label</key>
+  <string>com.brianduff.capture-service</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__USER_HOME__/capture-service/capture-service</string>
+    <string>serve</string>
+    <string>--listen</string>
+    <string>0.0.0.0:__PORT__</string>
+    <string>--config</string>
+    <string>__USER_HOME__/capture-service/config.json</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__USER_HOME__/capture-service</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>CAPTURE_HOSTNAME</key>
+    <string>__HOSTNAME__</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__USER_HOME__/Library/Logs/capture-service/capture-service.log</string>
+  <key>StandardErrorPath</key>
+  <string>__USER_HOME__/Library/Logs/capture-service/capture-service.log</string>
+</dict>
+</plist>

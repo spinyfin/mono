@@ -1,0 +1,64 @@
+# Uploaded only for a main build with CAPTURE_RELEASE=1.
+# Builds and signs the darwin-arm64 capture-service bundle, publishes a
+# GitHub release, waits at a block step for repo-owner approval, then rolls
+# the bundle out from headcrash, serialized with NativeLink worker deploys.
+steps:
+  - label: ":rocket: capture-release (prepare)"
+    key: "capture-release-prepare"
+    command: "bash .buildkite/steps/capture-release.sh prepare"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+      os: linux
+    concurrency: 1
+    concurrency_group: "capture-release"
+    retry:
+      automatic: false
+
+  - label: ":apple: build and sign capture-service"
+    key: "capture-release-build-darwin"
+    command: "bash .buildkite/steps/capture-release.sh build"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "capture-release-prepare"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    concurrency: 1
+    concurrency_group: "mono-boss-release"
+    retry:
+      automatic: false
+
+  - label: ":bookmark: publish capture-service release"
+    key: "capture-release-publish"
+    command: "bash .buildkite/steps/capture-release.sh publish"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "capture-release-build-darwin"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    retry:
+      automatic: false
+
+  - block: "Roll out capture-service ${CAPTURE_RELEASE_VERSION} to the fleet?"
+    key: "capture-release-approve"
+    prompt: "Deploy the signed capture-service bundle to every darwin-arm64 host in hosts.json, canary first then one host at a time. This installs GUI LaunchAgents com.brianduff.capture-service and com.brianduff.capture-watchdog. It does not stop NativeLink. Screen Recording must already be granted to com.brianduff.capture-helper on each host; the installer never prompts."
+    depends_on:
+      - "capture-release-publish"
+
+  - label: ":rocket: roll out capture-service"
+    key: "capture-release-deploy"
+    command: "bash .buildkite/steps/capture-release.sh deploy"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "capture-release-approve"
+      - "capture-release-build-darwin"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-workers"
+    retry:
+      automatic: false

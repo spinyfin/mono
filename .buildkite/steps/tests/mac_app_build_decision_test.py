@@ -976,6 +976,20 @@ class PipelineTest(unittest.TestCase):
             self.assertFalse(evaluate(release, 'main', source=source, env=enabled))
             self.assertTrue(evaluate(release, 'main', source=source))
 
+    def test_capture_release_trigger_conditions(self):
+        selector = next(lines for lines in steps('pipeline.yml')
+                        if any(':camera: select capture-service release' in line for line in lines))
+        expr = condition(selector)
+        enabled = {"CAPTURE_RELEASE": "1"}
+        self.assertTrue(evaluate(expr, 'main', source='api', env=enabled))
+        self.assertFalse(evaluate(expr, 'main', source='api'))
+        self.assertFalse(evaluate(expr, 'main', source='api', env=enabled, pr_id='1234'))
+        self.assertFalse(evaluate(expr, 'feature', source='api', env=enabled))
+        release = condition(step('pipeline.yml', 'boss-release-decide'))
+        for source in ('schedule', 'ui', 'api'):
+            self.assertFalse(evaluate(release, 'main', source=source, env=enabled))
+            self.assertTrue(evaluate(release, 'main', source=source))
+
     def test_release_upload_and_verification_gates(self):
         bootstrap = steps('pipeline.yml')
         self.assertFalse(any("boss-release.sh" in line for lines in bootstrap for line in lines))
@@ -1015,6 +1029,16 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('build.pull_request.id == null', condition(bootstrap[2]))
         self.assertIn('CAPTURE_FEASIBILITY") == "1"', condition(bootstrap[2]))
         self.assertIn('capture-feasibility.sh select', '\n'.join(bootstrap[2]))
+        self.assertTrue(
+            any(':camera: select capture-service release' in line for line in bootstrap[3]),
+            bootstrap[3][:3],
+        )
+        self.assertFalse(any(line.startswith('    key: ') for line in bootstrap[3]))
+        self.assertNotIn('    depends_on:', bootstrap[3])
+        self.assertIn('build.branch == "main"', condition(bootstrap[3]))
+        self.assertIn('build.pull_request.id == null', condition(bootstrap[3]))
+        self.assertIn('CAPTURE_RELEASE") == "1"', condition(bootstrap[3]))
+        self.assertIn('capture-release.sh select', '\n'.join(bootstrap[3]))
         keys = [line.split(chr(34))[1] for lines in bootstrap for line in lines
                 if line.startswith("    key: " )]
         self.assertEqual(len(keys), len(set(keys)), "bootstrap keys must be unique")
@@ -1157,6 +1181,16 @@ class PipelineTest(unittest.TestCase):
                 evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
                          branch='main', tag=None, source=source, env=capture_feasibility),
                 source)
+        capture_release = {'CAPTURE_RELEASE': '1'}
+        for source in ['schedule', 'ui', 'api']:
+            self.assertFalse(
+                evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
+                         branch='main', tag=None, source=source, env=capture_release),
+                source)
+            self.assertFalse(
+                evaluate(condition(step('pipeline.yml', 'bazel-build-test')),
+                         branch='main', tag=None, source=source, env=capture_release),
+                source)
 
     def test_uploaded_step_is_the_static_step_under_another_key(self):
         static = [line.replace('key: "mac-app-build"', 'key: "mac-app-build-branch"')
@@ -1184,7 +1218,8 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('checks', taken)
         for path in ['pipeline-verify.yml', 'pipeline-mac-app-build.yml',
                      'pipeline-mac-app-build-skipped.yml',
-                     'pipeline-capture-feasibility.yml']:
+                     'pipeline-capture-feasibility.yml',
+                     'pipeline-capture-release.yml']:
             for lines in steps(path):
                 key = next(line.split('"')[1] for line in lines if line.startswith('    key: '))
                 self.assertNotIn(key, taken, '%s %s' % (path, key))
@@ -1201,7 +1236,8 @@ class PipelineTest(unittest.TestCase):
     def test_only_mac_app_build_steps_report_the_required_check(self):
         for path in ['pipeline.yml', 'pipeline-verify.yml',
                      'pipeline-mac-app-build.yml', 'pipeline-mac-app-build-skipped.yml',
-                     'pipeline-capture-feasibility.yml']:
+                     'pipeline-capture-feasibility.yml',
+                     'pipeline-capture-release.yml']:
             for lines in steps(path):
                 reports = any('context: "buildkite/mono/mac-app-build"' in line for line in lines)
                 expected = ('    key: "mac-app-build"' in lines

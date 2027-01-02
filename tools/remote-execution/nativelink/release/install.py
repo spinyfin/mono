@@ -14,61 +14,46 @@ import shlex
 import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
-import time
 import xml.parsers.expat
 
 import developer_tools
 import log_service
 import config_release
 import managed_files
+import service_install
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
 from health import CLIENT_ENDPOINT, Scheduler
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
+from service_install import (
+    LAUNCHD_BOOTSTRAP_ATTEMPTS,
+    LAUNCHD_POLL_SECONDS,
+    LAUNCHD_STOP_ATTEMPTS,
+    atomic,
+    run,
+    save,
+    start_macos_service,
+    stop_macos_service,
+)
+
+# Tests patch install.subprocess / install.time while calling methods that now
+# live in service_install; keep both names bound to the same modules.
+subprocess = service_install.subprocess
+time = service_install.time
 
 RESTORED_EXIT_CODE = 75
 # The worker is deployed and healthy, but is not shown to hold the Developer
 # Tools grant. Distinct from RESTORED_EXIT_CODE: nothing is rolled back.
 DEVELOPER_TOOLS_EXIT_CODE = 76
 MACOS_LABEL = "com.brianduff.nativelink"
-LAUNCHD_POLL_SECONDS = 0.1
-# launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
-LAUNCHD_STOP_ATTEMPTS = 300
-LAUNCHD_BOOTSTRAP_ATTEMPTS = 100
 
 
 class RestoredAfterFailure(RuntimeError):
     """Deploy failed, but the previous installation was restored and verified."""
-
-
-def run(*args):
-    args = tuple(map(str, args))
-    proc = subprocess.run(args, check=False, text=True, capture_output=True)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        suffix = f": {detail}" if detail else ""
-        raise RuntimeError(f"{shlex.join(args)} failed (exit {proc.returncode}){suffix}")
-    return proc.stdout.strip()
-
-
-def atomic(path, data, mode=0o644):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        temp.write(data)
-        temp.flush()
-        os.fsync(temp.fileno())
-        name = temp.name
-    os.chmod(name, mode)
-    os.replace(name, path)
-
-
-def save(path, value):
-    atomic(path, (json.dumps(value, indent=2) + "\n").encode())
 
 
 class Installation:
@@ -336,10 +321,10 @@ class Installation:
             require_uuid(signed)
 
     def _macos_domain(self):
-        return f"gui/{os.getuid()}"
+        return service_install.macos_domain()
 
     def _macos_target(self):
-        return f"{self._macos_domain()}/{MACOS_LABEL}"
+        return service_install.macos_target(MACOS_LABEL)
 
     def _service_active(self):
         command = (["launchctl", "print", self._macos_target()] if self.mac else
@@ -402,74 +387,12 @@ class Installation:
             run("systemctl", "--user", "stop", "nativelink-worker.service")
 
     def _stop_macos_service(self, target):
-        # A failed bootstrap may leave no loaded job. Check that specific
-        # job, not process-name matches or an ignored bootout failure.
-        if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-            return
-        bootout = subprocess.run(
-            ["launchctl", "bootout", target], capture_output=True, text=True
-        )
-        if bootout.returncode != 0:
-            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-                return
-            # Exit 36 (EINPROGRESS) means launchd teardown is already underway.
-            if bootout.returncode != 36:
-                detail = (bootout.stderr or bootout.stdout).strip()
-                suffix = f": {detail}" if detail else ""
-                raise RuntimeError(
-                    f"launchctl bootout {target} failed (exit {bootout.returncode}){suffix}"
-                )
-        # bootout returns before launchd finishes terminating the process
-        # and removing the service record; bootstrapping too early fails
-        # with exit status 5 (Input/output error).
-        for attempt in range(LAUNCHD_STOP_ATTEMPTS):
-            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
-                return
-            if attempt == LAUNCHD_STOP_ATTEMPTS - 1:
-                raise RuntimeError(
-                    f"Timed out waiting for launchd to unload {target} after bootout"
-                )
-            time.sleep(LAUNCHD_POLL_SECONDS)
+        stop_macos_service(target)
 
     def _start_macos_service(self, target, plist_path):
-        domain = self._macos_domain()
-        subprocess.run(["launchctl", "enable", target], capture_output=True, text=True)
-        last_result = None
-        for attempt in range(LAUNCHD_BOOTSTRAP_ATTEMPTS):
-            result = subprocess.run(
-                ["launchctl", "bootstrap", domain, str(plist_path)],
-                capture_output=True, text=True,
-            )
-            if result.returncode == 0:
-                last_result = None
-                break
-            last_result = result
-            if attempt == LAUNCHD_BOOTSTRAP_ATTEMPTS - 1:
-                break
-            if subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0:
-                subprocess.run(["launchctl", "bootout", target], capture_output=True, text=True)
-            time.sleep(LAUNCHD_POLL_SECONDS)
-        if last_result is not None:
-            detail = (last_result.stderr or last_result.stdout).strip()
-            domain_check = subprocess.run(
-                ["launchctl", "print", domain], capture_output=True, text=True
-            )
-            if domain_check.returncode != 0:
-                domain_detail = (domain_check.stderr or domain_check.stdout).strip()
-                raise RuntimeError(
-                    f"launchctl bootstrap {domain} {plist_path} failed "
-                    f"(exit {last_result.returncode}): {detail or 'no output'}; "
-                    f"domain {domain} is unavailable "
-                    f"(exit {domain_check.returncode}: {domain_detail or 'no active GUI login session'})"
-                )
-            suffix = f": {detail}" if detail else ""
-            raise RuntimeError(
-                f"launchctl bootstrap {domain} {plist_path} failed "
-                f"(exit {last_result.returncode}){suffix}"
-            )
-        # A RunAtLoad job may remain a pending speculative launch on an idle Mac over SSH.
-        run("launchctl", "kickstart", target)
-        run("launchctl", "print", target)
+        start_macos_service(
+            target, plist_path, domain=self._macos_domain(), run_cmd=run,
+        )
 
     def start(self, expected_binary=None):
         if self.mac:

@@ -30,6 +30,7 @@ import controller
 import health
 import install
 import macos_metadata
+import service_install
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from developer_tools_test import CheckTests, DecisionTests, InstallerTests, ParsingTests, RolloutTests
@@ -1638,6 +1639,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
 
         # Wedged teardown times out loudly rather than proceeding to bootstrap.
         with patch.object(install, "LAUNCHD_STOP_ATTEMPTS", 3), \
+                patch.object(service_install, "LAUNCHD_STOP_ATTEMPTS", 3), \
                 patch.object(install.subprocess, "run", return_value=cp(0)), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "Timed out waiting for launchd to unload"):
@@ -1694,6 +1696,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
             raise AssertionError(f"Unexpected command: {argv}")
 
         with patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
+                patch.object(service_install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
                 patch.object(install.subprocess, "run", side_effect=missing_domain_runner), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(
@@ -1781,6 +1784,7 @@ class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
         ]
         with patch.object(install.log_service, "start"), \
                 patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
+                patch.object(service_install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
                 patch.object(install.subprocess, "run", side_effect=fail_on_restore), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "Bootstrap failed: 5: Input/output error") as ctx:

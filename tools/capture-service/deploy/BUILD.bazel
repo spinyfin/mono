@@ -1,0 +1,38 @@
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+
+package(default_visibility = ["//visibility:private"])
+
+py_library(
+    name = "deploy_lib",
+    srcs = [
+        "controller.py",
+        "install.py",
+    ],
+    data = [
+        "com.brianduff.capture-service.plist",
+        "com.brianduff.capture-watchdog.plist",
+        "config.json",
+        "//tools/remote-execution:nativelink_inventory",
+    ],
+    imports = ["."],
+)
+
+py_test(
+    name = "deploy_test",
+    size = "small",
+    srcs = ["tests/deploy_test.py"],
+    data = [
+        "com.brianduff.capture-service.plist",
+        "com.brianduff.capture-watchdog.plist",
+        "config.json",
+        "controller.py",
+        "install.py",
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:capture-release.sh",
+        "//tools/remote-execution:nativelink_inventory",
+    ],
+    imports = ["."],
+    main = "tests/deploy_test.py",
+    deps = [":deploy_lib"],
+)

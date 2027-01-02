@@ -1,0 +1,3 @@
+name: capture-service
+paths:
+  - tools/capture-service/

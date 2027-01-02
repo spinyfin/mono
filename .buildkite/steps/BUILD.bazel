@@ -11,6 +11,14 @@ exports_files(
 )
 
 exports_files(
+    ["capture-release.sh"],
+    visibility = [
+        "//.buildkite/steps/tests:__pkg__",
+        "//tools/capture-service/deploy:__pkg__",
+    ],
+)
+
+exports_files(
     ["boss-signing-env.sh"],
     visibility = [
         "//.buildkite/steps/tests:__pkg__",

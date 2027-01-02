@@ -1,0 +1,23 @@
+# Product record for the capture-service GitHub Release.
+#
+# Version arithmetic, skip/idempotency, notes, draft creation, checksum
+# sidecars, and publish live in //tools/release. This file is the only
+# per-product input that file consumes.
+repo = "spinyfin/mono"
+tag_prefix = "capture-v"
+title_prefix = "capture-service"
+change_paths = [
+  "tools/capture-service/",
+  ".buildkite/steps/capture-release.sh",
+  ".buildkite/pipeline-capture-release.yml",
+]
+required_assets = ["capture-service-{version}-darwin-arm64.tar.gz"]
+optional_assets = []
+
+[version]
+scheme = "patch-counter"
+major_minor = "0.1"
+
+[notes]
+source = "changelog"
+project = "tools/capture-service/PROJECT.yaml"

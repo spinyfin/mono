@@ -2,6 +2,10 @@
 
 - Boss iOS TestFlight provisioning, pipeline registration and release recovery:
   [`tools/boss/docs/runbooks/boss-ios-testflight-release.md`](runbooks/boss-ios-testflight-release.md)
+- Remote screenshot service fleet release and install (gated `CAPTURE_RELEASE=1`
+  pipeline, canary-then-serial LaunchAgent rollout, mTLS, Screen Recording
+  preflight, rollback):
+  [`tools/boss/docs/runbooks/remote-screenshot-service.md`](runbooks/remote-screenshot-service.md)
 
 - Connecting a phone to the laptop engine over Tailscale (turning on the
   client API listener, pairing, listing and revoking devices, turning remote
