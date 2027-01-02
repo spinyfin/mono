@@ -291,11 +291,50 @@ impl CommandRunner for FakeTmux {
     }
 }
 
+/// A number unique to the calling test: libtest gives each test its own thread,
+/// and `#[tokio::test]` stays on it.
+fn test_serial() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static SERIAL: u64 = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    format!("{}-{}", std::process::id(), SERIAL.with(|serial| *serial))
+}
+
+/// The run id and spawn token this test spawns under. Private files under
+/// `shared_homes()` are named by them and reclaimed with the run, so tests must
+/// never share either one: use these rather than a literal.
+fn run_id() -> String {
+    format!("run-test-{}", test_serial())
+}
+
+fn spawn_token() -> String {
+    format!("token-{}", test_serial())
+}
+
+/// One line describing a spawn's private path, for a failing spawn test.
+fn spawn_path_diag(run: &Run, homes_root: &Path, expected: &Path) -> String {
+    let entries = expected.parent().map(|directory| {
+        std::fs::read_dir(directory).map(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+    });
+    format!(
+        "HOST_EXEC_SPAWN_PATH_DIAG run_id={:?} spawn_token={:?} homes_root={homes_root:?} expected={expected:?} \
+         exists={:?} entries={entries:?}",
+        run.run_id,
+        run.spawn_token,
+        expected.try_exists(),
+    )
+}
+
 fn run() -> Run {
     Run {
         execution_id: "exec_test".into(),
-        run_id: "run-test".into(),
-        spawn_token: "token".into(),
+        run_id: run_id(),
+        spawn_token: spawn_token(),
         assignment_generation: 1,
     }
 }
@@ -381,12 +420,12 @@ async fn supervisor_with<S: ExecutionStore>(root: &Path, fake: Arc<FakeTmux>, st
 fn seed(store: &MemoryStore, phase: Phase) {
     let record = ExecutionRecord {
         execution_id: "exec_test".into(),
-        run_id: "run-test".into(),
-        spawn_token: "token".into(),
+        run_id: run_id(),
+        spawn_token: spawn_token(),
         assignment_generation: 1,
         lease_id: "lease".into(),
         workspace_id: "worker".into(),
-        session: session_name("token"),
+        session: session_name(&spawn_token()),
         phase,
         boot_id: "boot".into(),
         pane_id: Some("%0".into()),
@@ -453,7 +492,7 @@ async fn observation_wiring_preserves_policy_and_retains_home_until_durable_drai
     let supervisor = supervisor(root.path(), Arc::new(FakeTmux::default())).await;
     seed(&supervisor.store, Phase::Alive);
     let mut record = stored(&supervisor.store);
-    record.spawn_token = "observation-token".into();
+    record.spawn_token = format!("{}-observation", spawn_token());
     record.home = Some(run_home("observation-home"));
     let original = json!({"matcher":"Bash", "hooks":[{"type":"command", "command":"policy-guard"}]});
     let mut spawn = Spawn {
@@ -469,7 +508,7 @@ async fn observation_wiring_preserves_policy_and_retains_home_until_durable_drai
                 events_socket_path: root.path().join("events.sock"),
                 forwarder_binary: "/test/boss-event".into(),
                 lease_id: "lease".into(),
-                run_id: "run-test".into(),
+                run_id: run_id(),
                 workspace_path: root.path().into(),
             },
         )
@@ -535,7 +574,7 @@ async fn duplicate_spawn_is_rejected() {
     fake.sessions
         .lock()
         .unwrap()
-        .insert(session_name("token"), "token".into());
+        .insert(session_name(&spawn_token()), spawn_token());
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Alive);
     let result = supervisor.execute(&spawn_command(), false, 1).await;
@@ -552,7 +591,7 @@ async fn interrupted_launch_without_a_session_is_uncertain() {
     let result = supervisor.execute(&spawn_command(), true, 1).await;
     assert_eq!(result.code, ResultCode::OutcomeUncertain as i32, "{}", result.reason);
     assert!(result.reason.contains("absent"), "{}", result.reason);
-    let stored = decode(&supervisor.store.load("run-test", "token").unwrap().unwrap()).unwrap();
+    let stored = decode(&supervisor.store.load(&run_id(), &spawn_token()).unwrap().unwrap()).unwrap();
     assert_eq!(stored.phase, Phase::Terminal);
 }
 
@@ -563,11 +602,11 @@ async fn stop_refuses_a_sibling_token() {
     fake.sessions
         .lock()
         .unwrap()
-        .insert(session_name("token"), "token".into());
+        .insert(session_name(&spawn_token()), spawn_token());
     fake.mismatch
         .lock()
         .unwrap()
-        .insert(session_name("token"), "other-token".into());
+        .insert(session_name(&spawn_token()), "other-token".into());
     let supervisor = supervisor(root.path(), fake.clone()).await;
     seed(&supervisor.store, Phase::Alive);
     let command = Command {
@@ -581,7 +620,12 @@ async fn stop_refuses_a_sibling_token() {
     assert_eq!(result.code, ResultCode::Rejected as i32, "{}", result.reason);
     assert!(result.reason.contains("live token"), "{}", result.reason);
     assert!(fake.killed.lock().unwrap().is_empty());
-    assert!(fake.sessions.lock().unwrap().contains_key(&session_name("token")));
+    assert!(
+        fake.sessions
+            .lock()
+            .unwrap()
+            .contains_key(&session_name(&spawn_token()))
+    );
 }
 
 #[tokio::test]
@@ -613,20 +657,20 @@ async fn heartbeat_sends_the_engine_owned_lease_ttl() {
 }
 
 fn stored(store: &MemoryStore) -> ExecutionRecord {
-    decode(&store.load("run-test", "token").unwrap().unwrap()).unwrap()
+    decode(&store.load(&run_id(), &spawn_token()).unwrap().unwrap()).unwrap()
 }
 
 fn update(store: &MemoryStore, change: impl FnOnce(&mut ExecutionRecord)) {
     let mut record = stored(store);
     change(&mut record);
     store
-        .save("run-test", "token", &serde_json::to_vec(&record).unwrap())
+        .save(&run_id(), &spawn_token(), &serde_json::to_vec(&record).unwrap())
         .unwrap();
 }
 
 /// A private run home under the shared root with one file in it.
 fn run_home(name: &str) -> PathBuf {
-    let home = shared_homes().join(name);
+    let home = shared_homes().join(format!("{name}-{}", test_serial()));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("initial-prompt.txt"), "brief").unwrap();
     home
@@ -642,7 +686,7 @@ fn live(fake: &FakeTmux) {
     fake.sessions
         .lock()
         .unwrap()
-        .insert(session_name("token"), "token".into());
+        .insert(session_name(&spawn_token()), spawn_token());
 }
 
 fn deliver_command(id: &str, kind: DeliveryKind, input: &str) -> Command {
@@ -746,7 +790,7 @@ async fn exit_after_spawn_returned_is_reclaimed_by_the_sweep() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
     assert!(supervisor.sweep().await.is_empty());
     let record = stored(&supervisor.store);
     assert_eq!(record.phase, Phase::Terminal);
@@ -789,7 +833,7 @@ async fn launching_record_whose_pane_exited_is_reclaimed_by_the_sweep() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Launching);
     let home = run_home("launching-sweep-home");
@@ -917,7 +961,7 @@ async fn grok_spawn_records_its_home_and_stop_reclaims_the_container() {
     let supervisor = grok_supervisor(root.path(), fake.clone()).await;
     *fake.delivered_home.lock().unwrap() = Some(
         homes::grok_root(&supervisor.homes_root)
-            .join("run-test")
+            .join(run_id())
             .join("grok-home"),
     );
     let _env = grok_env(&homes::grok_root(&supervisor.homes_root), root.path());
@@ -945,7 +989,7 @@ async fn grok_spawn_stops_waiting_once_the_delivered_marker_appears() {
     let mut supervisor = grok_supervisor(root.path(), fake.clone()).await;
     supervisor.brief_budget = Duration::from_secs(60);
     let grok_home = homes::grok_root(&supervisor.homes_root)
-        .join("run-test")
+        .join(run_id())
         .join("grok-home");
     let _env = grok_env(&homes::grok_root(&supervisor.homes_root), root.path());
     let marker = grok_home.join(initial_prompt::DELIVERED_MARKER);
@@ -1071,13 +1115,11 @@ async fn spawn_retains_blocking_dialog_error_before_reclaiming_the_home() {
     let fake = Arc::new(FakeTmux::default());
     let mut supervisor = supervisor(root.path(), fake.clone()).await;
     supervisor.brief_budget = Duration::from_secs(10);
-    let mut command = spawn_command();
-    // Other spawn fixtures reclaim their shared run-test home concurrently.
-    command.run.as_mut().unwrap().run_id = "run-dialog".into();
+    let command = spawn_command();
     let (result, home) = tokio::join!(supervisor.execute(&command, false, 1), async {
         for _ in 0..500 {
             if !fake.sessions.lock().unwrap().is_empty() {
-                let record = decode(&supervisor.store.load("run-dialog", "token").unwrap().unwrap()).unwrap();
+                let record = decode(&supervisor.store.load(&run_id(), &spawn_token()).unwrap().unwrap()).unwrap();
                 let home = record.home.unwrap();
                 std::fs::write(
                     home.join(initial_prompt::DELIVERY_LOG),
@@ -1087,7 +1129,7 @@ async fn spawn_retains_blocking_dialog_error_before_reclaiming_the_home() {
                 fake.pane_dead
                     .lock()
                     .unwrap()
-                    .insert(session_name("token"), ("1".into(), Some(64)));
+                    .insert(session_name(&spawn_token()), ("1".into(), Some(64)));
                 return home;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1127,10 +1169,7 @@ async fn spawn_whose_grok_home_is_outside_the_private_root_is_rejected_and_recla
     let record = stored(&supervisor.store);
     assert_eq!(record.phase, Phase::Terminal);
     assert!(record.reclaimed, "{:?}", record.reclaim_error);
-    assert!(
-        !elsewhere.join("run-test").exists(),
-        "the brief must not be left behind"
-    );
+    assert!(!elsewhere.join(run_id()).exists(), "the brief must not be left behind");
 }
 
 fn grok_state_in(container: &Path) -> DriverRuntimeState {
@@ -1148,7 +1187,7 @@ fn grok_state_in(container: &Path) -> DriverRuntimeState {
 async fn rejected_home_that_cannot_be_removed_is_kept_and_retried_by_the_sweep() {
     let root = tempfile::tempdir().unwrap();
     let supervisor = grok_supervisor(root.path(), Arc::new(FakeTmux::default())).await;
-    let container = root.path().join("elsewhere").join("run-test");
+    let container = root.path().join("elsewhere").join(run_id());
     std::fs::create_dir_all(container.join("grok-home")).unwrap();
     std::fs::write(container.join("grok-home").join("initial-prompt.txt"), "brief").unwrap();
     seed(&supervisor.store, Phase::Intent);
@@ -1215,7 +1254,7 @@ async fn exit_found_after_a_daemon_restart_is_settled_by_adopt() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(3)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(3)));
     let second = supervisor(root.path(), fake).await;
     *second.store.0.lock().unwrap() = first.store.0.lock().unwrap().clone();
     let result = second.execute(&adopt_command(), false, 1).await;
@@ -1241,7 +1280,7 @@ async fn failed_kill_then_session_gone_is_settled_by_sweep() {
     assert!(home.exists());
     heartbeat_leases(&supervisor.cube, &supervisor.store).await;
     assert_eq!(supervisor.cube.heartbeats.lock().unwrap().len(), 1);
-    fake.sessions.lock().unwrap().remove(&session_name("token"));
+    fake.sessions.lock().unwrap().remove(&session_name(&spawn_token()));
     *fake.kill_error.lock().unwrap() = false;
     assert!(supervisor.sweep().await.is_empty());
     let record = stored(&supervisor.store);
@@ -1261,7 +1300,7 @@ async fn interrupted_stop_on_an_exited_pane_retries_kill_and_settles() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
     let supervisor = supervisor(root.path(), fake.clone()).await;
     seed(&supervisor.store, Phase::Stopping);
     let home = run_home("interrupted-stop-home");
@@ -1291,7 +1330,7 @@ async fn stopping_run_is_settled_by_adopt_after_restart() {
     seed(&first.store, Phase::Stopping);
     let home = run_home("stopping-adopt-home");
     update(&first.store, |r| r.home = Some(home.clone()));
-    fake.sessions.lock().unwrap().remove(&session_name("token"));
+    fake.sessions.lock().unwrap().remove(&session_name(&spawn_token()));
     let second = supervisor(root.path(), fake).await;
     *second.store.0.lock().unwrap() = first.store.0.lock().unwrap().clone();
     let result = second.execute(&adopt_command(), false, 1).await;
@@ -1310,7 +1349,7 @@ async fn delivered_exit_64_stays_exited_across_sweep_and_repeated_adopt() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(64)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(64)));
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Alive);
     let home = run_home_delivered("delivered-exit-64");
@@ -1346,7 +1385,7 @@ async fn persist_failure_after_reclaim_keeps_the_durable_classification() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(64)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(64)));
     let inner = MemoryStore::default();
     seed(&inner, Phase::Alive);
     let home = run_home_delivered("persist-fail-home");
@@ -1415,7 +1454,7 @@ async fn failed_reclaim_is_recorded_and_retried() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
     let failures = supervisor.sweep().await;
     assert_eq!(failures.len(), 1, "{failures:?}");
     let record = stored(&supervisor.store);
@@ -1509,7 +1548,7 @@ async fn stop_on_alive_exited_pane_records_exited_evidence() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(0)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(0)));
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Alive);
     let home = run_home("stop-already-exited");
@@ -1540,7 +1579,7 @@ async fn stop_on_alive_brief_not_delivered_pane_keeps_that_life() {
     fake.pane_dead
         .lock()
         .unwrap()
-        .insert(session_name("token"), ("1".into(), Some(64)));
+        .insert(session_name(&spawn_token()), ("1".into(), Some(64)));
     let supervisor = supervisor(root.path(), fake).await;
     seed(&supervisor.store, Phase::Alive);
     let home = run_home("stop-brief-not-delivered");
@@ -1583,7 +1622,7 @@ async fn deliver_with_a_foreign_live_token_sends_nothing() {
     fake.mismatch
         .lock()
         .unwrap()
-        .insert(session_name("token"), "other-token".into());
+        .insert(session_name(&spawn_token()), "other-token".into());
     let supervisor = supervisor(root.path(), fake.clone()).await;
     seed(&supervisor.store, Phase::Alive);
     let result = supervisor
@@ -1643,7 +1682,7 @@ async fn unknown_driver_rejects_delivery_without_persisting_delivering() {
     live(&fake);
     let supervisor = supervisor(root.path(), fake.clone()).await;
     seed(&supervisor.store, Phase::Alive);
-    let bytes = supervisor.store.load("run-test", "token").unwrap().unwrap();
+    let bytes = supervisor.store.load(&run_id(), &spawn_token()).unwrap().unwrap();
     let mut record: ExecutionRecord = serde_json::from_slice(&bytes).unwrap();
     record.driver_id = "unknown-driver".into();
     supervisor.persist(&record).unwrap();
@@ -1651,7 +1690,7 @@ async fn unknown_driver_rejects_delivery_without_persisting_delivering() {
         .execute(&deliver_command("unknown", DeliveryKind::Nudge, "hello"), false, 1)
         .await;
     assert_eq!(result.code, ResultCode::Rejected as i32, "{}", result.reason);
-    let bytes = supervisor.store.load("run-test", "token").unwrap().unwrap();
+    let bytes = supervisor.store.load(&run_id(), &spawn_token()).unwrap().unwrap();
     let record: ExecutionRecord = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(record.phase, Phase::Alive);
     assert!(record.delivery.is_none());
@@ -1680,7 +1719,7 @@ async fn deliver_types_text_into_an_exact_session_target() {
     );
     let sent = fake.sent.lock().unwrap();
     assert!(!sent.is_empty());
-    let exact = format!("={}:", session_name("token"));
+    let exact = format!("={}:", session_name(&spawn_token()));
     assert!(sent.iter().all(|args| args.contains(&exact)), "{sent:?}");
 }
 
@@ -1763,6 +1802,11 @@ async fn spawn_applies_forced_permission_mode_and_agent_rules() {
         revision: 1,
     });
     let result = supervisor.execute(&command, false, 1).await;
+    if result.code != ResultCode::Ok as i32 {
+        let home = boss_engine_driver::codex::codex_home_for_run(&format!("claude-{}", run_id())).unwrap();
+        let prompt = home.join("initial-prompt.txt");
+        eprintln!("{}", spawn_path_diag(&run(), &supervisor.homes_root, &prompt));
+    }
     assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
     let launches = fake.launches.lock().unwrap();
     assert!(launches.iter().any(|launch| launch.contains("dontAsk")), "{launches:?}");
@@ -1772,7 +1816,7 @@ async fn spawn_applies_forced_permission_mode_and_agent_rules() {
             .all(|launch| !launch.contains("dangerously-skip-permissions"))
     );
     let driver = DriverRegistry::default().require("claude").unwrap();
-    let rules = driver.agent_rules_destination(&root.path().join("worker"), "run-test");
+    let rules = driver.agent_rules_destination(&root.path().join("worker"), &run_id());
     assert_eq!(std::fs::read_to_string(rules).unwrap(), "Read-only reviewer rules");
 }
 
@@ -1790,7 +1834,7 @@ async fn unknown_output_kind_is_rejected_before_launch_intent() {
     assert_eq!(result.code, ResultCode::Rejected as i32, "{}", result.reason);
     assert!(result.reason.contains("unknown structured output kind"));
     assert!(fake.launches.lock().unwrap().is_empty());
-    assert!(supervisor.store.load("run-test", "token").unwrap().is_none());
+    assert!(supervisor.store.load(&run_id(), &spawn_token()).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1850,7 +1894,10 @@ fn output_paths_stay_under_the_outputs_directory_for_hostile_tokens() {
 async fn terminal_settle_keeps_an_already_written_output_file() {
     let root = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeTmux::default());
-    let supervisor = supervisor(root.path(), fake.clone()).await;
+    let mut supervisor = supervisor(root.path(), fake.clone()).await;
+    // The zero-retention prune below removes every output directory under its
+    // root, so it must not run over the shared one.
+    supervisor.homes_root = homes::pin(&root.path().join("homes")).unwrap();
     seed(&supervisor.store, Phase::Alive);
     let mut record = stored(&supervisor.store);
     let dir = outputs_root(&supervisor.homes_root, &record.spawn_token);
@@ -1955,7 +2002,7 @@ async fn prepare_observation_prefixes_guard_hook_with_spoke_replica_path() {
     let supervisor = supervisor(spoke_root.path(), Arc::new(FakeTmux::default())).await;
     seed(&supervisor.store, Phase::Alive);
     let mut record = stored(&supervisor.store);
-    record.spawn_token = "flags-path-token".into();
+    record.spawn_token = format!("{}-flags-path", spawn_token());
     let guard = json!({
         "matcher": "Bash",
         "hooks": [{"type": "command", "command": "python3 -c 'github_repo_admin_guard'"}]
@@ -1974,7 +2021,7 @@ async fn prepare_observation_prefixes_guard_hook_with_spoke_replica_path() {
                 events_socket_path: spoke_socket.clone(),
                 forwarder_binary: "/test/boss-event".into(),
                 lease_id: "lease".into(),
-                run_id: "run-test".into(),
+                run_id: run_id(),
                 workspace_path: spoke_root.path().into(),
             },
         )
@@ -2018,12 +2065,8 @@ async fn spawn_stamps_identity_last_and_keeps_settings_out_of_the_workspace() {
     let fake = Arc::new(FakeTmux::default());
     let supervisor = supervisor(root.path(), fake.clone()).await;
     let mut command = spawn_command();
-    // Other spawn tests reclaim their homes concurrently. Keep this
-    // delivery-marker fixture in its own run home.
-    let run_id = root.path().file_name().unwrap().to_str().unwrap().replace('.', "_");
-    command.run.as_mut().unwrap().run_id = run_id.clone();
     *fake.delivered_home.lock().unwrap() =
-        Some(boss_engine_driver::codex::codex_home_for_run(&format!("claude-{run_id}")).unwrap());
+        Some(boss_engine_driver::codex::codex_home_for_run(&format!("claude-{}", run_id())).unwrap());
     if let Some(command::Body::Spawn(spawn)) = &mut command.body {
         spawn.settings_json = br#"{"hooks":{}}"#.to_vec();
         spawn.effort = Some("medium".into());
@@ -2046,8 +2089,17 @@ async fn spawn_stamps_identity_last_and_keeps_settings_out_of_the_workspace() {
     let workspace = root.path().join("worker");
     let result = supervisor.execute(&command, false, 1).await;
     assert_eq!(result.code, ResultCode::Ok as i32, "{}", result.reason);
-    let envs = fake.envs.lock().unwrap().get(&session_name("token")).cloned().unwrap();
-    assert!(envs.contains(&"BOSS_SPAWN_TOKEN=token".to_owned()), "{envs:?}");
+    let envs = fake
+        .envs
+        .lock()
+        .unwrap()
+        .get(&session_name(&spawn_token()))
+        .cloned()
+        .unwrap();
+    assert!(
+        envs.contains(&format!("BOSS_SPAWN_TOKEN={}", spawn_token())),
+        "{envs:?}"
+    );
     assert!(envs.contains(&"BOSS_RUN_ID=exec_test".to_owned()), "{envs:?}");
     assert!(
         envs.contains(&format!("BOSS_SESSION_SCHEMA={SESSION_SCHEMA}")),
@@ -2073,10 +2125,9 @@ async fn spawn_stamps_identity_last_and_keeps_settings_out_of_the_workspace() {
     let settings = record.settings_file.expect("settings recorded");
     assert!(settings.starts_with(shared_homes()));
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    let metadata = std::fs::metadata(&settings)
+        .inspect_err(|_| eprintln!("{}", spawn_path_diag(run, &supervisor.homes_root, &settings)));
+    assert_eq!(metadata.unwrap().permissions().mode() & 0o777, 0o600);
     // Stop removes it with the home.
     let mut stop = stop_command();
     stop.run = command.run.clone();

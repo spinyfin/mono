@@ -67,7 +67,13 @@ async fn agy_rechecks_settings_before_input_and_kills_on_invalid_rules() {
     assert_eq!(result.code, ResultCode::Rejected as i32, "{}", result.reason);
     assert!(result.reason.contains("dropped rendered permission rules"));
     assert!(fake.sent.lock().unwrap().is_empty());
-    assert!(!fake.sessions.lock().unwrap().contains_key(&session_name("token")));
+    assert!(
+        !fake
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&session_name(&spawn_token()))
+    );
     assert_eq!(stored(&supervisor.store).phase, Phase::Terminal);
 }
 
@@ -87,7 +93,13 @@ async fn wait_for_brief_kills_when_delivered_without_settings_initialization() {
     });
     let pane = supervisor.wait_for_brief(&stored(&supervisor.store)).await.unwrap();
     assert_eq!(pane_life(&pane), PaneLife::BriefNotDelivered);
-    assert!(!fake.sessions.lock().unwrap().contains_key(&session_name("token")));
+    assert!(
+        !fake
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&session_name(&spawn_token()))
+    );
 }
 
 #[tokio::test]
