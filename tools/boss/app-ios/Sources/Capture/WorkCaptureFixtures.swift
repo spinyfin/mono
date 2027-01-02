@@ -211,7 +211,7 @@ struct FixtureBoardTransport: BoardTransport {
         case .reviewReadyOnly, .reviewNoCapability:
             break
         case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .workDetailQuestionOpen:
@@ -1059,6 +1059,8 @@ struct FixtureBoardTransport: BoardTransport {
     static let questionYesNoWaitRootID = "task-q-yes-no-wait"
     static let questionMultipleChoiceRootID = "task-q-multiple-choice"
     static let questionPerItemChoiceRootID = "task-q-per-item"
+    static let questionLeftOutOneRootID = "task-q-left-out-one"
+    static let questionLeftOutTwoRootID = "task-q-left-out-two"
     static let questionCreatePrereqRootID = "task-q-create-prereq"
     static let questionLinkPrereqRootID = "task-q-link-prereq"
     static let questionPreparingRootID = "task-q-preparing"
@@ -1101,6 +1103,8 @@ struct FixtureBoardTransport: BoardTransport {
             (questionLinkPrereqRootID, 1632, "Wait for shared table layout helper", 1493, "0|0007|g", false),
             (questionResolvedRootID, 1633, "Confirm banner wording for unpaired devices", 1494, "0|0008|h", false),
             (questionOpenMergeRootID, 1635, "Keep existing pairing link expiry window", 1495, "0|0009|i", false),
+            (questionLeftOutOneRootID, 1637, "Decide what happens to work left out of #1486", 1486, "0|000b|k", false),
+            (questionLeftOutTwoRootID, 1638, "Decide what happens to work left out of #1487", 1487, "0|000c|l", false),
         ]
         return specs.map { spec in
             var card = Boss_Client_V1_NavigatorCard()
@@ -1141,6 +1145,27 @@ struct FixtureBoardTransport: BoardTransport {
                 choice.confirmationEffect = confirm
             }
             return choice
+        }
+        func leftOutItem(
+            id: String, label: String, summary: String, file: String
+        ) -> Boss_Client_V1_OwnerQuestionChoiceItem {
+            var item = Boss_Client_V1_OwnerQuestionChoiceItem()
+            item.id = id
+            item.label = label
+            item.summary = summary
+            item.file = file
+            item.detail = "Proposed as deferred scope."
+            item.recommendation = "Proposed: file a follow-up."
+            item.recommendedChoice = "Leave out and file follow-up"
+            var scope = Boss_Client_V1_OwnerQuestionScopeDeferral()
+            scope.confirmEffect = "Files a follow-up for this work when the PR merges."
+            scope.choiceEffects = [
+                "Files a follow-up for this work when the PR merges.",
+                "Drops this work and records your decision. Nothing is filed.",
+                "Starts a revision of this PR to do it here. No follow-up is filed.",
+            ]
+            item.scopeDeferral = scope
+            return item
         }
         switch rootID {
         case questionYesNoRootID, questionOpenMergeRootID:
@@ -1293,6 +1318,57 @@ struct FixtureBoardTransport: BoardTransport {
             sd.rejectEffect = "Moves the helper into FriendlyDate in this PR."
             f2.scopeDeferral = sd
             q.choiceItems = [f1, f2]
+            q.answerChoices = q.choices.map { answerChoice($0) }
+            return [q]
+        case questionLeftOutOneRootID, questionLeftOutTwoRootID:
+            let two = rootID == questionLeftOutTwoRootID
+            var q = Boss_Client_V1_OwnerQuestion()
+            q.questionID = two ? "oq-left-out-two" : "oq-left-out-one"
+            q.workItemID = rootID
+            q.text = two
+                ? "What happens to the work left out of #1487?"
+                : "What happens to the work left out of #1486?"
+            q.kind = .perItemChoice
+            q.askedAt = iso(minutesAgo: 36)
+            q.contentVersion = two ? "v1-lo2" : "v1-lo1"
+            q.choices = [
+                "Leave out and file follow-up",
+                "Leave out and drop it",
+                "Fix in this PR",
+            ]
+            if two {
+                q.bulkLabels = ["File all", "Drop all", "Fix all"]
+            }
+            q.explanation = two
+                ? "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+                : "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+            var subject = Boss_Client_V1_OwnerQuestionSubject()
+            let prNumber: Int64 = two ? 1487 : 1486
+            subject.prNumber = prNumber
+            subject.prURL = "https://github.com/spinyfin/mono/pull/\(prNumber)"
+            subject.workItemID = rootID
+            subject.workItemName = two
+                ? "Decide what happens to work left out of #1487"
+                : "Decide what happens to work left out of #1486"
+            q.subject = subject
+            var items = [
+                leftOutItem(
+                    id: "cand-lo-1",
+                    label: "Cover the empty case",
+                    summary: "Left out because: Kept this PR focused.",
+                    file: "tools/boss/app-ios/Sources/Capture/WorkCaptureFixtures.swift"
+                ),
+            ]
+            if two {
+                items.append(
+                    leftOutItem(
+                        id: "cand-lo-2",
+                        label: "Move the report readers",
+                        summary: "Left out because: Separate ingestion pipeline.",
+                        file: "tools/boss/engine/work-db/src/left_out_work.rs"
+                    ))
+            }
+            q.choiceItems = items
             q.answerChoices = q.choices.map { answerChoice($0) }
             return [q]
         case questionCreatePrereqRootID:

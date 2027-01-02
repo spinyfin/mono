@@ -761,6 +761,7 @@ pub(crate) fn apply_answers_in_tx(
 const BULK_FILE_ALL: &str = "File all";
 const BULK_DROP_ALL: &str = "Drop all";
 const EXPLANATION: &str = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+const SINGLE_ITEM_EXPLANATION: &str = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
 /// The `detail` of an item for work the worker proposed to leave out. Items for
 /// rejected findings carry their own.
 pub(crate) const SCOPE_ITEM_DETAIL: &str = "Proposed as deferred scope.";
@@ -769,12 +770,80 @@ fn choices() -> Vec<String> {
     [LEFT_OUT_FILE, LEFT_OUT_DROP, SCOPE_FIX].map(str::to_owned).to_vec()
 }
 
+/// Bulk actions only make sense with more than one item; a single item's own
+/// choices are enough.
+fn bulk_labels_for(item_count: usize) -> Vec<String> {
+    if item_count <= 1 {
+        return Vec::new();
+    }
+    [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+fn explanation_for(item_count: usize) -> String {
+    if item_count == 1 {
+        SINGLE_ITEM_EXPLANATION.to_owned()
+    } else {
+        EXPLANATION.to_owned()
+    }
+}
+
 pub(crate) fn is_left_out_choices(offered: &[String]) -> bool {
     offered.len() == 3 && choices().iter().all(|label| offered.contains(label))
 }
 
 pub(crate) fn is_left_out_card(answer_type: &OperatorAnswerType) -> bool {
     matches!(answer_type, OperatorAnswerType::PerItemChoice { choices, .. } if is_left_out_choices(choices))
+}
+
+/// A bare offered choice on a left-out card answers every item with it. One
+/// item carries no bulk labels for `canonical_answer` to fold against, so the
+/// left-out path resolves it here.
+pub(crate) fn canonicalize_answer(answer_type: &OperatorAnswerType, answer: OperatorAnswer) -> OperatorAnswer {
+    if let (OperatorAnswerType::PerItemChoice { items, choices, .. }, OperatorAnswer::MultipleChoice { value }) =
+        (answer_type, &answer)
+        && is_left_out_choices(choices)
+        && choices.contains(value)
+    {
+        return OperatorAnswer::PerItemChoice {
+            choices: items.iter().map(|item| (item.id.clone(), value.clone())).collect(),
+        };
+    }
+    answer
+}
+
+/// Bring an open left-out card stored before the one-item wording change up to
+/// the current bulk-label and intro rule when it is read or answered.
+///
+/// Replaces a known stock intro (singular or plural) and keeps any prefix, so
+/// a card-level `The original brief required this: …` notice survives.
+pub(crate) fn normalize_card(answer_type: &mut OperatorAnswerType, explanation: &mut String) {
+    let OperatorAnswerType::PerItemChoice {
+        items,
+        choices,
+        bulk_labels,
+        ..
+    } = answer_type
+    else {
+        return;
+    };
+    if !is_left_out_choices(choices) {
+        return;
+    }
+    let item_count = items.len();
+    *bulk_labels = bulk_labels_for(item_count);
+    *explanation = replace_stock_intro(explanation, item_count);
+}
+
+fn replace_stock_intro(explanation: &str, item_count: usize) -> String {
+    let intro = explanation_for(item_count);
+    for stock in [SINGLE_ITEM_EXPLANATION, EXPLANATION] {
+        if let Some(prefix) = explanation.strip_suffix(stock) {
+            return format!("{prefix}{intro}");
+        }
+    }
+    intro
 }
 
 /// What a card item says about the work, for the brief of whatever is filed.
@@ -802,13 +871,12 @@ pub(crate) fn offer_outcomes(conn: &Connection, mut question: OperatorQuestion) 
     } = &mut question.answer_type
     {
         *offered = choices();
-        *bulk_labels = [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
-            .map(str::to_owned)
-            .to_vec();
+        let item_count = items.len();
+        *bulk_labels = bulk_labels_for(item_count);
         for item in items {
             item.recommended_choice = None;
         }
-        question.explanation = EXPLANATION.to_owned();
+        question.explanation = explanation_for(item_count);
     }
     Ok(question)
 }
@@ -1194,17 +1262,16 @@ pub(crate) fn raise_leftover_in_tx(
         Some(number) => format!("What happens to the work left out of #{number}?"),
         None => "What happens to the work left out of this PR?".to_owned(),
     };
+    let item_count = items.len();
     let question = OperatorQuestion {
         text,
         answer_type: OperatorAnswerType::PerItemChoice {
+            bulk_labels: bulk_labels_for(item_count),
             items,
             choices: choices(),
-            bulk_labels: [BULK_FILE_ALL, BULK_DROP_ALL, SCOPE_BULK_FIX_ALL]
-                .map(str::to_owned)
-                .to_vec(),
             subject: resolve_question_subject(conn, &root)?,
         },
-        explanation: EXPLANATION.to_owned(),
+        explanation: explanation_for(item_count),
     };
     conn.execute(
         "INSERT INTO operator_questions

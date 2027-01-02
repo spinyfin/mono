@@ -9,7 +9,7 @@ enum FindingDecisionComponentScene {
         defaultSize: CGSize(width: 1200, height: 1600),
         states: [
             "before-inline", "after-inline", "before-expanded", "after-expanded",
-            "wire-fixture", "left-out-one", "left-out-several", "left-out-drop", "left-out-old-labels",
+            "wire-fixture", "left-out-one", "left-out-two", "left-out-several", "left-out-drop", "left-out-old-labels",
         ],
         makeView: { context in
             if context.state == "wire-fixture", let path = context.fixtureFile {
@@ -117,13 +117,17 @@ enum FindingDecisionComponentScene {
         let items: [OperatorChoiceItem]
         switch state {
         case "left-out-several": items = [exporters, snapshot, helper]
+        case "left-out-two": items = [exporters, snapshot]
         case "left-out-drop": items = [helper]
         default: items = [exporters]
         }
+        let single = items.count == 1
         return leftOutPresentation(
-            items: items, choices: [file, drop, fix], bulkLabels: ["File all", "Drop all", "Fix all"],
-            explanation: "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it "
-                + "in this PR. Each choice says what it does.")
+            items: items, choices: [file, drop, fix],
+            bulkLabels: single ? [] : ["File all", "Drop all", "Fix all"],
+            explanation: single
+                ? "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does."
+                : "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.")
     }
 
     /// A card stored before left-out work offered three choices.

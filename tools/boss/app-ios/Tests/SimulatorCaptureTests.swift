@@ -134,6 +134,17 @@ final class SimulatorCaptureTests: XCTestCase {
         XCTAssertEqual(complete?.flags.perItemComplete, true)
         XCTAssertEqual(complete?.flags.presentWorkItemRootID, FixtureBoardTransport.questionPerItemChoiceRootID)
 
+        let leftOutOne = SimulatorCapture.parse(["Boss", "--capture-scene", "question-left-out-one"])
+        XCTAssertEqual(leftOutOne?.flags.selectedTab, .ready)
+        XCTAssertEqual(leftOutOne?.flags.presentWorkItemRootID, FixtureBoardTransport.questionLeftOutOneRootID)
+
+        let leftOutTwo = SimulatorCapture.parse([
+            "Boss", "--capture-scene", "question-left-out-two", "--capture-appearance", "dark",
+        ])
+        XCTAssertEqual(leftOutTwo?.flags.selectedTab, .ready)
+        XCTAssertEqual(leftOutTwo?.flags.colorScheme, .dark)
+        XCTAssertEqual(leftOutTwo?.flags.presentWorkItemRootID, FixtureBoardTransport.questionLeftOutTwoRootID)
+
         let answerConfirm = SimulatorCapture.parse(["Boss", "--capture-scene", "question-confirmation"])
         XCTAssertEqual(answerConfirm?.flags.presentAnswerConfirmation, true)
         XCTAssertEqual(answerConfirm?.flags.presentWorkItemRootID, FixtureBoardTransport.questionYesNoWaitRootID)

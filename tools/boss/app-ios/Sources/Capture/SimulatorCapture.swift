@@ -37,6 +37,8 @@ final class SimulatorCapture {
         case questionMultipleChoice = "question-multiple-choice"
         case questionPerItemChoice = "question-per-item-choice"
         case questionPerItemComplete = "question-per-item-complete"
+        case questionLeftOutOne = "question-left-out-one"
+        case questionLeftOutTwo = "question-left-out-two"
         case questionCreatePrereq = "question-create-prereq"
         case questionLinkPrereq = "question-link-prereq"
         case questionPreparing = "question-preparing"
@@ -124,7 +126,7 @@ final class SimulatorCapture {
         case .tabsReady, .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly,
             .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
@@ -172,6 +174,10 @@ final class SimulatorCapture {
         case .questionMultipleChoice: presentedRoot = FixtureBoardTransport.questionMultipleChoiceRootID
         case .questionPerItemChoice, .questionPerItemComplete:
             presentedRoot = FixtureBoardTransport.questionPerItemChoiceRootID
+        case .questionLeftOutOne:
+            presentedRoot = FixtureBoardTransport.questionLeftOutOneRootID
+        case .questionLeftOutTwo:
+            presentedRoot = FixtureBoardTransport.questionLeftOutTwoRootID
         case .questionCreatePrereq: presentedRoot = FixtureBoardTransport.questionCreatePrereqRootID
         case .questionLinkPrereq: presentedRoot = FixtureBoardTransport.questionLinkPrereqRootID
         case .questionPreparing: presentedRoot = FixtureBoardTransport.questionPreparingRootID
@@ -463,7 +469,7 @@ final class SimulatorCapture {
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
@@ -479,7 +485,7 @@ final class SimulatorCapture {
         case .pairingLoadFailed, .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
@@ -512,7 +518,7 @@ final class SimulatorCapture {
         case .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
@@ -583,7 +589,7 @@ final class SimulatorCapture {
         case .tabsChat, .tabsInProgress, .tabsReady,
             .reviewBothSections, .reviewReadyOnly, .reviewQuestionsOnly, .reviewEmpty, .reviewNoCapability,
             .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
-            .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
+            .questionPerItemComplete, .questionLeftOutOne, .questionLeftOutTwo, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,

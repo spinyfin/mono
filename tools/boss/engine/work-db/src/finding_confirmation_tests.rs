@@ -7,7 +7,8 @@ use boss_pr_review::{
 };
 use boss_protocol::{
     FindingDisposition, FindingDispositionProposalPayload, FollowupPart, LEFT_OUT_DROP, LEFT_OUT_FILE, OperatorAnswer,
-    OperatorChoiceOption, ProposalKind, ProposalState, ProposedOutcome, RunDoneOutcome, RunDoneProposalPayload,
+    OperatorChoiceItem, OperatorChoiceOption, ProposalKind, ProposalState, ProposedOutcome, RunDoneOutcome,
+    RunDoneProposalPayload,
 };
 
 pub(super) fn medium_findings(count: usize) -> ReviewResult {
@@ -1252,6 +1253,60 @@ fn leftovers() -> Leftovers {
         .build()
 }
 
+/// Save `count` pieces of `later` work on a delivered PR and return their
+/// candidate ids. Each URL files one follow-up when accepted.
+fn saved_leftovers(count: usize) -> (tempfile::TempDir, WorkDb, String, Vec<String>) {
+    let (dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_product(&db);
+    let origin = crate::test_support::create_active_chore(&db, &product, "Move the readers");
+    let execution = crate::test_support::create_execution_started_now(&db, &origin);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status = 'running'", [])
+        .unwrap();
+    let mut ids = Vec::new();
+    let labels = ["report", "export", "cache"];
+    for (index, label) in labels.iter().take(count).enumerate() {
+        let summary = format!("Leave the {label} readers for later");
+        let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary(&summary)
+            .reason("Kept this PR focused")
+            .proposed_outcome(ProposedOutcome::File {
+                parts: vec![FollowupPart {
+                    title: format!("Move the {label} readers"),
+                    brief: format!("Move the {label} readers as described."),
+                    fits_one_pr: true,
+                }],
+            })
+            .build();
+        let id = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: &format!("defer-{index}"),
+            })
+            .unwrap()
+            .unwrap()
+            .proposal
+            .applied_ref
+            .unwrap();
+        ids.push(id);
+    }
+    db.record_worker_pr_completion(
+        &execution,
+        LEFT_OUT_PR,
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    (dir, db, origin, ids)
+}
+
 fn deliver(fixture: &Leftovers) {
     fixture
         .db
@@ -1973,4 +2028,238 @@ fn failed_legacy_approval_rolls_back_its_tasks_and_keeps_other_approvals() {
             .accepted_task_id
             .is_none()
     );
+}
+
+#[test]
+fn leftover_card_wording_and_bulk_labels_follow_the_saved_item_count() {
+    let cases: [(usize, Vec<String>, &str); 2] = [
+        (
+            1,
+            Vec::new(),
+            "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.",
+        ),
+        (
+            2,
+            vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()],
+            "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.",
+        ),
+    ];
+    for (count, expected_bulk, expected_explanation) in cases {
+        let (_dir, db, origin, ids) = saved_leftovers(count);
+        assert_eq!(
+            db.check_left_out_work_before_merge(&origin).unwrap(),
+            LeftOutMergeState::NeedsDecision
+        );
+        let questions = db.list_operator_questions(&origin).unwrap();
+        assert_eq!(questions.len(), 1);
+        let question = &questions[0].question;
+        let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &question.answer_type else {
+            panic!("expected a per-item card, got {:?}", question.answer_type);
+        };
+        assert_eq!(items.len(), count);
+        let mut item_ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        item_ids.sort_unstable();
+        let mut expected_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        expected_ids.sort_unstable();
+        assert_eq!(item_ids, expected_ids);
+        assert_eq!(bulk_labels, &expected_bulk);
+        assert_eq!(question.explanation, expected_explanation);
+    }
+}
+
+#[test]
+fn one_item_left_out_card_accepts_a_bare_choice_answer() {
+    let (_dir, db, origin, ids) = saved_leftovers(1);
+    assert_eq!(
+        db.check_left_out_work_before_merge(&origin).unwrap(),
+        LeftOutMergeState::NeedsDecision
+    );
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    let open_pr = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+    db.answer_operator_question_with(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: LEFT_OUT_FILE.into(),
+        },
+        &open_pr,
+    )
+    .unwrap();
+    let filed = created_via(&db, "candidate:%");
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].name, "Move the report readers");
+    let candidate = db.get_candidate(&ids[0]).unwrap().unwrap();
+    assert_eq!(candidate.accepted_task_id.as_deref(), Some(filed[0].id.as_str()));
+}
+
+#[test]
+fn open_left_out_cards_are_normalized_on_read() {
+    let plural = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let singular = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let cases: [(usize, Vec<String>, &str); 2] = [
+        (1, Vec::new(), singular),
+        (
+            2,
+            vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()],
+            plural,
+        ),
+    ];
+    for (count, expected_bulk, expected_explanation) in cases {
+        let (_dir, db, origin, _ids) = saved_leftovers(count);
+        assert_eq!(
+            db.check_left_out_work_before_merge(&origin).unwrap(),
+            LeftOutMergeState::NeedsDecision
+        );
+        let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+        let mut old = question.clone();
+        let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &mut old.answer_type else {
+            panic!("expected a per-item card, got {:?}", old.answer_type);
+        };
+        *bulk_labels = vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()];
+        old.explanation = plural.into();
+        let stored = OperatorQuestion {
+            text: old.text,
+            answer_type: old.answer_type,
+            explanation: old.explanation,
+        };
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+                rusqlite::params![question.id, serde_json::to_string(&stored).unwrap()],
+            )
+            .unwrap();
+
+        let updated = db.list_operator_questions(&origin).unwrap().remove(0).question;
+        let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &updated.answer_type else {
+            panic!("expected a per-item card, got {:?}", updated.answer_type);
+        };
+        assert_eq!(items.len(), count);
+        assert_eq!(bulk_labels, &expected_bulk);
+        assert_eq!(updated.explanation, expected_explanation);
+    }
+}
+
+#[test]
+fn normalize_card_keeps_brief_notice_when_replacing_intro() {
+    let plural = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let singular = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let mut answer_type = OperatorAnswerType::PerItemChoice {
+        items: vec![OperatorChoiceItem::plain("C1", "Byte-level stall timeout missing")],
+        choices: vec![LEFT_OUT_FILE.into(), LEFT_OUT_DROP.into(), SCOPE_FIX.into()],
+        bulk_labels: vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()],
+        subject: None,
+    };
+    let mut explanation = format!("The original brief required this: C1.\n\n{plural}");
+    crate::left_out_work::normalize_card(&mut answer_type, &mut explanation);
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &answer_type else {
+        panic!("expected a per-item card, got {answer_type:?}");
+    };
+    assert!(bulk_labels.is_empty());
+    assert_eq!(
+        explanation,
+        format!("The original brief required this: C1.\n\n{singular}")
+    );
+}
+
+#[test]
+fn open_left_out_finding_card_keeps_brief_notice_on_read_and_answer() {
+    let review = ReviewResult {
+        pr_url: "https://github.com/org/repo/pull/42".into(),
+        head_sha: "cafebabe".into(),
+        summary: "One deferral.".into(),
+        revision_warranted: true,
+        findings: vec![
+            ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(ReviewFindingCategory::DeferredScope)
+                .file("src/lib.rs")
+                .title("Byte-level stall timeout missing")
+                .detail("Skipped stall timeout.")
+                .confidence(ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, task, execution, _) = fixture_for_review("left-out-brief-notice", &review);
+    db.set_left_out_work_outcomes(true).unwrap();
+    let rev = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
+    let parent_id = rev.parent_task_id.unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            rusqlite::params![
+                parent_id,
+                "Implement release upload with a byte-level stall timeout so hung transfers abort."
+            ],
+        )
+        .unwrap();
+    dispose(&db, &task, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+
+    let conn = db.connect().unwrap();
+    let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+    let subject = resolve_question_subject(&conn, &task).unwrap();
+    let question = build_decision_question(&owed, &titles, subject);
+    let question = crate::left_out_work::offer_outcomes(&conn, question).unwrap();
+    drop(conn);
+
+    run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(question.clone())).unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "needs owner", &question)
+        .unwrap();
+
+    let expected_intro = "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+    let expected_explanation = format!("The original brief required this: C1.\n\n{expected_intro}");
+    let plural = "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.";
+
+    let open = db.list_operator_questions(&task).unwrap().remove(0).question;
+    let mut old = open.clone();
+    let OperatorAnswerType::PerItemChoice { bulk_labels, .. } = &mut old.answer_type else {
+        panic!("expected a per-item card, got {:?}", old.answer_type);
+    };
+    *bulk_labels = vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()];
+    old.explanation = format!("The original brief required this: C1.\n\n{plural}");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            rusqlite::params![
+                open.id,
+                serde_json::to_string(&OperatorQuestion {
+                    text: old.text,
+                    answer_type: old.answer_type,
+                    explanation: old.explanation,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+
+    let open = db.list_operator_questions(&task).unwrap().remove(0).question;
+    let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &open.answer_type else {
+        panic!("expected a per-item card, got {:?}", open.answer_type);
+    };
+    assert_eq!(items.len(), 1);
+    assert!(bulk_labels.is_empty());
+    assert_eq!(open.explanation, expected_explanation);
+
+    db.answer_operator_question(&open.id, per_item(&[("C1", LEFT_OUT_DROP)]))
+        .unwrap();
+    let stored_json: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT question_json FROM operator_questions WHERE id = ?1",
+            rusqlite::params![open.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: OperatorQuestion = serde_json::from_str(&stored_json).unwrap();
+    assert_eq!(stored.explanation, expected_explanation);
 }
