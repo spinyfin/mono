@@ -2281,6 +2281,16 @@ impl WorkDb {
         let now = now_string();
         let mut pending = PendingEvents::new();
         maybe_engine_unblock_dependent(&mut pending, &tx, dependent_id, &now)?;
+        if relation == RELATION_BLOCKS {
+            crate::project_plans::correction::settle_keep_gating_holds_in_tx(
+                &tx,
+                &mut pending,
+                &now,
+                None,
+                Some(prerequisite_id),
+                None,
+            )?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(removed)
     }

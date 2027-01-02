@@ -1175,6 +1175,10 @@ impl WorkDb {
             .map(|o| o.reason.trim())
             .filter(|r| !r.is_empty())
             .unwrap_or(summary);
+        let settles_plan_review = matches!(
+            resolution,
+            GatekeeperResolution::ProjectPlanReview { .. } | GatekeeperResolution::ProjectPlanMergeSignoff { .. }
+        );
         let (release_execution_ids, kick_scheduler) = self.gatekeeper_transaction(binding, |tx, pending, event| {
             let mut summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
             let mut enriched_outcome = outcome.cloned();
@@ -1814,6 +1818,12 @@ impl WorkDb {
         // This is the owner's previously recorded filing choice, applied after
         // the coordinator transaction and its no-creation guard have committed.
         crate::left_out_filing::file_ready(self)?;
+        // A merged correction waiting on this verdict creates tasks, which the
+        // review's own transaction may not. A failure here is retried by the
+        // periodic reconcile.
+        if settles_plan_review && let Err(err) = self.reconcile_open_project_plan_corrections(true) {
+            tracing::warn!(?err, "could not apply a merged plan correction after review");
+        }
         Ok(GatekeeperResolveEffects {
             detail: self.gatekeeper_event_detail(&binding.event_id)?,
             release_execution_ids,

@@ -45,16 +45,17 @@ A pending execution:
 
 A card queued on the board with nothing pending. These are the reconciler's own refusals to mint an execution, plus the remintable case the reconciler will queue on its next pass:
 
-| Reason               | Meaning                                                                                                                                     |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `human_driven`       | No agent ever starts for it.                                                                                                                |
-| `deferred`           | It is future scope until someone approves it.                                                                                               |
-| `parked`             | It, its project or its parent is parked.                                                                                                    |
-| `run_ended`          | Its last run ended. The engine never starts a replacement on its own.                                                                       |
-| `awaiting_dispatch`  | Its last pending execution was abandoned before a worker started. The reconciler will queue a new run. Other holds on this table still win. |
-| `awaiting_parent_pr` | It is a revision and its parent task has no pull request to push to yet.                                                                    |
-| `pr_open`            | Its pull request is open, so review and merge handling own the next step.                                                                   |
-| `repo_unresolved`    | No repository resolves for it.                                                                                                              |
+| Reason               | Meaning                                                                                                                                                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `human_driven`       | No agent ever starts for it.                                                                                                                                    |
+| `deferred`           | It is future scope until someone approves it.                                                                                                                   |
+| `parked`             | It, its project or its parent is parked.                                                                                                                        |
+| `plan_correction`    | An open pull request is correcting the design plan this unstarted task came from. The card names that PR. Tasks the correction does not touch keep dispatching. |
+| `run_ended`          | Its last run ended. The engine never starts a replacement on its own.                                                                                           |
+| `awaiting_dispatch`  | Its last pending execution was abandoned before a worker started. The reconciler will queue a new run. Other holds on this table still win.                     |
+| `awaiting_parent_pr` | It is a revision and its parent task has no pull request to push to yet.                                                                                        |
+| `pr_open`            | Its pull request is open, so review and merge handling own the next step.                                                                                       |
+| `repo_unresolved`    | No repository resolves for it.                                                                                                                                  |
 
 An `active` item with no run pending or live. The orphan sweep's own candidate predicate names the ordinary state, and the holds it leaves alone are named in turn:
 

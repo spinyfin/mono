@@ -2103,6 +2103,7 @@ pub async fn compose_worker_spawn(
                 .project_plan_unrequested_scope_review(
                     work_db.project_plan_unrequested_scope_review_enabled().unwrap_or(true),
                 )
+                .project_plan_correction(work_db.project_plan_correction_enabled().unwrap_or(true))
                 .review_signal_checks(review_signal_checks)
                 .execution(execution)
                 .work_item(prompt_work_item)

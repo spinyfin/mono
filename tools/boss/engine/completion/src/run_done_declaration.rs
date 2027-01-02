@@ -841,6 +841,9 @@ impl WorkerCompletionHandler {
             );
             return StopOutcome::DbError;
         }
+        if !closed_unmerged && let Some(outcome) = self.stop_for_unplanned_breakdown_change(execution, &pr_url).await {
+            return outcome;
+        }
         // Marked before the terminalizing write — see `super::teardown`.
         let teardown = self.begin_teardown(&execution.id);
         let completion_result = if closed_unmerged && let Some(superseding) = superseding_pr.as_deref() {

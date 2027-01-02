@@ -45,6 +45,7 @@ pub(super) fn mirror_project_plan_flags(
             "false"
         },
     )?;
+    work_db.set_project_plan_correction(feature_flags.is_enabled(&crate::flags::PROJECT_PLAN_CORRECTION))?;
     work_db.set_project_plan_unrequested_scope_review(
         feature_flags.is_enabled(boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG),
     )?;
@@ -619,6 +620,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == crate::flags::PROJECT_PLAN_CORRECTION.name
+                && let Err(err) = server_state.work_db.set_project_plan_correction(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::PROJECT_PLAN_UNREQUESTED_SCOPE_REVIEW_FLAG
                 && let Err(err) = server_state.work_db.set_project_plan_unrequested_scope_review(enabled)
             {
@@ -991,6 +998,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
                 && let Err(err) = server_state
                     .work_db
                     .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == crate::flags::PROJECT_PLAN_CORRECTION.name
+                && let Err(err) = server_state.work_db.set_project_plan_correction(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

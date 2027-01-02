@@ -9,6 +9,7 @@ fn plan(title: &str) -> ProjectPlan {
         entries: vec![ProjectPlanEntry {
             target_repo_remote_url: None,
             handle: None,
+            id: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,
             deliverables: vec!["Ship it".to_owned()],
@@ -88,6 +89,7 @@ fn submit(
         pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
         pr_head_sha: Some("head-1".to_owned()),
         plan: plan.clone(),
+        continues: vec![],
     };
     db.submit_worker_proposal(SubmitWorkerProposalInput {
         execution_id,
@@ -327,6 +329,7 @@ fn submit_with_bg(
         pr_url: Some("https://github.com/o/r/pull/7".to_owned()),
         pr_head_sha: pr_head_sha.or_else(|| Some("head-1".to_owned())),
         plan: plan.clone(),
+        continues: vec![],
     };
     db.submit_worker_proposal_with_apply_flags(
         SubmitWorkerProposalInput {
@@ -1062,6 +1065,8 @@ mod review_lifecycle_tests;
 mod completion_tests;
 
 mod keep_approved_tests;
+
+mod correction_tests;
 
 mod submission_gate_tests;
 

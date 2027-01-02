@@ -20,6 +20,17 @@ impl PlanOwnerCard {
     }
 }
 
+impl PlanOwnerCard {
+    /// A card that quotes stored text the contract does not govern: `frame`
+    /// is what gets checked, `question` is what the owner reads.
+    pub(super) fn framed(question: OperatorQuestion, frame: OperatorQuestion) -> Self {
+        Self {
+            question,
+            contract_frame: Some(frame),
+        }
+    }
+}
+
 impl From<OperatorQuestion> for PlanOwnerCard {
     fn from(question: OperatorQuestion) -> Self {
         Self {

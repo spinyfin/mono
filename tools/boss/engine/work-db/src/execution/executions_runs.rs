@@ -1172,6 +1172,8 @@ impl WorkDb {
                    JOIN pr_review_batches b ON b.id = m.batch_id \
                    WHERE m.execution_id = we.id AND b.quota_parked_reason IS NOT NULL \
                ) \
+               AND (EXISTS (SELECT 1 FROM metadata WHERE key = 'project_plan_correction' AND value IN ('false', '0', 'off')) \
+                    OR NOT EXISTS (SELECT 1 FROM project_plan_holds h WHERE h.task_id = we.work_item_id)) \
              ORDER BY {order}",
         );
         self.query_vec(&sql, params![now], map_execution)

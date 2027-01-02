@@ -300,7 +300,9 @@ fn admission_task_eligibility_sql(task_alias: &str) -> String {
            AND {t}.status IN ('todo', 'blocked', 'active') \
            AND {t}.source_automation_id IS NULL \
            AND {t}.kind IN ({kinds}) \
-           AND ({t}.kind NOT IN ('project_task', 'design') OR {t}.project_id IS NOT NULL)",
+           AND ({t}.kind NOT IN ('project_task', 'design') OR {t}.project_id IS NOT NULL) \
+           AND (EXISTS (SELECT 1 FROM metadata WHERE key = 'project_plan_correction' AND value IN ('false', '0', 'off')) \
+                OR NOT EXISTS (SELECT 1 FROM project_plan_holds h WHERE h.task_id = {t}.id))",
         t = task_alias,
         kinds = ADMISSION_TASK_KINDS_SQL,
     )

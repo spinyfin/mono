@@ -75,6 +75,19 @@ pub fn validate_project_plan_with_options(
         ));
     }
 
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let Some(id) = entry.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !seen_ids.insert(id.to_owned()) {
+            errors.push(ProposalFieldError::new(
+                format!("entries[{index}].id"),
+                format!("duplicate plan entry id `{id}`; each id must be unique"),
+            ));
+        }
+    }
+
     // Reference aliases: an entry's title and optional handle. Edge endpoints
     // may name either, and may also name an existing task by id or title.
     let mut entry_aliases: HashMap<String, usize> = HashMap::new();
@@ -340,6 +353,13 @@ pub fn validate_project_plan_with_options(
             let prerequisite = existing_index_by_id
                 .get(prerequisite.as_str())
                 .and_then(|existing_index| dedup_existing_to_entry.get(existing_index))
+                // A task outside the project names a plan entry's task by
+                // that entry's title or handle.
+                .or_else(|| {
+                    (!existing_index_by_id.contains_key(prerequisite.as_str()))
+                        .then(|| entry_aliases.get(prerequisite.trim()))
+                        .flatten()
+                })
                 .map(|entry_index| format!("entry:{entry_index}"))
                 .unwrap_or_else(|| format!("existing:{prerequisite}"));
             if known.contains(prerequisite.as_str()) {
@@ -374,6 +394,7 @@ mod tests {
         ProjectPlanEntry {
             target_repo_remote_url: None,
             handle: None,
+            id: None,
             title: title.to_owned(),
             kind: TaskKind::ProjectTask,
             deliverables: vec!["Ship it".to_owned()],

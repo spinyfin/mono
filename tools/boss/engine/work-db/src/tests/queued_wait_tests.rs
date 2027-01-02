@@ -786,6 +786,27 @@ fn every_waiting_state_yields_a_named_reason() {
         covered.insert(DISPATCH_WAIT_REASON_OPENROUTER_BUDGET.to_owned());
     }
 
+    {
+        let (chore, _execution) = ready_chore(&db, pid, "held while its plan is corrected");
+        let sentence = "Waiting for a plan correction on PR #7";
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO project_plan_holds
+                     (task_id, design_task_id, correction_work_item_id, reason)
+                 VALUES (?1, ?1, ?1, ?2)",
+                rusqlite::params![chore.id, sentence],
+            )
+            .unwrap();
+        let runtime = wait_of(&db, pid, &chore.id);
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_PLAN_CORRECTION)
+        );
+        assert_eq!(runtime.dispatch_wait_label.as_deref(), Some(sentence));
+        covered.insert(DISPATCH_WAIT_REASON_PLAN_CORRECTION.to_owned());
+    }
+
     // Every reason in the vocabulary is reachable from a state above, so a
     // reason cannot be added without a state that produces it.
     covered.extend(review_states_use_admission_and_current_head_evidence_on_every_surface());

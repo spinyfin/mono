@@ -782,6 +782,12 @@ declare_attention_kinds! {
         ClearedBy::WorkResumed,
         "Creating the progression execution scratch directory failed. A later run starting for the item proves scratch preparation no longer blocks it.";
 
+    /// A corrected implementation plan could not be applied to the tasks: it
+    /// failed review after its PR merged, or no longer matches the applied plan.
+    PROJECT_PLAN_CORRECTION_BLOCKED = "project_plan_correction_blocked",
+        ClearedBy::ProducerReconciles,
+        "Asserts a plan correction is waiting on the owner. The correction path resolves it once the plan is applied.";
+
     /// `work_attention_items.kind` for a filed proposal-channel-error
     /// attention. Mirrors `deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND`'s
     /// pattern of one constant per marker-class attention kind.

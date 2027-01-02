@@ -31,6 +31,9 @@ pub struct OperatorAnswerOutcome {
     /// force launch. An ordinary resume of a normally dispatched run leaves
     /// this unset so the scheduler applies the pause.
     pub dispatch_work_item_id: Option<String>,
+    /// A note for the agent running an affected task, delivered by the RPC
+    /// layer after the answer commits.
+    pub agent_note: Option<crate::project_plans::CorrectionAgentNote>,
     /// True when this call recorded no new answer because the same answer was
     /// already stored. Follow-on work is not started again.
     #[builder(default)]

@@ -13,6 +13,7 @@ use super::*;
 
 mod cards;
 mod convergence;
+pub(crate) mod correction;
 mod keep_approved;
 pub(crate) mod merge_signoff;
 mod owner_decision;
@@ -23,6 +24,12 @@ use self::cards::{
     DisclosuresCard, PlanOwnerCard, RoundLimit, build_merged_design_plan_question, build_recovered_escalation_question,
     build_stalled_review_question, stopped_at_round_limit,
 };
+pub(crate) use self::correction::{
+    CORRECTION_MIGRATION_ID, answer_correction_in_tx, apply_merged_correction_in_tx, correction_enabled,
+    correction_summary_for_work_item, hold_reason_for_task, is_open_correction_question, migrate_correction,
+    restore_closed_correction_in_tx,
+};
+pub use self::correction::{ChangedBreakdown, CorrectionAgentNote};
 pub use self::merge_signoff::DesignPlanMergePreflight;
 pub(crate) use self::merge_signoff::{
     MERGE_SIGNOFF_MIGRATION_ID, attach_signoff, finalize_merge_approved_design_plan_in_tx, migrate_merge_signoff,
@@ -178,7 +185,8 @@ pub(super) fn refuse_completion_without_plan(
     }))
 }
 
-/// Resolve a design execution or a revision of a design task.
+/// Resolve a design execution, a revision of a design task, or a follow-up
+/// in a project whose design already has a materialized plan.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
     execution_id: &str,
@@ -202,21 +210,35 @@ pub(super) fn validation_context_for_execution(
             },
         )
         .optional()?;
-    let Some((design_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
-        anyhow::bail!("execution `{execution_id}` is not attached to a design task");
+    let Some((owner_task_id, kind, project_id, pr_url, pr_head_sha)) = row else {
+        anyhow::bail!("execution `{execution_id}` is not attached to a work item");
     };
-    if kind != boss_protocol::TaskKind::Design.as_str() {
-        anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
-    }
     let Some(project_id) = project_id else {
-        anyhow::bail!("design task `{design_task_id}` is not attached to a project");
+        if kind != boss_protocol::TaskKind::Design.as_str() {
+            anyhow::bail!("project-plan proposals require a design task execution, got `{kind}`");
+        }
+        anyhow::bail!("design task `{owner_task_id}` is not attached to a project");
+    };
+    let design_task_id =
+        correction::design_task_id_for_plan_submission(conn, owner_task_id.clone(), &kind, &project_id)?;
+    // A correcting work item's PR may not be bound to its row yet; the
+    // breakdown gate recorded it when it opened the correction.
+    let pr_url = match non_blank(pr_url) {
+        None if design_task_id != owner_task_id => {
+            correction::open_correction_pr_url(conn, &design_task_id, &owner_task_id)?
+        }
+        bound => bound,
     };
 
-    let existing_tasks = existing_tasks_for_project(conn, &project_id)?;
+    let mut existing_tasks = existing_tasks_for_project(conn, &project_id)?;
+    if correction::correction_enabled(conn)? {
+        correction::exclude_mapped_plan_tasks(conn, &design_task_id, &mut existing_tasks)?;
+        correction::include_external_dependents(conn, &design_task_id, &project_id, &mut existing_tasks)?;
+    }
 
     Ok(ProjectPlanValidationContext {
         design_task_id,
-        pr_url: non_blank(pr_url),
+        pr_url,
         pr_head_sha: non_blank(pr_head_sha),
         existing_tasks,
     })
@@ -475,12 +497,13 @@ fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -
         )
         .optional()?
         .flatten();
+    // While a correction is open its PR, not the design's, is under review.
+    let source_id = correction::plan_source_item_in_tx(conn, input.design_task_id)?;
+    let source = query_task(conn, &source_id)?.context("plan source item missing for project plan review")?;
     let pr_head_sha = conn
-        .query_row(
-            "SELECT pr_head_sha FROM tasks WHERE id = ?1",
-            [input.design_task_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
+        .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
+            row.get::<_, Option<String>>(0)
+        })
         .optional()?
         .flatten();
     Ok(serde_json::json!({
@@ -493,7 +516,7 @@ fn build_review_event_payload(conn: &Connection, input: &ReviewEventInput<'_>) -
         "repo_remote_url": product_repo,
         "proposal_id": input.proposal_id,
         "submitted_execution_id": input.execution_id,
-        "pr_url": task.pr_url,
+        "pr_url": source.pr_url,
         "pr_head_sha": pr_head_sha,
         "review_round": input.review_round,
         "max_rounds": input.max_rounds,
@@ -1469,6 +1492,7 @@ pub(super) fn apply_project_plan(
     proposal_id: &str,
     now: &str,
     flags: super::proposals::ProposalApplyFlags,
+    pending: &mut PendingEvents,
 ) -> Result<proposal_apply::ApplyDecision> {
     let payload: ProjectPlanProposalPayload = match serde_json::from_str(payload_json) {
         Ok(payload) => payload,
@@ -1487,8 +1511,12 @@ pub(super) fn apply_project_plan(
     let mut context = validation_context_for_execution(tx, execution_id)?;
     let gated = flags.background_coordinator;
     // The engine fills the payload head from the live PR when it can; the task
-    // column only catches up with a push on the next merge-poller pass.
-    if gated && let Some(head) = payload.pr_head_sha.as_ref() {
+    // column only catches up with a push on the next merge-poller pass. A
+    // correction is bound to the exact PR head it was written for.
+    let correcting = correction::is_correcting_submission(tx, &context.design_task_id, execution_id)?;
+    if (gated || correcting)
+        && let Some(head) = payload.pr_head_sha.as_ref()
+    {
         context.pr_head_sha = Some(head.clone());
     }
     if payload.design_task_id != context.design_task_id {
@@ -1509,6 +1537,17 @@ pub(super) fn apply_project_plan(
     // Check declared repositories while the design worker can still correct
     // them; the materializer repeats the check as the backstop.
     if let Some(reason) = repositories::unowned_repository_reason(tx, &payload.plan)? {
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
+    }
+
+    if let Some(reason) = correction::refuse_second_correction_in_tx(
+        tx,
+        pending,
+        &context.design_task_id,
+        execution_id,
+        flags.background_coordinator,
+        now,
+    )? {
         return Ok(proposal_apply::ApplyDecision::Rejected(reason));
     }
 
@@ -1674,6 +1713,14 @@ pub(super) fn apply_project_plan(
         return Ok(decision);
     }
 
+    if correction::correction_enabled(tx)?
+        && let Some(applied) = correction::load_applied_plan(tx, &context.design_task_id)?
+        && !keep_approved::same_plan_entries(&applied.plan, &payload.plan)
+        && let Err(reason) = correction::match_plan_entries(&applied.plan, &payload.plan, &payload.continues)
+    {
+        return Ok(proposal_apply::ApplyDecision::Rejected(reason));
+    }
+
     let (next_round, history) = match previous {
         None => (u32::from(flags.background_coordinator), Vec::new()),
         Some(prev) => {
@@ -1791,14 +1838,21 @@ pub(super) fn apply_project_plan(
         String::new()
     };
 
+    let mut decision_reason = format!(
+        "stored project plan ({} entries, {} edges){review_note}",
+        payload.plan.entries.len(),
+        payload.plan.edges.len(),
+    );
+    if let Some(summary) =
+        correction::on_correction_submitted_in_tx(tx, &context.design_task_id, &payload, execution_id, pending)?
+    {
+        decision_reason.push_str(&format!("; {summary}"));
+    }
+
     Ok(proposal_apply::ApplyDecision::Applied(
         proposal_apply::ApplyOutcome::builder()
             .applied_ref(context.design_task_id)
-            .decision_reason(format!(
-                "stored project plan ({} entries, {} edges){review_note}",
-                payload.plan.entries.len(),
-                payload.plan.edges.len(),
-            ))
+            .decision_reason(decision_reason)
             .build(),
     ))
 }
@@ -1846,14 +1900,25 @@ fn load_design_plan_requiring_review_in_tx(
     execution_id: &str,
     background_coordinator_enabled: bool,
 ) -> Result<Option<ProjectPlanRecord>> {
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT work_item_id FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let root = crate::chain_helpers::chain_root(tx, &owner)?;
     let design_task_id: Option<String> = tx
         .query_row(
-            "SELECT t.id
-             FROM work_executions we
-             JOIN tasks owner ON owner.id = we.work_item_id
-             JOIN tasks t ON t.id = CASE WHEN owner.kind = 'revision' THEN owner.parent_task_id ELSE owner.id END
-             WHERE we.id = ?1 AND t.kind = 'design'",
-            [execution_id],
+            "SELECT COALESCE(p.design_task_id, t.id)
+             FROM tasks t
+             LEFT JOIN project_plan_proposals p
+               ON p.correction_work_item_id = t.id AND p.correction_summary IS NOT NULL
+             WHERE t.id = ?1 AND (t.kind = 'design' OR p.design_task_id IS NOT NULL)",
+            [&root],
             |row| row.get(0),
         )
         .optional()?;
@@ -1983,7 +2048,7 @@ pub(super) fn awaiting_project_plan_decision_in_tx(
 /// Apply the background coordinator's editorial review verdict inside the
 /// authenticated gatekeeper transaction.
 pub(crate) fn resolve_project_plan_review_in_tx(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     pending: &mut PendingEvents,
     event: &GatekeeperEvent,
     summary: &str,
@@ -2016,7 +2081,8 @@ pub(crate) fn resolve_project_plan_review_in_tx(
     };
     let convergence_question = assessment
         .map(|assessment| {
-            let closed = query_task(tx, &event.work_item_id)?.is_some_and(|task| task.status.is_terminal());
+            let source_id = correction::plan_source_item_in_tx(tx, &event.work_item_id)?;
+            let closed = query_task(tx, &source_id)?.is_some_and(|task| task.status.is_terminal());
             let findings = match resolution {
                 GatekeeperResolution::ProjectPlanConvergenceEscalation { findings, .. } => findings.as_slice(),
                 _ => &[],
@@ -2157,17 +2223,17 @@ pub(crate) fn resolve_project_plan_review_in_tx(
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS);
-    let design_task = query_task(tx, &event.work_item_id)?;
+    // While a correction is open its work item carries the PR, head and status.
+    let source_id = correction::plan_source_item_in_tx(tx, &event.work_item_id)?;
+    let design_task = query_task(tx, &source_id)?;
     let design_is_closed = design_task
         .as_ref()
         .is_some_and(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Archived));
     let task_pr_url = design_task.as_ref().and_then(|t| non_blank(t.pr_url.clone()));
     let task_pr_head: Option<String> = tx
-        .query_row(
-            "SELECT pr_head_sha FROM tasks WHERE id = ?1",
-            [&event.work_item_id],
-            |row| row.get(0),
-        )
+        .query_row("SELECT pr_head_sha FROM tasks WHERE id = ?1", [&source_id], |row| {
+            row.get(0)
+        })
         .optional()?
         .and_then(non_blank);
     let stored_pr_url = stored.pr_url.clone().and_then(|u| non_blank(Some(u)));
@@ -2565,6 +2631,11 @@ pub(crate) fn answer_escalation_in_tx(
             history_json,
         ],
     )?;
+    if yes {
+        correction::apply_deferred_correction_in_tx(tx, pending, &design_task_id, true, now)?;
+    } else {
+        correction::reject_merged_correction_in_tx(tx, pending, &design_task_id)?;
+    }
 
     let brief = if yes {
         String::new()

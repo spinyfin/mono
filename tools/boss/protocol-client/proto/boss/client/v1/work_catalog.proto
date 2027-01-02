@@ -85,6 +85,7 @@ message ProjectPlanEntry {
   optional int64 ordinal = 12;
   bool deferred = 13;
   optional string target_repo_remote_url = 14;
+  optional string id = 15;
 }
 
 message ProjectPlanEdge {

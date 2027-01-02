@@ -12,8 +12,7 @@
 use std::collections::HashMap;
 
 use boss_engine_planner_validation::{
-    ProjectPlanValidationOptions, footprint::parse_task_footprint_with_bypass_source,
-    validate_project_plan_with_options,
+    ProjectPlanValidationOptions, plan_projection::project_entry, validate_project_plan_with_options,
 };
 use boss_protocol::{
     Confidence, PLANNER_OUTCOME_NO_BREAKDOWN, PLANNER_OUTCOME_REJECTED_CYCLE,
@@ -322,44 +321,17 @@ pub(super) fn project_plan_to_planner_output(
     let mut effort_audit = Vec::with_capacity(plan.entries.len());
 
     for (index, (entry, handle)) in plan.entries.iter().zip(canonical_handles).enumerate() {
-        let sanitized_reasoning = entry
-            .reasoning
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace('"', "'");
-        let effort_line = format!(
-            "[effort-classification] level=`{}` matched-rule=`project-plan` reasons=\"{sanitized_reasoning}\"",
-            entry.effort.as_str()
-        );
-        effort_audit.push(effort_line.clone());
-
-        let footprint_markdown = entry.render_footprint_markdown();
-        let footprint_brief =
-            parse_task_footprint_with_bypass_source(&footprint_markdown, Some(entry.description.as_str()))
-                .map(|footprint| footprint.brief())
-                .unwrap_or(footprint_markdown);
-
-        let mut description = entry.description.trim().to_owned();
-        if !entry.deliverables.is_empty() {
-            description.push_str("\n\nMajor deliverables:\n");
-            for (deliverable_index, deliverable) in entry.deliverables.iter().enumerate() {
-                description.push_str(&format!("{}. {}\n", deliverable_index + 1, deliverable.trim()));
-            }
-            description = description.trim_end().to_owned();
-        }
-        insert_footprint_block(&mut description, &footprint_brief);
-        description.push_str(&effort_line);
-
+        let projected = project_entry(entry, index);
+        effort_audit.push(projected.effort_audit);
         tasks.push(ProposedTask {
-            target_repo_remote_url: entry.target_repo_remote_url.clone(),
+            target_repo_remote_url: projected.target_repo_remote_url,
             handle,
-            name: entry.title.trim().to_owned(),
-            description,
-            kind: entry.kind.clone(),
-            effort: entry.effort,
-            ordinal: entry.ordinal.unwrap_or(index as i64),
-            deferred: entry.deferred,
+            name: projected.name,
+            description: projected.description,
+            kind: projected.kind,
+            effort: projected.effort,
+            ordinal: projected.ordinal,
+            deferred: projected.deferred,
         });
     }
 
@@ -391,13 +363,4 @@ pub(super) fn project_plan_to_planner_output(
         notes: plan.notes.clone(),
         effort_audit,
     }
-}
-
-fn insert_footprint_block(description: &mut String, brief: &str) {
-    // Task insertion lifts the effort audit into columns and removes its footer.
-    let at = description.find("[effort-classification]").unwrap_or(description.len());
-    description.insert_str(
-        at,
-        &format!("\n\nExpected implementation footprint (from the design):\n{brief}\n\n"),
-    );
 }

@@ -61,6 +61,10 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// against the original ask rather than earlier drafts.
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
+    /// The `project_plan_correction` kill switch: tell follow-ups that change
+    /// an approved plan's breakdown to submit the updated plan.
+    #[builder(default)]
+    project_plan_correction: bool,
     #[builder(default)]
     main_red_resume: bool,
     execution: &'a WorkExecution,
@@ -233,6 +237,7 @@ fn compose_execution_prompt_body(
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
+        project_plan_correction,
         execution,
         work_item,
         parent_project,
@@ -447,6 +452,7 @@ fn compose_execution_prompt_body(
                     .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_unrequested_scope_review(project_plan_unrequested_scope_review)
+                    .project_plan_correction(project_plan_correction)
                     .recovered_work(bookmark_recovery.is_some_and(|(_, has_work)| *has_work))
                     .maybe_bazel_workspace(bazel_workspace)
                     .remote_workspace(remote_workspace)
@@ -464,6 +470,9 @@ fn compose_execution_prompt_body(
             prompt.push_str(
                 "Expected outcome for this run:\n- implement the requested change in the workspace,\n- run relevant local validation when practical,\n- stop once the work is ready for a human to review or redirect.\n",
             );
+            if project_plan_correction {
+                prompt.push_str(&design::project_plan_correction_followup_block());
+            }
             prompt.push_str(check_bypass_prohibition());
         }
         ExecutionKind::AnswerAgent => {
@@ -1289,6 +1298,10 @@ struct RevisionDirectiveOpts<'a> {
     revision_parent_is_design: bool,
     #[builder(default = true)]
     project_plan_unrequested_scope_review: bool,
+    /// The `project_plan_correction` kill switch: tell non-design revisions
+    /// that change an approved plan's breakdown to submit the updated plan.
+    #[builder(default)]
+    project_plan_correction: bool,
     recovered_work: bool,
     bazel_workspace: Option<bool>,
     remote_workspace: bool,
@@ -1317,6 +1330,7 @@ fn compose_revision_directive(
         main_red_resume,
         revision_parent_is_design,
         project_plan_unrequested_scope_review,
+        project_plan_correction,
         recovered_work,
         bazel_workspace,
         remote_workspace,
@@ -1362,6 +1376,8 @@ fn compose_revision_directive(
             out.push_str(design::PROJECT_PLAN_SCOPE_REQUIREMENTS);
         }
         out.push_str(&design::project_plan_revision_unchanged_entries());
+    } else if project_plan_correction {
+        out.push_str(&design::project_plan_correction_followup_block());
     }
     out.push_str("- This is a **REVISION** task. Your deliverable is an update to an EXISTING pull request — typically a new commit on the PR branch, or a rebase if that is all that is needed. A revision never opens a new PR. The engine preserves unpublished workspace edits at teardown.\n");
     out.push_str(&format!("- The parent PR is #{pr_number} at {parent_pr_url}.\n"));

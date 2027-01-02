@@ -2166,6 +2166,18 @@ impl WorkDb {
             // inflate every live card's renumbered position. Clear it here
             // too so a late-arriving merge-poller observation of an
             // already-terminal task self-heals the orphan.
+            let mut applied_correction = false;
+            if !task.human_driven {
+                applied_correction = crate::project_plans::apply_merged_correction_in_tx(
+                    &tx,
+                    &mut pending,
+                    work_item_id,
+                    pr_url,
+                    merged_head_sha,
+                    background_coordinator_enabled,
+                    &now,
+                )?;
+            }
             let cleared = tx.execute(
                 "UPDATE tasks
                  SET merge_queue_state  = NULL,
@@ -2180,10 +2192,10 @@ impl WorkDb {
                 groups_closed =
                     attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
             }
-            tx.commit()?;
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(MergeObservation {
                 completed_task: None,
-                changed: evidence_changed || cleared > 0 || groups_closed > 0,
+                changed: evidence_changed || cleared > 0 || groups_closed > 0 || applied_correction,
                 cleared_queue_state: (cleared > 0).then_some(prior_queue_state).flatten(),
             });
         }
@@ -2210,6 +2222,15 @@ impl WorkDb {
                 &now,
             )?;
         }
+        crate::project_plans::apply_merged_correction_in_tx(
+            &tx,
+            &mut pending,
+            work_item_id,
+            pr_url,
+            merged_head_sha,
+            background_coordinator_enabled,
+            &now,
+        )?;
         // Capture remaining major deferred-scope before `done` withdraws the
         // open owner question. After the write, queued `pending-major-deferral:`
         // rows take the terminal-origin follow-up path.
@@ -2343,6 +2364,7 @@ impl WorkDb {
             return Ok(None);
         }
         if task.status == TaskStatus::Done || task.status == TaskStatus::Archived {
+            crate::project_plans::restore_closed_correction_in_tx(&tx, &mut pending, work_item_id, pr_url)?;
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
             commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(None);
@@ -2376,6 +2398,7 @@ impl WorkDb {
         // ever correct them — leaving a `done` row that the client's
         // `isInMergingSection` (see `Models.swift`) still routes into the
         // kanban's "Merging" section.
+        crate::project_plans::restore_closed_correction_in_tx(&tx, &mut pending, work_item_id, pr_url)?;
         crate::task_status_audit::execute(
             &tx,
             "mark_chore_pr_closed_unmerged",

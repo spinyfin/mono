@@ -19,8 +19,8 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FAILURE_BACKOFF,
     DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_INTERACTIVE_CAP,
     DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_OPENROUTER_BUDGET,
-    DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY, DISPATCH_WAIT_REASON_PROJECT_ORDER,
-    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_OPENROUTER_CONCURRENCY, DISPATCH_WAIT_REASON_PLAN_CORRECTION,
+    DISPATCH_WAIT_REASON_PROJECT_ORDER, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_UNCLASSIFIED,
     DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, actor_for_wait_reason,
     dispatch_wait_phrase, failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
@@ -59,6 +59,16 @@ impl DispatchWait {
         Self {
             reason: Some(code.to_owned()),
             label: Some(dispatch_wait_phrase(code)),
+            ..Self::default()
+        }
+    }
+
+    /// A plan-correction hold. `sentence` is the stored hold text, which
+    /// names the correcting PR.
+    pub(super) fn plan_correction(sentence: &str) -> Self {
+        Self {
+            reason: Some(DISPATCH_WAIT_REASON_PLAN_CORRECTION.to_owned()),
+            label: Some(sentence.to_owned()),
             ..Self::default()
         }
     }
@@ -642,6 +652,11 @@ pub(super) fn for_item(
     latest: Option<&WorkExecution>,
     now: i64,
 ) -> Result<DispatchWait> {
+    if crate::project_plans::correction_enabled(conn)?
+        && let Some(reason) = crate::project_plans::hold_reason_for_task(conn, &task.id)?
+    {
+        return Ok(DispatchWait::plan_correction(&reason));
+    }
     if latest.is_some_and(|execution| {
         matches!(
             execution.status,

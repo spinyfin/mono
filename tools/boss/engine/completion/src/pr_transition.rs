@@ -782,6 +782,10 @@ impl WorkerCompletionHandler {
             return StopOutcome::DbError;
         }
 
+        if let Some(outcome) = self.stop_for_unplanned_breakdown_change(&execution, &pr_url).await {
+            return outcome;
+        }
+
         // The commit this run produced, captured before any durable reviewer
         // enqueue or terminalization write. A revision keeps the commit
         // GitHub already confirmed for this run (Stop stamp, or the
@@ -2666,6 +2670,7 @@ mod observation_seam_tests {
             entries: vec![boss_protocol::ProjectPlanEntry {
                 target_repo_remote_url: None,
                 handle: Some("unit".into()),
+                id: None,
                 title: "Implement feature".into(),
                 kind: boss_protocol::TaskKind::ProjectTask,
                 deliverables: vec!["Ship feature".into()],
@@ -2690,6 +2695,7 @@ mod observation_seam_tests {
             pr_url: Some(PR.into()),
             pr_head_sha: Some("head-1".into()),
             plan,
+            continues: vec![],
         };
         db.submit_worker_proposal_with_apply_flags(
             crate::work::SubmitWorkerProposalInput {

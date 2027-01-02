@@ -40,12 +40,12 @@ use boss_protocol::{
     DeferredScopeProposalPayload, DependProposalPayload, EffortEscalationProposalPayload, FindingDecisionEntry,
     FindingDecisionProposalPayload, FindingDisposition, FindingDispositionProposalPayload, FollowupTaskProposalPayload,
     MergeIntentReviewDecision, MergeIntentReviewDifference, MergeIntentReviewProposalPayload,
-    PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION, PrCreatedProposalPayload,
-    PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan, ProjectPlanProposalPayload,
-    ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError,
-    RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload, ReviseProposalPayload,
-    RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS,
-    WaitProposalPayload,
+    PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION, PlanEntryContinuation,
+    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan,
+    ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind,
+    ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
+    ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload,
+    WAIT_MAX_DURATION_SECS, WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -648,8 +648,17 @@ pub fn validate_payload_with_options(
             to_json(&UnblockProposalPayload {})
         }
         ProposalKind::ProjectPlan => {
-            let plan = decode_project_plan(payload)?;
-            to_json(&plan)
+            let (plan, continues) = decode_project_plan(payload)?;
+            let mut canonical = to_json(&plan);
+            // `continues` rides beside the plan: dropping it here would lose it
+            // for callers that submit the canonical form.
+            if !continues.is_empty() {
+                let mut value: Value = serde_json::from_str(&canonical)
+                    .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
+                value["continues"] = serde_json::json!(continues);
+                canonical = value.to_string();
+            }
+            canonical
         }
     };
 
@@ -658,13 +667,36 @@ pub fn validate_payload_with_options(
 
 /// Decode a project plan with the same schema error shape as the other
 /// proposal kinds: a field-scoped message the CLI can print directly.
-fn decode_project_plan(payload: &Value) -> Result<ProjectPlan, Vec<ProposalFieldError>> {
-    serde_json::from_value(payload.clone()).map_err(|err| {
+///
+/// `continues` is a sibling of the plan fields on the worker JSON, not a
+/// [`ProjectPlan`] field (`deny_unknown_fields`). Take it off before decoding
+/// the plan so a correction mapping does not look like an unknown key.
+fn decode_project_plan(payload: &Value) -> Result<(ProjectPlan, Vec<PlanEntryContinuation>), Vec<ProposalFieldError>> {
+    let mut object = payload.as_object().cloned().ok_or_else(|| {
+        vec![ProposalFieldError::new(
+            "payload",
+            format!(
+                "invalid project plan: expected a JSON object, got {}",
+                json_type_name(payload)
+            ),
+        )]
+    })?;
+    let continues = match object.remove("continues") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => serde_json::from_value(value).map_err(|err| {
+            vec![ProposalFieldError::new(
+                "continues",
+                format!("invalid continues mapping: {err}"),
+            )]
+        })?,
+    };
+    let plan = serde_json::from_value(Value::Object(object)).map_err(|err| {
         vec![ProposalFieldError::new(
             "payload",
             format!("invalid project plan: {err}"),
         )]
-    })
+    })?;
+    Ok((plan, continues))
 }
 
 /// Validate a raw `project-plan` payload against the plan contract and the
@@ -681,7 +713,7 @@ pub fn validate_project_plan_payload(
     context: &ProjectPlanValidationContext,
     execution_id: &str,
 ) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
-    let plan = decode_project_plan(payload)?;
+    let (plan, continues) = decode_project_plan(payload)?;
     let errors = validate_project_plan(&plan, context);
     if !errors.is_empty() {
         return Err(errors);
@@ -693,6 +725,7 @@ pub fn validate_project_plan_payload(
             pr_url: context.pr_url.clone(),
             pr_head_sha: context.pr_head_sha.clone(),
             plan,
+            continues,
         }),
     })
 }

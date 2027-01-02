@@ -144,6 +144,9 @@ pub const DISPATCH_WAIT_REASON_DEFERRED: &str = "deferred";
 /// Nothing is queued because the item, its project or its parent is parked.
 pub const DISPATCH_WAIT_REASON_PARKED: &str = "parked";
 
+/// An unstarted plan entry is waiting while an open PR corrects its design plan.
+pub const DISPATCH_WAIT_REASON_PLAN_CORRECTION: &str = "plan_correction";
+
 /// Nothing is queued because no repository resolves for the item.
 pub const DISPATCH_WAIT_REASON_REPO_UNRESOLVED: &str = "repo_unresolved";
 
@@ -330,6 +333,7 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (DISPATCH_WAIT_REASON_HUMAN_DRIVEN, "human-driven; no agent will start"),
     (DISPATCH_WAIT_REASON_DEFERRED, "deferred until it is approved to start"),
     (DISPATCH_WAIT_REASON_PARKED, "parked"),
+    (DISPATCH_WAIT_REASON_PLAN_CORRECTION, "waiting for a plan correction"),
     (
         DISPATCH_WAIT_REASON_REPO_UNRESOLVED,
         "no repository resolves for dispatch",

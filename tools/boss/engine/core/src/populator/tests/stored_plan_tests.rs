@@ -21,6 +21,7 @@ pub(super) fn plan_entry(title: &str) -> ProjectPlanEntry {
     ProjectPlanEntry {
         target_repo_remote_url: None,
         handle: None,
+        id: None,
         title: title.to_owned(),
         kind: TaskKind::ProjectTask,
         deliverables: vec![format!("Deliver {title}")],
@@ -65,6 +66,7 @@ pub(super) fn store_project_plan_with_review(db: &WorkDb, design_task_id: &str, 
         pr_url: Some("https://github.com/owner/repo/pull/1".to_owned()),
         pr_head_sha: Some("sha-1".to_owned()),
         plan,
+        continues: vec![],
     };
     let outcome = db
         .submit_worker_proposal_with_apply_flags(

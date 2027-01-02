@@ -500,6 +500,7 @@ impl WorkDb {
                         input.kind,
                         &id,
                         crate::proposal_apply::ApplyTransactionContext {
+                            pending: &mut pending,
                             verified_ci,
                             prepared_guide: guide,
                             question_worker: question_worker.as_ref(),

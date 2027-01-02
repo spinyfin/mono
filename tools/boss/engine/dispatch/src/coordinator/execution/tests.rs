@@ -234,6 +234,7 @@ fn a_returned_design_positions_on_the_pr_it_already_opened() {
             entries: vec![ProjectPlanEntry {
                 target_repo_remote_url: None,
                 handle: None,
+                id: None,
                 title: "Capability".to_owned(),
                 kind: TaskKind::ProjectTask,
                 deliverables: vec!["Ship it".to_owned()],
@@ -252,6 +253,7 @@ fn a_returned_design_positions_on_the_pr_it_already_opened() {
             confidence: Default::default(),
             notes: "One bounded unit.".to_owned(),
         },
+        continues: vec![],
     };
     db.submit_worker_proposal_with_apply_flags(
         crate::work::SubmitWorkerProposalInput {

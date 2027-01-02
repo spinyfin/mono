@@ -157,9 +157,9 @@ fn classify_with_diagnostics(
 ) -> Result<(HashMap<String, DispatchWait>, ClassifyCost)> {
     let mut waits = HashMap::new();
     let ids: Vec<&str> = candidates.iter().map(|candidate| candidate.task.id.as_str()).collect();
-    let mut hold_messages = HashMap::new();
+    let mut hold_messages = HoldMessages::default();
     let mut holds = measured(counter, usize::from(!ids.is_empty()), || {
-        hold_messages = open_positioning_hold_messages(conn, &ids)?;
+        hold_messages = open_hold_messages(conn, &ids)?;
         Ok(())
     })?;
     let (mut queued, mut idle_active, mut review) = (Vec::new(), Vec::new(), Vec::new());
@@ -195,9 +195,14 @@ fn classify_with_diagnostics(
         // `merge_conflict` / `ci_failure`, so the attention set is what names
         // them here — ahead of the Review branch, which would otherwise call
         // them a review-batch or human-review wait.
+        if !terminal && let Some(reason) = hold_messages.plan_correction.get(&candidate.task.id) {
+            held_cards += 1;
+            waits.insert(candidate.task.id.clone(), DispatchWait::plan_correction(reason));
+            continue;
+        }
         if !terminal
             && (candidate.task.blocked_reason.as_deref() == Some(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED)
-                || hold_messages.contains_key(&candidate.task.id))
+                || hold_messages.positioning.contains_key(&candidate.task.id))
         {
             held_cards += 1;
             let mut wait = DispatchWait::named(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED);
@@ -208,7 +213,7 @@ fn classify_with_diagnostics(
                 candidate.task.blocked_reason.as_deref() == Some(DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED);
             wait.label = positioning_hold_label(
                 candidate.task.blocked_detail.as_deref().filter(|_| hold_rewrote_row),
-                hold_messages.get(&candidate.task.id).map(String::as_str),
+                hold_messages.positioning.get(&candidate.task.id).map(String::as_str),
             )
             .or(wait.label);
             wait.reads_other_items = true;
@@ -581,23 +586,48 @@ fn positioning_hold_label(blocked_detail: Option<&str>, attention_body: Option<&
     })
 }
 
-/// Open positioning-refusal attention bodies, keyed by work item. One
-/// statement for the whole candidate set, matching [`open_attention_among`].
-fn open_positioning_hold_messages(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, String>> {
+/// Open hold text for the candidate set, read in one statement: workspace
+/// positioning messages, and plan-correction sentences unless that feature is
+/// switched off.
+#[derive(Default)]
+struct HoldMessages {
+    positioning: HashMap<String, String>,
+    plan_correction: HashMap<String, String>,
+}
+
+fn open_hold_messages(conn: &Connection, ids: &[&str]) -> Result<HoldMessages> {
+    let mut messages = HoldMessages::default();
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(messages);
     }
     let mut stmt = conn.prepare(&format!(
-        "SELECT a.work_item_id, a.body_markdown
+        "SELECT 0, a.work_item_id, a.body_markdown
          FROM work_attention_items a
          WHERE a.status = 'open' AND a.kind = '{kind}'
-           AND a.work_item_id IN (SELECT value FROM json_each(?1))",
+           AND a.work_item_id IN (SELECT value FROM json_each(?1))
+         UNION ALL
+         SELECT 1, h.task_id, h.reason
+         FROM project_plan_holds h
+         WHERE h.task_id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM metadata WHERE key = 'project_plan_correction'
+                           AND value IN ('false', '0', 'off'))",
         kind = DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED,
     ))?;
     let rows = stmt.query_map([id_array(ids)], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    for row in rows {
+        let (source, task_id, text) = row?;
+        match source {
+            0 => messages.positioning.insert(task_id, text),
+            _ => messages.plan_correction.insert(task_id, text),
+        };
+    }
+    Ok(messages)
 }
 
 /// Members of `ids` whose latest non-progression execution was abandoned

@@ -510,6 +510,7 @@ impl WorkDb {
             && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
             && !beside_the_item
             && !crate::project_plans::is_open_plan_escalation_question(&tx, &question.question.id)?
+            && !crate::project_plans::is_open_correction_question(&tx, &question.question.id)?
         {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
@@ -558,6 +559,30 @@ impl WorkDb {
             .unwrap_or_default();
         let mut pending = PendingEvents::new();
         let queued_behind = crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(&tx, &task.id)?;
+        // A plan-correction decision is about another task than its card's
+        // own flow, so it is applied on its own and nothing restarts.
+        if let OperatorAnswer::MultipleChoice { value } = &answer
+            && let Some(effect) =
+                crate::project_plans::answer_correction_in_tx(&tx, &mut pending, &question.question.id, value, &now)?
+        {
+            if !queued_behind.is_empty() {
+                crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
+                    &tx,
+                    &mut pending,
+                    &task.id,
+                    &queued_behind,
+                    &now,
+                )?;
+            }
+            let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
+            project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
+            commit_and_publish(tx, pending, &self.event_bus)?;
+            return Ok(OperatorAnswerOutcome::builder()
+                .item(task_to_item(updated))
+                .touched_work_item_ids(effect.touched)
+                .maybe_agent_note(effect.agent_note)
+                .build());
+        }
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
         // and label wording never affects which branch runs.

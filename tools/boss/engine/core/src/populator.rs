@@ -662,6 +662,16 @@ impl Populator {
             }
         };
 
+        if let Ok(Some(stored)) = db.project_plan_for_design_task(&ctx.design_task_id) {
+            db.record_applied_project_plan(
+                &stored.design_task_id,
+                &ctx.project_id,
+                &stored.plan,
+                Some(ctx.pr_url.as_str()).filter(|url| !url.is_empty()),
+                None,
+            )?;
+        }
+
         let created = result.created.len();
         let edges = result.edges_created;
         let skipped = result.skipped.len();
@@ -1033,6 +1043,7 @@ mod tests {
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: Some("storage".into()),
+                    id: None,
                     title: title_a.into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Persist review records".into()],
@@ -1049,6 +1060,7 @@ mod tests {
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: Some("cli".into()),
+                    id: None,
                     title: title_b.into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Expose review CLI".into()],
@@ -1077,6 +1089,7 @@ mod tests {
             pr_url: Some("https://github.com/owner/repo/pull/1".into()),
             pr_head_sha: Some("head-sha".into()),
             plan,
+            continues: vec![],
         };
         db.connect()
             .unwrap()
@@ -1322,6 +1335,7 @@ mod tests {
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: Some("a".into()),
+                    id: None,
                     title: "Entry A".into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Deliver A".into()],
@@ -1338,6 +1352,7 @@ mod tests {
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
                     handle: Some("b".into()),
+                    id: None,
                     title: "Entry B".into(),
                     kind: TaskKind::ProjectTask,
                     deliverables: vec!["Deliver B".into()],
@@ -1372,6 +1387,7 @@ mod tests {
             pr_url: Some("https://github.com/owner/repo/pull/1".into()),
             pr_head_sha: Some("head-sha".into()),
             plan,
+            continues: vec![],
         };
         let proposal = db
             .submit_worker_proposal_with_apply_flags(

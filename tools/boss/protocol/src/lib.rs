@@ -49,7 +49,7 @@ pub use live_status_debug::*;
 pub use live_worker_state::*;
 pub use metrics_wire::*;
 pub use planner::{
-    ApplyResult, Confidence, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, PlannerOutput, ProjectPlan,
+    ApplyResult, Confidence, DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, PlanEntryContinuation, PlannerOutput, ProjectPlan,
     ProjectPlanConvergence, ProjectPlanConvergenceSummary, ProjectPlanEditorialReview, ProjectPlanEntry,
     ProjectPlanExistingTask, ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload, ProjectPlanRecord,
     ProjectPlanReviewRound, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, ProjectPlanSimplerApproach,

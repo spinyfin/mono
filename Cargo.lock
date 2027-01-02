@@ -3580,6 +3580,7 @@ dependencies = [
  "boss-engine-driver-pacing",
  "boss-engine-effort",
  "boss-engine-host-load",
+ "boss-engine-planner-validation",
  "boss-engine-proposal-validation",
  "boss-engine-recovery",
  "boss-engine-storage-values",

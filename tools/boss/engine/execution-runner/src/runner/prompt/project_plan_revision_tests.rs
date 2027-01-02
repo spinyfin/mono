@@ -22,6 +22,36 @@ fn design_revision_prompt_requires_resubmission_of_unapproved_or_missing_plans()
 }
 
 #[test]
+fn follow_up_prompt_requires_an_updated_plan_when_the_correction_flag_is_on() {
+    let mut execution = base_execution();
+    execution.kind = ExecutionKind::ChoreImplementation;
+    let work_item = chore_with_pr("https://github.com/org/repo/pull/42");
+    let on = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&execution)
+            .work_item(&work_item)
+            .workspace_path(Path::new("/tmp/workspace"))
+            .project_plan_correction(true)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    assert!(on.contains("implementation breakdown of a design whose plan is already approved"));
+    assert!(on.contains("The engine does not guess from similar titles"));
+    let off = compose_execution_prompt(
+        ExecutionPromptParams::builder()
+            .review_signal_checks(|_| &[])
+            .execution(&execution)
+            .work_item(&work_item)
+            .workspace_path(Path::new("/tmp/workspace"))
+            .project_plan_correction(false)
+            .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+            .build(),
+    );
+    assert!(!off.contains("implementation breakdown of a design whose plan is already approved"));
+}
+
+#[test]
 fn project_plan_value_and_scope_requirements_are_always_present() {
     for (kind, work_item) in [
         (ExecutionKind::ProjectDesign, design_task()),

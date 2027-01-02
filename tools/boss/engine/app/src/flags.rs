@@ -44,6 +44,14 @@ boss_feature_flags::declare_flags! {
         capability_id: None,
         added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
     };
+    pub const PROJECT_PLAN_CORRECTION: boss_feature_flags::KillSwitch = boss_feature_flags::KillSwitch {
+        name: "project_plan_correction",
+        category: "completion",
+        description: "When a later change corrects a design whose plan was already approved, require the updated plan, hold unstarted tasks the correction touches, and update those tasks when the correcting PR merges. Default on; set false to restore the previous behaviour (`bossctl flags set project_plan_correction false`).",
+        default_enabled: true,
+        capability_id: None,
+        added_on: boss_feature_flags::FlagDate::new(2027, 1, 1),
+    };
 }
 
 pub const ENGINE_DECLARATIONS: &[FlagDeclaration] = &[
