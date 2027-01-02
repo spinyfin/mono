@@ -28,7 +28,7 @@ pub struct AnswerFlags {
 /// first, then candidate Raise cards, then origin-gap decisions. Used by
 /// task-id lookups (`select_open_question_by_item_order_sql`); the
 /// `open_operator_questions` view in the schema baseline encodes the same order.
-pub(crate) const OPEN_QUESTION_KIND_PRIORITY: &[&str] = &["worker", "candidate_review", "origin_gap"];
+pub(crate) const OPEN_QUESTION_KIND_PRIORITY: &[&str] = &["worker", "candidate_review", "origin_gap", "design"];
 
 /// Newest open question ordered by [`OPEN_QUESTION_KIND_PRIORITY`] (worker,
 /// then candidate Raise, then origin gap), then history.
@@ -487,7 +487,8 @@ impl WorkDb {
         // A card about saved left-out work sits on an item that is in review or
         // done, and leaves that item where it is.
         let leftover = crate::left_out_work::is_leftover_question(&tx, &question.question.id)?;
-        let beside_the_item = origin_gap || leftover;
+        let design_question = crate::design_question_cards::is_open_design_question(&tx, &question.question.id)?;
+        let beside_the_item = origin_gap || leftover || design_question;
         if (task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
             && !crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?
             && !beside_the_item
@@ -530,7 +531,7 @@ impl WorkDb {
             OperatorAnswer::PerItemChoice { choices } => {
                 crate::finding_confirmation::record_per_item_answer(&tx, &question.question.id, choices, &now)?;
             }
-            OperatorAnswer::YesNo { .. } => {}
+            OperatorAnswer::YesNo { .. } | OperatorAnswer::Prompt { .. } => {}
         }
         let canonical_proposal_id: String = tx
             .query_row(

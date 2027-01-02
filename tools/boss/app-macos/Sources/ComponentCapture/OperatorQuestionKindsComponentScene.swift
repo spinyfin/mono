@@ -8,12 +8,17 @@ import SwiftUI
 enum OperatorQuestionKindsComponentScene {
     static let scene = ComponentCaptureScene(
         name: "operator-question-kinds",
-        summary: "Needs Attention card and full question for yes/no/wait and multiple-choice questions",
+        summary: "Needs Attention card and full question for yes/no, multiple-choice, prompt, and design questions",
         defaultSize: CGSize(width: 600, height: 760),
-        states: ["yes-no-wait-card", "yes-no-wait-popover", "multiple-choice-card", "multiple-choice-popover"],
+        states: [
+            "yes-no-wait-card", "yes-no-wait-popover",
+            "multiple-choice-card", "multiple-choice-popover",
+            "prompt-card", "prompt-popover",
+            "design-yes-no-card", "design-yes-no-popover",
+        ],
         makeView: { context in
             let state = context.state ?? "yes-no-wait-card"
-            let task = task(multipleChoice: state.hasPrefix("multiple-choice"))
+            let task = task(for: state)
             let column: WorkBoardColumnKey = .review
             return AnyView(VStack(alignment: .leading, spacing: 18) {
                 if state.hasSuffix("popover") {
@@ -43,33 +48,47 @@ enum OperatorQuestionKindsComponentScene {
         }
     )
 
-    static func task(multipleChoice: Bool) -> WorkTask {
+    static func task(for state: String) -> WorkTask {
+        let isDesign = state.hasPrefix("design-")
         var task = WorkTask(
-            id: "capture-question-kind", productID: "fixture", projectID: "project_fixture", kind: "project_task",
-            name: "Answer needed to continue",
+            id: "capture-question-kind", productID: "fixture", projectID: "project_fixture",
+            kind: isDesign ? "design" : "project_task",
+            name: isDesign ? "Design remote execution" : "Answer needed to continue",
             description: "Move remote execution onto the forked NativeLink build.",
-            status: "blocked", priority: "high", ordinal: 1,
+            status: isDesign ? "in_review" : "blocked", priority: "high", ordinal: 1,
             prURL: nil, deletedAt: nil, createdAt: "1797460000", updatedAt: "1797460000")
-        task.blockedReason = "awaiting_operator_answer"
-        task.blockedDetail = "Worker is waiting for an answer."
-        task.operatorQuestion = OperatorQuestion.parse(wirePayload(multipleChoice: multipleChoice))
+        if !isDesign {
+            task.blockedReason = "awaiting_operator_answer"
+            task.blockedDetail = "Worker is waiting for an answer."
+        }
+        task.operatorQuestion = OperatorQuestion.parse(wirePayload(for: state))
         return task
     }
 
     /// The `operator_question` object exactly as the engine sends it.
-    static func wirePayload(multipleChoice: Bool) -> [String: Any] {
+    static func wirePayload(for state: String) -> [String: Any] {
         var payload: [String: Any] = [
             "id": "oq_capture_kind",
             "asked_at": "1797460000",
             "execution_id": "capture-worker",
         ]
-        if multipleChoice {
+        if state.hasPrefix("multiple-choice") {
             payload["text"] = "Which rollout should the cache migration use?"
             payload["answer_type"] = [
                 "kind": "multiple_choice",
                 "choices": ["Gradual", "All at once"],
             ] as [String: Any]
             payload["explanation"] = "Context:\nGradual moves one pool a day; All at once moves every pool tonight.\nRecommendation:\nGradual, so a bad cache only affects one pool.\nDetails:\nPools: linux-x86, linux-arm, macos."
+        } else if state.hasPrefix("prompt") || state.hasPrefix("design-") && state.contains("prompt") {
+            payload["text"] = "What timeout should the worker use?"
+            payload["answer_type"] = ["kind": "prompt"]
+            payload["explanation"] = "Context:\ntimeouts\n\nRecommendation:\n30s, matching the existing GitHub client."
+            payload["question_kind"] = "design"
+        } else if state.hasPrefix("design-") {
+            payload["text"] = "Gate extraction behind a flag?"
+            payload["answer_type"] = ["kind": "yes_no"]
+            payload["explanation"] = "Context:\nrollout\n\nRecommendation:\nYes, so the change can be turned off."
+            payload["question_kind"] = "design"
         } else {
             payload["text"] = "Have you pushed our NativeLink changes to the fork yet?"
             payload["answer_type"] = [

@@ -505,6 +505,9 @@ pub fn validate_gatekeeper_card(question: &super::proposal::OperatorQuestion) ->
         OperatorAnswerType::PerItemChoice { .. } => {
             return Err("Per-item owner cards cannot be rewritten by the gatekeeper.".into());
         }
+        OperatorAnswerType::Prompt => {
+            return Err("Free-text owner cards cannot be rewritten by the gatekeeper.".into());
+        }
         _ => vec!["Yes".into(), "No".into()],
     };
     for button in &buttons {

@@ -187,6 +187,7 @@ struct OwnerQuestionBlockView: View {
     @State private var showingTechnicalDetails = false
     @State private var showingOriginalQuestion = false
     @State private var stoppedReasonExpanded = false
+    @State private var promptDraft = ""
     @Environment(\.simulatorCaptureFlags) private var captureFlags
 
     /// One list row, except for a stuck plan: its reasoning gets a row per
@@ -410,6 +411,29 @@ struct OwnerQuestionBlockView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else if question.kind == .prompt {
+            VStack(alignment: .leading, spacing: 6) {
+                sectionHeading("Answer")
+                TextField("Answer", text: $promptDraft, axis: .vertical)
+                    .lineLimit(3...8)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("operator-question-prompt")
+                if canAnswer, let controller {
+                    Button {
+                        controller.submitPrompt(question, text: promptDraft)
+                    } label: {
+                        Text("Submit")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        !controller.buttonsEnabled(for: question.questionID)
+                            || promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    .accessibilityIdentifier("operator-question-submit")
                 }
             }
         } else {

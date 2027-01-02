@@ -326,8 +326,11 @@ pub(crate) fn apply_design_question(
         return Ok(ApplyDecision::Applied(ApplyOutcome::default()));
     }
     note_proposal_group_in_tx(tx, &group.id, execution_id, added_or_reopened)?;
+    let mut pending = crate::event_publish::PendingEvents::new();
+    crate::design_question_cards::project_next_in_tx(tx, &mut pending, &source_task_id, Some(execution_id))?;
     Ok(ApplyDecision::Applied(ApplyOutcome {
         applied_ref: Some(attention_id),
+        pending_events: pending,
         ..Default::default()
     }))
 }

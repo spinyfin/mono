@@ -192,7 +192,7 @@ final class OperatorQuestionKanbanTests: XCTestCase {
     func testParseTaskDropsQuestionWithUnsupportedAnswerType() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         let unanswerable: [[String: Any]] = [
-            ["kind": "prompt"],
+            ["kind": "not_a_real_kind"],
             ["kind": "multiple_choice"],
             ["kind": "multiple_choice", "choices": ["only one"]],
             ["kind": "multiple_choice", "choices": ["a", "a"]],

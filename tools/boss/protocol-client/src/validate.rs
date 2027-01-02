@@ -80,6 +80,7 @@ impl Validate for v1::AnswerOwnerQuestionRequest {
             None => Err(ValidationError::Missing("answer")),
             Some(v1::owner_question_answer::Kind::YesNo(_)) => Ok(()),
             Some(v1::owner_question_answer::Kind::Choice(choice)) => required(choice, "answer.choice"),
+            Some(v1::owner_question_answer::Kind::PromptText(text)) => required(text, "answer.prompt_text"),
             Some(v1::owner_question_answer::Kind::PerItem(per_item)) => {
                 if per_item.choices.is_empty() {
                     return Err(ValidationError::Missing("answer.per_item.choices"));

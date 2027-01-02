@@ -12,8 +12,9 @@ struct OperatorQuestion: Hashable {
     /// How the user answers. Mirrors `OperatorAnswerType`. The yes/no and
     /// prerequisite kinds are answered with two buttons (named by
     /// [[optionLabels]] when the engine sent names, Yes / No otherwise), a
-    /// multiple-choice question with one button per option; a payload carrying any other kind
-    /// is not decoded (see [[parse(_:)]]) because the card has no UI to answer it.
+    /// multiple-choice question with one button per option, a prompt with a
+    /// text field; a payload carrying any other kind is not decoded (see
+    /// [[parse(_:)]]) because the card has no UI to answer it.
     /// Every kind the engine defines must have a case here and a
     /// [[controls]] renderer; `OperatorQuestionCardRenderTests` reads the
     /// engine's enum and fails for any kind that is missing.
@@ -35,6 +36,8 @@ struct OperatorQuestion: Hashable {
         /// Wait for an existing open task the worker named by id or PR;
         /// the existing task rides on [[OperatorQuestion.prerequisiteTask]].
         case linkPrerequisiteTask = "link_prerequisite_task"
+        /// Free-text answer from a text field, used by design questions.
+        case prompt = "prompt"
 
         /// The answer controls the card and full-question sheet draw for this kind.
         enum Controls: Equatable {
@@ -44,6 +47,8 @@ struct OperatorQuestion: Hashable {
             case oneButtonPerChoice
             /// One row of choice buttons per entry of [[OperatorQuestion.choiceItems]].
             case choicePerItem
+            /// A text field and Submit.
+            case textField
         }
 
         /// Exhaustive so a new kind cannot compile without a renderer.
@@ -55,6 +60,8 @@ struct OperatorQuestion: Hashable {
                 return .oneButtonPerChoice
             case .perItemChoice:
                 return .choicePerItem
+            case .prompt:
+                return .textField
             }
         }
     }
@@ -340,6 +347,8 @@ enum OperatorAnswer: Equatable {
     case multipleChoice(String)
     /// One chosen option per item id on a per-item choice question.
     case perItemChoice([String: String])
+    /// Free-text answer of a prompt question.
+    case prompt(String)
 
     var wirePayload: [String: Any] {
         switch self {
@@ -349,6 +358,8 @@ enum OperatorAnswer: Equatable {
             return ["kind": "multiple_choice", "value": value]
         case .perItemChoice(let choices):
             return ["kind": "per_item_choice", "choices": choices]
+        case .prompt(let value):
+            return ["kind": "prompt", "value": value]
         }
     }
 }
@@ -455,6 +466,9 @@ struct OperatorQuestionPresentation: Equatable {
     var provenance: OperatorQuestionProvenance? = nil
     /// True while a finding-decision explanation is still being generated.
     var preparing: Bool = false
+    /// How this question is answered. Default yes/no keeps older call sites
+    /// compiling; `init(question:)` copies the engine kind.
+    var answerType: OperatorQuestion.AnswerType = .yesNo
 
     /// The reason is the recorded completion summary, never inferred from card prose.
     var stoppedReason: String? {
@@ -494,7 +508,8 @@ extension OperatorQuestionPresentation {
             subject: question.subject,
             scopeDeferral: question.scopeDeferral,
             provenance: question.provenance,
-            preparing: question.preparing
+            preparing: question.preparing,
+            answerType: question.answerType
         )
     }
 }

@@ -57,7 +57,8 @@ impl OperatorAnswerType {
             | Self::YesNoWait { .. }
             | Self::LinkPrerequisiteTask { .. }
             | Self::MultipleChoice { .. }
-            | Self::PerItemChoice { .. } => None,
+            | Self::PerItemChoice { .. }
+            | Self::Prompt => None,
         }
     }
 
@@ -118,6 +119,7 @@ impl OperatorAnswerType {
                 .map(|(id, value)| format!("{id}={value}"))
                 .collect::<Vec<_>>()
                 .join("; "),
+            (_, OperatorAnswer::Prompt { value }) => value.clone(),
         }
     }
 }

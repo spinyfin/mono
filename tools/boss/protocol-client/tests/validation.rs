@@ -190,6 +190,15 @@ fn answer_owner_question_requires_question_id_and_answer() {
     });
     assert_eq!(empty_choice.validate(), Err(ValidationError::Missing("answer.choice")));
 
+    let mut empty_prompt = valid.clone();
+    empty_prompt.answer = Some(v1::OwnerQuestionAnswer {
+        kind: Some(v1::owner_question_answer::Kind::PromptText(String::new())),
+    });
+    assert_eq!(
+        empty_prompt.validate(),
+        Err(ValidationError::Missing("answer.prompt_text"))
+    );
+
     let mut empty_per_item = valid;
     empty_per_item.answer = Some(v1::OwnerQuestionAnswer {
         kind: Some(v1::owner_question_answer::Kind::PerItem(

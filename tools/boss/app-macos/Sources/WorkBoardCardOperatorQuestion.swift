@@ -116,6 +116,7 @@ struct OperatorQuestionContent: View {
 
     var stoppedReasonExpanded = false
     var passagesExpanded = false
+    @State private var promptText = ""
 
     private var isSummary: Bool { style == .summary }
 
@@ -294,6 +295,29 @@ struct OperatorQuestionContent: View {
                         .disabled(!itemAnswers.canSubmit(question))
                         .accessibilityIdentifier("operator-question-submit")
                     }
+                }
+            }
+            .controlSize(.small)
+            .disabled(question.answerInFlight)
+        } else if question.answerType == .prompt {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    detailsButton
+                    dismissButton
+                    Spacer(minLength: 0)
+                }
+                TextField("Answer", text: $promptText)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("operator-question-prompt")
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    Button("Submit") {
+                        let value = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !value.isEmpty else { return }
+                        onAnswer?(.prompt(value))
+                    }
+                    .disabled(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("operator-question-submit")
                 }
             }
             .controlSize(.small)

@@ -87,11 +87,21 @@ fn question_and_answer_round_trip_and_reserved_tags_are_rejected() {
             answer
         );
     }
-    for kind in ["prompt", "unknown"] {
-        let json = serde_json::json!({"kind": kind});
-        assert!(serde_json::from_value::<OperatorAnswerType>(json.clone()).is_err());
-        assert!(serde_json::from_value::<OperatorAnswer>(json).is_err());
-    }
+    let prompt_type = OperatorAnswerType::Prompt;
+    assert_eq!(
+        serde_json::from_str::<OperatorAnswerType>(&serde_json::to_string(&prompt_type).unwrap()).unwrap(),
+        prompt_type
+    );
+    let prompt_answer = OperatorAnswer::Prompt {
+        value: "30 seconds".into(),
+    };
+    assert_eq!(
+        serde_json::from_str::<OperatorAnswer>(&serde_json::to_string(&prompt_answer).unwrap()).unwrap(),
+        prompt_answer
+    );
+    let json = serde_json::json!({"kind": "unknown"});
+    assert!(serde_json::from_value::<OperatorAnswerType>(json.clone()).is_err());
+    assert!(serde_json::from_value::<OperatorAnswer>(json).is_err());
     // The prerequisite type carries the proposed task and round-trips.
     let prerequisite = OperatorAnswerType::CreatePrerequisiteTask {
         name: "Fix fixture race".into(),

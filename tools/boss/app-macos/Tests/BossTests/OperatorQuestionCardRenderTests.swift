@@ -637,6 +637,8 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
                 expected = question.choiceItems.flatMap { item in
                     question.choices.indices.map { "operator-question-item-\(item.id)-choice-\($0)" }
                 }
+            case .textField:
+                expected = ["operator-question-prompt", "operator-question-submit"]
             }
             XCTAssertFalse(expected.isEmpty, "`\(kind)` renders no answer controls")
             withAccessibilityTree {
@@ -719,6 +721,8 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
                 "items": [["id": "F1", "label": "Retry loop never backs off"]],
                 "choices": ["Fix in this PR", "Leave out"],
             ] as [String: Any]
+        case .prompt:
+            answer = ["kind": "prompt"]
         }
         return [
             "id": "oq_kind_\(answerType.rawValue)",

@@ -2575,18 +2575,24 @@ pub(crate) fn answer_for_questions(
     questions: &[boss_protocol::OperatorQuestionRecord],
     no_autostart: bool,
 ) -> FrontendRequest {
-    let per_item = select_target_question(&args.id, questions).is_some_and(|record| {
+    let target = select_target_question(&args.id, questions);
+    let per_item = target.is_some_and(|record| {
         matches!(
             record.question.answer_type,
             boss_protocol::OperatorAnswerType::PerItemChoice { .. }
         )
     });
+    let prompt =
+        target.is_some_and(|record| matches!(record.question.answer_type, boss_protocol::OperatorAnswerType::Prompt));
     let mut request = answer_request(args, no_autostart);
-    if per_item
-        && let FrontendRequest::AnswerOperatorQuestion { answer, .. } = &mut request
+    if let FrontendRequest::AnswerOperatorQuestion { answer, .. } = &mut request
         && let boss_protocol::OperatorAnswer::MultipleChoice { value } = answer
     {
-        *answer = parse_choice_answer(value.clone());
+        if per_item {
+            *answer = parse_choice_answer(value.clone());
+        } else if prompt {
+            *answer = boss_protocol::OperatorAnswer::Prompt { value: value.clone() };
+        }
     }
     request
 }
