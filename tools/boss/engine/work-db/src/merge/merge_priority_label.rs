@@ -19,6 +19,29 @@ pub const MERGE_PRIORITY_LABEL_ADDING: &str = "adding";
 /// State written after GitHub confirms the label is present on the PR.
 pub const MERGE_PRIORITY_LABEL_PRESENT: &str = "present";
 
+/// The one definition of "desired": every non-deleted, non-parked task with an
+/// active non-automatic `merge_intent` or an in-flight `merge_preparation`
+/// bound to its current PR. `?1` is the automatic intent origin.
+const DESIRED_PRS_SQL: &str = "
+    SELECT mi.pr_url AS pr_url
+    FROM merge_intents mi
+    JOIN tasks t ON t.id = mi.work_item_id
+    WHERE mi.status = 'active'
+      AND mi.origin != ?1
+      AND t.deleted_at IS NULL
+      AND t.parked_at IS NULL
+      AND t.pr_url = mi.pr_url
+      AND NULLIF(TRIM(mi.pr_url), '') IS NOT NULL
+    UNION
+    SELECT p.pr_url AS pr_url
+    FROM merge_preparations p
+    JOIN tasks t ON t.id = p.work_item_id
+    WHERE json_extract(p.attempt_json, '$.failure') IS NULL
+      AND t.deleted_at IS NULL
+      AND t.parked_at IS NULL
+      AND t.pr_url = p.pr_url
+      AND NULLIF(TRIM(p.pr_url), '') IS NOT NULL";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergePriorityLabelRecord {
     pub pr_url: String,
@@ -41,32 +64,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// PR URLs that currently should carry the merge-requested label: every
-    /// non-deleted, non-parked task with an active non-automatic `merge_intent`
-    /// or an in-flight `merge_preparation` bound to its current PR.
+    /// PR URLs that currently should carry the merge-requested label.
     pub fn merge_priority_label_desired_prs(&self) -> Result<Vec<String>> {
         self.query_vec(
-            "SELECT DISTINCT pr_url FROM (
-                 SELECT mi.pr_url AS pr_url
-                 FROM merge_intents mi
-                 JOIN tasks t ON t.id = mi.work_item_id
-                 WHERE mi.status = 'active'
-                   AND mi.origin != ?1
-                   AND t.deleted_at IS NULL
-                   AND t.parked_at IS NULL
-                   AND t.pr_url = mi.pr_url
-                   AND NULLIF(TRIM(mi.pr_url), '') IS NOT NULL
-                 UNION
-                 SELECT p.pr_url AS pr_url
-                 FROM merge_preparations p
-                 JOIN tasks t ON t.id = p.work_item_id
-                 WHERE json_extract(p.attempt_json, '$.failure') IS NULL
-                   AND t.deleted_at IS NULL
-                   AND t.parked_at IS NULL
-                   AND t.pr_url = p.pr_url
-                   AND NULLIF(TRIM(p.pr_url), '') IS NOT NULL
-             )
-             ORDER BY pr_url ASC",
+            &format!("SELECT pr_url FROM ({DESIRED_PRS_SQL}) ORDER BY pr_url ASC"),
             params![crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC],
             |row| row.get(0),
         )
@@ -76,27 +77,8 @@ impl WorkDb {
     pub fn merge_priority_label_is_desired(&self, pr_url: &str) -> Result<bool> {
         let conn = self.connect()?;
         let desired: bool = conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM merge_intents mi
-                 JOIN tasks t ON t.id = mi.work_item_id
-                 WHERE mi.pr_url = ?1
-                   AND mi.status = 'active'
-                   AND mi.origin != ?2
-                   AND t.deleted_at IS NULL
-                   AND t.parked_at IS NULL
-                   AND t.pr_url = mi.pr_url
-                 UNION ALL
-                 SELECT 1
-                 FROM merge_preparations p
-                 JOIN tasks t ON t.id = p.work_item_id
-                 WHERE p.pr_url = ?1
-                   AND json_extract(p.attempt_json, '$.failure') IS NULL
-                   AND t.deleted_at IS NULL
-                   AND t.parked_at IS NULL
-                   AND t.pr_url = p.pr_url
-             )",
-            params![pr_url, crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC],
+            &format!("SELECT EXISTS(SELECT 1 FROM ({DESIRED_PRS_SQL}) WHERE pr_url = ?2)"),
+            params![crate::merge_intent::MERGE_INTENT_ORIGIN_AUTOMATIC, pr_url],
             |row| row.get(0),
         )?;
         Ok(desired)
@@ -279,5 +261,42 @@ mod tests {
         assert!(!reopened.merge_priority_label_is_desired(pr_intent).unwrap());
         reopened.clear_merge_priority_label(pr_intent).unwrap();
         assert!(reopened.merge_priority_label_tracked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn label_only_preparation_is_desired_but_not_merge_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
+        let pr_url = "https://github.com/example/repo/pull/4";
+        let task = seed_review_chore(&db, "Label-only PR", pr_url);
+        let product_id = match db.get_work_item(&task).unwrap() {
+            crate::WorkItem::Chore(chore) => chore.product_id,
+            other => panic!("expected chore, got {other:?}"),
+        };
+        let shown = || {
+            db.load_board_merge_facts(&product_id, std::slice::from_ref(&task))
+                .unwrap()
+                .preparations
+                .contains_key(&task)
+        };
+
+        db.begin_label_only_merge_preparation(&task, pr_url, "Rebasing")
+            .unwrap();
+        assert!(db.merge_priority_label_is_desired(pr_url).unwrap());
+        assert!(!shown());
+
+        db.fail_merge_preparation(&task, pr_url, MergePreparationFailure::BaseUpdate, "failed")
+            .unwrap();
+        assert!(!db.merge_priority_label_is_desired(pr_url).unwrap());
+        assert!(!shown());
+
+        // A visible preparation takes over a label-only one, and is not hidden
+        // again by a later label-only request.
+        db.begin_label_only_merge_preparation(&task, pr_url, "Rebasing")
+            .unwrap();
+        assert!(db.begin_merge_preparation(&task, pr_url, "Rebasing").unwrap());
+        db.begin_label_only_merge_preparation(&task, pr_url, "Rebasing")
+            .unwrap();
+        assert!(shown());
     }
 }

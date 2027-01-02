@@ -201,6 +201,9 @@ pub(super) async fn resume_trunk_conflict_resolution(
         );
     }
     if claim.is_some() {
+        // The claimed request makes the label desired now; the reconcile
+        // published after settlement can be dropped while another is running.
+        server_state.spawn_mark_merge_priority_label(pr_url.clone());
         server_state
             .publisher
             .publish_work_item_changed(product_id, &work_item_id, "merge_conflict_resolution_requested")

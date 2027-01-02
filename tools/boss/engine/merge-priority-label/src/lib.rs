@@ -59,7 +59,8 @@ pub const RETRY_BACKOFF_SECS: i64 = 60;
 /// per-PR lock is released.
 pub const LABEL_API_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Abstraction over adding/removing a PR label on GitHub.
+/// Abstraction over adding/removing a PR label on GitHub. Implementations do
+/// not time out; [`reconcile_one`] bounds each call by [`LABEL_API_TIMEOUT`].
 #[async_trait]
 pub trait MergePriorityLabelApi: Send + Sync {
     /// Ensure `label` is present on `pr_url` (idempotent on GitHub).
@@ -98,21 +99,9 @@ impl MergePriorityLabelApi for GhMergePriorityLabelApi {
         };
         let path = format!("repos/{owner}/{repo}/issues/{number}/labels");
         let body = serde_json::json!({ "labels": [label] });
-        match tokio::time::timeout(
-            LABEL_API_TIMEOUT,
-            gh_scope(callers::MERGE_POLLER_SWEEP, self.runner.rest_post(&path, &body, None)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => Err(anyhow::anyhow!(
-                "failed to add label `{label}` to {pr_url}: {}",
-                err.message
-            )),
-            Err(_) => bail!(
-                "timed out after {}s adding label `{label}` to {pr_url}",
-                LABEL_API_TIMEOUT.as_secs()
-            ),
+        match gh_scope(callers::MERGE_POLLER_SWEEP, self.runner.rest_post(&path, &body, None)).await {
+            Ok(_) => Ok(()),
+            Err(err) => bail!("failed to add label `{label}` to {pr_url}: {}", err.message),
         }
     }
 
@@ -122,18 +111,7 @@ impl MergePriorityLabelApi for GhMergePriorityLabelApi {
         };
         let path = format!("repos/{owner}/{repo}/issues/{number}/labels/{label}");
         let args = ["api", "-X", "DELETE", &path];
-        let output = match tokio::time::timeout(
-            LABEL_API_TIMEOUT,
-            gh_scope(callers::MERGE_POLLER_SWEEP, gh_output(&args)),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => bail!(
-                "timed out after {}s removing label `{label}` from {pr_url}",
-                LABEL_API_TIMEOUT.as_secs()
-            ),
-        };
+        let output = gh_scope(callers::MERGE_POLLER_SWEEP, gh_output(&args)).await?;
         if output.status.success() {
             return Ok(());
         }
