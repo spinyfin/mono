@@ -5,6 +5,7 @@ use crate::feature_flags::{
     ExperimentArmSet, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
 use crate::work::TreatmentApplication;
+use boss_protocol::ExecutionKind;
 use boss_work_db_test_support::WorkDbFixtures as _;
 
 fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
@@ -33,8 +34,19 @@ fn launch_options_follow_the_resolved_driver_descriptor() {
         )),
     );
     let arms = arms_for(EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm::Treatment);
-    assert!(worker_launch_options_in(launching.as_ref(), true, &arms).exploration_subagent);
-    assert!(!worker_launch_options_in(registry.require("claude").unwrap().as_ref(), true, &arms).exploration_subagent);
+    assert!(
+        worker_launch_options_in(launching.as_ref(), true, &arms, &ExecutionKind::TaskImplementation)
+            .exploration_subagent
+    );
+    assert!(
+        !worker_launch_options_in(
+            registry.require("claude").unwrap().as_ref(),
+            true,
+            &arms,
+            &ExecutionKind::TaskImplementation
+        )
+        .exploration_subagent
+    );
 }
 
 #[test]
@@ -106,6 +118,47 @@ fn only_a_treated_claude_standard_worker_gets_the_exploration_subagent() {
 }
 
 #[test]
+fn claude_design_launch_omits_autocompact_and_implementation_revision_and_review_keep_200k() {
+    use crate::driver::{AutoCompactWindow, SpawnRequest};
+
+    let driver = crate::driver::DriverRegistry::shared().require("claude").unwrap();
+    let empty = ExperimentArmSet::new();
+    let cases = [
+        (ExecutionKind::ProjectDesign, AutoCompactWindow::ClaudeDefault),
+        (ExecutionKind::TaskImplementation, AutoCompactWindow::Limit200k),
+        (ExecutionKind::RevisionImplementation, AutoCompactWindow::Limit200k),
+        (ExecutionKind::PrReview, AutoCompactWindow::Limit200k),
+    ];
+    for (kind, window) in cases {
+        let options = worker_launch_options_in(driver.as_ref(), true, &empty, &kind);
+        assert_eq!(options.auto_compact_window, window, "{kind}");
+        let cmd = driver
+            .spawn_invocation_with_options(
+                SpawnRequest {
+                    model: "sonnet",
+                    effort: None,
+                    settings_path: None,
+                    non_opus_auto_mode: false,
+                    permission_mode_override: None,
+                    run_id: Some("run-autocompact"),
+                },
+                &options,
+            )
+            .command;
+        match window.as_arg() {
+            Some(arg) => assert!(
+                cmd.contains(&format!("--autocompact {arg}")),
+                "{kind} launch must pass --autocompact {arg}; got: {cmd}"
+            ),
+            None => assert!(
+                !cmd.contains("--autocompact"),
+                "{kind} launch must omit --autocompact; got: {cmd}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn retired_terse_arms_never_select_a_directive_or_payload() {
     let registry = crate::driver::DriverRegistry::default();
     for slug in registry.slugs() {
@@ -116,10 +169,20 @@ fn retired_terse_arms_never_select_a_directive_or_payload() {
         ] {
             for arm in [ExperimentArm::Treatment, ExperimentArm::Control, ExperimentArm::Stopped] {
                 for standard in [true, false] {
-                    let options = worker_launch_options_in(driver.as_ref(), standard, &arms_for(key, arm));
+                    let options = worker_launch_options_in(
+                        driver.as_ref(),
+                        standard,
+                        &arms_for(key, arm),
+                        &ExecutionKind::TaskImplementation,
+                    );
                     assert_eq!(
                         options,
-                        worker_launch_options_in(driver.as_ref(), standard, &ExperimentArmSet::new())
+                        worker_launch_options_in(
+                            driver.as_ref(),
+                            standard,
+                            &ExperimentArmSet::new(),
+                            &ExecutionKind::TaskImplementation
+                        )
                     );
                     // Even stale applied evidence must not select a new directive.
                     let applications = [(key.to_owned(), TreatmentApplication::applied(Some("instructions")))]
@@ -479,7 +542,7 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
                 )
                 .unwrap();
 
-            let options = worker_launch_options_in(driver.as_ref(), true, arms);
+            let options = worker_launch_options_in(driver.as_ref(), true, arms, &ExecutionKind::ChoreImplementation);
             let cmd = driver
                 .spawn_invocation_with_options(
                     SpawnRequest {
@@ -568,7 +631,7 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
 // Slug-based fixture helpers resolve once, just as the production spawn does.
 fn worker_launch_options(slug: &str, standard: bool, arms: &ExperimentArmSet) -> crate::driver::LaunchOptions {
     let driver = crate::driver::DriverRegistry::shared().require(slug).unwrap();
-    worker_launch_options_in(driver.as_ref(), standard, arms)
+    worker_launch_options_in(driver.as_ref(), standard, arms, &ExecutionKind::TaskImplementation)
 }
 
 fn resolve_run_launch_wiring(
@@ -579,5 +642,12 @@ fn resolve_run_launch_wiring(
     guard: Option<std::path::PathBuf>,
 ) -> super::RunLaunchWiring {
     let driver = crate::driver::DriverRegistry::shared().require(slug).unwrap();
-    super::resolve_run_launch_wiring(driver.as_ref(), kind, arms, applications, guard)
+    super::resolve_run_launch_wiring(
+        driver.as_ref(),
+        kind,
+        &ExecutionKind::TaskImplementation,
+        arms,
+        applications,
+        guard,
+    )
 }

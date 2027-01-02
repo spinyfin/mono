@@ -91,6 +91,17 @@ pub(crate) fn apply_replica_switches(environment: &BTreeMap<String, String>) -> 
     boss_engine_driver::agy::credit_preference_enabled(path)
 }
 
+fn launch_options_from_spawn(spawn: &Spawn) -> boss_engine_driver::LaunchOptions {
+    boss_engine_driver::LaunchOptions {
+        auto_compact_window: if spawn.claude_default_auto_compact {
+            boss_engine_driver::AutoCompactWindow::ClaudeDefault
+        } else {
+            boss_engine_driver::AutoCompactWindow::Limit200k
+        },
+        ..boss_engine_driver::LaunchOptions::default()
+    }
+}
+
 pub const HOST_ENV_DENY: &[&str] = &[
     "BOSS_CODEX_HOMES_DIR",
     "BOSS_GROK_HOMES_DIR",
@@ -620,7 +631,7 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
                 permission_mode_override: spawn.permission_mode.as_deref(),
                 run_id: Some(&record.run_id),
             },
-            &boss_engine_driver::LaunchOptions::default(),
+            &launch_options_from_spawn(spawn),
         );
         self.tmux.start_private_server().await?;
         // Caller environment first; the identity keys are stamped last so a

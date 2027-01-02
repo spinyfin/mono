@@ -522,6 +522,7 @@ fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::dri
 fn resolve_run_launch_wiring(
     driver: &dyn crate::driver::AgentDriver,
     worker_kind: &crate::worker_setup::WorkerKind,
+    execution_kind: &ExecutionKind,
     experiment_arms_encoded: Option<&str>,
     applications: &crate::work::TreatmentApplications,
     checkleft_guard_script: Option<PathBuf>,
@@ -541,7 +542,7 @@ fn resolve_run_launch_wiring(
         None => (crate::feature_flags::ExperimentArmSet::default(), true),
     };
     let standard_worker = matches!(worker_kind, crate::worker_setup::WorkerKind::Standard);
-    let mut launch_options = worker_launch_options_in(driver, standard_worker, &experiment_arms);
+    let mut launch_options = worker_launch_options_in(driver, standard_worker, &experiment_arms, execution_kind);
     let skip_prepush_checkleft_gate = arms_decoded_ok && super::prompt::ci_as_checkleft::applied(applications);
     launch_options.skip_prepush_checkleft_gate = skip_prepush_checkleft_gate;
     let checkleft_guard_script = if skip_prepush_checkleft_gate {
@@ -563,6 +564,7 @@ fn worker_launch_options_in(
     driver: &dyn crate::driver::AgentDriver,
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
+    execution_kind: &ExecutionKind,
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver.descriptor().name == "claude";
     crate::driver::LaunchOptions {
@@ -570,6 +572,7 @@ fn worker_launch_options_in(
         exploration_subagent: is_claude
             && standard_worker
             && arms.is_treated(crate::feature_flags::EXPLORATION_SUBAGENT_EXPERIMENT),
+        auto_compact_window: crate::driver::claude_auto_compact_window_for(execution_kind),
         ..crate::driver::LaunchOptions::default()
     }
 }
@@ -1499,6 +1502,7 @@ impl PaneSpawnRunner {
         } = resolve_run_launch_wiring(
             driver.as_ref(),
             &worker_kind,
+            &execution.kind,
             spawn_config.experiment_arms.as_deref(),
             &applications,
             checkleft_guard_script,

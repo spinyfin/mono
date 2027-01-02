@@ -262,6 +262,9 @@ message Spawn {
   optional string agent_rules = 19;
   reserved 20;
   reserved "disable_claude_noninteractive";
+  // Omit `--autocompact` so Claude Code uses its own default threshold.
+  // False or absent means the host passes `--autocompact 200k`.
+  bool claude_default_auto_compact = 21;
 }
 message Env {
   string name = 1;

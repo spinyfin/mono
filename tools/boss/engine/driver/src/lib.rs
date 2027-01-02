@@ -1824,7 +1824,9 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
 }
 
 mod launch_options;
-pub use launch_options::{CLAUDE_WORKER_AUTO_COMPACT_WINDOW, LaunchOptions};
+pub use launch_options::{
+    AutoCompactWindow, CLAUDE_WORKER_AUTO_COMPACT_WINDOW, LaunchOptions, claude_auto_compact_window_for,
+};
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
 /// field is a concept that holds across backends: the resolved model/effort,
@@ -2017,10 +2019,12 @@ pub trait AgentDriver: Send + Sync {
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan;
 
     /// [`Self::spawn_invocation`] with the launch knobs the runner resolved
-    /// from the arm set. The default ignores `options` and returns today's
-    /// launch line, so the many `SpawnRequest` struct-literal sites stay
-    /// on the control path. Claude always passes `--autocompact` with
-    /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`].
+    /// from the arm set and execution kind. The default ignores `options` and
+    /// returns today's launch line, so the many `SpawnRequest` struct-literal
+    /// sites stay on the control path. Claude passes `--autocompact 200k`
+    /// unless [`LaunchOptions::auto_compact_window`] is
+    /// [`AutoCompactWindow::ClaudeDefault`], in which case it omits
+    /// `--autocompact`.
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)
