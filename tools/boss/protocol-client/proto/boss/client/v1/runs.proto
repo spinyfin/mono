@@ -469,6 +469,8 @@ message LiveWorkerState {
   optional string host_id = 36;
   optional string started_at = 37;
   optional string viewer_attach_error = 38;
+  optional string observed_model = 39;
+  optional string driver = 40;
 }
 
 message ListLiveWorkersRequest {}
