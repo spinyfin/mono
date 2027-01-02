@@ -35,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use boss_client::RpcCallError;
 use boss_protocol::{FrontendEvent, ProbeDeliveryState, rpc};
 
+use crate::runs_api::InspectionClient;
 use crate::{agents, connect};
 
 /// How the interrupting `ProbeRun` answer should be described.
@@ -383,7 +384,7 @@ fn probe_status_warning(probe_id: &str, state: ProbeDeliveryState) -> Option<Str
 /// The loud-failure requirement for undeliverable probes is met up front by
 /// [`probe_run`], which refuses before a probe id is ever minted.
 pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
     let rpc::replies::ProbeStatusResult {
         run_id,
         probe_id: returned,
@@ -392,21 +393,7 @@ pub async fn probe_status(socket_path: &Option<String>, json: bool, probe_id: St
         detail,
         submitted,
         resumed,
-    } = match client
-        .call(rpc::ProbeStatus {
-            probe_id: probe_id.clone(),
-        })
-        .await
-    {
-        Ok(reply) => reply,
-        Err(RpcCallError::Transport(error)) => return Err(error).context("sending ProbeStatus"),
-        Err(RpcCallError::Reply(event)) => match *event {
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine could not report probe status: {message}")
-            }
-            other => bail!("engine returned unexpected response: {other:?}"),
-        },
-    };
+    } = client.get_probe_status(&probe_id).await?;
     if json {
         println!(
             "{}",

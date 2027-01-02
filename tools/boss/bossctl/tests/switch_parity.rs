@@ -21,6 +21,7 @@ use bossctl_test_support::review_fixture::{self, DOC_ARTIFACT_OTHER_HOST, DOC_AR
 use tokio_stream::wrappers::UnixListenerStream;
 
 mod hosts_switch_parity;
+mod worker_inspection_switch_parity;
 
 struct SeededIds {
     with_plan: String,

@@ -17,8 +17,13 @@ use boss_feature_flags::FeatureFlagsStore;
 use boss_protocol::{
     CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CoordinatorAccess, CoordinatorConfigStatus,
     CoordinatorsConfigSnapshot, DispatchFocusAction, DispatchFocusState, DispatchFocusTarget, DispatchFocusTargetKind,
-    DispatchPauseScope, EngineHealthReport, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry,
-    SelectedProductState, StuckReport,
+    DispatchPauseScope, DispatcherStatsReport, EngineHealthReport, ExecutionExperiments, ExecutionKind,
+    ExecutionStatus, ExperimentApplication, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, HostedPaneState,
+    HostedPaneStatus, LaunchExperimentDirective, LaunchInstructionPayload, LaunchOptionsSummary, LaunchPromptState,
+    LaunchPromptSummary, LiveStatusDebugReport, LiveStatusSlotDebug, LiveWorkerState, MetricLiveEntry,
+    ProbeDeliveryState, ProbeResumeEvidence, SelectedProductState, StuckReport, TaskRuntime, TmuxAdoptionState,
+    TmuxWorkerStatus, WorkExecution, WorkRun, WorkerActivity, WorkerPoolClaimEntry, WorkerPoolEntry,
+    WorkspacePoolEntry,
 };
 use boss_protocol_client::v1::ListAttachmentsResponse;
 use boss_work_db::WorkDb;
@@ -72,6 +77,240 @@ pub fn fixture_transcript_reply(run_id: String, lines: usize) -> FrontendEvent {
         truncated,
         driver,
     }
+}
+
+pub fn fixture_inspection_reply(request: &FrontendRequest) -> Option<FrontendEvent> {
+    let live_state = || {
+        let mut state = LiveWorkerState::new_spawning(1, "exec_parity_1", "claude-opus-4-7", 4321, None);
+        state.name = "Data".to_owned();
+        state.activity = WorkerActivity::Working;
+        state.execution_id = Some("exec_parity_1".to_owned());
+        state.work_item_id = Some("task_parity_1".to_owned());
+        state.work_item_name = Some("Parity task".to_owned());
+        state.pool = Some("main".to_owned());
+        state.kind = Some("task_implementation".to_owned());
+        state.live_status = Some("inspecting worker API".to_owned());
+        state.live_status_at = Some("2027-01-01T00:00:00Z".to_owned());
+        state.tmux_hosted = Some(true);
+        state.experiments = ExecutionExperiments {
+            arms: Some([("terse_worker_output".to_owned(), "treatment".to_owned())].into()),
+            launch: None,
+            family: None,
+        };
+        state
+    };
+    let sample_exec = |id: &str, last_error: Option<&str>| {
+        WorkExecution::builder()
+            .id(id.to_owned())
+            .work_item_id("task_parity_1")
+            .kind(ExecutionKind::TaskImplementation)
+            .status(ExecutionStatus::Running)
+            .repo_remote_url("git@github.com:spinyfin/mono.git")
+            .created_at("1800000000")
+            .maybe_last_error(last_error.map(str::to_owned))
+            .build()
+    };
+    let sample_run = || {
+        WorkRun::builder()
+            .id("run_parity_1")
+            .agent_id("worker-1")
+            .execution_id("exec_parity_1")
+            .created_at("1800000001")
+            .status("failed")
+            .error_text("pre-start parity error")
+            .build()
+    };
+    let event = match request {
+        FrontendRequest::ListWorkerLiveStates => FrontendEvent::WorkerLiveStatesList {
+            sequence: 5,
+            states: vec![live_state()],
+            doing_sections: Default::default(),
+            queued_dispatch: Default::default(),
+        },
+        FrontendRequest::ListHostedPaneStatuses => FrontendEvent::HostedPaneStatusList {
+            panes: vec![
+                HostedPaneStatus {
+                    slot_id: 1,
+                    run_id: "exec_parity_1".to_owned(),
+                    crew_name: "Data".to_owned(),
+                    summary: Some("inspecting worker API".to_owned()),
+                    task_title: Some("Parity task".to_owned()),
+                    state: HostedPaneState::Live,
+                },
+                HostedPaneStatus {
+                    slot_id: 2,
+                    run_id: "exec_husk".to_owned(),
+                    crew_name: "Riker".to_owned(),
+                    summary: None,
+                    task_title: None,
+                    state: HostedPaneState::Husk,
+                },
+            ],
+        },
+        FrontendRequest::ListTmuxWorkerStatuses => FrontendEvent::TmuxWorkerStatusesList {
+            statuses: vec![TmuxWorkerStatus {
+                execution_id: "exec_parity_1".to_owned(),
+                session_name: Some("boss-exec_parity_1".to_owned()),
+                adoption_state: TmuxAdoptionState::Adopted,
+                pane_dead: Some(false),
+                last_output_at: Some("2027-01-01T00:00:00Z".to_owned()),
+                attach_command: Some("tmux -L boss attach -t boss-exec_parity_1".to_owned()),
+            }],
+        },
+        FrontendRequest::GetExecution { id } if id == "exec_parity_1" => FrontendEvent::ExecutionResult {
+            execution: sample_exec(id, None),
+        },
+        FrontendRequest::GetExecution { id } if id == "exec_husk" => FrontendEvent::ExecutionResult {
+            execution: sample_exec(id, Some("pane dropped")),
+        },
+        FrontendRequest::GetExecution { id } => FrontendEvent::WorkError {
+            message: format!("unknown execution: {id}"),
+        },
+        FrontendRequest::GetRun { id } if id == "run_parity_1" => FrontendEvent::RunResult { run: sample_run() },
+        FrontendRequest::GetRun { id } => FrontendEvent::WorkError {
+            message: format!("unknown run: {id}"),
+        },
+        FrontendRequest::ListRuns { execution_id } => FrontendEvent::RunsList {
+            execution_id: execution_id.clone(),
+            runs: if execution_id == "exec_parity_1" {
+                vec![sample_run()]
+            } else {
+                Vec::new()
+            },
+        },
+        FrontendRequest::GetTaskRuntime { work_item_id } => FrontendEvent::TaskRuntimeResult {
+            runtime: TaskRuntime::builder()
+                .work_item_id(work_item_id.clone())
+                .execution_id("exec_parity_1")
+                .current_run_id("run_parity_1")
+                .execution_status(ExecutionStatus::Running)
+                .build(),
+        },
+        FrontendRequest::WorkerPoolSummary => FrontendEvent::WorkerPoolSummaryResult {
+            pools: vec![WorkerPoolEntry {
+                name: "main".to_owned(),
+                capacity: 16,
+                idle: 15,
+                claims: vec![WorkerPoolClaimEntry {
+                    worker_id: "worker-1".to_owned(),
+                    execution_id: "exec_parity_1".to_owned(),
+                    execution_status: Some("running".to_owned()),
+                    work_item_id: Some("task_parity_1".to_owned()),
+                    live: true,
+                    spilled_from_pool: None,
+                }],
+                effective_cap: Some(8),
+            }],
+        },
+        FrontendRequest::WorkspacePoolSummary => FrontendEvent::WorkspacePoolSummaryResult {
+            workspaces: vec![WorkspacePoolEntry {
+                workspace_id: "mono-parity".to_owned(),
+                workspace_path: "/tmp/mono-parity".to_owned(),
+                state: "leased".to_owned(),
+                lease_id: Some("lease_1".to_owned()),
+                holder: Some("boss".to_owned()),
+                task: Some("Parity task".to_owned()),
+                leased_at_epoch_s: Some(1800000000),
+                lease_expires_at_epoch_s: Some(1800003600),
+                execution_id: Some("exec_parity_1".to_owned()),
+            }],
+        },
+        FrontendRequest::GetExecutionLaunchPrompt {
+            execution_id,
+            launch_id,
+        } => FrontendEvent::ExecutionLaunchPrompt {
+            execution_id: execution_id.clone(),
+            state: LaunchPromptState::Recorded,
+            launch: Some(LaunchPromptSummary {
+                launch_id: launch_id.unwrap_or(3),
+                driver: "codex".to_owned(),
+                model: "gpt-5".to_owned(),
+                transport: "tui".to_owned(),
+                created_at: "2027-01-01T00:00:00Z".to_owned(),
+                prompt_bytes: 20,
+                arms: Some([("terse_worker_output".to_owned(), "treatment".to_owned())].into()),
+                applications: [(
+                    "terse_worker_output".to_owned(),
+                    ExperimentApplication {
+                        applied: true,
+                        reason: None,
+                        channel: Some("instructions".to_owned()),
+                    },
+                )]
+                .into(),
+                instruction_payload: None,
+                instruction_payloads: Some(vec![LaunchInstructionPayload {
+                    channel: "developer_instructions".to_owned(),
+                    payload: "Stay concise.".to_owned(),
+                }]),
+                experiment_directives: Some(vec![LaunchExperimentDirective {
+                    experiment: "terse_worker_output".to_owned(),
+                    version: Some("v1".to_owned()),
+                    directive: "Be terse.".to_owned(),
+                    channel: "developer_instructions".to_owned(),
+                }]),
+                launch_options: Some(LaunchOptionsSummary {
+                    lean_environment: true,
+                    codex_background_terminal_timeout_ms: Some(30_000),
+                    skip_prepush_checkleft_gate: false,
+                }),
+            }),
+            prompt: Some("Investigate parity.\n".to_owned()),
+        },
+        FrontendRequest::ProbeStatus { probe_id } if probe_id == "probe-1" => FrontendEvent::ProbeStatusResult {
+            run_id: "exec_parity_1".to_owned(),
+            probe_id: probe_id.clone(),
+            state: ProbeDeliveryState::Consumed,
+            urgent: true,
+            detail: Some("submitted=true; resumed=confirmed".to_owned()),
+            submitted: Some(true),
+            resumed: Some(ProbeResumeEvidence::Confirmed),
+        },
+        FrontendRequest::ProbeStatus { probe_id } => FrontendEvent::WorkError {
+            message: format!("unknown probe id: {probe_id}"),
+        },
+        FrontendRequest::DebugLiveStatusPipeline => FrontendEvent::LiveStatusDebugReportEvent {
+            report: LiveStatusDebugReport {
+                engine_version: "1.0.0-parity".to_owned(),
+                engine_build_sha: "deadbeef".to_owned(),
+                engine_build_dirty: false,
+                engine_build_time: "2027-01-01T00:00:00Z".to_owned(),
+                engine_binary_fingerprint: "cafebabe".to_owned(),
+                engine_process_started_at: "2027-01-01T00:00:01Z".to_owned(),
+                anthropic_api_key_present: true,
+                tracked_slot_count: 1,
+                disabled_slot_count: 0,
+                review_guide_reenqueue: None,
+                dispatcher_stats: DispatcherStatsReport {
+                    hook_events_total: 4,
+                    transcript_path_persist_updated: 1,
+                    last_hook_run_id: Some("run_parity_1".to_owned()),
+                    last_hook_kind: Some("stop".to_owned()),
+                    last_hook_at: Some("2027-01-01T00:00:02Z".to_owned()),
+                    ..DispatcherStatsReport::default()
+                },
+                slots: vec![LiveStatusSlotDebug {
+                    slot_id: 1,
+                    task_running: true,
+                    disabled: false,
+                    last_trigger_kind: Some("stop".to_owned()),
+                    last_trigger_at: Some("2027-01-01T00:00:02Z".to_owned()),
+                    last_real_trigger_kind: Some("stop".to_owned()),
+                    last_real_trigger_at: Some("2027-01-01T00:00:02Z".to_owned()),
+                    last_synthetic_trigger_at: None,
+                    last_outcome_tag: Some("success".to_owned()),
+                    last_outcome_detail: Some("inspecting worker API".to_owned()),
+                    last_outcome_at: Some("2027-01-01T00:00:03Z".to_owned()),
+                    last_success_at: Some("2027-01-01T00:00:03Z".to_owned()),
+                    last_success_text: Some("inspecting worker API".to_owned()),
+                    transcript_path: Some("/tmp/parity.jsonl".to_owned()),
+                    last_redacted_bytes: Some(256),
+                }],
+            },
+        },
+        _ => return None,
+    };
+    Some(event)
 }
 
 /// The metrics, retention, and local-request operations behind the fixture's
@@ -147,6 +386,10 @@ impl RuntimeExtension for EngineOperations {
         _peer_pid: Option<i32>,
         request: FrontendRequest,
     ) -> Result<FrontendEvent, Box<Status>> {
+        if let Some(event) = fixture_inspection_reply(&request) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            return Ok(event);
+        }
         match request {
             FrontendRequest::TailRunTranscript { run_id, lines } => {
                 self.reads.fetch_add(1, Ordering::SeqCst);
@@ -409,6 +652,8 @@ pub struct Engine {
     pub retention_calls: RetentionCalls,
     /// Calls that reached the legacy `TailRunTranscript` frontend handler.
     legacy_transcripts: Arc<AtomicUsize>,
+    /// Calls that reached legacy worker-inspection frontend handlers.
+    legacy_inspection: Arc<AtomicUsize>,
     server: RunningServer,
     frontend_task: tokio::task::JoinHandle<()>,
 }
@@ -418,8 +663,15 @@ impl Engine {
         let frontend = dir.join("engine.sock");
         let live_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
         let legacy_transcripts = Arc::new(AtomicUsize::new(0));
-        let frontend_task =
-            bind_fixture_frontend(&frontend, db.clone(), live_metrics.clone(), legacy_transcripts.clone()).await;
+        let legacy_inspection = Arc::new(AtomicUsize::new(0));
+        let frontend_task = bind_fixture_frontend(
+            &frontend,
+            db.clone(),
+            live_metrics.clone(),
+            legacy_transcripts.clone(),
+            legacy_inspection.clone(),
+        )
+        .await;
         let flags = Arc::new(FeatureFlagsStore::new(dir.join("flags.toml")));
         let reads = Arc::new(AtomicUsize::new(0));
         let retention_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -473,6 +725,7 @@ impl Engine {
             .live_metrics(live_metrics)
             .retention_calls(retention_calls)
             .legacy_transcripts(legacy_transcripts)
+            .legacy_inspection(legacy_inspection)
             .server(server)
             .frontend_task(frontend_task)
             .build()
@@ -486,6 +739,10 @@ impl Engine {
         self.legacy_transcripts.load(Ordering::SeqCst)
     }
 
+    pub fn legacy_inspection(&self) -> usize {
+        self.legacy_inspection.load(Ordering::SeqCst)
+    }
+
     pub async fn stop(self) {
         self.server.shutdown().await;
         self.frontend_task.abort();
@@ -497,6 +754,7 @@ async fn bind_fixture_frontend(
     db: WorkDb,
     live_metrics: Arc<std::sync::Mutex<Vec<MetricLiveEntry>>>,
     legacy_transcripts: Arc<AtomicUsize>,
+    legacy_inspection: Arc<AtomicUsize>,
 ) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::UnixListener::bind(path).unwrap();
     tokio::spawn(async move {
@@ -504,6 +762,7 @@ async fn bind_fixture_frontend(
             let db = db.clone();
             let live_metrics = live_metrics.clone();
             let legacy_transcripts = legacy_transcripts.clone();
+            let legacy_inspection = legacy_inspection.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut lines = BufReader::new(reader).lines();
@@ -511,59 +770,55 @@ async fn bind_fixture_frontend(
                     let Ok(req) = serde_json::from_str::<FrontendRequestEnvelope>(&line) else {
                         break;
                     };
-                    let event = match req.payload {
-                        FrontendRequest::MetricsShowLive { name } => {
-                            let entry = live_metrics
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .find(|entry| entry.name == name)
-                                .cloned();
-                            FrontendEvent::MetricsShowLiveResult { entry }
-                        }
-                        FrontendRequest::MetricsReset { name } => {
-                            let (counters_reset, gauges_reset) =
-                                reset_live_entries(&mut live_metrics.lock().unwrap(), name.as_deref());
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|duration| duration.as_millis() as i64)
-                                .unwrap_or(0);
-                            match &name {
-                                Some(name) => {
-                                    let _ = db.metrics_reset_one(name, now);
+                    let event = if let Some(event) = fixture_inspection_reply(&req.payload) {
+                        legacy_inspection.fetch_add(1, Ordering::SeqCst);
+                        event
+                    } else {
+                        match req.payload {
+                            FrontendRequest::MetricsShowLive { name } => {
+                                let entry = live_metrics
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|entry| entry.name == name)
+                                    .cloned();
+                                FrontendEvent::MetricsShowLiveResult { entry }
+                            }
+                            FrontendRequest::MetricsReset { name } => {
+                                let (counters_reset, gauges_reset) =
+                                    reset_live_entries(&mut live_metrics.lock().unwrap(), name.as_deref());
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|duration| duration.as_millis() as i64)
+                                    .unwrap_or(0);
+                                match &name {
+                                    Some(name) => {
+                                        let _ = db.metrics_reset_one(name, now);
+                                    }
+                                    None => {
+                                        let _ = db.metrics_reset_all(now);
+                                    }
                                 }
-                                None => {
-                                    let _ = db.metrics_reset_all(now);
+                                FrontendEvent::MetricsResetDone {
+                                    name,
+                                    counters_reset,
+                                    gauges_reset,
                                 }
                             }
-                            FrontendEvent::MetricsResetDone {
-                                name,
-                                counters_reset,
-                                gauges_reset,
-                            }
-                        }
-                        FrontendRequest::ListWorkerLiveStates => FrontendEvent::WorkerLiveStatesList {
-                            sequence: 0,
-                            states: Vec::new(),
-                            doing_sections: Default::default(),
-                            queued_dispatch: Default::default(),
-                        },
-                        FrontendRequest::ListHostedPaneStatuses => {
-                            FrontendEvent::HostedPaneStatusList { panes: Vec::new() }
-                        }
-                        FrontendRequest::TailRunTranscript { run_id, lines } => {
-                            legacy_transcripts.fetch_add(1, Ordering::SeqCst);
-                            fixture_transcript_reply(run_id, lines)
-                        }
-                        other => match fixture_operator_event(other) {
-                            Some(event) => {
+                            FrontendRequest::TailRunTranscript { run_id, lines } => {
                                 legacy_transcripts.fetch_add(1, Ordering::SeqCst);
-                                event
+                                fixture_transcript_reply(run_id, lines)
                             }
-                            None => FrontendEvent::Error {
-                                message: "unexpected legacy request".into(),
+                            other => match fixture_operator_event(other) {
+                                Some(event) => {
+                                    legacy_transcripts.fetch_add(1, Ordering::SeqCst);
+                                    event
+                                }
+                                None => FrontendEvent::Error {
+                                    message: "unexpected legacy request".into(),
+                                },
                             },
-                        },
+                        }
                     };
                     let reply = boss_protocol::FrontendEventEnvelope::response(req.request_id, event);
                     let mut bytes = serde_json::to_vec(&reply).unwrap();
