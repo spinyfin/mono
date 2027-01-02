@@ -1240,6 +1240,14 @@ struct WorkDesignPlanSignoff: Hashable {
         case approved = "approved"
     }
 
+    struct HumanStep: Hashable {
+        var title: String
+        var action: String
+        var whyRequired: String
+        var whyHuman: String
+        var doneWhen: String
+    }
+
     var state: State
     var proposalId: String = ""
     var reviewedPrUrl: String = ""
@@ -1253,6 +1261,7 @@ struct WorkDesignPlanSignoff: Hashable {
     var sizeNote: String? = nil
     var sizeSummary: String
     var scopeDecisions: [String] = []
+    var humanSteps: [HumanStep] = []
     var approvalStatement: String
     var blocksMerge: Bool = false
     var mergeBlockedReason: String? = nil
@@ -1299,6 +1308,21 @@ struct WorkDesignPlanSignoff: Hashable {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+        let humanSteps = (object["human_steps"] as? [[String: Any]] ?? []).compactMap { item -> HumanStep? in
+            guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let action = (item["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty, !action.isEmpty
+            else {
+                return nil
+            }
+            return HumanStep(
+                title: title,
+                action: action,
+                whyRequired: (item["why_required"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                whyHuman: (item["why_human"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                doneWhen: (item["done_when"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            )
+        }
         return WorkDesignPlanSignoff(
             state: state,
             proposalId: object["proposal_id"] as? String ?? "",
@@ -1313,6 +1337,7 @@ struct WorkDesignPlanSignoff: Hashable {
             sizeNote: object["size_note"] as? String,
             sizeSummary: sizeSummary,
             scopeDecisions: decisions,
+            humanSteps: humanSteps,
             approvalStatement: approvalStatement,
             blocksMerge: object["blocks_merge"] as? Bool ?? false,
             mergeBlockedReason: object["merge_blocked_reason"] as? String

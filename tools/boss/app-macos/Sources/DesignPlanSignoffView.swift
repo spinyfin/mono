@@ -101,6 +101,63 @@ struct DesignPlanSignoffView: View {
                 }
             }
 
+            if !signoff.humanSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Owner actions (human tasks — no worker will be started):")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    DisclosureContentScrollView(maxHeight: compact ? 140 : 180) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(signoff.humanSteps.enumerated()), id: \.offset) { _, step in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                        Image(systemName: "person.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                        Text(step.title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                    }
+                                    Text(step.action)
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if !step.whyRequired.isEmpty {
+                                        Text("Why required: \(step.whyRequired)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if !step.whyHuman.isEmpty {
+                                        Text("Why human: \(step.whyHuman)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if !step.doneWhen.isEmpty {
+                                        Text("Done when: \(step.doneWhen)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: .textBackgroundColor).opacity(0.7))
+                        )
+                    }
+                }
+            }
+
             Text(signoff.approvalStatement)
                 .font(.caption)
                 .foregroundStyle(signoff.state == .staleHead ? Color.orange : Color.secondary)

@@ -34,6 +34,7 @@ pub(super) fn plan_entry(title: &str) -> ProjectPlanEntry {
         description: format!("Implement {title}."),
         ordinal: None,
         deferred: false,
+        human_step: None,
     }
 }
 
@@ -851,3 +852,147 @@ async fn stored_project_plan_invalid_graph_or_footprint_fails_loudly_without_llm
         "stored-plan breakdown rejection must not ask for an impossible post-merge proposal submission: {body}"
     );
 }
+#[tokio::test]
+async fn stored_plan_human_step_creates_human_driven_task_with_bidirectional_deps_and_never_dispatches() {
+    let db = open();
+    let (product_id, project_id, design_id) = seed(&db);
+
+    let mut early_setup = ProjectPlanEntry {
+        target_repo_remote_url: None,
+        handle: Some("apple-setup".to_owned()),
+        title: "Create Apple app record and profile".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required before signing works.".to_owned(),
+        description: "Checklist:\n- Create app record\n- Create provisioning profile".to_owned(),
+        ordinal: Some(0),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create the App Store Connect app record and provisioning profile.".to_owned(),
+            why_required: "The TestFlight pipeline ships inert without signing assets.".to_owned(),
+            why_human: "Requires Apple Developer sign-in and credential export.".to_owned(),
+            done_when: "Both exist in Apple Developer and App Store Connect.".to_owned(),
+        }),
+    };
+
+    let mut code = plan_entry("Add TestFlight workflow");
+    code.handle = Some("workflow".to_owned());
+
+    let mut late_setup = early_setup.clone();
+    late_setup.handle = Some("bk-setup".to_owned());
+    late_setup.title = "Add Buildkite secrets and pipeline".to_owned();
+    late_setup.ordinal = Some(2);
+    late_setup.human_step = Some(boss_protocol::ProjectPlanHumanStep {
+        action: "Add four Buildkite secrets and create the pipeline.".to_owned(),
+        why_required: "Workflow cannot run without secrets and pipeline registration.".to_owned(),
+        why_human: "Requires Buildkite admin access.".to_owned(),
+        done_when: "Four secrets and the pipeline exist.".to_owned(),
+    });
+    early_setup.ordinal = Some(0);
+
+    let plan = ProjectPlan {
+        entries: vec![early_setup, code, late_setup],
+        edges: vec![
+            ProposedEdge {
+                dependent: "workflow".to_owned(),
+                prerequisite: "apple-setup".to_owned(),
+            },
+            ProposedEdge {
+                dependent: "bk-setup".to_owned(),
+                prerequisite: "workflow".to_owned(),
+            },
+        ],
+        merge_order_hints: vec![],
+        confidence: Confidence::High,
+        notes: "Early setup gates workflow; pipeline setup depends on workflow.".to_owned(),
+    };
+    store_project_plan(&db, &design_id, plan);
+
+    let outcome = Populator::run(
+        &db,
+        &PanicSteps,
+        &ctx(&product_id, &project_id, &design_id),
+        DEFAULT_MAX_TASKS,
+        &RecordingPublisher::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, PopulateOutcome::Staged { created: 3, .. }),
+        "{outcome:?}"
+    );
+
+    let tasks = db.list_tasks(&product_id, Some(&project_id), None, false).unwrap();
+    // `list_tasks` omits the optional `human_driven` column; re-read through
+    // `get_work_item` to inspect the full persisted rows.
+    let by_name = |name: &str| {
+        let id = &tasks.iter().find(|t| t.name == name).unwrap().id;
+        match db.get_work_item(id).unwrap() {
+            WorkItem::Task(task) => task,
+            other => panic!("expected Task, got {other:?}"),
+        }
+    };
+    let apple = by_name("Create Apple app record and profile");
+    let workflow = by_name("Add TestFlight workflow");
+    let bk = by_name("Add Buildkite secrets and pipeline");
+
+    assert!(apple.human_driven);
+    assert!(!apple.autostart);
+    assert!(
+        apple
+            .description
+            .contains("Action: Create the App Store Connect app record")
+    );
+    assert!(
+        apple
+            .description
+            .contains("Why required: The TestFlight pipeline ships inert")
+    );
+    assert!(
+        apple
+            .description
+            .contains("Why human: Requires Apple Developer sign-in")
+    );
+    assert!(apple.description.contains("Done when: Both exist"));
+    assert!(!apple.description.contains("Expected implementation footprint"));
+
+    assert!(!workflow.human_driven);
+    assert!(bk.human_driven);
+    assert!(!bk.autostart);
+
+    let workflow_deps = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: workflow.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert_eq!(workflow_deps.prerequisites.len(), 1);
+    assert_eq!(workflow_deps.prerequisites[0].prerequisite_id, apple.id);
+
+    let bk_deps = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: bk.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert_eq!(bk_deps.prerequisites.len(), 1);
+    assert_eq!(bk_deps.prerequisites[0].prerequisite_id, workflow.id);
+
+    // Early setup has no prerequisites so it is not held back.
+    let apple_deps = db
+        .list_dependencies(ListDependenciesInput {
+            work_item: apple.id.clone(),
+            direction: Some(DependencyDirection::Prereqs),
+        })
+        .unwrap();
+    assert!(apple_deps.prerequisites.is_empty());
+
+    // Human-driven steps must never have an execution created for them.
+    assert!(db.list_executions(Some(&apple.id)).unwrap().is_empty());
+    assert!(db.list_executions(Some(&bk.id)).unwrap().is_empty());
+}
+

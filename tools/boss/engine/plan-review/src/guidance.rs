@@ -88,6 +88,10 @@ Judge what mechanical validation cannot:
 - Every row's deliverable lands in a repo a worker can lease, not coordinator-only state (coordinator memory, engine database, files under the app's support directory).
 - Sizes look plausible for the described scope.
 - Plan matches the design doc's intent (nothing missing, nothing extra).
+- Human steps (`human_step` entries) cover required manual setup and clear the bar:
+  - Missing entry: if the design doc describes manual setup that the delivered work cannot function without (or says it ships inert until a person creates accounts, credentials, secrets, pipelines, buys something, accepts terms, or touches a device — for example, a TestFlight release pipeline that cannot work until someone creates an App Store Connect app record, a provisioning profile, Buildkite secrets, and the pipeline), return `request-changes` unless the plan includes a matching `human_step` entry.
+  - Entry misses the bar: a `human_step` entry is right only when (1) without it the delivered work does not function or cannot be completed, (2) only a person can do it (if an agent could do it with the access it has, an agent does it), and (3) it is a specific action with a clear end. Return `request-changes` for any `human_step` entry that asks a person to verify, test, review, try it out, watch results, measure, take screenshots, decide later, merge a PR, or do optional improvements; or that splits one setup into multiple human tasks instead of one task with a checklist; or that holds back setup steps that can be done early behind unnecessary dependencies. A check may be the last line of a required setup, never the reason for the task.
+  - Dependencies in both directions: work that needs the manual setup must wait for the `human_step` entry, and the `human_step` entry waits only for what it really needs.
 
 "#;
 

@@ -332,6 +332,7 @@ pub(super) fn project_plan_to_planner_output(
             effort: projected.effort,
             ordinal: projected.ordinal,
             deferred: projected.deferred,
+            human_driven: projected.human_driven,
         });
     }
 

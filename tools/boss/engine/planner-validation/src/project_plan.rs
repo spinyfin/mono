@@ -12,6 +12,8 @@ use boss_protocol::{
 
 use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::validate_task_footprint_with_bypass_source};
 
+const HUMAN_STEP_BAR: &str = "A human step is reserved for required setup that only a person can do (signing in to an account, accepting terms, creating or exporting a credential, buying something, or touching a device), where the work does not function or cannot be completed without it. Never use it for verifying, testing, reviewing, trying it out, watching results, measuring, taking screenshots, deciding later, merging a PR, or optional improvements. Bundle one setup into one task with a checklist.";
+
 /// Validate every rule of the project-plan contract, accumulating all
 /// violations so a design worker can fix the whole plan in one retry.
 ///
@@ -154,20 +156,57 @@ pub fn validate_project_plan_with_options(
             }
         }
 
-        if !matches!(entry.kind, TaskKind::ProjectTask | TaskKind::Investigation) {
-            errors.push(ProposalFieldError::new(
-                format!("entries[{index}].kind"),
-                format!(
-                    "`{}` is not an implementation kind; use `project_task` or `investigation`",
-                    entry.kind
+        if let Some(step) = &entry.human_step {
+            if entry.kind != TaskKind::ProjectTask {
+                errors.push(ProposalFieldError::new(
+                    format!("entries[{index}].kind"),
+                    format!(
+                        "`{}` is not valid for a human step; human steps are created as `project_task` rows with `human_driven = true`",
+                        entry.kind
+                    ),
+                ));
+            }
+            for (field, value, requirement) in [
+                ("action", &step.action, "must not be empty"),
+                (
+                    "why_required",
+                    &step.why_required,
+                    "must explain what stays broken or switched off without this step",
                 ),
-            ));
-        }
-        if entry.effort == EffortLevel::Max {
-            errors.push(ProposalFieldError::new(
-                format!("entries[{index}].effort"),
-                "`max` is reserved for humans; use `trivial`, `small`, `medium`, or `large`",
-            ));
+                (
+                    "why_human",
+                    &step.why_human,
+                    "must explain why an agent cannot do this with the access it has",
+                ),
+                (
+                    "done_when",
+                    &step.done_when,
+                    "must describe the specific end condition showing the step is finished",
+                ),
+            ] {
+                if value.trim().is_empty() {
+                    errors.push(ProposalFieldError::new(
+                        format!("entries[{index}].human_step.{field}"),
+                        format!("{requirement}. {HUMAN_STEP_BAR}"),
+                    ));
+                }
+            }
+        } else {
+            if !matches!(entry.kind, TaskKind::ProjectTask | TaskKind::Investigation) {
+                errors.push(ProposalFieldError::new(
+                    format!("entries[{index}].kind"),
+                    format!(
+                        "`{}` is not an implementation kind; use `project_task` or `investigation`",
+                        entry.kind
+                    ),
+                ));
+            }
+            if entry.effort == EffortLevel::Max {
+                errors.push(ProposalFieldError::new(
+                    format!("entries[{index}].effort"),
+                    "`max` is reserved for humans; use `trivial`, `small`, `medium`, or `large`",
+                ));
+            }
         }
         if entry.reasoning.trim().is_empty() {
             errors.push(ProposalFieldError::new(
@@ -210,6 +249,11 @@ pub fn validate_project_plan_with_options(
                     format!("edge reference `{alias}` is ambiguous: used by entries[{previous}] and entries[{index}]"),
                 ));
             }
+        }
+
+        // Size and file estimates apply only to code entries, not human steps.
+        if entry.human_step.is_some() {
+            continue;
         }
 
         // Reuse the planner's exact per-entry footprint checks against the
@@ -407,6 +451,7 @@ mod tests {
             description: "Implement the unit.".to_owned(),
             ordinal: None,
             deferred: false,
+            human_step: None,
         }
     }
 
@@ -829,5 +874,147 @@ mod tests {
             plan.render_markdown()
                 .contains("Breakdown size: 1 entries (1 in-scope, 0 deferred) — Remove obsolete generated data.")
         );
+    }
+
+    fn human_entry(title: &str, step: boss_protocol::ProjectPlanHumanStep) -> ProjectPlanEntry {
+        ProjectPlanEntry {
+            target_repo_remote_url: None,
+            handle: None,
+            title: title.to_owned(),
+            kind: TaskKind::ProjectTask,
+            deliverables: vec![],
+            likely_changed_files: vec![],
+            estimated_changed_files: 0,
+            estimated_changed_lines: 0,
+            generated_deletions: None,
+            effort: EffortLevel::Small,
+            reasoning: "Required manual setup.".to_owned(),
+            description: "Checklist of manual steps.".to_owned(),
+            ordinal: None,
+            deferred: false,
+            human_step: Some(step),
+        }
+    }
+
+    #[test]
+    fn human_step_skips_code_footprint_and_allows_bidirectional_edges() {
+        let mut early = human_entry(
+            "Create Apple app record",
+            boss_protocol::ProjectPlanHumanStep {
+                action: "Create app record and provisioning profile.".into(),
+                why_required: "TestFlight uploads fail without them.".into(),
+                why_human: "Requires Apple Developer sign-in.".into(),
+                done_when: "Both exist in Apple Developer.".into(),
+            },
+        );
+        early.handle = Some("apple-setup".into());
+        early.effort = EffortLevel::Max;
+
+        let mut code = entry("Add release workflow");
+        code.handle = Some("workflow".into());
+
+        let mut late = human_entry(
+            "Configure Buildkite pipeline",
+            boss_protocol::ProjectPlanHumanStep {
+                action: "Add four secrets and create pipeline.".into(),
+                why_required: "Pipeline cannot run without secrets.".into(),
+                why_human: "Requires Buildkite secret access.".into(),
+                done_when: "Secrets and pipeline exist.".into(),
+            },
+        );
+        late.handle = Some("bk-setup".into());
+
+        let plan = ProjectPlan {
+            entries: vec![early, code, late],
+            edges: vec![
+                ProposedEdge {
+                    dependent: "workflow".into(),
+                    prerequisite: "apple-setup".into(),
+                },
+                ProposedEdge {
+                    dependent: "bk-setup".into(),
+                    prerequisite: "workflow".into(),
+                },
+            ],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "Early setup gates workflow; pipeline setup follows workflow.".into(),
+        };
+        let errors = validate_project_plan(&plan, &context(&[]));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn human_step_missing_fields_are_rejected_with_the_bar() {
+        let mut bad_entry = human_entry(
+            "Verify release",
+            boss_protocol::ProjectPlanHumanStep {
+                action: "   ".into(),
+                why_required: String::new(),
+                why_human: String::new(),
+                done_when: String::new(),
+            },
+        );
+        bad_entry.kind = TaskKind::Investigation;
+        let bad = ProjectPlan {
+            entries: vec![bad_entry],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "Test missing human_step fields.".into(),
+        };
+
+        let errors = validate_project_plan(&bad, &context(&[]));
+        assert!(message(&errors, "entries[0].kind").contains("human_driven = true"));
+        for field in [
+            "entries[0].human_step.action",
+            "entries[0].human_step.why_required",
+            "entries[0].human_step.why_human",
+            "entries[0].human_step.done_when",
+        ] {
+            let msg = message(&errors, field);
+            assert!(
+                msg.contains("Never use it for verifying, testing, reviewing"),
+                "{field}: {msg}"
+            );
+            assert!(msg.contains("only a person can do"), "{field}: {msg}");
+        }
+        // Footprint errors must not fire for human steps.
+        assert!(!errors.iter().any(|e| e.message.contains("positive integers")));
+        assert!(!errors.iter().any(|e| e.message.contains("likely changed files")));
+    }
+
+    #[test]
+    fn cycle_involving_human_step_is_rejected() {
+        let mut setup = human_entry(
+            "Manual setup",
+            boss_protocol::ProjectPlanHumanStep {
+                action: "Create secret.".into(),
+                why_required: "Code needs secret.".into(),
+                why_human: "Account sign-in required.".into(),
+                done_when: "Secret saved.".into(),
+            },
+        );
+        setup.handle = Some("setup".into());
+        let mut code = entry("Use secret");
+        code.handle = Some("code".into());
+        let plan = ProjectPlan {
+            entries: vec![setup, code],
+            edges: vec![
+                ProposedEdge {
+                    dependent: "code".into(),
+                    prerequisite: "setup".into(),
+                },
+                ProposedEdge {
+                    dependent: "setup".into(),
+                    prerequisite: "code".into(),
+                },
+            ],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "Cycle test.".into(),
+        };
+        let errors = validate_project_plan(&plan, &context(&[]));
+        assert!(message(&errors, "edges").contains("dependency cycle detected"));
     }
 }

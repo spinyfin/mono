@@ -579,6 +579,7 @@ mod tests {
             effort: EffortLevel::Small,
             ordinal: 0,
             deferred: false,
+            human_driven: false,
         }
     }
 

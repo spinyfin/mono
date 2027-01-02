@@ -319,6 +319,7 @@ fn insert_proposed_task(
                 .effort_level(task.effort)
                 .autostart(false)
                 .deferred(deferred)
+                .human_driven(task.human_driven)
                 .force_duplicate(true)
                 .created_via(CREATED_VIA_ENGINE_AUTO)
                 .build(),
@@ -447,6 +448,7 @@ mod tests {
             effort: EffortLevel::Small,
             ordinal: 0,
             deferred: false,
+            human_driven: false,
         }
     }
 

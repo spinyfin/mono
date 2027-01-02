@@ -22,6 +22,7 @@ fn plan(title: &str) -> ProjectPlan {
             description: "Implement it.".to_owned(),
             ordinal: None,
             deferred: false,
+            human_step: None,
         }],
         edges: vec![],
         merge_order_hints: vec![],

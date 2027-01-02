@@ -797,9 +797,9 @@ fn recover_stranded_escalated_plans_in_tx(tx: &Connection, pending: &mut Pending
         } else if stopped_at_round_limit(&stored.review) {
             RoundLimit::from_stored(&design.name, &stored, design_is_closed).card()
         } else if design_is_closed {
-            build_merged_design_plan_question(&design.name).into()
+            build_merged_design_plan_question(&design.name, Some(&stored.plan))
         } else {
-            build_recovered_escalation_question(&design.name).into()
+            build_recovered_escalation_question(&design.name, Some(&stored.plan))
         };
         let Some(question_id) = raise_plan_owner_card_in_tx(tx, pending, &target, &card, now)? else {
             continue;
@@ -867,7 +867,7 @@ pub(crate) fn ensure_merged_design_plan_route_forward_in_tx(
     } else if stopped_at_round_limit(&stored.review) {
         RoundLimit::from_stored(&task.name, &stored, true).card()
     } else {
-        build_merged_design_plan_question(&task.name).into()
+        build_merged_design_plan_question(&task.name, Some(&stored.plan))
     };
     let question_id = raise_plan_owner_card_in_tx(tx, pending, design_task_id, &card, now)?;
     if stored.review.status == ProjectPlanReviewStatus::Escalated {
@@ -2365,10 +2365,19 @@ pub(crate) fn resolve_project_plan_review_in_tx(
                     .findings(&findings)
                     .summary(summary)
                     .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
+                    .human_step_titles(
+                        stored
+                            .plan
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.human_step.is_some())
+                            .map(|entry| entry.title.as_str())
+                            .collect(),
+                    )
                     .design_is_closed(design_is_closed)
                     .build()
                     .card(),
-                None => build_merged_design_plan_question(&design_name).into(),
+                None => build_merged_design_plan_question(&design_name, Some(&stored.plan)),
             };
             card.validate()
                 .map_err(|err| refuse(GatekeeperRefusal::InvalidResolution, err))?;

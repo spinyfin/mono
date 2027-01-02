@@ -359,6 +359,7 @@ impl Fixture {
                 description: "First PR".into(),
                 ordinal: Some(1),
                 deferred: false,
+                human_step: None,
             }],
             edges: Vec::new(),
             merge_order_hints: Vec::new(),

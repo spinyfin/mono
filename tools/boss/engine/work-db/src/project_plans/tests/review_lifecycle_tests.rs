@@ -1153,6 +1153,7 @@ fn large_plan_with_entries(count: usize, files_each: usize, extra_first: usize) 
             description: format!("Implement slice {}.", idx + 1),
             ordinal: Some((idx + 1) as i64),
             deferred: false,
+            human_step: None,
         })
         .collect();
     ProjectPlan {
@@ -2266,4 +2267,68 @@ fn unrequested_scope_review_guidance_covers_open_questions_removals_and_kill_swi
     assert!(on_no_merge.contains("do not pass it to the owner via `--verdict escalate`"));
     assert!(!on_no_merge.contains("--verdict merge-signoff"));
     assert!(on_no_merge.contains("use `--verdict escalate`"));
+}
+
+#[test]
+fn approval_cards_and_merge_signoff_surface_human_steps() {
+    let (_dir, db, design, execution) = fixture();
+    let mut plan = large_plan_with_entries(1, 2, 0);
+    plan.entries.push(ProjectPlanEntry {
+        target_repo_remote_url: None,
+        handle: Some("testflight-setup".to_owned()),
+        title: "Set up TestFlight".to_owned(),
+        kind: TaskKind::ProjectTask,
+        deliverables: vec![],
+        likely_changed_files: vec![],
+        estimated_changed_files: 0,
+        estimated_changed_lines: 0,
+        generated_deletions: None,
+        effort: EffortLevel::Small,
+        reasoning: "Required manual setup.".to_owned(),
+        description: "Create records and secrets.".to_owned(),
+        ordinal: Some(2),
+        deferred: false,
+        human_step: Some(boss_protocol::ProjectPlanHumanStep {
+            action: "Create app record, provisioning profile, and four Buildkite secrets.".to_owned(),
+            why_required: "Pipeline ships inert without them.".to_owned(),
+            why_human: "Requires Apple Developer and Buildkite sign-in.".to_owned(),
+            done_when: "All records and secrets exist.".to_owned(),
+        }),
+    });
+
+    submit_with_bg(&db, &design, &execution, &plan, "plan-human-signoff");
+    let binding = claim_review_event(&db, &design);
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &review_outcome("Defer scope decision to Merge."),
+        GatekeeperResolution::ProjectPlanMergeSignoff {
+            size_signoff: false,
+            size_note: None,
+            scope_decisions: vec!["Decision S1: Ship TestFlight lane manually configured.".to_owned()],
+        },
+    )
+    .unwrap();
+
+    let projected = task(&db, &design)
+        .design_plan_signoff
+        .expect("expected design_plan_signoff");
+    assert_eq!(projected.human_steps.len(), 1);
+    assert_eq!(projected.human_steps[0].title, "Set up TestFlight");
+    assert!(projected.approval_statement.contains("1 human task assigned to you"));
+
+    let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+    let round_limit_card = RoundLimit::from_stored("TestFlight design", &stored, false).card();
+    assert!(
+        round_limit_card
+            .question
+            .explanation
+            .contains("[Owner action — human task] Set up TestFlight")
+    );
+    let merged_card = build_merged_design_plan_question("TestFlight design", Some(&stored.plan));
+    assert!(
+        merged_card
+            .question
+            .explanation
+            .contains("[Owner action — human task] Set up TestFlight")
+    );
 }

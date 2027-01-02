@@ -1,8 +1,8 @@
 //! Owner decision cards for stored project plans.
 
 use boss_protocol::{
-    DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, OperatorAnswerType, OperatorQuestion, ProjectPlanEditorialReview,
-    ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewVerdict,
+    DEFAULT_MAX_PROJECT_PLAN_REVIEW_ROUNDS, OperatorAnswerType, OperatorQuestion, ProjectPlan,
+    ProjectPlanEditorialReview, ProjectPlanMergeDisclosures, ProjectPlanRecord, ProjectPlanReviewVerdict,
 };
 
 /// A card to raise, together with the text the card contract is checked against.
@@ -61,43 +61,105 @@ fn clean_design_name(design_name: &str) -> String {
     }
 }
 
-pub(super) fn build_merged_design_plan_question(design_name: &str) -> OperatorQuestion {
-    let clean_name = clean_design_name(design_name);
-    let mut text = format!("Approve the implementation plan for {clean_name} now that the design PR has merged?");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan now that the design PR has merged?".to_owned();
+/// Human-readable bullet list of owner-assigned human steps, or empty when
+/// the plan has none.
+fn format_human_steps(plan: &ProjectPlan) -> String {
+    let items: Vec<String> = plan
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let step = entry.human_step.as_ref()?;
+            Some(format!(
+                "- [Owner action — human task] {}: {}",
+                sanitize_card_text(&entry.title),
+                sanitize_card_text(&step.action),
+            ))
+        })
+        .collect();
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nOwner actions (human tasks — no worker will be started; remove any you do not want before approving):\n{}",
+            items.join("\n")
+        )
     }
-    let explanation = format!(
-        "Context:\n\
-         The design PR for {clean_name} merged while its submitted implementation plan was still unapproved by editorial review. No design worker remains to revise it.\n\
-         Yes:\n\
-         Approve the stored plan as-is so the engine can materialise the implementation tasks from the merged design.\n\
-         No:\n\
-         Leave the merged design complete with the plan unapproved; no implementation tasks will be materialised from it.\n\
-         Recommendation:\n\
-         I recommend Yes when the stored plan is acceptable, because the design PR has already merged."
-    );
-    yes_no(text, explanation)
 }
 
-pub(super) fn build_recovered_escalation_question(design_name: &str) -> OperatorQuestion {
-    let clean_name = clean_design_name(design_name);
-    let mut text =
-        format!("Approve the implementation plan for {clean_name}? The previous owner decision is no longer open.");
-    if text.chars().count() > 500 {
-        text = "Approve the submitted implementation plan? The previous owner decision is no longer open.".to_owned();
+fn format_plan_task_list(task_titles: &[&str], human_step_titles: &[&str]) -> String {
+    task_titles
+        .iter()
+        .map(|title| {
+            if human_step_titles.contains(title) {
+                format!("- [Owner action — human task] {}", sanitize_card_text(title))
+            } else {
+                format!("- {}", sanitize_card_text(title))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn build_merged_design_plan_question(design_name: &str, plan: Option<&ProjectPlan>) -> PlanOwnerCard {
+    let human_steps = plan.map(format_human_steps).unwrap_or_default();
+    let render = |name: &str, steps: &str| {
+        let clean_name = clean_design_name(name);
+        let mut text = format!("Approve the implementation plan for {clean_name} now that the design PR has merged?");
+        if text.chars().count() > 500 {
+            text = "Approve the submitted implementation plan now that the design PR has merged?".to_owned();
+        }
+        let explanation = format!(
+            "Context:\n\
+             The design PR for {clean_name} merged while its submitted implementation plan was still unapproved by editorial review. No design worker remains to revise it.{steps}\n\
+             Yes:\n\
+             Approve the stored plan as-is so the engine can materialise the implementation tasks from the merged design.\n\
+             No:\n\
+             Leave the merged design complete with the plan unapproved; no implementation tasks will be materialised from it.\n\
+             Recommendation:\n\
+             I recommend Yes when the stored plan is acceptable, because the design PR has already merged."
+        );
+        yes_no(text, explanation)
+    };
+    if human_steps.is_empty() {
+        render(design_name, "").into()
+    } else {
+        PlanOwnerCard {
+            question: render(design_name, &human_steps),
+            contract_frame: Some(render("this design", "")),
+        }
     }
-    let explanation = format!(
-        "Context:\n\
-         The owner decision card for the implementation plan of {clean_name} was withdrawn without an answer, so the plan is still waiting for that decision.\n\
-         Yes:\n\
-         Approve the stored plan as-is so the engine can materialise the implementation tasks.\n\
-         No:\n\
-         Return the stored plan for revision. A design worker is re-dispatched when one is not already running.\n\
-         Recommendation:\n\
-         I recommend Yes when the stored plan is acceptable."
-    );
-    yes_no(text, explanation)
+}
+
+pub(super) fn build_recovered_escalation_question(design_name: &str, plan: Option<&ProjectPlan>) -> PlanOwnerCard {
+    let human_steps = plan.map(format_human_steps).unwrap_or_default();
+    let render = |name: &str, steps: &str| {
+        let clean_name = clean_design_name(name);
+        let mut text =
+            format!("Approve the implementation plan for {clean_name}? The previous owner decision is no longer open.");
+        if text.chars().count() > 500 {
+            text =
+                "Approve the submitted implementation plan? The previous owner decision is no longer open.".to_owned();
+        }
+        let explanation = format!(
+            "Context:\n\
+             The owner decision card for the implementation plan of {clean_name} was withdrawn without an answer, so the plan is still waiting for that decision.{steps}\n\
+             Yes:\n\
+             Approve the stored plan as-is so the engine can materialise the implementation tasks.\n\
+             No:\n\
+             Return the stored plan for revision. A design worker is re-dispatched when one is not already running.\n\
+             Recommendation:\n\
+             I recommend Yes when the stored plan is acceptable."
+        );
+        yes_no(text, explanation)
+    };
+    if human_steps.is_empty() {
+        render(design_name, "").into()
+    } else {
+        PlanOwnerCard {
+            question: render(design_name, &human_steps),
+            contract_frame: Some(render("this design", "")),
+        }
+    }
 }
 
 pub(super) fn build_stalled_review_question(
@@ -147,6 +209,9 @@ pub(super) struct RoundLimit<'a> {
     summary: &'a str,
     /// Titles of the plan entries that approval turns into tasks.
     task_titles: Vec<&'a str>,
+    /// Titles of entries in `task_titles` that are owner-assigned human steps.
+    #[builder(default)]
+    human_step_titles: Vec<&'a str>,
     design_is_closed: bool,
 }
 
@@ -160,18 +225,22 @@ impl<'a> RoundLimit<'a> {
             .findings(&stored.review.findings)
             .summary(stored.review.summary.as_deref().unwrap_or_default())
             .task_titles(stored.plan.entries.iter().map(|entry| entry.title.as_str()).collect())
+            .human_step_titles(
+                stored
+                    .plan
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.human_step.is_some())
+                    .map(|entry| entry.title.as_str())
+                    .collect(),
+            )
             .design_is_closed(design_is_closed)
             .build()
     }
 
     pub(super) fn card(&self) -> PlanOwnerCard {
         let findings = numbered(self.findings);
-        let tasks = self
-            .task_titles
-            .iter()
-            .map(|title| format!("- {}", sanitize_card_text(title)))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let tasks = format_plan_task_list(&self.task_titles, &self.human_step_titles);
         PlanOwnerCard {
             question: self.render(
                 &clean_design_name(self.design_name),
@@ -240,6 +309,7 @@ pub(super) struct DisclosuresCard<'a> {
     design_name: &'a str,
     disclosures: &'a ProjectPlanMergeDisclosures,
     task_titles: Vec<&'a str>,
+    human_step_titles: Vec<&'a str>,
     design_is_closed: bool,
 }
 
@@ -254,6 +324,13 @@ impl<'a> DisclosuresCard<'a> {
             design_name,
             disclosures,
             task_titles: stored.plan.entries.iter().map(|e| e.title.as_str()).collect(),
+            human_step_titles: stored
+                .plan
+                .entries
+                .iter()
+                .filter(|e| e.human_step.is_some())
+                .map(|e| e.title.as_str())
+                .collect(),
             design_is_closed,
         }
     }
@@ -265,12 +342,7 @@ impl<'a> DisclosuresCard<'a> {
         } else {
             numbered(&self.disclosures.scope_decisions)
         };
-        let tasks = self
-            .task_titles
-            .iter()
-            .map(|title| format!("- {}", sanitize_card_text(title)))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let tasks = format_plan_task_list(&self.task_titles, &self.human_step_titles);
         let size_note = self.disclosures.size_note.as_deref().unwrap_or_default().trim();
         PlanOwnerCard {
             question: self.render(

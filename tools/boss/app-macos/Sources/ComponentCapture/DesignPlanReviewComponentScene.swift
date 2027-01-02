@@ -6,6 +6,7 @@ import SwiftUI
 enum DesignPlanReviewComponentScene {
     static let supportedStates = [
         "size-and-scope",
+        "with-human-steps",
         "size-only",
         "scope-only",
         "merge-requested",
@@ -56,6 +57,30 @@ enum DesignPlanReviewComponentScene {
     private static func makeSignoff(for state: String) -> WorkDesignPlanSignoff {
         let reviewedHead = "0720827462db0bccbcd08e85eda443fce60f5921"
         switch state {
+        case "with-human-steps":
+            return WorkDesignPlanSignoff(
+                state: .pendingMerge,
+                reviewedPrHeadSha: reviewedHead,
+                currentPrHeadSha: reviewedHead,
+                inScopeEntryCount: 4,
+                deferredEntryCount: 0,
+                estimatedChangedFiles: 28,
+                estimatedChangedLines: 640,
+                sizeSignoffRequired: false,
+                sizeNote: nil,
+                sizeSummary: "4 implementation tasks (~28 files, ~640 lines)",
+                scopeDecisions: [fourDecisions[0]],
+                humanSteps: [
+                    WorkDesignPlanSignoff.HumanStep(
+                        title: "Set up TestFlight app record and Buildkite secrets",
+                        action: "Create the App Store Connect app record and provisioning profile, add the four Buildkite secrets, and create the release pipeline.",
+                        whyRequired: "Without these, the TestFlight release pipeline cannot sign or upload builds and ships inert.",
+                        whyHuman: "Requires signing in to Apple Developer and App Store Connect and creating secrets the worker cannot access.",
+                        doneWhen: "The app record, provisioning profile, four secrets, and Buildkite pipeline all exist."
+                    )
+                ],
+                approvalStatement: "Choosing Merge approves the 1 scope decision below and this 4-task implementation plan and 1 human task assigned to you for commit 0720827, creating those tasks once the design PR merges."
+            )
         case "size-only":
             return WorkDesignPlanSignoff(
                 state: .pendingMerge,

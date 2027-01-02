@@ -1056,6 +1056,7 @@ mod tests {
                     description: "Add storage schema and queries.".into(),
                     ordinal: Some(1),
                     deferred: false,
+                    human_step: None,
                 },
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
@@ -1073,6 +1074,7 @@ mod tests {
                     description: "Wire CLI commands.".into(),
                     ordinal: Some(2),
                     deferred: false,
+                    human_step: None,
                 },
             ],
             edges: vec![ProposedEdge {
@@ -1348,6 +1350,7 @@ mod tests {
                     description: "Do A.".into(),
                     ordinal: Some(1),
                     deferred: false,
+                    human_step: None,
                 },
                 boss_protocol::ProjectPlanEntry {
                     target_repo_remote_url: None,
@@ -1365,6 +1368,7 @@ mod tests {
                     description: "Do B.".into(),
                     ordinal: Some(2),
                     deferred: false,
+                    human_step: None,
                 },
             ],
             edges: vec![

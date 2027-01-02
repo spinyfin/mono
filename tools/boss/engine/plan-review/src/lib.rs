@@ -21,7 +21,7 @@ pub fn plan_size(plan: &ProjectPlan) -> ProjectPlanSize {
     for entry in &plan.entries {
         if entry.deferred {
             size.deferred_rows += 1;
-        } else {
+        } else if entry.human_step.is_none() {
             size.rows += 1;
             size.estimated_changed_files = size
                 .estimated_changed_files

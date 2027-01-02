@@ -218,3 +218,64 @@ fn unusable_short_versions_are_left_out_of_the_card() {
     assert!(!card.explanation.contains("What you give up:"));
     assert!(card.explanation.contains(&assessment.cause));
 }
+
+#[test]
+fn plan_size_excludes_human_steps_and_guidance_checks_both_mistakes() {
+    let plan = ProjectPlan {
+        entries: vec![
+            boss_protocol::ProjectPlanEntry {
+                target_repo_remote_url: None,
+                handle: None,
+                title: "Add pipeline config".into(),
+                kind: boss_protocol::TaskKind::ProjectTask,
+                deliverables: vec!["Add workflow".into()],
+                likely_changed_files: vec!["ci/testflight.yml".into()],
+                estimated_changed_files: 3,
+                estimated_changed_lines: 120,
+                generated_deletions: None,
+                effort: boss_protocol::EffortLevel::Small,
+                reasoning: "Core change.".into(),
+                description: "Add workflow.".into(),
+                ordinal: None,
+                deferred: false,
+                human_step: None,
+            },
+            boss_protocol::ProjectPlanEntry {
+                target_repo_remote_url: None,
+                handle: None,
+                title: "Set up TestFlight".into(),
+                kind: boss_protocol::TaskKind::ProjectTask,
+                deliverables: vec![],
+                likely_changed_files: vec![],
+                estimated_changed_files: 99,
+                estimated_changed_lines: 9999,
+                generated_deletions: None,
+                effort: boss_protocol::EffortLevel::Small,
+                reasoning: "Manual setup.".into(),
+                description: "Checklist.".into(),
+                ordinal: None,
+                deferred: false,
+                human_step: Some(boss_protocol::ProjectPlanHumanStep {
+                    action: "Create app record and secrets.".into(),
+                    why_required: "Uploads fail without them.".into(),
+                    why_human: "Apple sign-in required.".into(),
+                    done_when: "All secrets exist.".into(),
+                }),
+            },
+        ],
+        edges: vec![],
+        merge_order_hints: vec![],
+        confidence: boss_protocol::Confidence::High,
+        notes: "Test.".into(),
+    };
+    let size = plan_size(&plan);
+    assert_eq!(size.rows, 1);
+    assert_eq!(size.estimated_changed_files, 3);
+    assert_eq!(size.estimated_changed_lines, 120);
+
+    let g = guidance::editorial_review_guidance_with_flags(true, true, true, true, true);
+    assert!(g.contains("Missing entry:"));
+    assert!(g.contains("TestFlight release pipeline"));
+    assert!(g.contains("Entry misses the bar:"));
+    assert!(g.contains("verify, test, review, try it out, watch results, measure, take screenshots"));
+}
