@@ -153,6 +153,7 @@ struct WorkItemDetailSheet: View {
             } else if lead == .reviewGuide {
                 compactHeaderSection
                 mergeDetailSection
+                designPlanSignoffSection
                 screenshotsSection
                 if WorkPresentation.isGuideWriting(summary) {
                     generatingSection
@@ -162,6 +163,7 @@ struct WorkItemDetailSheet: View {
             } else if lead == .document {
                 compactHeaderSection
                 mergeDetailSection
+                designPlanSignoffSection
                 screenshotsSection
                 if WorkPresentation.isGuideWriting(summary) {
                     generatingSection
@@ -172,6 +174,7 @@ struct WorkItemDetailSheet: View {
             } else {
                 headerSection
                 mergeDetailSection
+                designPlanSignoffSection
                 statusSection
                 if !displayActivities.isEmpty {
                     activitiesSection
@@ -251,6 +254,22 @@ struct WorkItemDetailSheet: View {
                         .disabled(isLoading)
                 }
             }
+        }
+    }
+
+    private var designPlanSignoff: WorkDesignPlanSignoff? {
+        guard let item = mergeController.loadedWorkItem, item.hasDesignPlanSignoff else {
+            return nil
+        }
+        return WorkDesignPlanSignoff(item.designPlanSignoff)
+    }
+
+    @ViewBuilder private var designPlanSignoffSection: some View {
+        if let designPlanSignoff {
+            Section("Plan disclosures") {
+                DesignPlanSignoffView(signoff: designPlanSignoff)
+            }
+            .id("work-detail-plan-disclosures")
         }
     }
 

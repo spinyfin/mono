@@ -183,6 +183,10 @@ message WorkItem {
   // Why there is no readable review guide, as a sentence to show. Present only
   // when the engine has recorded a reason and advertises "work-item-document/1".
   optional string review_guide_absence_reason = 13;
+  // Present when this design item's plan needs (or received) owner signoff
+  // through Merge. Only on GetWorkItem, so long scope decisions stay out of
+  // the board stream summary.
+  optional DesignPlanMergeSignoff design_plan_signoff = 14;
 }
 // The document attached to a work item. `path` is for display; no request
 // accepts it.
@@ -286,6 +290,45 @@ enum MergeDropReason {
   MERGE_DROP_REASON_BLOCKED = 7;
   MERGE_DROP_REASON_GITHUB_REFUSED = 8;
 }
+// Which design-plan signoff presentation a work item is in. Mirrors the
+// engine's Review projection; the long disclosures themselves travel only on
+// WorkItem, never on NavigatorCard or the board stream.
+enum DesignPlanMergeSignoffState {
+  DESIGN_PLAN_MERGE_SIGNOFF_STATE_UNSPECIFIED = 0;
+  DESIGN_PLAN_MERGE_SIGNOFF_STATE_PENDING_MERGE = 1;
+  DESIGN_PLAN_MERGE_SIGNOFF_STATE_MERGE_REQUESTED = 2;
+  DESIGN_PLAN_MERGE_SIGNOFF_STATE_STALE_HEAD = 3;
+  DESIGN_PLAN_MERGE_SIGNOFF_STATE_APPROVED = 4;
+}
+// Engine-projected design plan size and `Scope vs. the ask` disclosures that
+// the owner approves by confirming Merge When Ready on the exact reviewed
+// proposal, pull request and head commit.
+message DesignPlanMergeSignoff {
+  DesignPlanMergeSignoffState state = 1;
+  string proposal_id = 2;
+  string reviewed_pr_url = 3;
+  string reviewed_pr_head_sha = 4;
+  optional string current_pr_head_sha = 5;
+  uint64 in_scope_entry_count = 6;
+  uint64 deferred_entry_count = 7;
+  uint64 estimated_changed_files = 8;
+  uint64 estimated_changed_lines = 9;
+  bool size_signoff_required = 10;
+  optional string size_note = 11;
+  string size_summary = 12;
+  repeated string scope_decisions = 13;
+  string approval_statement = 14;
+  bool blocks_merge = 15;
+  optional string merge_blocked_reason = 16;
+}
+// Identity of the disclosures the person reviewed when confirming Merge.
+// Sent on MergeWhenReadyRequest so the engine can refuse a plan or head that
+// changed after the confirmation opened.
+message DesignPlanMergeConsent {
+  string proposal_id = 1;
+  string pr_url = 2;
+  string reviewed_head_sha = 3;
+}
 // Engine-decided reason an item cannot be merged right now or a request was refused.
 enum MergeRefusalReason {
   MERGE_REFUSAL_REASON_UNSPECIFIED = 0;
@@ -343,6 +386,9 @@ message MergeWhenReadyRequest {
   string client_request_id = 2;
   // Pull request head commit SHA the person was looking at.
   string expected_head_sha = 3;
+  // Captured when the person confirmed Merge. Required for a design plan
+  // awaiting signoff; the engine refuses a missing or mismatched value.
+  DesignPlanMergeConsent design_plan_consent = 4;
 }
 message MergeWhenReadyResponse {
   string root_id = 1;

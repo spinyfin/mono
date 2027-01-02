@@ -110,6 +110,11 @@ final class SimulatorCapture {
         case workDetailDocument = "work-detail-document"
         case workDetailDocumentError = "work-detail-document-error"
         case workDetailGuideAbsent = "work-detail-guide-absent"
+        case workDetailPlanDecisions = "work-detail-plan-decisions"
+        case workDetailPlanSizeOnly = "work-detail-plan-size-only"
+        case workDetailPlanConfirmation = "work-detail-plan-confirmation"
+        case workDetailPlanStale = "work-detail-plan-stale"
+        case workDetailPlanMergeRequested = "work-detail-plan-merge-requested"
     }
 
     let scene: Scene
@@ -140,7 +145,9 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             tab = .ready
         default: tab = .chat
         }
@@ -155,7 +162,9 @@ final class SimulatorCapture {
             .workDetailScreenshotViewer, .workDetailScreenshotLoading,
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
-            .workDetailFullSizeScroll, .workDetailHeadChanged:
+            .workDetailFullSizeScroll, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             presentedRoot = FixtureBoardTransport.readyGuideRootID
         case .workDetailOutdatedGuide: presentedRoot = FixtureBoardTransport.outdatedRootID
         case .workDetailNoGuide: presentedRoot = FixtureBoardTransport.noGuideRootID
@@ -200,7 +209,9 @@ final class SimulatorCapture {
             presentQRScanner: scene == .qrScanner,
             presentSessionSheet: [.sessionSheet, .sessionUnpair, .sessionUnavailable].contains(scene),
             presentUnpairConfirmation: scene == .sessionUnpair,
-            presentMergeConfirmation: scene == .workDetailMergeConfirmation,
+            presentMergeConfirmation: [
+                .workDetailMergeConfirmation, .workDetailPlanConfirmation,
+            ].contains(scene),
             presentBackgroundAgentsSheet: [.chatAgentsList, .chatAgentsOutsideWindow, .chatAgentsPartialWindow, .chatAgentsLimitedRoster].contains(scene),
             expandedAgentSessionIDs: scene == .chatAgentsExpanded ? ["sess-ci", "sess-nested"] : [],
             triggerMergeSubmission: [.workDetailMergeSending, .workDetailMergeRefused, .workDetailMergeConnectionLost].contains(scene),
@@ -467,7 +478,9 @@ final class SimulatorCapture {
             .questionResolved, .questionConfirmation, .questionSending, .questionFailed,
             .questionConnectionLost, .questionAlreadyAnswered, .questionNoLongerOpen, .questionAnsweringOff,
             .questionStuckPlan, .questionStuckPlanChoices, .questionStuckPlanExpanded, .questionStuckPlanFindings,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             true
         default:
             false
@@ -500,7 +513,9 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             true
         case .pairingFresh, .pairingExpired, .qrScanner:
             false
@@ -533,7 +548,9 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             true
         case .pairingFresh, .pairingExpired, .pairingLoadFailed, .qrScanner:
             false
@@ -604,7 +621,9 @@ final class SimulatorCapture {
             .workDetailScreenshotFailed, .workDetailScreenshotImageLoading,
             .workDetailScreenshotImageFailed, .workDetailScreenshotRemoved,
             .workDetailFullSizeScroll,
-            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged:
+            .workDetailDocument, .workDetailDocumentError, .workDetailGuideAbsent, .workDetailHeadChanged,
+            .workDetailPlanDecisions, .workDetailPlanSizeOnly, .workDetailPlanConfirmation,
+            .workDetailPlanStale, .workDetailPlanMergeRequested:
             model.connectionStatus == .live
         default:
             true

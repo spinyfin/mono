@@ -35,6 +35,7 @@ pub fn evaluate_merge_gates(
     facts: &MergeGateFacts<'_>,
     pr_head_sha: Option<&str>,
     phone: bool,
+    phone_design_plan_consent: bool,
     enforce_ci_budget: bool,
     confirmed_revisions: &[boss_protocol::OpenMergeRevision],
 ) -> Result<MergeMechanism, (MergeRefusalReason, String)> {
@@ -98,22 +99,31 @@ pub fn evaluate_merge_gates(
     }
     if let Some(signoff) = task.design_plan_signoff.as_deref() {
         if signoff.blocks_merge {
+            let fallback = match signoff.state {
+                DesignPlanMergeSignoffState::StaleHead => {
+                    "This design’s plan is being re-checked on the new commit; wait for the review to finish before merging."
+                }
+                _ => "Wait for this design’s implementation plan review to finish before merging.",
+            };
             let msg = signoff
                 .merge_blocked_reason
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Wait for this design’s implementation plan review to finish before merging.");
+                .unwrap_or(fallback);
             return Err((MergeRefusalReason::PlanApprovalRequired, msg.to_owned()));
         }
-        if phone
-            && matches!(
-                signoff.state,
-                DesignPlanMergeSignoffState::PendingMerge | DesignPlanMergeSignoffState::StaleHead
-            )
-        {
+        if phone && signoff.state == DesignPlanMergeSignoffState::StaleHead {
             return Err((
                 MergeRefusalReason::PlanApprovalRequired,
-                "Review and approve this design’s plan disclosures on Mac before merging.".to_owned(),
+                "This design’s plan is being re-checked on the new commit; wait for the review to finish before merging."
+                    .to_owned(),
+            ));
+        }
+        if phone && signoff.state == DesignPlanMergeSignoffState::PendingMerge && !phone_design_plan_consent {
+            return Err((
+                MergeRefusalReason::PlanApprovalRequired,
+                "This iPhone app did not include the plan disclosures. Update Boss, then review and approve them before merging."
+                    .to_owned(),
             ));
         }
     }

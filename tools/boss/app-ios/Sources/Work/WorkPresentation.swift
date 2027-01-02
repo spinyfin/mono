@@ -445,7 +445,7 @@ enum WorkPresentation {
         case .openRevisions:
             "Wait for open revisions on this item to finish before merging."
         case .planApprovalRequired:
-            "Review and approve this design’s plan disclosures on Mac before merging."
+            "Review and approve this design’s plan disclosures before merging."
         case .repairInProgress:
             "Boss is repairing this PR; try again once it finishes."
         case .conflictMaintenanceDisabled:

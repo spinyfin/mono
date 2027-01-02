@@ -15,6 +15,7 @@ final class MergeWhenReadyController {
         let dialogTitle: String
         let message: String
         let expectedHeadSHA: String
+        let designPlanConsent: WorkDesignPlanSignoff.Consent?
     }
 
     enum StatusBanner: Equatable, Sendable {
@@ -208,11 +209,14 @@ final class MergeWhenReadyController {
             shortID: shortID,
             prURL: card.hasPrURL ? card.prURL : nil
         )
+        let signoff = loadedDesignPlanSignoff
+        let message = signoff.map { "\(copy.message) \($0.confirmationSummary)" } ?? copy.message
         pendingConfirmation = PendingConfirmation(
             id: UUID(),
             dialogTitle: copy.dialogTitle,
-            message: copy.message,
-            expectedHeadSHA: sha
+            message: message,
+            expectedHeadSHA: sha,
+            designPlanConsent: signoff?.consent
         )
     }
 
@@ -265,10 +269,18 @@ final class MergeWhenReadyController {
 
         let targetID = loadedWorkItem?.workItemID.isEmpty == false ? loadedWorkItem!.workItemID : rootID
         do {
+            let consent = confirmation.designPlanConsent.map { captured in
+                var proto = Boss_Client_V1_DesignPlanMergeConsent()
+                proto.proposalID = captured.proposalID
+                proto.prURL = captured.prURL
+                proto.reviewedHeadSha = captured.reviewedHeadSHA
+                return proto
+            }
             let response = try await board.mergeWhenReady(
                 workItemID: targetID,
                 clientRequestID: clientRequestID,
-                expectedHeadSHA: confirmation.expectedHeadSHA
+                expectedHeadSHA: confirmation.expectedHeadSHA,
+                designPlanConsent: consent
             )
             isSubmitting = false
             retryToken = nil
@@ -474,6 +486,11 @@ final class MergeWhenReadyController {
     }
 
     // MARK: - Private helpers
+
+    private var loadedDesignPlanSignoff: WorkDesignPlanSignoff? {
+        guard let loadedWorkItem, loadedWorkItem.hasDesignPlanSignoff else { return nil }
+        return WorkDesignPlanSignoff(loadedWorkItem.designPlanSignoff)
+    }
 
     private var effectiveCard: Boss_Client_V1_NavigatorCard {
         if let live = board.liveCard(rootID: rootID) {

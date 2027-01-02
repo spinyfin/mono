@@ -80,6 +80,7 @@ async fn phone_merge_trunk_checks_live_head_before_recording_even_with_standing_
                         work_item_id: root.clone(),
                         client_request_id: "trunk-head".into(),
                         expected_head_sha: "old-head".into(),
+                        design_plan_consent: None,
                     },
                 )
                 .await
@@ -118,6 +119,7 @@ async fn phone_merge_continuation_adopted_head_is_still_the_same_request() {
                 work_item_id: root,
                 client_request_id: "adopted".into(),
                 expected_head_sha: "adopted-head".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -148,6 +150,7 @@ async fn phone_merge_mac_repeats_rearm_and_stale_phone_intents_refuse() {
                 work_item_id: root.clone(),
                 client_request_id: "stale-head".into(),
                 expected_head_sha: "old-head".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -166,6 +169,7 @@ async fn phone_merge_mac_repeats_rearm_and_stale_phone_intents_refuse() {
                 work_item_id: root,
                 client_request_id: "new-head".into(),
                 expected_head_sha: "new-head".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -216,6 +220,7 @@ async fn phone_merge_cancelled_rpc_retries_without_a_second_direct_execution() {
         work_item_id: root,
         client_request_id: "cancelled".into(),
         expected_head_sha: "head".into(),
+        design_plan_consent: None,
     };
     let first = {
         let runtime = runtime.clone();
@@ -258,6 +263,7 @@ async fn phone_merge_unknown_and_non_task_items_return_not_found() {
                     work_item_id: bad_id.into(),
                     client_request_id: format!("nf-{idx}"),
                     expected_head_sha: "sha-1".into(),
+                    design_plan_consent: None,
                 },
             )
             .await
@@ -288,6 +294,7 @@ async fn phone_merge_kill_switch_off_returns_unimplemented_and_leaves_mac_unaffe
                 work_item_id: task_id.clone(),
                 client_request_id: "req-flag-off".into(),
                 expected_head_sha: "sha-flag".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -328,6 +335,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
                     work_item_id: task_id.clone(),
                     client_request_id: format!("refuse-{req_seq}"),
                     expected_head_sha: head.into(),
+                    design_plan_consent: None,
                 },
             )
             .await
@@ -481,6 +489,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
                 work_item_id: q_id.clone(),
                 client_request_id: "q-dis".into(),
                 expected_head_sha: "1dbb486ba5b9".into(),
+                design_plan_consent: None,
             };
             let rpc = runtime.merge_when_ready(caller.clone(), req).await.unwrap();
             assert_eq!(rpc.outcome, i32::from(ClientMergeOutcome::Refused));
@@ -763,6 +772,7 @@ async fn phone_merge_covers_every_typed_refusal_reason_and_merges_nothing() {
                 work_item_id: repairing,
                 client_request_id: format!("repair-{req_seq}"),
                 expected_head_sha: "sha-repair".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -833,6 +843,7 @@ async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_
         work_item_id: revision.id.clone(),
         client_request_id: "ios-tap-1".into(),
         expected_head_sha: "sha-301".into(),
+        design_plan_consent: None,
     };
     let first_fut = runtime.merge_when_ready(caller.clone(), req.clone());
     let second_fut = runtime.merge_when_ready(caller.clone(), req.clone());
@@ -880,6 +891,7 @@ async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_
                 work_item_id: revision.id.clone(),
                 client_request_id: "ios-tap-1".into(),
                 expected_head_sha: "sha-different".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -908,6 +920,7 @@ async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_
                 work_item_id: root2.clone(),
                 client_request_id: "tap-a".into(),
                 expected_head_sha: "sha-302".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -922,6 +935,7 @@ async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_
                 work_item_id: root2.clone(),
                 client_request_id: "tap-b".into(),
                 expected_head_sha: "sha-302".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -941,6 +955,7 @@ async fn phone_merge_resolves_revision_records_device_audit_and_handles_repeats_
                 work_item_id: root2.clone(),
                 client_request_id: "tap-c".into(),
                 expected_head_sha: "sha-302".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -977,6 +992,7 @@ async fn phone_and_mac_requests_produce_identical_intent_and_visible_board_progr
                 work_item_id: phone_id.clone(),
                 client_request_id: "parity-req".into(),
                 expected_head_sha: "sha-parity".into(),
+                design_plan_consent: None,
             },
         )
         .await
@@ -1027,4 +1043,279 @@ async fn phone_and_mac_requests_produce_identical_intent_and_visible_board_progr
     assert_eq!(mac_merge_state.state, phone_merge_state.state);
     assert_eq!(mac_merge_state.can_merge, phone_merge_state.can_merge);
     assert!(!mac_merge_state.can_merge);
+}
+
+struct SeededDesignPlan {
+    task_id: String,
+    proposal_id: String,
+    pr_url: String,
+    head: String,
+}
+
+fn seed_design_plan_awaiting_signoff(
+    state: &TestServer,
+    product_id: &str,
+    pr_number: u32,
+    head: &str,
+    scope_decisions: Vec<String>,
+) -> SeededDesignPlan {
+    let project = state
+        .work_db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product_id.to_owned(),
+            name: "Design with merge signoff".to_owned(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: false,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design_task = state
+        .work_db
+        .list_tasks(product_id, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == boss_protocol::TaskKind::Design)
+        .expect("project design task")
+        .id;
+    let design_exec = state
+        .work_db
+        .create_execution(
+            boss_work_db::CreateExecutionInput::builder()
+                .work_item_id(design_task.clone())
+                .kind(boss_protocol::ExecutionKind::ProjectDesign)
+                .status(boss_protocol::ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    let pr_url = format!("https://github.com/spinyfin/mono/pull/{pr_number}");
+    state
+        .work_db
+        .update_work_item(
+            &design_task,
+            WorkItemPatch::builder()
+                .pr_url(&pr_url)
+                .status(boss_protocol::TaskStatus::InReview.as_str())
+                .build(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &design_task,
+            PrPollStateInput {
+                caller: "phone_merge_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some(head),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let plan_payload = boss_protocol::ProjectPlanProposalPayload {
+        design_task_id: design_task.clone(),
+        submitted_execution_id: design_exec.id.clone(),
+        pr_url: Some(pr_url.clone()),
+        pr_head_sha: Some(head.to_owned()),
+        plan: boss_protocol::ProjectPlan {
+            entries: vec![boss_protocol::ProjectPlanEntry {
+                target_repo_remote_url: None,
+                handle: None,
+                id: None,
+                title: "Ship phone merge".to_owned(),
+                kind: boss_protocol::TaskKind::ProjectTask,
+                deliverables: vec!["Merge When Ready RPC".to_owned()],
+                likely_changed_files: vec!["src/lib.rs".to_owned()],
+                estimated_changed_files: 1,
+                estimated_changed_lines: 50,
+                generated_deletions: None,
+                effort: boss_protocol::EffortLevel::Small,
+                reasoning: "Focused unit.".to_owned(),
+                description: "Implement it.".to_owned(),
+                ordinal: None,
+                deferred: false,
+            }],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: boss_protocol::Confidence::High,
+            notes: "Bounded plan.".to_owned(),
+        },
+        continues: vec![],
+    };
+    state
+        .work_db
+        .submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
+            execution_id: &design_exec.id,
+            work_item_id: &design_task,
+            kind: boss_protocol::ProposalKind::ProjectPlan,
+            payload_json: &serde_json::to_string(&plan_payload).unwrap(),
+            idempotency_key: &format!("plan-{pr_number}"),
+        })
+        .unwrap()
+        .unwrap();
+    let conn = state.work_db.connect().unwrap();
+    let proposal_id: String = conn
+        .query_row(
+            "SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1",
+            [&design_task],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let disclosures = boss_protocol::ProjectPlanMergeDisclosures {
+        proposal_id: proposal_id.clone(),
+        reviewed_pr_url: pr_url.clone(),
+        reviewed_pr_head_sha: head.to_owned(),
+        size_signoff_required: true,
+        size_note: Some("All slices map cleanly to independent crate and UI boundaries.".to_owned()),
+        in_scope_entry_count: 1,
+        deferred_entry_count: 0,
+        estimated_changed_files: 1,
+        estimated_changed_lines: 50,
+        scope_decisions,
+    };
+    conn.execute(
+        "UPDATE project_plan_proposals
+         SET review_status = 'awaiting_merge_approval',
+             review_round = 1,
+             pr_url = ?2,
+             pr_head_sha = ?3,
+             merge_disclosures_json = ?4
+         WHERE design_task_id = ?1",
+        rusqlite::params![design_task, pr_url, head, serde_json::to_string(&disclosures).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    SeededDesignPlan {
+        task_id: design_task,
+        proposal_id,
+        pr_url,
+        head: head.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn phone_merge_plan_disclosures_require_matching_captured_consent() {
+    let executor = ScriptedDirectMergeExecutor::new();
+    let (state, runtime, _dir) = setup_runtime_with_executor(executor.clone());
+    state.feature_flags.set("background_coordinator", true).unwrap();
+    let product =
+        create_test_product_with_repo(&state.work_db, "plan-consent", Some("git@github.com:spinyfin/mono.git"));
+    let scope_decisions = vec![
+        "Decision S1: Keep the phone flow in the existing work-item sheet.".to_owned(),
+        "Decision S2: Reuse the engine's pinned plan approval check.".to_owned(),
+    ];
+    let seeded = seed_design_plan_awaiting_signoff(&state, &product.id, 601, "sha-plan-601", scope_decisions.clone());
+
+    let item = runtime.get_work_item(&seeded.task_id).await.unwrap();
+    let signoff = item.design_plan_signoff.as_ref().expect("detail signoff");
+    assert_eq!(
+        signoff.state,
+        i32::from(boss_protocol_client::v1::DesignPlanMergeSignoffState::PendingMerge)
+    );
+    assert_eq!(signoff.proposal_id, seeded.proposal_id);
+    assert_eq!(signoff.scope_decisions, scope_decisions);
+    assert!(signoff.size_summary.contains("1 implementation task"));
+
+    let caller = pair_ios_caller(&runtime);
+    let base_request = || ClientMergeWhenReadyRequest {
+        work_item_id: seeded.task_id.clone(),
+        client_request_id: "plan-consent".into(),
+        expected_head_sha: seeded.head.clone(),
+        design_plan_consent: None,
+    };
+    let missing = runtime.merge_when_ready(caller.clone(), base_request()).await.unwrap();
+    assert_eq!(missing.outcome, i32::from(ClientMergeOutcome::Refused));
+    assert_eq!(
+        missing.refusal_reason,
+        i32::from(ClientMergeRefusalReason::PlanApprovalRequired)
+    );
+    assert!(missing.detail.contains("did not include the plan disclosures"));
+
+    let mut mismatched = base_request();
+    mismatched.client_request_id = "plan-consent-mismatch".into();
+    mismatched.design_plan_consent = Some(boss_protocol_client::v1::DesignPlanMergeConsent {
+        proposal_id: "prp_wrong".into(),
+        pr_url: seeded.pr_url.clone(),
+        reviewed_head_sha: seeded.head.clone(),
+    });
+    let mismatch = runtime.merge_when_ready(caller.clone(), mismatched).await.unwrap();
+    assert_eq!(mismatch.outcome, i32::from(ClientMergeOutcome::Refused));
+    assert_eq!(
+        mismatch.refusal_reason,
+        i32::from(ClientMergeRefusalReason::PlanApprovalRequired)
+    );
+    assert!(mismatch.detail.contains("no longer matches"));
+
+    let mut accepted = base_request();
+    accepted.client_request_id = "plan-consent-accepted".into();
+    accepted.design_plan_consent = Some(boss_protocol_client::v1::DesignPlanMergeConsent {
+        proposal_id: seeded.proposal_id.clone(),
+        pr_url: seeded.pr_url.clone(),
+        reviewed_head_sha: seeded.head.clone(),
+    });
+    let response = runtime.merge_when_ready(caller.clone(), accepted).await.unwrap();
+    assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Accepted));
+    assert_eq!(executor.call_count(), 1);
+}
+
+#[tokio::test]
+async fn phone_merge_stale_plan_disclosures_refuse_with_recheck_copy() {
+    let executor = ScriptedDirectMergeExecutor::new();
+    let (state, runtime, _dir) = setup_runtime_with_executor(executor);
+    state.feature_flags.set("background_coordinator", true).unwrap();
+    let product = create_test_product_with_repo(&state.work_db, "plan-stale", Some("git@github.com:spinyfin/mono.git"));
+    let seeded = seed_design_plan_awaiting_signoff(
+        &state,
+        &product.id,
+        602,
+        "sha-plan-602-old",
+        vec!["Decision S1: Keep the old plan.".to_owned()],
+    );
+    state
+        .work_db
+        .update_task_pr_poll_state(
+            &seeded.task_id,
+            PrPollStateInput {
+                caller: "phone_merge_test",
+                ci_required_state: "success",
+                review_required_state: "approved",
+                pr_mergeable_state: "mergeable",
+                pr_head_sha: Some("sha-plan-602-new"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let item = runtime.get_work_item(&seeded.task_id).await.unwrap();
+    let projected_merge = item.card.as_ref().and_then(|card| card.merge.as_ref()).unwrap();
+    assert!(!projected_merge.can_merge);
+    assert!(projected_merge.refusal_detail.contains("re-checked on the new commit"));
+    assert!(!projected_merge.refusal_detail.contains("Mac"));
+    let projected_signoff = item.design_plan_signoff.as_ref().unwrap();
+    assert_eq!(
+        projected_signoff.state,
+        i32::from(boss_protocol_client::v1::DesignPlanMergeSignoffState::StaleHead)
+    );
+
+    let caller = pair_ios_caller(&runtime);
+    let mut request = ClientMergeWhenReadyRequest {
+        work_item_id: seeded.task_id,
+        client_request_id: "plan-stale".into(),
+        expected_head_sha: "sha-plan-602-new".into(),
+        design_plan_consent: None,
+    };
+    request.design_plan_consent = Some(boss_protocol_client::v1::DesignPlanMergeConsent {
+        proposal_id: seeded.proposal_id,
+        pr_url: seeded.pr_url,
+        reviewed_head_sha: seeded.head,
+    });
+    let response = runtime.merge_when_ready(caller, request).await.unwrap();
+    assert_eq!(response.outcome, i32::from(ClientMergeOutcome::Refused));
+    assert_eq!(
+        response.refusal_reason,
+        i32::from(ClientMergeRefusalReason::PlanApprovalRequired)
+    );
+    assert!(response.detail.contains("re-checked on the new commit"));
+    assert!(!response.detail.contains("Mac"));
 }

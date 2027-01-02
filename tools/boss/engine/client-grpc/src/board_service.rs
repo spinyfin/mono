@@ -897,10 +897,11 @@ impl board_service_server::BoardService for Boards {
             item.document = None;
             item.review_guide_absence_reason = None;
         }
-        if !self.auth.flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG)
-            && let Some(card) = item.card.as_mut()
-        {
-            card.merge = None;
+        if !self.auth.flags.is_enabled(CLIENT_MERGE_WHEN_READY_FLAG) {
+            if let Some(card) = item.card.as_mut() {
+                card.merge = None;
+            }
+            item.design_plan_signoff = None;
         }
         if !self.auth.flags.is_enabled(CLIENT_WORK_ITEM_SCREENSHOTS_FLAG) {
             item.screenshots_available = false;
@@ -1493,6 +1494,33 @@ pub fn navigator_card_from_task_with_facts(
     })
 }
 
+fn design_plan_signoff_to_proto(signoff: &boss_protocol::DesignPlanMergeSignoff) -> DesignPlanMergeSignoff {
+    let state = match signoff.state {
+        boss_protocol::DesignPlanMergeSignoffState::PendingMerge => DesignPlanMergeSignoffState::PendingMerge,
+        boss_protocol::DesignPlanMergeSignoffState::MergeRequested => DesignPlanMergeSignoffState::MergeRequested,
+        boss_protocol::DesignPlanMergeSignoffState::StaleHead => DesignPlanMergeSignoffState::StaleHead,
+        boss_protocol::DesignPlanMergeSignoffState::Approved => DesignPlanMergeSignoffState::Approved,
+    };
+    DesignPlanMergeSignoff {
+        state: state.into(),
+        proposal_id: signoff.proposal_id.clone(),
+        reviewed_pr_url: signoff.reviewed_pr_url.clone(),
+        reviewed_pr_head_sha: signoff.reviewed_pr_head_sha.clone(),
+        current_pr_head_sha: signoff.current_pr_head_sha.clone(),
+        in_scope_entry_count: u64::try_from(signoff.in_scope_entry_count).unwrap_or(u64::MAX),
+        deferred_entry_count: u64::try_from(signoff.deferred_entry_count).unwrap_or(u64::MAX),
+        estimated_changed_files: u64::try_from(signoff.estimated_changed_files).unwrap_or(u64::MAX),
+        estimated_changed_lines: u64::try_from(signoff.estimated_changed_lines).unwrap_or(u64::MAX),
+        size_signoff_required: signoff.size_signoff_required,
+        size_note: signoff.size_note.clone(),
+        size_summary: signoff.size_summary.clone(),
+        scope_decisions: signoff.scope_decisions.clone(),
+        approval_statement: signoff.approval_statement.clone(),
+        blocks_merge: signoff.blocks_merge,
+        merge_blocked_reason: signoff.merge_blocked_reason.clone(),
+    }
+}
+
 /// Build a v1 [`WorkItem`] from a [`boss_protocol::Task`] and its optional
 /// owning root [`NavigatorCard`].
 pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<NavigatorCard>) -> WorkItem {
@@ -1521,6 +1549,7 @@ pub fn work_item_from_task(task: &boss_protocol::Task, root_card: Option<Navigat
         owner_questions: Vec::new(),
         document: None,
         review_guide_absence_reason: None,
+        design_plan_signoff: task.design_plan_signoff.as_deref().map(design_plan_signoff_to_proto),
     }
 }
 

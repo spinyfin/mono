@@ -399,6 +399,7 @@ pub fn evaluate_eligibility(
         pr_head_sha,
         true,
         true,
+        true,
         &[],
     )
     .map(|_| ())
@@ -539,6 +540,71 @@ mod tests {
         assert!(merge.can_merge);
         assert_eq!(merge.pr_head_sha.as_deref(), Some("sha-123"));
         assert_eq!(merge.refusal_reason, i32::from(MergeRefusalReason::Unspecified));
+    }
+
+    fn signoff_facts() -> boss_merge_request::MergeGateFacts<'static> {
+        boss_merge_request::MergeGateFacts {
+            merge_mechanism: Some("direct"),
+            auto_pr_maintenance_enabled: true,
+            open_revisions: None,
+            retry_conflict_revision: None,
+            queue: boss_merge_request::QueueGate::Clear,
+        }
+    }
+
+    fn pending_signoff() -> Box<boss_protocol::DesignPlanMergeSignoff> {
+        Box::new(
+            boss_protocol::DesignPlanMergeSignoff::builder()
+                .proposal_id("prp_1")
+                .reviewed_pr_url("https://github.com/spinyfin/mono/pull/42")
+                .reviewed_pr_head_sha("sha-123")
+                .in_scope_entry_count(2)
+                .estimated_changed_files(4)
+                .estimated_changed_lines(80)
+                .state(DesignPlanMergeSignoffState::PendingMerge)
+                .size_signoff_required(true)
+                .size_summary("2 tasks (~4 files, ~80 lines)")
+                .scope_decisions(vec!["Decision S1: Keep it in one PR.".to_owned()])
+                .approval_statement("Approve plan")
+                .build(),
+        )
+    }
+
+    #[test]
+    fn pending_design_plan_admits_phone_only_with_captured_consent() {
+        let mut task = base_ready_task();
+        task.design_plan_signoff = Some(pending_signoff());
+        let facts = signoff_facts();
+
+        let with_consent =
+            boss_merge_request::evaluate_merge_gates(&task, &facts, Some("sha-123"), true, true, true, &[]);
+        assert!(with_consent.is_ok());
+
+        let mac = boss_merge_request::evaluate_merge_gates(&task, &facts, Some("sha-123"), false, false, true, &[]);
+        assert!(mac.is_ok());
+
+        let (reason, message) =
+            boss_merge_request::evaluate_merge_gates(&task, &facts, Some("sha-123"), true, false, true, &[])
+                .unwrap_err();
+        assert_eq!(reason, MergeRefusalReason::PlanApprovalRequired);
+        assert!(message.contains("did not include the plan disclosures"));
+    }
+
+    #[test]
+    fn stale_design_plan_refuses_with_recheck_copy_on_phone() {
+        let mut task = base_ready_task();
+        let mut stale = pending_signoff();
+        stale.state = DesignPlanMergeSignoffState::StaleHead;
+        stale.blocks_merge = true;
+        task.design_plan_signoff = Some(stale);
+        let facts = signoff_facts();
+
+        let (reason, message) =
+            boss_merge_request::evaluate_merge_gates(&task, &facts, Some("sha-123"), true, true, true, &[])
+                .unwrap_err();
+        assert_eq!(reason, MergeRefusalReason::PlanApprovalRequired);
+        assert!(message.contains("re-checked on the new commit"));
+        assert!(!message.contains("Mac"));
     }
 
     #[test]
@@ -787,10 +853,9 @@ mod tests {
                 .size_summary("1 PR")
                 .build(),
         ));
-        assert_eq!(
-            work_item_merge_from_task(&plan, &facts).refusal_reason,
-            i32::from(MergeRefusalReason::PlanApprovalRequired)
-        );
+        let plan_merge = work_item_merge_from_task(&plan, &facts);
+        assert!(plan_merge.can_merge);
+        assert_eq!(plan_merge.refusal_reason, i32::from(MergeRefusalReason::Unspecified));
 
         let mut conflict_no_maint = base_ready_task();
         conflict_no_maint.pr_mergeable_state = Some("conflicting".into());

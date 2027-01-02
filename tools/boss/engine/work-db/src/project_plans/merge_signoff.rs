@@ -778,7 +778,10 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                         .scope_decisions(disc.scope_decisions.clone())
                         .approval_statement(statement)
                         .blocks_merge(true)
-                        .merge_blocked_reason("Wait for plan review on the updated design PR before merging")
+                        .merge_blocked_reason(
+                            "This design’s plan is being re-checked on the new commit; wait for the review to finish before merging."
+                                .to_owned(),
+                        )
                         .build(),
                 );
             }

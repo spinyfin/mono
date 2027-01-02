@@ -137,6 +137,7 @@ fn merge_when_ready_requires_work_item_retry_key_and_expected_head() {
         work_item_id: "task_1".into(),
         client_request_id: "merge-req-1".into(),
         expected_head_sha: "abc123def456".into(),
+        design_plan_consent: None,
     };
     valid.validate().unwrap();
 

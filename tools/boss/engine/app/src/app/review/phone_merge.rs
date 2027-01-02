@@ -111,6 +111,15 @@ pub(crate) async fn execute_phone_merge_when_ready(
 
     let (sink, reply) = super::reply::phone_reply();
     let internal_request_id = request.client_request_id.clone();
+    let design_plan_consent =
+        request
+            .design_plan_consent
+            .clone()
+            .map(|consent| boss_protocol::DesignPlanMergeConsent {
+                proposal_id: consent.proposal_id,
+                pr_url: consent.pr_url,
+                reviewed_head_sha: consent.reviewed_head_sha,
+            });
 
     super::execute_merge_when_ready(
         super::MergeExecutionInput::builder()
@@ -120,6 +129,7 @@ pub(crate) async fn execute_phone_merge_when_ready(
             .request_id(internal_request_id)
             .recv_instant(std::time::Instant::now())
             .work_item_id(root_id.clone())
+            .maybe_design_plan_consent(design_plan_consent)
             .expected_head_sha(request.expected_head_sha.clone())
             .actor(actor)
             .surface(surface)
