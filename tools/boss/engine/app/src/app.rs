@@ -221,7 +221,7 @@ mod terminal_preparation;
 /// Internal test-only fixture API for opaque app state access.
 ///
 /// Compiled on the production library so shared fixture helpers can operate
-/// against production types without a duplicate `app_test_support` crate.
+/// against production types without a second compile of the app library.
 /// Shipped production callers must never import or call this module; access is
 /// enforced by `fixture_control_boundary_test`.
 #[doc(hidden)]

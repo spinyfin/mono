@@ -3,9 +3,8 @@
 //!
 //! Owns fake credentials, `TestServer` fixture constructors, recipe
 //! forwarding, worker/proposal helper-trait adapters, socket-peer confinement
-//! helpers, and suite preludes so `boss_engine_app`'s `app_test_support`
-//! library carries no fixture-recipe, `engine-test-support`, or `tempfile`
-//! normal dependencies.
+//! helpers, and suite preludes so the `boss_engine_app` library carries no
+//! fixture-recipe, `engine-test-support`, or `tempfile` normal dependencies.
 
 mod fixtures;
 mod proposal_support;

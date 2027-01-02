@@ -2,9 +2,8 @@
 //! background handoff, CI verbs, and confinement.
 //!
 //! Sources live in this folder and are reached with ordinary `mod`
-//! declarations. The suite links the compiled app fixture rlib
-//! (`:app_test_support` via `app-test-support`) rather than compiling
-//! production app sources.
+//! declarations. The suite links the compiled app library
+//! (through the `app-fixtures` facade) rather than recompiling app sources.
 
 mod helpers;
 pub(crate) use helpers::*;

@@ -1,10 +1,13 @@
 //! Test-only fixture controls and doubles operating on production runtime
 //! and service types.
 //!
-//! This crate intentionally links the production variants of
+//! The adapters here operate on the production variants of
 //! `live-worker-state`, `dispatch`, `worker-settings`, `core:runtime`,
-//! `execution-contracts`, `rpc-session-queue`, and `work-db` (no
-//! `*_test_support` feature flags or aliases).
+//! `execution-contracts`, `rpc-session-queue`, and `work-db`. The crate also
+//! depends on `engine-test-support` for neutral helpers, which transitively
+//! links the test-support variants of `core:runtime` and
+//! `execution-contracts`. Those are distinct crate identities with their own
+//! process globals.
 
 pub mod execution_doubles;
 

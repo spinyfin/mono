@@ -497,7 +497,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/engine/work-db:work-db"
             - "//tools/boss/engine/work-db:work_db_test_support"
           require:
@@ -514,7 +513,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/engine/work-db:work-db"
             - "//tools/boss/engine/work-db:work_db_test_support"
           require:
@@ -571,7 +569,6 @@ checks:
             - "//tools/boss/github_tracker:github_tracker_test"
             - "//tools/boss/engine/app:app"
             - "//tools/boss/engine/app:app_test"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/engine/app:frontend_session_test"
             - "//tools/boss/engine/app:coordinator_conversation_test"
             - "//tools/boss/engine/app:review_service_rpc_test"
@@ -631,7 +628,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/client:client"
           require:
             - "//tools/boss/bossctl-offline:src/lib.rs"
@@ -647,7 +643,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/client:client"
           require:
             - "//tools/boss/bossctl-offline:src/main.rs"

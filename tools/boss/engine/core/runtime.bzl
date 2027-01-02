@@ -196,7 +196,6 @@ APP_TEST_DEPS = TEST_DEPS + [
 # facades replace the source-level runtime/completion names.
 APP_FIXTURE_ALIASES = {
     "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
-    "//tools/boss/engine/app:app_test_support": "boss_engine_app",
     "//tools/boss/engine/service-fixture-adapters": "boss_engine_runtime",
     "//tools/boss/engine/completion-service-fixtures": "boss_engine_completion",
 }

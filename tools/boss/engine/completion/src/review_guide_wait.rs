@@ -111,13 +111,8 @@ impl crate::WorkerCompletionHandler {
 
 impl ReviewGuideWaits {
     fn now(&self) -> Instant {
-        {
-            let clock = self.0.lock().unwrap().clock.clone();
-            if let Some(now_fn) = clock {
-                return now_fn();
-            }
-        }
-        Instant::now()
+        let clock = self.0.lock().unwrap().clock.clone();
+        clock.map_or_else(Instant::now, |now_fn| now_fn())
     }
 
     /// [`crate::WorkerCompletionHandler::finish_review_guide_wait`] for a caller
