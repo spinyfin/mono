@@ -348,7 +348,9 @@ mod tests {
 
     // -----------------------------------------------------------
     // Worker-proposal seam (worker-proposal-api-replace-fragile-worker-to-engine-seams.md,
-    // implementation task 11): `automation_outcome_proposals_seam` teaches
+    // implementation task 11): proposal-first mode (permanently enabled in
+    // production now that `worker_proposals` and
+    // `automation_outcome_proposals_seam` are removed) teaches
     // `boss propose automation-outcome` instead of the legacy `automation:
     // task`/`automation: skip` markers, in both the triage preamble and
     // CLAUDE.md.

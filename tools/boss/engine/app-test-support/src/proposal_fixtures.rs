@@ -30,11 +30,9 @@ impl<S: ProposalServer> Default for WorkerFixture<S> {
 
 impl<S: ProposalServer> WorkerFixture<S> {
     pub fn new() -> Self {
-        let fx = Self::with_state(S::with_pr_state_checker(Arc::new(
+        Self::with_state(S::with_pr_state_checker(Arc::new(
             boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open),
-        )));
-        // Protocol acceptance tests use production defaults.
-        fx
+        )))
     }
 
     pub fn new_running() -> Self {

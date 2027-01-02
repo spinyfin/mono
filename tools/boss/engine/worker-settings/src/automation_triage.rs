@@ -93,10 +93,10 @@ impl TriageContext {
 /// empty string when `context` has nothing to report (the common case —
 /// most triage runs have no overlapping sibling activity).
 ///
-/// `seam_enabled` mirrors the `automation_outcome_proposals_seam` feature
-/// flag (see [`render_triage_preamble`]'s doc) — it decides whether the
+/// `seam_enabled` decides whether the
 /// duplicate-skip example teaches the legacy `automation: skip` marker or
-/// `boss propose automation-outcome --skip`.
+/// `boss propose automation-outcome --skip` (always `true` in production;
+/// see [`render_triage_preamble`]'s doc).
 fn render_context_block(context: &TriageContext, seam_enabled: bool) -> String {
     if context.in_flight.is_empty() && context.recently_merged.is_empty() {
         return String::new();
@@ -318,10 +318,10 @@ the latest call's outcome is used.\n"
 /// would be worse than none: "Already tracked: (none)" reads as licence to
 /// file, which is not the nudge this is for.
 ///
-/// `seam_enabled` mirrors the `automation_outcome_proposals_seam` feature
-/// flag (see [`render_triage_preamble`]'s doc) — it decides whether the
+/// `seam_enabled` decides whether the
 /// already-tracked skip example teaches the legacy `automation: skip`
-/// marker or `boss propose automation-outcome --skip`.
+/// marker or `boss propose automation-outcome --skip` (always `true` in
+/// production; see [`render_triage_preamble`]'s doc).
 fn render_already_tracked_section(
     siblings: &[boss_engine_storage_values::AutomationSiblingTask],
     seam_enabled: bool,
@@ -401,8 +401,9 @@ run.\n\n",
 /// mandate entirely (the engine worker-setup triage denylist is
 /// the suspenders to this belt).
 ///
-/// `automation_outcome_proposals_seam_enabled` mirrors the
-/// `automation_outcome_proposals_seam` feature flag — see
+/// `automation_outcome_proposals_seam_enabled` is permanently `true` in
+/// production (the `automation_outcome_proposals_seam` and `worker_proposals`
+/// flags have been removed) — see
 /// [`render_triage_preamble`]'s doc for what it gates; the same flag value
 /// must be threaded to both functions for one spawn so the worker's
 /// preamble and CLAUDE.md never disagree about which decision-declaration
@@ -642,10 +643,10 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 /// engine reads `worker_proposals` first, so the prompt asks only for
 /// `boss propose automation-outcome`.
 ///
-/// `automation_outcome_proposals_seam_enabled` mirrors the
-/// `automation_outcome_proposals_seam` feature flag — the same flag
-/// `completion::WorkerCompletionHandler::finalize_automation_triage`
-/// reads for the engine's read path,
+/// `automation_outcome_proposals_seam_enabled` is permanently `true` in
+/// production (the `automation_outcome_proposals_seam` and `worker_proposals`
+/// flags have been removed). It matches the engine read path in
+/// `completion::WorkerCompletionHandler::finalize_automation_triage`,
 /// threaded here so the two halves of the migration move together: a
 /// triage worker must never be taught a verb the engine won't yet read
 /// proposals-first for, and flipping the flag off must restore today's
