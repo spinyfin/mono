@@ -416,6 +416,30 @@ impl WorkerCompletionHandler {
         if self.worker_signalled_no_op(&execution.id) {
             return None;
         }
+        match self.work_db.execution_has_verified_push(&execution.id) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: verified_push read failed; \
+                     continuing other evidence checks",
+                );
+            }
+        }
+        match self.work_db.execution_pr_head_baseline_absorbed(&execution.id) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: pr_head_baseline_absorbed read failed; \
+                     continuing other evidence checks",
+                );
+            }
+        }
         match self.work_db.get_revision_stop_contributed_head(&execution.id) {
             Ok(Some(stamped)) => {
                 let stamped = stamped.trim();

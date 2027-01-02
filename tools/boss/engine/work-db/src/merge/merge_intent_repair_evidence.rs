@@ -9,24 +9,35 @@
 //! merge request to "changed beyond what the automatic fixes account for"
 //! although every commit since approval was pushed by a repair run.
 //!
-//! This module reads the run's own record instead. A run accounts for a commit
-//! only when it completed and its record shows the PR moving from a different
-//! starting commit to that one, and that start connects to approval through
-//! durable repair receipts, completed `pr_review:` findings revisions, or other
-//! verified runs. Archiving a repair revision afterwards does not hide what it
-//! pushed: the run row remains. Findings-revision links still require the
-//! revision task itself.
-//! Timing, branch names and the mere existence of a repair prove nothing: a
-//! run that cannot show its own push leaves the review gate in place and
-//! [`MergeIntentRepairEvidenceGap`] names the record that is missing.
+//! This module separates two questions: who pushed a commit and whether the
+//! run finished cleanly. A run accounts for a commit when either:
+//! - it completed and its execution record shows the PR moving from a
+//!   different, unabsorbed starting commit to that one, or
+//! - (with `merge_intent_failed_repair_push_evidence` enabled) a durable
+//!   `execution_verified_pushes` record confirmed by the engine at push time
+//!   shows that run moving the PR from a different, unabsorbed preceding
+//!   commit to that one, even if the run was later marked failed.
 //!
-//! Accounting for a commit is not approval. The caller still compares the
-//! repaired patch with the approved one before it merges anything.
+//! In either case, that preceding commit must connect to approval through
+//! durable repair receipts, accounted `pr_review:` findings revisions, or other
+//! verified runs. Archiving a repair revision afterwards does not hide what it
+//! pushed: the run and verified-push rows remain. Findings-revision links still
+//! require the revision task itself.
+//!
+//! Timing, branch names, worker claims, and the mere existence of a repair
+//! prove nothing: a run that cannot show its own verified push leaves the
+//! review gate in place and [`MergeIntentRepairEvidenceGap`] names the record
+//! that is missing alongside the broken chain's run id and status.
+//!
+//! Accounting for a commit is not approval. Required checks, AI review on the
+//! exact head, and the patch comparison still run before anything merges.
 
 use crate::*;
 use boss_protocol::MergeIntent;
 
 const ATTEMPT_TABLES: [&str; 2] = ["conflict_resolutions", "ci_remediations"];
+const TERMINAL_EXECUTION_SQL: &str =
+    "e.status NOT IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')";
 
 /// Repair attempts that belong to this merge request: started for its PR
 /// since the merge was requested. Binds `?1` work item, `?2` PR URL and `?3`
@@ -67,12 +78,46 @@ impl WorkDb {
         intent: &MergeIntent,
         head: &str,
     ) -> Result<Option<MergeIntentRepairEvidenceGap>> {
+        Ok(self
+            .merge_intent_broken_repair_chain(intent, head)?
+            .map(|broken| broken.gap))
+    }
+
+    /// Detailed diagnostic record when repairs ran for `intent` and none of
+    /// them accounts for `head`, identifying the run id, its status, and the
+    /// missing record where the chain broke.
+    pub fn merge_intent_broken_repair_chain(
+        &self,
+        intent: &MergeIntent,
+        head: &str,
+    ) -> Result<Option<MergeIntentBrokenRepairChain>> {
         let conn = self.connect()?;
         if crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)? {
             return Ok(None);
         }
-        gap(&conn, intent, head)
+        broken_chain(&conn, intent, head)
     }
+}
+
+/// Diagnostic details for a broken automatic-repair chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeIntentBrokenRepairChain {
+    /// Closest missing record at the current PR head (used for the card
+    /// explanation sentence).
+    pub gap: MergeIntentRepairEvidenceGap,
+    /// Execution id of the run where the chain broke, when a run row is
+    /// implicated (directly at `head`, at an upstream `start` commit, or the
+    /// latest unrecorded repair run).
+    pub run_id: Option<String>,
+    /// Stored status of `run_id` (for example `"failed"`, `"orphaned"`,
+    /// `"completed"`).
+    pub run_status: Option<String>,
+    /// Missing record on `run_id` itself (differs from `gap` when `gap` is
+    /// [`MergeIntentRepairEvidenceGap::RunStartUnaccounted`] and an upstream
+    /// run recorded that starting commit with an incomplete link).
+    pub broken_link_gap: MergeIntentRepairEvidenceGap,
+    /// Commit where `broken_link_gap` occurred.
+    pub broken_at_head: String,
 }
 
 /// The record missing between a merge request's approved commit and the PR's
@@ -80,22 +125,22 @@ impl WorkDb {
 /// repair runs recorded the commit, the closest miss is the one reported.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MergeIntentRepairEvidenceGap {
-    /// A completed repair run finished at the commit, but a push the engine
-    /// attributed to another worker arrived during the run and replaced the
-    /// commit it started from.
+    /// A repair run finished at the commit, but a push the engine attributed
+    /// to another worker arrived during the run and replaced the commit it
+    /// started from.
     RunStartReplaced,
-    /// A completed repair run finished at the commit and recorded no commit
-    /// it started from.
+    /// A repair run finished at the commit and recorded no commit it started
+    /// from.
     RunStartMissing,
     /// The run started at a commit outside the approved repair chain.
     RunStartUnaccounted { start: String },
-    /// A completed repair run finished at the commit, which its record says
-    /// the PR was already at when the run started.
+    /// A repair run finished at the commit, which its record says the PR was
+    /// already at when the run started.
     RunDidNotMoveHead,
     /// The only record of a fix pushing the commit is older than the PR's
     /// last removal from the merge queue (or than the merge request).
     RecordOutdated,
-    /// A repair run recorded the commit and did not complete.
+    /// A repair run recorded the commit without completing or proving its push.
     RunNotCompleted,
     /// Only a repair attempt that failed recorded the commit.
     AttemptFailed,
@@ -201,7 +246,7 @@ pub(crate) fn legacy_receipt_without_run_baseline(conn: &Connection, intent: &Me
 }
 
 /// Walk durable links backwards; cycles cannot manufacture an approved root.
-fn connected(
+pub(crate) fn connected(
     conn: &Connection,
     intent: &MergeIntent,
     head: &str,
@@ -227,11 +272,17 @@ fn connected(
     Ok(false)
 }
 
-/// What one run of a repair revision recorded about the commit it left the
-/// PR at.
+/// What one run of a repair revision recorded about a commit it moved (or left)
+/// the PR at.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct RunRecord {
-    completed: bool,
-    /// Finished since the merge was requested and since the PR last left the
+    run_id: String,
+    run_status: String,
+    /// True when the run completed cleanly OR when durable engine-verified
+    /// push evidence proved this run pushed `finish` (with the kill switch on).
+    push_proven: bool,
+    /// Recorded since the merge was requested and since the PR last left the
     /// merge queue.
     current: bool,
     start: Option<String>,
@@ -240,12 +291,12 @@ struct RunRecord {
 }
 
 impl RunRecord {
-    /// Why this run does not show pushing the commit it finished at, or
-    /// `None` when it does. The single rule both the accounting check and the
-    /// reported gap are read from.
+    /// Why this run does not show pushing `finish`, or `None` when it does.
+    /// The single rule both the accounting check and the reported gap are read
+    /// from.
     fn missing(&self) -> Option<MergeIntentRepairEvidenceGap> {
         use MergeIntentRepairEvidenceGap as Gap;
-        if !self.completed {
+        if !self.push_proven {
             return Some(Gap::RunNotCompleted);
         }
         if !self.current {
@@ -262,14 +313,30 @@ impl RunRecord {
     }
 }
 
-/// Every run of a repair revision for this request that recorded `head` as
-/// the commit it left the PR at. A pending or running attempt is left out:
-/// the request waits for it instead.
+fn map_run_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    Ok(RunRecord::builder()
+        .run_id(row.get::<_, String>(0)?)
+        .run_status(row.get::<_, String>(1)?)
+        .push_proven(row.get(2)?)
+        .current(row.get(3)?)
+        .maybe_start(row.get::<_, Option<String>>(4)?)
+        .start_replaced(row.get(5)?)
+        .finish(row.get::<_, String>(6)?)
+        .build())
+}
+
+/// Every run (or engine-verified push record) of a repair revision for this
+/// request that recorded `head` as the commit it placed the PR at. A pending
+/// or running attempt is left out: the request waits for it instead.
 fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Vec<RunRecord>> {
+    let head = head.trim();
+    let failed_push_enabled = crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)?;
     let mut runs = Vec::new();
     for table in ATTEMPT_TABLES {
         let mut stmt = conn.prepare(&format!(
-            "SELECT e.status = 'completed',
+            "SELECT e.id,
+                    e.status,
+                    e.status = 'completed',
                     e.finished_at IS NOT NULL
                       AND CAST(e.finished_at AS INTEGER) >= CAST(?3 AS INTEGER)
                       AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?5
@@ -284,30 +351,49 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                AND e.kind = 'revision_implementation'
                AND NULLIF(TRIM(e.pr_head_after), '') = ?4"
         ))?;
-        let rows = stmt.query_map(
-            params![
-                intent.work_item_id,
-                intent.pr_url,
-                intent.requested_at,
-                head.trim(),
-                intent.id
-            ],
-            |row| {
-                Ok(RunRecord {
-                    completed: row.get(0)?,
-                    current: row.get(1)?,
-                    start: row.get(2)?,
-                    start_replaced: row.get(3)?,
-                    finish: row.get(4)?,
-                })
-            },
-        )?;
-        for row in rows {
+        for row in stmt.query_map(
+            params![intent.work_item_id, intent.pr_url, intent.requested_at, head, intent.id],
+            map_run_record,
+        )? {
             runs.push(row?);
         }
+
+        if failed_push_enabled {
+            let mut verified = conn.prepare(&format!(
+                "SELECT e.id,
+                        e.status,
+                        1,
+                        p.recorded_at >= CAST(?3 AS INTEGER)
+                          AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?5
+                              AND mi.last_dequeue_at IS NOT NULL
+                              AND p.recorded_at < mi.last_dequeue_at),
+                        NULLIF(TRIM(p.head_before), ''),
+                        p.start_replaced != 0,
+                        TRIM(p.head_after)
+                 FROM {table} a
+                 JOIN work_executions e ON e.work_item_id = a.revision_task_id
+                 JOIN execution_verified_pushes p ON p.execution_id = e.id
+                 WHERE {ATTEMPT_IN_REQUEST}
+                   AND a.status NOT IN ('pending', 'running', 'deferred', 'predicted')
+                   AND e.kind = 'revision_implementation'
+                   AND {TERMINAL_EXECUTION_SQL}
+                   AND p.pr_url = ?2
+                   AND TRIM(p.head_after) = ?4"
+            ))?;
+            for row in verified.query_map(
+                params![intent.work_item_id, intent.pr_url, intent.requested_at, head, intent.id],
+                map_run_record,
+            )? {
+                runs.push(row?);
+            }
+        }
     }
+
+    let findings_sql = findings_revision_in_request();
     let mut findings = conn.prepare(&format!(
-        "SELECT e.status = 'completed',
+        "SELECT e.id,
+                e.status,
+                e.status = 'completed',
                 e.finished_at IS NOT NULL
                   AND CAST(e.finished_at AS INTEGER) >= CAST(?2 AS INTEGER)
                   AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
@@ -317,48 +403,146 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                 e.pr_head_baseline_absorbed != 0,
                 TRIM(e.pr_head_after)
          FROM tasks t JOIN work_executions e ON e.work_item_id = t.id
-         WHERE {findings}
+         WHERE {findings_sql}
            AND e.kind = 'revision_implementation'
-           AND e.status = 'completed'
-           AND NULLIF(TRIM(e.pr_head_after), '') = ?3",
-        findings = findings_revision_in_request(),
+           AND {TERMINAL_EXECUTION_SQL}
+           AND NULLIF(TRIM(e.pr_head_after), '') = ?3"
     ))?;
-    let rows = findings.query_map(
-        params![intent.work_item_id, intent.requested_at, head.trim(), intent.id],
-        |row| {
-            Ok(RunRecord {
-                completed: row.get(0)?,
-                current: row.get(1)?,
-                start: row.get(2)?,
-                start_replaced: row.get(3)?,
-                finish: row.get(4)?,
-            })
-        },
-    )?;
-    for row in rows {
+    for row in findings.query_map(
+        params![intent.work_item_id, intent.requested_at, head, intent.id],
+        map_run_record,
+    )? {
         runs.push(row?);
+    }
+
+    if failed_push_enabled {
+        let mut verified_findings = conn.prepare(&format!(
+            "SELECT e.id,
+                    e.status,
+                    1,
+                    p.recorded_at >= CAST(?2 AS INTEGER)
+                      AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
+                          AND mi.last_dequeue_at IS NOT NULL
+                          AND p.recorded_at < mi.last_dequeue_at),
+                    NULLIF(TRIM(p.head_before), ''),
+                    p.start_replaced != 0,
+                    TRIM(p.head_after)
+             FROM tasks t
+             JOIN work_executions e ON e.work_item_id = t.id
+             JOIN execution_verified_pushes p ON p.execution_id = e.id
+             WHERE {findings_sql}
+               AND e.kind = 'revision_implementation'
+               AND {TERMINAL_EXECUTION_SQL}
+               AND p.pr_url = ?5
+               AND TRIM(p.head_after) = ?3"
+        ))?;
+        for row in verified_findings.query_map(
+            params![intent.work_item_id, intent.requested_at, head, intent.id, intent.pr_url],
+            map_run_record,
+        )? {
+            runs.push(row?);
+        }
     }
     Ok(runs)
 }
 
-fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<MergeIntentRepairEvidenceGap>> {
-    let mut missing = Vec::new();
-    for run in runs_naming(conn, intent, head)? {
+#[derive(Clone)]
+struct BrokenLinkCandidate {
+    gap: MergeIntentRepairEvidenceGap,
+    run_id: String,
+    run_status: String,
+    broken_link_gap: MergeIntentRepairEvidenceGap,
+    broken_at_head: String,
+}
+
+fn deepest_unconnected_link(
+    conn: &Connection,
+    intent: &MergeIntent,
+    start: &str,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<Option<(String, String, MergeIntentRepairEvidenceGap, String)>> {
+    if !visiting.insert(start.to_owned()) {
+        return Ok(None);
+    }
+    let mut best: Option<(MergeIntentRepairEvidenceGap, String, String, String)> = None;
+    for run in runs_naming(conn, intent, start)? {
+        let candidate = if let Some(reason) = run.missing() {
+            Some((reason, run.run_id, run.run_status, start.to_owned()))
+        } else if let Some(prev) = run.start.as_deref() {
+            if let Some((deep_id, deep_status, deep_gap, deep_head)) =
+                deepest_unconnected_link(conn, intent, prev, visiting)?
+            {
+                Some((deep_gap, deep_id, deep_status, deep_head))
+            } else {
+                Some((
+                    MergeIntentRepairEvidenceGap::RunStartUnaccounted { start: prev.to_owned() },
+                    run.run_id,
+                    run.run_status,
+                    start.to_owned(),
+                ))
+            }
+        } else {
+            None
+        };
+        if let Some(cand) = candidate
+            && best.as_ref().is_none_or(|cur| cand.0 < cur.0)
+        {
+            best = Some(cand);
+        }
+    }
+    visiting.remove(start);
+    Ok(best.map(|(gap, id, status, at_head)| (id, status, gap, at_head)))
+}
+
+fn broken_chain(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<MergeIntentBrokenRepairChain>> {
+    let head_trimmed = head.trim();
+    let mut candidates: Vec<BrokenLinkCandidate> = Vec::new();
+    for run in runs_naming(conn, intent, head_trimmed)? {
         if let Some(reason) = run.missing() {
-            missing.push(reason);
+            candidates.push(BrokenLinkCandidate {
+                gap: reason.clone(),
+                run_id: run.run_id,
+                run_status: run.run_status,
+                broken_link_gap: reason,
+                broken_at_head: head_trimmed.to_owned(),
+            });
         } else if let Some(start) = run.start
             && !connected(conn, intent, &start, &mut std::collections::HashSet::new())?
         {
-            missing.push(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start });
+            let head_gap = MergeIntentRepairEvidenceGap::RunStartUnaccounted { start: start.clone() };
+            let (run_id, run_status, broken_link_gap, broken_at_head) =
+                match deepest_unconnected_link(conn, intent, &start, &mut std::collections::HashSet::new())? {
+                    Some(deep) => deep,
+                    None => (run.run_id, run.run_status, head_gap.clone(), head_trimmed.to_owned()),
+                };
+            candidates.push(BrokenLinkCandidate {
+                gap: head_gap,
+                run_id,
+                run_status,
+                broken_link_gap,
+                broken_at_head,
+            });
         }
     }
-    if let Some(closest) = missing.into_iter().min() {
-        return Ok(Some(closest));
+    if let Some(closest) = candidates
+        .into_iter()
+        .min_by(|a, b| (&a.gap, &a.broken_link_gap).cmp(&(&b.gap, &b.broken_link_gap)))
+    {
+        return Ok(Some(MergeIntentBrokenRepairChain {
+            gap: closest.gap,
+            run_id: Some(closest.run_id),
+            run_status: Some(closest.run_status),
+            broken_link_gap: closest.broken_link_gap,
+            broken_at_head: closest.broken_at_head,
+        }));
     }
+
+    let failed_push_enabled = crate::flags::merge_intent_failed_repair_push_evidence_enabled(conn)?;
     let scope = params![intent.work_item_id, intent.pr_url, intent.requested_at];
     let mut attempts = 0_u32;
     let mut naming_head = Vec::new();
     let mut recorded: Option<(i64, String)> = None;
+    let mut latest_run: Option<(i64, String, String)> = None;
     // One revision can serve more than one attempt; count each of its runs once.
     let mut runs_without_commit = std::collections::HashSet::new();
     for table in ATTEMPT_TABLES {
@@ -376,14 +560,24 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
         for row in rows {
             let (status, after, finished) = row?;
             attempts += 1;
-            if after.as_deref() == Some(head.trim()) {
+            if after.as_deref() == Some(head_trimmed) {
                 naming_head.push(status);
             } else if let Some(after) = after {
                 newest(&mut recorded, finished, after);
             }
         }
+        let verified_fallback = if failed_push_enabled {
+            "(SELECT TRIM(p.head_after) FROM execution_verified_pushes p
+               WHERE p.execution_id = e.id AND p.pr_url = ?2
+               ORDER BY p.id DESC LIMIT 1)"
+        } else {
+            "NULL"
+        };
         let mut stmt = conn.prepare(&format!(
-            "SELECT e.id, NULLIF(TRIM(e.pr_head_after), ''), COALESCE(CAST(e.finished_at AS INTEGER), 0)
+            "SELECT e.id,
+                    e.status,
+                    COALESCE(NULLIF(TRIM(e.pr_head_after), ''), {verified_fallback}),
+                    COALESCE(CAST(e.finished_at AS INTEGER), 0)
              FROM {table} a JOIN work_executions e ON e.work_item_id = a.revision_task_id
              WHERE {ATTEMPT_IN_REQUEST} AND {STARTED}
                AND e.kind = 'revision_implementation' AND e.finished_at IS NOT NULL"
@@ -391,15 +585,20 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
         let rows = stmt.query_map(scope, |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         for row in rows {
-            match row? {
-                (_, Some(after), finished) => newest(&mut recorded, finished, after),
-                (run, None, _) => {
-                    runs_without_commit.insert(run);
+            let (run_id, run_status, after, finished) = row?;
+            if latest_run.as_ref().is_none_or(|(at, _, _)| finished >= *at) {
+                latest_run = Some((finished, run_id.clone(), run_status));
+            }
+            match after {
+                Some(after) => newest(&mut recorded, finished, after),
+                None => {
+                    runs_without_commit.insert(run_id);
                 }
             }
         }
@@ -407,7 +606,7 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
     if attempts == 0 {
         return Ok(None);
     }
-    Ok(Some(match naming_head.as_slice() {
+    let gap = match naming_head.as_slice() {
         [] => MergeIntentRepairEvidenceGap::Unrecorded {
             last_recorded: recorded.map(|(_, sha)| sha),
             runs_without_commit: u32::try_from(runs_without_commit.len()).unwrap_or(u32::MAX),
@@ -417,6 +616,17 @@ fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<Mer
         // account for it only when its receipt is older than the PR's last
         // departure from the merge queue.
         _ => MergeIntentRepairEvidenceGap::RecordOutdated,
+    };
+    let (run_id, run_status) = match latest_run {
+        Some((_, id, status)) => (Some(id), Some(status)),
+        None => (None, None),
+    };
+    Ok(Some(MergeIntentBrokenRepairChain {
+        broken_link_gap: gap.clone(),
+        gap,
+        run_id,
+        run_status,
+        broken_at_head: head_trimmed.to_owned(),
     }))
 }
 

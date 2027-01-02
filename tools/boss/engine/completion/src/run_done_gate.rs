@@ -89,7 +89,8 @@ impl WorkerCompletionHandler {
                 || self
                     .staged_pr_urls
                     .get_entry(&execution.id)
-                    .is_some_and(|entry| entry.finalization_armed);
+                    .is_some_and(|entry| entry.finalization_armed)
+                || self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false);
             let (probe_text, fingerprint, proceed_outcome) = match bound_pr_url {
                 Some(_) if published => (
                     crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
@@ -155,6 +156,7 @@ impl WorkerCompletionHandler {
         // both reach — so a later quiet sweep cannot replay a stale
         // `no_pr` intent while we hold for a run_done declaration.
         self.retire_produce_pr_nudge(&execution.id);
+        self.retire_pre_push_unpublished_nudge(&execution.id);
         if self.work_db.list_attention_items(&execution.id).is_ok_and(|items| {
             items
                 .iter()
@@ -166,9 +168,16 @@ impl WorkerCompletionHandler {
                 waited_secs: 0,
             };
         }
+        let declaration_fingerprint = format!("run_done_undeclared:{}", execution.id);
         // Preserve delivery state on repeated sweeps; parked runs above
         // need human direction rather than another recurring question.
-        if self.background_children_tracker.intent(&execution.id).is_none() {
+        // Replace any non-declaration pre-push intent now that the bound PR
+        // deliverable is satisfied and only a terminal declaration is owed.
+        if self
+            .background_children_tracker
+            .intent(&execution.id)
+            .is_none_or(|intent| intent.fingerprint != declaration_fingerprint)
+        {
             // Binding a PR removes the produce-a-PR intent. Retain this question
             // even during the initial silence window: an idle prompt emits no
             // further Stop to advance the ladder.
@@ -176,7 +185,7 @@ impl WorkerCompletionHandler {
                 &execution.id,
                 BackgroundNudgeIntent {
                     probe_text: crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
-                    fingerprint: format!("run_done_undeclared:{}", execution.id),
+                    fingerprint: declaration_fingerprint,
                     bound_pr_url: Some(bound_pr_url.to_owned()),
                     proceed_outcome: StopOutcome::AwaitingRunDoneDeclaration {
                         reason: "waiting for a declaration".to_owned(),

@@ -126,20 +126,35 @@ macro_rules! stub_workspace_diff_verifier {
     () => {
         pub struct StubWorkspaceDiffVerifier {
             pub result: Result<bool, String>,
+            pub holds_pushed_commit: Result<bool, String>,
         }
 
         impl StubWorkspaceDiffVerifier {
             pub fn empty() -> Arc<Self> {
-                Arc::new(Self { result: Ok(true) })
+                Arc::new(Self {
+                    result: Ok(true),
+                    holds_pushed_commit: Ok(true),
+                })
             }
 
             pub fn dirty() -> Arc<Self> {
-                Arc::new(Self { result: Ok(false) })
+                Arc::new(Self {
+                    result: Ok(false),
+                    holds_pushed_commit: Ok(true),
+                })
+            }
+
+            pub fn without_pushed_commit() -> Arc<Self> {
+                Arc::new(Self {
+                    result: Ok(false),
+                    holds_pushed_commit: Ok(false),
+                })
             }
 
             pub fn err(message: &str) -> Arc<Self> {
                 Arc::new(Self {
                     result: Err(message.to_owned()),
+                    holds_pushed_commit: Err(message.to_owned()),
                 })
             }
         }
@@ -148,6 +163,10 @@ macro_rules! stub_workspace_diff_verifier {
         impl WorkspaceDiffVerifier for StubWorkspaceDiffVerifier {
             async fn is_workspace_contribution_empty(&self, _workspace_path: &Path) -> Result<bool> {
                 self.result.clone().map_err(anyhow::Error::msg)
+            }
+
+            async fn workspace_holds_pushed_commit(&self, _workspace_path: &Path, _commit_sha: &str) -> Result<bool> {
+                self.holds_pushed_commit.clone().map_err(anyhow::Error::msg)
             }
         }
     };

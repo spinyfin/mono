@@ -38,7 +38,7 @@ pub use merge_intent_continuation::{
     ActiveMergeRemediationReviewScope, MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus,
     MergeIntentReviewFixContext,
 };
-pub use merge_intent_repair_evidence::MergeIntentRepairEvidenceGap;
+pub use merge_intent_repair_evidence::{MergeIntentBrokenRepairChain, MergeIntentRepairEvidenceGap};
 pub use merge_intent_review_runs::{MergeIntentReviewRun, MergeIntentReviewRunKey};
 
 #[cfg(test)]

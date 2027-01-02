@@ -3,6 +3,8 @@ use boss_work_db::WorkDbTestCreators;
 mod append_fixes;
 #[path = "merge_intent_tests/base_freshness.rs"]
 mod base_freshness;
+#[path = "merge_intent_tests/failed_repair_push.rs"]
+mod failed_repair_push;
 #[path = "merge_intent_tests/queue_requeue.rs"]
 mod queue_requeue;
 

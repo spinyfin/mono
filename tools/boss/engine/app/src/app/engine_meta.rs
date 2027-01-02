@@ -485,6 +485,14 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: rpc::SetFeatureF
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_work_db::flags::MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE.name
+                && let Err(err) = server_state
+                    .work_db
+                    .set_merge_intent_failed_repair_push_evidence(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == crate::flags::HUMAN_TASK_PLACEMENT.name
                 && let Err(err) = server_state.work_db.set_human_task_placement(enabled)
             {
@@ -843,6 +851,14 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: rpc::UnsetFeat
             }
             if name == boss_work_db::flags::RUNBOOK_SURFACE.name
                 && let Err(err) = server_state.work_db.set_runbook_surface(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_work_db::flags::MERGE_INTENT_FAILED_REPAIR_PUSH_EVIDENCE.name
+                && let Err(err) = server_state
+                    .work_db
+                    .set_merge_intent_failed_repair_push_evidence(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

@@ -109,4 +109,8 @@ impl boss_engine_completion::WorkspaceDiffVerifier for EmptyProposalWorkspace {
     async fn is_workspace_contribution_empty(&self, _path: &std::path::Path) -> anyhow::Result<bool> {
         Ok(true)
     }
+
+    async fn workspace_holds_pushed_commit(&self, _path: &std::path::Path, _commit_sha: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
 }

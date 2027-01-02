@@ -1252,3 +1252,161 @@ async fn merge_intent_bounce_failed_batches_exhaust_with_durable_chain() {
     assert!(f.open_decision_chores().is_empty());
     assert!(f.github.merges().is_empty());
 }
+
+fn publish_failed_repair(f: &DeltaReviewScene, before: &str, after: &str, verified_push: bool) -> String {
+    publish(f, before, after);
+    let conn = f.db.connect().unwrap();
+    let (execution_id, revision_id): (String, String) = conn
+        .query_row(
+            "SELECT e.id, e.work_item_id FROM work_executions e
+             JOIN tasks t ON t.id = e.work_item_id
+             WHERE t.parent_task_id = ?1 AND e.kind = 'revision_implementation'
+             ORDER BY e.rowid DESC LIMIT 1",
+            [&f.candidate.work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(conn);
+    if verified_push {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        f.db.record_verified_execution_push_at(&execution_id, PR, after, now + 1)
+            .unwrap()
+            .expect("verified push recorded");
+    }
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = 'failed', last_error = 'failed after push' WHERE id = ?1",
+        [&execution_id],
+    )
+    .unwrap();
+    // Close the moot repair revision the way `retire_settled_remediation_attempts_for_clean_head`
+    // does on `settle_after_clean_probe_with_remediation_review`.
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&revision_id])
+        .unwrap();
+    execution_id
+}
+
+#[tokio::test]
+async fn merge_intent_bounce_continues_failed_repair_with_verified_push_and_gates_on_review_and_switch() {
+    let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
+
+    // 1. Proven push on a failed repair run + green CI + clean pair AI review -> merges FIXED.
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let original = f.standing().unwrap();
+    publish_failed_repair(&f, APPROVED, FIXED, true);
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &review,
+        Some(&dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert_eq!(dispatcher.dispatched(), vec![FIXED]);
+    assert!(f.github.merges().is_empty(), "must wait for AI review before merging");
+
+    apply_batch_verdict(&f.db, &f.candidate.work_item_id, PR, FIXED, false);
+    assert_eq!(f.standing().unwrap().id, original.id);
+    assert_eq!(f.standing().unwrap().approved_head_sha.as_deref(), Some(FIXED));
+    f.observe(FIXED, "success");
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &review,
+        Some(&dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.github.merges(), vec![FIXED]);
+
+    // 2. Proven push on a failed repair run + review findings -> does not merge.
+    let with_findings = DeltaReviewScene::new(APPROVED, FIXED);
+    publish_failed_repair(&with_findings, APPROVED, FIXED, true);
+    let findings_dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &with_findings.db,
+        &with_findings.candidate,
+        &with_findings.github,
+        &review,
+        Some(&findings_dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    apply_batch_verdict(
+        &with_findings.db,
+        &with_findings.candidate.work_item_id,
+        PR,
+        FIXED,
+        true,
+    );
+    with_findings.observe(FIXED, "success");
+    settle_with_delta_options(
+        &with_findings.db,
+        &with_findings.candidate,
+        &with_findings.github,
+        &review,
+        Some(&findings_dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert!(with_findings.github.merges().is_empty());
+
+    // 3. Failed repair run without proven push -> ends as HumanOrUnknownChanges and logs run_id & status.
+    let log = boss_work_db::test_support::TraceLog::default();
+    let _guard = log.install();
+    let unproven = DeltaReviewScene::new(APPROVED, FIXED);
+    let failed_exec_id = publish_failed_repair(&unproven, APPROVED, FIXED, false);
+    unproven.probe_with_prior_review(FIXED, "success");
+    let unproven_dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &unproven.db,
+        &unproven.candidate,
+        &unproven.github,
+        &review,
+        Some(&unproven_dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert!(unproven.standing().is_none());
+    assert!(unproven.github.merges().is_empty());
+    assert!(log.has(&[
+        "merge intent: no automatic fix accounts for the PR head",
+        &failed_exec_id,
+        "failed",
+        "run_not_completed",
+    ]));
+
+    // 4. Kill switch off restores refusal even with a proven push.
+    let switched_off = DeltaReviewScene::new(APPROVED, FIXED);
+    publish_failed_repair(&switched_off, APPROVED, FIXED, true);
+    switched_off
+        .db
+        .set_merge_intent_failed_repair_push_evidence(false)
+        .unwrap();
+    switched_off.probe_with_prior_review(FIXED, "success");
+    let off_dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &switched_off.db,
+        &switched_off.candidate,
+        &switched_off.github,
+        &review,
+        Some(&off_dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert!(switched_off.standing().is_none());
+    assert!(switched_off.github.merges().is_empty());
+}

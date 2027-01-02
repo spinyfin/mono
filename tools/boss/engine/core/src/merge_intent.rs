@@ -390,34 +390,46 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     })
 }
 
-/// Repairs ran and none accounts for `head`: say which record is missing in
-/// the sentence stored with the ended request, so the owner (and whoever
-/// reads the row later) can tell an outside edit from a repair whose record
-/// is incomplete. The request ends either way; failing to read the record
-/// only leaves the sentence as it was.
-fn name_missing_repair_evidence(db: &WorkDb, intent: &MergeIntent, head: &str, end: &mut MergeIntentEnd) {
-    match db.merge_intent_repair_evidence_gap(intent, head) {
-        Ok(Some(gap)) => {
+/// Repairs ran and none accounts for `head`: log the broken-chain run id, its
+/// status, and the missing record, and return the explanation sentence stored
+/// with the ended request so the owner (and whoever reads the row later) can
+/// tell an outside edit from a repair whose record is incomplete.
+pub(super) fn log_and_describe_broken_repair_chain(db: &WorkDb, intent: &MergeIntent, head: &str) -> Option<String> {
+    match db.merge_intent_broken_repair_chain(intent, head) {
+        Ok(Some(broken)) => {
             tracing::warn!(
                 work_item_id = %intent.work_item_id,
                 pr_url = %intent.pr_url,
                 approved_head = intent.approved_head_sha.as_deref().unwrap_or_default(),
                 head,
-                missing = gap.code(),
+                run_id = broken.run_id.as_deref().unwrap_or("none"),
+                run_status = broken.run_status.as_deref().unwrap_or("none"),
+                broken_at_head = %broken.broken_at_head,
+                missing = broken.broken_link_gap.code(),
+                head_missing = broken.gap.code(),
                 "merge intent: no automatic fix accounts for the PR head",
             );
-            if let Some(detail) = end.detail.as_mut() {
-                detail.push(' ');
-                detail.push_str(&gap.sentence(head));
-            }
+            Some(broken.gap.sentence(head))
         }
-        Ok(None) => {}
-        Err(err) => tracing::warn!(
-            work_item_id = %intent.work_item_id,
-            pr_url = %intent.pr_url,
-            ?err,
-            "merge intent: could not read which repair record is missing",
-        ),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %intent.work_item_id,
+                pr_url = %intent.pr_url,
+                ?err,
+                "merge intent: could not read which repair record is missing",
+            );
+            None
+        }
+    }
+}
+
+fn name_missing_repair_evidence(db: &WorkDb, intent: &MergeIntent, head: &str, end: &mut MergeIntentEnd) {
+    if let Some(sentence) = log_and_describe_broken_repair_chain(db, intent, head)
+        && let Some(detail) = end.detail.as_mut()
+    {
+        detail.push(' ');
+        detail.push_str(&sentence);
     }
 }
 

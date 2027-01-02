@@ -286,7 +286,19 @@ pub(crate) fn clear_resolved_signal_in_tx(
     if ci {
         conn.execute("DELETE FROM ci_inflight_observations WHERE work_item_id = ?1", [item])?;
     }
-    if !task_transitioned && !retire && !signal_cleared && !label_cleared {
+    // Ended attempts can also leave behind revisions that are now moot (for
+    // example when a repair run pushed a fix that resolved CI/mergeability on
+    // an already-ended attempt and was then marked failed, leaving its child
+    // revision in `blocked: worker_failed`). Compute before the no-op early
+    // return so `retire_settled_remediation_attempts_for_clean_head` closes
+    // moot open repair revisions even when the parent was already `in_review`.
+    let prefix = if ci {
+        CREATED_VIA_CI_FIX_PREFIX
+    } else {
+        CREATED_VIA_MERGE_CONFLICT_PREFIX
+    };
+    let revisions = crate::conflict_res::open_revisions_of_ended_attempts(conn, table, prefix, "", item)?;
+    if !task_transitioned && !retire && !signal_cleared && !label_cleared && revisions.is_empty() {
         tracing::info!(
             work_item_id = item,
             pr_url = pr,
@@ -308,17 +320,6 @@ pub(crate) fn clear_resolved_signal_in_tx(
     if !ci || queue {
         mark_active_trunk_intent_awaiting_resubmit_in_tx(conn, item, from)?;
     }
-    // Ended attempts can also leave behind revisions that are now moot.
-    // The sweep covers succeeded and abandoned rows this pass just wrote,
-    // and failed attempts whose revisions were never closed. Same query as
-    // the CI/conflict poller's open-revision listing, so the two cannot
-    // diverge on what "open revision of an ended attempt" means.
-    let prefix = if ci {
-        CREATED_VIA_CI_FIX_PREFIX
-    } else {
-        CREATED_VIA_MERGE_CONFLICT_PREFIX
-    };
-    let revisions = crate::conflict_res::open_revisions_of_ended_attempts(conn, table, prefix, "", item)?;
     for id in revisions {
         close_revision(conn, pending, &id, actor)?;
     }

@@ -8,6 +8,7 @@ pub(crate) mod execution_query;
 pub(crate) mod execution_retention;
 pub(crate) mod execution_wait_resume;
 pub(crate) mod executions_runs;
+pub(crate) mod verified_pushes;
 pub(crate) mod worker_stops;
 
 pub use execution_bookmarks::RecoverySource;
@@ -26,6 +27,7 @@ pub use execution_retention::{
 };
 pub use execution_wait_resume::WaitResumeRecord;
 pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
+pub use verified_pushes::ExecutionVerifiedPush;
 
 #[cfg(test)]
 mod execution_guardrails_tests;

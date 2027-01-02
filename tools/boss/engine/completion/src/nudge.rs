@@ -821,6 +821,10 @@ impl WorkerCompletionHandler {
                 StaleNoPr::StillNoPr => {}
                 StaleNoPr::Handled(outcome) => return outcome,
             }
+        } else if Self::is_pre_push_unpublished_fingerprint(&intent.fingerprint)
+            && self.execution_has_published_push_evidence(&execution)
+        {
+            return self.redirect_stale_pre_push_revision_intent(&execution).await;
         }
 
         // Consult the probe and horizon directly first. When the outcome is
@@ -1005,6 +1009,10 @@ impl WorkerCompletionHandler {
                 StaleNoPr::StillNoPr => {}
                 StaleNoPr::Handled(outcome) => return outcome,
             }
+        } else if Self::is_pre_push_unpublished_fingerprint(&replay.fingerprint)
+            && self.execution_has_published_push_evidence(&execution)
+        {
+            return self.redirect_stale_pre_push_revision_intent(&execution).await;
         }
         let outcome = self
             .nudge_or_park(
@@ -1329,6 +1337,57 @@ impl WorkerCompletionHandler {
         self.drop_owed_nudge_matching(execution_id, NO_PR_FINGERPRINT);
         self.nudge_breaker
             .forget_if_fingerprint(execution_id, NO_PR_FINGERPRINT);
+    }
+
+    pub(super) fn is_pre_push_unpublished_fingerprint(fingerprint: &str) -> bool {
+        fingerprint.starts_with("nocontribution:")
+            || fingerprint.starts_with("push_existing:")
+            || fingerprint.starts_with("completion-inconclusive:")
+    }
+
+    pub(super) fn execution_has_published_push_evidence(&self, execution: &crate::work::WorkExecution) -> bool {
+        self.staged_pr_urls
+            .get_entry(&execution.id)
+            .is_some_and(|entry| entry.finalization_armed)
+            || self.work_db.execution_has_verified_push(&execution.id).unwrap_or(false)
+    }
+
+    /// Retire any retained pre-push revision nudge ("you haven't pushed to the
+    /// PR yet") once the engine has verified push evidence for `execution_id`,
+    /// so a later quiet sweep cannot trip `fail_for_unproductive_nudges` on a
+    /// stale pre-push premise.
+    pub(super) fn retire_pre_push_unpublished_nudge(&self, execution_id: &str) {
+        let Some(fingerprint) = self
+            .background_children_tracker
+            .intent(execution_id)
+            .map(|intent| intent.fingerprint)
+            .filter(|fp| Self::is_pre_push_unpublished_fingerprint(fp))
+        else {
+            return;
+        };
+        self.background_children_tracker.forget_intent(execution_id);
+        self.drop_owed_nudge_matching(execution_id, &fingerprint);
+        self.nudge_breaker.forget_if_fingerprint(execution_id, &fingerprint);
+    }
+
+    async fn redirect_stale_pre_push_revision_intent(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> Option<StopOutcome> {
+        self.retire_pre_push_unpublished_nudge(&execution.id);
+        tracing::info!(
+            execution_id = %execution.id,
+            "auto-nudge: dropping retained pre-push revision intent — push evidence is now recorded",
+        );
+        if self.feature_flags.worker_terminal_policy().inference_recovery_only {
+            return Some(Box::pin(self.recheck_for_pr(&execution.id)).await);
+        }
+        if let Some(pr_url) = self.resolve_bound_pr_url(execution)
+            && matches!(self.work_db.execution_run_done_outcome(&execution.id), Ok(None))
+        {
+            return Some(self.await_run_done_declaration(execution, &pr_url, false).await);
+        }
+        None
     }
 
     /// If a retained produce-a-PR intent is contradicted by a verified

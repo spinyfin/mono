@@ -187,18 +187,26 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Only association-verified publication evidence may lift the sync veto.
+    /// Only association-verified publication evidence (or an engine-verified
+    /// commit push recorded after the latest blocker) may lift the sync veto.
     pub(super) fn stale_blocker_yields_to_primary_delivery(&self, execution: &crate::work::WorkExecution) -> bool {
         if !self
             .feature_flags
             .is_enabled(boss_feature_flags::HONOR_BLOCKED_DECLARATIONS_FLAG)
-            || !Self::primary_delivery_kind(execution)
         {
             return false;
         }
         let Ok(latest_blocker) = self.latest_blocker_epoch(execution) else {
             return false;
         };
+        if let Ok(Some(push)) = self.work_db.latest_verified_execution_push(&execution.id)
+            && latest_blocker.is_none_or(|blocked_at| push.recorded_at > blocked_at)
+        {
+            return true;
+        }
+        if !Self::primary_delivery_kind(execution) {
+            return false;
+        }
         if let Some(entry) = self.staged_pr_urls.get_entry(&execution.id) {
             let published_at = entry.staged_epoch;
             if entry.branch_verified

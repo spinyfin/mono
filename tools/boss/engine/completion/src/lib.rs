@@ -187,6 +187,7 @@ pub use run_report_limit::{REPORT_LIMIT_DEADLINE_SECS, ReportLimitOutcome};
 mod signal_hold;
 mod stop;
 mod teardown;
+mod verified_push;
 mod worker_signals;
 pub use worker_signals::{
     EffortEscalationFinalizeOutcome, LEGACY_EFFORT_ESCALATION_MARKER_FINGERPRINT, PROBE_LEGACY_EFFORT_ESCALATION_MARKER,
@@ -485,6 +486,11 @@ pub trait WorkspaceDiffVerifier: Send + Sync {
     /// Errors mean the workspace could not be verified and must refuse a
     /// no-op completion.
     async fn is_workspace_contribution_empty(&self, workspace_path: &Path) -> Result<bool>;
+
+    /// Returns `true` only when `commit_sha` is present in `workspace_path`'s
+    /// working-copy ancestry (`::@`), proving this leased workspace holds the
+    /// commit observed on the pull request branch.
+    async fn workspace_holds_pushed_commit(&self, workspace_path: &Path, commit_sha: &str) -> Result<bool>;
 }
 
 /// Production verifier for [`WorkspaceDiffVerifier`].
@@ -525,6 +531,24 @@ impl WorkspaceDiffVerifier for CommandWorkspaceDiffVerifier {
         })
         .await
         .context("workspace contribution check timed out")?
+    }
+
+    async fn workspace_holds_pushed_commit(&self, workspace_path: &Path, commit_sha: &str) -> Result<bool> {
+        use boss_engine_recovery::execution_bookmark::{Jj, LocalJj};
+
+        let sha = commit_sha.trim();
+        if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid commit SHA for workspace push verification: `{sha}`");
+        }
+        let revset = format!("present({sha}) & ::@");
+        tokio::time::timeout(WORKSPACE_CONTRIBUTION_CHECK_TIMEOUT, async {
+            let matched = LocalJj
+                .run(workspace_path, &["log", "-r", &revset, "--no-graph", "-T", "commit_id"])
+                .await?;
+            Ok(!matched.trim().is_empty())
+        })
+        .await
+        .context("workspace push verification timed out")?
     }
 }
 
