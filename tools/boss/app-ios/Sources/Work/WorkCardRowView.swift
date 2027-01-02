@@ -93,7 +93,7 @@ struct WorkCardRowView: View {
         }
     }
 
-    /// Preserve the existing question-summary limits outside accessibility sizes.
+    /// Question summaries keep their line limits at ordinary text sizes and wrap freely at accessibility sizes.
     private var questionSummaryAllowsWrapping: Bool {
         dynamicTypeSize.isAccessibilitySize
     }
@@ -114,7 +114,7 @@ struct WorkCardRowView: View {
             Text(lead)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(nil)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : nil)
         }
         if let activity = card.activities.first {
             activityChip(

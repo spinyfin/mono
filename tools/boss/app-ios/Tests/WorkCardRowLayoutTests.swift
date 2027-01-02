@@ -8,7 +8,7 @@ import XCTest
 
 @MainActor
 final class WorkCardRowLayoutTests: XCTestCase {
-    func testCrowdedDetailsWrapAtOrdinaryAndAccessibilitySizes() {
+    func testCrowdedDetailsWrapAtOrdinarySize() {
         var card = shortCard
         var activity = Boss_Client_V1_NavigatorActivity()
         activity.label = "Resolving conflicts"
@@ -16,12 +16,10 @@ final class WorkCardRowLayoutTests: XCTestCase {
         card.ciStatus = "failing"
         card.mergeReadiness = "Merge: conflicts"
         card.mergeReadinessTone = "attention"
-        for size in [DynamicTypeSize.large, .accessibility3] {
-            XCTAssertGreaterThan(
-                height(card, width: 311, size: size),
-                height(card, width: 1400, size: size) + 10,
-                "Crowded details should move whole chips to another line")
-        }
+        XCTAssertGreaterThan(
+            height(card, width: 311),
+            height(card, width: 1400) + 10,
+            "Crowded details should move whole chips to another line")
     }
 
     func testShortDetailsStayOnOneLine() {

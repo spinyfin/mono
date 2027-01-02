@@ -202,16 +202,13 @@ struct FixtureBoardTransport: BoardTransport {
         var cards = Self.fixtureCards(productID: productID)
         let includeQuestions = capabilities.contains(BoardCapabilities.ownerQuestions)
         switch scene {
-        case .tabsInProgress:
-            let labelRows = ["task-ios-board", "task-nav-order", "task-ci-flake"]
-            cards = cards.filter { labelRows.contains($0.rootID) }
         case .reviewBothSections:
             cards = Array(Self.questionCards(productID: productID).prefix(2)) + cards
         case .reviewQuestionsOnly:
             cards = Array(Self.questionCards(productID: productID).prefix(4))
         case .reviewEmpty:
             cards = []
-        case .reviewReadyOnly, .reviewNoCapability:
+        case .tabsInProgress, .reviewReadyOnly, .reviewNoCapability:
             break
         case .questionYesNo, .questionYesNoWait, .questionMultipleChoice, .questionPerItemChoice,
             .questionPerItemComplete, .questionCreatePrereq, .questionLinkPrereq, .questionPreparing,
@@ -779,7 +776,7 @@ struct FixtureBoardTransport: BoardTransport {
                 shortID: 1602,
                 title: "Resolve lockfile conflicts after updating gRPC Swift dependencies",
                 section: .working,
-                sortKey: "1-0000",
+                sortKey: "1-0004",
                 reason: "Rebasing onto the updated base branch after dependency changes",
                 prNumber: 1461,
                 ciStatus: "passing",
@@ -1041,6 +1038,7 @@ struct FixtureBoardTransport: BoardTransport {
         var detailsGuide = ready.first { $0.rootID == Self.readyGuideRootID }!
         detailsGuide.rootID = Self.detailsGuideRootID
         detailsGuide.section = .working
+        detailsGuide.sortKey = "1-0009"
         detailsGuide.merge.state = .droppedOut
         detailsGuide.merge.detail = "The previous merge request ended; ready to retry."
         return working + ready + [detailsGuide]
