@@ -75,7 +75,6 @@ fn classify_review_section_for_family(
     waiting_in_ready: bool,
     actionable_human_task: bool,
 ) -> Option<ReviewSection> {
-    let writer_live = task.has_in_progress_revision && !task.in_revision_blocked_only;
     if has_open_owner_question(task) {
         return Some(ReviewSection::NeedsAttention);
     }
