@@ -1252,6 +1252,60 @@ fn leftovers() -> Leftovers {
         .build()
 }
 
+/// Save `count` pieces of `later` work on a delivered PR and return their
+/// candidate ids. Each URL files one follow-up when accepted.
+fn saved_leftovers(count: usize) -> (tempfile::TempDir, WorkDb, String, Vec<String>) {
+    let (dir, db) = crate::test_support::open_db();
+    let product = crate::test_support::create_product(&db);
+    let origin = crate::test_support::create_active_chore(&db, &product, "Move the readers");
+    let execution = crate::test_support::create_execution_started_now(&db, &origin);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status = 'running'", [])
+        .unwrap();
+    let mut ids = Vec::new();
+    let labels = ["report", "export", "cache"];
+    for (index, label) in labels.iter().take(count).enumerate() {
+        let summary = format!("Leave the {label} readers for later");
+        let payload = boss_protocol::DeferredScopeProposalPayload::builder()
+            .category(boss_protocol::DeferredScopeCategory::Later)
+            .summary(&summary)
+            .reason("Kept this PR focused")
+            .proposed_outcome(ProposedOutcome::File {
+                parts: vec![FollowupPart {
+                    title: format!("Move the {label} readers"),
+                    brief: format!("Move the {label} readers as described."),
+                    fits_one_pr: true,
+                }],
+            })
+            .build();
+        let id = db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution,
+                work_item_id: &origin,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: &format!("defer-{index}"),
+            })
+            .unwrap()
+            .unwrap()
+            .proposal
+            .applied_ref
+            .unwrap();
+        ids.push(id);
+    }
+    db.record_worker_pr_completion(
+        &execution,
+        LEFT_OUT_PR,
+        None,
+        None,
+        WorkerPrCompletionTarget::InReview,
+        None,
+    )
+    .unwrap();
+    (dir, db, origin, ids)
+}
+
 fn deliver(fixture: &Leftovers) {
     fixture
         .db
@@ -1973,4 +2027,65 @@ fn failed_legacy_approval_rolls_back_its_tasks_and_keeps_other_approvals() {
             .accepted_task_id
             .is_none()
     );
+}
+
+#[test]
+fn leftover_card_wording_and_bulk_labels_follow_the_saved_item_count() {
+    let cases: [(usize, Vec<String>, &str); 2] = [
+        (
+            1,
+            Vec::new(),
+            "Pick what happens to the item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.",
+        ),
+        (
+            2,
+            vec!["File all".into(), "Drop all".into(), SCOPE_BULK_FIX_ALL.into()],
+            "Pick what happens to each item this PR leaves out: file a follow-up, drop it, or fix it in this PR. Each choice says what it does.",
+        ),
+    ];
+    for (count, expected_bulk, expected_explanation) in cases {
+        let (_dir, db, origin, ids) = saved_leftovers(count);
+        assert_eq!(
+            db.check_left_out_work_before_merge(&origin).unwrap(),
+            LeftOutMergeState::NeedsDecision
+        );
+        let questions = db.list_operator_questions(&origin).unwrap();
+        assert_eq!(questions.len(), 1);
+        let question = &questions[0].question;
+        let OperatorAnswerType::PerItemChoice { items, bulk_labels, .. } = &question.answer_type else {
+            panic!("expected a per-item card, got {:?}", question.answer_type);
+        };
+        assert_eq!(items.len(), count);
+        let mut item_ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        item_ids.sort_unstable();
+        let mut expected_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        expected_ids.sort_unstable();
+        assert_eq!(item_ids, expected_ids);
+        assert_eq!(bulk_labels, &expected_bulk);
+        assert_eq!(question.explanation, expected_explanation);
+    }
+}
+
+#[test]
+fn one_item_left_out_card_accepts_a_bare_choice_answer() {
+    let (_dir, db, origin, ids) = saved_leftovers(1);
+    assert_eq!(
+        db.check_left_out_work_before_merge(&origin).unwrap(),
+        LeftOutMergeState::NeedsDecision
+    );
+    let question = db.list_operator_questions(&origin).unwrap().remove(0).question;
+    let open_pr = crate::pr_state::StaticPrStateChecker(crate::pr_state::PrOpenState::Open);
+    db.answer_operator_question_with(
+        &question.id,
+        OperatorAnswer::MultipleChoice {
+            value: LEFT_OUT_FILE.into(),
+        },
+        &open_pr,
+    )
+    .unwrap();
+    let filed = created_via(&db, "candidate:%");
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0].name, "Move the report readers");
+    let candidate = db.get_candidate(&ids[0]).unwrap().unwrap();
+    assert_eq!(candidate.accepted_task_id.as_deref(), Some(filed[0].id.as_str()));
 }

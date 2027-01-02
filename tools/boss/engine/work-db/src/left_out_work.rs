@@ -797,6 +797,22 @@ pub(crate) fn is_left_out_card(answer_type: &OperatorAnswerType) -> bool {
     matches!(answer_type, OperatorAnswerType::PerItemChoice { choices, .. } if is_left_out_choices(choices))
 }
 
+/// A bare offered choice on a left-out card answers every item with it. One
+/// item carries no bulk labels for `canonical_answer` to fold against, so the
+/// left-out path resolves it here.
+pub(crate) fn canonicalize_answer(answer_type: &OperatorAnswerType, answer: OperatorAnswer) -> OperatorAnswer {
+    if let (OperatorAnswerType::PerItemChoice { items, choices, .. }, OperatorAnswer::MultipleChoice { value }) =
+        (answer_type, &answer)
+        && is_left_out_choices(choices)
+        && choices.contains(value)
+    {
+        return OperatorAnswer::PerItemChoice {
+            choices: items.iter().map(|item| (item.id.clone(), value.clone())).collect(),
+        };
+    }
+    answer
+}
+
 /// What a card item says about the work, for the brief of whatever is filed.
 pub(crate) fn item_context(item: &OperatorChoiceItem) -> String {
     [item.summary.as_deref(), item.evidence.as_deref()]
