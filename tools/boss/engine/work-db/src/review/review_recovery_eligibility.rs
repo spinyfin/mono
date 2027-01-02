@@ -116,13 +116,7 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///
 /// - a standing merge request with pre-merge review history has an observed
 ///   head with no batch or verdict, including a merge-flow push after an older
-///   review completed successfully. This standing-request disjunct is gated by
-///   the `merge_review_standing_request_readmission` kill switch; or
-/// - an active merge request authorises a current-head review for an observed
-///   head that previously recorded `skipped_cycle_cap` (this authorised-and-capped
-///   arm admits even when `merge_review_standing_request_readmission` is off;
-///   turning that flag off leaves only this arm and the two batch-state arms
-///   below); or
+///   review completed successfully; or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
@@ -195,18 +189,6 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
             CROSS JOIN tasks requested ON requested.id = intent.work_item_id
             WHERE intent.status = 'active' AND +requested.pr_url = intent.pr_url
               AND NULLIF(TRIM(requested.pr_head_sha), '') IS NOT NULL
-              AND (
-                  {standing_request_readmission}
-                  OR (
-                      {authorizes_requested_head}
-                      AND EXISTS (
-                          SELECT 1 FROM pr_review_verdicts capped
-                          WHERE capped.work_item_id = requested.id
-                            AND capped.head_sha = requested.pr_head_sha
-                            AND capped.gate_outcome = '{skipped_cycle_cap}'
-                      )
-                  )
-              )
               AND (EXISTS (SELECT 1 FROM pr_review_batches prior
                       WHERE prior.cycle_root_id = requested.id AND prior.phase = 'pre_merge'
                         AND prior.pr_url = requested.pr_url)
@@ -224,6 +206,5 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
         stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
         skipped_cycle_cap = crate::review_verdicts::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         skips = crate::review_verdicts::skipped_gate_outcomes_sql(),
-        standing_request_readmission = super::merge_review_admission_policy::ENABLED_SQL,
     )
 }

@@ -42,7 +42,6 @@ impl WorkDb {
         payload_json: &str,
         github: &dyn GhRunner,
         jobs: &dyn QueueCiJobVerifier,
-        resolve_unkeyed_jobs: bool,
     ) -> Result<Option<VerifiedQueueCi>> {
         let payload: RunDoneProposalPayload = serde_json::from_str(payload_json)?;
         if payload.outcome != RunDoneOutcome::Delivered {
@@ -64,7 +63,7 @@ impl WorkDb {
             .context(queue_ci_evidence::REQUIRED)?;
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            verify(github, jobs, &attempt, evidence, resolve_unkeyed_jobs),
+            verify(github, jobs, &attempt, evidence),
         )
         .await
         .context("timed out checking current head CI; retry after provider access recovers")?
@@ -85,7 +84,6 @@ async fn verify(
     jobs: &dyn QueueCiJobVerifier,
     attempt: &CiRemediation,
     evidence: &QueueCiEvidence,
-    resolve_unkeyed_jobs: bool,
 ) -> Result<VerifiedQueueCi> {
     let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(&attempt.pr_url).context("invalid PR URL")?;
     let prefix = format!("repos/{owner}/{repo}");
@@ -116,7 +114,7 @@ async fn verify(
         "Resolve the failing queue jobs before using head CI evidence"
     );
     for check in captured {
-        let key = captured_job_key(jobs, &check, resolve_unkeyed_jobs).await?;
+        let key = captured_job_key(jobs, &check).await?;
         for url in passing_job_urls(&check, &key, &statuses, &checks)? {
             jobs.verify_job(url, &key, &evidence.verified_head_sha).await?;
         }
@@ -166,11 +164,10 @@ fn verify_refs(pr: &Value, main: &Value, evidence: &QueueCiEvidence) -> Result<(
 /// captured build, else from the engine-captured status context, which
 /// Buildkite publishes as `buildkite/<pipeline>/<step>`. Either way
 /// `verify_job` still requires that step to pass in full on the head build.
-async fn captured_job_key(jobs: &dyn QueueCiJobVerifier, captured: &Value, resolve_unkeyed: bool) -> Result<String> {
+async fn captured_job_key(jobs: &dyn QueueCiJobVerifier, captured: &Value) -> Result<String> {
     if let Some(key) = captured["job_key"].as_str().filter(|key| !key.is_empty()) {
         return Ok(key.to_owned());
     }
-    ensure!(resolve_unkeyed, "CI proof requires a captured stable Buildkite job key");
     let url = captured["target_url"].as_str().unwrap_or_default();
     let pipeline = boss_github::buildkite_url::pipeline(url)
         .and_then(|source| source.rsplit('/').next())

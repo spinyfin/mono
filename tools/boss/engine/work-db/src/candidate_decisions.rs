@@ -154,7 +154,6 @@ pub fn create_task_from_candidate_in_transaction(
     id: &str,
     actor: &str,
     autostart: bool,
-    classified_routing: bool,
     choice: CandidatePlacementChoice<'_>,
 ) -> Result<Task> {
     let candidate = get_candidate_in_tx(tx, id)?.context("candidate not found")?;
@@ -253,7 +252,7 @@ pub fn create_task_from_candidate_in_transaction(
         )?,
     };
     anyhow::ensure!(
-        accept_candidate_for_owner_in_transaction(tx, id, &task.id, classified_routing)?,
+        accept_candidate_for_owner_in_transaction(tx, id, &task.id)?,
         "candidate cannot be accepted"
     );
     let finish_message = match &placement_note {
@@ -291,22 +290,20 @@ impl WorkDb {
         details(&conn, candidate)
     }
 
-    pub fn accept_candidate(&self, id: &str, actor: &str, classified_routing: bool) -> Result<Task> {
-        self.accept_candidate_with_placement(id, actor, classified_routing, CandidatePlacementChoice::default())
+    pub fn accept_candidate(&self, id: &str, actor: &str) -> Result<Task> {
+        self.accept_candidate_with_placement(id, actor, CandidatePlacementChoice::default())
     }
 
     pub fn accept_candidate_with_placement(
         &self,
         id: &str,
         actor: &str,
-        classified_routing: bool,
         choice: CandidatePlacementChoice<'_>,
     ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let task =
-            create_task_from_candidate_in_transaction(&tx, &mut pending, id, actor, false, classified_routing, choice)?;
+        let task = create_task_from_candidate_in_transaction(&tx, &mut pending, id, actor, false, choice)?;
         self.commit_pending(tx, pending)?;
         Ok(task)
     }

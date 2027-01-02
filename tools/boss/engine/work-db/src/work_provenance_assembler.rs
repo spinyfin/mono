@@ -131,12 +131,6 @@ pub(crate) fn attach_many(conn: &Connection, tasks: &mut [Task], chores: &mut [T
     if tasks.is_empty() && chores.is_empty() {
         return Ok(());
     }
-    if !crate::work_provenance::is_enabled(conn)? {
-        for task in tasks.iter_mut().chain(chores.iter_mut()) {
-            task.provenance = None;
-        }
-        return Ok(());
-    }
 
     let prefetch = load_prefetch(conn, tasks, chores)?;
     for task in tasks.iter_mut().chain(chores.iter_mut()) {

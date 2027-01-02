@@ -207,48 +207,30 @@ pub(crate) fn close_candidates_for_task(
 /// automatically receive `blocks` dependency edges onto any unfinished
 /// deferral-origin chain root so kept deferred work still waits for its
 /// originating PR chain to finish. When that kill switch is off, deferral
-/// origins use the same unreviewed-or-kept acceptance as ordinary
-/// follow-up candidates and do not grow origin-chain edges.
+/// origins require `kept` state and grow origin-chain dependency edges.
 pub fn accept_candidate_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     candidate_id: &str,
     task_id: &str,
 ) -> Result<bool> {
-    accept_candidate_in_transaction_with_classified_routing(
-        tx,
-        candidate_id,
-        task_id,
-        crate::deferred_scope_tracking::classified_routing_enabled(tx)?,
-    )
-}
-
-/// [`accept_candidate_in_transaction`] with the classified-routing kill switch.
-pub fn accept_candidate_in_transaction_with_classified_routing(
-    tx: &rusqlite::Transaction<'_>,
-    candidate_id: &str,
-    task_id: &str,
-    classified_routing: bool,
-) -> Result<bool> {
-    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, classified_routing, false)
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, true, false)
 }
 
 /// Owner acceptance inside the task-creation transaction: allows direct acceptance
-/// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges
-/// when `classified_routing` is enabled, and records `owner_final = 1`.
+/// of unreviewed `deferred-scope:` candidates while preserving origin-chain edges,
+/// and records `owner_final = 1`.
 pub(crate) fn accept_candidate_for_owner_in_transaction(
     tx: &Connection,
     candidate_id: &str,
     task_id: &str,
-    classified_routing: bool,
 ) -> Result<bool> {
-    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, classified_routing, false, true)
+    accept_candidate_in_transaction_inner(tx, candidate_id, task_id, false, true)
 }
 
 fn accept_candidate_in_transaction_inner(
     tx: &Connection,
     candidate_id: &str,
     task_id: &str,
-    classified_routing: bool,
     require_kept_for_deferral: bool,
     mark_owner_final: bool,
 ) -> Result<bool> {
@@ -296,9 +278,6 @@ fn accept_candidate_in_transaction_inner(
         return Ok(false);
     }
     crate::deferred_scope_tracking::refresh_candidate_notices(tx, candidate_id)?;
-    if !classified_routing {
-        return Ok(true);
-    }
     let mut prereqs = std::collections::BTreeSet::new();
     for origin in candidate_origins_in_tx(tx, candidate_id)? {
         if crate::deferred_scope::is_deferral_candidate_source_key(&origin.source_key) {

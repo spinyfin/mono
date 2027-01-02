@@ -199,8 +199,6 @@ impl WorkerCompletionHandler {
                         payload_json,
                         self.queue_ci_github.as_ref(),
                         jobs.as_ref(),
-                        self.feature_flags
-                            .is_enabled(boss_feature_flags::QUEUE_CI_UNKEYED_JOB_RESOLUTION_FLAG),
                     )
                     .await
             }

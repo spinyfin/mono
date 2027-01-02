@@ -542,9 +542,7 @@ pub(crate) enum RaiseAnswerOutcome {
 /// Apply the owner's answer to a RAISE question on the origin. Returns
 /// `NotCandidateRaise` when `question_id` is not a candidate-review raise, so
 /// the generic path applies. Never dispatches, archives, or parks the origin.
-/// When `candidate_decisions` is enabled, Yes creates the backlog task in the
-/// same transaction; when disabled, Yes only marks the candidate `kept`.
-#[allow(clippy::too_many_arguments)]
+/// Yes creates the backlog task in the same transaction.
 pub(crate) fn answer_raise_in_tx(
     pending: &mut PendingEvents,
     tx: &rusqlite::Transaction<'_>,
@@ -552,8 +550,6 @@ pub(crate) fn answer_raise_in_tx(
     yes: bool,
     actor: &str,
     now: &str,
-    candidate_decisions: bool,
-    classified_routing: bool,
 ) -> Result<RaiseAnswerOutcome> {
     let held: Option<(String, String)> = tx
         .query_row(
@@ -567,42 +563,30 @@ pub(crate) fn answer_raise_in_tx(
     let Some((candidate_id, origin_id)) = held else {
         return Ok(RaiseAnswerOutcome::NotCandidateRaise);
     };
-    if candidate_decisions {
-        anyhow::ensure!(
-            actor == LAST_STATUS_ACTOR_HUMAN,
-            "only the owner can answer a candidate decision"
-        );
-    }
+    anyhow::ensure!(
+        actor == LAST_STATUS_ACTOR_HUMAN,
+        "only the owner can answer a candidate decision"
+    );
     tx.execute(
         "UPDATE candidate_reviews SET owner_decision = ?2, stalled_at = NULL WHERE candidate_id = ?1",
         params![candidate_id, if yes { "YES" } else { "NO" }],
     )?;
     crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, &origin_id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;
     let created_task_id = if yes {
-        if candidate_decisions {
-            let candidate =
-                crate::candidate_tasks::get_candidate_in_tx(tx, &candidate_id)?.context("candidate not found")?;
-            if candidate.closure_reason.is_some() || !matches!(candidate.state.as_str(), "unreviewed" | "kept") {
-                candidate.accepted_task_id.or(candidate.duplicate_task_id)
-            } else {
-                let task = crate::candidate_decisions::create_task_from_candidate_in_transaction(
-                    tx,
-                    pending,
-                    &candidate_id,
-                    actor,
-                    false,
-                    classified_routing,
-                    crate::candidate_decisions::CandidatePlacementChoice::default(),
-                )?;
-                Some(task.id)
-            }
+        let candidate =
+            crate::candidate_tasks::get_candidate_in_tx(tx, &candidate_id)?.context("candidate not found")?;
+        if candidate.closure_reason.is_some() || !matches!(candidate.state.as_str(), "unreviewed" | "kept") {
+            candidate.accepted_task_id.or(candidate.duplicate_task_id)
         } else {
-            tx.execute(
-                "UPDATE candidate_tasks SET state = 'kept', rejection_reason = NULL, rejected_at = NULL, updated_at = ?2
-                 WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
-                params![candidate_id, now],
+            let task = crate::candidate_decisions::create_task_from_candidate_in_transaction(
+                tx,
+                pending,
+                &candidate_id,
+                actor,
+                false,
+                crate::candidate_decisions::CandidatePlacementChoice::default(),
             )?;
-            None
+            Some(task.id)
         }
     } else {
         tx.execute(

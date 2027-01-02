@@ -1497,9 +1497,7 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG),
         )?;
         work_db.set_review_quota_hold(feature_flags.is_enabled(boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG))?;
-        work_db.set_deferred_scope_classified_routing(
-            feature_flags.is_enabled(boss_feature_flags::DEFERRED_SCOPE_CLASSIFIED_ROUTING_FLAG),
-        )?;
+        work_db.repair_deferred_scope_notices()?;
         work_db
             .set_left_out_work_outcomes(feature_flags.is_enabled(boss_feature_flags::LEFT_OUT_WORK_OUTCOMES_FLAG))?;
         boss_engine_merge_poller::set_sweep_enabled(
@@ -1617,9 +1615,6 @@ impl ServerState {
             }
         }
         work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
-        work_db.set_merge_review_standing_request_readmission(
-            feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
-        )?;
         work_db.set_merge_request_end_withdraws_submission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_END_WITHDRAWS_SUBMISSION_FLAG),
         )?;
@@ -1691,9 +1686,6 @@ impl ServerState {
                 );
             }
         }
-        work_db.set_work_item_provenance_enabled(
-            feature_flags.is_enabled(boss_feature_flags::WORK_ITEM_PROVENANCE_FLAG),
-        )?;
         work_db.set_post_start_streak_intentional_outcomes(
             feature_flags.is_enabled(boss_feature_flags::POST_START_STREAK_INTENTIONAL_OUTCOMES_FLAG),
         )?;

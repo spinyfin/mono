@@ -1034,9 +1034,6 @@ pub(crate) fn resolve_stored_question(
     if execution.kind != ExecutionKind::RevisionImplementation {
         return Ok(question.clone());
     }
-    if !crate::deferred_scope_tracking::classified_routing_enabled(conn)? {
-        ensure_scope_followups_in_tx(conn, None, &execution.work_item_id)?;
-    }
     let (owed, titles) = owed_rejections(conn, &execution.work_item_id)?;
     if has_scope(&owed) && matches_scope_confirmation(question, &owed) {
         let subject = resolve_question_subject(conn, &execution.work_item_id)?;
@@ -1244,9 +1241,6 @@ pub(crate) fn raise_engine_decision_in_tx(
                 )))
     {
         return Ok(None);
-    }
-    if !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
-        ensure_scope_followups_in_tx(tx, None, &execution.work_item_id)?;
     }
     let subject = resolve_question_subject(tx, &execution.work_item_id)?;
     let decision = crate::left_out_work::offer_outcomes(tx, build_decision_question(&owed, &titles, subject))?;
@@ -1478,10 +1472,9 @@ pub(crate) fn apply_per_item_answer_in_tx(
         options,
         attribution,
     } = input;
-    let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
+    let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
         anyhow::bail!("apply_per_item_answer_in_tx called for non-per-item question");
     };
-    let left_out = crate::left_out_work::is_left_out_choices(choices);
     let dispositions = dispositions_for_question(tx, &question.id)?;
     let is_scope_item = |item: &OperatorChoiceItem| {
         dispositions
@@ -1574,21 +1567,6 @@ pub(crate) fn apply_per_item_answer_in_tx(
                 .unwrap_or_else(|| "Accepted as deferred scope by the repo owner.".to_owned()),
         };
         let severity = item.severity.as_deref().unwrap_or("review");
-        // A left-out answer has already filed or dropped the work.
-        if !left_out && !crate::deferred_scope_tracking::classified_routing_enabled(tx)? {
-            ensure_scope_followup_in_tx(
-                tx,
-                Some(&mut *pending),
-                ScopeFollowup::builder()
-                    .work_item_id(&task.id)
-                    .finding_id(&item.id)
-                    .severity(severity)
-                    .title(&item.label)
-                    .context(item.summary.as_deref().unwrap_or_default())
-                    .evidence(&evidence_raw)
-                    .build(),
-            )?;
-        }
         audit_lines.push(crate::deferred_scope::render_audit_line(
             epoch,
             &crate::deferred_scope::DeferredScopeItem {
@@ -1922,105 +1900,6 @@ fn is_tracked_followup(conn: &Connection, task: &Task) -> Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM deferred_scope_reviews WHERE task_id = ?1 AND (verdict IS NULL OR verdict IN ('KEEP', 'RAISE')))",
         [&task.id], |row| row.get(0),
     )?)
-}
-
-#[derive(bon::Builder)]
-struct ScopeFollowup<'a> {
-    work_item_id: &'a str,
-    finding_id: &'a str,
-    severity: &'a str,
-    title: &'a str,
-    /// What the finding asks for, so the follow-up can be worked on its own.
-    context: &'a str,
-    evidence: &'a str,
-}
-
-/// File the gated, triage-held follow-up for one deferred finding unless one
-/// is already linked to it.
-fn ensure_scope_followup_in_tx(
-    conn: &Connection,
-    pending: Option<&mut PendingEvents>,
-    followup: ScopeFollowup<'_>,
-) -> Result<()> {
-    let ScopeFollowup {
-        work_item_id,
-        finding_id,
-        severity,
-        title,
-        context,
-        evidence,
-    } = followup;
-    if !linked_followups(conn, work_item_id, finding_id, evidence)?.is_empty()
-        || !crate::deferred_scope_tracking::covering_tasks(conn, work_item_id, finding_id)?.is_empty()
-    {
-        return Ok(());
-    }
-    let disposed_by: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT d.id, p.execution_id FROM pr_review_finding_dispositions d
-             LEFT JOIN worker_proposals p ON p.id = d.proposal_id
-             WHERE d.work_item_id = ?1 AND d.finding_id = ?2 AND d.disposition = ?3
-             ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
-            params![work_item_id, finding_id, boss_protocol::SCOPE_DISPOSITION],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((disposition_id, execution_id)) = disposed_by else {
-        return Ok(());
-    };
-    let execution_id = match execution_id {
-        Some(id) => Some(id),
-        None => conn
-            .query_row(
-                "SELECT id FROM work_executions WHERE work_item_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [work_item_id],
-                |row| row.get(0),
-            )
-            .optional()?,
-    };
-    let Some(execution_id) = execution_id else {
-        return Ok(());
-    };
-    let marker =
-        crate::deferred_scope::finding_marker_line(&format!("{finding_id} [{severity}] {title}"), evidence, finding_id);
-    let task = crate::deferred_scope::create_followup_in_tx(conn, pending, &execution_id, &disposition_id, &marker)?;
-    if !context.trim().is_empty() {
-        conn.execute(
-            "UPDATE tasks SET description = description || ?2 WHERE id = ?1",
-            params![task.id, format!("\n\n**Review finding:** {}", context.trim())],
-        )?;
-    }
-    Ok(())
-}
-
-/// File follow-ups for every scope disposition on `work_item_id` still waiting
-/// for a decision, so the deferred work is tracked even if nobody answers.
-pub(crate) fn ensure_scope_followups_in_tx(
-    conn: &Connection,
-    mut pending: Option<&mut PendingEvents>,
-    work_item_id: &str,
-) -> Result<()> {
-    let (owed, titles) = owed_rejections(conn, work_item_id)?;
-    for row in coalesce_owed_by_finding_id(owed) {
-        if !is_scope_disposition(&row.disposition) {
-            continue;
-        }
-        let finding = titles.get(&row.finding_id);
-        let context = finding.map_or_else(String::new, |f| format!("{} — {}", f.file, f.detail));
-        ensure_scope_followup_in_tx(
-            conn,
-            pending.as_deref_mut(),
-            ScopeFollowup::builder()
-                .work_item_id(work_item_id)
-                .finding_id(&row.finding_id)
-                .severity(&row.severity)
-                .title(finding.map_or(row.finding_id.as_str(), |f| f.title.as_str()))
-                .context(&context)
-                .evidence(&row.evidence)
-                .build(),
-        )?;
-    }
-    Ok(())
 }
 
 fn is_tracked_candidate(candidate: &crate::candidate_tasks::CandidateTask) -> bool {

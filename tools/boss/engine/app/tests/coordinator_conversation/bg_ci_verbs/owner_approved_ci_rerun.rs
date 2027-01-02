@@ -342,8 +342,6 @@ async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_onl
             None,
             boss_work_db::AnswerFlags {
                 suppress_start: false,
-                candidate_decisions: true,
-                classified_routing: true,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )

@@ -1735,8 +1735,7 @@ pub struct Task {
     /// Engine-assembled structured provenance explaining who or what created
     /// this work item, when, why, and typed references to its source(s).
     /// Derived projection populated on single-item, creation, and board reads;
-    /// `None` when the `work_item_provenance` kill switch is off or on older
-    /// engines. Boxed to keep `Task` compact on the stack.
+    /// `None` on older engines. Boxed to keep `Task` compact on the stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Box<super::WorkProvenance>>,
 }

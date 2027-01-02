@@ -155,7 +155,7 @@ fn candidate_owner_decision_withdraws_raise_and_stale_reviewer_cannot_overwrite_
             .unwrap();
         let question = db.list_operator_questions(&origin).unwrap().remove(0);
         if accept {
-            db.accept_candidate(&id, "human", true).unwrap();
+            db.accept_candidate(&id, "human").unwrap();
         } else {
             db.reject_candidate(&id, None).unwrap();
         }
@@ -192,7 +192,7 @@ fn candidate_owner_decision_withdraws_raise_and_stale_reviewer_cannot_overwrite_
                 db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none(),
                 "owner-final restored candidate must not be re-enqueued for review"
             );
-            let accepted = db.accept_candidate(&id, "human", true).unwrap();
+            let accepted = db.accept_candidate(&id, "human").unwrap();
             assert_eq!(
                 candidate(&db, &id).accepted_task_id.as_deref(),
                 Some(accepted.id.as_str())
@@ -1126,7 +1126,7 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
     db.enqueue_deferral_origin_candidate_reviews().unwrap();
     assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
 
-    let task = db.accept_candidate(&candidate_id, "human", true).unwrap();
+    let task = db.accept_candidate(&candidate_id, "human").unwrap();
     assert_eq!(candidate(&db, &candidate_id).state, "accepted");
     assert_eq!(
         candidate(&db, &candidate_id).accepted_task_id.as_deref(),
@@ -1135,8 +1135,7 @@ fn restored_rejected_candidate_is_owner_final_and_excluded_from_review_enqueue()
 }
 
 #[test]
-fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respects_kill_switch() {
-    // With candidate_decisions enabled, Raise-Yes creates the task with origin-chain dependency.
+fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency() {
     let (_dir, db) = open_db();
     // The coordinator only raises left-out work with left_out_work_outcomes off.
     db.set_left_out_work_outcomes(false).unwrap();
@@ -1179,33 +1178,10 @@ fn raise_yes_on_deferral_candidate_creates_task_with_origin_dependency_and_respe
             .iter()
             .any(|edge| edge.prerequisite_id == origin && edge.relation == "blocks")
     );
-
-    // With candidate_decisions disabled, Raise-Yes falls back to keeping the candidate only.
-    let (_dir2, db2, origin2, candidate_id2, product2) = fixture();
-    let before = task_count(&db2, &product2);
-    let binding2 = claim(&db2, &origin2);
-    db2.resolve_gatekeeper_event(&binding2, "Owner must choose", raise_resolution())
-        .unwrap();
-    let question_id2 = db2.list_operator_questions(&origin2).unwrap().remove(0).question.id;
-    db2.answer_operator_question_with_candidate_flags(
-        &question_id2,
-        boss_protocol::OperatorAnswer::YesNo { value: true },
-        &GhPrStateChecker,
-        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
-        None,
-        false,
-        false,
-        true,
-    )
-    .unwrap();
-    let kept = candidate(&db2, &candidate_id2);
-    assert_eq!(kept.state, "kept");
-    assert!(kept.accepted_task_id.is_none());
-    assert_eq!(task_count(&db2, &product2), before);
 }
 
 #[test]
-fn coordinator_actor_cannot_answer_candidate_raise_when_candidate_decisions_enabled() {
+fn coordinator_actor_cannot_answer_candidate_raise() {
     let (_dir, db, origin, candidate_id, product) = fixture();
     let before = task_count(&db, &product);
     let binding = claim(&db, &origin);
@@ -1222,8 +1198,6 @@ fn coordinator_actor_cannot_answer_candidate_raise_when_candidate_decisions_enab
                 "coordinator",
                 None,
                 false,
-                true,
-                true,
             )
             .unwrap_err()
             .to_string();

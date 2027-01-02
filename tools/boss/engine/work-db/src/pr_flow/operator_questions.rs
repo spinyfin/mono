@@ -19,8 +19,6 @@ pub(crate) mod question_restart;
 #[derive(Debug, Clone, Copy)]
 pub struct AnswerFlags {
     pub suppress_start: bool,
-    pub candidate_decisions: bool,
-    pub classified_routing: bool,
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -273,16 +271,7 @@ impl WorkDb {
         provenance: Option<&str>,
         suppress_start: bool,
     ) -> Result<OperatorAnswerOutcome> {
-        self.answer_operator_question_with_candidate_flags(
-            id,
-            answer,
-            pr_checker,
-            actor,
-            provenance,
-            suppress_start,
-            true,
-            true,
-        )
+        self.answer_operator_question_with_candidate_flags(id, answer, pr_checker, actor, provenance, suppress_start)
     }
 
     /// Look up the open operator question that `answer_operator_question*` would
@@ -422,7 +411,6 @@ impl WorkDb {
     /// [`Self::answer_operator_question_from`] with runtime feature flags for
     /// candidate Raise-Yes task creation, deferred-scope classified routing,
     /// and owner-approved CI re-run execution.
-    #[allow(clippy::too_many_arguments)]
     pub fn answer_operator_question_with_candidate_flags(
         &self,
         id: &str,
@@ -431,8 +419,6 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
         suppress_start: bool,
-        candidate_decisions: bool,
-        classified_routing: bool,
     ) -> Result<OperatorAnswerOutcome> {
         self.answer_operator_question_with_flags(
             id,
@@ -442,8 +428,6 @@ impl WorkDb {
             provenance,
             AnswerFlags {
                 suppress_start,
-                candidate_decisions,
-                classified_routing,
                 post_merge_pr_metadata_followup_completion: true,
             },
         )
@@ -460,8 +444,6 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let AnswerFlags {
             suppress_start,
-            candidate_decisions,
-            classified_routing,
             post_merge_pr_metadata_followup_completion,
         } = flags;
         let mut conn = self.connect()?;
@@ -602,8 +584,6 @@ impl WorkDb {
             .maybe_provenance(provenance)
             .suppress_start(suppress_start)
             .is_canonical(true)
-            .candidate_decisions(candidate_decisions)
-            .classified_routing(classified_routing)
             .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(

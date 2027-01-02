@@ -860,43 +860,6 @@ fn declare_scope(db: &WorkDb, task: &str, execution: &str, finding: Option<&str>
 }
 
 #[test]
-fn classified_routing_off_covers_a_named_finding_with_a_legacy_followup() {
-    let (db, revision, execution, _) = fixture_for_review("audit-only-cover", &stall_timeout_review());
-    let payload = serde_json::to_string(
-        &boss_protocol::DeferredScopeProposalPayload::builder()
-            .category(boss_protocol::DeferredScopeCategory::Later)
-            .finding("C1")
-            .summary("remaining groups")
-            .reason("Split review")
-            .build(),
-    )
-    .unwrap();
-    let applied = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution,
-                work_item_id: &revision,
-                kind: ProposalKind::DeferredScope,
-                payload_json: &payload,
-                idempotency_key: "audit-only-cover",
-            },
-            crate::ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
-        )
-        .unwrap()
-        .expect("deferred_scope proposal must apply")
-        .proposal
-        .applied_ref
-        .expect("legacy apply records the followup");
-    assert_ne!(applied, revision);
-    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    assert_eq!(followups(&db, &revision).len(), 1);
-    let (records, _, untracked) =
-        resolve_scope_deferral_records(&db.connect().unwrap(), &revision, Some("C1")).unwrap();
-    assert!(untracked.is_empty(), "legacy declaration must cover the named finding");
-    assert_eq!(records[0].id, applied);
-}
-
-#[test]
 fn followup_cited_from_an_earlier_run_is_reused() {
     let (db, revision, execution, _) = fixture_for_review("cited-earlier-run", &stall_timeout_review());
     let earlier = file_scope_record(&db, &execution, "earlier");
@@ -1149,22 +1112,6 @@ fn a_duplicate_open_task_covers_the_finding_without_a_candidate_origin() {
     )
     .unwrap();
     assert_eq!(query_task(&tx, &task.id).unwrap().unwrap().status, task.status);
-}
-
-#[test]
-fn routing_kill_switch_restores_followup_filing_when_a_scope_card_is_presented() {
-    let (db, revision, execution, _) = fixture_for_review("scope-card-rollback", &stall_timeout_review());
-    dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
-    assert!(followups(&db, &revision).is_empty());
-    db.set_deferred_scope_classified_routing(false).unwrap();
-    let conn = db.connect().unwrap();
-    let (owed, titles) = owed_rejections(&conn, &revision).unwrap();
-    let question = build_scope_decision_question(&owed, &titles, resolve_question_subject(&conn, &revision).unwrap());
-    resolve_stored_question(&conn, &execution, &question).unwrap();
-    drop(conn);
-    let filed = followups(&db, &revision);
-    assert_eq!(filed.len(), 1);
-    assert!(!filed[0].autostart);
 }
 
 #[test]

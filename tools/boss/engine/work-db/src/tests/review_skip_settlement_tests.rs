@@ -652,9 +652,6 @@ fn standing_request_readmission_still_admits_waiting_for_checks_head_without_bat
             .collect::<Vec<_>>(),
         vec![id.clone()]
     );
-
-    db.set_merge_review_standing_request_readmission(false).unwrap();
-    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
 }
 
 #[test]

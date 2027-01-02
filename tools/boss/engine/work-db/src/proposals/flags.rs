@@ -13,10 +13,6 @@ pub struct ProposalApplyFlags {
     pub file_count_small_overage_allowance: bool,
     #[builder(default = true)]
     pub major_deferred_scope_owner_gate: bool,
-    /// Kill switch for classified deferred-scope admission and routing.
-    /// Defaults on to match the registry; off restores legacy gated follow-ups.
-    #[builder(default = true)]
-    pub deferred_scope_classified_routing: bool,
     /// Description-only post-merge follow-ups may declare done without a
     /// remediation-commit outcome set. Off restores `require_complete`.
     #[builder(default = true)]
@@ -57,12 +53,6 @@ impl ProposalApplyFlags {
     #[must_use]
     pub fn with_major_deferred_scope_owner_gate(mut self, enabled: bool) -> Self {
         self.major_deferred_scope_owner_gate = enabled;
-        self
-    }
-
-    #[must_use]
-    pub fn with_deferred_scope_classified_routing(mut self, enabled: bool) -> Self {
-        self.deferred_scope_classified_routing = enabled;
         self
     }
 }

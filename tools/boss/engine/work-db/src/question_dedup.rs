@@ -590,10 +590,6 @@ pub(super) struct ItemAnswerContext<'a> {
     /// resolving a gatekeeper event.
     pub decision_note: Option<&'a str>,
     #[builder(default = true)]
-    pub candidate_decisions: bool,
-    #[builder(default = true)]
-    pub classified_routing: bool,
-    #[builder(default = true)]
     pub post_merge_pr_metadata_followup_completion: bool,
 }
 
@@ -730,8 +726,6 @@ pub(super) fn apply_item_answer_in_tx(
                     *value,
                     ctx.actor,
                     ctx.now,
-                    ctx.candidate_decisions,
-                    ctx.classified_routing,
                 )? {
                     crate::candidate_review::RaiseAnswerOutcome::Handled { created_task_id } => {
                         if let Some(task_id) = created_task_id {

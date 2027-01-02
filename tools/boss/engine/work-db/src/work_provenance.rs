@@ -1,16 +1,11 @@
-//! Durable creation-time provenance storage, kill-switch plumbing, and
-//! board-change invalidation triggers for [`boss_protocol::WorkProvenance`].
+//! Durable creation-time provenance storage for [`boss_protocol::WorkProvenance`].
 //!
 //! Projection assembly lives in [`crate::work_provenance_assembler`].
 
 use boss_protocol::Task;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::schema_init::table_exists;
-use crate::{Result, WorkDb};
-
-/// Metadata key mirroring the `work_item_provenance` runtime kill switch.
-pub(crate) const WORK_ITEM_PROVENANCE_METADATA_KEY: &str = "work_item_provenance";
 
 /// Optional structured origin fields captured at task creation time alongside
 /// the immutable `creator_actor` and `created_via`.
@@ -39,48 +34,9 @@ pub struct CreationProvenance {
     pub reason: Option<String>,
 }
 
-/// Whether `work_item_provenance` is currently enabled. Defaults to `true`
-/// when the metadata key is absent (matching the default-on kill switch).
-pub(crate) fn is_enabled(conn: &Connection) -> Result<bool> {
-    if !table_exists(conn, "metadata")? {
-        return Ok(true);
-    }
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = ?1",
-            [WORK_ITEM_PROVENANCE_METADATA_KEY],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(!matches!(raw.as_deref().map(str::trim), Some("false" | "0" | "off")))
-}
-
 pub(crate) fn to_rusqlite_error(err: anyhow::Error) -> rusqlite::Error {
     err.downcast::<rusqlite::Error>()
         .unwrap_or_else(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
-}
-
-impl WorkDb {
-    /// Mirror the `work_item_provenance` runtime kill switch into `metadata`
-    /// so transactional readers and writers see live toggles without restart.
-    pub fn set_work_item_provenance_enabled(&self, enabled: bool) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![
-                WORK_ITEM_PROVENANCE_METADATA_KEY,
-                if enabled { "true" } else { "false" }
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Read the mirrored `work_item_provenance` kill switch state.
-    pub fn work_item_provenance_enabled(&self) -> Result<bool> {
-        let conn = self.connect()?;
-        is_enabled(&conn)
-    }
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -88,7 +44,6 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 /// Persist immutable creation-time provenance inside the creator's transaction.
-/// Respects the `work_item_provenance` kill switch.
 pub(crate) fn record_creation_provenance_in_tx(
     conn: &Connection,
     work_item_id: &str,
@@ -98,9 +53,6 @@ pub(crate) fn record_creation_provenance_in_tx(
     extra: Option<&CreationProvenance>,
 ) -> rusqlite::Result<()> {
     if !table_exists(conn, "work_item_creation_provenance").map_err(to_rusqlite_error)? {
-        return Ok(());
-    }
-    if !is_enabled(conn).map_err(to_rusqlite_error)? {
         return Ok(());
     }
     let effective_creator_actor = extra

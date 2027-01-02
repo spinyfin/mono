@@ -269,13 +269,7 @@ pub(super) fn apply_in_transaction(
         ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
-            let decision =
-                super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)?;
-            if !ctx.flags.deferred_scope_classified_routing && matches!(decision, ApplyDecision::Applied(_)) {
-                let execution = crate::query_execution(tx, execution_id)?.context("missing disposition execution")?;
-                super::finding_confirmation::ensure_scope_followups_in_tx(tx, None, &execution.work_item_id)?;
-            }
-            Ok(decision)
+            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
         }
         ProposalKind::FindingDecision => Ok(ApplyDecision::Rejected(
             "this run is not a finding-decision run".to_owned(),
@@ -1272,10 +1266,7 @@ fn apply_deferred_scope(
     {
         // Apply runs before the proposal row is inserted; preserve its payload
         // directly before the major-scope route builds the owner's question.
-        if flags.deferred_scope_classified_routing
-            && payload.category == Some(DeferredScopeCategory::Later)
-            && crate::left_out_work::enabled(tx)?
-        {
+        if payload.category == Some(DeferredScopeCategory::Later) && crate::left_out_work::enabled(tx)? {
             crate::left_out_proposals::prepare_major_payload(tx, execution_id, proposal_id, &payload)?;
         }
         let route = crate::deferred_scope_owner_gate::route_major_deferral_to_owner_in_tx(
@@ -1325,30 +1316,6 @@ fn apply_deferred_scope(
             }
             crate::deferred_scope_owner_gate::MajorDeferralRoute::OriginUnavailable => {}
         }
-    }
-
-    if !flags.deferred_scope_classified_routing {
-        let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
-            Some(existing) => existing,
-            None => {
-                crate::deferred_scope::create_followup_in_tx(
-                    tx,
-                    Some(&mut pending_events),
-                    execution_id,
-                    proposal_id,
-                    &marker_line,
-                )?
-                .id
-            }
-        };
-        return Ok(ApplyDecision::Applied(
-            ApplyOutcome::builder()
-                .applied_ref(followup_id)
-                .decision_reason("Classified routing is off; recorded as a legacy gated follow-up")
-                .post_commit_audit_line(audit_line)
-                .pending_events(pending_events)
-                .build(),
-        ));
     }
 
     let (applied_ref, decision_reason) = match payload.category {

@@ -25,18 +25,6 @@ pub(super) async fn handle_list_candidates(ctx: Dispatch, req: rpc::ListCandidat
     }
 }
 
-fn decisions_enabled(ctx: &Dispatch) -> bool {
-    ctx.server_state.feature_flags.is_enabled("candidate_decisions")
-}
-
-fn refuse_disabled(ctx: &Dispatch) {
-    send_work_error(
-        &ctx.sink,
-        &ctx.request_id,
-        "Candidate decisions are disabled (candidate_decisions is off)",
-    );
-}
-
 async fn publish_decision(ctx: Dispatch, product_id: String, item_ids: Vec<String>, event: FrontendEvent) {
     let Dispatch {
         server_state,
@@ -59,10 +47,6 @@ async fn publish_decision(ctx: Dispatch, product_id: String, item_ids: Vec<Strin
 }
 
 pub(super) async fn handle_accept_candidate(ctx: Dispatch, req: rpc::AcceptCandidate) {
-    if !decisions_enabled(&ctx) {
-        refuse_disabled(&ctx);
-        return;
-    }
     let Dispatch {
         server_state,
         work_db,
@@ -77,9 +61,6 @@ pub(super) async fn handle_accept_candidate(ctx: Dispatch, req: rpc::AcceptCandi
     match work_db.accept_candidate_with_placement(
         &id,
         resolve_status_actor(server_state, *peer_pid),
-        server_state
-            .feature_flags
-            .is_enabled("deferred_scope_classified_routing"),
         CandidatePlacementChoice {
             no_project,
             project_id: project_id.as_deref(),
@@ -101,10 +82,6 @@ pub(super) async fn handle_accept_candidate(ctx: Dispatch, req: rpc::AcceptCandi
 }
 
 pub(super) async fn handle_reject_candidate(ctx: Dispatch, req: rpc::RejectCandidate) {
-    if !decisions_enabled(&ctx) {
-        refuse_disabled(&ctx);
-        return;
-    }
     let rpc::RejectCandidate { id, reason } = req;
     match ctx.work_db.reject_candidate(&id, reason) {
         Ok(candidate) => {
@@ -121,10 +98,6 @@ pub(super) async fn handle_reject_candidate(ctx: Dispatch, req: rpc::RejectCandi
 }
 
 pub(super) async fn handle_restore_candidate(ctx: Dispatch, req: rpc::RestoreCandidate) {
-    if !decisions_enabled(&ctx) {
-        refuse_disabled(&ctx);
-        return;
-    }
     let rpc::RestoreCandidate { id } = req;
     match ctx.work_db.restore_candidate(&id) {
         Ok(candidate) => {
@@ -171,7 +144,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_requests_keep_owner_control_and_honor_kill_switch() {
+    async fn candidate_requests_keep_owner_control() {
         let (state, _dir) = test_server_state();
         state.feature_flags.set("worker_rpc_tier", true).unwrap();
         for request in [
@@ -199,10 +172,6 @@ mod tests {
                 );
             }
             assert!(state.worker_tier_denial(&PeerClass::Other, &request).is_none());
-            state.feature_flags.set("candidate_decisions", false).unwrap();
-            assert!(
-                matches!(call(&state, request).await, FrontendEvent::WorkError { message } if message.contains("disabled"))
-            );
         }
         let product = boss_engine_runtime::test_support::create_test_product(&state.work_db);
         assert!(

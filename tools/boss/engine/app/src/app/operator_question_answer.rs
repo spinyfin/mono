@@ -126,10 +126,6 @@ pub(crate) async fn answer_operator_question(
         Some(&provenance),
         boss_work_db::AnswerFlags {
             suppress_start,
-            candidate_decisions: server_state.feature_flags.is_enabled("candidate_decisions"),
-            classified_routing: server_state
-                .feature_flags
-                .is_enabled("deferred_scope_classified_routing"),
             post_merge_pr_metadata_followup_completion: server_state
                 .feature_flags
                 .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
