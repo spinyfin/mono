@@ -22,7 +22,7 @@ impl WorkDb {
         self.query_vec(
             "SELECT DISTINCT pr_url FROM tasks
              WHERE priority = ?1 AND deleted_at IS NULL AND parked_at IS NULL
-               AND status NOT IN ('done', 'cancelled')
+               AND status NOT IN ('done', 'archived')
                AND NULLIF(TRIM(pr_url), '') IS NOT NULL",
             [priority],
             |row| row.get(0),

@@ -19,12 +19,13 @@ async fn priority_changes_replace_labels_and_switch_off_cleans_up() {
         ("low", vec![]),
         ("high", vec![("add", "high-priority")]),
     ] {
-        db.update_work_item(
+        db.update_work_item_as_actor(
             &task,
             WorkItemPatch {
                 priority: Some(priority.into()),
                 ..Default::default()
             },
+            "human",
         )
         .unwrap();
         api.clear_calls();
@@ -44,17 +45,18 @@ async fn priority_changes_replace_labels_and_switch_off_cleans_up() {
 }
 
 #[tokio::test]
-async fn restart_and_demotion_remove_tracked_work_labels_without_touching_merge_label() {
+async fn restart_and_archive_remove_tracked_work_and_merge_labels() {
     let (dir, db) = open_db();
     let api = FakeLabelApi::default();
     let pr = "https://github.com/spinyfin/mono/pull/103";
-    let task = seed_review_chore(&db, "rebind", pr);
-    db.update_work_item(
+    let task = seed_review_chore(&db, "archive", pr);
+    db.update_work_item_as_actor(
         &task,
         WorkItemPatch {
             priority: Some("critical".into()),
             ..Default::default()
         },
+        "human",
     )
     .unwrap();
     db.record_merge_intent(&task, pr, Some("sha")).unwrap();
@@ -65,7 +67,7 @@ async fn restart_and_demotion_remove_tracked_work_labels_without_touching_merge_
     db.update_work_item(
         &task,
         WorkItemPatch {
-            priority: Some("medium".into()),
+            status: Some("archived".into()),
             ..Default::default()
         },
     )
@@ -74,7 +76,10 @@ async fn restart_and_demotion_remove_tracked_work_labels_without_touching_merge_
     reconcile_all(&db, &api, &HashMap::new(), 101, None).await;
     assert_eq!(
         api.calls(),
-        vec![("remove".into(), pr.into(), "critical-priority".into())]
+        vec![
+            ("remove".into(), pr.into(), "merge-requested".into()),
+            ("remove".into(), pr.into(), "critical-priority".into()),
+        ]
     );
-    assert!(db.merge_priority_label_record(pr).unwrap().is_some());
+    assert!(db.merge_priority_label_record(pr).unwrap().is_none());
 }
