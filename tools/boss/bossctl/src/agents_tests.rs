@@ -134,9 +134,11 @@ impl FakeEngine {
                 writer.write_all(&bytes).await.expect("write reply");
             }
         });
-        let mut client = BossClient::connect_socket(socket.to_str().expect("utf-8 socket path"))
-            .await
-            .expect("connect to fake engine");
+        let mut client = InspectionClient::legacy_only(
+            BossClient::connect_socket(socket.to_str().expect("utf-8 socket path"))
+                .await
+                .expect("connect to fake engine"),
+        );
         let report = status_report_for_reference(&mut client, json, reference, states)
             .await
             .expect("status read succeeds")

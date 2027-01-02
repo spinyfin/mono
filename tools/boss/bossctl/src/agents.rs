@@ -11,6 +11,8 @@ use super::*;
 
 use boss_client::RpcCallError;
 
+use crate::runs_api::{InspectionClient, InspectionError};
+
 /// `println!` into a `String`, so a report can be built and asserted on.
 macro_rules! outln {
     ($out:expr, $($arg:tt)*) => {{
@@ -257,21 +259,6 @@ pub(crate) async fn fetch_live_states(client: &mut BossClient) -> Result<Vec<Liv
     Ok(reply.states)
 }
 
-/// Fetch the on-demand tmux evidence paired with the live-state snapshot.
-/// The engine deliberately avoids putting process probes in hook broadcasts.
-pub(crate) async fn fetch_tmux_worker_statuses(client: &mut BossClient) -> Result<Vec<TmuxWorkerStatus>> {
-    match client.call(rpc::ListTmuxWorkerStatuses).await {
-        Ok(reply) => Ok(reply.statuses),
-        Err(RpcCallError::Transport(error)) => Err(error).context("sending ListTmuxWorkerStatuses"),
-        Err(RpcCallError::Reply(event)) => match *event {
-            FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
-                bail!("engine rejected tmux status list: {message}")
-            }
-            other => bail!("engine returned unexpected tmux status response: {other:?}"),
-        },
-    }
-}
-
 /// Fetch every pane the app hosts, classified against the engine's live
 /// registry and durable state (live / terminal-entry-with-live-process /
 /// durable-occupant-no-registry / OccupancyInconclusive / husk) — see
@@ -394,8 +381,8 @@ fn no_worker_matches_error(reference: &str, states: &[LiveWorkerState], hosted: 
 /// historical lookup; they error with the live candidate list to
 /// avoid silently matching a typo against a closed run.
 pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
 
     if let Some(text) = status_report_for_reference(&mut client, json, &agent, &states).await? {
         print!("{text}");
@@ -404,12 +391,10 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
 
     // No live entry and the reference doesn't look like a name or
     // slot — assume it's a historical run id.
-    let run = typed_rpc_reply(
-        client.call(rpc::GetRun { id: agent.clone() }).await,
-        "sending GetRun",
-        "status",
-    )?
-    .run;
+    let run = client
+        .get_run(&agent)
+        .await
+        .map_err(|err| err.into_anyhow("sending GetRun", "status"))?;
 
     // Prefer live worker state for activity. Keep the execution fallback for
     // legacy run rows closed at spawn and launches with lifetime tracking off.
@@ -420,17 +405,12 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
     let execution = if live.is_some() {
         None
     } else {
-        match client
-            .call(rpc::GetExecution {
-                id: run.execution_id.clone(),
-            })
-            .await
-        {
-            Ok(reply) => Some(reply.execution),
-            Err(RpcCallError::Transport(error)) => {
+        match client.get_execution(&run.execution_id).await {
+            Ok(execution) => Some(execution),
+            Err(InspectionError::Transport(error)) => {
                 return Err(error).context("sending GetExecution");
             }
-            Err(RpcCallError::Reply(_)) => None,
+            Err(InspectionError::Reply(_)) => None,
         }
     };
 
@@ -443,7 +423,7 @@ pub(crate) async fn agents_status(socket_path: &Option<String>, json: bool, agen
 /// text. `None` means the reference matches none of them, so the caller falls
 /// back to a historical run lookup.
 async fn status_report_for_reference(
-    client: &mut BossClient,
+    client: &mut InspectionClient,
     json: bool,
     agent: &str,
     states: &[LiveWorkerState],
@@ -455,7 +435,7 @@ async fn status_report_for_reference(
             // app must resolve even after the engine has dropped
             // the live registry entry (crash, terminal-fail path, spawn-ack
             // timeout).
-            let hosted = fetch_hosted_pane_statuses(client).await?;
+            let hosted = client.list_hosted_panes().await?;
             if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
                 let (run, execution) = fetch_pane_stored_records(client, &pane.run_id).await;
                 return Ok(Some(hosted_pane_status_text(
@@ -478,7 +458,10 @@ async fn status_report_for_reference(
     // churn guard: there is no live worker and (if it never got far enough
     // to spawn one) no `work_runs` row either, so the `GetRun` fallback
     // would just error with "no such run".
-    if let Some(work_item) = resolve_work_item_ref(client, agent).await? {
+    let looks_like_work_item =
+        boss_protocol::is_friendly_work_item_selector(agent) || boss_protocol::is_typed_work_item_id(agent);
+    if looks_like_work_item && let Some(work_item) = resolve_work_item_ref(client.legacy_client().await?, agent).await?
+    {
         let primary_id = work_item.primary_id().to_owned();
         if let Some(state) = states
             .iter()
@@ -494,7 +477,7 @@ async fn status_report_for_reference(
 /// A live worker's report with the stored errors of its latest run and
 /// execution. The registry entry can outlive a failed start, and the failure
 /// text is recorded only on those rows.
-async fn live_state_report(client: &mut BossClient, json: bool, state: &LiveWorkerState) -> String {
+async fn live_state_report(client: &mut InspectionClient, json: bool, state: &LiveWorkerState) -> String {
     let execution_id = state.execution_id.as_deref().unwrap_or(&state.run_id);
     let (run, execution) = fetch_pane_stored_records(client, execution_id).await;
     live_state_text(json, state, run.as_ref(), execution.as_ref())
@@ -518,25 +501,20 @@ async fn live_state_report(client: &mut BossClient, json: bool, state: &LiveWork
 /// `cli/src/output.rs`. Without the latter, a churn-parked task/chore would
 /// print `status: todo` followed by "(no open attention items)" with no clue
 /// why — the same read-surface gap `boss task/chore show` already closed.
-async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item: &WorkItem) -> Result<String> {
+async fn parked_work_item_status(client: &mut InspectionClient, json: bool, work_item: &WorkItem) -> Result<String> {
     let mut out = String::new();
     let primary_id = work_item.primary_id().to_owned();
 
-    let runtime = match client
-        .call(rpc::GetTaskRuntime {
-            work_item_id: primary_id.clone(),
-        })
-        .await
-    {
-        Ok(reply) => Some(reply.runtime),
-        Err(RpcCallError::Transport(error)) => return Err(error).context("sending GetTaskRuntime"),
-        Err(RpcCallError::Reply(_)) => None,
+    let runtime = match client.get_task_runtime(&primary_id).await {
+        Ok(runtime) => Some(runtime),
+        Err(InspectionError::Transport(error)) => return Err(error).context("sending GetTaskRuntime"),
+        Err(InspectionError::Reply(_)) => None,
     };
     let execution = match runtime.as_ref().and_then(|runtime| runtime.execution_id.clone()) {
-        Some(id) => match client.call(rpc::GetExecution { id }).await {
-            Ok(reply) => Some(reply.execution),
-            Err(RpcCallError::Transport(error)) => return Err(error).context("sending GetExecution"),
-            Err(RpcCallError::Reply(_)) => None,
+        Some(id) => match client.get_execution(&id).await {
+            Ok(execution) => Some(execution),
+            Err(InspectionError::Transport(error)) => return Err(error).context("sending GetExecution"),
+            Err(InspectionError::Reply(_)) => None,
         },
         None => None,
     };
@@ -545,6 +523,8 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
         None => None,
     };
     let attention_items = match client
+        .legacy_client()
+        .await?
         .call(rpc::ListAttentionItemsForWorkItem {
             work_item_id: primary_id.clone(),
         })
@@ -620,14 +600,9 @@ async fn parked_work_item_status(client: &mut BossClient, json: bool, work_item:
 
 /// The most recent run of an execution; best-effort, so a missing run never
 /// fails a status read.
-async fn fetch_latest_run(client: &mut BossClient, execution_id: &str) -> Option<WorkRun> {
-    match client
-        .call(rpc::ListRuns {
-            execution_id: execution_id.to_owned(),
-        })
-        .await
-    {
-        Ok(reply) => reply.runs.into_iter().max_by(|a, b| a.created_at.cmp(&b.created_at)),
+async fn fetch_latest_run(client: &mut InspectionClient, execution_id: &str) -> Option<WorkRun> {
+    match client.list_runs(execution_id).await {
+        Ok(runs) => runs.into_iter().max_by(|a, b| a.created_at.cmp(&b.created_at)),
         Err(_) => None,
     }
 }
@@ -635,18 +610,10 @@ async fn fetch_latest_run(client: &mut BossClient, execution_id: &str) -> Option
 /// The stored latest run and execution behind a hosted pane; its `run_id` is
 /// the execution id. Best-effort, like [`fetch_latest_run`].
 async fn fetch_pane_stored_records(
-    client: &mut BossClient,
+    client: &mut InspectionClient,
     execution_id: &str,
 ) -> (Option<WorkRun>, Option<WorkExecution>) {
-    let execution = match client
-        .call(rpc::GetExecution {
-            id: execution_id.to_owned(),
-        })
-        .await
-    {
-        Ok(reply) => Some(reply.execution),
-        Err(_) => None,
-    };
+    let execution = client.get_execution(execution_id).await.ok();
     (fetch_latest_run(client, execution_id).await, execution)
 }
 
@@ -745,9 +712,9 @@ fn print_run_lifecycle(json: bool, run: &WorkRun, live: Option<&LiveWorkerState>
 /// finalised WorkRun records — those finalise within ~1s of spawn
 /// and don't reflect the live worker.
 pub(crate) async fn agents_list_live(socket_path: &Option<String>, json: bool, all: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
-    let (tmux_statuses, tmux_fetch_failed) = match fetch_tmux_worker_statuses(&mut client).await {
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
+    let (tmux_statuses, tmux_fetch_failed) = match client.list_tmux_statuses().await {
         Ok(statuses) => (statuses, false),
         Err(err) => {
             eprintln!("warning: tmux worker statuses unavailable ({err}); listing workers without tmux evidence");
@@ -760,7 +727,7 @@ pub(crate) async fn agents_list_live(socket_path: &Option<String>, json: bool, a
         .collect();
 
     let hosted = if all {
-        fetch_hosted_pane_statuses(&mut client).await?
+        client.list_hosted_panes().await?
     } else {
         Vec::new()
     };
@@ -837,10 +804,10 @@ pub(crate) async fn agents_list_live(socket_path: &Option<String>, json: bool, a
 /// Resolution deliberately shares the normal live-worker lookup tiers, then
 /// requires a currently token-matched session before printing anything.
 pub(crate) async fn agents_attach(socket_path: &Option<String>, json: bool, agent: String) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let run_id = resolve_agent_ref(&agent, &states)?.run_id.clone();
-    let statuses = fetch_tmux_worker_statuses(&mut client).await?;
+    let statuses = client.list_tmux_statuses().await?;
     let status = statuses
         .iter()
         .find(|status| status.execution_id == run_id)
@@ -1872,13 +1839,8 @@ pub(crate) async fn agents_reap(socket_path: &Option<String>, json: bool, agent:
 }
 
 pub(crate) async fn agents_pools(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let pools = typed_rpc_reply(
-        client.call(rpc::WorkerPoolSummary).await,
-        "sending WorkerPoolSummary",
-        "pool summary",
-    )?
-    .pools;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let pools = client.worker_pool_summary().await?;
     if json {
         println!("{}", serde_json::json!({ "pools": pools }));
     } else {

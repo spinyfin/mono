@@ -364,7 +364,11 @@ pub(super) fn prompt_text(
 }
 
 /// Map a worker reference to the execution whose launch prompt to read.
-async fn resolve_execution_id(client: &mut BossClient, agent: &str, states: &[LiveWorkerState]) -> Result<String> {
+async fn resolve_execution_id(
+    client: &mut InspectionClient,
+    agent: &str,
+    states: &[LiveWorkerState],
+) -> Result<String> {
     if looks_like_execution_id(agent) {
         return Ok(agent.to_owned());
     }
@@ -372,15 +376,21 @@ async fn resolve_execution_id(client: &mut BossClient, agent: &str, states: &[Li
         Ok(state) => Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone())),
         Err(err) => {
             if agent.starts_with("run_") {
-                let response = client.call(rpc::GetRun { id: agent.to_owned() }).await;
-                return typed_rpc_reply(response, "sending GetRun", "run lookup").map(|reply| reply.run.execution_id);
+                return client
+                    .get_run(agent)
+                    .await
+                    .map(|run| run.execution_id)
+                    .map_err(|err| err.into_anyhow("sending GetRun", "run lookup"));
             }
-            let hosted = fetch_hosted_pane_statuses(client).await?;
+            let hosted = client.list_hosted_panes().await?;
             if let Some(pane) = resolve_hosted_pane_ref(agent, &hosted)? {
                 return Ok(pane.run_id.clone());
             }
+            let looks_like_work_item =
+                boss_protocol::is_friendly_work_item_selector(agent) || boss_protocol::is_typed_work_item_id(agent);
             if work_item_fallback_eligible(agent)
-                && let Some(state) = resolve_tnnn_to_live_worker(client, agent, states).await?
+                && looks_like_work_item
+                && let Some(state) = resolve_tnnn_to_live_worker(client.legacy_client().await?, agent, states).await?
             {
                 return Ok(state.execution_id.clone().unwrap_or_else(|| state.run_id.clone()));
             }
@@ -397,19 +407,10 @@ pub(crate) async fn agents_prompt(
     agent: String,
     requested_launch: Option<i64>,
 ) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let states = fetch_live_states(&mut client).await?;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let states = client.list_live_workers().await?;
     let execution_id = resolve_execution_id(&mut client, &agent, &states).await?;
-    let reply = typed_rpc_reply(
-        client
-            .call(rpc::GetExecutionLaunchPrompt {
-                execution_id,
-                launch_id: requested_launch,
-            })
-            .await,
-        "sending GetExecutionLaunchPrompt",
-        "prompt read",
-    )?;
+    let reply = client.get_launch_prompt(&execution_id, requested_launch).await?;
     let rpc::replies::ExecutionLaunchPrompt {
         execution_id,
         state,

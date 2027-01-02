@@ -33,6 +33,58 @@ service RunsService {
   rpc GetExecutionTranscript(GetExecutionTranscriptRequest) returns (GetExecutionTranscriptResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+
+  // Snapshot of every allocated worker slot's live state.
+  rpc ListLiveWorkers(ListLiveWorkersRequest) returns (ListLiveWorkersResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // On-demand hosted-pane classifications and/or tmux session evidence for
+  // live workers. At least one of `include_hosted` or `include_tmux` must be set.
+  rpc ListWorkerPanes(ListWorkerPanesRequest) returns (ListWorkerPanesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Full stored record for one execution, including experiment attribution.
+  rpc GetExecution(GetExecutionRequest) returns (GetExecutionResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Full stored record for one worker run.
+  rpc GetRun(GetRunRequest) returns (GetRunResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // All stored run records for one execution.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Live runtime summary for a single task or chore.
+  rpc GetTaskRuntime(GetTaskRuntimeRequest) returns (GetTaskRuntimeResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Worker-pool claim summary and/or cube workspace-pool summary. At least one
+  // of `include_workers` or `include_workspaces` must be set.
+  rpc GetPoolSummaries(GetPoolSummariesRequest) returns (GetPoolSummariesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Persisted launch prompt and recorded experiment outcomes for an execution.
+  rpc GetLaunchPrompt(GetLaunchPromptRequest) returns (GetLaunchPromptResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Current delivery state of one probe minted by the running engine process.
+  rpc GetProbeStatus(GetProbeStatusRequest) returns (GetProbeStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // One-shot diagnostic snapshot of the live-status pipeline.
+  rpc GetLiveStatusDiagnostics(GetLiveStatusDiagnosticsRequest) returns (GetLiveStatusDiagnosticsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 message ListExecutionsRequest {
@@ -364,4 +416,399 @@ message GetExecutionTranscriptResponse {
   optional string rendered = 7;
   // Present when more chunks remain; pass back as `chunk_offset`.
   optional uint64 next_chunk_offset = 8;
+}
+
+enum WorkerActivity {
+  WORKER_ACTIVITY_UNSPECIFIED = 0;
+  WORKER_ACTIVITY_SPAWNING = 1;
+  WORKER_ACTIVITY_WORKING = 2;
+  WORKER_ACTIVITY_WAITING_FOR_INPUT = 3;
+  WORKER_ACTIVITY_WAITING_ON_WORK = 4;
+  WORKER_ACTIVITY_WAIT_OVERDUE = 5;
+  WORKER_ACTIVITY_IDLE = 6;
+  WORKER_ACTIVITY_ERRORED = 7;
+  WORKER_ACTIVITY_TERMINATED = 8;
+}
+
+message LiveWorkerState {
+  ExecutionExperiments experiments = 1;
+  uint32 slot_id = 2;
+  string name = 3;
+  string run_id = 4;
+  string model = 5;
+  int32 shell_pid = 6;
+  optional string last_event_at = 7;
+  optional string current_tool = 8;
+  optional string last_tool_ended_at = 9;
+  WorkerActivity activity = 10;
+  optional string live_status = 11;
+  optional string live_status_at = 12;
+  optional string recovery_status = 13;
+  optional int64 recovery_resume_at = 14;
+  optional string hung_since = 15;
+  optional string work_item_id = 16;
+  optional string work_item_name = 17;
+  optional int64 work_item_short_id = 18;
+  optional string owning_work_item_id = 19;
+  optional string owning_work_item_title = 20;
+  optional string product_id = 21;
+  optional string product_name = 22;
+  optional string pr_url = 23;
+  optional string execution_id = 24;
+  optional string pool = 25;
+  optional string kind = 26;
+  bool held = 27;
+  optional string wait_reason = 28;
+  optional string wait_expires_at = 29;
+  optional bool tmux_hosted = 30;
+  bool conversation_feed = 31;
+  optional string agent_type = 32;
+  optional string review_stage = 33;
+  optional string project_id = 34;
+  optional string project_name = 35;
+  optional string host_id = 36;
+  optional string started_at = 37;
+  optional string viewer_attach_error = 38;
+  optional string observed_model = 39;
+  optional string driver = 40;
+}
+
+message ListLiveWorkersRequest {}
+
+message ListLiveWorkersResponse {
+  uint64 sequence = 1;
+  repeated LiveWorkerState states = 2;
+}
+
+message HostedPaneState {
+  oneof kind {
+    bool live = 1;
+    string live_process_no_registry_evidence = 2;
+    string durable_occupant_no_registry_status = 3;
+    string occupancy_inconclusive_evidence = 4;
+    bool husk = 5;
+  }
+}
+
+message HostedPaneStatus {
+  uint32 slot_id = 1;
+  string run_id = 2;
+  string crew_name = 3;
+  optional string summary = 4;
+  optional string task_title = 5;
+  HostedPaneState state = 6;
+}
+
+enum TmuxAdoptionState {
+  TMUX_ADOPTION_STATE_UNSPECIFIED = 0;
+  TMUX_ADOPTION_STATE_NOT_TMUX_HOSTED = 1;
+  TMUX_ADOPTION_STATE_ADOPTED = 2;
+  TMUX_ADOPTION_STATE_SESSION_MISSING = 3;
+  TMUX_ADOPTION_STATE_TOKEN_MISMATCH = 4;
+  TMUX_ADOPTION_STATE_PROBE_UNAVAILABLE = 5;
+}
+
+message TmuxWorkerStatus {
+  string execution_id = 1;
+  optional string session_name = 2;
+  TmuxAdoptionState adoption_state = 3;
+  optional bool pane_dead = 4;
+  optional string last_output_at = 5;
+  optional string attach_command = 6;
+}
+
+message ListWorkerPanesRequest {
+  bool include_hosted = 1;
+  bool include_tmux = 2;
+}
+
+message ListWorkerPanesResponse {
+  repeated HostedPaneStatus hosted_panes = 1;
+  repeated TmuxWorkerStatus tmux_statuses = 2;
+}
+
+message GetExecutionRequest {
+  string id = 1;
+}
+
+message GetExecutionResponse {
+  WorkExecution execution = 1;
+}
+
+message GetRunRequest {
+  string id = 1;
+}
+
+message GetRunResponse {
+  WorkRun run = 1;
+}
+
+message ListRunsRequest {
+  string execution_id = 1;
+}
+
+message ListRunsResponse {
+  string execution_id = 1;
+  repeated WorkRun runs = 2;
+}
+
+message QueuedTooltipTime {
+  int64 epoch = 1;
+  string label = 2;
+}
+
+message QueuedDisplay {
+  string text = 1;
+  optional string next_up_text = 2;
+  repeated QueuedTooltipTime tooltip_times = 3;
+}
+
+message DispatchWaitBlocker {
+  string work_item_id = 1;
+  string product_id = 2;
+  optional int64 short_id = 3;
+  string kind = 4;
+  optional string title = 5;
+  optional string pr_url = 6;
+  optional string pr_label = 7;
+  optional string state_label = 8;
+  optional string next_actor = 9;
+}
+
+message DispatchFailureAttempt {
+  string error_text = 1;
+  string happened_at = 2;
+}
+
+message WaitBlockerRef {
+  string work_item_id = 1;
+  string product_id = 2;
+  optional int64 short_id = 3;
+  string kind = 4;
+  string title = 5;
+  string status = 6;
+  optional string pr_url = 7;
+  optional string pr_label = 8;
+  optional string state_label = 9;
+  optional string next_actor = 10;
+}
+
+message TaskRuntime {
+  string work_item_id = 1;
+  optional string current_run_id = 2;
+  optional string execution_id = 3;
+  optional ExecutionStatus execution_status = 4;
+  optional string run_status = 5;
+  optional string dispatch_retry_at = 6;
+  optional string dispatch_wait_reason = 7;
+  optional string dispatch_wait_label = 8;
+  optional string dispatch_wait_since = 9;
+  optional string dispatch_not_before = 10;
+  optional QueuedDisplay queued_display = 11;
+  optional DispatchWaitBlocker dispatch_wait_blocker = 12;
+  repeated DispatchFailureAttempt dispatch_failures = 13;
+  optional string next_actor = 14;
+  repeated WaitBlockerRef wait_chain = 15;
+}
+
+message GetTaskRuntimeRequest {
+  string work_item_id = 1;
+}
+
+message GetTaskRuntimeResponse {
+  TaskRuntime runtime = 1;
+}
+
+message WorkerPoolClaimEntry {
+  string worker_id = 1;
+  string execution_id = 2;
+  optional string execution_status = 3;
+  optional string work_item_id = 4;
+  bool live = 5;
+  optional string spilled_from_pool = 6;
+}
+
+message WorkerPoolEntry {
+  string name = 1;
+  uint64 capacity = 2;
+  uint64 idle = 3;
+  repeated WorkerPoolClaimEntry claims = 4;
+  optional uint64 effective_cap = 5;
+}
+
+message WorkspacePoolEntry {
+  string workspace_id = 1;
+  string workspace_path = 2;
+  string state = 3;
+  optional string lease_id = 4;
+  optional string holder = 5;
+  optional string task = 6;
+  optional int64 leased_at_epoch_s = 7;
+  optional int64 lease_expires_at_epoch_s = 8;
+  optional string execution_id = 9;
+}
+
+message GetPoolSummariesRequest {
+  bool include_workers = 1;
+  bool include_workspaces = 2;
+}
+
+message GetPoolSummariesResponse {
+  repeated WorkerPoolEntry worker_pools = 1;
+  repeated WorkspacePoolEntry workspaces = 2;
+}
+
+enum LaunchPromptState {
+  LAUNCH_PROMPT_STATE_UNSPECIFIED = 0;
+  LAUNCH_PROMPT_STATE_RECORDED = 1;
+  LAUNCH_PROMPT_STATE_PRUNED = 2;
+  LAUNCH_PROMPT_STATE_NOT_RECORDED = 3;
+}
+
+message LaunchOptionsSummary {
+  bool lean_environment = 1;
+  optional uint64 codex_background_terminal_timeout_ms = 2;
+  bool skip_prepush_checkleft_gate = 3;
+}
+
+message LaunchInstructionPayload {
+  string channel = 1;
+  string payload = 2;
+}
+
+message LaunchInstructionPayloadList {
+  repeated LaunchInstructionPayload entries = 1;
+}
+
+message LaunchExperimentDirective {
+  string experiment = 1;
+  optional string version = 2;
+  string directive = 3;
+  string channel = 4;
+}
+
+message LaunchExperimentDirectiveList {
+  repeated LaunchExperimentDirective entries = 1;
+}
+
+message LaunchPromptSummary {
+  int64 launch_id = 1;
+  string driver = 2;
+  string model = 3;
+  string transport = 4;
+  string created_at = 5;
+  uint64 prompt_bytes = 6;
+  optional ExperimentArms arms = 7;
+  map<string, ExperimentApplication> applications = 8;
+  optional string instruction_payload = 9;
+  optional LaunchInstructionPayloadList instruction_payloads = 10;
+  optional LaunchExperimentDirectiveList experiment_directives = 11;
+  optional LaunchOptionsSummary launch_options = 12;
+}
+
+message GetLaunchPromptRequest {
+  string execution_id = 1;
+  optional int64 launch_id = 2;
+}
+
+message GetLaunchPromptResponse {
+  string execution_id = 1;
+  LaunchPromptState state = 2;
+  optional LaunchPromptSummary launch = 3;
+  optional string prompt = 4;
+}
+
+enum ProbeDeliveryState {
+  PROBE_DELIVERY_STATE_UNSPECIFIED = 0;
+  PROBE_DELIVERY_STATE_QUEUED = 1;
+  PROBE_DELIVERY_STATE_INJECTED = 2;
+  PROBE_DELIVERY_STATE_CONSUMED = 3;
+  PROBE_DELIVERY_STATE_BUFFERED = 4;
+  PROBE_DELIVERY_STATE_UNCONFIRMED = 5;
+  PROBE_DELIVERY_STATE_REPLIED = 6;
+  PROBE_DELIVERY_STATE_DROPPED = 7;
+  PROBE_DELIVERY_STATE_ABANDONED = 8;
+  PROBE_DELIVERY_STATE_ORPHANED = 9;
+  PROBE_DELIVERY_STATE_INTERRUPT_FAILED = 10;
+  PROBE_DELIVERY_STATE_UNDELIVERABLE = 11;
+}
+
+enum ProbeResumeEvidence {
+  PROBE_RESUME_EVIDENCE_UNSPECIFIED = 0;
+  PROBE_RESUME_EVIDENCE_CONFIRMED = 1;
+  PROBE_RESUME_EVIDENCE_UNCONFIRMED = 2;
+}
+
+message GetProbeStatusRequest {
+  string probe_id = 1;
+}
+
+message GetProbeStatusResponse {
+  string run_id = 1;
+  string probe_id = 2;
+  ProbeDeliveryState state = 3;
+  bool urgent = 4;
+  optional string detail = 5;
+  optional bool submitted = 6;
+  optional ProbeResumeEvidence resumed = 7;
+}
+
+message ReviewGuideReenqueueSummary {
+  string build = 1;
+  uint64 count = 2;
+  repeated string pr_urls = 3;
+}
+
+message DispatcherStatsReport {
+  uint64 hook_events_total = 1;
+  uint64 hook_events_dropped_missing_run_id = 2;
+  uint64 hook_events_with_transcript_path_in_payload = 3;
+  uint64 hook_events_without_transcript_path_in_payload = 4;
+  uint64 transcript_path_persist_updated = 5;
+  uint64 transcript_path_persist_noop = 6;
+  uint64 transcript_path_persist_row_missing = 7;
+  uint64 transcript_path_persist_err = 8;
+  uint64 transcript_path_persist_from_cache = 9;
+  optional string last_hook_run_id = 10;
+  optional string last_hook_kind = 11;
+  optional string last_hook_at = 12;
+}
+
+message LiveStatusSlotDebug {
+  uint32 slot_id = 1;
+  bool task_running = 2;
+  bool disabled = 3;
+  optional string last_trigger_kind = 4;
+  optional string last_trigger_at = 5;
+  optional string last_real_trigger_kind = 6;
+  optional string last_real_trigger_at = 7;
+  optional string last_synthetic_trigger_at = 8;
+  optional string last_outcome_tag = 9;
+  optional string last_outcome_detail = 10;
+  optional string last_outcome_at = 11;
+  optional string last_success_at = 12;
+  optional string last_success_text = 13;
+  optional string transcript_path = 14;
+  optional uint64 last_redacted_bytes = 15;
+}
+
+message LiveStatusDebugReport {
+  string engine_version = 1;
+  string engine_build_sha = 2;
+  bool engine_build_dirty = 3;
+  string engine_build_time = 4;
+  string engine_binary_fingerprint = 5;
+  string engine_process_started_at = 6;
+  bool anthropic_api_key_present = 7;
+  uint64 tracked_slot_count = 8;
+  uint64 disabled_slot_count = 9;
+  optional ReviewGuideReenqueueSummary review_guide_reenqueue = 10;
+  DispatcherStatsReport dispatcher_stats = 11;
+  repeated LiveStatusSlotDebug slots = 12;
+}
+
+message GetLiveStatusDiagnosticsRequest {}
+
+message GetLiveStatusDiagnosticsResponse {
+  LiveStatusDebugReport report = 1;
 }

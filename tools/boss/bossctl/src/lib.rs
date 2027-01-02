@@ -45,6 +45,7 @@ mod proposals;
 mod retention_api;
 mod review;
 mod review_views;
+mod runs_api;
 mod selected_product;
 mod stuck_report;
 mod traffic_split;
@@ -2542,13 +2543,8 @@ async fn metrics_reset(socket_path: &Option<String>, json: bool, name: Option<St
 /// successful summary, current transcript path) plus engine build
 /// SHA + ANTHROPIC_API_KEY presence.
 async fn live_status_debug(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let report = typed_rpc_reply(
-        client.call(rpc::DebugLiveStatusPipeline).await,
-        "sending DebugLiveStatusPipeline",
-        "live-status debug",
-    )?
-    .report;
+    let mut client = runs_api::InspectionClient::connect(socket_path).await?;
+    let report = client.live_status_debug().await?;
 
     if json {
         println!(

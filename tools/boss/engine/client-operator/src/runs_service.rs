@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy, paginate_by_bytes};
+use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{CoordinatorAccess, ExecutionStatus, FrontendEvent, FrontendRequest};
 use boss_protocol_client::DEFAULT_PAGE_BYTES;
 use boss_protocol_client_convert::{
@@ -11,15 +12,21 @@ use boss_protocol_client_convert::{
 };
 use boss_protocol_client_operator::v1::runs_service_server::RunsService;
 use boss_protocol_client_operator::v1::{
-    ExecutionWithRuns, GetExecutionTranscriptRequest, GetExecutionTranscriptResponse, GetWorkerProposalRequest,
-    GetWorkerProposalResponse, ListExecutionsRequest, ListExecutionsResponse, ListWorkerProposalsRequest,
-    ListWorkerProposalsResponse, ProposalKind, ProposalState, TranscriptFormat,
+    ExecutionWithRuns, GetExecutionRequest, GetExecutionResponse, GetExecutionTranscriptRequest,
+    GetExecutionTranscriptResponse, GetLaunchPromptRequest, GetLaunchPromptResponse, GetLiveStatusDiagnosticsRequest,
+    GetLiveStatusDiagnosticsResponse, GetPoolSummariesRequest, GetPoolSummariesResponse, GetProbeStatusRequest,
+    GetProbeStatusResponse, GetRunRequest, GetRunResponse, GetTaskRuntimeRequest, GetTaskRuntimeResponse,
+    GetWorkerProposalRequest, GetWorkerProposalResponse, ListExecutionsRequest, ListExecutionsResponse,
+    ListLiveWorkersRequest, ListLiveWorkersResponse, ListRunsRequest, ListRunsResponse, ListWorkerPanesRequest,
+    ListWorkerPanesResponse, ListWorkerProposalsRequest, ListWorkerProposalsResponse, ProposalKind, ProposalState,
+    TranscriptFormat,
 };
 use boss_work_db::RECONCILIATION_PROPERTY;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::read::caller_peer_pid;
+use crate::runs_inspection;
 use crate::transcript::build_transcript_response;
 use crate::{OperatorRuntime, resolve_work_item_strict};
 
@@ -36,12 +43,35 @@ const fn local_read_policy(path: &'static str) -> MethodPolicy {
     }
 }
 
+const fn gated_local_read_policy(path: &'static str) -> MethodPolicy {
+    MethodPolicy {
+        path,
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    }
+}
+
 /// Per-operation caller policies for `RunsService`.
 pub const POLICIES: &[MethodPolicy] = &[
     local_read_policy("/boss.client.v1.RunsService/ListExecutions"),
     local_read_policy("/boss.client.v1.RunsService/ListWorkerProposals"),
     local_read_policy("/boss.client.v1.RunsService/GetWorkerProposal"),
     local_read_policy("/boss.client.v1.RunsService/GetExecutionTranscript"),
+    gated_local_read_policy("/boss.client.v1.RunsService/ListLiveWorkers"),
+    gated_local_read_policy("/boss.client.v1.RunsService/ListWorkerPanes"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetExecution"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetRun"),
+    gated_local_read_policy("/boss.client.v1.RunsService/ListRuns"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetTaskRuntime"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetPoolSummaries"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetLaunchPrompt"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetProbeStatus"),
+    gated_local_read_policy("/boss.client.v1.RunsService/GetLiveStatusDiagnostics"),
 ];
 
 #[derive(Clone)]
@@ -55,7 +85,7 @@ impl RunsServiceImpl {
     }
 }
 
-fn validate_required_id(value: &str, field: &str) -> Result<(), Box<Status>> {
+pub(crate) fn validate_required_id(value: &str, field: &str) -> Result<(), Box<Status>> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err(Box::new(Status::invalid_argument(format!("invalid {field}"))));
     }
@@ -283,5 +313,99 @@ impl RunsService for RunsServiceImpl {
             }
             other => Err(Status::internal(format!("unexpected transcript response: {other:?}"))),
         }
+    }
+
+    async fn list_live_workers(
+        &self,
+        request: Request<ListLiveWorkersRequest>,
+    ) -> Result<Response<ListLiveWorkersResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::list_live_workers(self.runtime.as_ref(), peer_pid)
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn list_worker_panes(
+        &self,
+        request: Request<ListWorkerPanesRequest>,
+    ) -> Result<Response<ListWorkerPanesResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::list_worker_panes(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_execution(
+        &self,
+        request: Request<GetExecutionRequest>,
+    ) -> Result<Response<GetExecutionResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_execution(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_run(&self, request: Request<GetRunRequest>) -> Result<Response<GetRunResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_run(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn list_runs(&self, request: Request<ListRunsRequest>) -> Result<Response<ListRunsResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::list_runs(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_task_runtime(
+        &self,
+        request: Request<GetTaskRuntimeRequest>,
+    ) -> Result<Response<GetTaskRuntimeResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_task_runtime(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_pool_summaries(
+        &self,
+        request: Request<GetPoolSummariesRequest>,
+    ) -> Result<Response<GetPoolSummariesResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_pool_summaries(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_launch_prompt(
+        &self,
+        request: Request<GetLaunchPromptRequest>,
+    ) -> Result<Response<GetLaunchPromptResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_launch_prompt(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_probe_status(
+        &self,
+        request: Request<GetProbeStatusRequest>,
+    ) -> Result<Response<GetProbeStatusResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_probe_status(self.runtime.as_ref(), peer_pid, request.into_inner())
+            .await
+            .map_err(|err| *err)
+    }
+
+    async fn get_live_status_diagnostics(
+        &self,
+        request: Request<GetLiveStatusDiagnosticsRequest>,
+    ) -> Result<Response<GetLiveStatusDiagnosticsResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        runs_inspection::get_live_status_diagnostics(self.runtime.as_ref(), peer_pid)
+            .await
+            .map_err(|err| *err)
     }
 }

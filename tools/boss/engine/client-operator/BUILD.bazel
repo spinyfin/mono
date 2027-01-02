@@ -138,3 +138,19 @@ rust_test(
         "settings_dispatch",
     ]
 ]
+
+rust_test(
+    name = "runs_inspection_test",
+    size = "small",
+    srcs = ["tests/runs_inspection.rs"],
+    edition = "2024",
+    deps = [
+        ":client-operator",
+        ":test_support",
+        "//tools/boss/engine/client-auth",
+    ] + DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

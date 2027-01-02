@@ -4,6 +4,7 @@ use boss_protocol::{FrontendEvent, ResearchWorkspaceOperation, ResearchWorkspace
 use clap::Subcommand;
 
 use crate::connect;
+use crate::runs_api::InspectionClient;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum WorkspaceAction {
@@ -50,13 +51,8 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: Worksp
 }
 
 async fn workspace_summary(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let reply = super::typed_rpc_reply(
-        client.call(rpc::WorkspacePoolSummary).await,
-        "sending WorkspacePoolSummary",
-        "workspace summary",
-    )?;
-    let workspaces = reply.workspaces;
+    let mut client = InspectionClient::connect(socket_path).await?;
+    let workspaces = client.workspace_pool_summary().await?;
     if json {
         println!(
             "{}",

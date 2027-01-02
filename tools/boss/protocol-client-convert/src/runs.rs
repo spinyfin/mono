@@ -52,7 +52,7 @@ fn execution_kind_from_proto(value: i32) -> Result<ExecutionKind, ConvertError> 
     }
 }
 
-fn execution_status_to_proto(value: &ExecutionStatus) -> proto::ExecutionStatus {
+pub(crate) fn execution_status_to_proto(value: &ExecutionStatus) -> proto::ExecutionStatus {
     match value {
         ExecutionStatus::Queued => proto::ExecutionStatus::Queued,
         ExecutionStatus::Ready => proto::ExecutionStatus::Ready,
@@ -70,7 +70,7 @@ fn execution_status_to_proto(value: &ExecutionStatus) -> proto::ExecutionStatus 
     }
 }
 
-fn execution_status_from_proto(value: i32) -> Result<ExecutionStatus, ConvertError> {
+pub(crate) fn execution_status_from_proto(value: i32) -> Result<ExecutionStatus, ConvertError> {
     match proto::ExecutionStatus::try_from(value) {
         Ok(proto::ExecutionStatus::Queued) => Ok(ExecutionStatus::Queued),
         Ok(proto::ExecutionStatus::Ready) => Ok(ExecutionStatus::Ready),
@@ -136,7 +136,7 @@ fn family_status_from_proto(value: i32) -> Result<FamilyEnrolmentStatus, Convert
     }
 }
 
-fn experiments_to_proto(value: &ExecutionExperiments) -> proto::ExecutionExperiments {
+pub(crate) fn experiments_to_proto(value: &ExecutionExperiments) -> proto::ExecutionExperiments {
     proto::ExecutionExperiments {
         arms: value.arms.as_ref().map(|arms| proto::ExperimentArms {
             entries: arms.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -183,7 +183,7 @@ fn experiments_to_proto(value: &ExecutionExperiments) -> proto::ExecutionExperim
     }
 }
 
-fn experiments_from_proto(value: proto::ExecutionExperiments) -> Result<ExecutionExperiments, ConvertError> {
+pub(crate) fn experiments_from_proto(value: proto::ExecutionExperiments) -> Result<ExecutionExperiments, ConvertError> {
     let arms = value
         .arms
         .map(|arms| arms.entries.into_iter().collect::<BTreeMap<_, _>>());
