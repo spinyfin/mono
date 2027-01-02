@@ -524,7 +524,7 @@ async fn project_plan_human_steps_flag_is_mirrored_for_prompt_and_materialisatio
         &fx.server_state,
         None,
         FrontendRequest::SetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_HUMAN_STEPS_FLAG.into(),
+            name: "project_plan_human_steps".into(),
             enabled: false,
             source: Some("test".into()),
         },
@@ -535,7 +535,7 @@ async fn project_plan_human_steps_flag_is_mirrored_for_prompt_and_materialisatio
         &fx.server_state,
         None,
         FrontendRequest::UnsetFeatureFlag {
-            name: boss_feature_flags::PROJECT_PLAN_HUMAN_STEPS_FLAG.into(),
+            name: "project_plan_human_steps".into(),
             source: Some("test".into()),
         },
     )
