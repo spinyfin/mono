@@ -96,27 +96,35 @@ async fn try_api(socket_path: &Option<String>, json: bool, action: &FlagsAction)
         FlagsAction::List => render_list(&snapshot, json)?,
         FlagsAction::Set { key, value } => {
             let before = known_flag(&snapshot.flags, key)?;
-            api.call_domain(SET_PATH, || {
-                let mut client = client.clone();
-                let body = proto::SetFeatureFlagRequest {
-                    name: key.clone(),
-                    enabled: *value,
-                };
-                async move { client.set_feature_flag(request(body)).await }
-            })
-            .await?;
-            let after = list_via_api_required(&api, &client).await?;
+            let changed = api
+                .try_operator_call(SET_PATH, || {
+                    let mut client = client.clone();
+                    let body = proto::SetFeatureFlagRequest {
+                        name: key.clone(),
+                        enabled: *value,
+                    };
+                    async move { client.set_feature_flag(request(body)).await }
+                })
+                .await?;
+            if changed.is_none() {
+                return Ok(None);
+            }
+            let after = snapshot_after_change(&api, &client, socket_path).await?;
             render_change(&before, &after, json)?
         }
         FlagsAction::Unset { key } => {
             let before = known_flag(&snapshot.flags, key)?;
-            api.call_domain(UNSET_PATH, || {
-                let mut client = client.clone();
-                let body = proto::UnsetFeatureFlagRequest { name: key.clone() };
-                async move { client.unset_feature_flag(request(body)).await }
-            })
-            .await?;
-            let after = list_via_api_required(&api, &client).await?;
+            let changed = api
+                .try_operator_call(UNSET_PATH, || {
+                    let mut client = client.clone();
+                    let body = proto::UnsetFeatureFlagRequest { name: key.clone() };
+                    async move { client.unset_feature_flag(request(body)).await }
+                })
+                .await?;
+            if changed.is_none() {
+                return Ok(None);
+            }
+            let after = snapshot_after_change(&api, &client, socket_path).await?;
             render_change(&before, &after, json)?
         }
     };
@@ -143,22 +151,17 @@ async fn list_via_api(
     }))
 }
 
-async fn list_via_api_required(
+// A successful mutation can turn off the API itself. Only the read falls back:
+// retain the original before snapshot and never replay the completed mutation.
+async fn snapshot_after_change(
     api: &ApiClient,
     client: &SettingsServiceClient<tonic::transport::Channel>,
+    socket_path: &Option<String>,
 ) -> Result<FlagsSnapshot> {
-    let reply = api
-        .call_domain(LIST_PATH, || {
-            let mut client = client.clone();
-            async move {
-                client
-                    .list_feature_flags(request(proto::ListFeatureFlagsRequest {}))
-                    .await
-            }
-        })
-        .await?;
-    let (flags, experiments) = feature_flags_list_from_proto(reply.into_inner());
-    Ok(FlagsSnapshot { flags, experiments })
+    match list_via_api(api, client).await? {
+        Some(snapshot) => Ok(snapshot),
+        None => fetch(&mut super::connect(socket_path).await?).await,
+    }
 }
 
 pub(crate) async fn run_legacy(socket_path: &Option<String>, json: bool, action: FlagsAction) -> Result<()> {

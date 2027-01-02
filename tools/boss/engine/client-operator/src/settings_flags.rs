@@ -76,17 +76,6 @@ fn flag_set_response(event: FrontendEvent) -> Result<Response<proto::SetFeatureF
         FrontendEvent::FeatureFlagSet { name, enabled } => {
             Ok(Response::new(proto::SetFeatureFlagResponse { name, enabled }))
         }
-        FrontendEvent::FeatureFlagsList { flags, .. } => {
-            let Some(flag) = flags.last() else {
-                return Err(Box::new(Status::internal(
-                    "feature flag change returned an empty flags list",
-                )));
-            };
-            Ok(Response::new(proto::SetFeatureFlagResponse {
-                name: flag.name.clone(),
-                enabled: flag.enabled,
-            }))
-        }
         other => Err(unexpected_event("feature flag change", &other)),
     }
 }

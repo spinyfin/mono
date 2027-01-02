@@ -173,6 +173,43 @@ async fn flags_set_turns_the_operator_api_back_on_while_it_is_off() {
 }
 
 #[tokio::test]
+async fn flags_set_turns_the_operator_api_off_and_reports_the_change() {
+    for json in [false, true] {
+        let (_dir, engine) = start_engine().await;
+        assert!(engine.flags.is_enabled(CLIENT_OPERATOR_API_FLAG));
+        let before = hits(&engine);
+        let mut command = vec!["flags", "set", CLIENT_OPERATOR_API_FLAG, "off"];
+        if json {
+            command.insert(0, "--json");
+        }
+        let output = run_cmd(&engine, &command).await;
+        assert_ok(&output, &command);
+        if json {
+            let change: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(change["name"], CLIENT_OPERATOR_API_FLAG);
+            assert_eq!(change["previous"], true);
+            assert_eq!(change["enabled"], false);
+            assert_eq!(change["overridden"], true);
+        } else {
+            assert!(
+                stdout(&output).contains("client_operator_api: on -> off"),
+                "{}",
+                stdout(&output)
+            );
+        }
+        assert!(!engine.flags.is_enabled(CLIENT_OPERATOR_API_FLAG));
+        assert_eq!(engine.reads(), before.reads + 2, "list then mutation use the API");
+        assert_eq!(
+            engine.legacy_operator(),
+            before.legacy + 1,
+            "only the after snapshot uses the older socket"
+        );
+        assert_legacy(&engine, &["flags", "list"]).await;
+        engine.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn flags_traffic_review_do_not_fall_back_when_api_is_missing_or_unimplemented() {
     let dir = tempfile::tempdir().unwrap();
     let frontend = dir.path().join("engine.sock");
