@@ -1611,3 +1611,33 @@ mod coordinator_handoff_delta;
 use boss_engine_app_test_support::worker_shared as worker_probe_dispatch;
 
 mod tmux_teardown_private;
+
+#[tokio::test]
+async fn url_less_revision_push_is_staged_from_post_tool_use() {
+    let (server_state, _dir) = test_server_state_with_fakes();
+    let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'revision_implementation' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "claude-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "jj git push" }),
+            tool_response: serde_json::json!({ "stdout": "Changes pushed to origin\n" }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert!(
+        server_state.background.staged_revision_pushes.take(&execution_id),
+        "a URL-less direct push must be recorded for the revision"
+    );
+}

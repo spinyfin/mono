@@ -1045,3 +1045,131 @@ mod preserved_cleanup_sweep {
         assert!(f.db.preserved_tip(&id).unwrap().is_none());
     }
 }
+
+struct FailLaunchOnce {
+    inner: Arc<FakeExecutionRunner>,
+    remaining: AtomicUsize,
+    credentials: bool,
+}
+
+#[async_trait]
+impl ExecutionRunner for FailLaunchOnce {
+    async fn run_execution(
+        &self,
+        worker_id: &str,
+        execution: &WorkExecution,
+        work_item: &WorkItem,
+        workspace_path: &Path,
+        cube_change_id: Option<&str>,
+    ) -> Result<RunOutcome> {
+        if self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+            .is_ok()
+        {
+            return Err(if self.credentials {
+                anyhow::Error::new(boss_engine_runtime::driver::DriverCredentialsUnavailable::new(
+                    "claude",
+                    "CLI requested sign-in",
+                ))
+                .context("provisioning worker home")
+            } else {
+                anyhow::Error::new(
+                    boss_work_db::DriverAllocationWait::builder()
+                        .drivers(vec!["claude".to_owned()])
+                        .until_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs() + 3600)
+                        .build(),
+                )
+            });
+        }
+        self.inner
+            .run_execution(worker_id, execution, work_item, workspace_path, cube_change_id)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn quota_deferred_relaunch_refreshes_the_start_snapshot() {
+    deferred_relaunch_refreshes_the_start_snapshot(false).await;
+}
+
+#[tokio::test]
+async fn credential_deferred_relaunch_refreshes_the_start_snapshot() {
+    deferred_relaunch_refreshes_the_start_snapshot(true).await;
+}
+
+async fn deferred_relaunch_refreshes_the_start_snapshot(credentials: bool) {
+    let BoundPrFixture { dir, db, id, head } = bound_pr_fixture(true).await;
+    let next_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+    let cube = Arc::new(
+        FakeCubeClient {
+            workspace_root: Some(dir.path().to_path_buf()),
+            real_bookmarks: true,
+            position_real_workspace: true,
+            ..Default::default()
+        }
+        .with_next_workspace_id("worker"),
+    );
+    let verifier = boss_engine_runtime::completion::tests::StubBranchVerifier::ok("pr/99");
+    verifier.set_head_oid(Ok(head.clone())).await;
+    let handler =
+        boss_engine_runtime::completion::integration_handler(db.clone(), "https://github.com/foo/bar/pull/99")
+            .with_branch_verifier(verifier.clone());
+    let runner = Arc::new(FailLaunchOnce {
+        inner: Arc::new(FakeExecutionRunner::default()),
+        remaining: AtomicUsize::new(1),
+        credentials,
+    });
+    let mut coordinator = ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone())
+        .with_pre_start_retry_delays(vec![Duration::from_secs(1)]);
+    coordinator.set_execution_started_hook(Arc::new(handler));
+    let coordinator = Arc::new(coordinator);
+
+    coordinator.kick();
+    for _ in 0..3000 {
+        let execution = db.get_execution(&id).unwrap();
+        if execution.status == ExecutionStatus::Ready && execution.dispatch_wait_reason.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let execution = db.get_execution(&id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Ready, "{execution:?}");
+    assert!(execution.dispatch_wait_reason.is_some(), "{execution:?}");
+    assert_eq!(execution.pr_head_before.as_deref(), Some(head.as_str()));
+    assert!(
+        !db.execution_pr_head_start_pinned(&id).unwrap(),
+        "a launch that never spawned a worker must not pin the start"
+    );
+
+    verifier.set_head_oid(Ok(next_head.clone())).await;
+    if credentials {
+        let generation = db.driver_credential_failures().unwrap()["claude"].generation.clone();
+        db.clear_driver_credential_failure("claude", &generation).unwrap();
+    } else {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions
+                 SET dispatch_not_before = NULL, dispatch_not_before_source = NULL, dispatch_wait_reason = NULL
+                 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+    }
+    coordinator.drain_ready_queue_for_test().await;
+
+    for _ in 0..3000 {
+        if db.execution_pr_head_start_pinned(&id).unwrap() {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let execution = db.get_execution(&id).unwrap();
+    assert_eq!(
+        execution.pr_head_before.as_deref(),
+        Some(next_head.as_str()),
+        "the relaunch must use the head it observed after the deferral"
+    );
+    assert!(db.execution_pr_head_start_pinned(&id).unwrap());
+}

@@ -2112,6 +2112,10 @@ impl boss_execution_contracts::ExecutionStartedHook for WorkerCompletionHandler 
     async fn snapshot_pr_head_before(&self, execution_id: &str) -> Result<()> {
         WorkerCompletionHandler::snapshot_pr_head_before(self, execution_id).await
     }
+
+    async fn on_worker_spawned(&self, execution_id: &str) {
+        WorkerCompletionHandler::on_worker_spawned(self, execution_id).await
+    }
 }
 
 #[async_trait]

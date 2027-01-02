@@ -13,8 +13,60 @@ impl WorkerCompletionHandler {
         if let Err(err) = self.snapshot_bound_pr(execution_id, true).await {
             tracing::warn!(execution_id, ?err, "execution_started snapshot failed");
         }
+    }
+
+    pub async fn on_worker_spawned(&self, execution_id: &str) {
+        if !self
+            .feature_flags
+            .is_enabled(&crate::flags::PIN_EXECUTION_PR_HEAD_START)
+        {
+            return;
+        }
         if let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id) {
-            tracing::error!(execution_id, ?err, "execution_started could not pin starting commit");
+            tracing::error!(execution_id, ?err, "worker spawn could not pin starting commit");
+        }
+    }
+
+    async fn reconcile_pinned_start_for_relaunch(&self, execution: &boss_protocol::WorkExecution) {
+        let start = execution
+            .pr_head_before
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let located = match self.locate_bound_pr(execution).await {
+            Ok(Some(located)) => located,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "pinned relaunch: bound PR cannot be located; leaving start unchanged"
+                );
+                return;
+            }
+        };
+        let (repo_slug, pr_number, _) = located;
+        match self.branch_verifier.fetch_pr_head_oid(&repo_slug, pr_number).await {
+            Ok(head_now) if start.is_none_or(|start| head_now.trim() != start) => {
+                if let Err(err) = self
+                    .work_db
+                    .absorb_execution_pr_nudge_baseline(&execution.id, head_now.trim())
+                {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "pinned relaunch: could not record unattributed head movement"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "pinned relaunch: could not read the bound PR head; leaving start unchanged"
+                );
+            }
         }
     }
 
@@ -37,6 +89,8 @@ impl WorkerCompletionHandler {
     /// succeeds. A skipped or failed lookup leaves no head, so the
     /// SHA-delta baseline never credits movement between attempts to this
     /// run. The recovery floor on an existing pointer row is left alone.
+    /// A start frozen by a worker that already launched is instead kept,
+    /// and movement since that launch is recorded on the nudge baseline.
     pub async fn snapshot_pr_head_before(&self, execution_id: &str) -> Result<()> {
         self.snapshot_bound_pr(execution_id, false).await
     }
@@ -79,6 +133,11 @@ impl WorkerCompletionHandler {
             tracing::debug!(execution_id, kind = %execution.kind.as_str(), "execution_started hook: kind never has a bound PR — skipping pr_head_before snapshot");
             return Ok(());
         }
+        let already_pinned = self.work_db.execution_pr_head_start_pinned(execution_id)?;
+        if !include_metadata && already_pinned {
+            self.reconcile_pinned_start_for_relaunch(&execution).await;
+            return Ok(());
+        }
         if !include_metadata && execution.pr_head_before.is_some() {
             self.work_db.clear_execution_pr_head_before(execution_id)?;
         }
@@ -100,9 +159,7 @@ impl WorkerCompletionHandler {
         let Some((repo_slug, pr_number, bound_pr_url)) = located else {
             return Ok(());
         };
-        // The pre-pointer call owns the snapshot for this pre-start attempt;
-        // the running hook preserves it.
-        if !include_metadata || execution.pr_head_before.is_none() {
+        if !already_pinned && (!include_metadata || execution.pr_head_before.is_none()) {
             match self.branch_verifier.fetch_pr_head_oid(&repo_slug, pr_number).await {
                 Ok(head_oid) => self.work_db.set_execution_pr_head_before(execution_id, &head_oid)?,
                 Err(err) if !include_metadata && git_utils::gh_cli::is_deterministic(&err) => {

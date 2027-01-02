@@ -97,6 +97,15 @@ impl WorkDb {
         Ok(())
     }
 
+    pub fn execution_pr_head_start_pinned(&self, execution_id: &str) -> Result<bool> {
+        let pinned: Option<i64> = self.query_opt(
+            "SELECT pr_head_start_pinned FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )?;
+        Ok(pinned.unwrap_or(0) != 0)
+    }
+
     /// Stop's moving comparison point, never used as merge authorship evidence.
     pub fn execution_pr_nudge_baseline(&self, execution_id: &str) -> Result<Option<String>> {
         Ok(self.connect()?.query_row(

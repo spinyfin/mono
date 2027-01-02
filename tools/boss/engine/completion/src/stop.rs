@@ -671,7 +671,11 @@ impl WorkerCompletionHandler {
         // Also cover runs that were already live when the schema upgraded.
         // A Stop is worker activity; a launch timestamp alone is not, because
         // failed pre-start attempts retain it while awaiting another attempt.
-        if let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id) {
+        if self
+            .feature_flags
+            .is_enabled(&crate::flags::PIN_EXECUTION_PR_HEAD_START)
+            && let Err(err) = self.work_db.pin_execution_pr_head_before(execution_id)
+        {
             tracing::warn!(execution_id, ?err, "stop event: could not pin starting commit");
             return StopOutcome::DbError;
         }

@@ -430,6 +430,7 @@ impl ExecutionCoordinator {
                     .await;
             }
             Ok(outcome) => {
+                self.execution_started_hook.on_worker_spawned(&execution.id).await;
                 self.work_db
                     .note_route_launch_outcome(&execution.id, boss_work_db::ROUTE_LAUNCH_OUTCOME_STARTED);
                 if let Err(error) = self.work_db.record_verified_cli_launch(&streak_key.driver) {

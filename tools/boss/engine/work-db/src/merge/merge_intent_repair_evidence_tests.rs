@@ -670,3 +670,63 @@ fn a_findings_revision_links_the_automatic_repair_chain() {
     );
     assert_eq!(f.gap(FIX_3), None);
 }
+
+#[test]
+fn a_broken_first_link_is_named_instead_of_the_clean_second_link() {
+    let f = fixture();
+    let first = f.ci_fix(APPROVED);
+    let first_run = f.start(&first, Some(APPROVED));
+    f.db.absorb_execution_pr_nudge_baseline(&first_run, OUTSIDE).unwrap();
+    f.complete(&first_run, FIX_1);
+    f.db.mark_ci_remediation_failed(&first.attempt, "no_push_no_classification")
+        .unwrap()
+        .unwrap();
+
+    let second = f.ci_fix(FIX_1);
+    let second_run = f.run(&second, FIX_1, FIX_2);
+    f.db.mark_ci_remediation_failed(&second.attempt, "checks_still_failing")
+        .unwrap()
+        .unwrap();
+
+    assert!(!f.accounts_for(FIX_2));
+    let log = crate::test_support::TraceLog::default();
+    let gap = {
+        let _capturing = log.install();
+        f.gap(FIX_2)
+    };
+    assert_eq!(gap, Some(Gap::RunStartUnaccounted { start: FIX_1.into() }));
+    assert_eq!(
+        log.count(&[
+            &f.intent.id,
+            &first_run,
+            &first.attempt,
+            "ci_remediations",
+            "run_start_unaccounted"
+        ]),
+        1,
+        "the broken first link is the record named"
+    );
+    assert_eq!(
+        log.count(&[&second_run, "run_start_unaccounted"]),
+        0,
+        "the clean second link is not the record named"
+    );
+}
+
+#[test]
+fn an_unrecorded_head_log_names_the_candidate_attempts_and_runs() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.retire_on(&fix, FIX_1);
+    let run = f.run(&fix, FIX_1, FIX_2);
+    f.archive(&fix);
+
+    assert!(!f.accounts_for(OUTSIDE));
+    let log = crate::test_support::TraceLog::default();
+    let gap = {
+        let _capturing = log.install();
+        f.gap(OUTSIDE)
+    };
+    assert!(matches!(gap, Some(Gap::Unrecorded { .. })));
+    assert_eq!(log.count(&[&f.intent.id, &fix.attempt, &run, "unrecorded"]), 1);
+}

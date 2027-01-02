@@ -2053,18 +2053,6 @@ impl WorkDb {
         Ok(head)
     }
 
-    /// Preserve historical evidence that an outside/unknown movement was
-    /// observed during this run. New Stop handling stamps this atomically with
-    /// its separate nudge baseline; legacy absorbed starts remain untrusted.
-    pub fn mark_execution_pr_head_baseline_absorbed(&self, execution_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions SET pr_head_baseline_absorbed = 1 WHERE id = ?1",
-            params![execution_id],
-        )?;
-        Ok(())
-    }
-
     /// Whether Stop observed unattributed movement during this run, including
     /// old rows whose starting commit was overwritten before baselines split.
     pub fn execution_pr_head_baseline_absorbed(&self, execution_id: &str) -> Result<bool> {

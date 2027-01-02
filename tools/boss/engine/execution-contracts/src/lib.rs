@@ -296,6 +296,8 @@ pub trait ExecutionStartedHook: Send + Sync {
     async fn snapshot_pr_head_before(&self, _execution_id: &str) -> Result<()> {
         Ok(())
     }
+
+    async fn on_worker_spawned(&self, _execution_id: &str) {}
 }
 
 /// No-op hook used as the default. Production swaps it out via

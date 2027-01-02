@@ -91,3 +91,66 @@ async fn another_partys_push_is_not_covered_by_a_retained_own_push() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_absorbed_outside_push_is_not_accepted_as_declared_delivery() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(START.into())).await;
+    verifier.set_fresh_head_oid(Ok(START.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier.clone())
+        .with_merge_probe(Arc::new(MergeableInFlightProbe));
+
+    let _ = handler.on_stop(&run).await;
+    assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+
+    verifier.set_head_oid(Ok(OUTSIDE.into())).await;
+    verifier.set_fresh_head_oid(Ok(OUTSIDE.into())).await;
+    assert_eq!(handler.on_stop(&run).await, StopOutcome::AwaitingInput);
+    assert_eq!(db.execution_pr_nudge_baseline(&run).unwrap().as_deref(), Some(OUTSIDE));
+    assert!(db.execution_pr_head_baseline_absorbed(&run).unwrap());
+
+    crate::test_support::declare_delivered(&db, &run);
+    let outcome = handler
+        .finalize_declared_run_done(&run, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&run).unwrap().status, ExecutionStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_url_less_push_after_a_first_stop_is_credited_to_the_run() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, run) = revision_fixture(workspace.path(), PR, START);
+    db.pin_execution_pr_head_before(&run).unwrap();
+    let pushes = Arc::new(crate::pr_url_capture::StagedRevisionPushCache::new());
+    let verifier = StubBranchVerifier::ok("boss/parent");
+    verifier.set_head_oid(Ok(START.into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier.clone())
+        .with_merge_probe(Arc::new(MergeableInFlightProbe))
+        .with_staged_revision_pushes(pushes.clone());
+
+    let _ = handler.on_stop(&run).await;
+    assert!(db.execution_stop_seen(&run).unwrap());
+    assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+
+    verifier.set_head_oid(Ok(PUSHED.into())).await;
+    verifier.set_fresh_head_oid(Ok(PUSHED.into())).await;
+    pushes.record(&run);
+    let outcome = handler.on_stop(&run).await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    assert!(!db.execution_pr_head_baseline_absorbed(&run).unwrap());
+    assert_eq!(
+        db.get_revision_stop_contributed_head(&run).unwrap().as_deref(),
+        Some(PUSHED)
+    );
+}

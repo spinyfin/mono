@@ -29,7 +29,7 @@ use super::*;
 /// review. The engine must be able to say which signal carried the decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RevisionContributionReason {
-    /// Bound PR head moved relative to this execution's `pr_head_before`.
+    /// Bound PR head moved relative to this execution's nudge baseline.
     HeadShaMoved,
     /// A prior Stop for this execution stamped `revision_stop_contributed_head`
     /// — the SHA-delta arm attributed a push to this run.
@@ -153,20 +153,25 @@ impl WorkerCompletionHandler {
         }
 
         // 2. Stop-attributed push head. Count only when the stamped head is a
-        // real movement relative to `pr_head_before` — `stop_staged` stamps
-        // whatever the live head is today, including an unchanged head, so
-        // bare presence would re-open the silence-as-success hole. When no
-        // baseline exists, attribution alone is accepted (cannot prove
-        // absence without a reference point).
+        // real movement relative to the nudge baseline — `stop_staged`
+        // stamps whatever the live head is today, including an unchanged
+        // head, so bare presence would re-open the silence-as-success hole.
         match self.work_db.get_revision_stop_contributed_head(execution_id) {
             Ok(Some(stamped)) => {
-                let baseline = execution.pr_head_before.as_deref().filter(|s| !s.is_empty());
-                match baseline {
-                    Some(before) if before == stamped.as_str() => {
+                match self.work_db.execution_pr_nudge_baseline(execution_id) {
+                    Ok(Some(before)) if before == stamped.as_str() => {
                         // Stamp equals baseline — not a contribution. Fall through.
                     }
-                    _ => {
+                    Ok(_) => {
                         return RevisionReviewGate::Allow(RevisionContributionReason::RevisionStopContributedHead);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            execution_id,
+                            ?err,
+                            "revision contribution gate: nudge baseline read failed; \
+                             not crediting the stamped head",
+                        );
                     }
                 }
             }

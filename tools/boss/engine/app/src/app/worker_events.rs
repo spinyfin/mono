@@ -1278,24 +1278,25 @@ async fn dispatch_live_worker_state_outcome_inner(
                         }
                     }
                 } // else (is_pr_url_binding_command)
+            }
 
-                // Revision push detection: record when a revision worker
-                // runs `cube pr update` (or, defensively, a direct
-                // `jj git push`) so the on_stop_inner SHA-delta gate can
-                // confirm the revision was the one that moved the PR
-                // head (not a concurrently-active parent worker).
-                // Nested under the URL-found branch intentionally —
-                // preserves the historical Claude control flow (a
-                // successful `cube pr update` always prints a PR URL).
-                if boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command) {
-                    let execution_id = run_id;
-                    match server_state.work_db.get_execution(execution_id) {
-                        Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
-                            server_state.background.staged_revision_pushes.record(execution_id);
-                            tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
-                        }
-                        _ => {}
+            let push_succeeded = !tool_response
+                .get("is_error")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if push_succeeded
+                && server_state
+                    .feature_flags
+                    .is_enabled(&boss_engine_completion::flags::RETAIN_REPAIR_PUSH_EVIDENCE)
+                && boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
+            {
+                let execution_id = run_id;
+                match server_state.work_db.get_execution(execution_id) {
+                    Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
+                        server_state.background.staged_revision_pushes.record(execution_id);
+                        tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
                     }
+                    _ => {}
                 }
             }
         }
