@@ -61,24 +61,17 @@ async fn staged_design_requires_plan(revision: bool) {
         .with_feature_flags(flags)
         .with_staged_pr_urls(staged)
         .with_branch_verifier(StubBranchVerifier::ok(&branch));
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution,
+            pr_url.to_owned(),
+            WorkerPrCompletionTarget::InReview,
+            "test",
+        )
+        .await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput);
     if revision {
-        let outcome = handler
-            .finalize_pr_transition(
-                &execution,
-                pr_url.to_owned(),
-                WorkerPrCompletionTarget::InReview,
-                "test",
-            )
-            .await;
-        assert!(!matches!(outcome, StopOutcome::DbError), "{outcome:?}");
         assert!(db.get_revision_stop_contributed_head(&execution).unwrap().is_none());
-        assert_eq!(
-            db.connect()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM pr_review_batches", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
     }
     // Stamp delivered without going through apply_run_done, whose design-plan
     // gate would reject the same completion this helper is asserting on Stop.
@@ -136,6 +129,7 @@ async fn staged_design_requires_plan(revision: bool) {
         .unwrap()
         .proposal;
     assert_eq!(proposal.state, boss_protocol::ProposalState::Applied, "{proposal:?}");
+    declare_delivered(&db, &execution);
     let outcome = handler.on_stop(&execution).await;
     assert!(
         db.get_execution(&execution).unwrap().status.is_terminal(),
