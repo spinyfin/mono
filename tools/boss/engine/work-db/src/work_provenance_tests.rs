@@ -626,7 +626,7 @@ fn automation_ci_fix_merge_conflict_deferred_scope_idea_and_split_origins() {
 }
 
 #[test]
-fn kill_switch_disables_recording_and_projection() {
+fn provenance_writes_are_journaled_for_the_board() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "KillSwitch");
     let item = db
@@ -663,50 +663,6 @@ fn kill_switch_disables_recording_and_projection() {
             assert_eq!(changed, item.id);
         }
     }
-
-    // 2. Kill switch OFF: omits provenance and skips side-table writes.
-    db.set_work_item_provenance_enabled(false).unwrap();
-    assert!(!db.work_item_provenance_enabled().unwrap());
-    let off_chore = db
-        .create_chore_with_creation_provenance(
-            CreateChoreInput::builder()
-                .product_id(&product.id)
-                .name("Created while flag off")
-                .created_via(CREATED_VIA_CLI)
-                .build(),
-            LAST_STATUS_ACTOR_HUMAN,
-            Some("rpc:create_chore peer=socket_client pid=1234 session=s1 request=r1"),
-            None,
-            crate::insert_helpers::RowTrigger::fixture(),
-        )
-        .unwrap();
-    assert!(off_chore.provenance.is_none());
-    assert!(
-        task_from_item(db.get_work_item(&off_chore.id).unwrap())
-            .provenance
-            .is_none()
-    );
-    let tree_off = db.get_work_tree(&product.id).unwrap();
-    assert!(find_tree_task(&tree_off, &off_chore.id).provenance.is_none());
-    {
-        let conn = db.connect().unwrap();
-        let row_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM work_item_creation_provenance WHERE work_item_id = ?1",
-                [&off_chore.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(row_count, 0);
-    }
-
-    // 3. Kill switch back ON: immediately projects provenance again.
-    db.set_work_item_provenance_enabled(true).unwrap();
-    let on_item = task_from_item(db.get_work_item(&off_chore.id).unwrap());
-    assert_eq!(
-        on_item.provenance.as_ref().unwrap().creator_kind,
-        WorkProvenanceCreatorKind::HumanCli
-    );
 }
 
 #[test]
@@ -765,7 +721,6 @@ pub(crate) fn assert_creation_matches_reads(db: &WorkDb, created: &boss_protocol
 fn legacy_cli_uses_creation_audit_and_never_mutable_actor_or_transport_alone() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Legacy actors");
-    db.set_work_item_provenance_enabled(false).unwrap();
     let chore = db
         .create_chore_as_actor(
             CreateChoreInput::builder()
@@ -776,7 +731,13 @@ fn legacy_cli_uses_creation_audit_and_never_mutable_actor_or_transport_alone() {
             LAST_STATUS_ACTOR_BOSS,
         )
         .unwrap();
-    db.set_work_item_provenance_enabled(true).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
     db.update_work_item_as_actor(
         &chore.id,
         WorkItemPatch {
@@ -928,7 +889,7 @@ fn provenance_metadata_triggers_journal_changes_and_lookups_use_indexes() {
 }
 
 #[test]
-fn retained_projection_refreshes_provenance_when_sources_and_flag_change() {
+fn retained_projection_refreshes_provenance_when_sources_change() {
     use crate::board_caches::BoardCaches;
     use boss_metrics::population_timing::PopulationTrace;
     let (_dir, db) = open_db();
@@ -951,25 +912,15 @@ fn retained_projection_refreshes_provenance_when_sources_and_flag_change() {
         .unwrap();
     let mut retained = None;
     let caches = BoardCaches::default();
-    for expected in [
-        Some("Original automation"),
-        Some("Renamed automation"),
-        None,
-        Some("Renamed automation"),
-    ] {
-        match expected {
-            Some("Renamed automation") => {
-                db.connect()
-                    .unwrap()
-                    .execute(
-                        "UPDATE automations SET name = 'Renamed automation' WHERE id = ?1",
-                        [&automation.id],
-                    )
-                    .unwrap();
-                db.set_work_item_provenance_enabled(true).unwrap();
-            }
-            None => db.set_work_item_provenance_enabled(false).unwrap(),
-            _ => (),
+    for expected in ["Original automation", "Renamed automation"] {
+        if expected == "Renamed automation" {
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE automations SET name = 'Renamed automation' WHERE id = ?1",
+                    [&automation.id],
+                )
+                .unwrap();
         }
         let (tree, _) = db
             .refresh_board_projection(
@@ -986,10 +937,7 @@ fn retained_projection_refreshes_provenance_when_sources_and_flag_change() {
             card.provenance,
             find_tree_task(&db.get_work_tree_at(&product.id, 100).unwrap(), &created.id).provenance
         );
-        match expected {
-            Some(name) => assert!(card.provenance.as_ref().unwrap().summary.contains(name)),
-            None => assert!(card.provenance.is_none()),
-        }
+        assert!(card.provenance.as_ref().unwrap().summary.contains(expected));
     }
 }
 
@@ -1355,32 +1303,6 @@ fn creation_provenance_creator_actor_override_and_worker_assembly_and_kill_switc
             work_item_id: Some(item_id),
         } if execution_id == "exec_worker_42" && item_id == &origin.id
     )));
-
-    // Disabling the kill switch suppresses creation-provenance writes via is_enabled.
-    db.set_work_item_provenance_enabled(false).unwrap();
-    let disabled_chore = db
-        .create_chore_with_creation_provenance(
-            CreateChoreInput::builder()
-                .product_id(&product.id)
-                .name("Disabled kill switch chore")
-                .created_via(CREATED_VIA_CLI)
-                .build(),
-            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
-            None,
-            None,
-            crate::insert_helpers::RowTrigger::fixture(),
-        )
-        .unwrap();
-    assert!(disabled_chore.provenance.is_none());
-    let conn = db.connect().unwrap();
-    let recorded_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM work_item_creation_provenance WHERE work_item_id = ?1",
-            [&disabled_chore.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(recorded_rows, 0);
 }
 
 #[test]
@@ -1510,7 +1432,6 @@ fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_cla
         ),
     ];
 
-    db.set_work_item_provenance_enabled(false).unwrap();
     let mut ids = Vec::new();
     for (name, basis) in cases {
         let chore = db
@@ -1526,9 +1447,15 @@ fn legacy_cli_worker_basis_is_classified_as_worker_and_ambiguous_basis_never_cla
                 crate::insert_helpers::RowTrigger::fixture(),
             )
             .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "DELETE FROM work_item_creation_provenance WHERE work_item_id = ?1",
+                [&chore.id],
+            )
+            .unwrap();
         ids.push(chore.id);
     }
-    db.set_work_item_provenance_enabled(true).unwrap();
 
     // 1. peer=worker:<run_id> -> Worker (Recovered), keeping execution_id.
     let worker_prov = task_from_item(db.get_work_item(&ids[0]).unwrap()).provenance.unwrap();

@@ -1610,12 +1610,12 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
     db.restore_candidate(&cand_restored).unwrap();
     // Owner restores and accepts cand_accepted (candidate_reviews stays absent).
     db.restore_candidate(&cand_accepted).unwrap();
-    db.accept_candidate(&cand_accepted, "human", true).unwrap();
+    db.accept_candidate(&cand_accepted, "human").unwrap();
     // Owner rejects reviewer-KEEP cand_rej_keep.
     db.reject_candidate(&cand_rej_keep, Some(CandidateRejectReason::TooSmall))
         .unwrap();
     // Owner agrees with reviewer-KEEP cand_acc_keep (must NOT count as override).
-    db.accept_candidate(&cand_acc_keep, "human", true).unwrap();
+    db.accept_candidate(&cand_acc_keep, "human").unwrap();
 
     let report = db.attention_report(None).unwrap();
     let bg = section(&report, "background_reviewer_filter");

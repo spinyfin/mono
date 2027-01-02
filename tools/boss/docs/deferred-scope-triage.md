@@ -68,12 +68,10 @@ follow-up tasks (created before classification or converted from legacy
 `deferred_scope_reviews` hold that continues to govern those historical
 follow-up tasks.
 
-The `deferred_scope_classified_routing` kill switch defaults on. Turning it
-off restores legacy gated follow-up creation for declarations and scope
-dispositions presented to or accepted by the owner. The separate major-scope
-owner gate still applies. Accepted scope always appends the deferred-scope
-audit marker read by later revision and post-merge reviews, without creating
-a task while classified routing is on.
+Deferred-scope declarations are routed as candidates (for `later`) or origin
+gaps (for `blocked`); the separate major-scope owner gate still applies.
+Accepted scope always appends the deferred-scope audit marker read by later
+revision and post-merge reviews, without creating a task.
 
 ## What becomes of left-out work
 

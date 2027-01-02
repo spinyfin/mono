@@ -57,6 +57,7 @@ fn submit_deferral(
     flags: ProposalApplyFlags,
 ) -> SubmitWorkerProposalOutcome {
     let payload = serde_json::json!({
+        "category": "later",
         "summary": summary,
         "reason": reason,
     })
@@ -69,8 +70,7 @@ fn submit_deferral(
             payload_json: &payload,
             idempotency_key: key,
         },
-        // These fixtures exercise the independent major-scope gate over legacy declarations.
-        flags.with_deferred_scope_classified_routing(false),
+        flags,
     )
     .unwrap()
     .expect("deferred_scope proposal must apply")
@@ -100,6 +100,9 @@ fn deferred_scope_followups(db: &WorkDb, product_id: &str) -> Vec<Task> {
         .filter(|task| {
             task.created_via
                 .starts_with(boss_protocol::CREATED_VIA_DEFERRED_SCOPE_PREFIX)
+                || task
+                    .created_via
+                    .starts_with(boss_protocol::CREATED_VIA_CANDIDATE_PREFIX)
         })
         .collect()
 }
@@ -444,7 +447,7 @@ fn major_deferral_97_of_102_routes_to_owner_question_without_followup() {
 }
 
 #[test]
-fn minor_deferral_5_of_102_creates_followup_as_today() {
+fn minor_deferral_5_of_102_stores_candidate() {
     let db = WorkDb::open_in_memory().unwrap();
     let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
 
@@ -459,9 +462,10 @@ fn minor_deferral_5_of_102_creates_followup_as_today() {
     );
 
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
-    let followups = deferred_scope_followups(&db, &product_id);
-    assert_eq!(followups.len(), 1, "minor deferral must auto-create one follow-up");
-    assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(followups[0].id.as_str()));
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+    let candidates = db.list_candidates(&product_id).unwrap();
+    assert_eq!(candidates.len(), 1, "minor deferral must store one candidate");
+    assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(candidates[0].id.as_str()));
     assert!(db.list_operator_questions(&chore_id).unwrap().is_empty());
     assert_eq!(get_chore(&db, &chore_id).status, TaskStatus::Active);
 }
@@ -496,7 +500,7 @@ fn requirement_revised_routes_to_owner_question_without_followup() {
 }
 
 #[test]
-fn unparseable_deferral_keeps_existing_followup_behaviour() {
+fn unparseable_deferral_stores_candidate() {
     let db = WorkDb::open_in_memory().unwrap();
     let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Wire notifications");
 
@@ -511,12 +515,13 @@ fn unparseable_deferral_keeps_existing_followup_behaviour() {
     );
 
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
-    assert_eq!(deferred_scope_followups(&db, &product_id).len(), 1);
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+    assert_eq!(db.list_candidates(&product_id).unwrap().len(), 1);
     assert!(db.list_operator_questions(&chore_id).unwrap().is_empty());
 }
 
 #[test]
-fn kill_switch_off_restores_automatic_followup_for_major_deferral() {
+fn kill_switch_off_routes_major_deferral_to_candidate() {
     let db = WorkDb::open_in_memory().unwrap();
     let (product_id, chore_id, exec_id) = setup_chore_with_execution(&db, "Publish 102 verified comparisons");
 
@@ -531,9 +536,10 @@ fn kill_switch_off_restores_automatic_followup_for_major_deferral() {
     );
 
     assert_eq!(outcome.proposal.state, ProposalState::Applied);
-    let followups = deferred_scope_followups(&db, &product_id);
-    assert_eq!(followups.len(), 1, "flag OFF must restore automatic follow-up creation");
-    assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(followups[0].id.as_str()));
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+    let candidates = db.list_candidates(&product_id).unwrap();
+    assert_eq!(candidates.len(), 1, "flag OFF must route major deferral to a candidate");
+    assert_eq!(outcome.proposal.applied_ref.as_deref(), Some(candidates[0].id.as_str()));
     assert!(db.list_operator_questions(&chore_id).unwrap().is_empty());
 }
 
@@ -1362,29 +1368,32 @@ fn merging_a_card_blocked_on_an_open_major_deferred_scope_question_files_followu
     let origin = get_chore(&db, &chore_id);
     assert_eq!(origin.status, TaskStatus::Blocked);
     assert_eq!(origin.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
-    assert!(
-        db.list_operator_questions(&chore_id)
-            .unwrap()
-            .iter()
-            .any(|q| q.status == OperatorQuestionStatus::Open)
-    );
+    let open_question_id = db
+        .list_operator_questions(&chore_id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.status == OperatorQuestionStatus::Open)
+        .expect("major deferred-scope question should be open before merge")
+        .question
+        .id;
     assert!(deferred_scope_followups(&db, &product_id).is_empty());
 
     let obs = db.observe_chore_pr_merged(&chore_id, MERGE_PR).unwrap();
     assert!(obs.completed_task.is_some());
     let finished = get_chore(&db, &chore_id);
     assert_eq!(finished.status, TaskStatus::Done);
-    let followups = deferred_scope_followups(&db, &product_id);
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+    let candidates = db.list_candidates(&product_id).unwrap();
     assert_eq!(
-        followups.len(),
+        candidates.len(),
         2,
-        "merging with an open major deferred-scope question must file a follow-up for each recorded slice"
+        "merging with an open major deferred-scope question must preserve a candidate for each recorded slice"
     );
     assert!(
         db.list_operator_questions(&chore_id)
             .unwrap()
             .iter()
-            .all(|q| q.status != OperatorQuestionStatus::Open),
+            .all(|q| q.question.id != open_question_id || q.status != OperatorQuestionStatus::Open),
         "the unanswered major deferred-scope question must not stay open on a Done card"
     );
 }
@@ -1399,11 +1408,12 @@ fn merging_a_card_with_queued_pending_major_deferral_files_a_followup() {
     let obs = db.observe_chore_pr_merged(&chore_id, MERGE_PR).unwrap();
     assert!(obs.completed_task.is_some());
     assert_eq!(get_chore(&db, &chore_id).status, TaskStatus::Done);
-    let followups = deferred_scope_followups(&db, &product_id);
+    assert!(deferred_scope_followups(&db, &product_id).is_empty());
+    let candidates = db.list_candidates(&product_id).unwrap();
     assert_eq!(
-        followups.len(),
+        candidates.len(),
         1,
-        "queued pending-major-deferral rows must take the terminal-origin follow-up path on merge"
+        "queued pending-major-deferral rows must be preserved as candidates on merge"
     );
     let pending_ref = crate::deferred_scope_owner_gate::pending_major_deferral_ref(&chore_id);
     let applied_ref: String = db

@@ -196,7 +196,7 @@ async fn rebased_head_job_success_satisfies_sweep_contract_with_targeted_or_no_l
         }
         let json = serde_json::to_string(&payload).unwrap();
         let proof = db
-            .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default(), true)
+            .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
             .await
             .unwrap()
             .unwrap();
@@ -248,7 +248,7 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
             _ => unreachable!(),
         }
         assert!(
-            db.prepare_queue_ci_success(&execution, &encoded, &github, &github, true)
+            db.prepare_queue_ci_success(&execution, &encoded, &github, &github)
                 .await
                 .is_err(),
             "{scenario}"
@@ -278,7 +278,6 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
             &serde_json::to_string(&payload).unwrap(),
             &Github::default(),
             &Github::default(),
-            true,
         )
         .await
         .unwrap()
@@ -299,7 +298,7 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
     payload.queue_ci_evidence.as_mut().unwrap().runs[0].exit_code = 1;
     let json = serde_json::to_string(&payload).unwrap();
     let proof = db
-        .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default(), true)
+        .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
         .await
         .unwrap()
         .unwrap();
@@ -320,14 +319,14 @@ async fn check_runs_require_success_from_buildkite_and_every_captured_job() {
     let (execution, _, payload) = fixture(&db);
     let json = serde_json::to_string(&payload).unwrap();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github, true)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github)
             .await
             .unwrap()
             .is_some()
     );
     github.checks[0]["app"]["slug"] = "another-app".into();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github, true)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github)
             .await
             .is_err()
     );
@@ -372,7 +371,7 @@ async fn capture_without_job_key_resolves_identity_for_head_ci_proof() {
             ..Default::default()
         };
         let proof = db
-            .prepare_queue_ci_success(&execution, &json, &github, &github, true)
+            .prepare_queue_ci_success(&execution, &json, &github, &github)
             .await
             .unwrap()
             .unwrap();
@@ -390,29 +389,12 @@ async fn capture_without_job_key_resolves_identity_for_head_ci_proof() {
         let (execution, _, payload) = fixture_with(&db, unkeyed(name));
         let json = serde_json::to_string(&payload).unwrap();
         let github = Github::default();
-        let error = match db
-            .prepare_queue_ci_success(&execution, &json, &github, &github, true)
-            .await
-        {
+        let error = match db.prepare_queue_ci_success(&execution, &json, &github, &github).await {
             Err(error) => format!("{error:#}"),
             Ok(_) => panic!("{name} must not mint proof"),
         };
         assert!(error.contains("stable Buildkite job key"), "{error}");
     }
-    // The kill switch restores the previous refusal for unkeyed captures.
-    let (_dir, db) = crate::test_support::open_db();
-    let (execution, _, mut payload) = fixture_with(&db, unkeyed("buildkite/mono/bazel-build-test"));
-    payload.queue_ci_evidence.as_mut().unwrap().runs.clear();
-    let json = serde_json::to_string(&payload).unwrap();
-    let github = Github::default();
-    let error = match db
-        .prepare_queue_ci_success(&execution, &json, &github, &github, false)
-        .await
-    {
-        Err(error) => format!("{error:#}"),
-        Ok(_) => panic!("disabled resolution must refuse unkeyed captures"),
-    };
-    assert!(error.contains("captured stable Buildkite job key"), "{error}");
 }
 
 #[tokio::test]
@@ -425,7 +407,7 @@ async fn failed_ci_probe_preserves_local_diagnostic_and_records_rejection() {
         ..Default::default()
     };
     let error = match db
-        .prepare_queue_ci_success(&execution, &encoded, &github, &github, true)
+        .prepare_queue_ci_success(&execution, &encoded, &github, &github)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -478,7 +460,7 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     let mut pending = Github::default();
     pending.statuses[0]["state"] = "pending".into();
     let probe_err = match db
-        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending, true)
+        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -509,7 +491,7 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     );
 
     let proof = db
-        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default(), true)
+        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default())
         .await
         .unwrap()
         .unwrap();

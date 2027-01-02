@@ -23,7 +23,6 @@ pub struct CachedProjection {
     provenance: HashMap<String, Option<Box<boss_protocol::WorkProvenance>>>,
     selection: Option<boss_protocol::DoneSectionSelection>,
     selective_index: Option<super::done_sections::SelectiveIndex>,
-    provenance_enabled: bool,
     pub retained_bytes: usize,
 }
 
@@ -113,12 +112,10 @@ impl WorkDb {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         trace.record_plain(segment::DB_SNAPSHOT, elapsed_ms(opening));
-        let provenance_enabled = crate::work_provenance::is_enabled(&conn)?;
         let reason = match projection.as_mut() {
             None => "cold",
             Some(model) if model.tree().product.id != product => "product",
             Some(model) if model.selection.as_ref() != done_sections => "selection",
-            Some(model) if model.provenance_enabled != provenance_enabled => "provenance_flag",
             Some(model) if model.model.revision() > revision || model.model.revision() + 1 < first => "journal_gap",
             Some(model) => match incremental(&conn, model, revision, now)? {
                 Ok(count) => {
@@ -194,7 +191,6 @@ impl WorkDb {
                 provenance,
                 selection: done_sections.cloned(),
                 selective_index,
-                provenance_enabled,
                 retained_bytes,
             })
         } else {

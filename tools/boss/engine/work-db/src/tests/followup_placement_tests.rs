@@ -217,8 +217,6 @@ fn accept_via_candidate_raise(db: &WorkDb, origin: &boss_protocol::Task, cand_id
         boss_protocol::LAST_STATUS_ACTOR_HUMAN,
         None,
         false,
-        true,
-        true,
     )
     .unwrap();
     let accepted_id = db
@@ -310,7 +308,7 @@ fn project_origin_keeps_project_across_every_accept_path_and_proposed_kind() {
             ))
             .unwrap(),
         );
-        let created = db.accept_candidate(&cid, "human", true).unwrap();
+        let created = db.accept_candidate(&cid, "human").unwrap();
         assert_eq!(created.kind, TaskKind::ProjectTask, "candidate kind={proposed_kind:?}");
         assert_eq!(created.project_id.as_deref(), Some(project.id.as_str()));
 
@@ -399,7 +397,7 @@ fn revision_origin_with_null_project_inherits_chain_root_project_across_paths() 
         .unwrap()
         .execute("UPDATE candidate_tasks SET project_id = NULL WHERE id = ?1", [&cid])
         .unwrap();
-    let created = db.accept_candidate(&cid, "human", true).unwrap();
+    let created = db.accept_candidate(&cid, "human").unwrap();
     assert_eq!(created.kind, TaskKind::ProjectTask);
     assert_eq!(created.project_id.as_deref(), Some(project.id.as_str()));
 }
@@ -600,7 +598,7 @@ fn archived_origin_project_creates_chore_and_records_reason_across_paths() {
         .unwrap(),
     );
     archive_project(&db, &project.id);
-    let created = db.accept_candidate(&cid, "human", true).unwrap();
+    let created = db.accept_candidate(&cid, "human").unwrap();
     assert_eq!(created.kind, TaskKind::Chore);
     assert!(created.project_id.is_none());
     assert!(
@@ -636,7 +634,7 @@ fn archived_origin_project_creates_chore_and_records_reason_across_paths() {
     )
     .unwrap();
     drop(conn);
-    let created_reviewed = db.accept_candidate(&cid_reviewed, "human", true).unwrap();
+    let created_reviewed = db.accept_candidate(&cid_reviewed, "human").unwrap();
     assert_eq!(created_reviewed.kind, TaskKind::Chore);
     assert!(created_reviewed.description.contains("archived"));
     let summary: String = db
@@ -739,7 +737,7 @@ fn different_product_without_project_creates_chore_and_origin_without_project_cr
         ))
         .unwrap(),
     );
-    let cand_chore = db.accept_candidate(&cid, "human", true).unwrap();
+    let cand_chore = db.accept_candidate(&cid, "human").unwrap();
     assert_eq!(cand_chore.kind, TaskKind::Chore);
     assert!(cand_chore.project_id.is_none());
 }
@@ -759,7 +757,7 @@ fn candidate_with_project_work_kind_creates_new_project_seed() {
         ))
         .unwrap(),
     );
-    let seed = db.accept_candidate(&cid, "human", true).unwrap();
+    let seed = db.accept_candidate(&cid, "human").unwrap();
     assert_eq!(seed.kind, TaskKind::Design);
     let new_project_id = seed
         .project_id
@@ -864,7 +862,7 @@ fn kill_switch_off_lets_a_chore_leave_the_project_on_every_accept_path() {
         db.intake_candidate(&candidate_input(&origin, "off-cand", "Small tidy", Some("chore")))
             .unwrap(),
     );
-    let task = db.accept_candidate(&cid, "human", true).unwrap();
+    let task = db.accept_candidate(&cid, "human").unwrap();
     assert_eq!(task.kind, TaskKind::Chore);
     assert_eq!(task.project_id, None);
 

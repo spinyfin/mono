@@ -668,28 +668,11 @@ fn end_reconciliation_kill_switch_leaves_replacement_head_conflict_state() {
 }
 
 #[test]
-fn standing_request_readmission_kill_switch_restores_previous_admission() {
+fn standing_request_readmission_admits_replacement_head() {
     let db = test_db();
-    let (_product, id) = seed_review_chore(&db, "readmission-kill-switch");
+    let (_product, id) = seed_review_chore(&db, "readmission-enabled");
     rejected(&db, &id, Some("original"));
     poll(&db, &id, "success", "replacement");
-    assert!(
-        db.list_tasks_awaiting_pre_merge_review_admission()
-            .unwrap()
-            .iter()
-            .any(|c| c.task_id == id)
-    );
-
-    db.set_merge_review_standing_request_readmission(false).unwrap();
-    assert!(
-        !db.list_tasks_awaiting_pre_merge_review_admission()
-            .unwrap()
-            .iter()
-            .any(|c| c.task_id == id),
-        "kill switch must stop the standing-request readmission arm"
-    );
-
-    db.set_merge_review_standing_request_readmission(true).unwrap();
     assert!(
         db.list_tasks_awaiting_pre_merge_review_admission()
             .unwrap()

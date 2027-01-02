@@ -174,15 +174,10 @@ fn ci_failure_trigger_links_the_pull_request_and_build() {
 }
 
 #[test]
-fn row_without_a_trigger_reads_as_before_and_the_kill_switch_hides_triggers() {
+fn row_without_a_trigger_reads_as_before() {
     let (_dir, db) = open_db();
     let product = create_test_product_named(&db, "Plain");
     let plain = insert_chore(&db, &product.id, None);
-    let flagged = insert_chore(
-        &db,
-        &product.id,
-        Some(CreationTrigger::FlagCleanup { flag: "x".into() }),
-    );
 
     let provenance = read(&db, &plain).provenance.unwrap();
     assert_eq!(provenance.summary, "Created automatically by Boss engine");
@@ -192,9 +187,6 @@ fn row_without_a_trigger_reads_as_before_and_the_kill_switch_hides_triggers() {
         capture_origin_pair(&db, &plain, "legacy"),
         "Created automatically by Boss engine"
     );
-
-    db.set_work_item_provenance_enabled(false).unwrap();
-    assert!(read(&db, &flagged).provenance.is_none());
 }
 
 #[test]

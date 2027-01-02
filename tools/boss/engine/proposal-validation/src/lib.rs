@@ -79,23 +79,6 @@ pub struct ValidatedPayload {
     pub canonical_json: String,
 }
 
-/// Optional engine flags that change which payload fields are required.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PayloadValidationOptions {
-    /// Require explicit classification on new submissions when routing is on.
-    /// Historical category-less payloads remain readable and can be submitted
-    /// while routing is off; the independent major-deferral owner gate stays live.
-    pub deferred_scope_classified_routing: bool,
-}
-
-impl Default for PayloadValidationOptions {
-    fn default() -> Self {
-        Self {
-            deferred_scope_classified_routing: true,
-        }
-    }
-}
-
 /// Validate `payload` against `kind`'s schema.
 ///
 /// On success returns the canonical re-serialisation to store. On failure
@@ -103,15 +86,6 @@ impl Default for PayloadValidationOptions {
 /// [`ProposalSubmissionError::validation`] so the worker can fix all of them
 /// in a single retry rather than discovering them one round-trip at a time.
 pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
-    validate_payload_with_options(kind, payload, PayloadValidationOptions::default())
-}
-
-/// [`validate_payload`] with live engine kill switches.
-pub fn validate_payload_with_options(
-    kind: ProposalKind,
-    payload: &Value,
-    options: PayloadValidationOptions,
-) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
     let Some(object) = payload.as_object() else {
         return Err(vec![ProposalFieldError::new(
             "payload",
@@ -171,11 +145,7 @@ pub fn validate_payload_with_options(
             })
         }
         ProposalKind::DeferredScope => {
-            let category = if options.deferred_scope_classified_routing {
-                reader.required_enum::<DeferredScopeCategory>("category")
-            } else {
-                reader.optional_enum::<DeferredScopeCategory>("category")
-            };
+            let category = reader.required_enum::<DeferredScopeCategory>("category");
             let reason = reader.required_text("reason", MAX_SHORT_FIELD_CHARS);
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
             let finding = reader.optional_text("finding", MAX_SHORT_FIELD_CHARS);

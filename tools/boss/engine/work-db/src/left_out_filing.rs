@@ -105,7 +105,7 @@ pub(crate) fn file_candidate_in_tx(
                     now_string()
                 ],
             )?;
-            create_task_from_candidate_in_transaction(tx, pending, candidate_id, actor, true, true, Default::default())?
+            create_task_from_candidate_in_transaction(tx, pending, candidate_id, actor, true, Default::default())?
         } else {
             let input = CreateChoreInput::builder()
                 .product_id(&candidate.product_id)

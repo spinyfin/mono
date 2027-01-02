@@ -1,8 +1,7 @@
 //! Storage for each work item's [`CreationTrigger`].
 //!
 //! One row per work item id. There is deliberately no foreign key to `tasks`,
-//! so project rows can be recorded too. Both reading and writing follow the
-//! `work_item_provenance` kill switch.
+//! so project rows can be recorded too.
 
 use std::collections::HashMap;
 
@@ -10,7 +9,7 @@ use boss_protocol::{CreationTrigger, TriggerDoc};
 use rusqlite::{Connection, params};
 
 use crate::schema_init::table_exists;
-use crate::work_provenance::{is_enabled, to_rusqlite_error};
+use crate::work_provenance::to_rusqlite_error;
 use crate::{Result, WorkDb};
 
 const TABLE: &str = "work_item_creation_triggers";
@@ -109,7 +108,7 @@ pub(crate) fn record_in_tx(
     let Some(trigger) = trigger else {
         return Ok(());
     };
-    if !table_exists(conn, TABLE).map_err(to_rusqlite_error)? || !is_enabled(conn).map_err(to_rusqlite_error)? {
+    if !table_exists(conn, TABLE).map_err(to_rusqlite_error)? {
         return Ok(());
     }
     conn.execute(
@@ -148,7 +147,7 @@ fn assert_recorded_trigger(conn: &Connection, id: &str, trigger: &CreationTrigge
 /// Swap the trigger a row was just inserted with for a more specific one, in
 /// the same transaction.
 pub(crate) fn replace_in_tx(conn: &Connection, work_item_id: &str, trigger: &CreationTrigger) -> rusqlite::Result<()> {
-    if !table_exists(conn, TABLE).map_err(to_rusqlite_error)? || !is_enabled(conn).map_err(to_rusqlite_error)? {
+    if !table_exists(conn, TABLE).map_err(to_rusqlite_error)? {
         return Ok(());
     }
     conn.execute(

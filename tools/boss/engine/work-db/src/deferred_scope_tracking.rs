@@ -1,46 +1,27 @@
-//! Origin visibility and the transactional projection of classified routing.
+//! Origin visibility for classified deferred-scope routing.
 use crate::*;
 use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_CANDIDATE_NOTICE;
 
-const FLAG_KEY: &str = "deferred_scope_classified_routing";
-
-pub(crate) fn classified_routing_enabled(conn: &Connection) -> Result<bool> {
-    let value: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key = ?1", [FLAG_KEY], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    Ok(value.as_deref() != Some("false"))
-}
-
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Mirror the live flag at boot and on set/unset for question transactions.
-    pub fn set_deferred_scope_classified_routing(&self, enabled: bool) -> Result<()> {
+    /// Repair visibility for candidates recorded before origin notices existed.
+    pub fn repair_deferred_scope_notices(&self) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![FLAG_KEY, if enabled { "true" } else { "false" }],
-        )?;
         let mut pending = PendingEvents::new();
-        if enabled {
-            // Repair visibility for candidates recorded before origin notices existed.
-            let origins = {
-                let mut stmt = tx.prepare(
-                    "SELECT DISTINCT work_item_id FROM candidate_origins
-                     WHERE source_key LIKE 'deferred-scope:%'
-                     UNION SELECT work_item_id FROM work_attention_items
-                     WHERE kind = ?1 AND status = 'open' AND work_item_id IS NOT NULL",
-                )?;
-                stmt.query_map([DEFERRED_SCOPE_CANDIDATE_NOTICE], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for origin in origins {
-                refresh_notice(&tx, &origin)?;
-                crate::stage_task_board_change(&mut pending, &tx, &origin)?;
-            }
+        let origins = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT work_item_id FROM candidate_origins
+                 WHERE source_key LIKE 'deferred-scope:%'
+                 UNION SELECT work_item_id FROM work_attention_items
+                 WHERE kind = ?1 AND status = 'open' AND work_item_id IS NOT NULL",
+            )?;
+            stmt.query_map([DEFERRED_SCOPE_CANDIDATE_NOTICE], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for origin in origins {
+            refresh_notice(&tx, &origin)?;
+            crate::stage_task_board_change(&mut pending, &tx, &origin)?;
         }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())

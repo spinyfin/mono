@@ -25,7 +25,7 @@ fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
     let second = create_test_chore_manual(&db, product.id.clone(), "Inspect records");
     let id = created(db.intake_candidate(&input(&first, "owner-first")).unwrap());
     db.intake_candidate(&input(&second, "owner-second")).unwrap();
-    let task = db.accept_candidate(&id, "human", true).unwrap();
+    let task = db.accept_candidate(&id, "human").unwrap();
     assert_eq!(task.status, TaskStatus::Todo);
     assert!(!task.autostart);
     assert!(!task.deferred);
@@ -40,7 +40,7 @@ fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
         tree.chores.iter().any(|chore| chore.id == task.id),
         "accepted standalone candidate must appear in get_work_tree chores"
     );
-    assert_eq!(db.accept_candidate(&id, "human", true).unwrap().id, task.id);
+    assert_eq!(db.accept_candidate(&id, "human").unwrap().id, task.id);
     let listed = db
         .list_candidates(&product.id)
         .unwrap()
@@ -62,35 +62,22 @@ fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
 
 #[test]
 fn candidate_owner_accepts_deferral_candidate_directly_and_gates_origin() {
-    for classified_routing in [true, false] {
-        let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-deferred")).unwrap();
-        let product = create_test_product(&db);
-        let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
-        let id = created(db.intake_candidate(&input(&origin, "deferred-scope:owner")).unwrap());
-        let task = db.accept_candidate(&id, "human", classified_routing).unwrap();
-        let stored = db.get_candidate(&id).unwrap().unwrap();
-        assert_eq!(stored.state, "accepted");
-        assert!(stored.owner_final);
-        assert_eq!(stored.accepted_task_id.as_deref(), Some(task.id.as_str()));
-        assert_eq!(
-            task.status,
-            if classified_routing {
-                TaskStatus::Blocked
-            } else {
-                TaskStatus::Todo
-            }
-        );
-        let edges = crate::work_dependencies::prerequisites_of(&db.connect().unwrap(), &task.id, None).unwrap();
-        if classified_routing {
-            assert!(
-                edges
-                    .iter()
-                    .any(|edge| edge.prerequisite_id == origin.id && edge.relation == "blocks")
-            );
-        } else {
-            assert!(edges.is_empty());
-        }
-    }
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-deferred")).unwrap();
+    let product = create_test_product(&db);
+    let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
+    let id = created(db.intake_candidate(&input(&origin, "deferred-scope:owner")).unwrap());
+    let task = db.accept_candidate(&id, "human").unwrap();
+    let stored = db.get_candidate(&id).unwrap().unwrap();
+    assert_eq!(stored.state, "accepted");
+    assert!(stored.owner_final);
+    assert_eq!(stored.accepted_task_id.as_deref(), Some(task.id.as_str()));
+    assert_eq!(task.status, TaskStatus::Blocked);
+    let edges = crate::work_dependencies::prerequisites_of(&db.connect().unwrap(), &task.id, None).unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.prerequisite_id == origin.id && edge.relation == "blocks")
+    );
 }
 
 #[test]
@@ -122,7 +109,7 @@ fn candidate_owner_reject_restore_and_lapse_keep_history() {
         .unwrap()
         .execute("UPDATE products SET status = 'archived' WHERE id = ?1", [&product.id])
         .unwrap();
-    assert!(db.accept_candidate(&id, "human", true).is_err());
+    assert!(db.accept_candidate(&id, "human").is_err());
     assert!(db.restore_candidate(&id).is_err());
     db.connect()
         .unwrap()
@@ -198,7 +185,7 @@ fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and
         .unwrap();
     assert_eq!(verdict.as_deref(), Some("KEEP"));
 
-    let task = db.accept_candidate(&id, "human", true).unwrap();
+    let task = db.accept_candidate(&id, "human").unwrap();
     assert_eq!(task.kind, TaskKind::Chore);
     assert_eq!(task.status, TaskStatus::Todo);
     assert!(!task.autostart);
@@ -230,7 +217,7 @@ fn candidate_restore_allows_unreviewed_or_rejected_without_live_origin_and_accep
     assert_eq!(restored_unreviewed.candidate.state, "unreviewed");
     assert!(restored_unreviewed.candidate.closure_reason.is_none());
     assert!(restored_unreviewed.candidate.owner_final);
-    let task_a = db.accept_candidate(&unreviewed_id, "human", true).unwrap();
+    let task_a = db.accept_candidate(&unreviewed_id, "human").unwrap();
     assert_eq!(task_a.status, TaskStatus::Todo);
     assert!(!task_a.autostart);
     assert!(
@@ -255,7 +242,7 @@ fn candidate_restore_allows_unreviewed_or_rejected_without_live_origin_and_accep
     assert!(restored_rejected.candidate.rejected_at.is_none());
     assert!(restored_rejected.candidate.closure_reason.is_none());
     assert!(restored_rejected.candidate.owner_final);
-    let task_b = db.accept_candidate(&rejected_id, "human", true).unwrap();
+    let task_b = db.accept_candidate(&rejected_id, "human").unwrap();
     assert_eq!(task_b.status, TaskStatus::Todo);
     assert!(!task_b.autostart);
 }
@@ -274,7 +261,7 @@ fn candidate_accept_bypasses_recent_name_guard_for_done_or_origin_tasks() {
         .unwrap();
 
     let origin_same_name_id = created(db.intake_candidate(&input(&origin, "same-as-origin")).unwrap());
-    let accepted_from_origin = db.accept_candidate(&origin_same_name_id, "human", true).unwrap();
+    let accepted_from_origin = db.accept_candidate(&origin_same_name_id, "human").unwrap();
     assert_eq!(accepted_from_origin.name, "Repair widget parser");
     assert_eq!(accepted_from_origin.kind, TaskKind::Chore);
 
@@ -282,7 +269,7 @@ fn candidate_accept_bypasses_recent_name_guard_for_done_or_origin_tasks() {
     done_same_name.name = "Trim log noise".into();
     done_same_name.description = "Follow-up cleanup for log noise".into();
     let done_same_name_id = created(db.intake_candidate(&done_same_name).unwrap());
-    let accepted_from_done = db.accept_candidate(&done_same_name_id, "human", true).unwrap();
+    let accepted_from_done = db.accept_candidate(&done_same_name_id, "human").unwrap();
     assert_eq!(accepted_from_done.name, "Trim log noise");
     assert_eq!(accepted_from_done.kind, TaskKind::Chore);
 }
@@ -303,7 +290,7 @@ fn candidate_owner_checks_duplicates_again_before_accept_and_restore() {
         )
         .unwrap();
     assert!(
-        db.accept_candidate(&id, "human", true)
+        db.accept_candidate(&id, "human")
             .unwrap_err()
             .to_string()
             .contains(&other.id)
@@ -344,7 +331,7 @@ fn candidate_owner_accepts_postmortem_followups_into_their_project() {
         )
         .unwrap();
     let id = created(db.intake_candidate(&input(&origin, "postmortem")).unwrap());
-    let task = db.accept_candidate(&id, "human", true).unwrap();
+    let task = db.accept_candidate(&id, "human").unwrap();
     assert_eq!(task.project_id.as_deref(), Some(project.id.as_str()));
     assert_eq!(task.kind, TaskKind::ProjectTask);
     assert!(!task.autostart);
@@ -377,7 +364,7 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
     let mut chore_input = input(&project_origin, "work-kind-chore");
     chore_input.work_kind = Some("chore".into());
     let chore_cand_id = created(db.intake_candidate(&chore_input).unwrap());
-    let accepted_chore = db.accept_candidate(&chore_cand_id, "human", true).unwrap();
+    let accepted_chore = db.accept_candidate(&chore_cand_id, "human").unwrap();
     assert_eq!(accepted_chore.kind, TaskKind::ProjectTask);
     assert_eq!(accepted_chore.project_id.as_deref(), Some(project.id.as_str()));
     let tree = db.get_work_tree(&product.id).unwrap();
@@ -406,7 +393,7 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
     pm_chore_input.description = "Reject malformed schema headers".into();
     pm_chore_input.work_kind = Some("chore".into());
     let pm_cand_id = created(db.intake_candidate(&pm_chore_input).unwrap());
-    let accepted_pm = db.accept_candidate(&pm_cand_id, "human", true).unwrap();
+    let accepted_pm = db.accept_candidate(&pm_cand_id, "human").unwrap();
     assert_eq!(accepted_pm.kind, TaskKind::ProjectTask);
     assert_eq!(accepted_pm.project_id.as_deref(), Some(project.id.as_str()));
 }
@@ -449,12 +436,9 @@ fn candidate_owner_accept_takes_an_explicit_placement_choice() {
         no_project: true,
         project_id: Some(&other_project.id),
     };
-    assert!(
-        db.accept_candidate_with_placement(&detached_id, "human", true, both)
-            .is_err()
-    );
+    assert!(db.accept_candidate_with_placement(&detached_id, "human", both).is_err());
     let detached = db
-        .accept_candidate_with_placement(&detached_id, "human", true, no_project)
+        .accept_candidate_with_placement(&detached_id, "human", no_project)
         .unwrap();
     assert_eq!(detached.kind, TaskKind::Chore);
     assert!(detached.project_id.is_none());
@@ -468,9 +452,7 @@ fn candidate_owner_accept_takes_an_explicit_placement_choice() {
         no_project: false,
         project_id: Some(&other_project.id),
     };
-    let moved = db
-        .accept_candidate_with_placement(&moved_id, "human", true, choice)
-        .unwrap();
+    let moved = db.accept_candidate_with_placement(&moved_id, "human", choice).unwrap();
     assert_eq!(moved.kind, TaskKind::ProjectTask);
     assert_eq!(moved.project_id.as_deref(), Some(other_project.id.as_str()));
     assert!(
@@ -480,12 +462,10 @@ fn candidate_owner_accept_takes_an_explicit_placement_choice() {
     );
 
     // Repeating the same choice is idempotent; a different one is refused.
-    let repeated = db
-        .accept_candidate_with_placement(&moved_id, "human", true, choice)
-        .unwrap();
+    let repeated = db.accept_candidate_with_placement(&moved_id, "human", choice).unwrap();
     assert_eq!(repeated.id, moved.id);
     assert!(
-        db.accept_candidate_with_placement(&moved_id, "human", true, no_project)
+        db.accept_candidate_with_placement(&moved_id, "human", no_project)
             .is_err()
     );
 }
@@ -1008,197 +988,6 @@ fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating
     assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
 }
 
-#[test]
-fn classified_routing_off_restores_gated_followups_for_all_declarations() {
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("classified-routing-off-audit")).unwrap();
-    let product = create_test_product(&db);
-    let origin = create_test_chore_manual(&db, product.id.clone(), "Verify restart flow");
-    let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(&origin.id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .repo_remote_url(TEST_REPO_REMOTE_URL)
-                .build(),
-        )
-        .unwrap();
-    let later = serde_json::json!({
-        "category": "later",
-        "summary": "chunked backpressure tests",
-        "reason": "separate pass after streaming lands",
-        "finding": "C1",
-    })
-    .to_string();
-    let later_outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &origin.id,
-                kind: boss_protocol::ProposalKind::DeferredScope,
-                payload_json: &later,
-                idempotency_key: "defer-off-later",
-            },
-            ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
-        )
-        .unwrap()
-        .unwrap();
-    let followup_id = later_outcome.proposal.applied_ref.as_deref().unwrap();
-    let followup = query_task(&db.connect().unwrap(), followup_id).unwrap().unwrap();
-    assert_ne!(followup.id, origin.id);
-    assert!(
-        followup
-            .created_via
-            .starts_with(boss_protocol::CREATED_VIA_DEFERRED_SCOPE_PREFIX)
-    );
-    assert!(!followup.autostart);
-    assert!(
-        db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM deferred_scope_reviews WHERE task_id = ?1 AND verdict IS NULL)",
-                [followup_id],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap()
-    );
-    assert!(
-        later_outcome
-            .proposal
-            .decision_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("Classified routing is off"))
-    );
-
-    let blocked = serde_json::json!({
-        "category": "blocked",
-        "blocker_kind": "access",
-        "unblock_condition": "Grant the host Buildkite token",
-        "summary": "live restart verification",
-        "reason": "no host credentials",
-    })
-    .to_string();
-    db.submit_worker_proposal_with_apply_flags(
-        SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &origin.id,
-            kind: boss_protocol::ProposalKind::DeferredScope,
-            payload_json: &blocked,
-            idempotency_key: "defer-off-blocked",
-        },
-        ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
-    )
-    .unwrap()
-    .unwrap();
-
-    let unclassified = serde_json::json!({
-        "summary": "historical remainder",
-        "reason": "legacy marker without a category",
-        "finding": "C2",
-    })
-    .to_string();
-    db.submit_worker_proposal_with_apply_flags(
-        SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &origin.id,
-            kind: boss_protocol::ProposalKind::DeferredScope,
-            payload_json: &unclassified,
-            idempotency_key: "defer-off-unclassified",
-        },
-        ProposalApplyFlags::default().with_deferred_scope_classified_routing(false),
-    )
-    .unwrap()
-    .unwrap();
-
-    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 4);
-    assert!(db.list_candidates(&product.id).unwrap().is_empty());
-    assert!(db.origin_gaps_for_chain(&origin.id).unwrap().is_empty());
-    let description = query_task(&db.connect().unwrap(), &origin.id)
-        .unwrap()
-        .unwrap()
-        .description;
-    assert!(description.contains("[deferred-scope]"));
-    assert!(description.contains("chunked backpressure tests"));
-    assert!(description.contains("historical remainder"));
-}
-
-#[test]
-fn classified_routing_off_accepts_an_unreviewed_deferral_candidate_without_origin_chain_edges() {
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("classified-routing-off-accept")).unwrap();
-    db.set_bg_coordinator_available(true).unwrap();
-    let product = create_test_product(&db);
-    let root = create_test_chore_manual(&db, product.id.clone(), "Refactor parser.rs streaming");
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/301' WHERE id = ?1",
-            [&root.id],
-        )
-        .unwrap();
-    let revision = db
-        .create_revision(revision_input(&root.id), &FakePrStateChecker::always(PrOpenState::Open))
-        .unwrap();
-    let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(&revision.id)
-                .kind(ExecutionKind::RevisionImplementation)
-                .repo_remote_url(TEST_REPO_REMOTE_URL)
-                .build(),
-        )
-        .unwrap();
-    let payload = serde_json::json!({
-        "category": "later",
-        "summary": "Add chunked backpressure tests",
-        "reason": "Separate test pass after streaming lands",
-    })
-    .to_string();
-    let outcome = db
-        .submit_worker_proposal_with_apply_flags(
-            SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &revision.id,
-                kind: boss_protocol::ProposalKind::DeferredScope,
-                payload_json: &payload,
-                idempotency_key: "defer-later-off-accept",
-            },
-            ProposalApplyFlags {
-                background_coordinator: true,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-    let cand_id = outcome.proposal.applied_ref.expect("candidate id");
-    let accepted_task = create_test_chore_manual(&db, product.id.clone(), "Deferred: Add chunked backpressure tests");
-    {
-        let mut conn = db.connect().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
-        assert!(
-            candidate_tasks::accept_candidate_in_transaction_with_classified_routing(
-                &tx,
-                &cand_id,
-                &accepted_task.id,
-                false,
-            )
-            .unwrap()
-        );
-        tx.commit().unwrap();
-    }
-    let stored = db.get_candidate(&cand_id).unwrap().unwrap();
-    assert_eq!(stored.state, "accepted");
-    assert_eq!(stored.accepted_task_id.as_deref(), Some(accepted_task.id.as_str()));
-    let deps = db
-        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
-            work_item: accepted_task.id.clone(),
-            direction: None,
-        })
-        .unwrap();
-    assert!(
-        deps.prerequisites.is_empty(),
-        "kill switch off must not add origin-chain blocks: {deps:?}"
-    );
-}
-
 const OWNER_GAP_EXPLANATION: &str = "Context:\nChoose whether the blocked work may use the shared environment.\nYes:\nUse the shared environment.\nNo:\nLeave the work blocked.\nRecommendation:\nI recommend Yes because the environment is available.";
 
 const OWNER_GAP_ENV_EXPLANATION: &str = "Context:\nChoose which environment the blocked work should use.\nStaging:\nUse staging.\nProduction:\nUse production.\nRecommendation:\nI recommend Staging because it is isolated.";
@@ -1444,44 +1233,6 @@ fn retiring_an_accepted_candidate_leaves_it_in_place() {
 }
 
 #[test]
-fn classified_routing_off_preserves_the_major_deferral_owner_gate() {
-    let db = crate::test_support::open_with_cached_schema(temp_db_path("routing-off-major-owner-gate")).unwrap();
-    let product = create_test_product(&db);
-    let origin = create_test_chore_manual(&db, product.id.clone(), "Verify comparison coverage");
-    let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(&origin.id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .repo_remote_url(TEST_REPO_REMOTE_URL)
-                .build(),
-        )
-        .unwrap();
-    let payload =
-        serde_json::json!({"summary": "8 of 10 comparison slots remain unfilled", "reason": "batch size limit"})
-            .to_string();
-    db.submit_worker_proposal_with_apply_flags(
-        SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &origin.id,
-            kind: boss_protocol::ProposalKind::DeferredScope,
-            payload_json: &payload,
-            idempotency_key: "routing-off-major",
-        },
-        ProposalApplyFlags::default()
-            .with_deferred_scope_classified_routing(false)
-            .with_major_deferred_scope_owner_gate(true),
-    )
-    .unwrap()
-    .unwrap();
-    let questions = db.list_operator_questions(&origin.id).unwrap();
-    assert_eq!(questions.len(), 1);
-    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
-    assert_eq!(db.list_tasks(&product.id, None, None, false).unwrap().len(), 1);
-    assert!(db.list_candidates(&product.id).unwrap().is_empty());
-}
-
-#[test]
 fn fixing_one_origin_preserves_a_shared_candidate_for_the_other_origin() {
     for review_state in ["stalled", "queued", "raise", "dismissed", "detached"] {
         let db = WorkDb::open(temp_db_path("shared-scope-retirement")).unwrap();
@@ -1493,7 +1244,7 @@ fn fixing_one_origin_preserves_a_shared_candidate_for_the_other_origin() {
             db.intake_candidate(&input(&second, "deferred-scope:second")).unwrap(),
             CandidateIntakeOutcome::Merged(id.clone())
         );
-        db.set_deferred_scope_classified_routing(true).unwrap();
+        db.repair_deferred_scope_notices().unwrap();
         let notices = db.get_work_tree(&product.id).unwrap().attention_items;
         assert!(
             notices
@@ -1677,7 +1428,7 @@ fn owner_rejection_clears_all_shared_deferred_scope_notices() {
     let second = create_test_chore_manual(&db, product.id.clone(), "Second importer");
     let id = created(db.intake_candidate(&input(&first, "deferred-scope:first")).unwrap());
     db.intake_candidate(&input(&second, "deferred-scope:second")).unwrap();
-    db.set_deferred_scope_classified_routing(true).unwrap();
+    db.repair_deferred_scope_notices().unwrap();
     for origin in [&first.id, &second.id] {
         assert!(
             db.get_work_tree(&product.id)
