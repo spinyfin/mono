@@ -874,7 +874,6 @@ async fn revision_completion_coalesces_from_published_head_and_failure_keeps_pre
             assert_eq!(summary.readable_version_id.as_deref(), Some(version.id.as_str()));
             let findings = db.review_guide_findings(&root, url).unwrap().unwrap();
             assert!(findings.status_text.starts_with("Updating after revision "));
-            let skipped = markdown;
             let item = db.get_work_item(&root).unwrap();
             let boss_protocol::WorkItem::Chore(task) = item else {
                 panic!("chore");
