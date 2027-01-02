@@ -4,10 +4,12 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
+use boss_client_grpc::auth_interceptor::CallerIdentity;
 use boss_client_grpc::{AuthMode, LocalAccess, MethodPolicy};
+use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::CoordinatorAccess;
 use boss_work_db::WorkDb;
-use tonic::{Response, Status};
+use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
 
@@ -22,6 +24,41 @@ pub(crate) const fn read_policy(path: &'static str) -> MethodPolicy {
             is_read: true,
         },
         kill_switch: None,
+    }
+}
+
+/// Local operator read gated by `client_operator_api`.
+pub(crate) const fn operator_read(path: &'static str) -> MethodPolicy {
+    MethodPolicy {
+        path,
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: true,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    }
+}
+
+/// Local operator write gated by `client_operator_api`.
+pub(crate) const fn operator_write(path: &'static str) -> MethodPolicy {
+    MethodPolicy {
+        path,
+        auth_mode: AuthMode::Standard,
+        device_allowed: false,
+        local_access: LocalAccess::CoordinatorPolicy {
+            access: CoordinatorAccess::Allow,
+            is_read: false,
+        },
+        kill_switch: Some(CLIENT_OPERATOR_API_FLAG),
+    }
+}
+
+pub(crate) fn caller_peer_pid<T>(request: &Request<T>) -> Option<i32> {
+    match request.extensions().get::<CallerIdentity>() {
+        Some(CallerIdentity::LocalUnix { credentials, .. }) => credentials.pid,
+        _ => None,
     }
 }
 

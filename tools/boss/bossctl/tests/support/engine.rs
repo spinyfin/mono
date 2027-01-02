@@ -14,7 +14,12 @@ use boss_client_grpc::{
 use boss_client_operator::{OperatorServices, RetentionPassPolicy, RetentionPassReport, RetentionPassTarget};
 use boss_client_operator_test_support::{RuntimeExtension, TestRuntime};
 use boss_feature_flags::FeatureFlagsStore;
-use boss_protocol::{CoordinatorAccess, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry};
+use boss_protocol::{
+    CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CoordinatorAccess, CoordinatorConfigStatus,
+    CoordinatorsConfigSnapshot, DispatchFocusAction, DispatchFocusState, DispatchFocusTarget, DispatchFocusTargetKind,
+    DispatchPauseScope, EngineHealthReport, FrontendEvent, FrontendRequest, FrontendRequestEnvelope, MetricLiveEntry,
+    SelectedProductState, StuckReport,
+};
 use boss_protocol_client::v1::ListAttachmentsResponse;
 use boss_work_db::WorkDb;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -147,9 +152,181 @@ impl RuntimeExtension for EngineOperations {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 Ok(fixture_transcript_reply(run_id, lines))
             }
-            other => Err(Box::new(Status::unimplemented(format!("unexpected {other:?}")))),
+            other => match fixture_operator_event(other) {
+                Some(event) => {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(event)
+                }
+                None => Err(Box::new(Status::unimplemented("unexpected local request"))),
+            },
         }
     }
+}
+
+fn fixture_coordinators() -> CoordinatorsConfigSnapshot {
+    let status = CoordinatorConfigStatus::builder()
+        .model("opus")
+        .effort("high")
+        .configured_model("opus")
+        .running(true)
+        .build();
+    CoordinatorsConfigSnapshot {
+        interactive: status.clone(),
+        background: status,
+    }
+}
+
+fn fixture_ci_log() -> CiJobLogExcerpt {
+    CiJobLogExcerpt::builder()
+        .classification(
+            CiJobFailureClassification::builder()
+                .verdict("infra")
+                .source("live")
+                .build(),
+        )
+        .conclusion("FAILURE")
+        .job_name("bazel-build-test")
+        .pr_url("https://github.com/spinyfin/mono/pull/1")
+        .provider("buildkite")
+        .url("https://buildkite.com/spinyfin/mono/builds/1")
+        .build()
+}
+
+fn fixture_ci_receipt(reason: String) -> CiJobRetryReceipt {
+    CiJobRetryReceipt::builder()
+        .classification_verdict("infra")
+        .evidence("disk full")
+        .job_id("job-1")
+        .job_name("bazel-build-test")
+        .pr_url("https://github.com/spinyfin/mono/pull/1")
+        .provider_output("retried")
+        .reason(reason)
+        .build()
+}
+
+/// Shared replies for dispatch, selected-product, devices, and CI fixture
+/// requests so the typed API path and the older socket produce the same stdout.
+fn fixture_operator_event(request: FrontendRequest) -> Option<FrontendEvent> {
+    Some(match request {
+        FrontendRequest::GetDispatchState => FrontendEvent::DispatchStateResult {
+            paused: false,
+            paused_since_epoch_s: None,
+            reviews_exempt: false,
+            reason: None,
+            scope: None,
+            origin: None,
+        },
+        FrontendRequest::SetDispatchPaused { paused, reason, scope } => FrontendEvent::DispatchStateResult {
+            paused,
+            paused_since_epoch_s: paused.then_some(1_700_000_000),
+            reviews_exempt: paused && scope != Some(DispatchPauseScope::AllSpawns),
+            reason: if paused { reason } else { None },
+            scope: paused.then_some(scope.unwrap_or(DispatchPauseScope::NewWork)),
+            origin: paused.then(|| "operator".into()),
+        },
+        FrontendRequest::GetAutomationState => FrontendEvent::AutomationStateResult {
+            paused: false,
+            paused_since_epoch_s: None,
+            reason: None,
+        },
+        FrontendRequest::SetAutomationPaused { paused, reason } => FrontendEvent::AutomationStateResult {
+            paused,
+            paused_since_epoch_s: paused.then_some(1_700_000_100),
+            reason: if paused { reason } else { None },
+        },
+        FrontendRequest::GetEngineHealth => FrontendEvent::EngineHealthResult {
+            report: EngineHealthReport::builder()
+                .anthropic_api_key_present(true)
+                .dispatch_paused(false)
+                .automation_paused(false)
+                .issues(Vec::new())
+                .build(),
+        },
+        FrontendRequest::GetDispatchFocus => FrontendEvent::DispatchFocusResult {
+            focus: DispatchFocusState {
+                active: false,
+                targets: Vec::new(),
+                held_count: 0,
+                restore_error: None,
+            },
+        },
+        FrontendRequest::UpdateDispatchFocus { action, targets } => FrontendEvent::DispatchFocusResult {
+            focus: DispatchFocusState {
+                active: action != DispatchFocusAction::Clear && !targets.is_empty(),
+                targets: targets
+                    .into_iter()
+                    .map(|id| DispatchFocusTarget {
+                        kind: DispatchFocusTargetKind::Project,
+                        id,
+                        short_id: None,
+                        name: "Focus".into(),
+                    })
+                    .collect(),
+                held_count: 2,
+                restore_error: None,
+            },
+        },
+        FrontendRequest::GetEnginePoolConfig => FrontendEvent::EnginePoolConfig {
+            worker_slots: 32,
+            automation_slots: 8,
+            review_slots: 16,
+            coordinator_model: "opus".into(),
+            coordinator_effort: Some("high".into()),
+            coordinators: Some(fixture_coordinators()),
+        },
+        FrontendRequest::GetDispatchConcurrency => FrontendEvent::DispatchConcurrencyResult {
+            limit: 4,
+            max: 32,
+            clamped_from: None,
+        },
+        FrontendRequest::SetDispatchConcurrency { limit } => FrontendEvent::DispatchConcurrencyResult {
+            limit: limit.min(32),
+            max: 32,
+            clamped_from: (limit > 32).then_some(limit),
+        },
+        FrontendRequest::GetConditions => FrontendEvent::ConditionsResult {
+            enabled: true,
+            conditions: Vec::new(),
+        },
+        FrontendRequest::GetStuckReport {
+            minimum_age_secs,
+            entered_since_epoch_s,
+        } => FrontendEvent::StuckReport {
+            report: StuckReport::builder()
+                .generated_at_epoch_s(20)
+                .minimum_age_secs(minimum_age_secs)
+                .maybe_since_epoch_s(entered_since_epoch_s)
+                .rows(Vec::new())
+                .questions_filed(0)
+                .unconverted_declared_blockers(0)
+                .build(),
+        },
+        FrontendRequest::SetSetting {
+            key,
+            enabled,
+            value,
+            int_value,
+        } => FrontendEvent::SettingSet {
+            key,
+            enabled: enabled.unwrap_or(false),
+            value,
+            int_value,
+            coordinators: None,
+        },
+        FrontendRequest::GetSelectedProduct => FrontendEvent::SelectedProductResult {
+            state: SelectedProductState::Selected {
+                product_id: "prod_1".into(),
+                name: "Boss".into(),
+                slug: "boss".into(),
+                reported_at: "2026-12-28T00:00:00Z".into(),
+            },
+        },
+        FrontendRequest::ReadCiJobLog { .. } => FrontendEvent::CiJobLog { log: fixture_ci_log() },
+        FrontendRequest::RetryCiJob { reason, .. } => FrontendEvent::CiJobRetried {
+            receipt: fixture_ci_receipt(reason),
+        },
+        _ => return None,
+    })
 }
 
 struct TestBoardRuntime {
@@ -378,8 +555,14 @@ async fn bind_fixture_frontend(
                             legacy_transcripts.fetch_add(1, Ordering::SeqCst);
                             fixture_transcript_reply(run_id, lines)
                         }
-                        other => FrontendEvent::Error {
-                            message: format!("unexpected legacy request {other:?}"),
+                        other => match fixture_operator_event(other) {
+                            Some(event) => {
+                                legacy_transcripts.fetch_add(1, Ordering::SeqCst);
+                                event
+                            }
+                            None => FrontendEvent::Error {
+                                message: "unexpected legacy request".into(),
+                            },
                         },
                     };
                     let reply = boss_protocol::FrontendEventEnvelope::response(req.request_id, event);

@@ -286,6 +286,62 @@ mod tests {
         ) -> Result<Response<proto::RunRetentionPassResponse>, Status> {
             Err(Status::unimplemented("not used"))
         }
+
+        async fn get_dispatch_state(
+            &self,
+            _request: Request<proto::GetDispatchStateRequest>,
+        ) -> Result<Response<proto::GetDispatchStateResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_dispatch_paused(
+            &self,
+            _request: Request<proto::SetDispatchPausedRequest>,
+        ) -> Result<Response<proto::DispatchPauseState>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_automation_paused(
+            &self,
+            _request: Request<proto::SetAutomationPausedRequest>,
+        ) -> Result<Response<proto::AutomationPauseState>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn update_dispatch_focus(
+            &self,
+            _request: Request<proto::UpdateDispatchFocusRequest>,
+        ) -> Result<Response<proto::DispatchFocusState>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_dispatch_concurrency(
+            &self,
+            _request: Request<proto::SetDispatchConcurrencyRequest>,
+        ) -> Result<Response<proto::SetDispatchConcurrencyResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_conditions(
+            &self,
+            _request: Request<proto::GetConditionsRequest>,
+        ) -> Result<Response<proto::GetConditionsResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn get_stuck_report(
+            &self,
+            _request: Request<proto::GetStuckReportRequest>,
+        ) -> Result<Response<proto::GetStuckReportResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
+
+        async fn set_setting(
+            &self,
+            _request: Request<proto::SetSettingRequest>,
+        ) -> Result<Response<proto::SetSettingResponse>, Status> {
+            Err(Status::unimplemented("not used"))
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -2,11 +2,15 @@ use std::sync::Mutex;
 
 use boss_protocol_client_operator::v1::settings_service_server::{SettingsService, SettingsServiceServer};
 use boss_protocol_client_operator::v1::{
-    AddHostRequest, AddHostResponse, GetGithubApiUsageRequest, GetGithubApiUsageResponse, GetHostLoadRequest,
-    GetHostLoadResponse, GetHostRequest, GetHostResponse, ListHostsRequest, ListHostsResponse, ListMetricsRequest,
-    ListMetricsResponse, ProbeHostRequest, ProbeHostResponse, RemoveHostRequest, RemoveHostResponse,
-    ResetMetricsRequest, ResetMetricsResponse, RunRetentionPassRequest, RunRetentionPassResponse,
-    SetHostEnabledRequest, SetHostEnabledResponse, UpdateHostTagsRequest, UpdateHostTagsResponse,
+    AddHostRequest, AddHostResponse, AutomationPauseState, DispatchFocusState, DispatchPauseState,
+    GetConditionsRequest, GetConditionsResponse, GetDispatchStateRequest, GetDispatchStateResponse,
+    GetGithubApiUsageRequest, GetGithubApiUsageResponse, GetHostLoadRequest, GetHostLoadResponse, GetHostRequest,
+    GetHostResponse, GetStuckReportRequest, GetStuckReportResponse, ListHostsRequest, ListHostsResponse,
+    ListMetricsRequest, ListMetricsResponse, ProbeHostRequest, ProbeHostResponse, RemoveHostRequest,
+    RemoveHostResponse, ResetMetricsRequest, ResetMetricsResponse, RunRetentionPassRequest, RunRetentionPassResponse,
+    SetAutomationPausedRequest, SetDispatchConcurrencyRequest, SetDispatchConcurrencyResponse,
+    SetDispatchPausedRequest, SetHostEnabledRequest, SetHostEnabledResponse, SetSettingRequest, SetSettingResponse,
+    UpdateDispatchFocusRequest, UpdateHostTagsRequest, UpdateHostTagsResponse,
 };
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
@@ -125,6 +129,59 @@ impl SettingsService for FakeSettings {
         &self,
         _: Request<RunRetentionPassRequest>,
     ) -> Result<Response<RunRetentionPassResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_dispatch_state(
+        &self,
+        _: Request<GetDispatchStateRequest>,
+    ) -> Result<Response<GetDispatchStateResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_dispatch_paused(
+        &self,
+        _: Request<SetDispatchPausedRequest>,
+    ) -> Result<Response<DispatchPauseState>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_automation_paused(
+        &self,
+        _: Request<SetAutomationPausedRequest>,
+    ) -> Result<Response<AutomationPauseState>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn update_dispatch_focus(
+        &self,
+        _: Request<UpdateDispatchFocusRequest>,
+    ) -> Result<Response<DispatchFocusState>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_dispatch_concurrency(
+        &self,
+        _: Request<SetDispatchConcurrencyRequest>,
+    ) -> Result<Response<SetDispatchConcurrencyResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_conditions(
+        &self,
+        _: Request<GetConditionsRequest>,
+    ) -> Result<Response<GetConditionsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn get_stuck_report(
+        &self,
+        _: Request<GetStuckReportRequest>,
+    ) -> Result<Response<GetStuckReportResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
+
+    async fn set_setting(&self, _: Request<SetSettingRequest>) -> Result<Response<SetSettingResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
 }

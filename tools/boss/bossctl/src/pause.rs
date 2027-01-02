@@ -3,14 +3,25 @@
 //! automation-pause state, including the operator-supplied reason a pause
 //! must carry (see [`boss_protocol::PauseReason`] at the engine layer).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use boss_client::RpcCallError;
 use boss_protocol::{
-    CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchPauseScope,
-    EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
+    CoordinatorConfigStatus, CoordinatorsConfigSnapshot, DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DispatchFocusState,
+    DispatchPauseScope, EngineHealthIssue, EngineHealthReport, FailureStreakPhase, SpawnFailureStreak, rpc,
 };
+use boss_protocol_client_convert::{
+    DispatchSnapshot, automation_state_from_proto, dispatch_snapshot_from_proto, dispatch_state_from_proto,
+    engine_condition_from_proto,
+};
+use boss_protocol_client_operator::v1 as proto;
 
+use super::api_client::{ApiClient, PermissionHint, operator_rpc_error, request, take_operator_outcome};
 use super::{PauseArg, PauseSystem, connect, typed_rpc_reply};
+
+const GET_DISPATCH_STATE_PATH: &str = "/boss.client.v1.SettingsService/GetDispatchState";
+const SET_DISPATCH_PAUSED_PATH: &str = "/boss.client.v1.SettingsService/SetDispatchPaused";
+const SET_AUTOMATION_PAUSED_PATH: &str = "/boss.client.v1.SettingsService/SetAutomationPaused";
+const GET_CONDITIONS_PATH: &str = "/boss.client.v1.SettingsService/GetConditions";
 
 const ALL_SPAWNS_UNCONFIRMED: &str = "engine did not confirm an operator all_spawns pause; \
      update the running engine and retry --all-spawns, then verify with dispatch state";
@@ -124,6 +135,54 @@ pub(super) struct AutomationPauseState {
     pub(super) reason: Option<String>,
 }
 
+/// Composed dispatch snapshot from the typed API. `None` means
+/// `client_operator_api` is off and the caller should use the older socket.
+pub(super) async fn try_dispatch_snapshot(socket_path: &Option<String>) -> Result<Option<DispatchSnapshot>> {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    take_operator_outcome(
+        GET_DISPATCH_STATE_PATH,
+        api.call_outcome_with_status(GET_DISPATCH_STATE_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .get_dispatch_state(request(proto::GetDispatchStateRequest {}))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| operator_rpc_error("GetDispatchState", &api, GET_DISPATCH_STATE_PATH, status),
+    )?
+    .map(|response| {
+        dispatch_snapshot_from_proto(response).map_err(|error| anyhow!("engine rejected GetDispatchState: {error}"))
+    })
+    .transpose()
+}
+
+fn focus_from_snapshot(snapshot: &DispatchSnapshot) -> Result<DispatchFocusState, String> {
+    match (&snapshot.focus, &snapshot.focus_error) {
+        (Some(focus), None) => Ok(focus.clone()),
+        (_, Some(error)) => Err(error.clone()),
+        (None, None) => Err("focus unavailable".into()),
+    }
+}
+
+fn coordinators_from_snapshot(snapshot: &DispatchSnapshot) -> Result<Option<CoordinatorsConfigSnapshot>, String> {
+    match (&snapshot.coordinators, &snapshot.coordinators_error) {
+        (_, Some(error)) => Err(error.clone()),
+        (coordinators, None) => Ok(coordinators.clone()),
+    }
+}
+
+fn automation_from_snapshot(snapshot: &DispatchSnapshot) -> AutomationPauseState {
+    AutomationPauseState {
+        paused: snapshot.automation.paused,
+        paused_since_epoch_s: snapshot.automation.paused_since_epoch_s,
+        reason: snapshot.automation.reason.clone(),
+    }
+}
+
 /// `reason` is `Some` to pause (with that reason) and `None` to resume —
 /// mirrors the required-only-when-pausing contract on the wire request.
 /// `scope` is sent only when pausing; resuming has no scope.
@@ -133,18 +192,54 @@ async fn set_dispatch_paused_raw(
     scope: DispatchPauseScope,
 ) -> Result<DispatchPauseState> {
     let paused = reason.is_some();
-    let mut client = connect(socket_path).await?;
     let require_all_spawns = paused && scope == DispatchPauseScope::AllSpawns;
-    set_dispatch_paused_from_call(
-        client
-            .call(rpc::SetDispatchPaused {
-                paused,
-                reason,
-                scope: require_all_spawns.then_some(scope),
-            })
-            .await,
-        require_all_spawns,
-    )
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    let body = proto::SetDispatchPausedRequest {
+        paused,
+        reason: reason.clone(),
+        scope: require_all_spawns.then_some(proto::DispatchPauseScope::AllSpawns as i32),
+    };
+    match take_operator_outcome(
+        SET_DISPATCH_PAUSED_PATH,
+        api.call_outcome_with_status(SET_DISPATCH_PAUSED_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move {
+                client
+                    .set_dispatch_paused(request(body))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| {
+            if require_all_spawns {
+                anyhow!("{ALL_SPAWNS_UNCONFIRMED}")
+            } else {
+                operator_rpc_error("SetDispatchPaused", &api, SET_DISPATCH_PAUSED_PATH, status)
+            }
+        },
+    )? {
+        Some(response) => {
+            let reply = dispatch_state_from_proto(response)
+                .map_err(|error| anyhow!("engine rejected SetDispatchPaused: {error}"))?;
+            validate_dispatch_pause_reply(reply, require_all_spawns)
+        }
+        None => {
+            let mut client = connect(socket_path).await?;
+            set_dispatch_paused_from_call(
+                client
+                    .call(rpc::SetDispatchPaused {
+                        paused,
+                        reason,
+                        scope: require_all_spawns.then_some(scope),
+                    })
+                    .await,
+                require_all_spawns,
+            )
+        }
+    }
 }
 
 /// Map a SetDispatchPaused wire result. An all-spawns pause that the engine
@@ -192,21 +287,53 @@ async fn set_automation_paused_raw(
     reason: Option<String>,
 ) -> Result<AutomationPauseState> {
     let paused = reason.is_some();
-    let mut client = connect(socket_path).await?;
-    let rpc::replies::AutomationStateResult {
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    let body = proto::SetAutomationPausedRequest {
         paused,
-        paused_since_epoch_s,
-        reason,
-    } = typed_rpc_reply(
-        client.call(rpc::SetAutomationPaused { paused, reason }).await,
-        "sending SetAutomationPaused",
-        "SetAutomationPaused",
-    )?;
-    Ok(AutomationPauseState {
-        paused,
-        paused_since_epoch_s,
-        reason,
-    })
+        reason: reason.clone(),
+    };
+    match take_operator_outcome(
+        SET_AUTOMATION_PAUSED_PATH,
+        api.call_outcome_with_status(SET_AUTOMATION_PAUSED_PATH, || {
+            let mut client = client.clone();
+            let body = body.clone();
+            async move {
+                client
+                    .set_automation_paused(request(body))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| operator_rpc_error("SetAutomationPaused", &api, SET_AUTOMATION_PAUSED_PATH, status),
+    )? {
+        Some(response) => {
+            let reply = automation_state_from_proto(response);
+            Ok(AutomationPauseState {
+                paused: reply.paused,
+                paused_since_epoch_s: reply.paused_since_epoch_s,
+                reason: reply.reason,
+            })
+        }
+        None => {
+            let mut client = connect(socket_path).await?;
+            let rpc::replies::AutomationStateResult {
+                paused,
+                paused_since_epoch_s,
+                reason,
+            } = typed_rpc_reply(
+                client.call(rpc::SetAutomationPaused { paused, reason }).await,
+                "sending SetAutomationPaused",
+                "SetAutomationPaused",
+            )?;
+            Ok(AutomationPauseState {
+                paused,
+                paused_since_epoch_s,
+                reason,
+            })
+        }
+    }
 }
 
 async fn get_automation_state_raw(socket_path: &Option<String>) -> Result<AutomationPauseState> {
@@ -368,8 +495,17 @@ fn focus_report_json(focus: &Result<boss_protocol::DispatchFocusState, String>) 
 }
 
 pub(super) async fn dispatch_state(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let state = get_dispatch_state_raw(socket_path).await?;
-    let focus = focus_report(socket_path).await;
+    let (state, focus) = if let Some(snapshot) = try_dispatch_snapshot(socket_path).await? {
+        (
+            DispatchPauseState::from_reply(snapshot.dispatch.clone()),
+            focus_from_snapshot(&snapshot),
+        )
+    } else {
+        (
+            get_dispatch_state_raw(socket_path).await?,
+            focus_report(socket_path).await,
+        )
+    };
     if json {
         let mut value = state.to_json();
         value["focus"] = focus_report_json(&focus);
@@ -426,7 +562,11 @@ pub(super) async fn automation_set_paused(
 }
 
 pub(super) async fn automation_state(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let state = get_automation_state_raw(socket_path).await?;
+    let state = if let Some(snapshot) = try_dispatch_snapshot(socket_path).await? {
+        automation_from_snapshot(&snapshot)
+    } else {
+        get_automation_state_raw(socket_path).await?
+    };
     if json {
         println!(
             "{}",
@@ -765,13 +905,36 @@ pub(super) fn format_throttling_storm_lines(
 /// coordinator desired/running config and any active pre-start spawn-failure
 /// streak alert. Backs both `bossctl state` and `bossctl pause state`.
 pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let dispatch = get_dispatch_state_raw(socket_path).await?;
-    let automation = get_automation_state_raw(socket_path).await?;
-    let health = get_engine_health_raw(socket_path).await?;
-    let spawn_failure_streaks = health.spawn_failure_streaks.clone();
-    let quota_issues = quota_health_issues(&health);
-    let focus = focus_report(socket_path).await;
-    let coordinators = coordinators_report(socket_path).await;
+    let (dispatch, automation, spawn_failure_streaks, quota_issues, focus, coordinators) =
+        if let Some(snapshot) = try_dispatch_snapshot(socket_path).await? {
+            let health = EngineHealthReport::builder()
+                .anthropic_api_key_present(true)
+                .dispatch_paused(snapshot.dispatch.paused)
+                .automation_paused(snapshot.automation.paused)
+                .issues(snapshot.issues.clone())
+                .spawn_failure_streaks(snapshot.spawn_failure_streaks.clone())
+                .build();
+            (
+                DispatchPauseState::from_reply(snapshot.dispatch.clone()),
+                automation_from_snapshot(&snapshot),
+                snapshot.spawn_failure_streaks.clone(),
+                quota_health_issues(&health),
+                focus_from_snapshot(&snapshot),
+                coordinators_from_snapshot(&snapshot),
+            )
+        } else {
+            let dispatch = get_dispatch_state_raw(socket_path).await?;
+            let automation = get_automation_state_raw(socket_path).await?;
+            let health = get_engine_health_raw(socket_path).await?;
+            (
+                dispatch,
+                automation,
+                health.spawn_failure_streaks.clone(),
+                quota_health_issues(&health),
+                focus_report(socket_path).await,
+                coordinators_report(socket_path).await,
+            )
+        };
     // Best effort: an older engine or a failed lookup must not break `state`.
     let throttling_storms = match fetch_conditions(socket_path).await {
         Ok((_, conditions)) => throttling_storm_conditions(conditions),
@@ -841,13 +1004,41 @@ pub(super) async fn unified_state(socket_path: &Option<String>, json: bool) -> R
 }
 
 async fn fetch_conditions(socket_path: &Option<String>) -> Result<(bool, Vec<boss_protocol::EngineCondition>)> {
-    let mut client = connect(socket_path).await?;
-    let reply = typed_rpc_reply(
-        client.call(rpc::GetConditions).await,
-        "sending GetConditions",
-        "GetConditions",
-    )?;
-    Ok((reply.enabled, reply.conditions))
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.settings_client();
+    match take_operator_outcome(
+        GET_CONDITIONS_PATH,
+        api.call_outcome_with_status(GET_CONDITIONS_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .get_conditions(request(proto::GetConditionsRequest {}))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| operator_rpc_error("GetConditions", &api, GET_CONDITIONS_PATH, status),
+    )? {
+        Some(response) => {
+            let conditions = response
+                .conditions
+                .into_iter()
+                .map(engine_condition_from_proto)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| anyhow!("engine rejected GetConditions: {error}"))?;
+            Ok((response.enabled, conditions))
+        }
+        None => {
+            let mut client = connect(socket_path).await?;
+            let reply = typed_rpc_reply(
+                client.call(rpc::GetConditions).await,
+                "sending GetConditions",
+                "GetConditions",
+            )?;
+            Ok((reply.enabled, reply.conditions))
+        }
+    }
 }
 
 /// Fetch and render live engine conditions (`bossctl conditions [--json]`).

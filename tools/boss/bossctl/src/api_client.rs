@@ -13,11 +13,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_client::{BossClient, Discovery, RetryPolicy};
+use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol_client::DISABLED_FLAG_TRAILER;
 use boss_protocol_client::MAX_FRAME_BYTES;
 use boss_protocol_client::negotiate::{WIRE_EPOCH, WIRE_EPOCH_METADATA};
 use boss_protocol_client::v1::board_service_client::BoardServiceClient;
+use boss_protocol_client_operator::v1::merge_review_service_client::MergeReviewServiceClient;
 use boss_protocol_client_operator::v1::runs_service_client::RunsServiceClient;
+use boss_protocol_client_operator::v1::settings_service_client::SettingsServiceClient;
 use boss_protocol_client_operator::v1::work_catalog_service_client::WorkCatalogServiceClient;
 use hyper_util::rt::TokioIo;
 use prost::Message;
@@ -238,6 +241,14 @@ impl ApiClient {
         WorkCatalogServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
     }
 
+    pub(crate) fn settings_client(&self) -> SettingsServiceClient<Channel> {
+        SettingsServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
+    pub(crate) fn merge_review_client(&self) -> MergeReviewServiceClient<Channel> {
+        MergeReviewServiceClient::new(self.channel()).max_decoding_message_size(MAX_FRAME_BYTES)
+    }
+
     /// Invoke `method_path`, deciding resend behaviour strictly from the
     /// method's protobuf `idempotency_level` option. Returns `Err` for every
     /// failure except a kill-switch refusal carrying `x-boss-disabled-flag`.
@@ -442,6 +453,34 @@ impl ApiClient {
 /// the command that turns it back on.
 pub(crate) fn disabled_by_flag_error(method_path: &str, flag: &str, message: &str) -> anyhow::Error {
     anyhow!("engine disabled `{method_path}`: {message}; run `bossctl flags set {flag} on`")
+}
+
+/// `Ok(None)` only when the engine refused because `client_operator_api` is
+/// off — those commands fall back to the older frontend socket. Any other
+/// disabled flag stays an error. Engine statuses are mapped by `map_status`.
+pub(crate) fn take_operator_outcome<T>(
+    method_path: &str,
+    outcome: Result<ApiCallOutcome<T>, Box<Status>>,
+    map_status: impl FnOnce(Status) -> anyhow::Error,
+) -> Result<Option<T>> {
+    match outcome {
+        Ok(ApiCallOutcome::Ok(value)) => Ok(Some(value)),
+        Ok(ApiCallOutcome::DisabledByFlag { flag, message: _ }) if flag == CLIENT_OPERATOR_API_FLAG => Ok(None),
+        Ok(ApiCallOutcome::DisabledByFlag { flag, message }) => {
+            Err(disabled_by_flag_error(method_path, &flag, &message))
+        }
+        Err(status) => Err(map_status(*status)),
+    }
+}
+
+/// FailedPrecondition wrapping used by dispatch, focus, concurrency, and
+/// selected-product so API errors match `typed_rpc_reply`.
+pub(crate) fn operator_rpc_error(op: &str, api: &ApiClient, method_path: &str, status: Status) -> anyhow::Error {
+    if status.code() == Code::FailedPrecondition {
+        anyhow!("engine rejected {op}: {}", status.message())
+    } else {
+        api.explain_call_status(method_path, status)
+    }
 }
 
 /// Extract the kill-switch flag name iff `status` represents a disabled-by-flag

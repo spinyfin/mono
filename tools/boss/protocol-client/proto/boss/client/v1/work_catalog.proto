@@ -9,6 +9,10 @@ service WorkCatalogService {
   rpc GetProjectPlan(GetProjectPlanRequest) returns (GetProjectPlanResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Which product the Boss UI chooser is set to. Never guesses.
+  rpc GetSelectedProduct(GetSelectedProductRequest) returns (GetSelectedProductResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 message GetProjectPlanRequest {
@@ -196,4 +200,34 @@ message ProjectPlanRecord {
   ProjectPlanEditorialReview review = 6;
   string created_at = 7;
   string updated_at = 8;
+}
+
+message GetSelectedProductRequest {}
+
+message SelectedProductSelected {
+  string product_id = 1;
+  string name = 2;
+  string slug = 3;
+  string reported_at = 4;
+}
+
+message SelectedProductAppNotConnected {}
+
+message SelectedProductNoSelection {}
+
+message SelectedProductUnknown {
+  string product_id = 1;
+}
+
+message SelectedProductState {
+  oneof status {
+    SelectedProductSelected selected = 1;
+    SelectedProductAppNotConnected app_not_connected = 2;
+    SelectedProductNoSelection no_selection = 3;
+    SelectedProductUnknown product_unknown = 4;
+  }
+}
+
+message GetSelectedProductResponse {
+  SelectedProductState state = 1;
 }

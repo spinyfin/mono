@@ -34,6 +34,35 @@ service SettingsService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
   rpc RunRetentionPass(RunRetentionPassRequest) returns (RunRetentionPassResponse);
+
+  // One composed read for `bossctl state`: pause, automation, health subset,
+  // focus, and coordinator config. Replaces the five older socket requests.
+  rpc GetDispatchState(GetDispatchStateRequest) returns (GetDispatchStateResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc SetDispatchPaused(SetDispatchPausedRequest) returns (DispatchPauseState) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc SetAutomationPaused(SetAutomationPausedRequest) returns (AutomationPauseState) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc UpdateDispatchFocus(UpdateDispatchFocusRequest) returns (DispatchFocusState) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // Absent `limit` reads the current cap (`GetDispatchConcurrency`); a present
+  // value sets it.
+  rpc SetDispatchConcurrency(SetDispatchConcurrencyRequest) returns (SetDispatchConcurrencyResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc GetConditions(GetConditionsRequest) returns (GetConditionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc GetStuckReport(GetStuckReportRequest) returns (GetStuckReportResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc SetSetting(SetSettingRequest) returns (SetSettingResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 message Host {
@@ -252,4 +281,295 @@ message RunRetentionPassRequest {
 }
 message RunRetentionPassResponse {
   RetentionReport report = 1;
+}
+
+enum DispatchPauseScope {
+  DISPATCH_PAUSE_SCOPE_UNSPECIFIED = 0;
+  DISPATCH_PAUSE_SCOPE_NEW_WORK = 1;
+  DISPATCH_PAUSE_SCOPE_ALL_SPAWNS = 2;
+}
+
+enum DispatchFocusAction {
+  DISPATCH_FOCUS_ACTION_UNSPECIFIED = 0;
+  DISPATCH_FOCUS_ACTION_SET = 1;
+  DISPATCH_FOCUS_ACTION_ADD = 2;
+  DISPATCH_FOCUS_ACTION_REMOVE = 3;
+  DISPATCH_FOCUS_ACTION_CLEAR = 4;
+}
+
+enum DispatchFocusTargetKind {
+  DISPATCH_FOCUS_TARGET_KIND_UNSPECIFIED = 0;
+  DISPATCH_FOCUS_TARGET_KIND_PROJECT = 1;
+  DISPATCH_FOCUS_TARGET_KIND_PRODUCT = 2;
+}
+
+enum FailureStreakPhase {
+  FAILURE_STREAK_PHASE_UNSPECIFIED = 0;
+  FAILURE_STREAK_PHASE_PRE_START = 1;
+  FAILURE_STREAK_PHASE_POST_START = 2;
+}
+
+enum ConditionKind {
+  CONDITION_KIND_UNSPECIFIED = 0;
+  CONDITION_KIND_DRIVER_CLI_ADMISSION_REFUSED = 1;
+  CONDITION_KIND_DRIVER_QUOTA_EXHAUSTED = 2;
+  CONDITION_KIND_DRIVER_QUOTA_NEAR_LIMIT = 3;
+  CONDITION_KIND_DRIVER_CREDIT_STATE = 4;
+  CONDITION_KIND_DRIVER_QUOTA_PROBE_FAILURE = 5;
+  CONDITION_KIND_DRIVER_CREDENTIAL_FAILURE = 6;
+  CONDITION_KIND_DRIVER_SPAWN_FAILURE_STREAK = 7;
+  CONDITION_KIND_DRIVER_RUN_FAILURE_STREAK = 8;
+  CONDITION_KIND_DRIVER_RATE_LIMITED = 9;
+  CONDITION_KIND_CI_INFRASTRUCTURE_FAILURE = 10;
+  CONDITION_KIND_CI_STALLED = 11;
+  CONDITION_KIND_INFRASTRUCTURE_UNREACHABLE = 12;
+  CONDITION_KIND_MERGE_DETECTION_STALLED = 13;
+  CONDITION_KIND_HOST_DISK_HEADROOM = 14;
+  CONDITION_KIND_KIRO_CONCURRENCY_LIMITED = 15;
+  CONDITION_KIND_DRIVER_THROTTLING_STORM = 16;
+  CONDITION_KIND_BEDROCK_BUDGET_NEAR_LIMIT = 17;
+  CONDITION_KIND_BEDROCK_BUDGET_HELD = 18;
+  CONDITION_KIND_OPEN_ROUTER_BUDGET_NEAR_LIMIT = 19;
+  CONDITION_KIND_OPEN_ROUTER_BUDGET_HELD = 20;
+}
+
+enum StuckBucket {
+  STUCK_BUCKET_UNSPECIFIED = 0;
+  STUCK_BUCKET_PARKED = 1;
+  STUCK_BUCKET_WAITING_ON_HUMAN = 2;
+  STUCK_BUCKET_WAITING_ON_CAPACITY = 3;
+  STUCK_BUCKET_WAITING_ON_DEPENDENCY = 4;
+  STUCK_BUCKET_PARKED_UPSTREAM = 5;
+  STUCK_BUCKET_PROGRESSION_IN_FLIGHT = 6;
+  STUCK_BUCKET_PROGRESSION_FAILING = 7;
+  STUCK_BUCKET_ENGINE_STUCK = 8;
+}
+
+message DispatchPauseState {
+  bool paused = 1;
+  optional uint64 paused_since_epoch_s = 2;
+  bool reviews_exempt = 3;
+  optional string reason = 4;
+  optional DispatchPauseScope scope = 5;
+  optional string origin = 6;
+}
+
+message AutomationPauseState {
+  bool paused = 1;
+  optional uint64 paused_since_epoch_s = 2;
+  optional string reason = 3;
+}
+
+message DispatchFocusTarget {
+  DispatchFocusTargetKind kind = 1;
+  string id = 2;
+  optional int64 short_id = 3;
+  string name = 4;
+}
+
+message DispatchFocusState {
+  bool active = 1;
+  repeated DispatchFocusTarget targets = 2;
+  uint64 held_count = 3;
+  optional string restore_error = 4;
+}
+
+message EngineHealthIssue {
+  string kind = 1;
+  string severity = 2;
+  string title = 3;
+  string body = 4;
+}
+
+message SpawnFailureStreak {
+  string driver = 1;
+  string worker_kind = 2;
+  uint32 consecutive_failures = 3;
+  int64 first_failure_epoch_s = 4;
+  int64 latest_failure_epoch_s = 5;
+  string latest_error = 6;
+  string latest_execution_id = 7;
+  repeated string counted_runs = 8;
+  FailureStreakPhase phase = 9;
+  optional uint32 distinct_work_items = 10;
+}
+
+message ConditionScope {
+  oneof kind {
+    string driver = 1;
+    string host = 2;
+    string repo = 3;
+    string queue = 4;
+  }
+}
+
+message InfrastructureUnreachableEvidence {
+  string host_id = 1;
+  string endpoint = 2;
+  uint64 waiting_items = 3;
+}
+
+message CiStalledEvidence {
+  repeated string waiting_pr_urls = 1;
+  uint64 auto_retried_prs = 2;
+}
+
+message MergeDetectionStalledEvidence {
+  uint32 consecutive_abandoned = 1;
+  uint64 unfinished_items = 2;
+}
+
+message FleetConditionEvidence {
+  oneof kind {
+    InfrastructureUnreachableEvidence infrastructure_unreachable = 1;
+    CiStalledEvidence ci_stalled = 2;
+    MergeDetectionStalledEvidence merge_detection_stalled = 3;
+  }
+}
+
+message EngineCondition {
+  ConditionKind kind = 1;
+  ConditionScope scope = 2;
+  int64 since_epoch_s = 3;
+  int64 last_seen_epoch_s = 4;
+  string evidence = 5;
+  string recommended_handling = 6;
+  optional FleetConditionEvidence fleet_evidence = 7;
+}
+
+message CoordinatorConfigStatus {
+  string driver = 1;
+  string configured_driver = 2;
+  string model = 3;
+  string effort = 4;
+  string configured_model = 5;
+  optional string env_override_var = 6;
+  optional string env_override_value = 7;
+  bool running = 8;
+  optional string running_driver = 9;
+  optional string running_model = 10;
+  optional string running_effort = 11;
+  bool restart_pending = 12;
+  bool busy = 13;
+  bool enabled = 14;
+  bool native_chat_enabled = 15;
+}
+
+message CoordinatorsConfigSnapshot {
+  CoordinatorConfigStatus interactive = 1;
+  CoordinatorConfigStatus background = 2;
+}
+
+message GetDispatchStateRequest {}
+
+message GetDispatchStateResponse {
+  DispatchPauseState dispatch = 1;
+  AutomationPauseState automation = 2;
+  repeated SpawnFailureStreak spawn_failure_streaks = 3;
+  repeated EngineHealthIssue issues = 4;
+  optional DispatchFocusState focus = 5;
+  optional string focus_error = 6;
+  optional CoordinatorsConfigSnapshot coordinators = 7;
+  optional string coordinators_error = 8;
+}
+
+message SetDispatchPausedRequest {
+  bool paused = 1;
+  optional string reason = 2;
+  optional DispatchPauseScope scope = 3;
+}
+
+message SetAutomationPausedRequest {
+  bool paused = 1;
+  optional string reason = 2;
+}
+
+message UpdateDispatchFocusRequest {
+  DispatchFocusAction action = 1;
+  repeated string targets = 2;
+}
+
+message SetDispatchConcurrencyRequest {
+  optional uint64 limit = 1;
+}
+
+message SetDispatchConcurrencyResponse {
+  uint64 limit = 1;
+  uint64 max = 2;
+  optional uint64 clamped_from = 3;
+}
+
+message GetConditionsRequest {}
+
+message GetConditionsResponse {
+  bool enabled = 1;
+  repeated EngineCondition conditions = 2;
+}
+
+message GetStuckReportRequest {
+  int64 minimum_age_secs = 1;
+  optional int64 entered_since_epoch_s = 2;
+}
+
+message ProgressionLimit {
+  optional uint64 value = 1;
+  string source = 2;
+  string basis = 3;
+}
+
+message ProgressionCalibration {
+  int64 computed_at = 1;
+  int64 window_start = 2;
+  uint64 snapshot_days = 3;
+  uint64 minimum_snapshot_days = 4;
+  map<string, uint64> inputs = 5;
+  map<string, ProgressionLimit> limits = 6;
+  map<string, uint64> fingerprint_changes_per_item = 7;
+  string fingerprint_risk = 8;
+}
+
+message StuckRow {
+  string work_item_id = 1;
+  int64 age_in_state_secs = 2;
+  StuckBucket bucket = 3;
+  string classification = 4;
+  string last_ledger_basis = 5;
+  string name = 6;
+  bool age_is_lower_bound = 7;
+  optional string failure_basis = 8;
+  optional string wait_reason = 9;
+  optional string wait_label = 10;
+  optional string progression_note = 11;
+  optional int64 entered_state_at_epoch_s = 12;
+}
+
+message StuckReport {
+  optional ProgressionCalibration progression_calibration = 1;
+  int64 generated_at_epoch_s = 2;
+  int64 minimum_age_secs = 3;
+  optional int64 since_epoch_s = 4;
+  optional int64 question_since_epoch_s = 5;
+  repeated StuckRow rows = 6;
+  uint64 questions_filed = 7;
+  map<string, uint64> questions_filed_by_stuck_kind = 8;
+  uint64 unconverted_declared_blockers = 9;
+}
+
+message GetStuckReportResponse {
+  StuckReport report = 1;
+}
+
+message SetSettingRequest {
+  string key = 1;
+  optional bool enabled = 2;
+  optional string value = 3;
+  optional int64 int_value = 4;
+}
+
+message SetSettingResponse {
+  string key = 1;
+  bool enabled = 2;
+  optional string value = 3;
+  optional int64 int_value = 4;
+  optional CoordinatorsConfigSnapshot coordinators = 5;
 }

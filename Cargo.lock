@@ -2910,6 +2910,7 @@ dependencies = [
 name = "boss-protocol-client-convert"
 version = "0.1.0"
 dependencies = [
+ "bon",
  "boss-engine-host-load",
  "boss-protocol",
  "boss-protocol-client",

@@ -4,10 +4,12 @@
 
 pub mod attention_service;
 pub mod host_lifecycle;
+pub mod merge_review_actions;
 pub mod merge_review_service;
 mod read;
 pub mod runs_service;
 pub mod settings_app_update;
+pub mod settings_dispatch;
 pub mod settings_hosts;
 pub mod settings_metrics;
 pub mod settings_retention;
@@ -125,11 +127,13 @@ impl OperatorServices {
         let mut policies = Vec::new();
         policies.extend_from_slice(attention_service::POLICIES);
         policies.extend_from_slice(merge_review_service::POLICIES);
+        policies.extend_from_slice(merge_review_actions::POLICIES);
         policies.extend_from_slice(work_catalog_service::POLICIES);
         policies.extend_from_slice(settings_hosts::POLICIES);
         policies.extend_from_slice(settings_app_update::POLICIES);
         policies.extend_from_slice(settings_metrics::POLICIES);
         policies.extend_from_slice(settings_retention::POLICIES);
+        policies.extend_from_slice(settings_dispatch::POLICIES);
         policies.extend_from_slice(runs_service::POLICIES);
         policies
     }

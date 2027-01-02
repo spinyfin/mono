@@ -92,6 +92,24 @@ impl MergeReviewService for MergeReviewServiceImpl {
         .await
         .map_err(|error| *error)
     }
+
+    async fn read_ci_job_log(
+        &self,
+        request: Request<proto::ReadCiJobLogRequest>,
+    ) -> Result<Response<proto::ReadCiJobLogResponse>, Status> {
+        crate::merge_review_actions::read_ci_job_log(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn retry_ci_job(
+        &self,
+        request: Request<proto::RetryCiJobRequest>,
+    ) -> Result<Response<proto::RetryCiJobResponse>, Status> {
+        crate::merge_review_actions::retry_ci_job(&self.runtime, request)
+            .await
+            .map_err(|error| *error)
+    }
 }
 
 fn review_summary(db: &WorkDb, work_item: &str) -> Result<proto::GetReviewSummaryResponse, Box<Status>> {

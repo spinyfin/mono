@@ -3,16 +3,22 @@
 use std::sync::Arc;
 
 use boss_client_grpc::MethodPolicy;
-use boss_protocol_client_convert::project_plan_record_to_proto;
+use boss_protocol::{FrontendEvent, FrontendRequest};
+use boss_protocol_client_convert::{project_plan_record_to_proto, selected_product_to_proto};
 use boss_protocol_client_operator::v1::work_catalog_service_server::WorkCatalogService;
-use boss_protocol_client_operator::v1::{GetProjectPlanRequest, GetProjectPlanResponse};
+use boss_protocol_client_operator::v1::{
+    GetProjectPlanRequest, GetProjectPlanResponse, GetSelectedProductRequest, GetSelectedProductResponse,
+};
 use tonic::{Request, Response, Status};
 
 use crate::OperatorRuntime;
-use crate::read::{read, read_policy, resolve_work_item};
+use crate::read::{caller_peer_pid, operator_read, read, read_policy, resolve_work_item};
 
 /// Per-operation caller policies for `WorkCatalogService`.
-pub const POLICIES: &[MethodPolicy] = &[read_policy("/boss.client.v1.WorkCatalogService/GetProjectPlan")];
+pub const POLICIES: &[MethodPolicy] = &[
+    read_policy("/boss.client.v1.WorkCatalogService/GetProjectPlan"),
+    operator_read("/boss.client.v1.WorkCatalogService/GetSelectedProduct"),
+];
 
 #[derive(Clone)]
 pub struct WorkCatalogServiceImpl {
@@ -48,5 +54,29 @@ impl WorkCatalogService for WorkCatalogServiceImpl {
         })
         .await
         .map_err(|error| *error)
+    }
+
+    async fn get_selected_product(
+        &self,
+        request: Request<GetSelectedProductRequest>,
+    ) -> Result<Response<GetSelectedProductResponse>, Status> {
+        let peer_pid = caller_peer_pid(&request);
+        let event = self
+            .runtime
+            .dispatch_local_request(peer_pid, FrontendRequest::GetSelectedProduct)
+            .await
+            .map_err(|error| *error)?;
+        match event {
+            FrontendEvent::SelectedProductResult { state } => Ok(Response::new(GetSelectedProductResponse {
+                state: Some(selected_product_to_proto(&state)),
+            })),
+            FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                Err(Status::failed_precondition(message))
+            }
+            FrontendEvent::WorkerTierDenied { denial } => Err(Status::permission_denied(denial.message)),
+            other => Err(Status::internal(format!(
+                "unexpected GetSelectedProduct response: {other:?}"
+            ))),
+        }
     }
 }

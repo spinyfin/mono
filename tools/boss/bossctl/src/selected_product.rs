@@ -13,19 +13,49 @@
 //! mistake for one: a non-zero exit in both output modes, a specific
 //! reason on stderr, and a machine-readable `status` in `--json`.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use boss_protocol::{SelectedProductState, rpc};
+use boss_protocol_client_convert::selected_product_from_proto;
+use boss_protocol_client_operator::v1 as proto;
 
+use super::api_client::{ApiClient, PermissionHint, operator_rpc_error, request, take_operator_outcome};
 use super::{connect, typed_rpc_reply};
 
+const GET_SELECTED_PRODUCT_PATH: &str = "/boss.client.v1.WorkCatalogService/GetSelectedProduct";
+
 pub(crate) async fn selected_product(socket_path: &Option<String>, json: bool) -> Result<()> {
-    let mut client = connect(socket_path).await?;
-    let state = typed_rpc_reply(
-        client.call(rpc::GetSelectedProduct).await,
-        "sending GetSelectedProduct",
-        "selected-product",
-    )?
-    .state;
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
+    let client = api.work_catalog_client();
+    let state = match take_operator_outcome(
+        GET_SELECTED_PRODUCT_PATH,
+        api.call_outcome_with_status(GET_SELECTED_PRODUCT_PATH, || {
+            let mut client = client.clone();
+            async move {
+                client
+                    .get_selected_product(request(proto::GetSelectedProductRequest {}))
+                    .await
+                    .map(|reply| reply.into_inner())
+            }
+        })
+        .await,
+        |status| operator_rpc_error("selected-product", &api, GET_SELECTED_PRODUCT_PATH, status),
+    )? {
+        Some(response) => {
+            let state = response
+                .state
+                .ok_or_else(|| anyhow!("engine rejected selected-product: missing required field `state`"))?;
+            selected_product_from_proto(state).map_err(|error| anyhow!("engine rejected selected-product: {error}"))?
+        }
+        None => {
+            let mut client = connect(socket_path).await?;
+            typed_rpc_reply(
+                client.call(rpc::GetSelectedProduct).await,
+                "sending GetSelectedProduct",
+                "selected-product",
+            )?
+            .state
+        }
+    };
     report(&state, json)
 }
 

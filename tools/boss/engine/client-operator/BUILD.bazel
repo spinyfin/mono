@@ -132,6 +132,8 @@ rust_test(
     )
     for name in [
         "attention_reads",
+        "merge_review_actions",
         "merge_review_reads",
+        "settings_dispatch",
     ]
 ]

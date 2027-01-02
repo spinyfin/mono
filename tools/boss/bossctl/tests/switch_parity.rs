@@ -8,6 +8,7 @@ use std::process::Output;
 
 use boss_client_operator::{RetentionPassPolicy, RetentionPassTarget};
 use boss_engine_host_load::HostSample;
+use boss_feature_flags::CLIENT_OPERATOR_API_FLAG;
 use boss_protocol::{
     Confidence, CreateProjectInput, EffortLevel, ExecutionKind, ExecutionStatus, MetricLiveEntry, ProjectPlan,
     ProjectPlanEntry, ProjectPlanProposalPayload, ProposalKind, ProposalState, TaskKind,
@@ -1434,4 +1435,86 @@ async fn disabled_flag_from_older_engine_exits_1_and_names_flag_and_reenable_com
     }
 
     frontend_task.abort();
+}
+
+#[tokio::test]
+async fn dispatch_and_ci_commands_use_api_or_legacy_socket_by_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let engine = Engine::start(dir.path(), db).await;
+    let socket = engine.frontend.to_str().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/1";
+    let cases: &[(&str, &[&str])] = &[
+        ("pause", &["pause", "--reason", "test"]),
+        ("resume", &["resume"]),
+        ("state", &["state"]),
+        ("conditions", &["conditions"]),
+        ("dispatch pause", &["dispatch", "pause", "--reason", "test"]),
+        ("dispatch resume", &["dispatch", "resume"]),
+        ("dispatch state", &["dispatch", "state"]),
+        ("dispatch focus show", &["dispatch", "focus", "show"]),
+        ("dispatch concurrency", &["dispatch", "concurrency"]),
+        ("dispatch concurrency set", &["dispatch", "concurrency", "--set", "4"]),
+        ("dispatch stuck", &["dispatch", "stuck", "--json"]),
+        ("automation pause", &["automation", "pause", "--reason", "test"]),
+        ("automation resume", &["automation", "resume"]),
+        ("automation state", &["automation", "state"]),
+        ("selected-product", &["selected-product", "--json"]),
+        (
+            "devices enable-listener",
+            &["devices", "enable-listener", "--port", "9443"],
+        ),
+        ("devices disable-listener", &["devices", "disable-listener"]),
+        ("ci log", &["ci", "log", "--pr", pr]),
+        ("ci retry", &["ci", "retry", "--pr", pr, "--reason", "disk"]),
+    ];
+
+    for (label, args) in cases {
+        let mut cmd = vec!["--socket-path", socket];
+        cmd.extend(args.iter().copied());
+
+        let reads_before = engine.reads();
+        let legacy_before = engine.legacy_transcripts();
+        let on = bossctl(&cmd, &[]).await;
+        assert!(
+            on.status.success(),
+            "{label} on stderr: {}",
+            String::from_utf8_lossy(&on.stderr)
+        );
+        assert!(
+            engine.reads() > reads_before,
+            "{label} on must hit the typed API (reads {reads_before} -> {})",
+            engine.reads()
+        );
+        assert_eq!(
+            engine.legacy_transcripts(),
+            legacy_before,
+            "{label} on must not use the older socket"
+        );
+        let on_stdout = on.stdout.clone();
+
+        engine.flags.set(CLIENT_OPERATOR_API_FLAG, false).unwrap();
+        let reads_before = engine.reads();
+        let legacy_before = engine.legacy_transcripts();
+        let off = bossctl(&cmd, &[]).await;
+        assert!(
+            off.status.success(),
+            "{label} off stderr: {}",
+            String::from_utf8_lossy(&off.stderr)
+        );
+        assert_eq!(
+            engine.reads(),
+            reads_before,
+            "{label} off must not reach operator handlers"
+        );
+        assert!(
+            engine.legacy_transcripts() > legacy_before,
+            "{label} off must use the older socket (legacy {legacy_before} -> {})",
+            engine.legacy_transcripts()
+        );
+        assert_eq!(off.stdout, on_stdout, "{label} stdout must match across the flag");
+        engine.flags.set(CLIENT_OPERATOR_API_FLAG, true).unwrap();
+    }
+
+    engine.stop().await;
 }

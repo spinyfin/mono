@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/protocol",
         "//tools/boss/protocol-client",
         "//tools/boss/protocol-client:protocol-client-operator",
+        "@mono_crates_rs//bon",
         "@mono_crates_rs//serde_json",
     ],
 )

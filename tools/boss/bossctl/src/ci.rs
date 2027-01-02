@@ -1,9 +1,17 @@
 //! `bossctl ci log|retry` — engine-mediated CI job log inspection and
 //! infrastructure-classified job retry.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use boss_protocol::{CiJobLogExcerpt, CiJobRetryReceipt, CiRetryTarget, FrontendEvent, rpc};
+use boss_protocol_client_convert::{ci_job_log_from_proto, ci_retry_receipt_from_proto};
+use boss_protocol_client_operator::v1 as proto;
 use clap::Subcommand;
+use tonic::Code;
+
+use crate::api_client::{ApiClient, PermissionHint, request, take_operator_outcome};
+
+const READ_CI_JOB_LOG_PATH: &str = "/boss.client.v1.MergeReviewService/ReadCiJobLog";
+const RETRY_CI_JOB_PATH: &str = "/boss.client.v1.MergeReviewService/RetryCiJob";
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum CiAction {
@@ -40,32 +48,102 @@ pub(crate) enum CiAction {
     },
 }
 
+fn wrap_ci_status(op: &str, status: tonic::Status) -> anyhow::Error {
+    let message = status.message().to_owned();
+    match status.code() {
+        Code::FailedPrecondition if message.starts_with("refused") => anyhow!("{op} {message}"),
+        Code::FailedPrecondition => anyhow!("{op} failed: {message}"),
+        Code::PermissionDenied if message.starts_with("denied") => anyhow!("{op} {message}"),
+        Code::PermissionDenied => anyhow!("{op} denied: {message}"),
+        _ => anyhow!("{op}: {message}"),
+    }
+}
+
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiAction) -> Result<()> {
-    let mut client = super::connect(socket_path).await?;
+    let api = ApiClient::connect(socket_path, PermissionHint::CoordinatorAllowed).await?;
     match action {
-        CiAction::Log { pr, job } => match client.call(rpc::ReadCiJobLog { run_id: None, pr, job }).await {
-            Ok(reply) => {
-                println!("{}", render_log(&reply.log, json)?);
-                Ok(())
-            }
-            Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("reading CI job log"),
-            Err(boss_client::RpcCallError::Reply(event)) => fail_reply("reading CI job log", *event),
-        },
-        CiAction::Retry { pr, job, reason } => {
-            match client
-                .call(rpc::RetryCiJob {
-                    pr,
-                    job: job.unwrap_or_default(),
-                    reason,
+        CiAction::Log { pr, job } => {
+            let client = api.merge_review_client();
+            let body = proto::ReadCiJobLogRequest {
+                run_id: None,
+                pr: pr.clone(),
+                job: job.clone(),
+            };
+            match take_operator_outcome(
+                READ_CI_JOB_LOG_PATH,
+                api.call_outcome_with_status(READ_CI_JOB_LOG_PATH, || {
+                    let mut client = client.clone();
+                    let body = body.clone();
+                    async move {
+                        client
+                            .read_ci_job_log(request(body))
+                            .await
+                            .map(|reply| reply.into_inner())
+                    }
                 })
-                .await
-            {
-                Ok(reply) => {
-                    println!("{}", render_retry(&reply.receipt, json)?);
+                .await,
+                |status| wrap_ci_status("reading CI job log", status),
+            )? {
+                Some(response) => {
+                    let log = response
+                        .log
+                        .ok_or_else(|| anyhow!("reading CI job log failed: missing required field `log`"))?;
+                    let log =
+                        ci_job_log_from_proto(log).map_err(|error| anyhow!("reading CI job log failed: {error}"))?;
+                    println!("{}", render_log(&log, json)?);
                     Ok(())
                 }
-                Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("retrying CI job"),
-                Err(boss_client::RpcCallError::Reply(event)) => fail_reply("retrying CI job", *event),
+                None => {
+                    let mut client = super::connect(socket_path).await?;
+                    match client.call(rpc::ReadCiJobLog { run_id: None, pr, job }).await {
+                        Ok(reply) => {
+                            println!("{}", render_log(&reply.log, json)?);
+                            Ok(())
+                        }
+                        Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("reading CI job log"),
+                        Err(boss_client::RpcCallError::Reply(event)) => fail_reply("reading CI job log", *event),
+                    }
+                }
+            }
+        }
+        CiAction::Retry { pr, job, reason } => {
+            let client = api.merge_review_client();
+            let job = job.unwrap_or_default();
+            let body = proto::RetryCiJobRequest {
+                pr: pr.clone(),
+                job: job.clone(),
+                reason: reason.clone(),
+            };
+            match take_operator_outcome(
+                RETRY_CI_JOB_PATH,
+                api.call_outcome_with_status(RETRY_CI_JOB_PATH, || {
+                    let mut client = client.clone();
+                    let body = body.clone();
+                    async move { client.retry_ci_job(request(body)).await.map(|reply| reply.into_inner()) }
+                })
+                .await,
+                |status| wrap_ci_status("retrying CI job", status),
+            )? {
+                Some(response) => {
+                    let receipt = response
+                        .receipt
+                        .ok_or_else(|| anyhow!("retrying CI job failed: missing required field `receipt`"))?;
+                    let receipt = ci_retry_receipt_from_proto(receipt)
+                        .map_err(|error| anyhow!("retrying CI job failed: {error}"))?;
+                    println!("{}", render_retry(&receipt, json)?);
+                    Ok(())
+                }
+                None => {
+                    let mut client = super::connect(socket_path).await?;
+                    match client.call(rpc::RetryCiJob { pr, job, reason }).await {
+                        Ok(reply) => {
+                            println!("{}", render_retry(&reply.receipt, json)?);
+                            Ok(())
+                        }
+                        Err(boss_client::RpcCallError::Transport(error)) => Err(error).context("retrying CI job"),
+                        Err(boss_client::RpcCallError::Reply(event)) => fail_reply("retrying CI job", *event),
+                    }
+                }
             }
         }
     }

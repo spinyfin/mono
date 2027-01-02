@@ -11,9 +11,10 @@ pub const RANK: u32 = 494;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: CLIENT_OPERATOR_API_FLAG,
     description: "Serve operator-only boss.client.v1 RPCs to local bossctl callers. \
-         DEFAULT ON. No operation is currently gated by this flag, so turning it off \
-         has no effect today. Kept so later commands can go behind it; set false with \
-         `bossctl flags set client_operator_api off`.",
+         DEFAULT ON. Gates dispatch controls (pause, resume, state, conditions, focus, \
+         concurrency, stuck report, selected product, device-listener setting) and \
+         CI job log/retry. Turning it off makes those commands use the older socket. \
+         Set false with `bossctl flags set client_operator_api off`.",
     category: "network",
     default_enabled: true,
     capability_id: None,
