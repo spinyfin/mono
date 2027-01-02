@@ -529,7 +529,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/engine/work-db:work-db"
             - "//tools/boss/engine/work-db:work_db_test_support"
           require:
@@ -546,7 +545,6 @@ checks:
             - "//tools/boss/engine/core:runtime"
             - "//tools/boss/engine/core:runtime_test_support"
             - "//tools/boss/engine/app:app"
-            - "//tools/boss/engine/app:app_test_support"
             - "//tools/boss/engine/work-db:work-db"
             - "//tools/boss/engine/work-db:work_db_test_support"
           require:
