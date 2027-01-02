@@ -124,8 +124,9 @@ fn map_review_guide_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Review
 /// Constant SQL text for [`query_review_guide_card_states`]: root ids arrive
 /// as a JSON array bound to `?1`.
 pub(crate) fn review_guide_card_states_sql() -> String {
+    let hidden = crate::review_guide::review_guide_sources::doc_only::obsolete_automatic_guide_sql();
     format!(
-        "SELECT s.root_task_id, s.guide_lifecycle, s.readable_version_id,
+        "SELECT s.root_task_id, CASE WHEN {hidden} AND s.guide_lifecycle = 'ready' THEN 'idle' ELSE s.guide_lifecycle END, CASE WHEN {hidden} THEN NULL ELSE s.readable_version_id END,
                 s.selected_comparison_id, v.comparison_id,
                 {REVIEW_GUIDE_LATEST_TERMINAL_ERROR_SQL}, s.canonical_pr_url, c.doc_only
          FROM pr_review_guide_source_series s

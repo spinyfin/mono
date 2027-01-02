@@ -246,6 +246,14 @@ async fn finalize_review_guide_fails_the_attempt_when_the_comparison_lookup_erro
         matches!(outcome, StopOutcome::ReviewGuide { published: false }),
         "expected an unpublished outcome, got {outcome:?}"
     );
+    // Restore the injected schema fault after finalization. Summary reads now
+    // consult the selected comparison to decide whether a guide is readable.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE pr_review_guide_source_comparisons_hidden RENAME TO pr_review_guide_source_comparisons;",
+        )
+        .unwrap();
     let summary = db.get_pr_review_guide_summary_for_root(&root).unwrap().unwrap();
     assert!(summary.readable_version_id.is_none());
     assert!(

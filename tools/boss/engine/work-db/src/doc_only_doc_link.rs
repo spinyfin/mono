@@ -1,19 +1,15 @@
 //! Doc-only classification shared by review-guide skipping and doc-link
 //! auto-population, plus the storage mirror of the `doc_link_doc_only_prs`
 //! kill switch (read by the detector, which has a `WorkDb` but no flag store).
-use std::path::Path;
-
 use crate::*;
 
-/// `true` for a changed path that counts as documentation when deciding
-/// whether a PR is doc-only: a Markdown (`.md`) file. The single definition
-/// behind both the review guide's "No guide: doc-only PR" skip and the doc
-/// link attached to such a PR's work item, so the two cannot disagree.
-pub fn is_doc_only_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-}
+/// The single doc-only rule lives in `boss-pr-review`, which both this crate
+/// and the reviewer classifier depend on. Re-exported here so the review
+/// guide, doc link, and reviewer cannot disagree.
+pub use boss_pr_review::{
+    has_sibling_attentions_manifest, is_attentions_manifest_beside_markdown, is_doc_only_change_set,
+    is_doc_only_changed_path, is_doc_only_path,
+};
 
 impl WorkDb {
     /// Mirror the runtime `doc_link_doc_only_prs` flag at startup and on
@@ -51,6 +47,30 @@ mod tests {
         assert!(!is_doc_only_path("src/lib.rs"));
         assert!(!is_doc_only_path("docs/notes.markdown"));
         assert!(!is_doc_only_path("docs/md"));
+    }
+
+    #[test]
+    fn doc_only_change_set_pairs_attentions_manifest_only_with_same_name_markdown() {
+        assert!(is_doc_only_change_set(&["README.md"]));
+        assert!(is_doc_only_change_set(&[
+            "tools/boss/docs/designs/foo.md",
+            "tools/boss/docs/designs/foo.attentions.json",
+        ]));
+        assert!(!is_doc_only_change_set(&[
+            "tools/boss/docs/designs/foo.attentions.json"
+        ]));
+        assert!(!is_doc_only_change_set(&[
+            "tools/boss/docs/designs/foo.md",
+            "tools/boss/docs/designs/foo.questions.json",
+        ]));
+        assert!(!is_doc_only_change_set(&[
+            "tools/boss/docs/designs/foo.md",
+            "tools/boss/docs/designs/bar.attentions.json",
+        ]));
+        assert!(!is_doc_only_change_set(&[
+            "tools/boss/docs/designs/foo.md",
+            "tools/boss/other/foo.attentions.json",
+        ]));
     }
 
     fn in_review_chore_with_pr(db: &WorkDb, product: &str, name: &str, pr_url: &str, files: &[&str]) -> String {

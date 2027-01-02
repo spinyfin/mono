@@ -110,7 +110,12 @@ pub async fn reconcile_design_doc_questions(
     pr_url: &str,
     merged: bool,
 ) -> Option<(AttentionGroup, Vec<Attention>)> {
-    let scan = design_detector::scan_pr(task_id, pr_url).await?;
+    let scan = design_detector::scan_pr(
+        task_id,
+        pr_url,
+        work_db.doc_only_manifest_pairing_enabled().unwrap_or(true),
+    )
+    .await?;
     let doc_path = scan.doc_path?;
     let manifest_path = sibling_manifest_path(&doc_path)?;
     let (owner, repo) = match parse_owner_repo_from_pr_url(pr_url) {

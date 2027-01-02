@@ -324,6 +324,12 @@ impl WorkDb {
                     "INSERT INTO pr_review_guide_request_tokens (series_id, token, attempt_id) VALUES (?1, ?2, ?3)",
                     params![series_id, token, existing.id],
                 )?;
+            } else if !incremental {
+                // A tokenless explicit request can adopt an automatic run too.
+                tx.execute(
+                    "INSERT INTO pr_review_guide_request_tokens (series_id, token, attempt_id) VALUES (?1, ?2, ?3)",
+                    params![series_id, next_id("prgr"), existing.id],
+                )?;
             }
             tx.commit()?;
             return Ok((existing.clone(), false));
@@ -1810,12 +1816,15 @@ fn query_pr_review_guide_summary_for_root(
     pr_url: Option<&str>,
     series_id: Option<&str>,
 ) -> rusqlite::Result<Option<PrReviewGuideSummary>> {
+    let hidden = super::review_guide_sources::doc_only::obsolete_automatic_guide_sql();
     conn.query_row(
         &format!(
-            "SELECT s.id, s.root_task_id, s.canonical_pr_url, s.guide_lifecycle, s.request_epoch,
-                s.selected_comparison_id, s.readable_version_id,
+            "SELECT s.id, s.root_task_id, s.canonical_pr_url, CASE WHEN {hidden} AND s.guide_lifecycle = 'ready' THEN 'idle' ELSE s.guide_lifecycle END, s.request_epoch,
+                s.selected_comparison_id, CASE WHEN {hidden} THEN NULL ELSE s.readable_version_id END,
                 {REVIEW_GUIDE_LATEST_TERMINAL_ERROR_SQL}
          FROM pr_review_guide_source_series s
+         LEFT JOIN pr_review_guide_source_comparisons c ON c.id = s.selected_comparison_id
+         LEFT JOIN pr_review_guide_versions v ON v.id = s.readable_version_id
          WHERE s.root_task_id = ?1 AND (?2 IS NULL OR s.canonical_pr_url = ?2) AND (?3 IS NULL OR s.id = ?3)
          ORDER BY s.latest_observation_sequence DESC, s.id DESC LIMIT 1"
         ),

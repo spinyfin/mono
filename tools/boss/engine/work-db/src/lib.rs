@@ -1070,7 +1070,10 @@ pub use critical_priority::{
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
 pub use dispatch::*;
-pub use doc_only_doc_link::is_doc_only_path;
+pub use doc_only_doc_link::{
+    has_sibling_attentions_manifest, is_attentions_manifest_beside_markdown, is_doc_only_change_set,
+    is_doc_only_changed_path, is_doc_only_path,
+};
 pub use draft_publication::{
     DRAFT_CREATED_PROPERTY, DRAFT_PUBLISHED_PROPERTY, DRAFT_RETURNED_PROPERTY, DraftAttemptFailure, DraftBlocker,
     DraftClaim, DraftPublication, MARKED_READY_BASIS, OBSERVED_BASIS,

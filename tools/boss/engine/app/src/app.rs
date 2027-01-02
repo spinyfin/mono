@@ -1649,6 +1649,8 @@ impl ServerState {
                 );
             }
         }
+        work_db
+            .set_doc_only_manifest_pairing(feature_flags.is_enabled(&boss_work_db::flags::DOC_ONLY_MANIFEST_PAIRING))?;
         work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
         work_db.set_merge_request_end_withdraws_submission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_END_WITHDRAWS_SUBMISSION_FLAG),
