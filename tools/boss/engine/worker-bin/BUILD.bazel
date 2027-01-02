@@ -32,6 +32,7 @@ rust_library(
 rust_test(
     name = "worker-bin_test",
     size = "small",
+    args = ["--test-threads=1"],
     crate = ":worker-bin",
     data = select({
         "@platforms//os:macos": ["@worker_zsh//:zsh"],

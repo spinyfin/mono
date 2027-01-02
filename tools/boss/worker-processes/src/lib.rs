@@ -265,7 +265,7 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(seen[3], hooks["ZDOTDIR"], "the hook stays installed for nested shells")
             self.assertTrue((registry() / f"{pid}.json").exists())
 
-    def test_nested_detached_zsh_registers_and_is_cleaned_up(self):
+    def test_nested_detached_zsh_is_not_re_registered_but_is_cleaned_up(self):
         if not Path("/bin/zsh").exists():
             self.skipTest("zsh unavailable")
         owner = str(uuid.uuid4())
@@ -283,7 +283,8 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             pid = int(marker.read_text())
             try:
-                self.assertTrue((registry() / f"{pid}.json").exists(), "the nested zsh registered itself")
+                self.assertFalse((registry() / f"{pid}.json").exists(), "nested shells must not start another Python registration")
+                self.assertTrue((registry() / f"{pid}.shell").exists(), "nested platform shells must still leave an ownership stamp")
                 cleaned = run("BOSS_RUN_ID", owner, "")
                 self.assertIn(pid, cleaned["terminated"] + cleaned["killed"])
                 self.assertEqual(cleaned["remaining"], [])

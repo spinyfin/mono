@@ -32,6 +32,43 @@ def private_registry():
     return root
 
 
+IDENTITY_KEYS = ("BOSS_RUN_ID", "BOSS_SPAWN_TOKEN")
+
+
+def birth_epoch_seconds(birth):
+    if not isinstance(birth, tuple) or len(birth) != 2:
+        return None
+    if isinstance(birth[0], (int, float)) and isinstance(birth[1], (int, float)):
+        return float(birth[0]) + float(birth[1]) / 1_000_000.0
+    if not isinstance(birth[0], str):
+        return None
+    try:
+        with open("/proc/stat") as stat:
+            boot = next(int(line.split()[1]) for line in stat if line.startswith("btime "))
+        return boot + int(birth[1]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
+def shell_environment(pid, birth):
+    path = registry() / f"{pid}.shell"
+    try:
+        metadata = path.lstat()
+        if path.is_symlink():
+            return []
+        born = birth_epoch_seconds(birth)
+        if born is None or born > metadata.st_mtime + 0.05:
+            return []
+        entries = []
+        for line in path.read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key in IDENTITY_KEYS and value:
+                entries.append(os.fsencode(key + "=" + value))
+        return entries
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
 def registered_environment(pid, birth):
     try:
         record = json.loads((registry() / f"{pid}.json").read_text())
@@ -42,7 +79,7 @@ def registered_environment(pid, birth):
         # Missing, truncated or foreign records mean "unregistered". One bad
         # file must not fail every cleanup on the host.
         pass
-    return []
+    return shell_environment(pid, birth)
 
 
 def register(pid):
@@ -81,8 +118,20 @@ def install(source):
         os.replace(output.name, script)
     # Registration failure must never stop the shell: an unregistered process
     # inside the workspace is still an occupant that keeps its lease.
-    register_line = (f'python3 {shlex.quote(str(script))} --register "$$" || '
-                     'echo "boss: worker process registration failed; continuing unregistered" >&2\n')
+    shell_stamp = (
+        'root="${BOSS_PROCESS_ROOT:-${TEST_TMPDIR:-/tmp}/boss-worker-processes-${EUID}}"; '
+        "{ [ -z \"${BOSS_RUN_ID:-}\" ] || printf 'BOSS_RUN_ID=%s\\n' \"$BOSS_RUN_ID\"; "
+        "[ -z \"${BOSS_SPAWN_TOKEN:-}\" ] || printf 'BOSS_SPAWN_TOKEN=%s\\n' \"$BOSS_SPAWN_TOKEN\"; "
+        '} > "$root/$$.shell" 2>/dev/null || :; '
+    )
+    register_line = (
+        f'if [ -n "${{BOSS_RUN_ID:-}}${{BOSS_SPAWN_TOKEN:-}}" ]; then '
+        f'if [ -z "${{BOSS_WORKER_PROCESS_REGISTERED:-}}" ]; then '
+        f'export BOSS_WORKER_PROCESS_REGISTERED=1; '
+        f'python3 {shlex.quote(str(script))} --register "$$" || '
+        'echo "boss: worker process registration failed; continuing unregistered" >&2; '
+        f'else {shell_stamp}fi; fi\n'
+    )
     bash_env = register_line
     if original_bash_env:
         original = shlex.quote(original_bash_env)
@@ -367,6 +416,8 @@ if __name__ == "__main__":
         print(json.dumps(install(sys.argv[2])))
     elif sys.argv[1] in ("--exec", "--exec-file"):
         source, command = (sys.argv[2], sys.argv[3]) if sys.argv[1] == "--exec" else (Path(__file__).read_text(), sys.argv[2])
+        if any(os.environ.get(key) for key in ("BOSS_RUN_ID", "BOSS_SPAWN_TOKEN")):
+            os.environ["BOSS_WORKER_PROCESS_REGISTERED"] = "1"
         try:
             os.environ.update(install(source))
             register(os.getpid())

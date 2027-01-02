@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 mod decision;
 mod fail_closed;
 mod guard_chain;
+mod guard_runner;
 use crate::guard_python;
 
 pub use crate::guard_python::with_command_tokenizer;
@@ -56,9 +57,8 @@ mod tool_surface_guard;
 
 #[cfg(test)]
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
-use fail_closed::{prepare_fail_closed_home, wrap_existing_guard};
 #[cfg(test)]
-use guard_trace::{GUARD_TRACE_SHIM_FILENAME, GUARD_TRACE_SHIM_SCRIPT, guard_trace_path};
+use guard_trace::guard_trace_path;
 #[cfg(test)]
 pub(crate) use review_guide_guard::with_review_guide_command as codex_review_guide_guard_script_for_test;
 pub(crate) use review_guide_guard::{codex_review_guide_guard_script, with_source_reads};
@@ -1397,13 +1397,9 @@ fn materialize_guards_for(
     config: &ToolUseInterceptionConfig,
     progression: bool,
 ) -> anyhow::Result<Vec<MaterializedGuard>> {
-    // Every guard below is invoked through this shim rather than directly, so
-    // each decision lands in the run's guard trace and a guard that cannot
-    // answer becomes a block instead of Codex's silent approval. See
-    // [`guard_trace`].
-    let ctx = prepare_fail_closed_home(codex_home)?;
-
-    let mut out = Vec::new();
+    let guards_dir = codex_home.join("guards");
+    fs::create_dir_all(&guards_dir).with_context(|| format!("creating {}", guards_dir.display()))?;
+    let trace_path = guard_trace::guard_trace_path(codex_home);
 
     /// One guard to materialise: the Python that decides, plus how it is armed.
     struct Planned {
@@ -1573,32 +1569,37 @@ fn materialize_guards_for(
         });
     }
 
+    let mut chain_guards = Vec::new();
+    let mut chain_timeout = None;
     for (index, guard) in planned.into_iter().enumerate() {
         let guard_name = format!("{index:02}_{}", guard.name);
         let guard_path = match guard.source {
             GuardSource::Inline(source) => {
-                let script = ctx.guards_dir.join(format!("{guard_name}.py"));
+                let script = guards_dir.join(format!("{guard_name}.py"));
                 write_executable(&script, &source)?;
                 script
             }
             GuardSource::Existing(path) => path,
         };
-        let timeout_sec =
-            (guard.name == "checkleft_push_guard").then_some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS);
-        out.push(wrap_existing_guard(
-            &ctx,
-            &guard_name,
-            &guard_path,
-            guard.matcher,
-            &guard.extra_env,
-            timeout_sec,
-        )?);
+        chain_timeout = chain_timeout
+            .max((guard.name == "checkleft_push_guard").then_some(crate::CHECKLEFT_GUARD_CODEX_RUNNER_TIMEOUT_SECS));
+        chain_guards.push(guard_runner::ChainGuard {
+            name: guard_name,
+            path: guard_path,
+            matcher: guard.matcher,
+            extra_env: guard.extra_env,
+        });
     }
 
-    if out.is_empty() {
+    if chain_guards.is_empty() {
         bail!("CodexDriver refuses to arm zero PreToolUse guards (ToolUseInterception declared)");
     }
-    Ok(out)
+    Ok(vec![guard_runner::materialize_guard_chain(
+        &guards_dir,
+        &trace_path,
+        &chain_guards,
+        chain_timeout,
+    )?])
 }
 
 /// Extract the Python source from a Claude-style `python3 -c "…"` command
