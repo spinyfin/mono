@@ -630,10 +630,6 @@ impl CheckRunner {
             .maybe_detail(eval.detail.clone())
             .build();
         self.work_db.record_runbook_check(run_id, step_id, &check_result)?;
-
-        // Spawn/update poller state only after DB persistence succeeded.
-        // We update poller state asynchronously in caller context via a small helper or block_in_place?
-        // Actually persist_evaluation is called from async functions, so make it async!
         Ok(scrubbed_summary)
     }
 

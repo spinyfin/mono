@@ -960,6 +960,36 @@ kind: runbook
         .unwrap();
     assert_eq!(resp.outcome, Some(CheckOutcome::FailMalformed));
 
+    // Empty expect object
+    let task_empty = create_human_task(&db, "Empty expect");
+    let md_empty = r#"---
+kind: runbook
+---
+- [ ] Empty {#empty who=person after=none}
+
+  Check.
+
+  ```runbook-check
+  kind: asc_api
+  endpoint: /v1/apps
+  expect: {}
+  ```
+"#;
+    let def_empty = parse_runbook(md_empty);
+    db.reconcile_runbook(&task_empty, md_empty, None).unwrap();
+    let resp = runner
+        .run_step(
+            &def_empty,
+            RunCheckRequest::builder()
+                .work_item_id(&task_empty)
+                .step_id("empty")
+                .reason(CheckTriggerReason::Explicit)
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.outcome, Some(CheckOutcome::FailMalformed));
+
     // Unknown key in expect
     let task2 = create_human_task(&db, "Unknown expect");
     let md_unk = r#"---
