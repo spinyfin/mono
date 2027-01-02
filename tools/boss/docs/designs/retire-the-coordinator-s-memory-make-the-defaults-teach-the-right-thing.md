@@ -123,7 +123,7 @@ _As built (diverged on value and on which const):_ Cube's `DEFAULT_LEASE_TTL_SEC
 
 **D6 — Resolve the prompt contradictions.**
 
-- _Take-the-conn persistence._ Ruling applied **before** this project's prompt-surgery task: take-the-conn is **per-ask, not a session mode** (shipped in #2274; reconfirmed present after #2437/#2439). The attentions-manifest yes/no was effectively answered in the negative (does not persist).
+- _Take-the-conn persistence._ Question: should take-the-conn persist until explicitly revoked? Answer: no — it does not persist until explicitly revoked; it is **per-ask, not a session mode**. Ruling applied **before** this project's prompt-surgery task (shipped in #2274; reconfirmed present after #2437/#2439).
 - _Investigation doc-link affordance._ Stale "exactly like a design task" claim removed in #2439; A8 already made the real affordance true.
 
 ### Acceptance criterion for the project
