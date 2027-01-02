@@ -1429,26 +1429,31 @@ fn reconcile_same_prompt_different_anchor_are_distinct() {
 }
 
 #[test]
-fn reconcile_after_terminal_starts_a_new_generation() {
-    let (db, _product, project_id, _task) = fixture();
-    let (group, _created) = db
-        .reconcile_attentions(vec![question(&project_id, "docs/x.md", "Q1")])
-        .unwrap()
-        .unwrap();
-    assert_eq!(group.generation, 0);
+fn reconcile_terminal_groups_preserves_design_settlement_and_restarts_manual_questions() {
+    for source_kind in ["design_doc", "manual"] {
+        let (db, _product, project_id, _task) = fixture();
+        let input = || {
+            let mut input = question(&project_id, "docs/x.md", "Q1");
+            input.source_kind = Some(source_kind.to_owned());
+            input
+        };
+        let (group, _) = db.reconcile_attentions(vec![input()]).unwrap().unwrap();
+        assert_eq!(group.generation, 0);
+        let dismissed = db.dismiss_attention(&group.id, None).unwrap();
+        assert_eq!(dismissed.state, "dismissed");
 
-    // Close the group; a re-emission must not reopen it.
-    let dismissed = db.dismiss_attention(&group.id, None).unwrap();
-    assert_eq!(dismissed.state, "dismissed");
-
-    let (group2, created2) = db
-        .reconcile_attentions(vec![question(&project_id, "docs/x.md", "Q1")])
-        .unwrap()
-        .unwrap();
-    assert_ne!(group2.id, group.id);
-    assert_eq!(group2.generation, 1);
-    assert_eq!(created2.len(), 1);
-    assert_eq!(group2.state, "open");
+        let reconciled = db.reconcile_attentions(vec![input()]).unwrap();
+        if source_kind == "design_doc" {
+            assert!(reconciled.is_none(), "a stale manifest must not undo dismissal");
+            assert_eq!(db.get_attention_group(&group.id).unwrap().state, "dismissed");
+        } else {
+            let (group2, created2) = reconciled.unwrap();
+            assert_ne!(group2.id, group.id);
+            assert_eq!(group2.generation, 1);
+            assert_eq!(created2.len(), 1);
+            assert_eq!(group2.state, "open");
+        }
+    }
 }
 
 #[test]
