@@ -1217,6 +1217,7 @@ print("horza-1")
 
         host = json.loads((home1 / "nativelink/bootstrap-host.json").read_text(encoding="utf-8"))
         self.assertEqual(host.pop("tier"), "spot")
+        host.update(ram_gib=126, agents=0)
         static_json5 = config.render(host, NATIVELINK_DIR)["worker.json5"].decode()
         with self.assertRaisesRegex(attestation.AttestationError, "worker_tier"):
             attestation.validate_worker_config(static_json5.encode(), vm1)

@@ -362,6 +362,19 @@ class RealRunbookTest(unittest.TestCase):
         for label in ("N1.", "N2.", "N3.", "N4.", "N5.", "N6.", "N7.", "N8."):
             self.assertIn(label, page)
 
+    def test_j14_and_n2_delegate_memory_limits_to_release_tooling(self):
+        runbook = Path(serve.__file__).resolve().with_name("ci-worker-runbook.md").read_text()
+        j14 = runbook[runbook.index("{#j14 "):runbook.index("{#j15 ")]
+        self.assertIn("import memory_limits", j14)
+        self.assertIn("memory_limits.check_live_ram", j14)
+        self.assertIn("memory_limits.render_dropin", j14)
+        self.assertNotIn("MEMORY_HIGH_GIB", j14)
+        self.assertNotIn("MEMORY_MAX_GIB", j14)
+        n2 = runbook[runbook.index("### N2."):runbook.index("### N3.")]
+        self.assertNotIn("MEMORY_HIGH_GIB", n2)
+        self.assertNotIn("MEMORY_MAX_GIB", n2)
+        self.assertIn("Do not re-run J14", n2)
+
     def test_linux_page_a0_k9_k12_and_no_macos_heading(self):
         linux_host = self.rb.hosts["empiricist"]
         ids = [s.id for s in self.rb.steps_for(linux_host)]

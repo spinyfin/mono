@@ -156,13 +156,13 @@ Common to every Mac:
 
 ### Linux hosts
 
-| Host             | Hardware                                                                                   | Role                                                  | Worker slots               | Store cap | Worker data                             | Hub address in worker config | Buildkite agents               |
-| ---------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- | -------------------------- | --------- | --------------------------------------- | ---------------------------- | ------------------------------ |
-| `headcrash`      | Beelink SER (Ryzen AI 9 HX 470, 24 threads, ~61 GiB usable with a 512 MB UMA frame buffer) | Hub (system unit) + Linux worker + Prometheus/Grafana | 16                         | 150 GB    | `/mnt/ssd/nativelink-linux-worker/v1.8` | `127.0.0.1`                  | `headcrash-1`, `headcrash-2`   |
-| `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                         | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
-| `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
-| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
-| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | 6 (`spawn=6`; agent 28G/32G)   |
+| Host             | Hardware                                                                                   | Role                                                  | Worker slots                       | Store cap | Worker data                             | Hub address in worker config | Buildkite agents               |
+| ---------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------- | --------- | --------------------------------------- | ---------------------------- | ------------------------------ |
+| `headcrash`      | Beelink SER (Ryzen AI 9 HX 470, 24 threads, ~61 GiB usable with a 512 MB UMA frame buffer) | Hub (system unit) + Linux worker + Prometheus/Grafana | 16                                 | 150 GB    | `/mnt/ssd/nativelink-linux-worker/v1.8` | `127.0.0.1`                  | `headcrash-1`, `headcrash-2`   |
+| `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                                 | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
+| `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                                  | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
+| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 3                                  | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
+| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (`hosts.json` 36G/40G override) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | 6 (`spawn=6`; agent 28G/32G)   |
 
 Common to every local Linux host (`beelink-ser`, `nuc11`):
 
@@ -604,7 +604,7 @@ Azure Spot boundaries:
 
 - [ ] Shrink the integrated GPU's reserved memory (AMD Beelink only) {#a9 who=at-mac hosts=beelink-ser}
 
-  The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and the repo's `memory.conf` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
+  The Beelink SER ships reserving 32 GB of RAM for the iGPU, which a headless server never uses. Advanced › AMD CBS › NBIO Common Options › GFX Configuration › **UMA Frame Buffer Size** → 512M (anything from 512M to 2G is fine). On headcrash this raised usable memory from about 30 to about 61 GiB (2026-12-08); the memory budgets in J and `hosts.json` assume it. On empiricist it would recover a few GiB more and has not been done. While in setup, check that Secure Boot does not block the install (guess: may need to be off on a new Beelink; diziet and zoologist boot with it on).
 
 - [ ] Install Ubuntu Server 26.04 LTS {#a10 who=at-mac hosts=beelink-ser,nuc11}
 
@@ -2525,13 +2525,13 @@ For the worker kill switch, set `NATIVELINK_WORKER_AUTO_ROLLOUT=0` in the Buildk
 
 Slots: start at the value for the host's class and raise only after a day of real traffic on the Workers dashboard (throughput still rising at full load, nothing failing). A changed plist takes effect only after `launchctl bootout` + `bootstrap`; a kickstart keeps the old values. After the host is in `hosts.json`, change slots only through `hosts.json` and the gated rollout.
 
-| Host class                | Starting slots                                                                                     | Store cap                                                                       | Notes                                                                                                                                     |
-| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                           |
-| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                                                                           | class start stays 10 (rascal and arbitrary stay there); determinist runs 12; determinist was cut from 18 on 2026-12-02                    |
-| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                                                                           | cores are the limit, not memory                                                                                                           |
-| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 3, ethicsgradient 24 (J14 36G/40G exception)                                             |
-| Azure Spot `F32ads_v7`    | 32 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=112G`, `MemoryMax=120G`)            | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` one 880 GiB disposable NVMe disk; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
+| Host class                | Starting slots                                                                                                    | Store cap                                                                       | Notes                                                                                                                                     |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 10-core M4 mini, 16 GB    | 12                                                                                                                | 40 GB (25 GB on a full 228 GB disk)                                             |                                                                                                                                           |
+| 12-core M6 mini, 16 GB    | 10                                                                                                                | 40 GB                                                                           | class start stays 10 (rascal and arbitrary stay there); determinist runs 12; determinist was cut from 18 on 2026-12-02                    |
+| 18-core Mac Studio, 64 GB | 22, then 28                                                                                                       | 40 GB                                                                           | cores are the limit, not memory                                                                                                           |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches `memory_limits.py`) | 150 GB                                                                          | headcrash 16, empiricist 20, zoologist 3, diziet 3, ethicsgradient 24 (`hosts.json` 36G/40G override)                                     |
+| Azure Spot `F32ads_v7`    | 32 (1 per physical core; 0 Buildkite agents; fixed `MemoryHigh=112G`, `MemoryMax=120G`)                           | 240 GiB initial ext4 (`257698037760` B); 450 GiB (`483183820800` B) provisional | `/mnt/ephemeral` one 880 GiB disposable NVMe disk; non-reflink ext4 duplicates uncounted `content.exec` up to `2x` `max_bytes` (F11, J21) |
 
 ### macOS
 
@@ -2695,18 +2695,40 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Write `worker.json5` for this host {#j13 who=claude hosts=beelink-ser,nuc11}
 
-  As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
+  As `bduff`, choose the F7 path, slots and cap. Use the repository renderer so the sandbox, Linux routing and compression match release behavior. If `~/mono-re/.../release/hosts.json` already has this host, copy its `memory_high_gib` / `memory_max_gib` / `memory_override_reason` fields so the override stays declared only in the inventory and reaches `config.render()` and `bootstrap-host.json`. This overwrites only the initial config and saves its inventory record. After J17, use N2 for changes.
 
   ```sh
   HOST='<host>' SLOTS='<slots>' CAP='150000000000' DATA='<absolute-worker-data-path>' python3 - <<'PY'
-  import json, os, sys
+  import json, os, re, sys
   from pathlib import Path
   home = Path.home()
   source = home / 'mono-re/tools/remote-execution/nativelink'
   sys.path.insert(0, str(source / 'release'))
-  import config
+  import config, memory_limits
   name = os.environ['HOST']
-  host = dict(name=name, platform='linux-x86_64', user='bduff', home=str(home), hub_host='127.0.0.1' if name == 'headcrash' else 'rbe.local', remote_cache_compression=name != 'headcrash', slots=int(os.environ['SLOTS']), store_cap=int(os.environ['CAP']), data=os.environ['DATA'])
+  cfg = Path('/etc/buildkite-agent/buildkite-agent.cfg')
+  spawn_match = re.search(r'^spawn=(\d+)$', cfg.read_text(), re.M) if cfg.exists() and os.access(cfg, os.R_OK) else None
+  agents = int(os.environ['AGENTS']) if os.environ.get('AGENTS') else (int(spawn_match.group(1)) if spawn_match else 2)
+  host = dict(
+      name=name,
+      platform='linux-x86_64',
+      user='bduff',
+      home=str(home),
+      hub_host='127.0.0.1' if name == 'headcrash' else 'rbe.local',
+      remote_cache_compression=name != 'headcrash',
+      slots=int(os.environ['SLOTS']),
+      store_cap=int(os.environ['CAP']),
+      data=os.environ['DATA'],
+      ram_gib=memory_limits.read_meminfo_ram_gib(),
+      agents=agents,
+  )
+  inventory_path = source / 'release' / 'hosts.json'
+  if inventory_path.is_file():
+      existing = next((h for h in json.loads(inventory_path.read_text()).get('hosts', []) if h.get('name') == name), None)
+      if existing:
+          for key in ('memory_high_gib', 'memory_max_gib', 'memory_override_reason'):
+              if key in existing:
+                  host[key] = existing[key]
   assert host['slots'] > 0 and host['store_cap'] > 0 and Path(host['data']).is_absolute()
   Path(host['data']).mkdir(parents=True, exist_ok=True)
   dest = home / 'nativelink'
@@ -2749,16 +2771,16 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Install the user unit and a memory cap {#j14 who=claude hosts=beelink-ser,nuc11}
 
-  Copy `nativelink/headcrash-worker/nativelink-worker.service` and the `60-v1.8.conf` drop-in from `$HOME/mono-re`, then compute and write `memory.conf` using the single per-slot rule so a burst of compiles is killed inside the worker's cgroup instead of the agent or OS:
+  Copy `nativelink/headcrash-worker/nativelink-worker.service` and the `60-v1.8.conf` drop-in from `$HOME/mono-re`, then render `memory.conf` with the shared `tools/remote-execution/nativelink/release/memory_limits.py` module (the same code path the release rollout uses) so a burst of compiles is killed inside the worker's cgroup instead of the agent or OS:
 
   - `MemoryHigh = 2 * slots` GiB
   - `MemoryMax = MemoryHigh + min(4, max(2, slots // 4))` GiB
   - `OOMScoreAdjust = 300`
-  - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` and `diziet` at 3 slots on 14 GiB get `6G`/`8G`).
+  - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~60 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` and `diziet` at 3 slots on 14 GiB get `6G`/`8G`).
 
-  `ethicsgradient` departs from the per-slot rule on purpose. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 6 agents (budget 45). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. Run J14 there with `SLOTS=24 MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40`; the RAM guard still applies to the override (40 <= 60 - (3 + 2 \* 6) = 45). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. On 2026-12-11 the repo owner raised Buildkite to `spawn=6` in `/etc/buildkite-agent/buildkite-agent.cfg` and its agent cgroup to `MemoryHigh=28G`, `MemoryMax=32G` in `/etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf`; `Nice=10`, `CPUWeight=20`, and `IOWeight=20` are unchanged. The former four-agent cgroup thrashed at 16G/20G during a local-fallback build (17.5 GB RAM, 33.8 GB swap, about 96% memory pressure), and all agents lost their Buildkite heartbeats. The host has 60 GB, with the remainder available to the NativeLink worker; the worker limits above are unchanged.
+  `ethicsgradient` departs from the per-slot rule on purpose via `memory_high_gib` / `memory_max_gib` / `memory_override_reason` in `tools/remote-execution/nativelink/release/hosts.json`. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 6 agents (budget 45). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. The RAM guard still applies to the override (`40 <= 60 - (3 + 2 * 6) = 45`). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. On 2026-12-11 the repo owner raised Buildkite to `spawn=6` in `/etc/buildkite-agent/buildkite-agent.cfg` and its agent cgroup to `MemoryHigh=28G`, `MemoryMax=32G` in `/etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf`; `Nice=10`, `CPUWeight=20`, and `IOWeight=20` are unchanged. The former four-agent cgroup thrashed at 16G/20G during a local-fallback build (17.5 GB RAM, 33.8 GB swap, about 96% memory pressure), and all agents lost their Buildkite heartbeats. The host has 60 GB, with the remainder available to the NativeLink worker; the worker limits above are unchanged.
 
-  During onboarding, this reads `slots` from `~/nativelink/bootstrap-host.json` written in J13. When changing slots later (N2), pass `SLOTS=<new-slots>` before the command.
+  During onboarding, this reads `~/nativelink/bootstrap-host.json` written in J13 (and any explicit `memory_high_gib` / `memory_max_gib` / `memory_override_reason` override recorded there). Once the host is in `hosts.json` (J17), the release rollout installs and verifies `memory.conf` automatically — do not re-run J14 for capacity changes (see N2).
 
   ```sh
   W="$HOME/mono-re/tools/remote-execution/nativelink/headcrash-worker"
@@ -2766,30 +2788,16 @@ Slots: start at the value for the host's class and raise only after a day of rea
   install -m 644 "$W/nativelink-worker.service" "$HOME/.config/systemd/user/"
   install -m 644 "$W/nativelink-worker.service.d/60-v1.8.conf" "$HOME/.config/systemd/user/nativelink-worker.service.d/"
   python3 - <<'PY'
-  import json, os, re, socket
+  import json, sys
   from pathlib import Path
   home = Path.home()
-  slots = int(os.environ['SLOTS']) if os.environ.get('SLOTS') else int(json.loads((home / 'nativelink/bootstrap-host.json').read_text())['slots'])
-  assert slots > 0, slots
-  mem_kb = int(re.search(r'^MemTotal:\s+(\d+)\s+kB$', Path('/proc/meminfo').read_text(), re.M).group(1))
-  ram_gib = mem_kb // (1024 * 1024)
-  cfg = Path('/etc/buildkite-agent/buildkite-agent.cfg')
-  spawn_match = re.search(r'^spawn=(\d+)$', cfg.read_text(), re.M) if cfg.exists() and os.access(cfg, os.R_OK) else None
-  agents = int(os.environ['AGENTS']) if os.environ.get('AGENTS') else (int(spawn_match.group(1)) if spawn_match else 2)
-  host = socket.gethostname().split('.', 1)[0]
-  reserve = 3 + 2 * agents + (8 if host == 'headcrash' else 0)
-  budget = ram_gib - reserve
-  high = 2 * slots
-  hard = high + min(4, max(2, slots // 4))
-  # Measured per-host departure from the per-slot rule (see the ethicsgradient note above).
-  if os.environ.get('MEMORY_HIGH_GIB') or os.environ.get('MEMORY_MAX_GIB'):
-      assert os.environ.get('MEMORY_HIGH_GIB') and os.environ.get('MEMORY_MAX_GIB'), 'Set both MEMORY_HIGH_GIB and MEMORY_MAX_GIB, or neither'
-      high, hard = int(os.environ['MEMORY_HIGH_GIB']), int(os.environ['MEMORY_MAX_GIB'])
-      assert 0 < high < hard, (high, hard)
-  assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G (ram={ram_gib}G, reserve={reserve}G, slots={slots}, agents={agents})'
+  sys.path.insert(0, str(home / 'mono-re/tools/remote-execution/nativelink/release'))
+  import memory_limits
+  host = json.loads((home / 'nativelink/bootstrap-host.json').read_text())
+  high, hard = memory_limits.check_live_ram(host)
   conf = home / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
-  conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')
-  print(f'{host}: slots={slots} ram={ram_gib}G reserve={reserve}G -> MemoryHigh={high}G MemoryMax={hard}G')
+  conf.write_text(memory_limits.render_dropin(high, hard))
+  print(f"{host['name']}: slots={host['slots']} agents={host['agents']} -> MemoryHigh={high}G MemoryMax={hard}G")
   PY
   systemctl --user daemon-reload
   ```
@@ -4524,7 +4532,7 @@ If a config release (N2) has rolled out since a binary build was created, do not
 
 ### N2. Change slots or store caps through `hosts.json`
 
-From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. For `ethicsgradient` also pass `MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40` (the measured exception documented in J14), or the RAM guard will reject the per-slot limits. Memory limits remain separate from the release renderer. Never edit the running worker's plist/config to change capacity.
+From a laptop main checkout, prepare a PR changing only the desired host's capacity in `hosts.json`. Preserve its other fields and record the prior slot count. On Linux, `hosts.json` is the single source of truth for both `slots` and the systemd memory limits: the rollout derives `memory.conf` with `memory_limits.py` (or uses the host's explicit `memory_high_gib` / `memory_max_gib` / `memory_override_reason` fields when present), checks the RAM guard against both declared `ram_gib`/`agents` and live `/proc/meminfo`, runs `systemctl --user daemon-reload`, and verifies live `MemoryHigh`/`MemoryMax` with `systemctl --user show` — failing loudly on a RAM-guard violation or mismatch. Do not re-run J14 on the host for a capacity change, and never edit the running worker's plist/config or `memory.conf` by hand.
 
 After merge, inspect and approve **Roll out NativeLink config <version>?**. There are no binary build/signing/download steps in this pipeline. Each host must already have a completed managed binary release. The controller compares all rendered files with the installed files and skips unchanged hosts without a drain or restart. Changed hosts keep their installed executable and digests, pass preflight, drain, restart, re-register with the new slots, and pass the action health probe; a failure restores the previous configuration. Config rollouts always wait for this approval, unlike N1's automatic worker rollout; both modes share the same interrupted-rollout recovery procedure in the [release README](../nativelink/release/README.md). If the same commit also changes binary inputs, N1's full-fleet mode takes precedence. A binary build created before this change carries the older `hosts.json`; do not use it to ship a binary, follow N1 to start a new one.
 

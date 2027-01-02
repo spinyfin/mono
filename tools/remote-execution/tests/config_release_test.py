@@ -53,6 +53,8 @@ class ConfigReleaseMixin:
         candidate.stop = Mock()
         candidate.start = Mock()
         candidate._ensure_logger_started = Mock()
+        candidate.verify_live_ram = Mock()
+        candidate.verify_memory_limits = Mock()
         instance.scheduler.reset_mock()
         candidate.release = config_release.prepare(candidate)
         if candidate.release is None:
@@ -258,24 +260,24 @@ class ConfigReleaseMixin:
     def test_registry_growth_snapshots_absences_and_restores_old_snapshot(self):
         instance = self.linux_transaction()
         legacy, _ = instance.snapshot()
-        extra = instance.root / "memory.conf"
-        instance.managed["memory.conf"] = (extra, 0o644)
+        extra = instance.root / "extra.conf"
+        instance.managed["extra.conf"] = (extra, 0o644)
         files = instance.release / "hosts" / instance.host["name"]
-        (files / "memory.conf").write_text("new memory limit")
+        (files / "extra.conf").write_text("new extra setting")
         manifest_path = instance.release / "manifest.json"
         manifest = json.loads(manifest_path.read_text())
-        manifest["files"][f"hosts/{instance.host['name']}/memory.conf"] = bundle.digest(files / "memory.conf")
+        manifest["files"][f"hosts/{instance.host['name']}/extra.conf"] = bundle.digest(files / "extra.conf")
         manifest_path.write_text(json.dumps(manifest))
         instance.deploy()
-        self.assertEqual(extra.read_text(), "new memory limit")
+        self.assertEqual(extra.read_text(), "new extra setting")
         previous = instance.state["previous"]
-        self.assertIn("memory.conf", previous["absent_files"])
-        self.assertNotIn("memory.conf", previous["files"])
+        self.assertIn("extra.conf", previous["absent_files"])
+        self.assertNotIn("extra.conf", previous["files"])
         instance.check_snapshot(previous)
         instance.check_snapshot(legacy)
         instance.rollback()
         self.assertFalse(extra.exists())
-        extra.write_text("new memory limit")
+        extra.write_text("new extra setting")
         instance.recover(legacy)
         self.assertFalse(extra.exists())
         self.assertEqual((instance.root / "nativelink").read_text(), "previous")

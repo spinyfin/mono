@@ -328,13 +328,10 @@ if grep -q -E 'systemctl --user [a-z-]+ (--now )?nativelink-macos-hub\.service|j
   fail "README.md must not install or drive the hub as a user unit"
 fi
 
-# The Linux worker on the hub's host: its limits keep a compile burst inside
-# the worker's cgroup.
+# The Linux worker on the hub's host: the user unit and 60-v1.8.conf live here.
+# memory.conf is written from hosts.json by the release rollout, not versioned
+# under headcrash-worker/.
 hw="${dir}/nativelink/headcrash-worker"
-for line in 'MemoryHigh=32G' 'MemoryMax=36G' 'OOMScoreAdjust=300'; do
-  grep -q -x -F "$line" "${hw}/nativelink-worker.service.d/memory.conf" ||
-    fail "headcrash's memory.conf must contain: ${line}"
-done
 grep -q -x -F 'ExecStart=%h/nativelink/nativelink %h/nativelink/worker.json5' "${hw}/nativelink-worker.service.d/60-v1.8.conf" ||
   fail "headcrash's 60-v1.8.conf must start the installed worker binary"
 grep -q -x -F '        max_inflight_tasks: 16,' "${hw}/worker.json5" ||
@@ -627,7 +624,6 @@ if [[ -e "${dir}/nativelink/hub.env" ]]; then
 fi
 
 for file in "$hub" "$worker" "$plist" "$hub_unit" "$health_unit" "$health_timer" "$textfile" "$textfile_unit" "$textfile_timer" "$slots_exporter" "$slots_unit" "$readme" "$grafana_overview" "$grafana_alerts" "${dir}/grafana/dashboards/nativelink-workers.json" "${dir}/grafana/dashboards/buildkite-pipelines.json" "${dir}/grafana/provisioning/nativelink.yaml" \
-  "${hw}/nativelink-worker.service.d/memory.conf" \
   "${host_dropins}/buildkite-agent.service.d/50-coordinator.conf" \
   "${host_dropins}/grafana-server.service.d/50-coordinator.conf" \
   "${host_dropins}/prometheus.service.d/50-coordinator.conf" \

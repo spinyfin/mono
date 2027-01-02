@@ -24,6 +24,7 @@ import developer_tools
 import log_service
 import config_release
 import managed_files
+import memory_limits
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
 from health import CLIENT_ENDPOINT, Scheduler
@@ -40,6 +41,7 @@ LAUNCHD_POLL_SECONDS = 0.1
 # launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
 LAUNCHD_STOP_ATTEMPTS = 300
 LAUNCHD_BOOTSTRAP_ATTEMPTS = 100
+_UNSET_MEMORY = object()
 
 
 class RestoredAfterFailure(RuntimeError):
@@ -86,6 +88,7 @@ class Installation:
         self.state_path = self.root / "release-state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self._bootstrap_baseline = False
+        self.meminfo = memory_limits.DEFAULT_MEMINFO
 
     def installed_path(self, name):
         if name == "nativelink":
@@ -287,8 +290,10 @@ class Installation:
         if self.mac:
             self.ensure_signed_uuid(self._known_unsigned_binaries())
         self.scheduler.worker(self.host, expected_slots=self._installed_slots)
-        if not self.mac and not os.access(self.root / "action-sandbox.sh", os.X_OK):
-            raise RuntimeError("Linux action sandbox is missing")
+        if not self.mac:
+            if not os.access(self.root / "action-sandbox.sh", os.X_OK):
+                raise RuntimeError("Linux action sandbox is missing")
+            self.verify_live_ram()
         self.print_config_diff()
         if self.mac:
             files = self.release / "hosts" / self.host["name"]
@@ -351,11 +356,48 @@ class Installation:
                 and not log_service.is_ready(self.root)):
             log_service.start(self)
 
+    def verify_live_ram(self):
+        if self.mac:
+            return None
+        try:
+            return memory_limits.check_live_ram(self.host, meminfo_path=self.meminfo)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"RAM guard failed on {self.host['name']}: {error}") from error
+
+    def verify_memory_limits(self, expected):
+        if self.mac or expected is None:
+            return
+        high_gib, max_gib = expected
+        output = run(
+            "systemctl", "--user", "show", memory_limits.SYSTEMD_UNIT,
+            "-p", "MemoryHigh", "-p", "MemoryMax",
+        )
+        memory_limits.verify_live_memory(output, high_gib, max_gib)
+
+    def _snapshot_memory_limits(self, snapshot):
+        if self.mac:
+            return None
+        dropin = Path(snapshot["directory"]) / memory_limits.DROPIN_NAME
+        if not dropin.is_file():
+            return None
+        return memory_limits.parse_dropin(dropin.read_text())
+
+    def _live_memory_limits(self):
+        if self.mac:
+            return None
+        dropin = self.installed_path(memory_limits.DROPIN_NAME)
+        if not dropin.is_file():
+            return None
+        return memory_limits.parse_dropin(dropin.read_text())
+
     def _ensure_registered_service_started(self):
         if not self._service_active():
             # Recovery may precede the first managed Linux release, whose
             # existing unit can legitimately use a different binary filename.
-            self.start(expected_binary=self.active_binary())
+            self.start(
+                expected_binary=self.active_binary(),
+                expected_memory=self._live_memory_limits(),
+            )
         else:
             self._ensure_logger_started()
 
@@ -471,7 +513,7 @@ class Installation:
         run("launchctl", "kickstart", target)
         run("launchctl", "print", target)
 
-    def start(self, expected_binary=None):
+    def start(self, expected_binary=None, expected_memory=_UNSET_MEMORY):
         if self.mac:
             log_service.start(self)
             plist = plistlib.loads(self.service.read_bytes())
@@ -485,6 +527,10 @@ class Installation:
             run("systemctl", "--user", "start", "nativelink-worker.service")
         if self.active_binary() != (expected_binary or self.root / "nativelink"):
             raise RuntimeError("Service override prevented activating the installed worker")
+        if not self.mac:
+            if expected_memory is _UNSET_MEMORY:
+                expected_memory = memory_limits.compute_limits(self.host)
+            self.verify_memory_limits(expected_memory)
 
     def snapshot(self, bootstrap=False):
         directory = self.root / "release-snapshots" / str(time.time_ns())
@@ -541,7 +587,8 @@ class Installation:
             self.signature(directory / "nativelink")
         return directory
 
-    def write_installation(self, directory, verify_signature=True, preserve_binary=False):
+    def write_installation(self, directory, verify_signature=True, preserve_binary=False,
+                           restore_record=None):
         if verify_signature:
             self.signature(directory / "nativelink")
         if self.mac and log_service.uses_logger((directory / "service").read_bytes()):
@@ -551,6 +598,8 @@ class Installation:
         # Publish the worker service only after all of its dependencies exist.
         files = {"nativelink": (self.root / "nativelink", 0o755), **self.managed}
         files["service"] = files.pop("service")
+        recorded_files = set((restore_record or {}).get("files", ()))
+        recorded_absent = set((restore_record or {}).get("absent_files", ()))
         for name, (destination, mode) in files.items():
             if name == "nativelink" and preserve_binary:
                 if digest(self.root / name) != digest(directory / name):
@@ -563,6 +612,15 @@ class Installation:
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
             elif name in {"nativelink", "service"}:
                 raise RuntimeError(f"Missing managed file: {name}")
+            elif (
+                name == memory_limits.DROPIN_NAME
+                and restore_record is not None
+                and name not in recorded_files
+                and name not in recorded_absent
+            ):
+                # Snapshots taken before memory.conf was managed mention it in
+                # neither files nor absent_files. Leave the live drop-in in place.
+                continue
             else:
                 destination.unlink(missing_ok=True)
         if self.mac:
@@ -617,6 +675,7 @@ class Installation:
                 file=sys.stderr, flush=True,
             )
         restored_slots = self._snapshot_slots(snapshot)
+        restored_memory = self._snapshot_memory_limits(snapshot)
         # Drain the candidate if it registered. Under `rollback --release
         # <known-good>`, both self.host and the snapshot carry the older count
         # while the running candidate may report its live installed count.
@@ -635,8 +694,9 @@ class Installation:
         except (RuntimeError, OSError) as error:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
-        self.write_installation(directory, verify_signature=not is_bootstrap)
-        self.start()
+        self.write_installation(
+            directory, verify_signature=not is_bootstrap, restore_record=snapshot)
+        self.start(expected_memory=restored_memory)
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,
             expected_slots=restored_slots)
@@ -652,6 +712,8 @@ class Installation:
                 and digest(self.root / "nativelink") == digest(self.release / "nativelink")
                 and all(path.exists() and digest(path) == digest(files / name)
                         for name, path in installed.items())):
+            if not self.mac:
+                self.verify_memory_limits(memory_limits.compute_limits(self.host))
             self._ensure_logger_started()
             self.scheduler.healthy(self.host, self.release / "release-probe", "")
             return
@@ -683,7 +745,7 @@ class Installation:
                     shutil.copy2(path, staged / path.name)
                 shutil.copy2(self.release / "nativelink", staged / "nativelink")
                 self.write_installation(staged, preserve_binary=manifest.get("mode") == "config")
-            self.start()
+            self.start(expected_memory=None if self.mac else memory_limits.compute_limits(self.host))
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
         except BaseException as error:
             self.recover(previous, probe_release=old_state.get("release"))
