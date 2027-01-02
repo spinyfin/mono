@@ -2722,7 +2722,7 @@ mod provenance_tests {
             .build();
         handle_create_task(
             ctx,
-            FrontendRequest::CreateTask {
+            rpc::CreateTask {
                 input: boss_protocol::CreateTaskInput::builder()
                     .product_id(&product.id)
                     .project_id(&project.id)
@@ -2791,7 +2791,7 @@ mod provenance_tests {
             .build();
         handle_create_task(
             ctx,
-            FrontendRequest::CreateTask {
+            rpc::CreateTask {
                 input: boss_protocol::CreateTaskInput::builder()
                     .product_id(&product.id)
                     .project_id(&project.id)
