@@ -41,20 +41,21 @@ struct NavigatorRowPresentation {
         if row.task.prMergeableState == "conflicting" {
             return NavigatorRowHealth(label: "Merge conflict", symbol: "arrow.triangle.branch", tint: .warning)
         }
-        if row.task.ciRequiredState == "fail" {
+        let ciState = WorkCardStatus.prCiState(row.task)
+        if ciState == "fail" {
             return NavigatorRowHealth(label: "CI failed", symbol: "xmark.circle", tint: .failure)
         }
         if row.task.reviewRequiredState == "changes_requested" {
             return NavigatorRowHealth(label: "Review changes requested", symbol: "text.bubble")
         }
-        if row.task.ciRequiredState == "in_progress" {
+        if ciState == "in_progress" {
             return NavigatorRowHealth(label: "CI pending", symbol: "clock")
         }
         if row.task.reviewRequiredState == "approved" {
             if row.section == .ready { return nil }
             return NavigatorRowHealth(label: "Review approved", symbol: "checkmark.circle")
         }
-        if row.task.ciRequiredState == "success" {
+        if ciState == "success" {
             if row.section == .ready { return nil }
             return NavigatorRowHealth(label: "CI passed", symbol: "checkmark.circle")
         }
@@ -68,7 +69,7 @@ struct NavigatorRowPresentation {
                 facts.append("Conflict resolves on merge")
             }
         }
-        if let ci = row.task.ciRequiredState {
+        if let ci = WorkCardStatus.prCiState(row.task) {
             switch ci {
             case "fail": facts.append("CI failed")
             case "in_progress": facts.append("CI pending")
